@@ -76,6 +76,9 @@ pub struct NodeTree {
     /// stamp of 0 is never current.
     geometry_generation: AtomicU64,
     pub(crate) anchor_clip_steps: AtomicU64,
+    /// pyro: a box of this tree has been hidden by `position-visibility` (or `anchors-valid`) or
+    /// queried a visibility anchor: until then `Node::hidden_by_anchor` has no ancestor to look at.
+    pub(crate) anchor_hiding: std::sync::atomic::AtomicBool,
     pub(crate) anchor_visibility: Mutex<(u64, HashMap<NodeId,bool>)>,
     pub(crate) anchor_offsets: Mutex<(u64, HashMap<NodeId,crate::Point<f64>>)>,
     /// Scroll offset of the viewport (the root element scrolls the viewport,
@@ -97,6 +100,11 @@ pub struct NodeTree {
     /// pyro: the document's base URL without its fragment (`BaseDocument::url`), which a `url()`
     /// naming an element of this document (`url(#m)`) resolves to.
     pub(crate) base_url: String,
+    /// pyro: the URL data object of the document's own CSS (`BaseDocument::inline_urls`, by
+    /// identity), which a `url()` of a presentation attribute (`<body background>`) is parsed
+    /// with: it was written in the document, so its request keeps the document as referrer with
+    /// its policy (`net::url_fetch_options`), not a placeholder URL no referrer can come from.
+    pub(crate) inline_url_data: Option<style::servo_arc::Arc<url::Url>>,
     /// pyro: the document lays out classic scrollbars (`stylo_taffy::scrollbars`): the process's
     /// mode when it was made, or [`crate::BaseDocument::set_classic_scrollbars`]'s.
     pub(crate) classic_scrollbars: bool,
@@ -113,6 +121,7 @@ impl NodeTree {
             anchor_query_samples: Default::default(),
             geometry_generation: AtomicU64::new(1),
             anchor_clip_steps: AtomicU64::new(0),
+            anchor_hiding: std::sync::atomic::AtomicBool::new(false),
             anchor_visibility: Default::default(),
             anchor_offsets: Default::default(),
             viewport_scroll: crate::Point::ZERO,
@@ -123,6 +132,7 @@ impl NodeTree {
             shadow_roots: HashMap::new(),
             has_shadow_hosts: false,
             base_url: String::new(),
+            inline_url_data: None,
             classic_scrollbars: stylo_taffy::scrollbars::scrollbar_mode() == stylo_taffy::scrollbars::ScrollbarMode::Classic,
         }
     }

@@ -74,20 +74,22 @@
     return fn;
   };
   // WebIDL forEach(callback, optional thisArg): length 1.
-  const forEachOf = (entries) => function (callback, thisArg = undefined) {
+  // Named explicitly: an anonymous function expression has the name "" (or the object-literal key it is stored under).
+  const named = (fn, name) => (defineProperty(fn, 'name', { __proto__: null, value: name, configurable: true }), fn);
+  const forEachOf = (entries) => named(function (callback, thisArg = undefined) {
     const iterator = apply(entries, this, []);
     if (typeof callback !== 'function') throw new TypeError_('callback must be callable');
     for (const pair of iterator) apply(callback, thisArg, [pair[1], pair[0], this]);
-  };
+  }, 'forEach');
   const formDataPopulated = (proto) => {
     const entries = shim(proto, 'entries');
     shim(proto, 'keys');
     shim(proto, 'values');
     defineProperty(proto, symbolIterator, { __proto__: null, value: entries, writable: true, configurable: true });
-    defineProperty(proto, 'forEach', { __proto__: null, value: function (callback, thisArg = undefined) {
+    defineProperty(proto, 'forEach', { __proto__: null, value: named(function (callback, thisArg = undefined) {
       if (typeof callback !== 'function') throw new TypeError_('callback must be callable');
       for (const pair of apply(entries, this, [])) apply(callback, thisArg, [pair[1], pair[0], this]);
-    }, writable: true, enumerable: true, configurable: true });
+    }, 'forEach'), writable: true, enumerable: true, configurable: true });
   };
   const formDataIteratorPopulated = (iteratorPrototype) => {
     shim(iteratorPrototype, 'next');
@@ -652,7 +654,7 @@
     return freeze({
       __proto__: null,
       apply, construct: reflectConstruct,
-      Uint8Array: Uint8Array_, ArrayBuffer, Promise: Promise_, TypeError: TypeError_, RangeError: RangeError_, String: String_,
+      Uint8Array: Uint8Array_, ArrayBuffer, Promise: Promise_, TypeError: TypeError_, RangeError: RangeError_, EvalError, String: String_,
       domException: (name, message) => new DOMException_(message, name),
       defineProperty, getOwnPropertyDescriptor, getOwnPropertyNames: Object.getOwnPropertyNames, keys: Object.keys, freeze,
       isFrozen: Object.isFrozen, getPrototypeOf, create, isArray: Array.isArray,

@@ -777,9 +777,15 @@ fn insert_at_point(dom: &mut Dom, (n, off): Point, text: &str, replace_placehold
             && (dom.child_count(n).unwrap_or(0) == 1
                 || (off > 0 && dom.child_at(n, off - 1).ok().flatten().is_some_and(|p| local(dom, p) == "br")))
     });
-    let _ = dom.insert_before(n, t, before);
+    // The placeholder goes first, so the last mutation record is the text node's addition (as in
+    // Chrome, Firefox and Safari; pages observe typing for the new text, `editing/other/
+    // inserttext-last-mutation.html`). It is the last child by construction (`next_sibling` is
+    // none), so appending puts the text exactly where it stood.
     if let Some(br) = placeholder {
         let _ = dom.remove_child(n, br);
+        let _ = dom.insert_before(n, t, None);
+    } else {
+        let _ = dom.insert_before(n, t, before);
     }
     (t, units)
 }

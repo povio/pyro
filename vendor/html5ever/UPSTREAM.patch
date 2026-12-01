@@ -1,0 +1,586 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index 3a2b65c..e69bbc9 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -45,35 +45,6 @@ trace_tokenizer = []
+ name = "html5ever"
+ path = "src/lib.rs"
+ 
+-[[example]]
+-name = "arena"
+-path = "examples/arena.rs"
+-
+-[[example]]
+-name = "noop-tokenize"
+-path = "examples/noop-tokenize.rs"
+-
+-[[example]]
+-name = "noop-tree-builder"
+-path = "examples/noop-tree-builder.rs"
+-
+-[[example]]
+-name = "print-tree-actions"
+-path = "examples/print-tree-actions.rs"
+-
+-[[example]]
+-name = "tokenize"
+-path = "examples/tokenize.rs"
+-
+-[[test]]
+-name = "driver"
+-path = "tests/driver.rs"
+-
+-[[bench]]
+-name = "html5ever"
+-path = "benches/html5ever.rs"
+-harness = false
+-
+ [dependencies.log]
+ version = "0.4"
+ 
+@@ -82,9 +53,3 @@ version = "0.40"
+ 
+ [dependencies.memchr]
+ version = "2.8.0"
+-
+-[dev-dependencies.criterion]
+-version = "0.8"
+-
+-[dev-dependencies.typed-arena]
+-version = "2.0.2"
+diff --git a/src/lib.rs b/src/lib.rs
+index 207a390..def53eb 100644
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -26,6 +26,7 @@ pub(crate) mod encoding;
+ pub(crate) mod macros;
+ 
+ pub mod driver;
++pub mod pi;
+ pub mod serialize;
+ pub mod tokenizer;
+ pub mod tree_builder;
+diff --git b/src/pi.rs b/src/pi.rs
+new file mode 100644
+index 0000000..74a18ad
+--- /dev/null
++++ b/src/pi.rs
+@@ -0,0 +1,81 @@
++// pyro: processing instructions in HTML.
++
++//! Processing instructions in HTML (`<?target data>`), as browsers parse them (WPT
++//! html/syntax/parsing `processing-instructions.dat`; Chromium).
++//!
++//! The tokenizer reads `<?...>` as the bogus comment it was (its data starts with `?`) and marks
++//! the comment token's data with a leading [`MARK`] when it started with `<?`. The tree builder
++//! handles it as any comment, so it lands where a comment would; the tree sink's
++//! `create_comment` then asks [`parse`] whether it is a processing instruction and makes that
++//! node instead (or the comment, without the mark).
++
++/// What the data of a comment token that started with `<?` begins with.
++pub const MARK: char = '\0';
++
++fn is_space(c: char) -> bool {
++    matches!(c, '\t' | '\n' | '\x0c' | '\r' | ' ')
++}
++
++/// The end of the target `text` starts with (a name of ASCII letters, digits, `-` and `_` that
++/// starts with a letter or `_`, and not with "xml" in any case), if it has one.
++fn target_end(text: &str) -> Option<usize> {
++    let first = text.chars().next()?;
++    if !(first.is_ascii_alphabetic() || first == '_') {
++        return None;
++    }
++    let end = text.find(|c: char| !(c.is_ascii_alphanumeric() || c == '-' || c == '_')).unwrap_or(text.len());
++    // Bytes: the first three need not end on a char boundary ("x\u{3c3e}", a UTF-16 "<?x>").
++    if text.as_bytes().get(..3).is_some_and(|p| p.eq_ignore_ascii_case(b"xml")) {
++        return None;
++    }
++    Some(end)
++}
++
++/// The target and data of the processing instruction `comment` is (the data of a comment token
++/// without its [`MARK`]: `?` and what followed up to the `>`), or `None` when it stays a comment:
++/// the target is followed by white space (skipped) and the data, by a `?` that starts the data,
++/// or by nothing; one `?` at the end of the data is the instruction's own.
++pub fn parse(comment: &str) -> Option<(&str, &str)> {
++    let text = comment.strip_prefix('?')?;
++    let end = target_end(text)?;
++    let (target, rest) = text.split_at(end);
++    let data = match rest.chars().next() {
++        None => "",
++        Some(c) if is_space(c) => rest.trim_start_matches(is_space),
++        Some('?') => rest,
++        Some(_) => return None,
++    };
++    Some((target, data.strip_suffix('?').unwrap_or(data)))
++}
++
++/// Whether the input ended inside a processing instruction: `comment` (as for [`parse`]) is `?`
++/// alone or starts as an instruction does. Nothing is emitted for it then.
++pub(crate) fn unfinished(comment: &str) -> bool {
++    comment == "?" || parse(comment).is_some()
++}
++
++#[cfg(test)]
++mod tests {
++    use super::parse;
++
++    #[test]
++    fn targets_and_data() {
++        assert_eq!(parse("?something"), Some(("something", "")));
++        assert_eq!(parse("?something else is good"), Some(("something", "else is good")));
++        assert_eq!(parse("?good?"), Some(("good", "")));
++        assert_eq!(parse("?hey   there?"), Some(("hey", "there")));
++        assert_eq!(parse("?hey?there"), Some(("hey", "?there")));
++        assert_eq!(parse("?something ? "), Some(("something", "? ")));
++        assert_eq!(parse("?something ?\t   ??"), Some(("something", "?\t   ?")));
++        assert_eq!(parse("?t d "), Some(("t", "d ")));
++        assert_eq!(parse("?_-_ data"), Some(("_-_", "data")));
++        assert_eq!(parse("?A----"), Some(("A----", "")));
++    }
++
++    #[test]
++    fn comments() {
++        for text in ["?x\u{3c3e}<meta", "?xm\u{e9}", "?a$", "?xml", "?XML-stylesheet", "?1st-place", "?-prefix", "?data.v1", "?namespace:tag", "? ", "?", "?\u{665}-star", "?fire-\u{1f525}", "no mark"] {
++            assert_eq!(parse(text), None, "{text}");
++        }
++    }
++}
+diff --git a/src/tokenizer/mod.rs b/src/tokenizer/mod.rs
+index b388fe2..c0f8205 100644
+--- a/src/tokenizer/mod.rs
++++ b/src/tokenizer/mod.rs
+@@ -164,6 +164,10 @@ pub struct Tokenizer<Sink> {
+     /// Current comment.
+     current_comment: RefCell<StrTendril>,
+ 
++    /// pyro: the bogus comment being read started with `<?`: it is a processing instruction when
++    /// what follows is one (`crate::pi`), and is emitted marked for the tree sink.
++    comment_from_pi: Cell<bool>,
++
+     /// Current doctype token.
+     current_doctype: RefCell<Doctype>,
+ 
+@@ -210,6 +214,7 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+             current_attr_name: RefCell::new(StrTendril::new()),
+             current_attr_value: RefCell::new(StrTendril::new()),
+             current_comment: RefCell::new(StrTendril::new()),
++            comment_from_pi: Cell::new(false),
+             current_doctype: RefCell::new(Doctype::default()),
+             last_start_tag_name: RefCell::new(start_tag_name),
+             temp_buf: RefCell::new(StrTendril::new()),
+@@ -504,7 +509,15 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+     }
+ 
+     fn emit_current_comment(&self) {
+-        let comment = mem::take(&mut *self.current_comment.borrow_mut());
++        let mut comment = mem::take(&mut *self.current_comment.borrow_mut());
++        // pyro: a bogus comment that started with `<?` is marked for the tree sink
++        // (`crate::pi::MARK`, which no comment's data starts with: NUL is replaced in it).
++        if self.comment_from_pi.replace(false) {
++            let mut marked = StrTendril::new();
++            marked.push_char(crate::pi::MARK);
++            marked.push_tendril(&comment);
++            comment = marked;
++        }
+         self.process_token_and_continue(CommentToken(comment));
+     }
+ 
+@@ -941,6 +954,8 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+                         // Set the temporary buffer to the empty string.
+                         // Switch to the processing instruction open state.
+                         self.bad_char_error();
++                        // pyro: read as a bogus comment, and told apart when it ends (`crate::pi`).
++                        self.comment_from_pi.set(true);
+                         go!(self: clear_comment; reconsume BogusComment)
+                     },
+                     // ↪ Anything else
+@@ -2864,7 +2879,16 @@ impl<Sink: TokenSink> Tokenizer<Sink> {
+ 
+             states::BogusDoctype => go!(self: emit_doctype; to State::Data),
+ 
+-            states::BogusComment => go!(self: emit_comment; to State::Data),
++            states::BogusComment => {
++                // pyro: a processing instruction the input ends in is dropped (`<?target da`),
++                // where a bogus comment is emitted.
++                if self.comment_from_pi.get() && crate::pi::unfinished(&self.current_comment.borrow()) {
++                    self.comment_from_pi.set(false);
++                    go!(self: clear_comment; to State::Data)
++                } else {
++                    go!(self: emit_comment; to State::Data)
++                }
++            },
+ 
+             states::MarkupDeclarationOpen => {
+                 self.bad_char_error();
+diff --git a/src/tree_builder/data.rs b/src/tree_builder/data.rs
+index f18e40e..3062c6c 100644
+--- a/src/tree_builder/data.rs
++++ b/src/tree_builder/data.rs
+@@ -158,8 +158,10 @@ pub(crate) fn doctype_error_and_quirks(
+         (Some(p), _) if contains_pfx(QUIRKY_PUBLIC_PREFIXES, p) => Quirks,
+         (Some(p), _) if contains_pfx(LIMITED_QUIRKY_PUBLIC_PREFIXES, p) => LimitedQuirks,
+ 
++        // pyro: an empty system identifier counts as a missing one (whatwg/html#12023, as
++        // Chromium): quirks, not limited quirks.
+         (Some(p), s) if contains_pfx(HTML4_PUBLIC_PREFIXES, p) => match s {
+-            None => Quirks,
++            None | Some("") => Quirks,
+             Some(_) => LimitedQuirks,
+         },
+ 
+diff --git a/src/tree_builder/mod.rs b/src/tree_builder/mod.rs
+index 803a398..04422d1 100644
+--- a/src/tree_builder/mod.rs
++++ b/src/tree_builder/mod.rs
+@@ -88,6 +88,13 @@ pub struct TreeBuilder<Handle, Sink> {
+     /// Consumer of tree modifications.
+     pub sink: Sink,
+ 
++    /// Whether a reconstructed formatting element or furthest block is
++    /// removed by the parser sanitizer. Ordinary parsers leave this unset.
++    pub removed_formatting_element: Option<fn(&Sink, &Handle) -> bool>,
++    /// An explicit template end tag finalizes a content patch before its
++    /// template is popped. EOF unwinding does not perform these steps.
++    pub close_patch: Option<fn(&Sink, &Handle)>,
++
+     /// Insertion mode.
+     mode: Cell<InsertionMode>,
+ 
+@@ -152,6 +159,8 @@ where
+     pub fn new(sink: Sink, opts: TreeBuilderOpts) -> TreeBuilder<Handle, Sink> {
+         let doc_handle = sink.get_document();
+         TreeBuilder {
++            removed_formatting_element: None,
++            close_patch: None,
+             opts,
+             sink,
+             mode: Cell::new(InsertionMode::Initial),
+@@ -192,6 +201,8 @@ where
+         };
+ 
+         let tb = TreeBuilder {
++            removed_formatting_element: None,
++            close_patch: None,
+             opts,
+             sink,
+             mode: Cell::new(InsertionMode::Initial),
+@@ -544,8 +555,10 @@ where
+     }
+ 
+     fn end(&self) {
+-        for elem in self.open_elems.borrow_mut().drain(..).rev() {
++        let popped: Vec<Handle> = self.open_elems.borrow_mut().drain(..).rev().collect();
++        for elem in popped {
+             self.sink.pop(&elem);
++            self.popped_off_stack(&elem);
+         }
+     }
+ 
+@@ -778,7 +791,7 @@ where
+ 
+             let Some((furthest_block_index, furthest_block)) = maybe_furthest_block else {
+                 // 10.
+-                self.open_elems.borrow_mut().truncate(fmt_elem_stack_index);
++                self.truncate_open_elems(fmt_elem_stack_index);
+                 self.active_formatting.borrow_mut().remove(fmt_elem_index);
+                 return;
+             };
+@@ -792,7 +805,9 @@ where
+             // 13.
+             let mut node;
+             let mut node_index = furthest_block_index;
+-            let mut last_node = furthest_block.clone();
++            let removed = |node: &Handle| self.removed_formatting_element.is_some_and(|f| f(&self.sink, node));
++            let mut last_node = (!removed(&furthest_block)).then(|| furthest_block.clone());
++            let mut bookmark_moved = false;
+ 
+             // 13.1.
+             let mut inner_counter = 0;
+@@ -845,23 +860,31 @@ where
+                 node = new_element;
+ 
+                 // 13.8.
+-                if self.sink.same_node(&last_node, &furthest_block) {
++                if !bookmark_moved {
++                    bookmark_moved = true;
+                     bookmark = Bookmark::InsertAfter(node.clone());
+                 }
+ 
+                 // 13.9.
+-                self.sink.remove_from_parent(&last_node);
+-                self.sink.append(&node, AppendNode(last_node.clone()));
++                let keep = !removed(&node);
++                if let Some(last) = last_node {
++                    self.sink.remove_from_parent(&last);
++                    if keep {
++                        self.sink.append(&node, AppendNode(last));
++                    }
++                }
+ 
+                 // 13.10.
+-                last_node = node.clone();
++                last_node = keep.then(|| node.clone());
+ 
+                 // 13.11.
+             }
+ 
+             // 14.
+-            self.sink.remove_from_parent(&last_node);
+-            self.insert_appropriately(AppendNode(last_node.clone()), Some(common_ancestor));
++            if let Some(last_node) = last_node {
++                self.sink.remove_from_parent(&last_node);
++                self.insert_appropriately(AppendNode(last_node), Some(common_ancestor));
++            }
+ 
+             // 15.
+             // FIXME: Is there a way to avoid cloning the attributes twice here (once on their own,
+@@ -932,9 +955,34 @@ where
+             .expect("no current element");
+ 
+         self.sink.pop(&elem);
++        self.popped_off_stack(&elem);
+         elem
+     }
+ 
++    /// The HTML element popped off the stack of open elements steps: an
++    /// `<option>` runs "maybe clone an option into selectedcontent". Every
++    /// way the tree builder takes elements off the stack reports here, so the
++    /// steps run for implicitly closed options and at EOF too
++    /// (servo/html5ever#712).
++    fn popped_off_stack(&self, elem: &Handle) {
++        if self.html_elem_named(elem, local_name!("option")) {
++            self.sink.maybe_clone_an_option_into_selectedcontent(elem);
++        }
++    }
++
++    /// Takes every element above `len` off the stack of open elements, the
++    /// current node first.
++    fn truncate_open_elems(&self, len: usize) {
++        let popped: Vec<Handle> = {
++            let mut open_elems = self.open_elems.borrow_mut();
++            let len = len.min(open_elems.len());
++            open_elems.drain(len..).rev().collect()
++        };
++        for elem in &popped {
++            self.popped_off_stack(elem);
++        }
++    }
++
+     fn remove_from_stack(&self, elem: &Handle) {
+         let position = self
+             .open_elems
+@@ -944,6 +992,7 @@ where
+         if let Some(position) = position {
+             self.open_elems.borrow_mut().remove(position);
+             self.sink.pop(elem);
++            self.popped_off_stack(elem);
+         }
+     }
+ 
+@@ -1112,6 +1161,13 @@ where
+         *elem_name.ns() == ns!(html) && *elem_name.local_name() == name
+     }
+ 
++    // HTML "parsing template contents": the template insertion mode stack
++    // has an entry for each open template and, in a fragment parser, for
++    // a template context element even though it is not on the open stack.
++    fn parsing_template_contents(&self) -> bool {
++        !self.template_modes.borrow().is_empty()
++    }
++
+     fn in_html_elem_named(&self, name: LocalName) -> bool {
+         self.open_elems
+             .borrow()
+@@ -1167,7 +1223,10 @@ where
+         TagSet: Fn(ExpandedName) -> bool,
+     {
+         while !self.current_node_in(&tag_set) {
+-            self.open_elems.borrow_mut().pop();
++            let popped = self.open_elems.borrow_mut().pop();
++            if let Some(elem) = popped {
++                self.popped_off_stack(&elem);
++            }
+         }
+     }
+ 
+@@ -1180,9 +1239,11 @@ where
+         let mut n = 0;
+         loop {
+             n += 1;
+-            match self.open_elems.borrow_mut().pop() {
++            let popped = self.open_elems.borrow_mut().pop();
++            match popped {
+                 None => break,
+                 Some(elem) => {
++                    self.popped_off_stack(&elem);
+                     if pred(self.sink.elem_name(&elem).expanded()) {
+                         break;
+                     }
+@@ -1385,7 +1446,8 @@ where
+         let qname = QualName::new(None, ns, name);
+         let form_is_associatable = form_associatable(qname.expanded())
+             && self.form_elem.borrow().is_some()
+-            && !self.in_html_elem_named(local_name!("template"))
++            && !self.is_fragment()
++            && !self.parsing_template_contents()
+             && !(listed(qname.expanded())
+                 && attrs
+                     .iter()
+@@ -1581,7 +1643,7 @@ where
+             // mis-nested tags
+             self.unexpected(&tag);
+         }
+-        self.open_elems.borrow_mut().truncate(match_idx);
++        self.truncate_open_elems(match_idx);
+     }
+ 
+     fn handle_misnested_a_tags(&self, tag: &Tag) {
+@@ -1850,7 +1912,18 @@ where
+         }
+         self.adjust_foreign_attributes(&mut tag);
+         if tag.self_closing {
+-            // FIXME(#118): <script /> in SVG
++            // pyro: `<script/>` in SVG acknowledges the flag and acts as its end tag: the element
++            // is pushed, popped and processed (the parser yields it like an HTML script).
++            if current_ns == ns!(svg) && tag.name == local_name!("script") {
++                self.insert_element(
++                    PushFlag::Push,
++                    current_ns,
++                    tag.name,
++                    tag.attrs,
++                    tag.had_duplicate_attributes,
++                );
++                return ProcessResult::Script(self.pop());
++            }
+             self.insert_element(
+                 PushFlag::NoPush,
+                 current_ns,
+diff --git a/src/tree_builder/rules.rs b/src/tree_builder/rules.rs
+index ed5291c..2fbe4a7 100644
+--- a/src/tree_builder/rules.rs
++++ b/src/tree_builder/rules.rs
+@@ -299,6 +299,11 @@ where
+                             self.unexpected(&tag);
+                         } else {
+                             self.generate_implied_end_tags(thorough_implied_end);
++                            if let Some(close) = self.close_patch {
++                                let template = self.open_elems.borrow().iter().rev()
++                                    .find(|n| self.html_elem_named(n, local_name!("template"))).cloned();
++                                if let Some(template) = template { close(&self.sink, &template); }
++                            }
+                             self.expect_to_close(local_name!("template"));
+                             self.clear_active_formatting_to_marker();
+                             self.template_modes.borrow_mut().pop();
+@@ -468,7 +473,7 @@ where
+ 
+                     // FIXME: can we get here in the fragment case?
+                     // What to do with the first element then?
+-                    self.open_elems.borrow_mut().truncate(1);
++                    self.truncate_open_elems(1);
+                     self.insert_element_for(tag);
+                     self.mode.set(InsertionMode::InFrameset);
+                     ProcessResult::Done
+@@ -542,13 +547,13 @@ where
+ 
+                 Token::Tag(tag @ tag!(<form>)) => {
+                     if self.form_elem.borrow().is_some()
+-                        && !self.in_html_elem_named(local_name!("template"))
++                        && !self.parsing_template_contents()
+                     {
+                         self.sink.parse_error(Borrowed("nested forms"));
+                     } else {
+                         self.close_p_element_in_button_scope();
+                         let elem = self.insert_element_for(tag);
+-                        if !self.in_html_elem_named(local_name!("template")) {
++                        if !self.parsing_template_contents() {
+                             *self.form_elem.borrow_mut() = Some(elem);
+                         }
+                     }
+@@ -630,7 +635,7 @@ where
+                 },
+ 
+                 Token::Tag(tag!(</form>)) => {
+-                    if !self.in_html_elem_named(local_name!("template")) {
++                    if !self.parsing_template_contents() {
+                         let Some(node) = self.form_elem.take() else {
+                             self.sink
+                                 .parse_error(Borrowed("Null form element pointer on </form>"));
+@@ -663,33 +668,6 @@ where
+                     }
+                     ProcessResult::Done
+                 },
+-                // FIXME: This branch does not exist like this in the specification, because it should run for
+-                // implicitly closed option tags too. See https://github.com/servo/html5ever/issues/712.
+-                Token::Tag(tag @ tag!(</option>)) => {
+-                    let option_in_stack = self
+-                        .open_elems
+-                        .borrow()
+-                        .iter()
+-                        .find(|elem| self.html_elem_named(elem, local_name!("option")))
+-                        .cloned();
+-
+-                    self.process_end_tag_in_body(tag);
+-
+-                    if let Some(option) = option_in_stack {
+-                        if !self
+-                            .open_elems
+-                            .borrow()
+-                            .iter()
+-                            .any(|elem| self.sink.same_node(elem, &option))
+-                        {
+-                            self.sink
+-                                .maybe_clone_an_option_into_selectedcontent(&option);
+-                        }
+-                    }
+-
+-                    ProcessResult::Done
+-                },
+-
+                 Token::Tag(tag!(</p>)) => {
+                     if !self.in_scope_named(button_scope, local_name!("p")) {
+                         self.sink.parse_error(Borrowed("No <p> tag to close"));
+@@ -1116,10 +1094,12 @@ where
+ 
+                 Token::Tag(tag @ tag!(<form>)) => {
+                     self.unexpected(&tag);
+-                    if !self.in_html_elem_named(local_name!("template"))
+-                        && self.form_elem.borrow().is_none()
+-                    {
+-                        *self.form_elem.borrow_mut() = Some(self.insert_and_pop_element_for(tag));
++                    let in_template = self.parsing_template_contents();
++                    if in_template || self.form_elem.borrow().is_none() {
++                        let form = self.insert_and_pop_element_for(tag);
++                        if !in_template {
++                            *self.form_elem.borrow_mut() = Some(form);
++                        }
+                     }
+                     ProcessResult::Done
+                 },
+@@ -1648,7 +1628,15 @@ where
+ 
+             Token::Tag(tag @ tag!(<>)) => self.foreign_start_tag(tag),
+ 
+-            // FIXME(#118): </script> in SVG
++            // pyro: "An end tag whose name is script, if the current node is an SVG script
++            // element": pop it and process it (the parser yields it like an HTML script).
++            Token::Tag(tag @ tag!(</>))
++                if tag.name == local_name!("script")
++                    && self.current_node_in(|n| n == expanded_name!(svg "script")) =>
++            {
++                ProcessResult::Script(self.pop())
++            },
++
+             Token::Tag(tag @ tag!(</>)) => {
+                 let mut first = true;
+                 let mut stack_idx = self.open_elems.borrow().len() - 1;
+@@ -1671,7 +1659,7 @@ where
+                     }
+ 
+                     if eq {
+-                        self.open_elems.borrow_mut().truncate(stack_idx);
++                        self.truncate_open_elems(stack_idx);
+                         return ProcessResult::Done;
+                     }
+ 

@@ -70,7 +70,7 @@ use pyro_runtime::LoopHandle;
 use rustc_hash::FxHashMap;
 
 use crate::navigator_extras::{quote, ContextServices};
-use crate::page::PageDom;
+use crate::page::{FrameContainer, PageDom};
 use crate::service_worker_scope::{FetchJob, ServiceStart};
 use crate::structured_clone::WireMessage;
 use crate::window::WindowHost;
@@ -137,6 +137,15 @@ pub(crate) enum SwUp {
         client: String,
         message: WireMessage,
         /// Counted against the worker's budget until delivered or dropped.
+        queued: crate::service_worker_scope::Queued,
+    },
+    /// `postMessage` of a `ServiceWorker` object in the worker's own `registration`: to another
+    /// version of that registration.
+    PostToVersion {
+        target: u64,
+        message: WireMessage,
+        /// The sender's origin key (the event's origin).
+        origin_key: String,
         queued: crate::service_worker_scope::Queued,
     },
 }
@@ -483,7 +492,15 @@ pub(crate) struct Registration {
     /// header. They belong to the registration, not to a version.
     preload_enabled: Cell<bool>,
     preload_header: RefCell<String>,
+    /// When the last update job a WORKER started began (`QueryKind::Update`): another one inside
+    /// [`WORKER_UPDATE_COOLDOWN`] fetches nothing. A script that changes on every fetch and calls
+    /// `update()` from `activate` would otherwise install a new version as fast as the network
+    /// answers (Chrome limits it too: 4 fetches in 4 s where this made 398).
+    last_worker_update: Cell<Option<std::time::Instant>>,
 }
+
+/// The least time between two update jobs the workers of one registration start.
+const WORKER_UPDATE_COOLDOWN: std::time::Duration = std::time::Duration::from_secs(1);
 
 pub(crate) struct Version {
     id: u64,
@@ -538,10 +555,10 @@ impl Version {
         }
     }
 
+    /// The worker's realm learns the state with the registration's next snapshot
+    /// ([`Registration::notify_versions`]), which every caller sends right after.
     fn set_state(&self, state: State) {
         self.state.set(state);
-        let name = state.name();
-        self.run(move |s, _| crate::service_worker_scope::set_state(s, name));
     }
 
     fn json(&self) -> String {
@@ -643,7 +660,19 @@ impl Registration {
         self.notify_clients(false);
     }
 
+    /// Each running version's own `self.registration` (installing/waiting/active, and `updatefound`
+    /// when a new worker starts installing): the same snapshot the client pages get.
+    fn notify_versions(&self, update_found: bool) {
+        let json = self.json(false);
+        for slot in [&self.installing, &self.waiting, &self.active] {
+            let Some(version) = slot.borrow().clone() else { continue };
+            let json = json.clone();
+            version.run(move |s, _| crate::service_worker_scope::registration_state(s, &json, update_found));
+        }
+    }
+
     fn notify_clients(self: &Rc<Self>, update_found: bool) {
+        self.notify_versions(update_found);
         let Some(context) = self.context.upgrade() else { return };
         for client in context.service_workers.live_clients() {
             let Some(page) = client.page.upgrade() else { continue };
@@ -746,7 +775,17 @@ fn client_made(page: &Rc<PageDom>, reserved: Option<String>, created: Option<&py
         Some(url) => url.clone(),
         None => page.document_url_parsed()?,
     };
-    let origin = tuple_origin(&url)?;
+    // An about:srcdoc document has its creator's origin, and (HTML "initialize the Document's service
+    // worker client") its creator's active worker: its client is the parent's with the URL it has.
+    let mut inherited = None;
+    let origin = if is_srcdoc(&url) {
+        let FrameContainer::Frame(parent, _) = page.container() else { return None };
+        let creator = client_made(&parent, None, None)?;
+        inherited = creator.controller.borrow().clone().filter(|v| v.state.get() != State::Redundant);
+        creator.origin.clone()
+    } else {
+        tuple_origin(&url)?
+    };
     let client = Rc::new(ClientInner {
         id: reserved.unwrap_or_else(random_id),
         page: Rc::downgrade(page),
@@ -758,11 +797,42 @@ fn client_made(page: &Rc<PageDom>, reserved: Option<String>, created: Option<&py
         controller: RefCell::new(None),
     });
     *page.sw_client.borrow_mut() = Some(client.clone());
-    let context = page.context_services();
-    let mut clients = context.service_workers.clients.borrow_mut();
-    clients.retain(|c| c.strong_count() > 0);
-    clients.push(Rc::downgrade(&client));
+    {
+        let context = page.context_services();
+        let mut clients = context.service_workers.clients.borrow_mut();
+        clients.retain(|c| c.strong_count() > 0);
+        clients.push(Rc::downgrade(&client));
+    }
+    if inherited.is_some() {
+        set_controller(&client, inherited);
+    }
     Some(client)
+}
+
+fn is_srcdoc(url: &pyro_net::Url) -> bool {
+    url.scheme() == "about" && url.path() == "srcdoc"
+}
+
+/// The URL whose scheme and trustworthiness decide whether the document has a service worker
+/// container: its own, an about:srcdoc document's being its creator's.
+fn effective_url(page: &PageDom) -> Option<pyro_net::Url> {
+    let url = page.document_url_parsed()?;
+    if !is_srcdoc(&url) {
+        return Some(url);
+    }
+    match page.container() {
+        FrameContainer::Frame(parent, _) => effective_url(&parent),
+        _ => None,
+    }
+}
+
+/// A document whose frame is known (its hooks were just set): an about:srcdoc one becomes its
+/// creator's client at once, controlled by the creator's worker, so its first request already goes
+/// through it. One scheme test for any other document.
+pub(crate) fn frame_hooked(page: &Rc<PageDom>) {
+    if page.document_url_parsed().is_some_and(|url| is_srcdoc(&url)) {
+        let _ = client_of(page);
+    }
 }
 
 fn set_controller(client: &ClientInner, version: Option<Rc<Version>>) {
@@ -890,11 +960,30 @@ impl LoadRoute {
     pub fn dispatch(self, net: &NetClient, id: RequestId, request: Request, sink: ResponseSink) {
         // Resource and Navigation Timing: the response's `workerStart` is when the worker was asked.
         let worker_start = std::time::Instant::now();
+        // The origin the Timing-Allow-Origin check is made for, for a frame navigation only (as `pyro-net`'s own
+        // hops: an iframe's is its parent's, i.e. the referrer's).
+        let frame_timing_origin = (request.destination == pyro_net::Destination::Iframe).then(|| {
+            request.timing_origin.clone().unwrap_or_else(|| {
+                request.referrer.as_ref().map_or_else(|| "null".into(), |r| r.origin().ascii_serialization())
+            })
+        });
         let sink: ResponseSink = {
             let mut inner = sink;
             Box::new(move |event| match event {
                 ResponseEvent::Response(mut head) => {
                     head.timing.worker_start = Some(worker_start);
+                    // SECURITY (cross-origin timing): the iframe's entry is the parent's, and a navigation response
+                    // that a worker of another origin handled never went through the network client's TAO check
+                    // for the parent, so `workerStart` (that worker's activity) would reach a cross-origin parent
+                    // without `Timing-Allow-Origin` (Resource Timing hides it, as Chrome). Only ever hides: a
+                    // response the network client already checked keeps its result, and subresources are
+                    // untouched (their worker is the page's own).
+                    if let Some(origin) = &frame_timing_origin {
+                        if !head.timing.timing_allow_checked && !pyro_net::timing_allowed(&head.url, &head.headers, origin) {
+                            head.timing.timing_allow_failed = true;
+                            head.timing.worker_start = None;
+                        }
+                    }
                     inner(ResponseEvent::Response(head));
                 }
                 other => inner(other),
@@ -1082,6 +1171,9 @@ pub(crate) fn deliver(version: u64, up: SwUp) {
             version.run(move |s, _| crate::service_worker_scope::reply(s, id, result));
         }
         SwUp::PostToClient { client, message, queued } => post_to_client(&version, &client, message, queued),
+        SwUp::PostToVersion { target, message, origin_key, queued } => {
+            post_to_version(&version, target, message, &origin_key, queued)
+        }
         SwUp::CancelFetch(key) => version.run(move |s, _| crate::service_worker_scope::fetch_cancelled(s, key)),
         SwUp::PreloadDone(key) => version.run(move |s, _| crate::service_worker_scope::preload_ready(s, key)),
     }
@@ -1108,6 +1200,10 @@ fn client_json(client: &ClientInner) -> String {
 
 fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, String)> {
     let Some(registration) = version.registration.upgrade() else {
+        // An unregistered registration nobody else holds (a worker's own update(): Chrome's TypeError).
+        if matches!(kind, QueryKind::Update) {
+            return reply_error("TypeError", "Failed to update a ServiceWorker: The registration is gone.");
+        }
         return reply_error("InvalidStateError", "The service worker is gone.");
     };
     let Some(context) = registration.context.upgrade() else {
@@ -1231,8 +1327,33 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
             })
             .unwrap_or_else(|| "null".to_owned())),
         QueryKind::Unregister => Ok(unregister(&registration).to_string()),
-        // A worker's own update() changes nothing: its script is what it runs.
-        QueryKind::Update => Ok(String::new()),
+        // The Update algorithm for the registration, started by one of its workers. Ignored while a
+        // job is under way (the registering job's own script evaluation, an earlier update). The job
+        // fetches on the network of the document that registered the worker, which a worker has no
+        // other way to reach; with that document gone nothing is fetched. The promise settles when
+        // this answer arrives, not when the job ends (Chrome settles it after the job, and rejects
+        // with a TypeError when the script fails): the worker has no settle path for a job that
+        // outlives the query. A call inside the cooldown fetches nothing and resolves.
+        QueryKind::Update => {
+            // The registration was unregistered: Chrome rejects with a TypeError and fetches nothing.
+            if registration.uninstalling.get() {
+                return reply_error("TypeError", "Failed to update a ServiceWorker: The registration is uninstalling.");
+            }
+            // Update step 5: the installing worker itself may not.
+            if version.state.get() == State::Installing {
+                return reply_error("InvalidStateError", "Failed to update a ServiceWorker: The installing worker cannot update.");
+            }
+            let cooled = registration.last_worker_update.get().is_none_or(|t| t.elapsed() >= WORKER_UPDATE_COOLDOWN);
+            if !registration.updating.get() && cooled {
+                let page = version.owner.upgrade().filter(|p| !p.is_disposed());
+                let newest = registration.newest().and_then(|v| pyro_net::Url::parse(&v.script_url).ok());
+                if let (Some(page), Some(url)) = (page, newest) {
+                    registration.last_worker_update.set(Some(std::time::Instant::now()));
+                    update(&page, &registration, url, Settle { page: Weak::new(), id: 0, realm: None });
+                }
+            }
+            Ok(String::new())
+        }
         QueryKind::Preload { op, value } => preload_op(&registration, &op, &value),
     }
 }
@@ -1295,6 +1416,32 @@ fn post_to_client(
             Ok(object) => call(s, glue, "message", &[s.string(&json), object.value()]),
             Err(error) => s.report_exception(&error),
         }
+    });
+}
+
+/// A worker's `registration.waiting.postMessage(...)`: delivered to that version's realm as an
+/// `ExtendableMessageEvent` whose `source` is the sender's `ServiceWorker`. Only a version of the
+/// sender's own registration is reachable (its `registration` object lists no other), and a
+/// redundant one is gone.
+fn post_to_version(
+    from: &Rc<Version>,
+    target: u64,
+    message: WireMessage,
+    origin_key: &str,
+    queued: crate::service_worker_scope::Queued,
+) {
+    let Some(target) = VERSIONS.with(|v| v.borrow().get(&target).and_then(Weak::upgrade)) else { return };
+    let same = match (from.registration.upgrade(), target.registration.upgrade()) {
+        (Some(a), Some(b)) => Rc::ptr_eq(&a, &b),
+        _ => false,
+    };
+    if !same || target.state.get() == State::Redundant {
+        return;
+    }
+    let (source, origin_key) = (format!("{{\"worker\":{}}}", from.json()), origin_key.to_owned());
+    target.run(move |s, _page| {
+        drop(queued);
+        crate::service_worker_scope::message(s, &message, Some(&source), &origin_key);
     });
 }
 
@@ -1460,8 +1607,9 @@ struct Settle {
     page: Weak<PageDom>,
     id: u64,
     /// The realm whose module made the promise: an isolated world's calls
-    /// settle there, not in the main world.
-    realm: WeakRealm,
+    /// settle there, not in the main world. None: nobody waits for the answer (a worker's own
+    /// `update()`, which its realm answers at once).
+    realm: Option<WeakRealm>,
 }
 
 impl Settle {
@@ -1472,7 +1620,7 @@ impl Settle {
         let weak = Rc::downgrade(&page);
         page.post_task(Box::new(move || {
             let Some(page) = weak.upgrade().filter(|p| !p.is_disposed()) else { return };
-            let Some(realm) = realm.upgrade() else { return };
+            let Some(realm) = realm.and_then(|realm| realm.upgrade()) else { return };
             let Ok(s) = realm.scope() else { return };
             let Some(glue) = existing(&s, &page).ok().flatten() else { return };
             settle(&s, glue, id, result);
@@ -1619,7 +1767,7 @@ fn register(
             format!("{prefix}: Service workers cannot start in a prepared template."),
         ));
     }
-    let settle = Settle { page: Rc::downgrade(page), id, realm: s.realm().downgrade() };
+    let settle = Settle { page: Rc::downgrade(page), id, realm: Some(s.realm().downgrade()) };
     let context = page.context_services();
     let registry = &context.service_workers;
     let scope = scope_url.to_string();
@@ -1672,6 +1820,7 @@ fn register(
                 evaluating: RefCell::new(None),
                 preload_enabled: Cell::new(false),
                 preload_header: RefCell::new("true".to_owned()),
+                last_worker_update: Cell::new(None),
             });
             registry.registrations.borrow_mut().push(registration.clone());
             registration
@@ -1975,6 +2124,7 @@ fn start_version(
         update_via_cache: registration.update_via_cache.clone(),
         csp_enforce: csp.0,
         csp_report_only: csp.1,
+        registration_state: registration.json(false),
     };
     let start = WorkerStart::for_service(
         id,
@@ -2177,7 +2327,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
             }
             url.to_string()
         };
-        let settle = Settle { page: Rc::downgrade(&page), id, realm: s.realm().downgrade() };
+        let settle = Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) };
         match page.context_services().service_workers.matching(&url, client.partition.as_deref(), client.site) {
             Some(registration) => settle.registration(&registration),
             None => settle.done(Ok("{\"reg\":null}".into())),
@@ -2203,7 +2353,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
             out.push_str(&registration.json(mine.as_ref().is_some_and(|m| Rc::ptr_eq(m, registration))));
         }
         out.push_str("]}");
-        Settle { page: Rc::downgrade(&page), id, realm: s.realm().downgrade() }.done(Ok(out));
+        Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) }.done(Ok(out));
         Ok(s.undefined())
     })?;
     native.set_atom("getRegistrations", f.value())?;
@@ -2213,7 +2363,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         let id = a.get(0).to_number()? as u64;
         let registration = same_origin_registration(&page, a.get(1).to_number()? as u64);
         let done = registration.is_some_and(|r| unregister(&r));
-        Settle { page: Rc::downgrade(&page), id, realm: s.realm().downgrade() }.done(Ok(format!("{{\"value\":{done}}}")));
+        Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) }.done(Ok(format!("{{\"value\":{done}}}")));
         Ok(s.undefined())
     })?;
     native.set_atom("unregister", f.value())?;
@@ -2221,7 +2371,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         let page = crate::target::page_of(s)?;
         not_fully_active(&page, "update a ServiceWorkerRegistration")?;
         let id = a.get(0).to_number()? as u64;
-        let settle = Settle { page: Rc::downgrade(&page), id, realm: s.realm().downgrade() };
+        let settle = Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) };
         let registration = same_origin_registration(&page, a.get(1).to_number()? as u64);
         let Some(registration) = registration.filter(|r| !r.uninstalling.get()) else {
             settle.done(reply_error(
@@ -2243,7 +2393,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
     let f = s.function("preload", |s, _, a| {
         let page = crate::target::page_of(s)?;
         let id = a.get(0).to_number()? as u64;
-        let settle = Settle { page: Rc::downgrade(&page), id, realm: s.realm().downgrade() };
+        let settle = Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) };
         let op = a.get(2).to_string()?;
         let value = if a.get(3).is_undefined() { String::new() } else { a.get(3).to_string()? };
         let registration = same_origin_registration(&page, a.get(1).to_number()? as u64).filter(|r| !r.uninstalling.get());
@@ -2319,9 +2469,9 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
 /// `navigator.serviceWorker`: the realm's container in a secure context,
 /// undefined elsewhere (as the interface is `[SecureContext]`).
 pub(crate) fn container<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
-    let secure = page.document_url_parsed().is_some_and(|u| pyro_net::is_potentially_trustworthy_url(&u));
-    if !secure
-        || !matches!(page.document_url_parsed().map(|u| u.scheme().to_owned()).as_deref(), Some("http" | "https"))
+    let url = effective_url(page);
+    if !url.as_ref().is_some_and(pyro_net::is_potentially_trustworthy_url)
+        || !matches!(url.as_ref().map(|u| u.scheme()), Some("http" | "https"))
     {
         return Ok(s.undefined());
     }

@@ -496,6 +496,23 @@ impl BaseDocument {
         Some(self.physical_unrounded_layout(*child_id).size.height + if border_box { inset } else { 0.0 })
     }
 
+    /// The style of the `position-try-fallbacks` option the latest layout chose for `node` (`None`: the
+    /// box's own declarations are in use).
+    /// pyro: the option the latest layout chose, also before a frame commits it (Chrome's getComputedStyle
+    /// flushes layout and reports the fallback it used).
+    fn rendered_position_try_style(&self, node_id: NodeId, node: &crate::Node, styles: &ComputedValues) -> Option<ServoArc<ComputedValues>> {
+        let rendered = if self.anchor_pending_options.contains(&node_id) {
+            self.anchor_last_option.get(&node_id).map(|(index, _)| *index)
+        } else {
+            self.anchor_rendered_options.get(&node_id).copied()
+        };
+        let index = rendered?;
+        let list = &styles.get_position().position_try_fallbacks;
+        let item = list.value.0.get(index)?;
+        let guard = self.guard.read();
+        self.stylist.resolve_position_try(styles, &style::shared_lock::StylesheetGuards::same(&guard), list.scope, node, item)
+    }
+
     fn resolved_style_value_with_style(
         &self,
         node_id: NodeId,
@@ -525,6 +542,18 @@ impl BaseDocument {
         };
 
         let styles = sampled_style.unwrap_or(styles);
+        // pyro: the sizing properties of an out-of-flow box with a rendered `position-try-fallbacks` option are
+        // the option's: `flip-start` swaps `width`/`height` and the `min-*`/`max-*` pairs, and an `@position-try`
+        // rule may set them (css-anchor-position-1 § try-tactic; WPT try-tactic-base, try-tactic-sizing).
+        let option_style = if matches!(property_name, "min-width" | "min-height" | "max-width" | "max-height")
+            && !styles.get_position().position_try_fallbacks.value.0.is_empty()
+            && node.is_out_of_flow()
+        {
+            self.rendered_position_try_style(node_id, node, styles)
+        } else {
+            None
+        };
+        let styles = option_style.as_deref().unwrap_or(styles);
         let display = styles.clone_display();
         // Non-atomic inline elements are laid out as style spans within their
         // inline root's text layout rather than as boxes of their own, so their
@@ -829,19 +858,7 @@ impl BaseDocument {
                             // The rendered `position-try-fallbacks` option replaces the box's own
                             // declarations (css-anchor-position-1 § 5: getComputedStyle reports the
                             // fallback style in use).
-                            // pyro: the option the latest layout chose, also before a frame commits it (Chrome's
-                            // getComputedStyle flushes layout and reports the fallback it used).
-                            let rendered = if self.anchor_pending_options.contains(&node_id) {
-                                self.anchor_last_option.get(&node_id).map(|(index, _)| *index)
-                            } else {
-                                self.anchor_rendered_options.get(&node_id).copied()
-                            };
-                            let try_style = rendered.and_then(|index| {
-                                let list = &styles.get_position().position_try_fallbacks;
-                                let item = list.value.0.get(index)?;
-                                let guard = self.guard.read();
-                                self.stylist.resolve_position_try(styles, &style::shared_lock::StylesheetGuards::same(&guard), list.scope, node, item)
-                            });
+                            let try_style = self.rendered_position_try_style(node_id, node, styles);
                             let pos_styles = try_style.as_deref().unwrap_or(styles).get_position();
                             let (inset, basis) = match property_name {
                                 "top" => (&pos_styles.top, cb_height),

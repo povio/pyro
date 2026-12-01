@@ -128,6 +128,20 @@ impl Node {
         super::svg_css::svg_source(self)
     }
 
+    /// pyro: [`Self::svg_source`] for an element a `<use>` of another `<svg>` references, written
+    /// as a descendant (`svg_css::svg_fragment_source`).
+    #[cfg(feature = "svg")]
+    pub(crate) fn svg_fragment_source(&self) -> String {
+        super::svg_css::svg_fragment_source(self)
+    }
+
+    /// pyro (SECURITY): [`Self::svg_source_for_viewport`] with no `filter` below the root
+    /// (`svg_css::svg_source_without_filters`).
+    #[cfg(feature = "svg")]
+    pub(crate) fn svg_source_without_filters(&self, viewport: Option<(f64, f64)>) -> (String, bool) {
+        super::svg_css::svg_source_without_filters(self, viewport)
+    }
+
     /// pyro: [`Self::svg_source`] with the root's viewport `viewport` (its laid-out content box size), and
     /// whether the source depends on that size (`svg_css::svg_source_for_viewport`).
     #[cfg(feature = "svg")]

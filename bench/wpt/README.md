@@ -822,7 +822,7 @@ job instead (a few wptserve and testdriver pages on lp-m1).
   and pause sources; element origins become the element's center.
 - Elements in frames: the frame's content-box offset in the page is added.
 
-`set_permission` sends `Browser.setPermission` for the document's origin on the page's session (its browser context).
+`set_permission` sends `Browser.setPermission` for the document's origin on the page's session (its browser context); a frame that called `set_test_context(window.top)` sets it for the top-level document's origin, as WebDriver's command runs in the top-level context.
 `get_computed_role` and `get_computed_label` read the element's node from Playwright's accessibility engine
 (`locator.ariaSnapshot()`: role and name of its first line; nothing in the tree gives `""`), finding the element by a
 `data-pyro-testdriver` attribute held for the call only (pyro's CDP has no Accessibility domain). Presses of the same

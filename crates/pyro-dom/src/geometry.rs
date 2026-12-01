@@ -247,7 +247,17 @@ impl LayoutBodyKey {
             SubresourceKind::CorsImage => SubresourceKind::Image,
             other => other,
         };
-        LayoutBodyKey { document: document.to_owned(), url: url.to_owned(), options: options.clone(), destination }
+        let mut options = options.clone();
+        // pyro: a font is one body per document and URL, whichever style sheet's `@font-face`
+        // asked for it: its request carries that sheet as referrer under its policy, which the
+        // request makes and the key leaves out; its crossorigin and integrity stay (they are
+        // other requests with other outcomes), and the page's font lookups, `font_load` and
+        // `font_bytes`, name them.
+        if destination == SubresourceKind::Font {
+            options.referrer = None;
+            options.referrer_policy = None;
+        }
+        LayoutBodyKey { document: document.to_owned(), url: url.to_owned(), options, destination }
     }
     pub fn document(&self) -> &str {
         &self.document
@@ -939,13 +949,14 @@ pub trait GeometrySource {
     }
     /// pyro: what the engine's layout did with this document's request for the font at `url`
     /// (by its request key, never by URL alone), `None` when the engine loads no fonts.
-    fn font_load(&self, _url: &str) -> Option<FontLoad> {
+    /// pyro: `crossorigin` and `integrity` are the face's `url()` modifiers: the request is theirs.
+    fn font_load(&self, _url: &str, _crossorigin: Option<&str>, _integrity: Option<&str>) -> Option<FontLoad> {
         None
     }
     /// pyro: the bytes of this document's font at `url` once its layout loaded them (the same
     /// request as [`Self::font_load`]'s), `None` before, on failure, for an opaque response, or
     /// when the engine loads no fonts. Canvas text draws with the document's web fonts.
-    fn font_bytes(&self, _url: &str) -> Option<std::sync::Arc<Vec<u8>>> {
+    fn font_bytes(&self, _url: &str, _crossorigin: Option<&str>, _integrity: Option<&str>) -> Option<std::sync::Arc<Vec<u8>>> {
         None
     }
     /// One element's computed style as of the last sync (`None`: the engine
@@ -977,6 +988,12 @@ pub trait GeometrySource {
 
     /// One element's starting style (`@starting-style`), as of the last sync (`None`: none applies).
     fn element_starting_style(&self, _key: u64) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        None
+    }
+    /// The starting style of one element's `::before` (`pseudo` 1) or `::after` (2).
+    fn element_pseudo_starting_style(
+        &self, _key: u64, _pseudo: u8,
+    ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
         None
     }
     /// Whether the element is outside every `display: none` subtree of the
@@ -1111,6 +1128,11 @@ pub trait GeometrySource {
     /// last sync, by key, and whether they skip their contents (`contentvisibilityautostatechange`).
     fn content_visibility_auto_states(&self) -> Vec<(u64, bool)> {
         Vec::new()
+    }
+    /// pyro: whether the document has a `content-visibility: auto` element (O(1)): without one no
+    /// element is in contents `auto` skips, and walks up the ancestors to find out are saved.
+    fn has_content_visibility_auto(&self) -> bool {
+        false
     }
     /// pyro: whether the element keyed `key` skips its contents as of the last sync, because it
     /// is a `content-visibility: auto` element not relevant to the user (`ancestors`: or an

@@ -71,3 +71,10 @@ Tests: `crates/pyro-dom/tests/svg_script_parsing.rs`.
 `src/tree_builder/data.rs` (`doctype_error_and_quirks`): an HTML 4.01 Frameset or Transitional public identifier with an
 empty system identifier gives quirks mode, as a missing one does (whatwg/html#12023, Chromium; WPT html/syntax/parsing
 `doctype-system-identifier-distinction.html`); a non-empty one still gives limited quirks.
+
+## UPSTREAM.patch
+
+`UPSTREAM.patch` is the whole diff between the published `html5ever` 0.40.1 crate (crates.io, as its `.crate` file has it) and this
+directory, as `git apply` takes it on a copy of that crate: the files this directory has (`Cargo.toml` included, where the
+copy cut the `[dev-dependencies]`, `[[test]]`, `[[bench]]`/`[[example]]` and `[profile.*]` sections of the published manifest). The crate's own metadata and the directories left out of the copy are not in it. `scripts/vendor/regen-patch html5ever` rewrites it
+and `--check` verifies it (`.github/workflows/vendor-patches.yml`).

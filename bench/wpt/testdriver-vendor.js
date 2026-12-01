@@ -138,8 +138,17 @@
     return call({ cmd: 'send_keys', keys: String(keys) });
   };
 
-  // The permission for this document's origin (WebDriver's Set Permission), in the page's browser context.
-  internal.set_permission = (params) => call({ cmd: 'set_permission', descriptor: params.descriptor, state: params.state, origin: location.origin });
+  // `test_driver.set_test_context(window.top)` (a frame whose tests report to the top-level page: Storage Access's
+  // embedded_responder.js): WebDriver commands then run in the top-level browsing context.
+  let testContext = null;
+  internal.set_test_context = (context) => { testContext = context; };
+  // The permission for this document's origin (WebDriver's Set Permission), in the page's browser context. A frame with the
+  // top-level page as its test context sets it for the top-level document's origin instead (the command's browsing context
+  // is the top-level one); a cross-origin frame cannot read that origin, so the runner takes it from the page.
+  internal.set_permission = (params) => {
+    const topLevel = window !== window.top && testContext !== null && testContext === window.top;
+    return call({ cmd: 'set_permission', descriptor: params.descriptor, state: params.state, origin: topLevel ? undefined : location.origin, topLevel });
+  };
 
   // Computed role and name (WebDriver's Get Computed Role / Label) and the accessibility properties of an element or
   // node, from Pyro's accessibility tree (td/aria.mjs).

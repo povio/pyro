@@ -76,8 +76,31 @@ const CRATES = {
   // Cargo.toml is not upstream's (the workspace sections are cut), so it is not covered.
   taffy: { files: ['src', 'examples', 'README.md'], prefix: '', style: 'git-repo', order: 'path' },
   vello_cpu: { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
+  // The pruned tag v1.17.0 plus a few upstream commits made after it (README.pyro.md names them). PIN is not upstream's.
+  // scripts/vendor/libvpx.sh patch writes the same style of patch; this entry lets the CI check cover it too.
+  libvpx: {
+    files: ['.clang-format', '.gitattributes', '.mailmap', 'AUTHORS', 'CHANGELOG', 'CONTRIBUTING.md', 'LICENSE', 'PATENTS', 'README', 'build',
+      'codereview.settings', 'configure', 'libs.mk', 'solution.mk', 'third_party', 'video_common.h', 'vp8', 'vp9', 'vpx', 'vpx_dsp',
+      'vpx_mem', 'vpx_ports', 'vpx_scale', 'vpx_util', 'vpxenc.h'],
+    prefix: '', style: 'git-dirs', order: 'tree',
+  },
   selectors: { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
   stylo_malloc_size_of: { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
+  // The published crates.io crates, as the crate tarball has them (its first line in README.pyro.md names the version).
+  // Cargo.toml is covered: the copies cut the dev-dependency, [[test]], [[bench]] and [profile.*] sections (and url's
+  // rust-version differs). The tarball's own metadata (.cargo_vcs_info.json, Cargo.toml.orig, Cargo.lock) and the
+  // directories left out of the copy (tests/, benches/, examples/, .github/, data/) are not in the patch: it covers the
+  // files the vendor directory has.
+  hyper: { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
+  httparse: { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
+  idna: { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
+  url: { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
+  html5ever: { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
+  'symphonia-codec-aac': { files: null, prefix: '', style: 'git-dirs', order: 'tree' },
+  // Blitz's two small packages, written as blitz-dom's (the same Blitz checkout). Cargo.toml has the workspace's
+  // dependency versions written in.
+  'blitz-traits': { files: ['src'], prefix: 'packages/blitz-traits/', style: 'blitz-dom', order: 'path' },
+  'blitz-html': { files: ['src'], prefix: 'packages/blitz-html/', style: 'blitz-dom', order: 'path' },
 };
 const PYRO_FILES = new Set(['README.pyro.md', 'UPSTREAM.patch']);
 const APPLE_DIFF = '/usr/bin/diff';

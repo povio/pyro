@@ -157,6 +157,9 @@ impl Browser {
             let Some(doc) = b.doc(page).filter(|d| d.main_frame.loader_id == loader) else { return };
             let referrer = doc.main_frame.url.clone();
             let initiator = doc.main_frame.origin.clone();
+            let initiator_document = doc.main_frame.page_dom.as_ref().map(|dom| dom.id());
+            // The document's own policies go to a local-scheme document its refresh navigates to.
+            let initiator_csp = doc.main_frame.page_dom.as_ref().and_then(|dom| crate::initiator_csp(&url, dom));
             drop(doc);
             let opts = NavigateOpts {
                 post: None,
@@ -166,6 +169,8 @@ impl Browser {
                 referrer: Some(referrer),
                 referrer_policy: None,
                 initiator_origin: Some(initiator),
+                initiator_document,
+                initiator_csp,
             };
             let history = if time <= 1 { HistoryHandling::Replace } else { HistoryHandling::Push };
             let _ = b.navigate_frame_with_handling(page, opts, history);

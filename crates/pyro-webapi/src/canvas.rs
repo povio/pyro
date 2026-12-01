@@ -217,9 +217,9 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let offscreen = s.function("offscreenContext", |s, _this, a| {
         let page = crate::target::page_of(s)?;
         let (w, h) = (a.get(1).to_number()?, a.get(2).to_number()?);
-        let (space, float16) = context_settings(&a.get(4).to_string()?);
+        let (space, float16, opaque) = context_settings(&a.get(4).to_string()?);
         let lang = if a.get(5).is_string() { a.get(5).to_string()? } else { String::new() };
-        let context = new_context(s, &page, Target::Offscreen, size_u32(w), size_u32(h), space, float16, lang)?;
+        let context = new_context(s, &page, Target::Offscreen, size_u32(w), size_u32(h), space, float16, opaque, lang)?;
         s.set_hidden(context, OFFSCREEN, a.get(0))?;
         page.canvas_used.set(true);
         // An OffscreenCanvas of `transferControlToOffscreen`: its frames go
@@ -767,8 +767,14 @@ fn new_context<'s>(
     h: u32,
     space: Space,
     float16: bool,
+    opaque: bool,
     inherited_lang: String,
 ) -> JsResult<Object<'s>> {
+    let mut surface = Surface::new(w, h);
+    // `alpha: false`: an opaque bitmap, black until drawn on.
+    if opaque {
+        surface.set_opaque();
+    }
     let data = ContextData {
         page: page.clone(),
         target,
@@ -778,7 +784,7 @@ fn new_context<'s>(
         stack: RefCell::new(Vec::new()),
         layers: RefCell::new(Vec::new()),
         path: RefCell::new(Path::default()),
-        surface: Rc::new(RefCell::new(Surface::new(w, h))),
+        surface: Rc::new(RefCell::new(surface)),
         clean: Rc::new(Cell::new(true)),
         space,
         float16,
@@ -829,7 +835,7 @@ pub fn get_context<'s>(
     // CanvasRenderingContext2DSettings, converted member by member in
     // dictionary order on every call (canvas2d.js `contextSettings`); a cached
     // context ignores the result.
-    let (space, float16) = context_settings(&MODULE.helper(s, page, "contextSettings", &[settings])?.to_string()?);
+    let (space, float16, opaque) = context_settings(&MODULE.helper(s, page, "contextSettings", &[settings])?.to_string()?);
     let element = node_value(s, page, Some(canvas))?;
     let element = element.as_object().ok_or(JsError::ContextDestroyed)?;
     if let Some(existing) = s.get_hidden(element, CONTEXT_2D)? {
@@ -839,7 +845,7 @@ pub fn get_context<'s>(
         return Ok(s.null());
     }
     let (w, h) = canvas_size(page, canvas);
-    let context = new_context(s, page, Target::Element(canvas), w, h, space, float16, String::new())?;
+    let context = new_context(s, page, Target::Element(canvas), w, h, space, float16, opaque, String::new())?;
     page.canvas_used.set(true);
     s.set_hidden(element, CONTEXT_2D, context.value())?;
     // The context lives on the element's wrapper, and the bitmap with it (the
@@ -854,12 +860,18 @@ pub fn get_context<'s>(
     Ok(context.value())
 }
 
-/// The color space and whether `colorType` is "float16", from canvas2d.js `contextSettings`
-/// ("display-p3", "srgb float16", ...).
-fn context_settings(settings: &str) -> (Space, bool) {
+/// The color space, whether `colorType` is "float16" and whether the context is opaque
+/// (`alpha: false`), from canvas2d.js `contextSettings` ("display-p3", "srgb float16",
+/// "srgb opaque", ...).
+fn context_settings(settings: &str) -> (Space, bool, bool) {
     let mut words = settings.split(' ');
     let space = words.next().and_then(Space::parse).unwrap_or_default();
-    (space, words.next() == Some("float16"))
+    let (mut float16, mut opaque) = (false, false);
+    for word in words {
+        float16 |= word == "float16";
+        opaque |= word == "opaque";
+    }
+    (space, float16, opaque)
 }
 
 /// The `colorSpace` member of a settings dictionary (`default` when absent);
@@ -1846,7 +1858,7 @@ pub(crate) fn canvas_web_faces(page: &PageDom, family: &str) -> (u64, Rc<Vec<pyr
     let mut css = Vec::new();
     for face in page.css_font_faces().iter().filter(|f| named(&f.family)) {
         let loaded = face.sources.iter().find_map(|source| match source {
-            pyro_dom::font_face::FontSource::Url(url, _) => page.font_url_bytes(url).map(|bytes| (url.clone(), bytes)),
+            pyro_dom::font_face::FontSource::Url(url, _, modifiers) => page.font_url_bytes(url, modifiers).map(|bytes| (url.clone(), bytes)),
             pyro_dom::font_face::FontSource::Local(_) => None,
         });
         if let Some((url, bytes)) = loaded {
@@ -2455,7 +2467,7 @@ impl ContextData {
         });
         def.method("getContextAttributes", 0, |s, c, _a| {
             let o = s.object();
-            o.set_atom("alpha", s.boolean(true))?;
+            o.set_atom("alpha", s.boolean(!c.surface.borrow().is_opaque()))?;
             o.set_atom("colorSpace", s.string(c.space.name()))?;
             o.set_atom("colorType", s.string(if c.float16 { "float16" } else { "unorm8" }))?;
             o.set_atom("desynchronized", s.boolean(false))?;

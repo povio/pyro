@@ -66,6 +66,97 @@ self.addEventListener('message', async (e) => {
 });
 "#;
 
+/// A worker that reports what its own `self.registration` showed: at evaluation, on `updatefound`
+/// and on `install`, and when asked.
+const REGISTRATION_SW: &str = r#"
+const name = (w) => (w ? w.state : 'none');
+const events = [];
+const boot = 'active:' + name(self.registration.active) + ',installing:' + name(self.registration.installing);
+self.registration.addEventListener('updatefound', () => events.push('updatefound:' + name(self.registration.installing)));
+self.addEventListener('install', () => events.push('install:' + name(self.registration.installing)));
+self.addEventListener('message', (e) => e.source.postMessage({
+  boot, events,
+  now: 'active:' + name(self.registration.active) + ',waiting:' + name(self.registration.waiting)
+    + ',installing:' + name(self.registration.installing),
+}));
+"#;
+
+/// Calls `update()` from `activate`; served with a new comment on every fetch, so every update
+/// finds a new version and, uncontrolled, activates at once.
+const LOOP_SW: &str = r#"
+self.addEventListener('activate', () => { self.registration.update(); });
+"#;
+
+/// Unregisters its registration (the controlled page keeps it uninstalling), then calls `update()`.
+const UNINSTALL_SW: &str = r#"
+self.addEventListener('install', () => self.skipWaiting());
+self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('message', async (e) => {
+  await self.registration.unregister();
+  let r;
+  try { await self.registration.update(); r = 'resolved'; } catch (err) { r = err.name; }
+  // The registration is gone from the page's reach: tell the network.
+  await fetch('/answer-' + r);
+});
+"#;
+
+/// `update()` from its own `install` event.
+const INSTALL_UPDATE_SW: &str = r#"
+let result = 'pending';
+self.addEventListener('install', (e) => {
+  e.waitUntil(self.registration.update().then(() => { result = 'resolved'; }, (err) => { result = err.name; }));
+});
+self.addEventListener('message', (e) => e.source.postMessage(result));
+"#;
+
+/// Two versions of one registration talk through `self.registration`; 'forge' replaces the lookup
+/// the glue makes of a `ServiceWorker` object's version id (page script can patch `WeakMap`) and
+/// posts to every version id there is.
+const PINGPONG_SW: &str = r#"
+self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+const report = async (data) => {
+  for (const c of await self.clients.matchAll({ includeUncontrolled: true })) c.postMessage(data);
+};
+self.addEventListener('message', async (e) => {
+  if (e.data === 'ping') {
+    const channel = new MessageChannel();
+    self.registration.waiting.postMessage('hello', [channel.port2]);
+  } else if (e.data === 'hello') {
+    report({ kind: 'hello', src: e.source.scriptURL, srcState: e.source.state, srcClass: e.source.constructor.name,
+             origin: e.origin, ports: e.ports.length });
+  } else if (e.data === 'forge') {
+    const real = WeakMap.prototype.get;
+    const waiting = self.registration.waiting;
+    let waitingId, forged;
+    WeakMap.prototype.get = function (key) {
+      const d = real.call(this, key);
+      if (key === waiting && d && typeof d.id === 'number') {
+        waitingId = d.id;
+        if (forged !== undefined) return { ...d, id: forged };
+      }
+      return d;
+    };
+    void waiting.state;
+    let sent = 0;
+    for (let id = 1; id <= waitingId + 50; id++) {
+      if (id === waitingId) continue;
+      forged = id;
+      waiting.postMessage('forged');
+      sent++;
+    }
+    WeakMap.prototype.get = real;
+    report({ kind: 'forged', sent });
+  }
+});
+"#;
+
+/// A second registration of the same origin, under another scope: remembers what it was sent.
+const OTHER_SW: &str = r#"
+const got = [];
+self.addEventListener('activate', (e) => e.waitUntil(self.clients.claim()));
+self.addEventListener('message', (e) => { if (e.data === 'status') e.source.postMessage(got); else got.push(e.data); });
+"#;
+
 /// A worker for `/nav/`: answers the document `/nav/doc` and its script,
 /// stylesheet and iframe, records every fetch event, and leaves the rest
 /// (`/nav/net`, the image) to the network.
@@ -543,6 +634,34 @@ impl Server {
                           </script>",
                     ),
                     "/sw.js" => respond(&mut stream, "200 OK", &js, SW.as_bytes()),
+                    p @ ("/loop-sw.js" | "/uninstall-sw.js" | "/pingpong-sw.js") => {
+                        let n = seen.lock().unwrap().iter().filter(|q| *q == p).count();
+                        let body = match p {
+                            "/loop-sw.js" => LOOP_SW,
+                            "/uninstall-sw.js" => UNINSTALL_SW,
+                            _ => PINGPONG_SW,
+                        };
+                        respond(&mut stream, "200 OK", &js, format!("// fetch {n}\n{body}").as_bytes())
+                    }
+                    "/install-update-sw.js" => respond(&mut stream, "200 OK", &js, INSTALL_UPDATE_SW.as_bytes()),
+                    "/other/sw.js" => respond(&mut stream, "200 OK", &js, OTHER_SW.as_bytes()),
+                    // A document with an about:srcdoc frame that fetches `/api/srcdoc-host`.
+                    "/srcdoc-host" => respond(
+                        &mut stream,
+                        "200 OK",
+                        &[("Content-Type", "text/html")],
+                        b"<!doctype html><title>host</title><script>
+                          const f = document.createElement('iframe');
+                          f.srcdoc = '<script>fetch(\"/api/srcdoc-host\").then((r) => r.status, (e) => e.name)' +
+                            '.then((s) => top.postMessage(\"srcdoc-in-b:\" + s, \"*\"))</' + 'script>';
+                          document.documentElement.append(f);
+                          </script>",
+                    ),
+                    // A new script on every fetch, so an update finds a new version.
+                    "/registration-sw.js" => {
+                        let n = seen.lock().unwrap().iter().filter(|p| *p == "/registration-sw.js").count();
+                        respond(&mut stream, "200 OK", &js, format!("// fetch {n}\n{REGISTRATION_SW}").as_bytes())
+                    }
                     "/cache-sw.js" => respond(&mut stream, "200 OK", &js, CACHE_SW.as_bytes()),
                     "/doc-href" => respond(
                         &mut stream,
@@ -1186,6 +1305,202 @@ fn sandboxed_frame_is_not_a_service_worker_client() {
     eval(&thread, page, "navigator.serviceWorker.getRegistrations().then((l) => globalThis.regs = l.length); 'ok'");
     until(&mut thread, page, "globalThis.regs !== undefined");
     assert_eq!(eval(&thread, page, "String(regs)"), "1");
+}
+
+#[test]
+fn a_workers_own_registration_follows_the_other_versions() {
+    let (server, mut thread) = setup();
+    let page = open(&mut thread, &server, "/page");
+    eval(
+        &thread,
+        page,
+        "navigator.serviceWorker.register('/registration-sw.js').then((r) => globalThis.reg = r); 'ok'",
+    );
+    until(&mut thread, page, "globalThis.reg && reg.active && reg.active.state === 'activated'");
+    // Version 2 is found by update(); with no controlled client it activates as soon as it installs.
+    eval(&thread, page, "globalThis.found = false; reg.addEventListener('updatefound', () => { found = true; }); reg.update(); 'ok'");
+    until(&mut thread, page, "found && !reg.installing && !reg.waiting && reg.active.state === 'activated'");
+    assert_eq!(server.hits("/registration-sw.js"), 2);
+    eval(
+        &thread,
+        page,
+        "globalThis.report = undefined;
+         navigator.serviceWorker.onmessage = (e) => { globalThis.report = JSON.stringify(e.data); };
+         reg.active.postMessage('report'); 'ok'",
+    );
+    until(&mut thread, page, "globalThis.report !== undefined");
+    let report = eval(&thread, page, "report");
+    // The worker that now runs saw the first one active while it evaluated and installed, the
+    // `updatefound` of its own installation, and itself active afterwards.
+    assert!(report.contains(r#""boot":"active:activated,installing:none""#), "{report}");
+    assert!(report.contains(r#""events":["updatefound:installing","install:installing"]"#), "{report}");
+    assert!(report.contains(r#""now":"active:activated,waiting:none,installing:none""#), "{report}");
+}
+
+#[test]
+fn srcdoc_frame_is_its_creators_client_and_controlled() {
+    let (server, mut thread) = setup();
+    let page = open(&mut thread, &server, "/page");
+    register(&mut thread, page);
+    // The creator's origin and controller: a container, the controller, and an intercepted fetch.
+    eval(
+        &thread,
+        page,
+        r#"addEventListener('message', (e) => { (globalThis.reports ||= []).push(e.data); });
+         const f = document.createElement('iframe');
+         f.srcdoc = '<script>(async () => { const s = navigator.serviceWorker; ' +
+           'const r = await fetch("/api/srcdoc").then((r) => r.status, (e) => e.name); ' +
+           'parent.postMessage([typeof s, !!s.controller, r].join(), "*"); })()</' + 'script>';
+         document.body.append(f);
+         const g = document.createElement('iframe');
+         g.setAttribute('sandbox', 'allow-scripts');
+         g.srcdoc = '<script>let a; try { a = typeof navigator.serviceWorker; } catch (e) { a = e.name; } ' +
+           'fetch("/api/srcdoc-sandboxed").then((r) => r.status, (e) => e.name)' +
+           '.then((s) => parent.postMessage("sandboxed:" + a + ":" + s, "*"))</' + 'script>';
+         document.body.append(g); 'ok'"#,
+    );
+    until(&mut thread, page, "globalThis.reports && reports.length === 2");
+    let reports = eval(&thread, page, "reports.slice().sort().join('|')");
+    // The sandboxed frame has an opaque origin: no container, and its fetch never reaches the worker
+    // (which would answer /api/* with 201); the cross-origin no-CORS 404 is a network error.
+    assert_eq!(reports, "object,true,201|sandboxed:SecurityError:TypeError");
+}
+
+#[test]
+fn a_srcdoc_frame_under_another_origin_is_not_controlled_by_the_outer_pages_worker() {
+    let (server, mut thread) = setup();
+    let other = Server::new();
+    let page = open(&mut thread, &server, "/page");
+    register(&mut thread, page);
+    // Origin B's page makes a srcdoc frame whose fetch of `/api/...` the outer origin's worker would
+    // answer with 201 if it controlled it.
+    eval(
+        &thread,
+        page,
+        &format!(
+            "addEventListener('message', (e) => {{ globalThis.nested = e.data; }});
+             const f = document.createElement('iframe');
+             f.src = '{}/srcdoc-host';
+             document.body.append(f); 'ok'",
+            other.origin
+        ),
+    );
+    let outcome = thread.run_until(Some(Instant::now() + Duration::from_secs(10)), |browser| {
+        let realm = browser.page(page).unwrap().main_frame.main_realm().unwrap();
+        let scope = realm.scope().unwrap();
+        scope.eval("globalThis.nested !== undefined", None, 1).is_ok_and(|v| v.to_bool())
+    });
+    assert_eq!(
+        outcome,
+        pyro_runtime::RunOutcome::Done,
+        "no message from the nested frame: B served {} documents and {} api requests, A {} api requests",
+        other.hits("/srcdoc-host"),
+        other.hits("/api/srcdoc-host"),
+        server.hits("/api/srcdoc-host")
+    );
+    // B's own server answers it (404): A's worker never saw the request.
+    assert_eq!(eval(&thread, page, "nested"), "srcdoc-in-b:404");
+}
+
+#[test]
+fn update_from_a_worker_is_throttled_and_refused_when_uninstalling_or_installing() {
+    // A script that changes on every fetch and calls update() from `activate`: version 1's
+    // activate fetches version 2; version 2's activate falls inside the cooldown and fetches
+    // nothing, however long the page then looks.
+    {
+        let (server, mut thread) = setup();
+        let page = open(&mut thread, &server, "/page");
+        eval(
+            &thread,
+            page,
+            "globalThis.found = 0;
+             navigator.serviceWorker.register('/loop-sw.js').then((r) => {
+               globalThis.reg = r; r.addEventListener('updatefound', () => { found++; });
+             }); 'ok'",
+        );
+        until(
+            &mut thread,
+            page,
+            "globalThis.reg && found >= 1 && !reg.installing && !reg.waiting && reg.active && reg.active.state === 'activated'",
+        );
+        for _ in 0..5 {
+            spin(&mut thread, page);
+        }
+        // 2 when both activations fall inside one cooldown; a machine that stalls for more than the
+        // cooldown between them lets one more through. Without the cooldown the chain makes 21.
+        let hits = server.hits("/loop-sw.js");
+        assert!((2..=4).contains(&hits), "worker-started updates are not throttled: {hits} script fetches");
+    }
+    // An unregistered registration (kept alive by the controlled page): TypeError, no fetch.
+    {
+        let (server, mut thread) = setup();
+        let page = open(&mut thread, &server, "/page");
+        eval(&thread, page, "navigator.serviceWorker.register('/uninstall-sw.js'); 'ok'");
+        until(&mut thread, page, "navigator.serviceWorker.controller !== null && navigator.serviceWorker.controller.state === 'activated'");
+        eval(&thread, page, "navigator.serviceWorker.controller.postMessage('go'); 'ok'");
+        let outcome = thread.run_until(Some(Instant::now() + Duration::from_secs(10)), |_| {
+            server.hits("/answer-TypeError") + server.hits("/answer-InvalidStateError") + server.hits("/answer-resolved") > 0
+        });
+        assert_eq!(outcome, pyro_runtime::RunOutcome::Done);
+        assert_eq!(server.hits("/answer-TypeError"), 1);
+        assert_eq!(server.hits("/uninstall-sw.js"), 1, "update() on an unregistered registration fetched the script");
+    }
+    // From the installing worker itself: InvalidStateError.
+    {
+        let (server, mut thread) = setup();
+        let page = open(&mut thread, &server, "/page");
+        eval(&thread, page, "navigator.serviceWorker.register('/install-update-sw.js').then((r) => { globalThis.reg = r; }); 'ok'");
+        until(&mut thread, page, "globalThis.reg && reg.active && reg.active.state === 'activated'");
+        eval(
+            &thread,
+            page,
+            "navigator.serviceWorker.onmessage = (e) => { globalThis.answer = e.data; };
+             reg.active.postMessage('result'); 'ok'",
+        );
+        until(&mut thread, page, "globalThis.answer !== undefined");
+        assert_eq!(eval(&thread, page, "answer"), "InvalidStateError");
+    }
+}
+
+#[test]
+fn postmessage_reaches_the_registrations_other_version_and_no_other_registration() {
+    let (server, mut thread) = setup();
+    let page = open(&mut thread, &server, "/page");
+    // The other registration (scope /other/) first, so its version ids are below the main one's.
+    eval(&thread, page, "navigator.serviceWorker.register('/other/sw.js').then((r) => { globalThis.otherReg = r; }); 'ok'");
+    until(&mut thread, page, "globalThis.otherReg && otherReg.active && otherReg.active.state === 'activated'");
+    eval(&thread, page, "navigator.serviceWorker.register('/pingpong-sw.js').then((r) => { globalThis.reg = r; }); 'ok'");
+    until(
+        &mut thread,
+        page,
+        "globalThis.reg && reg.active && reg.active.state === 'activated' && navigator.serviceWorker.controller !== null",
+    );
+    // A controlled page keeps version 2 waiting.
+    eval(&thread, page, "reg.update(); 'ok'");
+    until(&mut thread, page, "reg.waiting !== null && reg.waiting.state === 'installed'");
+    eval(
+        &thread,
+        page,
+        "globalThis.msgs = [];
+         navigator.serviceWorker.onmessage = (e) => { msgs.push(e.data); };
+         reg.active.postMessage('ping'); 'ok'",
+    );
+    until(&mut thread, page, "msgs.some((m) => m && m.kind === 'hello')");
+    let hello = eval(&thread, page, "JSON.stringify(msgs.find((m) => m && m.kind === 'hello'))");
+    // The waiting version got the active one's message: its source is that version's ServiceWorker,
+    // the origin is the sender's, and the transferred port came along.
+    assert!(hello.contains(r#""src":"http://"#) && hello.contains("/pingpong-sw.js"), "{hello}");
+    assert!(hello.contains(r#""srcState":"activated""#), "{hello}");
+    assert!(hello.contains(r#""srcClass":"ServiceWorker""#), "{hello}");
+    assert!(hello.contains(r#""ports":1"#), "{hello}");
+    assert_eq!(eval(&thread, page, "JSON.parse(JSON.stringify(msgs.find((m) => m.kind === 'hello'))).origin === location.origin"), "true");
+    // A worker that posts to every version id it can forge reaches no other registration.
+    eval(&thread, page, "msgs.length = 0; reg.active.postMessage('forge'); 'ok'");
+    until(&mut thread, page, "msgs.some((m) => m && m.kind === 'forged')");
+    assert_ne!(eval(&thread, page, "String(msgs.find((m) => m.kind === 'forged').sent)"), "0");
+    eval(&thread, page, "msgs.length = 0; otherReg.active.postMessage('status'); 'ok'");
+    until(&mut thread, page, "msgs.some((m) => Array.isArray(m))");
+    assert_eq!(eval(&thread, page, "JSON.stringify(msgs.find((m) => Array.isArray(m)))"), "[]");
 }
 
 #[test]

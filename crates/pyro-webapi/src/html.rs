@@ -524,6 +524,11 @@ fn parsed_attr<T>(n: &NodeData, attr: &str, parse: fn(&str) -> Option<T>) -> JsR
     Ok(n.page().dom.borrow().get_attribute(n.id, attr).js()?.and_then(parse))
 }
 
+/// Whether `n` is an `<input>` in the Image Button state (`type=image`, ASCII case-insensitive).
+fn is_image_input(n: &NodeData) -> bool {
+    n.page().dom.borrow().get_attribute(n.id, "type").ok().flatten().is_some_and(|t| t.eq_ignore_ascii_case("image"))
+}
+
 fn img_position(n: &NodeData) -> (i32, i32) {
     let page = n.page();
     if !page.dom.borrow().is_connected(n.id).unwrap_or(false) {
@@ -2078,6 +2083,25 @@ simple_class!(HtmlStyleElement, "HTMLStyleElement", HtmlElement, |def| {
     reflect_tokens!(def, "blocking", "blocking");
     def.getter("sheet", crate::css::element_sheet);
 });
+/// `async` of HTMLScriptElement and SVGScriptElement (both use HTML's prepare steps).
+fn script_async<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
+    def.accessor(
+        "async",
+        |s, n| {
+            // HTML: true when the element is force async (created by script,
+            // never given `async = false`) or has an `async` attribute.
+            let info = n.page().dom.borrow().script_info(n.id).js()?;
+            Ok(s.boolean(info.force_async || info.async_))
+        },
+        |_s, n, v| {
+            // The setter clears force async, then sets or removes the attribute.
+            let mut dom = n.page().dom.borrow_mut();
+            dom.set_script_force_async(n.id, false).js()?;
+            dom.toggle_attribute(n.id, "async", Some(v.to_bool())).js()?;
+            Ok(())
+        },
+    );
+}
 simple_class!(HtmlScriptElement, "HTMLScriptElement", HtmlElement, |def| {
     reflect_tokens!(def, "blocking", "blocking");
     reflect_enum!(def, "fetchPriority", "fetchpriority", FETCH_PRIORITY);
@@ -2095,22 +2119,7 @@ simple_class!(HtmlScriptElement, "HTMLScriptElement", HtmlElement, |def| {
     reflect_str!(def, "htmlFor", "for");
     reflect_bool!(def, "defer", "defer");
     reflect_bool!(def, "noModule", "nomodule");
-    def.accessor(
-        "async",
-        |s, n| {
-            // HTML: true when the element is force async (created by script,
-            // never given `async = false`) or has an `async` attribute.
-            let info = n.page().dom.borrow().script_info(n.id).js()?;
-            Ok(s.boolean(info.force_async || info.async_))
-        },
-        |_s, n, v| {
-            // The setter clears force async, then sets or removes the attribute.
-            let mut dom = n.page().dom.borrow_mut();
-            dom.set_script_force_async(n.id, false).js()?;
-            dom.toggle_attribute(n.id, "async", Some(v.to_bool())).js()?;
-            Ok(())
-        },
-    );
+    script_async(def);
     def.accessor(
         "text",
         |s, n| Ok(s.string(&n.page().dom.borrow().script_info(n.id).js()?.inline_text)),
@@ -2656,7 +2665,7 @@ fn define_text_selection<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
         if has_selection(n) || number {
             let before = selection_state(n);
             let mut dom = n.page().dom.borrow_mut();
-            let len = pyro_dom::dom::utf16_len(&dom.value(n.id).js()?);
+            let len = pyro_dom::dom::utf16_len(&dom.edit_value(n.id).js()?);
             dom.set_selection_range(n.id, 0, len).js()?;
             drop(dom);
             // Blink's `TextControlElement::select()` then focuses the control (without restoring
@@ -2789,8 +2798,19 @@ simple_class!(HtmlInputElement, "HTMLInputElement", HtmlElement, |def| {
     reflect_limited_long!(def, "maxLength", "maxlength");
     reflect_limited_long!(def, "minLength", "minlength");
     reflect_positive_ulong!(def, "size", "size", 20);
-    reflect_ulong!(def, "width", "width", 0);
-    reflect_ulong!(def, "height", "height", 0);
+    // HTML: `width` and `height` of an `<input type=image>` are an image's (the rendered size, else
+    // the attribute, else the natural size, even in contents `content-visibility` skips: WPT
+    // css-contain `content-visibility-input-image`); any other type reflects the attribute.
+    def.accessor(
+        "width",
+        |s, n| Ok(s.number(if is_image_input(n) { img_dimension(n, true)? } else { int_attr(n, "width", 0, 0)? })),
+        |_s, n, v| set_ulong(n, "width", to_u32(v)?, 0),
+    );
+    def.accessor(
+        "height",
+        |s, n| Ok(s.number(if is_image_input(n) { img_dimension(n, false)? } else { int_attr(n, "height", 0, 0)? })),
+        |_s, n, v| set_ulong(n, "height", to_u32(v)?, 0),
+    );
     def.getter("form", form_value);
     def.accessor(
         "type",
@@ -4462,8 +4482,13 @@ simple_class!(SvgDefsElement, "SVGDefsElement", SvgGraphicsElement);
 simple_class!(SvgSwitchElement, "SVGSwitchElement", SvgGraphicsElement);
 // SVG 2: `<desc>` and `<metadata>` have their own interfaces, plain SVGElements (not graphics).
 simple_class!(SvgDescElement, "SVGDescElement", SvgElement);
-// `SVGScriptElement`: `href` (an SVGAnimatedString whose `baseVal` setter is a Trusted Types sink, see `SvgAnimatedString`).
-simple_class!(SvgScriptElement, "SVGScriptElement", SvgElement, svg_href);
+// `SVGScriptElement`: `href` (an SVGAnimatedString whose `baseVal` setter is a Trusted Types sink, see `SvgAnimatedString`),
+// `type` (a reflected string) and `async` (Chrome's SVGScriptElement has these three; no `defer`, no `crossOrigin`).
+simple_class!(SvgScriptElement, "SVGScriptElement", SvgElement, |def| {
+    svg_href(def);
+    reflect_str!(def, "type", "type");
+    script_async(def);
+});
 // SVG 2 `<style>`: `type`, `media` and `title` as reflected strings (a missing one is ""), and its sheet
 // (LinkStyle), as HTMLStyleElement's.
 simple_class!(SvgStyleElement, "SVGStyleElement", SvgElement, |def| {
@@ -4522,7 +4547,12 @@ simple_class!(SvgSvgElement, "SVGSVGElement", SvgGraphicsElement, |def| {
     def.method("getEnclosureList", 2, |s, n, a| svg_rect_list(s, n, a, true));
     def.method("checkIntersection", 2, |s, n, a| svg_rect_check(s, n, a, false));
     def.method("checkEnclosure", 2, |s, n, a| svg_rect_check(s, n, a, true));
-    def.method("deselectAll", 0, |s, _n, _a| Ok(s.undefined()));
+    // SVG: "unselects any selected objects, including any selections of text strings": the
+    // document's selection (Chrome clears the frame's selection, wherever its ranges are).
+    def.method("deselectAll", 0, |s, n, _a| {
+        crate::editing::clear_selection(n.page());
+        Ok(s.undefined())
+    });
     def.method("forceRedraw", 0, |s, _n, _a| Ok(s.undefined()));
     def.method("suspendRedraw", 1, |s, _n, a| {
         a.require(1, "SVGSVGElement.suspendRedraw")?;
@@ -5974,8 +6004,25 @@ fn run_parser_script(page: &Rc<PageDom>, doc: NodeId, node: NodeId) -> JsResult<
 fn register_written_import_map(page: &Rc<PageDom>, doc: NodeId, info: &pyro_dom::script::ScriptInfo) {
     let Some(realm) = page.main_world_realm() else { return };
     let Ok(scope) = realm.scope() else { return };
+    // HTML "prepare the script element": an import map with a `src` is not fetched; an `error` event is
+    // queued at the element.
     if info.src.is_some() {
-        scope.console_warn("External import maps are not supported: <script type=\"importmap\"> ignored its src.");
+        let node = info.node;
+        if page.dom.borrow_mut().add_ref(node).is_err() {
+            return;
+        }
+        let p = page.clone();
+        page.post_task(Box::new(move || {
+            if !p.is_disposed() {
+                crate::input::fire_simple(&p, node, "error", false, false);
+            }
+            p.dom.borrow_mut().release(node);
+        }));
+        return;
+    }
+    // CSP3 "Should element's inline type behavior be blocked": an import map is an inline script to the policy.
+    let nonce = crate::csp::element_nonce(page, info.node);
+    if !crate::csp::inline_allowed(page, crate::csp::InlineKind::Script, &nonce, &info.inline_text, Some(info.node)) {
         return;
     }
     // CSP `script-src-elem`, as for the loader's import maps: a blocked one is not registered.

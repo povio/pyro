@@ -638,18 +638,22 @@ impl DocumentMutator<'_> {
             set_input_checked_state(element, value.to_string());
         } else if &**tag == "img" && matches!(&**attr, "src" | "crossorigin" | "referrerpolicy") {
             self.eager_op_queue.push(SpecialOp::LoadImage(node_id));
-        } else if (tag, attr) == tag_and_attr!("embed", "src")
-            // pyro: an image button fetches its `src` like `<img>`;
-            // `type` becoming "image" starts the load (HTML "image button
-            // state": the type changing to Image Button updates the image data).
-            || (*tag == local_name!("input")
-                && (*attr == local_name!("src") || *attr == local_name!("type"))
-                && crate::layout::replaced::is_image_input(element))
+        } else if *tag == local_name!("input")
+            && matches!(&**attr, "src" | "type" | "referrerpolicy")
+            && crate::layout::replaced::is_image_input(element)
         {
+            // pyro: an image button fetches its `src` like `<img>`; `type` becoming "image" starts the
+            // load (HTML "image button state": the type changing to Image Button updates the image
+            // data). Queued like an `<img>`'s, so the attributes a batch sets (`src`, `referrerpolicy`
+            // in either order) make ONE request, with all of them.
+            self.eager_op_queue.push(SpecialOp::LoadImage(node_id));
+        } else if (tag, attr) == tag_and_attr!("embed", "src") {
             self.load_image(node_id);
-        } else if (tag, attr) == tag_and_attr!("video", "poster")
+        } else if matches!((&**tag, &**attr), ("video", "poster" | "referrerpolicy")) {
+            // pyro: a poster is requested under the `referrerpolicy` of the batch that set it (queued: see above).
+            self.eager_op_queue.push(SpecialOp::LoadImage(node_id));
+        } else if (tag, attr) == tag_and_attr!("object", "data")
             // pyro: an `<object>`'s image (`load_image`).
-            || (tag, attr) == tag_and_attr!("object", "data")
             || (tag, attr) == tag_and_attr!("object", "type")
         {
             self.load_image(node_id);
@@ -1093,6 +1097,18 @@ impl DocumentMutator<'_> {
                 }
                 node.mark_ancestors_dirty();
             }
+            // pyro: the types of an active view transition changed (`transition.types.add()`
+            // while it runs): the bit `:active-view-transition-type()` depends on stays set, so
+            // the element's subtree is restyled here (a root, once per change of the types).
+            let vt_types = crate::has_invalidation::pyro_view_transition_types;
+            let was = self.doc.nodes[node_id]
+                .element_data()
+                .and_then(|e| vt_types(e.attrs.state(&name.local)))
+                .map(str::to_owned);
+            let now = value.and_then(|v| vt_types(Some(v)));
+            if was.is_some() && now.is_some() && was.as_deref() != now {
+                self.doc.nodes[node_id].set_restyle_hint(RestyleHint::restyle_subtree());
+            }
             // pyro: the `view-transition-contain` token (the scope of an element-scoped view
             // transition until its update callback is done): the element keeps the border-box size
             // of its last layout, from before the token came, until the token goes
@@ -1203,6 +1219,8 @@ impl DocumentMutator<'_> {
                         | "accent"
                         | "accentunder"
                         | "form"
+                        // An `<mtd>`'s span (`layout::table`).
+                        | "columnspan"
                 ));
         // A table's `cellpadding` is a presentational hint on its cells, not on the table.
         let restyles_cells = *attr == local_name!("cellpadding")
@@ -2231,8 +2249,16 @@ impl<'doc> DocumentMutator<'doc> {
         // pyro: an `<img>` showing its alt text (`ElementData::image_broken`) is an image again
         // while it loads a new source; one with no usable source shows its alt text.
         let is_img = node.element_data().is_some_and(|e| e.name.local == local_name!("img"));
-        let usable = node.attr(attr.clone()).filter(|src| !src.is_empty()).is_some_and(|src| self.doc.resolve_url(src).is_some());
-        if is_img && node.element_data().is_some_and(|e| e.image_broken) && usable {
+        // An image button (`<input type=image>`) shows its `alt` text while it has no image too.
+        let shows_alt = is_img || node.element_data().is_some_and(crate::layout::replaced::is_image_input);
+        // pyro: a `srcset` is a pending request too (HTML "update the image data": an image whose
+        // `srcset` or `src` is set has a request, and is not broken while it is made; Chromium keeps
+        // the replaced box meanwhile), so an `<img srcset>` without `src` is no alt text box (WPT
+        // html/semantics/embedded-content/the-img-element/update-the-image-data
+        // `not-broken-while-load-task-scheduled`). (`<input type=image>` has no `srcset`.)
+        let usable = node.attr(attr.clone()).filter(|src| !src.is_empty()).is_some_and(|src| self.doc.resolve_url(src).is_some())
+            || (is_img && node.attr(local_name!("srcset")).is_some_and(|srcset| !srcset.trim().is_empty()));
+        if shows_alt && node.element_data().is_some_and(|e| e.image_broken) && usable {
             let alt_children = std::mem::take(&mut self.doc.nodes[target_id].children);
             for child in alt_children {
                 self.doc.remove_node_from_tree(child);
@@ -2244,7 +2270,7 @@ impl<'doc> DocumentMutator<'doc> {
             self.doc.nodes[target_id].clear_layout_cache();
             self.doc.nodes[target_id].insert_damage(ALL_DAMAGE);
         }
-        if is_img && !usable {
+        if shows_alt && !usable {
             self.doc.show_image_alt_text(target_id);
             return;
         }
@@ -2258,11 +2284,19 @@ impl<'doc> DocumentMutator<'doc> {
                 // attribute": a missing value is no CORS, an invalid one `anonymous`), its
                 // response kept apart from the same URL fetched otherwise.
                 let mut options = blitz_traits::net::FetchOptions::default();
-                if is_img {
+                // pyro: `referrerpolicy` is honoured by an `<img>`, a `<video poster>` and an image
+                // button (`<input type=image>`), as Chrome does; `<object>` and the other elements
+                // ignore it (`pyro-browser` `element_referrer_policy`).
+                let policy_honoured = is_img
+                    || is_video
+                    || self.doc.nodes[target_id].element_data().is_some_and(crate::layout::replaced::is_image_input);
+                if policy_honoured {
                     options.referrer_policy = node.attrs().and_then(|attrs| attrs.iter().find(|attr| attr.name.ns == markup5ever::ns!() && &*attr.name.local == "referrerpolicy")).and_then(|attr| {
                         ["no-referrer", "no-referrer-when-downgrade", "origin", "origin-when-cross-origin", "same-origin", "strict-origin", "strict-origin-when-cross-origin", "unsafe-url"]
                             .into_iter().find(|token| attr.value.eq_ignore_ascii_case(token)).map(str::to_owned)
                     });
+                }
+                if is_img {
                     if let Some(value) = node.attr(local_name!("crossorigin")) {
                         options.cors = Some(if value.eq_ignore_ascii_case("use-credentials") {
                             blitz_traits::net::CorsCredentials::Include

@@ -978,9 +978,24 @@
       then(writer.ready.promise, () => {
         if (shuttingDown) return;
         readerRead(reader, {
+          // ReadableStreamPipeTo "chunk steps": the write happens in a queued microtask, so a source
+          // `enqueue()` returns before the destination's `write()` runs; the next read starts after it.
+          // `currentWrite` is set at once to a promise that follows the queued write, so a shutdown
+          // that starts in between still waits for this chunk ("wait until every chunk that has
+          // been read has been written") and never releases the writer under it.
           chunk(value) {
-            currentWrite = then(writerWrite(writer, value), undefined, noop);
-            step();
+            const queued = defer();
+            currentWrite = queued.promise;
+            microtask(() => {
+              let write;
+              try {
+                write = writerWrite(writer, value);
+              } catch (e) {
+                write = rejected(e);
+              }
+              queued.resolve(then(write, undefined, noop));
+              step();
+            });
           },
           close: noop,
           error: noop,

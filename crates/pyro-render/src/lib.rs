@@ -63,7 +63,7 @@ use peniko::{Color, Fill};
 pub use compare::{
     compare, decode_png, diff_image, encode_jpeg, encode_png, encode_rgb24, encode_yuv420p, CompareResult,
 };
-pub use geometry::{child_index_builds, inline_index_builds, BoxPosition, BoxQuads, LayoutBox, StickyBox, TextWord};
+pub use geometry::{child_index_builds, inline_index_builds, inline_root_walks, BoxPosition, BoxQuads, LayoutBox, StickyBox, TextWord};
 pub use hash::scene_hash;
 pub use hit::{HitProbe, HitVisit};
 pub use blitz_paint::HitShape;
@@ -128,6 +128,11 @@ pub mod sync_profile {
 /// Inline layouts Blitz built (shaped) on this thread, and their text bytes.
 pub fn blitz_rebuilds() -> (u64, u64) {
     blitz_dom::phase_profile::rebuilds()
+}
+
+/// Times the default-width probe of a text field shaped a font on this thread (a cache miss).
+pub fn blitz_square_font_shapings() -> u64 {
+    blitz_dom::square_font_shapings()
 }
 
 /// Nodes Blitz's style traversal visited on this thread.
@@ -2220,6 +2225,8 @@ impl Renderer {
         let viewport_size = (f64::from(viewport_width), f64::from(viewport_height));
         let scope = mirror.node(root).filter(|id| Some(*id) != document_root);
         *work = work.checked_sub(doc.tree().len() as u64)?;
+        // The old state's group styles by participant name (`BaseDocument::set_transition_old_styles`).
+        let mut group_styles: Vec<(String, String)> = Vec::new();
         let (valid, _) = self.collect_transition_boxes(page, root, |id, key, name| {
             if name.len() > 1024 { return false; }
             let Some(node) = doc.get_node(id) else { return false; };
@@ -2245,6 +2252,7 @@ impl Renderer {
             let size = if Some(id) == document_root { viewport_size } else { (size.width as f64 * scale, size.height as f64 * scale) };
             boxes.push(TransitionBox { key, name: name.to_owned(), size, transform: transform.as_coeffs(), ink: [0.0, 0.0, size.0, size.1], image: None });
             ids.push(id);
+            if old { group_styles.push((if name == "match-element" { format!("-ua-vt-{key}") } else { name.to_owned() }, doc.group_style_declarations(id))); }
             true
         });
         if !valid { return None; }
@@ -2273,7 +2281,7 @@ impl Renderer {
                 let ink = if Some(id) == document_root {
                     let [_, _, _, _, left, top] = record.transform;
                     kurbo::Rect::new(-left, -top, viewport_size.0 - left, viewport_size.1 - top)
-                } else { ink };
+                } else { clamp_transition_ink(ink, *phase, record.transform, viewport_size) };
                 record.ink = [ink.x0-phase.0, ink.y0-phase.1, ink.x1-phase.0, ink.y1-phase.1];
                 if !ink.is_finite() { return None; }
                 let (width, height) = (ink.width() as u32, ink.height() as u32);
@@ -2288,6 +2296,11 @@ impl Renderer {
                 record.image = Some(RgbaImage { width, height, data });
                 Some(())
             })))?;
+        }
+        if old {
+            if let Some(mirror) = self.mirrors.get_mut(&page) {
+                if let Some(origin) = mirror.node(root) { mirror.doc.set_transition_old_styles(origin, group_styles); }
+            }
         }
         Some(boxes)
     }
@@ -2554,6 +2567,17 @@ impl Renderer {
         m.doc.starting_style(m.node(key)?)
     }
 
+    /// [`Self::element_starting_style`] of the element's `::before` (`pseudo` 1) or `::after` (2).
+    pub fn element_pseudo_starting_style(
+        &self,
+        page: u64,
+        key: u64,
+        pseudo: u8,
+    ) -> Option<style::servo_arc::Arc<style::properties::ComputedValues>> {
+        let m = self.mirrors.get(&page)?;
+        m.doc.pseudo_starting_style(m.node(key)?, pseudo)
+    }
+
     /// Whether the element keyed `key` in `page`'s persistent document is
     /// outside every `display: none` subtree of the rendered (flat) tree, as
     /// of the last style sync, read from the styles Stylo keeps on the nodes
@@ -2693,7 +2717,10 @@ impl Renderer {
             (Some(id), 3) => Some(m.doc.get_node(id)?.after()?),
             (subject, _) => subject,
         };
-        let axis = match axis {
+        // (4 and up: the axis 0 to 3 of a CSS `scroll(nearest)` timeline, whose `source` is the element
+        // it belongs to and which finds its scroll container itself.)
+        let nearest = axis >= 4;
+        let axis = match axis % 4 {
             1 => ScrollAxis::Inline,
             2 => ScrollAxis::X,
             3 => ScrollAxis::Y,
@@ -2704,7 +2731,16 @@ impl Renderer {
             2 => InsetValue::Fraction(v),
             _ => InsetValue::Auto,
         });
-        let r = blitz_dom::scroll_timeline::timeline_ranges(&m.doc, source, subject, axis, inset)?;
+        let r = if nearest {
+            let target = match (source?, pseudo) {
+                (id, 2) => m.doc.get_node(id)?.before()?,
+                (id, 3) => m.doc.get_node(id)?.after()?,
+                (id, _) => id,
+            };
+            blitz_dom::scroll_timeline::nearest_timeline_ranges(&m.doc, target, axis)?
+        } else {
+            blitz_dom::scroll_timeline::timeline_ranges(&m.doc, source, subject, axis, inset)?
+        };
         let src = match r.source {
             Some(id) => Some(m.key_of(id)?),
             None => None,
@@ -3006,7 +3042,10 @@ impl Renderer {
         let mut stack: Vec<_> = doc.try_root_element().map(|root| root.id).into_iter().collect();
         while let Some(id) = stack.pop() {
             let Some(node) = doc.get_node(id) else { continue };
-            stack.extend(node.children.iter().rev().copied());
+            // (The items of a flex or grid container in order-modified document order: the paint order.)
+            let mut children = node.children.to_vec();
+            hit::order_items(doc, id, &mut children);
+            stack.extend(children.iter().rev().copied());
             if !node.is_element() {
                 continue;
             }
@@ -3330,6 +3369,32 @@ impl Renderer {
         let (image, timings) = self.raster(painted, backend);
         Ok((image, hash, timings))
     }
+}
+
+/// The part of an element's ink (scene space, its border box's top left at `phase`) that a view
+/// transition rasterizes when the whole of it is too big to (`pyro_canvas::valid_size`): a massive
+/// element is captured over the viewport, a viewport's width and height more on every side
+/// (`transform` maps the element to the viewport), or, with none of it near the viewport, over a
+/// viewport's worth of it from its top left corner (css-view-transitions-1 "capture the image": a
+/// UA may clip a massive image; Chrome keeps what can show). The image is drawn at its ink's
+/// offset, so a part of the element shows where that part is (`object-fit: none`). An ink that fits is
+/// kept whole.
+pub(crate) fn clamp_transition_ink(ink: Rect, phase: (f64, f64), transform: [f64; 6], viewport: (f64, f64)) -> Rect {
+    let (width, height) = (ink.width(), ink.height());
+    if !(width.is_finite() && height.is_finite()) || width < 1.0 || height < 1.0
+        || pyro_canvas::valid_size(width as u32, height as u32) { return ink; }
+    let local = Rect::new(ink.x0 - phase.0, ink.y0 - phase.1, ink.x1 - phase.0, ink.y1 - phase.1);
+    let (viewport_width, viewport_height) = viewport;
+    let to_viewport = Affine::new(transform);
+    let near = (to_viewport.determinant().abs() > 1e-12).then(|| {
+        to_viewport.inverse().transform_rect_bbox(Rect::new(-viewport_width, -viewport_height, 2.0 * viewport_width, 2.0 * viewport_height))
+    });
+    let part = |rect: Rect| { let part = local.intersect(rect); (part.width() > 0.0 && part.height() > 0.0).then_some(part) };
+    let chosen = near.and_then(part)
+        .or_else(|| part(Rect::new(0.0, 0.0, viewport_width, viewport_height)))
+        .unwrap_or(Rect::new(local.x0, local.y0, local.x0, local.y0));
+    // Whole pixels, so the image's size is what its ink's width and height say.
+    Rect::new(chosen.x0.floor() + phase.0, chosen.y0.floor() + phase.1, chosen.x1.ceil() + phase.0, chosen.y1.ceil() + phase.1)
 }
 
 /// Premultiplied RGBA8 (the rasterizers' output) to straight alpha.
@@ -4620,6 +4685,33 @@ mod settle_resolution_tests {
             },
             target,
         )
+    }
+
+    /// A transition tree's boxes are anonymous nodes created flagged (`damaged_descendants`) that no clearing pass
+    /// reaches, so their flag stays set after the scope and the root were cleaned. Damage on one of them (a containing
+    /// block that lost a hoisted box, the tree's teardown) must still flag its ancestors: `mark_damaged` used to stop at
+    /// the box's own set flag, leaving the damage out of reach of every walk that skips a clean subtree (and, with
+    /// debug assertions, tripping the "a flagged node's ancestors are flagged" assertion).
+    #[test]
+    fn damage_in_a_transition_tree_flags_the_scope_and_the_root() {
+        let (snap, key) = fixture("<!doctype html><style>body{margin:0}#box{width:50px;height:20px;view-transition-name:t}</style><div id=box></div>");
+        let fetcher: Arc<dyn Fetcher> = Arc::new(NoFetch);
+        let mut renderer = Renderer::new();
+        renderer.sync_layout(&snap, &fetcher).unwrap();
+        let tile = TransitionBox { key, name: "t".into(), size: (50.0, 20.0), transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], ink: [0.0; 4], image: None };
+        assert!(renderer.set_transition_boxes(1, key, &[tile.clone()], &[tile]).is_some());
+        renderer.sync_layout(&snap, &fetcher).unwrap();
+        let doc = &renderer.mirrors[&1].doc;
+        let scope = renderer.mirrors[&1].node(key).unwrap();
+        let boxes: Vec<_> = doc.tree().iter().filter(|(_, n)| n.is_anonymous() && n.parent == Some(scope)).map(|(id, _)| id).collect();
+        assert!(!boxes.is_empty(), "the tree's root box hangs off the scope");
+        assert!(!doc.get_node(scope).unwrap().has_damaged_descendants(), "the resolve cleaned the scope");
+        assert!(!doc.root_element().has_damaged_descendants(), "and the root");
+        let tree_box = doc.get_node(boxes[0]).unwrap();
+        assert!(tree_box.has_damaged_descendants(), "a tree box keeps the flag it was created with");
+        tree_box.mark_damaged();
+        assert!(doc.get_node(scope).unwrap().has_damaged_descendants(), "damage in the tree reaches the scope");
+        assert!(doc.root_element().has_damaged_descendants(), "and the root");
     }
 
     #[test]

@@ -1150,7 +1150,7 @@ impl Node {
                     corner_exponents: parent.cb_corner_exponents,
                 });
             let previous = crate::stylo_to_kurbo::MOTION_CONTAINING_BLOCK.with(|c| c.replace(motion));
-            let resolved = crate::stylo_to_kurbo::resolve_transform(box_styles, reference_box);
+            let resolved = crate::stylo_to_kurbo::resolve_transform_zoomed(box_styles, reference_box, s.effective_zoom.value());
             crate::stylo_to_kurbo::MOTION_CONTAINING_BLOCK.with(|c| c.set(previous));
             // pyro: an anonymous box has no `transform-style` of its own: it is in its parent's
             // 3D rendering context, if any, and passes it on (CSS Transforms 2 WPT
@@ -1399,6 +1399,28 @@ impl Node {
             taffy::DetailedLayoutInfo::FlexReadingOrder(items) => Some(items),
             _ => None,
         }
+    }
+
+    /// pyro: whether this element's style has a gap decoration to paint: a `column-rule-style` or
+    /// `row-rule-style` with a value other than `none` and `hidden` (css-gaps-1). A flex container
+    /// that does keeps its lines (`ElementData::flex_lines`); the style is `rebuild_box` damage, so a
+    /// change of it lays the container out again.
+    pub fn paints_gap_rules(&self) -> bool {
+        use style::values::generics::column::RuleEntry;
+        let Some(style) = self.primary_styles() else { return false };
+        let column = style.get_column();
+        let draws = |list: &style::values::computed::column::RuleStyle| {
+            list.0.iter().any(|entry| match entry {
+                RuleEntry::Single(style) => !style.none_or_hidden(),
+                RuleEntry::Repeat(_, styles) => styles.iter().any(|style| !style.none_or_hidden()),
+            })
+        };
+        draws(&column.column_rule_style) || draws(&column.row_rule_style)
+    }
+
+    /// pyro: the lines of this flex container, when it paints gap decorations (`paints_gap_rules`).
+    pub fn flex_lines(&self) -> Option<&taffy::FlexLinesInfo> {
+        self.element_data()?.flex_lines.as_deref()
     }
 
     /// Placed in-flow items of this grid, as recorded by Taffy.
@@ -1734,9 +1756,16 @@ impl Node {
     /// The invariant is: if a node carries damage (or needs damage-phase
     /// processing such as pseudo-element style syncing), then it and all of
     /// its ancestors have `damaged_descendants` set.
+    ///
+    /// pyro: an anonymous box's flag is not maintained (`mark_layout_changed`, the invariant's
+    /// exception): a transition tree's boxes are created flagged and no clearing pass reaches
+    /// them, so one with the flag set says nothing about its ancestors. The walk goes on past
+    /// such a box, as `mark_layout_changed` does, or the damage of a box of the tree (its
+    /// containing block lost a hoisted box) would stop there and never reach the scope's
+    /// element or the root.
     pub fn mark_damaged(&self) {
         if let Some(flag) = self.damaged_descendants_flag() {
-            if flag.swap(true, Ordering::Relaxed) {
+            if flag.swap(true, Ordering::Relaxed) && !self.is_anonymous() {
                 #[cfg(debug_assertions)]
                 self.debug_assert_ancestors_flagged(self);
                 return;
@@ -1748,7 +1777,7 @@ impl Node {
             // If this ancestor already has damaged_descendants set, we can stop
             // because all further ancestors must also have it set
             if let Some(flag) = parent.damaged_descendants_flag() {
-                if flag.swap(true, Ordering::Relaxed) {
+                if flag.swap(true, Ordering::Relaxed) && !parent.is_anonymous() {
                     #[cfg(debug_assertions)]
                     self.debug_assert_ancestors_flagged(parent);
                     break;
@@ -2879,7 +2908,7 @@ impl Node {
             return None;
         }
         // pyro: nor is a box a line clamp discarded (`layout::line_clamp`): it is not painted.
-        if self.flags.contains(NodeFlags::HIDDEN_BY_CLAMP) || self.hidden_by_anchor() {
+        if self.flags.contains(NodeFlags::HIDDEN_BY_CLAMP) || self.hidden_by_anchor_in_ancestry() {
             return None;
         }
 

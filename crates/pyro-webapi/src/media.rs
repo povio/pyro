@@ -659,7 +659,13 @@ fn handle(page: &Rc<PageDom>, event: &MediaEvent) {
         MediaChange::Src => load(page, node),
         MediaChange::Inserted => {
             let (empty, has_object) = peek(page, node, |st| (st.network == NETWORK_EMPTY, st.src_object.is_some()));
-            if empty && (has_object || has_src(page, node) || !source_children(page, node).is_empty()) {
+            // HTML "insertion steps": resource selection only for an element at NETWORK_EMPTY. An element adopted
+            // from another document of this page tree (`iframe.contentDocument.body.append(video)`) has its state
+            // in that document's page, not an empty one here: its error or idle load must not start over.
+            if empty
+                && (has_object || has_src(page, node) || !source_children(page, node).is_empty())
+                && !state_in_other_document(page, node)
+            {
                 resource_selection(page, node);
             }
         }
@@ -708,6 +714,18 @@ fn handle(page: &Rc<PageDom>, event: &MediaEvent) {
 /// HTML "show poster flag": no text track cue is current while it is set.
 pub(crate) fn show_poster(page: &PageDom, node: NodeId) -> bool {
     peek(page, node, |st| st.show_poster)
+}
+
+/// Whether `node` has loaded (or failed to load) as a media element of another document of this page's frame tree
+/// sharing its DOM: the state of an element moved across documents stays with the page that made it.
+fn state_in_other_document(page: &Rc<PageDom>, node: NodeId) -> bool {
+    page.hooks().is_some_and(|hooks| {
+        hooks.frame_tree().iter().any(|other| {
+            !Rc::ptr_eq(other, page)
+                && Rc::ptr_eq(&other.dom, &page.dom)
+                && other.media.elements.borrow().get(&node).is_some_and(|st| st.network != NETWORK_EMPTY)
+        })
+    })
 }
 
 fn has_src(page: &PageDom, node: NodeId) -> bool {
@@ -1016,7 +1034,8 @@ fn load(page: &Rc<PageDom>, node: NodeId) {
     with(page, node, |st| {
         st.rate = st.default_rate;
         st.error = None;
-        st.current_src.clear();
+        // `currentSrc` is not reset by the load algorithm: the resource selection algorithm replaces it once a
+        // URL parsed (or empties it for a `srcObject`, in `select`); a load that fails keeps the old value (Chrome).
         st.can_autoplay = true;
         st.pointer = None;
         st.show_poster = true;
@@ -1153,6 +1172,8 @@ fn select(page: &Rc<PageDom>, node: NodeId, generation: u32) {
     with(page, node, |st| st.network = NETWORK_LOADING);
     queue_event(page, node, generation, "loadstart");
     if let Some(object) = object {
+        // Object mode: "set the currentSrc attribute to the empty string".
+        with(page, node, |st| st.current_src.clear());
         // A MediaStream with no track that can deliver data (no tracks, ended ones, or the remote tracks of a
         // connection that has no transport) has nothing to play: the element stays at HAVE_NOTHING with no
         // metadata, as in Chrome, until it is given another stream.
@@ -1263,6 +1284,16 @@ fn next_source(page: &Rc<PageDom>, node: NodeId, generation: u32) {
 fn fetch_resource(page: &Rc<PageDom>, node: NodeId, generation: u32, resource: Resource, source: Option<NodeId>) {
     if let Resource::Url(url) = &resource {
         if url.starts_with("blob:") {
+            // CSP3 "Should request be blocked": a blob: URL is a media request like any other, so `media-src`
+            // governs it (blockedURI "blob"); the element gets its `error` (no fetch goes through the
+            // loader for a blob URL, which is where other media requests are checked).
+            let blocked = pyro_net::Url::parse(url).is_ok_and(|u| {
+                crate::csp::check_request(page, pyro_net::csp::CspRequest::new(u, pyro_net::csp::RequestDest::Media), None).is_err()
+            });
+            if blocked {
+                fetched(page, node, generation, source, Seek::default(), Err("blocked by Content Security Policy".into()));
+                return;
+            }
             if let Some(attached) = mse_playback::attach(page, node, generation, url) {
                 if !attached {
                     fetched(page, node, generation, source, Seek::default(), Err(FORMAT_ERROR.into()));
@@ -1423,7 +1454,7 @@ fn fetched(
         Ok(info) => {
             // A video track a decoder of this build may read: its bytes
             // stay for the frames (decoded on first use).
-            let decoders = pyro_media::video::AV1 || pyro_media::video::H264;
+            let decoders = pyro_media::video::AV1 || pyro_media::video::H264 || pyro_media::video::VPX;
             if let Some((bytes, clean)) = body.filter(|_| decoders && info.video.is_some() && is_video(page, node)) {
                 with(page, node, |st| {
                     st.frames = Some(Box::new(VideoFrames { bytes: Some(Bytes::from(bytes)), player: None, clean }))

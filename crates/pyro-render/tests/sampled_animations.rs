@@ -77,6 +77,7 @@ fn css(name: &str, easing: Option<&str>, progress: f64) -> Effect {
         composite: Composite::Replace,
         iteration_accumulate: 0,
         timeline: None,
+        range_offsets: None,
     }
 }
 
@@ -99,6 +100,7 @@ fn text(frames: &[(f64, &str)], progress: f64, easing: Option<&str>) -> Effect {
         composite: Composite::Replace,
         iteration_accumulate: 0,
         timeline: None,
+        range_offsets: None,
     }
 }
 

@@ -136,13 +136,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             return Ok(s.null());
         };
         let mut frames = Vec::with_capacity(steps.len());
-        for (offset, easing, composite, values) in steps {
+        for (offset, easing, composite, values, range) in steps {
             let mut properties = Vec::with_capacity(values.len());
             for (name, value, underlying) in values {
                 properties.push(s.array(&[s.string(&name), s.string(&value), s.string(&underlying)])?.value());
             }
             frames.push(s.array(&[s.number(offset), easing.as_deref().map_or_else(|| s.null(), |v| s.string(v)),
-                composite.as_deref().map_or_else(|| s.null(), |v| s.string(v)), s.array(&properties)?.value()])?.value());
+                composite.as_deref().map_or_else(|| s.null(), |v| s.string(v)), s.array(&properties)?.value(),
+                match &range { Some((name, pct)) => s.array(&[s.string(name), s.number(*pct)])?.value(), None => s.null() }])?.value());
         }
         Ok(s.array(&frames)?.value())
     })?;
@@ -245,6 +246,22 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.boolean(text.len() <= 4096 && matches!(pyro_dom::stylo::parse_pseudo_arg(&text), pyro_dom::stylo::PseudoArg::Pseudo(_))))
     })?;
     natives.set_atom("validViewPseudo", valid_pseudo.value())?;
+    // `fireCssEvent(id, type)`: the animation event of a scroll-driven CSS animation whose phase
+    // changed with the scroll position (animations.js `sendCssEvents`).
+    let fire_css_event = s.function("fireCssEvent", |s, _this, a| {
+        let Ok(page) = page_of(s) else { return Ok(s.undefined()) };
+        let id = a.get(0).to_number()? as u64;
+        let ty = a.get(1).to_string()?;
+        let ty = match ty.as_str() {
+            "animationstart" => "animationstart",
+            "animationiteration" => "animationiteration",
+            "animationend" => "animationend",
+            _ => return Ok(s.undefined()),
+        };
+        crate::animation_events::fire_driven_event(&page, id, ty);
+        Ok(s.undefined())
+    })?;
+    natives.set_atom("fireCssEvent", fire_css_event.value())?;
     // `report(key, state)`: an Animation object's state after a change, for
     // the values sampled into the cascade (animation_frame.rs); `state` null
     // once it has no effect.

@@ -164,6 +164,9 @@ fn make_node_wrapper<'s>(
         (true, false) => pyro_js::IdentityKey::OWNED,
     });
     let wrapper = wrap_node_kind(s, page, id, ty, class, data, k)?;
+    if ty == NodeType::Document {
+        define_document_unforgeables(s, page, wrapper)?;
+    }
     // A wrapper of a node in the active document lives as long as the node
     // is connected, as in other browsers (expandos survive, and a selector
     // engine that touches every element does not make the garbage collector
@@ -547,6 +550,8 @@ impl JsClass for Node {
             Ok(s.boolean(n.page().dom.borrow().is_connected(n.id).js()?))
         });
         def.getter("baseURI", |s, n| {
+            // A `<base>` a `base-uri` policy has not checked yet is ignored (CSP3 §6.3.2).
+            crate::csp::resolve_base_uri(n.page());
             let dom = n.page().dom.borrow();
             let doc = dom.node_document(n.id).js()?;
             Ok(s.string(dom.document_base_url(doc).js()?))
@@ -977,6 +982,8 @@ impl JsClass for ProcessingInstruction {
     type Parent = CharacterData;
     fn define(def: &mut ClassDef<Self>) {
         def.getter("target", |s, n| Ok(s.string(&n.page().dom.borrow().node_name(n.id).js()?)));
+        // LinkStyle: the sheet of an `xml-stylesheet` instruction (null for any other, and until loaded).
+        def.getter("sheet", crate::css::element_sheet);
         // `new ProcessingInstruction(target, data = "")` (DOM): as `createProcessingInstruction`
         // on the current document.
         def.constructor(1, |s, nt, a| {
@@ -1145,8 +1152,71 @@ pub fn wrap_new_node<'s, C: JsClass<Data = NodeData>>(
     let owned = s.owned_wrappers() && page.wrapper_slot_free(s.realm_id(), id.index());
     let key = if owned { pyro_js::IdentityKey::OWNED } else { page.node_identity(id) };
     let wrapper = s.wrap_new::<C>(data, new_target, Some(key))?;
+    if matches!(page.dom.borrow().node(id).js()?.kind, NodeKind::Document(_)) {
+        define_document_unforgeables(s, page, wrapper)?;
+    }
     register_node_wrapper(s, page, id, wrapper, owned, false);
     Ok(wrapper)
+}
+
+/// The `location` of the document `this` (the getter's and setter's receiver), `None` when it
+/// has no browsing context; a TypeError for any other receiver.
+fn document_location<'s>(s: &Scope<'s>, this: Value<'s>) -> JsResult<Option<Object<'s>>> {
+    let (page, id) = {
+        let n = s.unwrap::<Node>(this).ok_or_else(|| JsError::Type("Illegal invocation".into()))?;
+        (n.page().clone(), n.id)
+    };
+    if !matches!(page.dom.borrow().node(id).js()?.kind, NodeKind::Document(_)) {
+        return Err(JsError::Type("Illegal invocation".into()));
+    }
+    // (Not the document of a browsing context that shows it now: detached, a frame's previous document that
+    // other documents' script may still hold, or disposed.)
+    let has_context = page.document() == id && !page.is_detached() && !page.is_disposed();
+    Ok(if has_context { s.global().get_atom("location")?.as_object() } else { None })
+}
+
+/// HTML `Document.location` is `[LegacyUnforgeable]` and `[PutForwards=href]`: every document
+/// has its own non-configurable, enumerable accessor, whose getter and setter are one pair of
+/// functions per realm (WebIDL "define the unforgeable regular attributes"; WPT
+/// `document_location.html`). `document.location = url` is `document.location.href = url`, a
+/// navigation. A document without a browsing context has a null `location`, which has no `href`
+/// to forward to. The property is defined with the `Object.defineProperty` the realm captured
+/// before page script ran, through a descriptor with no prototype, so a patched
+/// `Object.prototype` (`value`, `get`) cannot change what is defined.
+fn define_document_unforgeables<'s>(s: &Scope<'s>, page: &PageDom, wrapper: Object<'s>) -> JsResult<()> {
+    let realm = s.realm_id();
+    let cached = page.document_unforgeables.borrow().get(&realm).map(|p| p.get(s));
+    let desc = match cached.and_then(|v| v.as_object()) {
+        Some(desc) => desc,
+        None => {
+            let get = s.function("get location", move |s, this, _args| {
+                Ok(match document_location(s, this)? {
+                    Some(location) => location.value(),
+                    None => s.null(),
+                })
+            })?;
+            let set = s.function("set location", move |s, this, args| {
+                match document_location(s, this)? {
+                    Some(location) => location.set("href", args.get(0))?,
+                    None => return Err(JsError::Type("Cannot set properties of null (setting 'href')".into())),
+                }
+                Ok(s.undefined())
+            })?;
+            let desc = s.object();
+            desc.set_prototype(s.null());
+            desc.set_atom("get", get.value())?;
+            desc.set_atom("set", set.value())?;
+            desc.set_atom("enumerable", s.boolean(true))?;
+            desc.set_atom("configurable", s.boolean(false))?;
+            page.document_unforgeables.borrow_mut().insert(realm, pyro_js::Persistent::new(s, desc.value()));
+            desc
+        }
+    };
+    let define = page.define_properties.borrow().get(&realm).map(|p| p.get(s));
+    if let Some(define) = define.and_then(|v| v.as_object()) {
+        define.call(None, &[wrapper.value(), s.string("location"), desc.value()])?;
+    }
+    Ok(())
 }
 
 // ----- fragments ------------------------------------------------------------
@@ -2227,6 +2297,11 @@ impl JsClass for Document {
         // stay inline-cacheable.
         def.named_properties_are_announced();
         def.named(false, |s, n, name| {
+            // WebIDL named property visibility: a [LegacyUnforgeable] own property of the document
+            // (`location`, `define_document_unforgeables`) hides a same-named element (`<form name=location>`).
+            if name == "location" {
+                return Ok(None);
+            }
             let page = n.page();
             let found = page.dom.borrow().document_named_elements(n.id, name).js()?;
             match found[..] {
@@ -2321,20 +2396,10 @@ impl JsClass for Document {
                 Ok(())
             },
         );
-        // HTML `Document.location` is `[PutForwards=href]`: `document.location = url` is
-        // `document.location.href = url`, a navigation. A document without a browsing context has
-        // a null `location`, which has no `href` to forward to.
-        def.accessor(
-            "location",
-            |s, n| Ok(if n.page().document() == n.id { s.global().get_atom("location")? } else { s.null() }),
-            |s, n, v| {
-                let location = if n.page().document() == n.id { s.global().get_atom("location")?.as_object() } else { None };
-                match location {
-                    Some(location) => location.set("href", v),
-                    None => Err(JsError::Type("Cannot set properties of null (setting 'href')".into())),
-                }
-            },
-        );
+        // `Document.location` is [LegacyUnforgeable]: an own accessor of every document, not a
+        // member of Document.prototype (`define_document_unforgeables`).
+        // (A document its frame left has no browsing context: `location` is null, as for a detached one:
+        // `document_location`.)
         def.pure_method("getElementById", 1, |s, n, a| {
             let r = with_arg_str(&a, 0, "getElementById", |id| n.page().dom.borrow().get_element_by_id(n.id, id).js())?;
             node_value(s, n.page(), r)
@@ -2678,3 +2743,4 @@ fn document_title_element(dom: &pyro_dom::Dom, doc: NodeId) -> Option<NodeId> {
     }
     None
 }
+

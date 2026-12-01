@@ -160,7 +160,9 @@ impl LocalFiles {
             let mut counts = IN_FLIGHT.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
             *counts.get_or_insert_with(Default::default).entry(owner.clone()).or_insert(0) += 1;
         }
-        let options = key.options().clone();
+        // (A font's request carries its sheet as referrer under its policy, which its key leaves
+        // out: `LayoutBodyKey::new`.)
+        let options = if kind == SubresourceKind::Font { options.clone() } else { key.options().clone() };
         let fetch = InFlight { bodies, key, owner, generation };
         loader.load(
             &document,

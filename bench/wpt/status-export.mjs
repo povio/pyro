@@ -100,10 +100,14 @@ export function pageOf(kind, e) {
   return row;
 }
 
-// The gates' committed baselines in `dir`, by kind.
+// The gates' committed baselines in `dir`, by kind. The testharness gate is the Linux one once its baseline exists
+// (wpt.yml), and baseline.json is then no longer refreshed.
 export function gateBaselines(dir) {
   const out = {};
-  for (const [kind, f] of Object.entries(BASELINE_FILES)) if (fs.existsSync(path.join(dir, f))) out[kind] = JSON.parse(fs.readFileSync(path.join(dir, f), 'utf8'));
+  for (const [kind, f] of Object.entries(BASELINE_FILES)) {
+    const file = [...(kind === 'testharness' ? ['baseline-linux.json'] : []), f].map((n) => path.join(dir, n)).find((n) => fs.existsSync(n));
+    if (file) out[kind] = JSON.parse(fs.readFileSync(file, 'utf8'));
+  }
   return out;
 }
 
@@ -123,6 +127,29 @@ export function withFull(baselines, fullDir) {
     out[kind] = { ...(gate ?? full), tests: { ...full.tests, ...(gate?.tests ?? {}) } };
   }
   return out;
+}
+
+// The newest whole-suite run in `data` for a WPT revision, other than `sha`'s own: its index entry, or null. Runs
+// written before the `whole` mark existed count when they ran about as many pages as the largest run did.
+export function latestWholeSuite(data, wpt, sha) {
+  const indexFile = path.join(data, 'index.json');
+  if (!fs.existsSync(indexFile)) return null;
+  const ran = (r) => Object.values(r.totals ?? {}).reduce((n, c) => n + c[1], 0);
+  const runs = (JSON.parse(fs.readFileSync(indexFile, 'utf8')).runs ?? []).filter(
+    (r) => r.sha !== sha && r.wpt === wpt && !r.carried && fs.existsSync(path.join(data, 'runs', `${r.sha}.json.gz`)),
+  );
+  const most = Math.max(0, ...runs.map(ran));
+  const whole = runs.filter((r) => r.whole ?? ran(r) >= most * 0.98);
+  return whole.length ? whole[whole.length - 1] : null;
+}
+
+// `run` with the pages only the whole suite runs taken from `whole` (a run of an earlier commit): a main push's own
+// export has just the gates' pages until its whole-suite run ends, and without these the site would count every
+// other page as not run. A page the gates run keeps the gates' entry.
+export function carryWholeSuite(run, whole) {
+  const kinds = { ...run.kinds };
+  for (const [kind, tests] of Object.entries(whole.kinds ?? {})) kinds[kind] = { ...tests, ...(run.kinds[kind] ?? {}) };
+  return { ...run, kinds };
 }
 
 export function runFromBaselines(baselines, meta) {
@@ -426,9 +453,26 @@ if (process.argv[1] && fs.realpathSync(process.argv[1]) === fileURLToPath(import
   const HERE = path.dirname(fileURLToPath(import.meta.url));
   if (cmd === 'export') {
     const dir = opt('--baselines', HERE);
-    const baselines = withFull(gateBaselines(dir), opt('--full', path.join(dir, 'full')));
-    const run = runFromBaselines(baselines, { sha: opt('--sha'), date: opt('--date'), source: 'ci' });
-    await writeRun(data, run, opt('--subject') ? { subject: opt('--subject') } : {});
+    // --full DIR: this commit's whole-suite run. Without it (a main push's gates): the newest whole-suite run on the
+    // results branch stands in for the pages the gates do not run, else the baselines committed in <baselines>/full.
+    const gates = gateBaselines(dir);
+    const meta = { sha: opt('--sha'), date: opt('--date'), source: 'ci' };
+    const wpt = Object.values(gates).find((b) => b.wpt?.revision)?.wpt.revision ?? null;
+    const whole = opt('--full') ? null : latestWholeSuite(data, wpt, meta.sha);
+    let run;
+    let mark;
+    if (opt('--full')) {
+      run = runFromBaselines(withFull(gates, opt('--full')), meta);
+      mark = { whole: true };
+    } else if (whole) {
+      run = carryWholeSuite(runFromBaselines(gates, meta), readMaybeGz(path.join(data, 'runs', `${whole.sha}.json.gz`)));
+      mark = { whole: false, carried: whole.sha };
+      console.log(`pages the gates do not run: from the whole-suite run of ${whole.sha.slice(0, 10)}`);
+    } else {
+      run = runFromBaselines(withFull(gates, path.join(dir, 'full')), meta);
+      mark = { whole: false };
+    }
+    await writeRun(data, run, { ...(opt('--subject') ? { subject: opt('--subject') } : {}), ...mark });
     console.log(`runs/${run.sha}.json.gz: ${KINDS.map((k) => `${k} ${Object.keys(run.kinds[k] ?? {}).length}`).join(', ')}`);
     // A new WPT revision: Chrome's results for it. A failure leaves the run without a Chrome column, not unpublished.
     if (argv.includes('--chrome') && run.wpt && !fs.existsSync(path.join(data, 'chrome', `${run.wpt}.json.gz`))) {

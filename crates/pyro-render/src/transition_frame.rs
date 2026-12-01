@@ -57,7 +57,8 @@ impl Resolved {
                 if allowance.work == 0 || allowance.pixels == 0 { return None; }
                 let before = allowance.work;
                 let phases: Vec<_> = self.frame.new.iter().zip(&self.targets).filter_map(|(item,target)|target.map(|_|super::transition_phase(item.transform))).collect();
-                let result = record_live(doc, &self.targets, &phases, &mut allowance, recordings, threshold);
+                let transforms: Vec<_> = self.frame.new.iter().zip(&self.targets).filter_map(|(item,target)|target.map(|_|item.transform)).collect();
+                let result = record_live(doc, &self.targets, &phases, &transforms, &mut allowance, recordings, threshold);
                 if result.is_none() { job.lease.debit_failure((before - allowance.work).max(1)); allowance.work = 0; }
                 result
             }).unwrap_or_default();
@@ -69,7 +70,18 @@ impl Resolved {
         let frame = &self.frame;
         let origin = self.origin;
         let live = &mut self.live;
+        let top_level = self.path.is_empty();
         with_doc(doc, &self.path, |doc| {
+            // The root's image is painted over the canvas's opaque base colour (white, or Chrome's dark
+            // Canvas for a dark colour scheme), not the page showing through it: the document of a
+            // top-level browsing context only. A child frame's canvas stays transparent (Chrome; WPT
+            // css-view-transitions `snapshot-containing-block-static-iframe`, `transition-in-empty-iframe`).
+            let base = (top_level && doc.try_root_element().is_some_and(|root| root.id == origin))
+                .then(|| if doc.page_color_scheme_is_dark() { [18, 18, 18] } else { [255; 3] });
+            let opaque = |raster: Raster, key: u64| match base {
+                Some(base) if key == frame.root => Raster { pixels: under_base(&raster.pixels, base), ..raster },
+                _ => raster,
+            };
             let mut groups = Vec::<Participant>::new();
             let mut indices = FxHashMap::default();
             let mut rasters = Vec::new();
@@ -85,11 +97,11 @@ impl Resolved {
                     let geometry = Some(Geometry { size: item.size, transform: item.transform });
                     if before {
                         part.old = geometry;
-                        rasters[index].0 = item.rgba.as_ref().map(|pixels| Raster { pixels: pixels.clone(), ink: item.ink, size: item.size });
+                        rasters[index].0 = item.rgba.as_ref().map(|pixels| opaque(Raster { pixels: pixels.clone(), ink: item.ink, size: item.size }, item.key));
                     } else {
                         part.new = geometry;
                         part.target = self.targets[offset];
-                        rasters[index].1 = part.target.and_then(|id|live.remove(&id));
+                        rasters[index].1 = part.target.and_then(|id|live.remove(&id)).map(|raster| opaque(raster, item.key));
                     }
                 }
             }
@@ -105,7 +117,18 @@ impl Resolved {
     }
 }
 
-fn record_live(doc: &mut BaseDocument, targets: &[Option<NodeId>], phases:&[(f64,f64)], budget: &mut pyro_dom::geometry::TransitionAllowance, recordings: &mut usize, threshold: Option<u8>) -> Option<FxHashMap<NodeId, blitz_dom::view_transition::Raster>> {
+/// Premultiplied RGBA8 `pixels` over the opaque colour `base`.
+fn under_base(pixels: &std::sync::Arc<Vec<u8>>, base: [u8; 3]) -> std::sync::Arc<Vec<u8>> {
+    let mut out = Vec::with_capacity(pixels.len());
+    for pixel in pixels.chunks_exact(4) {
+        let behind = 255 - u32::from(pixel[3]);
+        for channel in 0..3 { out.push((u32::from(pixel[channel]) + (u32::from(base[channel]) * behind + 127) / 255).min(255) as u8); }
+        out.push(255);
+    }
+    std::sync::Arc::new(out)
+}
+
+fn record_live(doc: &mut BaseDocument, targets: &[Option<NodeId>], phases:&[(f64,f64)], transforms:&[[f64;6]], budget: &mut pyro_dom::geometry::TransitionAllowance, recordings: &mut usize, threshold: Option<u8>) -> Option<FxHashMap<NodeId, blitz_dom::view_transition::Raster>> {
     use anyrender::{ImageRenderer, PaintScene};
     use blitz_dom::view_transition::Raster;
     use kurbo::{Affine, Rect};
@@ -130,11 +153,12 @@ fn record_live(doc: &mut BaseDocument, targets: &[Option<NodeId>], phases:&[(f64
         sizes.insert(*id,(size,area));
     }
     let mut images = FxHashMap::default();
-    let mut offsets = phases.iter();
+    let mut offsets = phases.iter().zip(transforms);
+    let window = (viewport.0 as f64, viewport.1 as f64);
     blitz_paint::record_transition_boxes(doc,&ids,phases,recordings,&mut budget.work,|id,scene,ink| {
-        let phase = offsets.next()?;
+        let (phase, transform) = offsets.next()?;
         let (size, reserved) = sizes.remove(&id)?;
-        let ink = if Some(id) == root { Rect::new(0.,0.,size.0,size.1) } else { ink };
+        let ink = if Some(id) == root { Rect::new(0.,0.,size.0,size.1) } else { super::clamp_transition_ink(ink, *phase, *transform, window) };
         if !ink.is_finite() { return None; }
         let (width,height) = (ink.width() as u32,ink.height() as u32);
         let mut data = Vec::new();

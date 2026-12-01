@@ -18,6 +18,8 @@ pub(crate) use store::{Handle, Namespace};
 use store::{Error, Kind, Lease, Mode, Mutation};
 
 const MODULE: &str = "lpOriginPrivateFileSystem";
+/// The hidden slot of a `File` made by `getFile()` that holds its entry.
+const BACKING: &str = "lpOpfsBacking";
 
 struct Entry;
 impl JsClass for Entry {
@@ -244,8 +246,21 @@ fn natives<'s>(s: &Scope<'s>, page: &PageDom) -> JsResult<Object<'s>> {
             "application/octet-stream" => "",
             mime => mime,
         };
-        Ok(s.wrap::<File>(BlobData { bytes: bytes.into(), mime: mime.into(), file: Some((name, mtime as f64)) }, None)?
-            .value())
+        let blob = s.wrap::<File>(BlobData { bytes: bytes.into(), mime: mime.into(), file: Some((name, mtime as f64)) }, None)?;
+        // The File remembers the entry it came from, so a later read can tell that the entry is gone.
+        s.set_hidden(blob, BACKING, a.get(0))?;
+        Ok(blob.value())
+    });
+    // FS "write a chunk" reads a Blob chunk's bytes; a File of an OPFS entry that was removed since
+    // `getFile()` has no bytes to read any more (Chrome: NotFoundError). Any other Blob passes.
+    operation!("checkBacking", |s, _, a| {
+        let Some(blob) = a.get(0).as_object() else { return Ok(s.undefined()) };
+        if let Some(backing) = s.get_hidden(blob, BACKING)? {
+            if let Some(handle) = s.unwrap::<Entry>(backing) {
+                handle.file_exists().map_err(js_error)?;
+            }
+        }
+        Ok(s.undefined())
     });
     operation!("openWritable", |s, _, a| {
         let exclusive = match a.get(2).to_string()?.as_str() {

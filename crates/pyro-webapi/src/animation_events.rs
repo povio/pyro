@@ -141,6 +141,16 @@ impl Timeline {
     pub(crate) fn is_live(&self) -> bool {
         self.live.get()
     }
+    /// Whether it is over at `now_ms` and holds no value (past its active end, no forwards fill,
+    /// not held): what it animated may transition again (css-transitions-1 § 3: the after-change
+    /// style is computed without the animations that no longer apply).
+    pub(crate) fn is_over_without_fill(&self, now_ms: f64) -> bool {
+        if self.driven || self.paused_at.is_some() || !self.iterations.is_finite() {
+            return false;
+        }
+        let fills = self.timing.as_ref().is_some_and(|t| matches!(t.style.fill.as_str(), "forwards" | "both"));
+        !fills && now_ms >= self.start_ms + self.delay_ms + self.duration_ms * self.iterations
+    }
     /// Its `end` event fired.
     pub(crate) fn has_ended(&self) -> bool {
         self.ended.get()
@@ -693,7 +703,10 @@ fn update(page: &Rc<PageDom>, defer: bool) {
         for known in previous.into_iter().flatten() {
             changed = true;
             known.live.set(false);
-            if !known.ended.get() && dom.is_alive(known.el) && dom.is_connected(known.el).unwrap_or(false) {
+            // (An animation whose element was removed is canceled too: its `animationcancel` reaches the
+            // element, as a `transitioncancel` does, in a task of its own; CSS Animations 2 "animation
+            // events"; WPT css-animations `cancel-events-on-remove`.)
+            if !known.ended.get() && dom.is_alive(known.el) {
                 planned.push(Planned {
                     el: known.el,
                     pseudo: pseudo_name(known.pseudo),
@@ -928,6 +941,10 @@ pub(crate) fn scripted_state(
         }
         let Ok(mut animations) = page.animation_events.animations.try_borrow_mut() else { return };
         let Some(t) = animations.iter_mut().find(|t| t.id == id) else { return };
+        // A scroll-driven one has no time to plan by: its events follow its phases (`fire_driven_event`).
+        if t.driven {
+            return;
+        }
         match local {
             Some(local) => plan_animation(t, local, rate, hold.is_some(), &mut planned),
             None => {
@@ -953,6 +970,35 @@ pub(crate) fn scripted_state(
         }
     }
     schedule(page, planned, true);
+}
+
+/// pyro: the `ty` event (`animationstart`, `animationiteration`, `animationend`) of scroll-driven CSS
+/// animation `id`, in a task of its own. Its phases follow the scroll position, which its object
+/// tracks (animations.js `sendCssEvents`; CSS Animations 2 § animation events), so the object says
+/// when the phase changed.
+pub(crate) fn fire_driven_event(page: &Rc<PageDom>, id: u64, ty: &'static str) {
+    if page.is_disposed() || page.scripting_disabled() {
+        return;
+    }
+    let planned = {
+        let Ok(animations) = page.animation_events.animations.try_borrow() else { return };
+        let Some(t) = animations.iter().find(|t| t.id == id && t.driven) else { return };
+        Planned {
+            el: t.el,
+            pseudo: pseudo_name(t.pseudo),
+            ty,
+            transition: false,
+            name: t.name.clone(),
+            elapsed_s: 0.0,
+            after: Duration::ZERO,
+            live: t.live.clone(),
+            ends: None,
+            epoch: None,
+            step: None,
+            run: Some(t.id),
+        }
+    };
+    schedule(page, vec![planned], true);
 }
 
 /// A rendering opportunity (a screenshot or screencast frame): the style
@@ -1319,6 +1365,19 @@ fn transitions_from_changes(
             // (`@starting-style`) stands for one (css-transitions-2 §3.2).
             if let Some(start) = style.starting_style(dom, el) {
                 start_transitions(state, dom, style, &rules, el, &start, &now, now_ms, &mut starting);
+            }
+            // (Its `::before` and `::after` too: their own starting styles, as they come to
+            // generate a box with it.)
+            if !is_none {
+                for pseudo in [PseudoElement::Before, PseudoElement::After] {
+                    let (Some(start), Some(now)) = (style.pseudo_starting_style(dom, el, pseudo), style.pseudo_style(dom, el, pseudo, false)) else {
+                        continue;
+                    };
+                    let generates = pyro_dom::timing::generates_pseudo_box;
+                    if generates(&start) && generates(&now) && !displays_none_or_hidden(dom, style, el) {
+                        start_transitions_of(state, dom, style, &rules, el, Some(pseudo), &start, &now, now_ms, &mut starting);
+                    }
+                }
             }
         }
     }
@@ -1839,7 +1898,7 @@ fn start_transitions_of(
             started.push(longhand.to_owned());
             // A property a CSS or script animation drives does not
             // transition: its value changes with the animation's.
-            if crate::animation_frame::animates(state, rules, el, pseudo, longhand) {
+            if crate::animation_frame::animates(state, rules, el, pseudo, longhand, now_ms) {
                 continue;
             }
             // Interrupting a running transition of the property: the new one starts from its
@@ -2075,7 +2134,7 @@ fn fire(page: &Rc<PageDom>, event: &Planned) {
     }
     {
         let dom = page.dom.borrow();
-        let detached_cancel = event.ty == "transitioncancel";
+        let detached_cancel = matches!(event.ty, "transitioncancel" | "animationcancel");
         if !dom.is_alive(event.el) || !(detached_cancel || dom.is_connected(event.el).unwrap_or(false)) {
             return;
         }

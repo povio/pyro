@@ -11,7 +11,7 @@ pub mod demux;
 pub mod encode;
 mod packet;
 pub use packet::{PacketConfig, PacketDecoder, PacketFrame, PacketPixels};
-#[cfg(any(feature = "av1", feature = "h264"))]
+#[cfg(any(feature = "av1", feature = "h264", feature = "vpx"))]
 mod yuv;
 
 #[cfg(feature = "av1")]
@@ -20,6 +20,8 @@ mod av1;
 mod h264;
 #[cfg(feature = "h264")]
 mod sps;
+#[cfg(feature = "vpx")]
+mod vpx;
 
 pub use demux::{Codec, Sample, Track};
 
@@ -27,12 +29,22 @@ pub use demux::{Codec, Sample, Track};
 pub const AV1: bool = cfg!(feature = "av1");
 /// Whether this build decodes H.264 (cargo feature `h264`).
 pub const H264: bool = cfg!(feature = "h264");
+/// Whether this build decodes VP8 and VP9 (cargo feature `vpx`: libvpx).
+pub const VPX: bool = cfg!(feature = "vpx");
+
+/// Bytes the VP8 and VP9 decoders of this process hold of their shared budget (frame buffers and an estimate of libvpx's
+/// own allocations); a decoder that would pass the limit fails its packet.
+#[cfg(feature = "vpx")]
+pub fn vpx_memory_in_use() -> usize {
+    vpx::PROCESS_BUDGET.used()
+}
 
 /// Whether this build has a decoder for `codec`.
 pub fn decodes(codec: &Codec) -> bool {
     match codec {
         Codec::Av1 => AV1,
         Codec::H264 { .. } => H264,
+        Codec::Vp8 | Codec::Vp9 => VPX,
         Codec::Other(_) => false,
     }
 }
@@ -42,6 +54,16 @@ pub fn decodes(codec: &Codec) -> bool {
 pub(crate) struct Decoded {
     pub tag: u64,
     pub image: Option<(u32, u32, Vec<u8>)>,
+}
+
+/// What a decoder did, for tests: how many packets reached the codec library, how many were refused before it, and
+/// what it asked to allocate (VP8/VP9 only: the others report nothing).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct DecodeCounters {
+    pub packets_to_codec: u64,
+    pub refused_before_codec: u64,
+    pub frame_buffers_allocated: u64,
+    pub largest_frame_buffer: usize,
 }
 
 pub(crate) trait Decoder {
@@ -60,6 +82,9 @@ pub(crate) trait Decoder {
     /// stream's own limited-range BT.709 colour description (so the caller must not expect RGBA).
     fn native_i420(&self) -> bool {
         false
+    }
+    fn counters(&self) -> Option<DecodeCounters> {
+        None
     }
 }
 
@@ -214,6 +239,10 @@ impl Player {
             Codec::H264 { length_size, parameter_sets } => {
                 Some(Box::new(h264::H264::new(*length_size, parameter_sets.clone())?))
             }
+            #[cfg(feature = "vpx")]
+            Codec::Vp8 => Some(Box::new(vpx::Vpx::new(false, MAX_AREA, None)?)),
+            #[cfg(feature = "vpx")]
+            Codec::Vp9 => Some(Box::new(vpx::Vpx::new(true, MAX_AREA, None)?)),
             _ => None,
         }
     }

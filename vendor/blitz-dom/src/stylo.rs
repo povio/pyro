@@ -119,7 +119,13 @@ impl crate::document::BaseDocument {
             .as_element()
             .unwrap();
 
+        let rebuilds = self.stylist.num_rebuilds();
         let invalidations = self.stylist.flush(&guards);
+        // pyro: a rule `counter()` reads may have come, gone or moved between layers
+        // (`layout::counters::Lookup`): the walk's texts are made again.
+        if self.generated_counters && self.stylist.num_rebuilds() != rebuilds {
+            self.counters_dirty = true;
+        }
         invalidations.process_style(root, Some(&self.snapshots));
         let changed_rules = invalidations.cascade_data_difference.changed_position_try_names;
 
@@ -278,13 +284,9 @@ impl crate::document::BaseDocument {
                 }
                 continue;
             }
-            let Some(after) = self.nodes.get(id).and_then(|node| node.primary_styles().map(|s| (*s).clone())) else { continue };
-            if let Some(before) = self.starting_style(id) {
-                crate::document::note_style_changes(
-                    &mut self.style_changes,
-                    &mut self.style_change_index,
-                    vec![crate::StyleChange { node: id, pseudo: 0, before, after }],
-                );
+            let changes = self.starting_style_changes(id);
+            if !changes.is_empty() {
+                crate::document::note_style_changes(&mut self.style_changes, &mut self.style_change_index, changes);
             }
         }
 
@@ -1365,6 +1367,18 @@ impl selectors::Element for BlitzNode<'_> {
             NonTSPseudoClass::PyroActiveViewTransitionScope => {
                 self.element_state().contains(ElementState::ACTIVE_VIEW_TRANSITION)
             }
+            // pyro: a root whose view transition is active (pyro-dom's `view-transition-active`
+            // token), and one of whose types is listed (`vt-types=`).
+            NonTSPseudoClass::ActiveViewTransition => {
+                self.element_state().contains(style::selector_parser::ACTIVE_VIEW_TRANSITION_ROOT)
+            }
+            NonTSPseudoClass::ActiveViewTransitionType(ref wanted) => {
+                self.element_state().contains(style::selector_parser::ACTIVE_VIEW_TRANSITION_ROOT)
+                    && crate::has_invalidation::has_active_view_transition_type(
+                        self.element_data().and_then(|e| e.attrs.state("state")),
+                        wanted.iter().map(|w| &*w.0),
+                    )
+            }
         }
     }
 
@@ -2288,6 +2302,16 @@ impl Node {
         /// property's value (`property` is its name): the declarations of a
         /// shorthand's longhands (`overflow`), or the longhand's.
         fn parse_svg_presentation_attr(property: &str, value: &str) -> Vec<PropertyDeclaration> {
+            parse_presentation_attr_with(property, value, &crate::url::DocumentUrl::default().url_extra_data())
+        }
+
+        /// pyro: [`parse_svg_presentation_attr`] with the URL data its `url()`s are written with
+        /// (the style sheet each one remembers as its request's referrer).
+        fn parse_presentation_attr_with(
+            property: &str,
+            value: &str,
+            url_data: &style::stylesheets::UrlExtraData,
+        ) -> Vec<PropertyDeclaration> {
             use style::properties::{PropertyId, SourcePropertyDeclaration, parse_one_declaration_into};
             use style::stylesheets::{CssRuleType, Origin};
             use style_traits::ParsingMode;
@@ -2301,7 +2325,7 @@ impl Node {
                 property,
                 value,
                 Origin::Author,
-                &crate::url::DocumentUrl::default().url_extra_data(),
+                url_data,
                 None,
                 // A number is a length in user units (CSS px), as Gecko parses
                 // presentation attributes.
@@ -2488,6 +2512,29 @@ impl Node {
                 }
             }
 
+            // SVG 2 (coords.html#TransformProperty, struct.html#SVGElement): the `transform`
+            // attribute of the outermost `<svg>` is a presentation attribute of its CSS box,
+            // like `style="transform: ..."` (which overrides it); a nested `<svg>` takes none.
+            // The list is flattened to a matrix, as SVG's grammar (unitless angles) is not CSS's.
+            // The parent is read here although hints are cached until the attributes change: an
+            // `<svg>` is styled only once it is in its parent, and moving it is rare.
+            #[cfg(feature = "svg")]
+            {
+                if elem.name.ns == ns!(svg)
+                    && *tag == local_name!("svg")
+                    && attr.name.ns == ns!()
+                    && *name == local_name!("transform")
+                    && !self.parent.is_some_and(|parent| {
+                        self.tree()[parent].element_data().is_some_and(|data| data.name.ns == ns!(svg))
+                    })
+                    && let Some(matrix) = crate::node::svg_css::transform_attribute_as_css(value)
+                {
+                    for declaration in parse_svg_presentation_attr("transform", &matrix) {
+                        push_style(declaration);
+                    }
+                }
+            }
+
             // SVG 2 geometry properties (https://svgwg.org/svg2-draft/geometry.html): `cx`, `cy`, `r`,
             // `rx`, `ry`, `x`, `y`, `width` and `height` are CSS properties with presentation
             // attributes on the elements they apply to, a bare number a length in user units.
@@ -2577,9 +2624,12 @@ impl Node {
                 }
             }
 
-            // pyro: `align` on embedded content and images (HTML § 15.4.3) maps "top",
-            // "absmiddle", "abscenter" and "absbottom", ASCII case-insensitively, to
-            // `vertical-align` (top, middle, bottom), pushed as its three longhands.
+            // pyro: `align` on embedded content and images (HTML § 15.4.3) maps "left" and "right"
+            // to `float`, and "top", "absmiddle", "abscenter", "absbottom", "texttop", "middle" and
+            // "center" (ASCII case-insensitively) to `vertical-align` (top, middle, bottom,
+            // text-top, and the box's middle on the baseline), pushed as its three longhands;
+            // "baseline" and "bottom" are the initial `baseline` (Chromium's computed style for
+            // each, read on a headless Chrome).
             if *name == local_name!("align")
                 && elem.name.ns == ns!(html)
                 && (matches!(
@@ -2595,9 +2645,18 @@ impl Node {
                     Some((AlignmentBaseline::VerticalAlignMiddle, BaselineShift::zero()))
                 } else if value.eq_ignore_ascii_case("absbottom") {
                     Some((AlignmentBaseline::Baseline, BaselineShift::Keyword(BaselineShiftKeyword::Bottom)))
+                } else if value.eq_ignore_ascii_case("texttop") {
+                    Some((AlignmentBaseline::VerticalAlignTextTop, BaselineShift::zero()))
+                } else if value.eq_ignore_ascii_case("middle") || value.eq_ignore_ascii_case("center") {
+                    Some((AlignmentBaseline::WebkitBaselineMiddle, BaselineShift::zero()))
                 } else {
                     None
                 };
+                if value.eq_ignore_ascii_case("left") {
+                    push_style(PropertyDeclaration::Float(style::values::specified::box_::Float::Left));
+                } else if value.eq_ignore_ascii_case("right") {
+                    push_style(PropertyDeclaration::Float(style::values::specified::box_::Float::Right));
+                }
                 if let Some((alignment_baseline, baseline_shift)) = longhands {
                     push_style(PropertyDeclaration::BaselineSource(BaselineSource::Auto));
                     push_style(PropertyDeclaration::AlignmentBaseline(alignment_baseline));
@@ -2898,6 +2957,72 @@ impl Node {
                 }
             }
 
+            // pyro: the `<hr>` attributes (HTML rendering, "the hr element"; Chromium's
+            // HTMLHRElement::CollectStyleForPresentationAttribute, whose results were read with
+            // getComputedStyle): `align` places the rule with its margins (anything but `left` and
+            // `right` centres it), `color` a solid border and the colour (a legacy colour, when it
+            // parses) as border and background colour, `noshade` without a `color` a solid gray
+            // one, `size` the height less its two borders, the bottom border gone for a size of 1 or
+            // less (or none).
+            if elem.name.ns == ns!(html) && *tag == local_name!("hr") && attr.name.ns == ns!() {
+                use style::values::generics::length::GenericMargin;
+                use style::values::specified::{BorderStyle, Color, LengthPercentage, NoCalcLength};
+                let solid_rule = |push: &mut dyn FnMut(PropertyDeclaration), color: Option<AbsoluteColor>| {
+                    for style in [
+                        PropertyDeclaration::BorderTopStyle(BorderStyle::Solid),
+                        PropertyDeclaration::BorderRightStyle(BorderStyle::Solid),
+                        PropertyDeclaration::BorderBottomStyle(BorderStyle::Solid),
+                        PropertyDeclaration::BorderLeftStyle(BorderStyle::Solid),
+                    ] {
+                        push(style);
+                    }
+                    if let Some(color) = color {
+                        let color = Color::from_absolute_color(color);
+                        for decl in [
+                            PropertyDeclaration::BorderTopColor(color.clone()),
+                            PropertyDeclaration::BorderRightColor(color.clone()),
+                            PropertyDeclaration::BorderBottomColor(color.clone()),
+                            PropertyDeclaration::BorderLeftColor(color.clone()),
+                            PropertyDeclaration::BackgroundColor(color),
+                        ] {
+                            push(decl);
+                        }
+                    }
+                };
+                match &**name {
+                    "align" => {
+                        let zero = || GenericMargin::LengthPercentage(LengthPercentage::Length(NoCalcLength::from_px(0.0)));
+                        let (left, right) = if value.eq_ignore_ascii_case("left") {
+                            (zero(), GenericMargin::Auto)
+                        } else if value.eq_ignore_ascii_case("right") {
+                            (GenericMargin::Auto, zero())
+                        } else {
+                            (GenericMargin::Auto, GenericMargin::Auto)
+                        };
+                        push_style(PropertyDeclaration::MarginLeft(left));
+                        push_style(PropertyDeclaration::MarginRight(right));
+                    }
+                    "color" => solid_rule(&mut push_style, style::servo::attr::parse_legacy_color(value).ok()),
+                    "noshade" if elem.attr(local_name!("color")).is_none() => {
+                        solid_rule(&mut push_style, Some(AbsoluteColor::srgb_legacy(128, 128, 128, 1.0)))
+                    }
+                    "size" => {
+                        let size = style::servo::attr::parse_integer(value.chars()).unwrap_or(0);
+                        if size <= 1 {
+                            push_style(PropertyDeclaration::BorderBottomWidth(
+                                style::values::specified::BorderSideWidth::from_px(0.0),
+                            ));
+                        } else {
+                            use style::values::generics::{NonNegative, length::Size};
+                            push_style(PropertyDeclaration::Height(Size::LengthPercentage(NonNegative(
+                                LengthPercentage::Length(NoCalcLength::from_px((size - 2) as f32)),
+                            ))));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+
             if *name == local_name!("bgcolor") {
                 use style::values::specified::Color;
                 if let Some((r, g, b, a)) = parse_color_attr(value) {
@@ -2923,7 +3048,19 @@ impl Node {
                     let mut css = String::from("url(");
                     let _ = cssparser::serialize_string(url.as_str(), &mut css);
                     css.push(')');
-                    for decl in parse_svg_presentation_attr("background-image", &css) {
+                    // The `url()` is the document's own CSS (HTML "the page": the attribute is
+                    // the document's), so its image is requested with the document as referrer
+                    // under its policy: parsed with the document's own URL data object, which
+                    // `net::url_fetch_options` knows by identity, not with a placeholder.
+                    let decls = match &self.tree().inline_url_data {
+                        Some(own) => parse_presentation_attr_with(
+                            "background-image",
+                            &css,
+                            &style::stylesheets::UrlExtraData(own.clone()),
+                        ),
+                        None => parse_svg_presentation_attr("background-image", &css),
+                    };
+                    for decl in decls {
                         push_style(decl);
                     }
                 }
@@ -3344,6 +3481,13 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 (None, None) => false,
                 _ => true,
             };
+            // pyro: whether a `::before`/`::after` of an element styled for the first time has an
+            // `@starting-style` rule (its own transitions start from it, css-transitions-2 §3.2).
+            let pseudo_starting = old_primary.is_none()
+                && !data.styles.pseudos.is_empty()
+                && [style::selector_parser::PseudoElement::Before, style::selector_parser::PseudoElement::After]
+                    .iter()
+                    .any(|pseudo| data.styles.pseudos.get(pseudo).is_some_and(|s| style::rule_tree::RuleTree::has_starting_style(s.rules())));
             // pyro: the embedder's transitions want the style before and after a
             // replacement; a first style, or styles dropped, is no change.
             if self.track_style_changes && replaced {
@@ -3355,13 +3499,13 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                         after: new.clone(),
                     });
                 } else if let (None, Some(new)) = (&old_primary, new_primary)
-                    && style::rule_tree::RuleTree::has_starting_style(new.rules())
+                    && (pseudo_starting || style::rule_tree::RuleTree::has_starting_style(new.rules()))
                 {
                     self.first_styled.lock().unwrap().push(el.id);
                 }
             } else if replaced
                 && old_primary.is_none()
-                && new_primary.is_some_and(|new| style::rule_tree::RuleTree::has_starting_style(new.rules()))
+                && new_primary.is_some_and(|new| pseudo_starting || style::rule_tree::RuleTree::has_starting_style(new.rules()))
             {
                 // Not tracked yet: kept for the first style change event (`first_styled_untracked`).
                 self.first_styled.lock().unwrap().push(el.id);

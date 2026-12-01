@@ -255,3 +255,130 @@ fn window_prototype_chains_through_the_named_properties_object() {
     );
 }
 
+
+#[test]
+fn document_location_is_an_own_unforgeable_accessor_shared_by_every_document() {
+    let env = env();
+    // [LegacyUnforgeable]: an own, enumerable, non-configurable accessor of each document whose getter and setter
+    // are one pair of functions per realm, and no member of Document.prototype.
+    assert_eq!(
+        env.eval(
+            r#"(() => {
+              // The embedder (pyro-browser) owns window.location; a stand-in is enough for the forwarding.
+              globalThis.location = { href: "start" };
+              const a = Object.getOwnPropertyDescriptor(new Document(), "location");
+              const b = Object.getOwnPropertyDescriptor(document, "location");
+              const c = Object.getOwnPropertyDescriptor(document.implementation.createHTMLDocument(""), "location");
+              return [
+                typeof a.get, typeof a.set, a.get === b.get && b.get === c.get, a.set === b.set && b.set === c.set,
+                a.enumerable, a.configurable, "location" in Document.prototype && Object.hasOwn(Document.prototype, "location"),
+                document.location === location, (document.location = "next", location.href), new Document().location, document.implementation.createHTMLDocument("").location,
+                (() => { try { a.get.call({}); return "no"; } catch (e) { return e.constructor.name; } })(),
+                (() => { try { a.get.call(document.createElement("div")); return "no"; } catch (e) { return e.constructor.name; } })(),
+                (() => { try { a.set.call(new Document(), "x"); return "no"; } catch (e) { return e.constructor.name; } })(),
+              ].join("|");
+            })()"#,
+        ),
+        "function|function|true|true|true|false|false|true|next|||TypeError|TypeError|TypeError"
+    );
+}
+
+#[test]
+fn document_location_survives_a_patched_object_prototype() {
+    let env = env();
+    // The descriptor is defined natively with the Object.defineProperty captured before page script ran: a page
+    // that makes Object.prototype look like a data descriptor cannot break the definition of a later document.
+    assert_eq!(
+        env.eval(
+            r#"(() => {
+              Object.defineProperty(Object.prototype, "value", { value: 1, configurable: true });
+              Object.defineProperty(Object, "defineProperty", { value() { throw new Error("patched"); } });
+              try {
+                const d = new Document();
+                return [typeof Object.getOwnPropertyDescriptor(d, "location").get, d.location].join("|");
+              } finally { delete Object.prototype.value; }
+            })()"#,
+        ),
+        "function|" // (join writes null as nothing)
+    );
+}
+
+#[test]
+fn a_named_element_does_not_hide_document_location() {
+    let env = env();
+    // The own [LegacyUnforgeable] `location` hides the named property of a form called "location"
+    // (WPT named-access-on-the-window-object/strict-mode-redefine-readonly-property.html).
+    assert_eq!(
+        env.eval(
+            r#"(() => {
+              globalThis.location = { pathname: "/p" };
+              const form = document.createElement("form");
+              form.name = "location";
+              document.body.append(form);
+              const same = document.location === location;
+              form.remove();
+              return same;
+            })()"#,
+        ),
+        "true"
+    );
+}
+
+#[test]
+fn structured_clone_called_on_another_realms_window_deserializes_in_that_realm() {
+    // `otherWindow.structuredClone.call(window, v)`: HTML "structured clone" deserializes into the receiver's
+    // relevant realm, so the copy's constructors are the receiver's, not those of the function's realm.
+    let first = env();
+    let second = Env::with_engine("http://webidl.test/", first.engine.clone());
+    {
+        let (a, b) = (first.realm.scope().unwrap(), second.realm.scope().unwrap());
+        a.global().set("theirs", a.rehome(b.global().value())).unwrap();
+        b.global().set("theirs", b.rehome(a.global().value())).unwrap();
+    }
+    // In the first realm: its own window as receiver of the second realm's function.
+    assert_eq!(
+        first.eval(
+            r#"(() => {
+              const out = [];
+              for (const key of ["Object", "Array", "Date", "RegExp"]) {
+                const copy = theirs.structuredClone.call(window, new theirs[key]);
+                out.push(copy instanceof window[key], copy instanceof theirs[key]);
+              }
+              // The receiver's own function with the other realm as receiver clones there.
+              out.push(window.structuredClone.call(theirs, { a: [1] }) instanceof theirs.Object);
+              // Ordinary receivers keep cloning in the function's realm.
+              out.push(structuredClone({}) instanceof Object, structuredClone.call(undefined, 1), structuredClone.call(5, 2));
+              out.push(structuredClone(undefined));
+              try { theirs.structuredClone.call(window); out.push("no"); } catch (e) { out.push(e.constructor.name); }
+              try { theirs.structuredClone.call(window, () => {}); out.push("no"); } catch (e) { out.push(e.name); }
+              return out.join();
+            })()"#,
+        ),
+        "true,false,true,false,true,false,true,false,true,true,1,2,,TypeError,DataCloneError"
+    );
+}
+
+#[test]
+fn navigator_constants_follow_the_navigator_compatibility_mode_of_the_user_agent() {
+    let env = env();
+    let read = "[navigator.productSub, JSON.stringify(navigator.vendor), navigator.taintEnabled(), typeof navigator.oscpu].join()";
+    // Neither "Chrome" nor "WebKit" in the user agent: Gecko mode.
+    assert_eq!(env.eval(read), "20100101,\"\",false,string");
+    let set = |ua: &str| {
+        env.page
+            .set_user_agent_override(Some(pyro_webapi::UserAgentOverride {
+                user_agent: ua.into(),
+                accept_language: None,
+                platform: None,
+                metadata: None,
+            }))
+            .unwrap()
+    };
+    let chrome_read = "[navigator.productSub, navigator.vendor].join()";
+    set("Mozilla/5.0 AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0 Safari/537.36");
+    assert_eq!(env.eval(chrome_read), "20030107,Google Inc.");
+    set("Mozilla/5.0 (Macintosh) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15");
+    assert_eq!(env.eval(chrome_read), "20030107,Apple Computer, Inc.");
+    set("Mozilla/5.0 (X11; Linux) Gecko/20100101 Firefox/120.0");
+    assert_eq!(env.eval(chrome_read), "20100101,");
+}

@@ -153,6 +153,8 @@ const TRANSFORM_PROPERTIES: &[LonghandId] = &[
     LonghandId::Scale,
     LonghandId::TransformOrigin,
     LonghandId::TransformBox,
+    // pyro: `offset-path` places the element too (CSS Motion Path 1 § 4: the offset transform).
+    LonghandId::OffsetPath,
 ];
 
 /// An element's object bounding box (fill box) and stroke bounding box, in its
@@ -177,6 +179,8 @@ struct Writer<'a> {
     root: &'a Node,
     /// The local names of its elements, by id (the first of an id), when needed.
     ids: Option<HashMap<String, String>>,
+    /// The nodes of its elements, by id (the first of an id), when needed (paint server templates).
+    node_ids: Option<HashMap<String, NodeId>>,
     pass: Pass,
     /// Set in the first pass: some element needs its fill or stroke box.
     needs_boxes: bool,
@@ -266,12 +270,46 @@ pub(crate) fn svg_source_for_viewport(root: &Node, viewport: Option<(f64, f64)>)
 }
 
 pub(crate) fn svg_source(root: &Node) -> String {
+    svg_source_at(root, 0)
+}
+
+thread_local! {
+    /// pyro (SECURITY): the source being written has no SVG `filter` below its root
+    /// ([`svg_source_without_filters`]).
+    static NO_FILTERS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// pyro (SECURITY): [`svg_source_for_viewport`] with no SVG `filter` anywhere below the root, for an
+/// `<svg>` with a `<foreignObject>` holding a frame the embedder may not read (a filter graph would
+/// read the frame's pixels through an ancestor of it, or a `<use>`, `<symbol>` or `<marker>`
+/// instantiating it, or an `!important` rule of the `<svg>`'s own `<style>`, which usvg lets beat any
+/// `filter` the writer puts in the `style` attribute). Every non-root element is written with
+/// `filter: none` (its attribute left out), and the text of the `<svg>`'s `<style>` elements is left
+/// out: the page's cascade (those rules included) is already written into the elements' `style`.
+pub(crate) fn svg_source_without_filters(root: &Node, viewport: Option<(f64, f64)>) -> (String, bool) {
+    let old = NO_FILTERS.with(|flag| flag.replace(true));
+    let source = svg_source_for_viewport(root, viewport);
+    NO_FILTERS.with(|flag| flag.set(old));
+    source
+}
+
+/// pyro: the source of `node`, an element of another `<svg>` of the page that a `<use>` references
+/// (`BaseDocument::with_cross_svg_references`), to stand inside a `<defs>` of the referencing
+/// `<svg>`: written as a descendant (nesting 1, as [`Writer::clip_in_user_space`] writes a
+/// `<clipPath>`), not as the root of a document: a root's own CSS is its box's and is not written,
+/// so the page's rules on a `<g>` or `<symbol>` would be lost.
+pub(crate) fn svg_fragment_source(node: &Node) -> String {
+    svg_source_at(node, 1)
+}
+
+fn svg_source_at(root: &Node, nesting: usize) -> String {
     let guard = root.element_data().and_then(|data| data.guard.as_ref()).map(|lock| lock.read());
     let mut writer = Writer {
         out: String::new(),
         guard,
         root,
         ids: None,
+        node_ids: None,
         pass: Pass::Boxes,
         needs_boxes: false,
         box_ids: HashMap::new(),
@@ -285,7 +323,7 @@ pub(crate) fn svg_source(root: &Node) -> String {
         imported: Vec::new(),
         typed_masks: Vec::new(),
     };
-    writer.write_node(root, 0);
+    writer.write_node(root, nesting);
     if !writer.needs_boxes {
         return writer.finish();
     }
@@ -300,7 +338,7 @@ pub(crate) fn svg_source(root: &Node) -> String {
     writer.typed_masks.clear();
     writer.next_id = 0;
     writer.pass = Pass::Final;
-    writer.write_node(root, 0);
+    writer.write_node(root, nesting);
     writer.finish()
 }
 
@@ -730,6 +768,184 @@ fn is_transform_list(value: &str) -> bool {
     previous != Some(',')
 }
 
+/// The path data `d` up to its first error (SVG 2 paths.html#PathDataErrorHandling).
+fn parse_path_prefix(d: &str) -> kurbo::BezPath {
+    use svgtypes::SimplePathSegment::*;
+    let mut path = kurbo::BezPath::new();
+    for segment in svgtypes::SimplifyingPathParser::from(d) {
+        let Ok(segment) = segment else {
+            break;
+        };
+        match segment {
+            MoveTo { x, y } => path.move_to((x, y)),
+            LineTo { x, y } => path.line_to((x, y)),
+            CurveTo { x1, y1, x2, y2, x, y } => path.curve_to((x1, y1), (x2, y2), (x, y)),
+            Quadratic { x1, y1, x, y } => path.quad_to((x1, y1), (x, y)),
+            ClosePath => path.close_path(),
+        }
+    }
+    path
+}
+
+/// The length of an ellipse as usvg draws it: four quarter arcs, each as cubic curves.
+fn oval_length(cx: f64, cy: f64, rx: f64, ry: f64) -> f64 {
+    let (rx, ry) = (rx.max(0.0), ry.max(0.0));
+    let d = format!(
+        "M{} {} A{rx} {ry} 0 0 1 {} {} A{rx} {ry} 0 0 1 {} {} A{rx} {ry} 0 0 1 {} {} A{rx} {ry} 0 0 1 {} {} Z",
+        cx + rx,
+        cy,
+        cx,
+        cy + ry,
+        cx - rx,
+        cy,
+        cx,
+        cy - ry,
+        cx + rx,
+        cy
+    );
+    parse_path_prefix(&d).perimeter(1.0e-7)
+}
+
+/// The length of a shape's outline in user units, from its geometry attributes in user units
+/// (`None` when they are not, or the element is no basic shape or path).
+fn shape_length(data: &ElementData) -> Option<f64> {
+    use kurbo::Ellipse;
+    const ACCURACY: f64 = 1.0e-7;
+    let number = |name: &str| -> Option<f64> {
+        let value = data.attr(markup5ever::LocalName::from(name))?.trim();
+        value.strip_suffix("px").unwrap_or(value).trim().parse::<f64>().ok().filter(|n| n.is_finite())
+    };
+    let or_zero = |name: &str| number(name).unwrap_or(0.0);
+    let length = match data.name.local.as_ref() {
+        "path" => parse_path_prefix(data.attr(markup5ever::LocalName::from("d"))?).perimeter(ACCURACY),
+        "line" => (or_zero("x2") - or_zero("x1")).hypot(or_zero("y2") - or_zero("y1")),
+        // The quarter arcs usvg draws them with (as cubics), so that dashes measured along them
+        // end where the drawn outline does.
+        "circle" => oval_length(or_zero("cx"), or_zero("cy"), number("r")?, number("r")?),
+        "ellipse" => oval_length(or_zero("cx"), or_zero("cy"), number("rx")?, number("ry")?),
+        "rect" => {
+            let (w, h) = (number("width")?.max(0.0), number("height")?.max(0.0));
+            // An `auto` radius is the other one's; both are at most half the side.
+            let (rx, ry) = match (number("rx"), number("ry")) {
+                (None, None) => (0.0, 0.0),
+                (Some(r), None) | (None, Some(r)) => (r, r),
+                (Some(rx), Some(ry)) => (rx, ry),
+            };
+            let (rx, ry) = (rx.clamp(0.0, w / 2.0), ry.clamp(0.0, h / 2.0));
+            if rx == 0.0 || ry == 0.0 {
+                2.0 * (w + h)
+            } else {
+                2.0 * (w - 2.0 * rx) + 2.0 * (h - 2.0 * ry) + Ellipse::new((0.0, 0.0), (rx, ry), 0.0).perimeter(ACCURACY)
+            }
+        }
+        "polyline" | "polygon" => {
+            let points: Vec<(f64, f64)> = svgtypes::PointsParser::from(data.attr(markup5ever::LocalName::from("points"))?).collect();
+            let mut length: f64 = points.windows(2).map(|w| (w[1].0 - w[0].0).hypot(w[1].1 - w[0].1)).sum();
+            if &*data.name.local == "polygon" && points.len() > 2 {
+                let (first, last) = (points[0], points[points.len() - 1]);
+                length += (first.0 - last.0).hypot(first.1 - last.1);
+            }
+            length
+        }
+        _ => return None,
+    };
+    length.is_finite().then_some(length)
+}
+
+/// How `pathLength` rescales distances along a shape (SVG 2 paths.html#PathLengthAttribute):
+/// the factor the shape's own length is over `pathLength`, infinity for a `pathLength` of zero
+/// ("a scaling factor of infinity"). `None` without a valid (not negative) one, or when the
+/// shape's length is not known.
+fn path_length_scale(data: &ElementData) -> Option<f64> {
+    let declared: f64 = data.attr(markup5ever::LocalName::from("pathLength"))?.trim().parse().ok()?;
+    if !declared.is_finite() || declared < 0.0 {
+        return None;
+    }
+    let length = shape_length(data)?;
+    if declared == 0.0 {
+        return Some(f64::INFINITY);
+    }
+    (length > 0.0).then(|| length / declared)
+}
+
+/// A computed `stroke-dasharray` (`stroke-dashoffset`) value with its distances scaled by
+/// `factor`, a shape's `pathLength` scale: a dash pattern of infinite length is a solid line.
+/// Values that are not plain lengths (percentages) are kept.
+fn scale_dash(id: LonghandId, value: String, factor: f64) -> String {
+    let offset = id == LonghandId::StrokeDashoffset;
+    if value == "none" {
+        return value;
+    }
+    if !factor.is_finite() {
+        return if offset { "0".to_string() } else { "none".to_string() };
+    }
+    let scaled: Option<Vec<String>> = value
+        .split(|c: char| c == ',' || c.is_ascii_whitespace())
+        .filter(|token| !token.is_empty())
+        .map(|token| token.strip_suffix("px").unwrap_or(token).parse::<f64>().ok().map(|n| num(n * factor)))
+        .collect();
+    match scaled {
+        Some(parts) if !parts.is_empty() => parts.join(","),
+        _ => value,
+    }
+}
+
+/// Whether a `viewBox` value is four numbers of which the width or the height is zero (the
+/// others are invalid, and ignored): the same test as `SvgIntrinsicDimensions::degenerate_view_box`.
+fn is_degenerate_view_box(value: &str) -> bool {
+    let mut numbers = svgtypes::NumberListParser::from(value);
+    let mut next = || numbers.next()?.ok();
+    let (Some(_), Some(_), Some(w), Some(h)) = (next(), next(), next(), next()) else {
+        return false;
+    };
+    numbers.next().is_none() && w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0 && (w == 0.0 || h == 0.0)
+}
+
+/// Whether a `gradientTransform`/`patternTransform` attribute value is specified: a transform
+/// list that is not blank. Anything else is an invalid CSS declaration, which is ignored, so the
+/// paint server's template (`href`) supplies the value (SVG 2 pservers.html#PaintServerTemplates).
+fn is_specified_transform(value: &str) -> bool {
+    !value.trim().is_empty() && is_transform_list(value)
+}
+
+/// Whether the transform list `value` can be inverted: a paint server whose transform cannot is
+/// invalid (CSS Transforms 1: a non-invertible matrix cannot map the paint), and paints its
+/// fallback.
+fn is_invertible_transform(value: &str) -> bool {
+    value.parse::<svgtypes::Transform>().map_or(true, |t| {
+        let determinant = t.a * t.d - t.b * t.c;
+        determinant.is_finite() && determinant != 0.0
+    })
+}
+
+/// An SVG `transform` attribute value as the CSS transform list it is (SVG 2 coords.html
+/// #TransformProperty), or `None` when it is no transform list. SVG's list takes unitless
+/// lengths and angles (`translate(10 20)`, `rotate(45)`) and a three-argument `rotate`, which
+/// CSS's grammar does not, so each function is written out in CSS's (as svgtypes splits them): a
+/// `translate` stays a function of lengths, which a `zoom` scales, as the `transform` property's.
+pub(crate) fn transform_attribute_as_css(value: &str) -> Option<String> {
+    use svgtypes::TransformListToken::*;
+    // An empty list is the identity: no transform, not a stacking context.
+    if value.trim().is_empty() || !is_transform_list(value) {
+        return None;
+    }
+    let mut css = String::new();
+    for token in svgtypes::TransformListParser::from(value) {
+        if !css.is_empty() {
+            css.push(' ');
+        }
+        let _ = match token.ok()? {
+            Matrix { a, b, c, d, e, f } => write!(css, "matrix({a}, {b}, {c}, {d}, {e}, {f})"),
+            Translate { tx, ty } => write!(css, "translate({tx}px, {ty}px)"),
+            Scale { sx, sy } => write!(css, "scale({sx}, {sy})"),
+            Rotate { angle } => write!(css, "rotate({angle}deg)"),
+            SkewX { angle } => write!(css, "skewX({angle}deg)"),
+            SkewY { angle } => write!(css, "skewY({angle}deg)"),
+        };
+    }
+    Some(css)
+}
+
 /// The property names this module writes itself (from computed values), as
 /// usvg reads them from a `style` attribute.
 fn is_handled_property(name: &str) -> bool {
@@ -814,18 +1030,36 @@ fn in_text(node: &Node) -> bool {
     false
 }
 
-impl Writer<'_> {
+impl<'a> Writer<'a> {
     fn finish(&mut self) -> String {
         let mut out = std::mem::take(&mut self.out);
         if !self.defs.is_empty() {
-            // Before the root's end tag (or as its children when it had none).
-            if let Some(end) = out.rfind("</svg>") {
+            // Before the root's end tag (or as its children when it had none). pyro: the root
+            // is not always an `<svg>`: a `<symbol>` or `<g>` a `<use>` of another `<svg>`
+            // references is written as a root too (`with_cross_svg_references`).
+            let tag = self.root.element_data().map_or("svg", |data| data.name.local.as_ref());
+            if let Some(end) = out.rfind(&format!("</{tag}>")) {
                 out.insert_str(end, &format!("<defs>{}</defs>", self.defs));
             } else if let Some(end) = out.rfind("/>") {
-                out.replace_range(end..end + 2, &format!("><defs>{}</defs></svg>", self.defs));
+                out.replace_range(end..end + 2, &format!("><defs>{}</defs></{tag}>", self.defs));
             }
         }
         out
+    }
+
+    /// A `<path>` of the data of a `<textPath path="...">` in `defs` (SVG 2 text.html
+    /// #TextPathElementPathAttribute: the data is the path the text follows, whatever its
+    /// `href` names; usvg reads `href` only), as the id `textPath` takes for its `href`. Path
+    /// data is used up to its first error (paths.html#PathDataErrorHandling); data with no valid
+    /// segment (empty, blank, `Invalid path`) is no path: `None`, and the `href` is used.
+    fn text_path_definition(&mut self, path: &str) -> Option<String> {
+        let path = parse_path_prefix(path);
+        if path.elements().is_empty() {
+            return None;
+        }
+        let id = self.new_id("textpath");
+        let _ = write!(self.defs, "<path id=\"{id}\" d=\"{}\"/>", path.to_svg());
+        Some(id)
     }
 
     fn new_id(&mut self, kind: &str) -> String {
@@ -836,6 +1070,16 @@ impl Writer<'_> {
     fn write_node(&mut self, node: &Node, nesting: usize) {
         match &node.data {
             NodeData::Text(data) => {
+                // pyro (SECURITY): no style sheet text in a source without filters
+                // (`svg_source_without_filters`): a rule's `!important` filter would beat the writer's.
+                if NO_FILTERS.with(|flag| flag.get())
+                    && node
+                        .parent
+                        .and_then(|parent| node.tree()[parent].element_data())
+                        .is_some_and(|parent| parent.name.ns == ns!(svg) && &*parent.name.local == "style")
+                {
+                    return;
+                }
                 // pyro: selected text in its `::selection` paint (`inline_svg_with_selection`).
                 let selected = SELECTED_SVG_TEXT.with(|cell| cell.borrow().get(&node.id).cloned());
                 // pyro: a `::selection` shadow's copy: the text outside the selection unpainted.
@@ -1062,6 +1306,10 @@ impl Writer<'_> {
                 let in_style = !nested_parentheses(&value);
                 rewrites.push(Rewrite { name: "filter", value: Some(value), in_style });
             }
+            let dash_scale = (!is_root
+                && matches!(tag, "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"))
+            .then(|| path_length_scale(data))
+            .flatten();
             for &(id, name) in STYLE_PROPERTIES {
                 // The root's box effects (`opacity`, `display`, `filter`, ...) are
                 // its CSS box's, which blitz-paint applies.
@@ -1071,8 +1319,15 @@ impl Writer<'_> {
                 if id == LonghandId::Filter {
                     continue;
                 }
-                if author.contains(&id) {
+                // pyro: the dashes of a shape with `pathLength` are in its scaled distances.
+                let dashed = dash_scale.is_some()
+                    && matches!(id, LonghandId::StrokeDasharray | LonghandId::StrokeDashoffset);
+                if author.contains(&id) || dashed {
                     let value = computed_value(style, id);
+                    let value = match dash_scale {
+                        Some(factor) if dashed => scale_dash(id, value, factor),
+                        _ => value,
+                    };
                     // pyro: usvg reads these keywords only in their SVG spelling, which
                     // Stylo serializes in lower case.
                     let value = match (id, value.as_str()) {
@@ -1117,7 +1372,7 @@ impl Writer<'_> {
                 {
                     rewrites.push(Rewrite { name: "transform-origin", value: None, in_style: false });
                 }
-                self.geometry_rewrites(tag, style, &author, &mut rewrites);
+                self.geometry_rewrites(tag, data, style, &author, &mut rewrites);
                 // A shape of no geometry renders nothing, its filter included (SVG 2, as
                 // Chromium paints it); usvg keeps the group the filter makes, where a flood
                 // would show.
@@ -1151,9 +1406,48 @@ impl Writer<'_> {
                 }
             }
         }
+        // A paint server whose transform cannot be inverted is invalid and paints its fallback;
+        // written without its stops (patterns: content) it is no paint server to usvg, which
+        // takes the fallback then.
+        let mut invalid_server = false;
+        // pyro (SECURITY): nor a `filter` ATTRIBUTE on the root, which stylo does not map to its CSS
+        // box (its `filter` property is the box's, painted and dropped by blitz-paint
+        // `applicable_filters`): it would reach usvg's root group.
+        if is_svg && is_root && NO_FILTERS.with(|flag| flag.get()) {
+            rewrites.push(Rewrite { name: "filter", value: None, in_style: false });
+        }
         if is_svg && !is_root {
+            // pyro (SECURITY): no filter below the root (`svg_source_without_filters`); `filter: none`
+            // in the style wins over the attribute, as the other filter rewrites do.
+            if NO_FILTERS.with(|flag| flag.get()) {
+                rewrites.retain(|r| r.name != "filter");
+                rewrites.push(Rewrite { name: "filter", value: None, in_style: true });
+            }
             self.external_reference_rewrites(data, &mut rewrites);
             self.invalid_reference_rewrites(data, &mut rewrites);
+            // The transform of a paint server is the attribute when it is a (non-blank)
+            // transform list, else the template's: usvg takes no template's.
+            let server_transform = match tag {
+                "linearGradient" | "radialGradient" => Some("gradientTransform"),
+                "pattern" => Some("patternTransform"),
+                _ => None,
+            };
+            if let Some(name) = server_transform
+                && !rewrites.iter().any(|r| r.name == name)
+            {
+                let own = data.attr(markup5ever::LocalName::from(name));
+                let effective = match own {
+                    Some(value) if is_specified_transform(value) => Some(value.to_string()),
+                    _ => {
+                        let inherited = self.inherited_server_transform(data, tag, name);
+                        if inherited.is_some() || own.is_some() {
+                            rewrites.push(Rewrite { name, value: inherited.clone(), in_style: false });
+                        }
+                        inherited
+                    }
+                };
+                invalid_server = effective.is_some_and(|value| !is_invertible_transform(&value));
+            }
             // A transform attribute that is no transform list (`rotate(90,)`) is ignored, as
             // in Chromium; usvg reads some of them.
             for name in ["transform", "patternTransform", "gradientTransform"] {
@@ -1192,9 +1486,52 @@ impl Writer<'_> {
         for rewrite in rewrites.iter().filter(|r| r.in_style) {
             let _ = write!(declarations, "{}:{};", rewrite.name, rewrite.value.as_deref().unwrap_or("none"));
         }
+        // SVG 2 (coords.html#ViewBoxAttribute) and Chrome: a `viewBox` of zero width or height
+        // disables the rendering of the element (an `<svg>`, `<symbol>`, `<marker>` or
+        // `<pattern>`), where usvg would ignore the `viewBox` and draw the content. An element
+        // written without its content draws nothing (a pattern of none is no paint server).
+        let disabled = is_svg
+            && matches!(tag, "svg" | "symbol" | "marker" | "pattern")
+            && data.attr(markup5ever::LocalName::from("viewBox")).is_some_and(is_degenerate_view_box);
+        let disabled = disabled || invalid_server;
         let mut style_attr = None;
+        // `<textPath path>` is written as the `href` of a path of its data.
+        let text_path = match data.attr(markup5ever::LocalName::from("path")) {
+            Some(path) if is_svg && tag == "textPath" => self.text_path_definition(path),
+            _ => None,
+        };
+        // A `startOffset` that is a distance is in the units `pathLength` gives the path the text
+        // follows (SVG 2 text.html#TextPathElementStartOffsetAttribute), which usvg does not
+        // scale; one along inline `path` data is not (that data has no `pathLength`).
+        if is_svg
+            && tag == "textPath"
+            && text_path.is_none()
+            && let Some(offset) = data
+                .attr(markup5ever::LocalName::from("startOffset"))
+                .map(str::trim)
+                .and_then(|v| v.strip_suffix("px").unwrap_or(v).trim().parse::<f64>().ok())
+            && let Some(target) = data
+                .attr(local_name!("href"))
+                .and_then(|href| href.trim().strip_prefix('#'))
+                .and_then(|id| self.element_node(id))
+            && let Some(target) = target.element_data()
+            && target.name.ns == ns!(svg)
+            && let Some(factor) = path_length_scale(target)
+        {
+            // An infinite factor (`pathLength="0"`) puts any offset but zero out of the path
+            // (the text of it is not drawn, as Chrome, Firefox and Safari have it).
+            let scaled = match (factor.is_finite(), offset == 0.0) {
+                (true, _) => offset * factor,
+                (false, true) => 0.0,
+                (false, false) => offset.signum() * 1.0e9,
+            };
+            rewrites.push(Rewrite { name: "startOffset", value: Some(num(scaled)), in_style: false });
+        }
         for attr in data.attrs() {
             let local: &str = attr.name.local.as_ref();
+            if text_path.is_some() && matches!(local, "path" | "href") {
+                continue;
+            }
             if is_svg && matches!(tag, "image" | "feImage") && local == "href" && !attr.value.starts_with('#') && !attr.value.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) && styles.as_ref().is_some_and(|style| crate::util::image_unoriented(style)) {
                 self.write_attr(&attr.name, &format!("pyro-unoriented:{}", attr.value), None);
                 continue;
@@ -1204,6 +1541,18 @@ impl Writer<'_> {
                 continue;
             }
             if attr.name.ns == ns!() && rewrites.iter().any(|r| r.name == local) {
+                continue;
+            }
+            // A disabled paint server takes nothing from its template either (usvg would find
+            // the template's stops or content).
+            if disabled && local == "href" && matches!(tag, "pattern" | "linearGradient" | "radialGradient") {
+                continue;
+            }
+            // The outermost `<svg>`'s `transform` attribute is a presentation attribute of its
+            // CSS box (SVG 2 coords.html#TransformProperty; the hint is in stylo.rs), which
+            // blitz-paint applies as it does `style="transform"`: usvg would apply it a second
+            // time, inside the image.
+            if is_root && is_svg && tag == "svg" && attr.name.ns == ns!() && local == "transform" {
                 continue;
             }
             if (temp_id.is_some() || self.shadow_copy.is_some()) && attr.name.ns == ns!() && local == "id" {
@@ -1218,6 +1567,9 @@ impl Writer<'_> {
                 continue;
             }
             self.write_attr(&attr.name, &attr.value, current_color.as_deref());
+        }
+        if let Some(id) = &text_path {
+            let _ = write!(self.out, " href=\"#{id}\"");
         }
         for rewrite in rewrites.iter().filter(|r| !r.in_style) {
             if let Some(value) = &rewrite.value {
@@ -1270,7 +1622,7 @@ impl Writer<'_> {
             }
         }
 
-        if node.children.is_empty() || foreign_object || unsized_foreign_object {
+        if node.children.is_empty() || foreign_object || unsized_foreign_object || disabled {
             self.out.push_str(" />");
         } else {
             self.out.push('>');
@@ -1391,20 +1743,28 @@ impl Writer<'_> {
         let mut matrix = linear(node, style)?;
         let tree = node.tree();
         let mut parent = node.parent;
+        // The place in `viewports` of the next `<svg>` up: each pushes one.
+        let mut depth = self.viewports.len();
         while let Some(id) = parent {
             let ancestor = &tree[id];
             let data = ancestor.element_data()?;
             if data.name.ns != ns!(svg) {
                 return None;
             }
-            if &*data.name.local == "svg" && data.attr(local_name!("viewBox")).is_some() {
-                return None;
+            let ancestor_style = ancestor.primary_styles()?;
+            let is_root = id == self.root.id;
+            // The ancestor's own transform (the root's is its CSS box's, which blitz-paint applies
+            // to the image, so the stroke, which keeps its width on the screen, must make up for
+            // it: WPT painting `non-scaling-stroke-004`) after its `viewBox`'s scale.
+            if &*data.name.local == "svg" {
+                depth = depth.checked_sub(1)?;
+                let (sx, sy) = self.view_box_scale(data, &ancestor_style, depth)?;
+                matrix = Affine::scale_non_uniform(sx, sy) * matrix;
             }
-            if id == self.root.id {
+            matrix = linear(ancestor, &ancestor_style)? * matrix;
+            if is_root {
                 break;
             }
-            let ancestor_style = ancestor.primary_styles()?;
-            matrix = linear(ancestor, &ancestor_style)? * matrix;
             parent = ancestor.parent;
         }
         let [a, b, c, d, _, _] = matrix.as_coeffs();
@@ -1417,6 +1777,48 @@ impl Writer<'_> {
             return None;
         }
         Some(width / sx)
+    }
+
+    /// The scale the `viewBox` of an `<svg>` applies to its content (SVG 2 coords.html
+    /// #ComputingAViewportsTransform): its viewport's size over the `viewBox`'s, the one scale
+    /// of `meet` and `slice` or both of `none`. (1, 1) without a valid `viewBox`; `None` when
+    /// the viewport's size is not known.
+    fn view_box_scale(&self, data: &ElementData, style: &ComputedValues, depth: usize) -> Option<(f64, f64)> {
+        let Some(view_box) = data.attr(local_name!("viewBox")) else {
+            return Some((1.0, 1.0));
+        };
+        let numbers: Vec<f64> = view_box
+            .split(|c: char| c == ',' || c.is_ascii_whitespace())
+            .filter(|s| !s.is_empty())
+            .filter_map(|s| s.parse().ok())
+            .collect();
+        let [_, _, w, h] = numbers[..] else {
+            return Some((1.0, 1.0));
+        };
+        if !(w > 0.0 && h > 0.0) {
+            return Some((1.0, 1.0));
+        }
+        // `depth` is the `<svg>`'s place in the stack of viewports (0 the root); its parent's is
+        // the one below.
+        let parent = depth.checked_sub(1).and_then(|below| self.viewports.get(below).copied()).unwrap_or((300.0, 150.0));
+        let parent_guessed = depth.checked_sub(1).and_then(|below| self.viewport_guessed.get(below).copied()).unwrap_or(false);
+        let ((ew, eh), guessed) = self.viewport_extent(data, Some(style), depth == 0, parent, parent_guessed);
+        if guessed {
+            VIEWPORT_DEPENDENT.with(|d| d.set(true));
+        }
+        let (sx, sy) = (ew / w, eh / h);
+        if !(sx.is_finite() && sy.is_finite() && sx > 0.0 && sy > 0.0) {
+            return None;
+        }
+        let aspect = data
+            .attr(markup5ever::LocalName::from("preserveAspectRatio"))
+            .and_then(|v| v.trim().parse::<svgtypes::AspectRatio>().ok())
+            .unwrap_or_default();
+        Some(match (aspect.align, aspect.slice) {
+            (svgtypes::Align::None, _) => (sx, sy),
+            (_, true) => (sx.max(sy), sx.max(sy)),
+            (_, false) => (sx.min(sy), sx.min(sy)),
+        })
     }
 
     /// The size, and whether it is the root's CSS box guessed before layout (see `viewport_guessed`).
@@ -1435,6 +1837,19 @@ impl Writer<'_> {
         }
         let parent = self.viewports.last().copied().unwrap_or((300.0, 150.0));
         let parent_guessed = self.viewport_guessed.last().copied().unwrap_or(false);
+        self.viewport_extent(data, style, is_root, parent, parent_guessed)
+    }
+
+    /// The size of the `<svg>`'s viewport in its parent's user units (its `viewBox`, which maps to
+    /// it, aside), and whether it is the root's CSS box guessed before layout.
+    fn viewport_extent(
+        &self,
+        data: &ElementData,
+        style: Option<&ComputedValues>,
+        is_root: bool,
+        parent: (f64, f64),
+        parent_guessed: bool,
+    ) -> ((f64, f64), bool) {
         let length = |name: markup5ever::LocalName, basis: f64, css: Option<f64>, fallback: f64| {
             if let Some(px) = css {
                 return px;
@@ -1522,7 +1937,14 @@ impl Writer<'_> {
 
     /// CSS geometry properties (`x`, `cx`, `r`, `width`, `d`, ...) as the
     /// attributes of the elements they apply to.
-    fn geometry_rewrites(&self, tag: &str, style: &ComputedValues, author: &[LonghandId], rewrites: &mut Vec<Rewrite>) {
+    fn geometry_rewrites(
+        &self,
+        tag: &str,
+        data: &ElementData,
+        style: &ComputedValues,
+        author: &[LonghandId],
+        rewrites: &mut Vec<Rewrite>,
+    ) {
         let applies: &[(LonghandId, &'static str)] = match tag {
             "rect" => &[
                 (LonghandId::X, "x"),
@@ -1532,12 +1954,16 @@ impl Writer<'_> {
                 (LonghandId::Rx, "rx"),
                 (LonghandId::Ry, "ry"),
             ],
-            "image" | "foreignObject" | "svg" | "use" => &[
+            "image" | "foreignObject" => &[
                 (LonghandId::X, "x"),
                 (LonghandId::Y, "y"),
                 (LonghandId::Width, "width"),
                 (LonghandId::Height, "height"),
             ],
+            // SVG 2 (https://github.com/w3c/svgwg/pull/1059) and Chrome: the CSS `width` and
+            // `height` of a nested `<svg>` or a `<use>` do not size it, only its attributes do
+            // (the outermost `<svg>`'s CSS box is not written here). `x` and `y` stay.
+            "svg" | "use" => &[(LonghandId::X, "x"), (LonghandId::Y, "y")],
             "circle" => &[(LonghandId::Cx, "cx"), (LonghandId::Cy, "cy"), (LonghandId::R, "r")],
             "ellipse" => {
                 &[(LonghandId::Cx, "cx"), (LonghandId::Cy, "cy"), (LonghandId::Rx, "rx"), (LonghandId::Ry, "ry")]
@@ -1546,10 +1972,22 @@ impl Writer<'_> {
             _ => &[],
         };
         for &(id, name) in applies {
-            if !author.contains(&id) {
+            // An attribute with a function (`calc(...)`, `var(--l)`, `env()`) is no length to
+            // usvg, which draws nothing for it: its computed value is written, where the hints
+            // (stylo.rs) map the attribute to the property.
+            let function = id != LonghandId::D
+                && !matches!(tag, "svg" | "use")
+                && data.attr(markup5ever::LocalName::from(name)).is_some_and(|v| v.contains('('));
+            if !author.contains(&id) && !function {
                 continue;
             }
             let value = computed_value(style, id);
+            // A `calc()` that mixes a percentage with a length is the viewport's share and the
+            // length, which usvg cannot add (SVG 2: percentages are of the nearest viewport).
+            let value = match self.resolve_calc(id, &value) {
+                Some(px) => format!("{}px", num(px)),
+                None => value,
+            };
             let value = match id {
                 LonghandId::D => match value.strip_prefix("path(") {
                     Some(inner) => {
@@ -1563,6 +2001,37 @@ impl Writer<'_> {
             };
             rewrites.push(Rewrite { name, value: Some(value), in_style: false });
         }
+    }
+
+    /// A computed `calc()` of a geometry property (`calc(25% + 25px)`) in user units: the
+    /// percentage is of the nearest viewport's width (`x`, `width`, `cx`, `rx`), height (`y`,
+    /// `height`, `cy`, `ry`) or normalized diagonal (`r`).
+    fn resolve_calc(&self, id: LonghandId, value: &str) -> Option<f64> {
+        let inner = value.trim().strip_prefix("calc(")?.strip_suffix(')')?;
+        let (w, h) = self.view_box_size();
+        let basis = match id {
+            LonghandId::X | LonghandId::Width | LonghandId::Cx | LonghandId::Rx => w,
+            LonghandId::Y | LonghandId::Height | LonghandId::Cy | LonghandId::Ry => h,
+            LonghandId::R => ((w * w + h * h) / 2.0).sqrt(),
+            _ => return None,
+        };
+        let mut total = 0.0;
+        let mut sign = 1.0;
+        for token in inner.split_whitespace() {
+            match token {
+                "+" => sign = 1.0,
+                "-" => sign = -1.0,
+                _ => {
+                    let term = match token.strip_suffix('%') {
+                        Some(percent) => percent.parse::<f64>().ok()? * basis / 100.0,
+                        None => token.strip_suffix("px")?.parse::<f64>().ok()?,
+                    };
+                    total += sign * term;
+                    sign = 1.0;
+                }
+            }
+        }
+        total.is_finite().then_some(total)
     }
 
     /// The element's transform (CSS `transform`, `translate`, `rotate` and
@@ -1586,7 +2055,10 @@ impl Writer<'_> {
             _ => "transform",
         };
         let css_transform = author.iter().any(|id| {
-            matches!(id, LonghandId::Transform | LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale)
+            matches!(
+                id,
+                LonghandId::Transform | LonghandId::Translate | LonghandId::Rotate | LonghandId::Scale | LonghandId::OffsetPath
+            )
         });
         let attr_transform = data
             .attr(markup5ever::LocalName::from(attribute_name))
@@ -1645,6 +2117,35 @@ impl Writer<'_> {
 
         use crate::stylo_to_kurbo::{Flattened, ResolvedTransform, flatten_transform, resolve_transform};
         let resolved = if css_transform { resolve_transform(&box_styles, size) } else { ResolvedTransform::Flat(None) };
+        // pyro: with an `offset-path` the offset transform is laid out in user space (CSS Motion
+        // Path 1 § 4; Chrome, measured: the element's anchor point, `offset-anchor` or else the
+        // transform origin, both in its `transform-box`, goes to the path's point, whatever the
+        // element's own position), so the whole transform is resolved with the box where it is
+        // and its real transform origin, not about a zero origin as a plain transform list is.
+        let motion = !matches!(style.get_box().offset_path, style::values::generics::motion::GenericOffsetPath::None);
+        let resolved = match resolved {
+            ResolvedTransform::Flat(_) if motion => {
+                let mut real = style.get_box().clone();
+                if !author.contains(&LonghandId::TransformOrigin) {
+                    real.transform_origin = box_styles.transform_origin.clone();
+                }
+                let placed = euclid::default::Rect::new(
+                    euclid::default::Point2D::new(CSSPixelLength::new(reference.x0 as f32), CSSPixelLength::new(reference.y0 as f32)),
+                    size.size,
+                );
+                match resolve_transform(&real, placed) {
+                    ResolvedTransform::Flat(transform) => {
+                        // (Already about the origin: the attribute's transform goes first.)
+                        let origin = Affine::translate((ox, oy));
+                        let attr = attr_transform.filter(|_| !author.contains(&LonghandId::Transform));
+                        let transform = transform.unwrap_or(Affine::IDENTITY) * attr.map_or(Affine::IDENTITY, |attr| origin * attr * origin.inverse());
+                        return self.push_matrix_rewrite(attribute_name, transform, rewrites);
+                    }
+                    other => other,
+                }
+            }
+            other => other,
+        };
         let matrix = match resolved {
             ResolvedTransform::Flat(transform) => {
                 let mut transform = transform.unwrap_or(Affine::IDENTITY);
@@ -1687,6 +2188,11 @@ impl Writer<'_> {
             }
         };
 
+        self.push_matrix_rewrite(attribute_name, matrix, rewrites);
+    }
+
+    /// The rewrite that gives the element `matrix` (its transform, origin folded in).
+    fn push_matrix_rewrite(&mut self, attribute_name: &'static str, matrix: Affine, rewrites: &mut Vec<Rewrite>) {
         let [a, b, c, d, e, f] = matrix.as_coeffs();
         let value = format!("matrix({} {} {} {} {} {})", num(a), num(b), num(c), num(d), num(e), num(f));
         if attribute_name == "transform" {
@@ -1881,6 +2387,52 @@ impl Writer<'_> {
             ids
         });
         ids.get(id).map(String::as_str)
+    }
+
+    /// The first element of the `<svg>` being written whose id is `id`.
+    fn element_node(&mut self, id: &str) -> Option<&'a Node> {
+        let root: &'a Node = self.root;
+        let ids = self.node_ids.get_or_insert_with(|| {
+            let mut ids = HashMap::new();
+            let mut stack = vec![root];
+            while let Some(node) = stack.pop() {
+                if let Some(data) = node.element_data() {
+                    if let Some(id) = data.attr(local_name!("id")).filter(|id| !id.is_empty()) {
+                        ids.entry(id.to_string()).or_insert(node.id);
+                    }
+                }
+                // In tree order: the first of an id wins.
+                stack.extend(node.children.iter().rev().map(|&child| &node.tree()[child]));
+            }
+            ids
+        });
+        ids.get(id).map(|&found| &root.tree()[found])
+    }
+
+    /// The `gradientTransform` (`patternTransform`) a `<linearGradient>`/`<radialGradient>`
+    /// (`<pattern>`) takes from the template its `href` chain names, when it specifies none:
+    /// usvg reads the attribute of the element itself only. The first template that specifies
+    /// one supplies it; a chain ends at an element that is no paint server of the kind.
+    fn inherited_server_transform(&mut self, data: &ElementData, tag: &str, name: &'static str) -> Option<String> {
+        let mut href = data.attr(local_name!("href")).map(str::to_string);
+        // A bounded walk: a cycle of templates ends it.
+        for _ in 0..32 {
+            let fragment = href.as_deref()?.trim().strip_prefix('#')?;
+            let linked = self.element_node(fragment)?.element_data()?;
+            let same_kind = linked.name.ns == ns!(svg)
+                && match tag {
+                    "pattern" => &*linked.name.local == "pattern",
+                    _ => matches!(&*linked.name.local, "linearGradient" | "radialGradient"),
+                };
+            if !same_kind {
+                return None;
+            }
+            if let Some(value) = linked.attr(markup5ever::LocalName::from(name)).filter(|v| is_specified_transform(v)) {
+                return Some(value.to_string());
+            }
+            href = linked.attr(local_name!("href")).map(str::to_string);
+        }
+        None
     }
 
     /// `clip-path` and `mask` references (attributes, or as CSS wrote them) to an element of
@@ -2916,8 +3468,46 @@ fn shape_element(shape: &BasicShape, reference: Rect) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
-    use super::{MAX_AXIS_TILES, axis_tiles, local_urls, num};
+    use super::{
+        MAX_AXIS_TILES, axis_tiles, is_degenerate_view_box, is_invertible_transform, is_specified_transform,
+        local_urls, num, scale_dash, transform_attribute_as_css,
+    };
+    use style::properties::LonghandId;
     use style::values::specified::background::BackgroundRepeatKeyword as Repeat;
+
+    #[test]
+    fn outer_svg_transform_attribute_becomes_a_matrix() {
+        assert_eq!(transform_attribute_as_css("translate(10 20)").as_deref(), Some("translate(10px, 20px)"));
+        assert_eq!(
+            transform_attribute_as_css("rotate(90 0 10) scale(2)").as_deref(),
+            Some("translate(0px, 10px) rotate(90deg) translate(-0px, -10px) scale(2, 2)")
+        );
+        assert!(transform_attribute_as_css("").is_none());
+        assert!(transform_attribute_as_css("bogus").is_none());
+    }
+
+    #[test]
+    fn zero_view_boxes_and_paint_server_transforms() {
+        assert!(is_degenerate_view_box("0 0 0 100"));
+        assert!(is_degenerate_view_box("0,0,100,0"));
+        assert!(!is_degenerate_view_box("0 0 10 10"));
+        assert!(!is_degenerate_view_box("0 0 -1 0"));
+        assert!(!is_degenerate_view_box("0 0 0"));
+        assert!(!is_specified_transform(" "));
+        assert!(is_specified_transform("scale(2)"));
+        assert!(!is_invertible_transform("scale(0)"));
+        assert!(!is_invertible_transform("matrix(0, 0, 0, 0, 0, 0)"));
+        assert!(is_invertible_transform("rotate(90)"));
+    }
+
+    #[test]
+    fn path_length_scales_dashes() {
+        assert_eq!(scale_dash(LonghandId::StrokeDasharray, "1px, 1px".to_string(), 25.0), "25,25");
+        assert_eq!(scale_dash(LonghandId::StrokeDashoffset, "2px".to_string(), 0.5), "1");
+        assert_eq!(scale_dash(LonghandId::StrokeDasharray, "none".to_string(), 3.0), "none");
+        assert_eq!(scale_dash(LonghandId::StrokeDasharray, "1px, 1px".to_string(), f64::INFINITY), "none");
+        assert_eq!(scale_dash(LonghandId::StrokeDasharray, "10%".to_string(), 2.0), "10%");
+    }
 
     #[test]
     fn urls_keep_their_fragment() {

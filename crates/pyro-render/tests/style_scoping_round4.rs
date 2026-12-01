@@ -70,3 +70,48 @@ fn custom_counter_style_systems_format_list_markers() {
     );
     assert!(custom.data == strings.data, "custom counter styles draw as their strings");
 }
+
+/// A counter style whose representation would be far longer than any list marker (the page's own
+/// symbol, repeated by a value or a `pad`: 2 MB, 1 MB and 4 MB here) has no representation: its
+/// fallback, `decimal`, prints, and the marker is the plain list's.
+#[test]
+fn a_representation_that_would_be_huge_falls_back_to_decimal() {
+    let big = "x".repeat(1000);
+    let huge = render(&format!(
+        "<style>@counter-style s {{ system: symbolic; symbols: '{big}' }}\
+           @counter-style a {{ system: additive; additive-symbols: 1 '{big}' }}\
+           @counter-style p {{ system: cyclic; symbols: 'q'; pad: 4000 '{big}' }}</style>\
+         <ol style='list-style-type:s;font:20px monospace'><li value=2000>a</ol>\
+         <ol style='list-style-type:a;font:20px monospace'><li value=1000>b</ol>\
+         <ol style='list-style-type:p;font:20px monospace'><li value=1>c</ol>"
+    ));
+    let plain = render(
+        "<ol style='font:20px monospace'><li value=2000>a</ol>\
+         <ol style='font:20px monospace'><li value=1000>b</ol>\
+         <ol style='font:20px monospace'><li value=1>c</ol>",
+    );
+    assert!(huge.data == plain.data, "the markers are the decimal ones");
+}
+
+/// The same styles at a size a marker can have keep their own representation (the marker is not
+/// the decimal one), and a chain of fallbacks that all fail, or a cycle of them, ends in decimal.
+#[test]
+fn ordinary_representations_and_fallback_chains_are_unchanged() {
+    let own = render(
+        "<style>@counter-style s { system: symbolic; symbols: 'ab' }</style>\
+         <ol style='list-style-type:s;font:20px monospace'><li value=3>a</ol>",
+    );
+    let strings = render("<ol style='font:20px monospace;list-style-type:\"ababab. \"'><li>a</ol>");
+    assert!(own.data == strings.data, "symbolic 'ab' at 3 is ababab");
+
+    let mut sheet = String::new();
+    for i in 0..24 {
+        sheet.push_str(&format!("@counter-style c{i} {{ system: symbolic; symbols: x; fallback: c{} }}", i + 1));
+    }
+    sheet.push_str("@counter-style c24 { system: symbolic; symbols: x; fallback: c0 }");
+    let chain = render(&format!(
+        "<style>{sheet}</style><ol style='list-style-type:c0;font:20px monospace'><li value=0>a</ol>"
+    ));
+    let plain = render("<ol style='font:20px monospace'><li value=0>a</ol>");
+    assert!(chain.data == plain.data, "a cycle of 25 failing fallbacks prints the number");
+}

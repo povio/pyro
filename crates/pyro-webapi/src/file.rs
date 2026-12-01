@@ -188,8 +188,14 @@ impl JsClass for File {
             let mime = mime_of(a.get(2))?;
             let bytes = blob_parts(s, parts, native)?;
             let lm = match a.get(2).as_object() {
-                Some(o) if !o.get_atom("lastModified")?.is_undefined() => o.get_atom("lastModified")?.to_number()?,
-                _ => crate::encoding::now_ms(),
+                // `lastModified` is a WebIDL `long long` (File API: FilePropertyBag): ToNumber, then
+                // truncate toward zero, with NaN and the infinities becoming 0. The default is the
+                // current time in whole milliseconds, so it compares against `Date.now()`.
+                Some(o) if !o.get_atom("lastModified")?.is_undefined() => {
+                    let n = o.get_atom("lastModified")?.to_number()?;
+                    if n.is_finite() { n.trunc() } else { 0.0 }
+                }
+                _ => crate::encoding::now_ms().floor(),
             };
             s.wrap_new::<File>(BlobData { bytes: Bytes::from(bytes), mime, file: Some((name, lm)) }, nt, None)
         });

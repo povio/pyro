@@ -38,6 +38,29 @@ fn entering_size_containment_restyles_existing_descendants() {
 }
 
 #[test]
+fn a_chain_of_fifty_nested_inline_size_containers_settles() {
+    // WPT css-conditional container-queries `deep-nested-inline-size-containers`: each container is 1px
+    // narrower than the one around it by a rule that queries its width. One nesting level settles
+    // per pass of the container loop, so the chain needs more than the 32 passes it once had.
+    let depth = 50;
+    let mut css = String::from("body{margin:0} .container{container-type:inline-size} #c0{width:200px}");
+    for width in (151..=200).rev() {
+        css.push_str(&format!("@container (width = {width}px){{.container{{max-width:{}px}}}}", width - 1));
+    }
+    let mut html = String::new();
+    for i in 0..depth {
+        html.push_str(&format!("<div class=container id=c{i}>"));
+    }
+    html.push_str(&"</div>".repeat(depth));
+    let mut doc = HtmlDocument::from_html(&format!("<style>{css}</style>{html}"), DocumentConfig::default());
+    doc.viewport_mut().window_size = (800, 600);
+    doc.resolve(0.0);
+    for i in 0..depth {
+        assert_eq!(size(&doc, &format!("#c{i}")).0, 200.0 - i as f32, "container {i}");
+    }
+}
+
+#[test]
 fn renderer_container_queries_restyle_after_layout_resize_and_hidden_restore() {
     let mut doc = HtmlDocument::from_html(SOURCE, DocumentConfig::default());
     doc.viewport_mut().window_size = (800, 600);

@@ -529,3 +529,69 @@ async fn reuse_turned_off_keeps_no_engine() {
     assert_eq!(park.stats(), EngineReuseStats::default());
     assert!(!park.occupied());
 }
+
+/// The proof runs from a frame that holds nothing of the connection before it: no word of the thread's
+/// stack names a closed page's realm. The collector reads such a word as a reference, and that is what
+/// made the first two tests above fail in some builds and not in others ("a global object survived":
+/// stale copies of the browser thread's values in a slot of the loop's own frame, which one more field
+/// of `Browser` moved around). The test asserts the invariant, so it does not depend on whether the
+/// collector happens to meet a copy.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_proof_meets_no_stale_word_of_the_connection_before() {
+    let (url, _requests) = site();
+    let (addr, park) = serve(ThreadPerConnection::default()).await;
+    for round in 0..4u64 {
+        let mut c = Client::new(addr).await;
+        c.page(if round % 2 == 0 { "about:blank" } else { &url }).await;
+        c.eval("globalThis.leaked = { big: Array.from({ length: 500 }, (_, i) => ({ i })) }; 1").await;
+        c.close().await;
+        let stats = decided(&park, round + 1).await;
+        assert_eq!(park.last_refusal(), None, "round {round}");
+        assert_eq!(stats, EngineReuseStats { parked: round + 1, reused: round, dropped: 0, expired: 0 });
+        assert_eq!(park.stack_words(), 0, "round {round}: a stale word names a closed realm");
+    }
+}
+
+/// A client that disconnects while its page holds a frame's window across cross-origin hops (a kept proxy per
+/// origin and a shield realm behind each of those that no longer reach the frame) leaves its engine as clean as
+/// any other: it is proven clean and the next connection gets it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_client_that_holds_shielded_frame_windows_leaves_a_clean_engine() {
+    let (url, _) = site();
+    let (other, _) = site();
+    let (third, _) = site();
+    let (addr, park) = serve(ThreadPerConnection::default().reuse(EngineReuse::Always)).await;
+
+    let mut a = Client::new(addr).await;
+    a.page(&url).await;
+    let held = a
+        .eval(&format!(
+            "(async () => {{
+               const f = document.createElement('iframe'); document.body.append(f);
+               const go = src => new Promise(r => {{ f.addEventListener('load', r, {{once: true}}); f.src = src; }});
+               globalThis.windows = [f.contentWindow];
+               for (const src of ['{url}?a', '{other}', '{url}?b', '{third}', '{other}', '{url}?c']) await go(src);
+               globalThis.windows.push(f.contentWindow);
+               await go('{other}'); globalThis.windows.push(f.contentWindow);
+               return JSON.stringify(windows.map(w => w === f.contentWindow));
+             }})()"
+        ))
+        .await;
+    // (No property of a cross-origin window is read here: a read of one, shielded or not, leaves a protected
+    // value of its stand-in in the engine, so that it is not reused; on main as well.)
+    assert_eq!(held, json!("[true,true,true]"));
+    a.close().await;
+
+    let stats = decided(&park, 1).await;
+    assert_eq!(park.last_refusal(), None, "the engine was refused for reuse");
+    assert_eq!(stats, EngineReuseStats { parked: 1, reused: 0, dropped: 0, expired: 0 });
+    let mut b = Client::new(addr).await;
+    b.call("Browser.getVersion", json!({})).await;
+    assert_eq!(park.stats().reused, 1);
+    b.page(&url).await;
+    assert_eq!(b.eval("typeof windows").await, "undefined");
+    b.close().await;
+    let stats = decided(&park, 2).await;
+    assert_eq!(park.last_refusal(), None);
+    assert_eq!(stats.dropped, 0);
+}

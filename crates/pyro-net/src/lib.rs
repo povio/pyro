@@ -17,6 +17,7 @@ mod h2_probe;
 mod inflate;
 pub mod nel;
 pub mod nvs;
+pub mod orb;
 pub mod proxy;
 pub mod range;
 pub mod referrer;

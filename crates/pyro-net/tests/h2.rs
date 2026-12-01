@@ -74,6 +74,7 @@ async fn answer(
     held: Arc<(AtomicUsize, Notify)>,
 ) {
     let path = request.uri().path().to_owned();
+    let spelled = request.headers().get("x-spelled").and_then(|v| v.to_str().ok()).map(str::to_owned);
     let mut received = Vec::new();
     let mut body = request.into_body();
     while let Some(Ok(chunk)) = body.data().await {
@@ -98,7 +99,11 @@ async fn answer(
         response = response.header("cache-control", "max-age=600");
     }
     let Ok(mut stream) = respond.send_response(response.body(()).unwrap(), false) else { return };
-    let out = if received.is_empty() { format!("h2 {path}") } else { String::from_utf8_lossy(&received).into_owned() };
+    let out = match (&spelled, path.as_str()) {
+        (Some(value), "/spelled") => format!("x-spelled={value}"),
+        _ if received.is_empty() => format!("h2 {path}"),
+        _ => String::from_utf8_lossy(&received).into_owned(),
+    };
     let _ = stream.send_data(Bytes::from(out), true);
 }
 
@@ -202,4 +207,24 @@ fn h2_runs_inside_a_connect_tunnel() {
     let heads = proxy.heads();
     assert_eq!(heads.len(), 1, "{heads:?}");
     assert!(heads[0].starts_with(&format!("CONNECT 127.0.0.1:{} ", server.port)), "{heads:?}");
+}
+
+/// HTTP/2 names are lowercase on the wire: the spelling a request carries for HTTP/1 is not used, the stream is
+/// not reset, and the server reads the header by its lowercase name. (The `h2` server library hands names over as
+/// `http::HeaderName`, which is lowercase whatever was sent, so what this proves is delivery and no protocol
+/// error; the case map is read only by hyper's HTTP/1 writer, `vendor/hyper/src/proto/h1/role.rs`.)
+#[test]
+fn an_h2_request_ignores_the_spelling_of_a_header_name() {
+    let server = H2Server::start();
+    let c = client();
+    let url = Url::parse(&server.url("/spelled")).unwrap();
+    let mut req = Request::get(url.clone(), Destination::Fetch);
+    req.top_level_site = Some("https://127.0.0.1".into());
+    req.origin = Some(url.origin().ascii_serialization());
+    let name = http::HeaderName::from_static("x-spelled");
+    req.headers.insert(name.clone(), http::HeaderValue::from_static("v"));
+    req.header_case.push((name, Bytes::from_static(b"X-SpElLeD")));
+    let (_, head, body, error) = collect(&c, req);
+    assert_eq!((error, head.unwrap().protocol), (None, Version::HTTP_2));
+    assert_eq!(body, b"x-spelled=v");
 }

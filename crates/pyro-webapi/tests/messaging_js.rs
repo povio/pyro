@@ -390,3 +390,161 @@ fn wasm_module_wire_message_is_deliverable_only_within_its_agent_cluster() {
     rs.global().set_atom("receivedGraph", received).unwrap();
     assert_eq!(same.eval("[receivedGraph.m instanceof WebAssembly.Module, receivedGraph.m !== globalThis.module].join('|')"), "true|true");
 }
+
+/// HTML "message port post message steps": a port whose document is no longer fully active (its frame navigated away,
+/// or was removed) receives nothing, and posting to it neither throws nor fires `message`/`messageerror`.
+#[test]
+fn a_port_of_a_document_that_is_not_fully_active_gets_no_event_and_no_exception() {
+    let env = env();
+    env.eval(
+        r#"globalThis.log = [];
+          const {port1, port2} = new MessageChannel();
+          port1.onmessage = (e) => log.push('m:' + e.data);
+          port1.onmessageerror = () => log.push('err');
+          globalThis.sender = port2;
+          port2.postMessage('first');"#,
+    );
+    env.until("log.length >= 1");
+    env.page.detach();
+    assert_eq!(env.eval("(() => { try { sender.postMessage('second'); return 'ok'; } catch (e) { return e.name; } })()"), "ok");
+    env.drain_for(std::time::Duration::from_millis(200));
+    assert_eq!(env.eval("log.join()"), "m:first");
+}
+
+// ---- a document that is not fully active, and a closing worker ----
+//
+// Two documents on one engine and one context (so their channels meet), the second with hooks that queue its tasks (the
+// bindings' test hooks run them at once) and answer `frame_detached` / `worker_closing` from flags the test flips: "the
+// iframe was removed" is `frame_detached` true while `is_detached()` is still false, which is the state between the
+// removing statement and the frame being drained.
+use pyro_webapi::{NavigationRequest, PageHooks};
+use std::cell::{Cell, RefCell};
+use std::collections::VecDeque;
+use std::rc::Rc;
+
+struct FrameHooks {
+    gone: Rc<Cell<bool>>,
+    closing: Rc<Cell<bool>>,
+    queue: Rc<RefCell<VecDeque<Box<dyn FnOnce()>>>>,
+}
+impl PageHooks for FrameHooks {
+    fn post_task(&self, task: Box<dyn FnOnce()>) {
+        self.queue.borrow_mut().push_back(task);
+    }
+    fn navigate(&self, _: NavigationRequest) {}
+    fn frame_detached(&self) -> bool {
+        self.gone.get()
+    }
+    fn worker_closing(&self) -> bool {
+        self.closing.get()
+    }
+}
+
+struct Pair {
+    parent: Env,
+    child: Env,
+    gone: Rc<Cell<bool>>,
+    closing: Rc<Cell<bool>>,
+    queue: Rc<RefCell<VecDeque<Box<dyn FnOnce()>>>>,
+}
+impl Pair {
+    fn new() -> Pair {
+        let parent = env();
+        let child = Env::with_engine("http://messaging.test/", parent.engine.clone());
+        child.realm.set_exception_reporter(Some(pyro_webapi::lifecycle::report_exception));
+        child.page.set_context_services(parent.page.context_services());
+        let (gone, closing) = (Rc::new(Cell::new(false)), Rc::new(Cell::new(false)));
+        let queue: Rc<RefCell<VecDeque<Box<dyn FnOnce()>>>> = Rc::default();
+        child.page.set_hooks(Some(Rc::new(FrameHooks { gone: gone.clone(), closing: closing.clone(), queue: queue.clone() })));
+        for env in [&parent, &child] {
+            env.eval("globalThis.log = []; globalThis.bc = new BroadcastChannel('pair'); bc.onmessage = (e) => log.push(String(e.data));");
+        }
+        Pair { parent, child, gone, closing, queue }
+    }
+    /// Runs the child's queued tasks (what the browser would run next for that document).
+    fn run_child_tasks(&self) {
+        loop {
+            let task = self.queue.borrow_mut().pop_front();
+            let Some(task) = task else { break };
+            task();
+        }
+    }
+}
+
+#[test]
+fn broadcast_channel_to_an_iframe_removed_in_the_same_task_gets_no_event() {
+    let pair = Pair::new();
+    // Wired: a message reaches the child while its frame is there.
+    pair.parent.eval("bc.postMessage('before')");
+    pair.run_child_tasks();
+    assert_eq!(pair.child.eval("log.join()"), "before");
+    // The frame leaves its page; `is_detached` is not set yet (the frame is drained after the task).
+    pair.gone.set(true);
+    assert!(!pair.child.page.is_detached() && !pair.child.page.is_fully_active());
+    pair.parent.eval("bc.postMessage('after')");
+    pair.run_child_tasks();
+    assert_eq!(pair.child.eval("log.join()"), "before", "no event in the removed frame");
+    // And what the removed frame posts reaches nobody.
+    pair.child.eval("bc.postMessage('from-removed')");
+    pair.run_child_tasks();
+    assert_eq!(pair.parent.eval("log.join()"), "");
+}
+
+#[test]
+fn a_broadcast_message_queued_before_the_frame_is_removed_is_dropped_when_it_runs() {
+    let pair = Pair::new();
+    pair.parent.eval("bc.postMessage('queued')");
+    assert_eq!(pair.queue.borrow().len(), 1, "the delivery is a task of the child's document");
+    pair.gone.set(true);
+    // Running it neither throws nor fires.
+    pair.run_child_tasks();
+    assert_eq!(pair.child.eval("log.join()"), "");
+    assert_eq!(pair.parent.eval("log.join()"), "");
+}
+
+#[test]
+fn a_closing_workers_broadcast_channel_gets_no_event_but_its_message_port_still_does() {
+    let pair = Pair::new();
+    pair.child.eval(
+        "globalThis.mc = new MessageChannel(); mc.port1.onmessage = (e) => log.push('port:' + e.data);",
+    );
+    pair.closing.set(true);
+    pair.parent.eval("bc.postMessage('to-closing')");
+    pair.run_child_tasks();
+    pair.child.eval("bc.postMessage('from-closing')");
+    pair.run_child_tasks();
+    assert_eq!(pair.child.eval("log.join()"), "", "no broadcast into a closing worker");
+    assert_eq!(pair.parent.eval("log.join()"), "", "no broadcast out of it");
+    // The port of the same global keeps delivering (a service worker is stopped by the same flag and its ports answer).
+    pair.child.eval("mc.port2.postMessage('still')");
+    pair.run_child_tasks();
+    assert_eq!(pair.child.eval("log.join()"), "port:still");
+}
+
+#[test]
+fn a_transfer_to_a_document_that_is_not_fully_active_detaches_the_senders_buffer_and_holds_nothing() {
+    let pair = Pair::new();
+    pair.child.eval(
+        r#"globalThis.mc = new MessageChannel(); globalThis.other = new MessageChannel();
+           mc.port1.onmessage = () => log.push('delivered'); mc.port1.onmessageerror = () => log.push('error');
+           globalThis.buf = new ArrayBuffer(1 << 20);"#,
+    );
+    pair.gone.set(true);
+    assert_eq!(
+        pair.child.eval(
+            r#"(() => { try { mc.port2.postMessage({buf}, {transfer: [buf, other.port1]}); return 'ok'; } catch (e) { return e.name; } })()"#
+        ),
+        "ok",
+        "no exception"
+    );
+    // The transfer still happened in the sender: the buffer is detached, the port is gone from it.
+    assert_eq!(pair.child.eval("String(buf.byteLength)"), "0");
+    assert_eq!(
+        pair.child.eval("(() => { try { structuredClone(other.port1, {transfer: [other.port1]}); return 'ok'; } catch (e) { return e.name; } })()"),
+        "DataCloneError"
+    );
+    // Nothing was queued for the document, and nothing arrives later.
+    assert_eq!(pair.queue.borrow().len(), 0, "no delivery task is held for the inactive document");
+    pair.run_child_tasks();
+    assert_eq!(pair.child.eval("log.join()"), "");
+}

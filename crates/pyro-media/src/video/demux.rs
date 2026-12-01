@@ -13,8 +13,12 @@ pub enum Codec {
         length_size: usize,
         parameter_sets: Vec<u8>,
     },
-    /// A codec without a decoder here (VP8, VP9, HEVC, ...): its four-cc
-    /// or Matroska codec ID.
+    /// VP8 (`vp08` in MP4, `V_VP8` in Matroska). Frame size, colour and everything else is in each frame's own header.
+    Vp8,
+    /// VP9 (`vp09` in MP4, `V_VP9` in Matroska). The `vpcC` box and Matroska's CodecPrivate (profile, level, bit depth,
+    /// chroma subsampling) repeat what every key frame says, and are not read.
+    Vp9,
+    /// A codec without a decoder here (HEVC, ...): its four-cc or Matroska codec ID.
     Other(String),
 }
 
@@ -144,6 +148,8 @@ fn mp4_track(file: &[u8], trak: &[u8], mdia: &[u8], movie_scale: Option<u32>) ->
     let children = entry.get(78..).unwrap_or(&[]);
     let codec = match entry_kind {
         b"av01" => Codec::Av1,
+        b"vp08" => Codec::Vp8,
+        b"vp09" => Codec::Vp9,
         b"avc1" | b"avc3" => match child(children, b"avcC").and_then(avc_config) {
             Some((length_size, parameter_sets)) => Codec::H264 { length_size, parameter_sets },
             None => Codec::Other(String::from_utf8_lossy(entry_kind).into_owned()),
@@ -177,12 +183,7 @@ fn mp4_track(file: &[u8], trak: &[u8], mdia: &[u8], movie_scale: Option<u32>) ->
         for i in 0..be32(ctts, 4)? as usize {
             let (n, off) = (be32(ctts, 8 + i * 8)?, be32(ctts, 12 + i * 8)?);
             let off = i64::from(off as i32);
-            for _ in 0..n {
-                if let Some(c) = cts.get_mut(at) {
-                    *c = off;
-                }
-                at += 1;
-            }
+            at = fill_run(&mut cts, at, n, off).0;
         }
     }
     let stsz = child(stbl, b"stsz")?;
@@ -239,9 +240,10 @@ fn mp4_track(file: &[u8], trak: &[u8], mdia: &[u8], movie_scale: Option<u32>) ->
 
     let mut samples = Vec::with_capacity(count);
     let mut index = 0usize;
+    let mut run_of = ChunkRuns::new(&runs);
     for (c, &chunk_offset) in chunks.iter().enumerate() {
         let chunk_no = c as u32 + 1;
-        let per_chunk = runs.iter().rev().find(|(first, _)| *first <= chunk_no).map_or(0, |r| r.1);
+        let per_chunk = run_of.samples_per_chunk(&runs, chunk_no);
         let mut offset = chunk_offset;
         for _ in 0..per_chunk {
             let (Some(&size), Some(&d)) = (sizes.get(index), dts.get(index)) else { break };
@@ -258,6 +260,42 @@ fn mp4_track(file: &[u8], trak: &[u8], mdia: &[u8], movie_scale: Option<u32>) ->
         }
     }
     Some(Track { codec, width, height, samples })
+}
+
+/// The `stsc` runs (first chunk, samples per chunk) answered for chunk numbers in ascending order. A chunk takes the LAST run, in
+/// file order, whose first chunk is at or before it: that is what a scan of the runs from the end gave, for every chunk, in
+/// time proportional to runs times chunks (120,000 of each took 2.7 seconds on a 1.9 MB file, and both counts are only bounded
+/// by the file's size). Here the runs are visited once, ordered by first chunk, keeping the largest index seen, so the work is
+/// the runs plus the chunks. Files whose runs are not in order get the same answers as before.
+struct ChunkRuns {
+    /// Run indices by first chunk (stable: equal first chunks stay in file order).
+    order: Vec<usize>,
+    next: usize,
+    best: Option<usize>,
+    /// Runs and chunks looked at, for the tests: the work, not the time.
+    visited: usize,
+}
+
+impl ChunkRuns {
+    fn new(runs: &[(u32, u32)]) -> ChunkRuns {
+        let mut order: Vec<usize> = (0..runs.len()).collect();
+        order.sort_by_key(|&i| runs[i].0);
+        ChunkRuns { order, next: 0, best: None, visited: 0 }
+    }
+
+    /// `chunk_no` must not be smaller than the previous call's.
+    fn samples_per_chunk(&mut self, runs: &[(u32, u32)], chunk_no: u32) -> u32 {
+        self.visited += 1;
+        while let Some(&i) = self.order.get(self.next) {
+            if runs[i].0 > chunk_no {
+                break;
+            }
+            self.best = Some(self.best.map_or(i, |b| b.max(i)));
+            self.next += 1;
+            self.visited += 1;
+        }
+        self.best.map_or(0, |i| runs[i].1)
+    }
 }
 
 /// Most samples a track may list.
@@ -414,6 +452,8 @@ fn matroska_track(b: &[u8], start: usize, end: usize) -> Option<(u64, Codec, u32
         }
         let codec = match codec.as_str() {
             "V_AV1" => Codec::Av1,
+            "V_VP8" => Codec::Vp8,
+            "V_VP9" => Codec::Vp9,
             "V_MPEG4/ISO/AVC" => match avc_config(private) {
                 Some((length_size, parameter_sets)) => Codec::H264 { length_size, parameter_sets },
                 None => Codec::Other(codec),
@@ -484,5 +524,86 @@ fn block(b: &[u8], start: usize, end: usize) -> Option<(u64, i64, u8, (usize, us
         return None;
     }
     let data = start + len + 3;
-    (data <= end).then_some((track, rel, flags, (data, end - data)))
+    // Lazily: `end - data` underflows when the block header runs past its element.
+    (data <= end).then(|| (track, rel, flags, (data, end - data)))
+}
+
+/// One `ctts` run: `n` samples from index `at` get the offset `off`. A run longer than the samples left (a corrupt
+/// box can claim billions) ends at the last sample. Returns where the next run starts and how many samples it wrote:
+/// the work is the samples written, never the claimed length.
+fn fill_run(cts: &mut [i64], at: usize, n: u32, off: i64) -> (usize, usize) {
+    let next = at.saturating_add(n as usize);
+    let end = next.min(cts.len());
+    let written = match cts.get_mut(at..end) {
+        Some(run) => {
+            run.fill(off);
+            run.len()
+        }
+        None => 0,
+    };
+    (next, written)
+}
+
+#[cfg(test)]
+mod run_tests {
+    use super::fill_run;
+
+    #[test]
+    fn a_run_writes_only_the_samples_there_are() {
+        let mut cts = [0i64; 5];
+        assert_eq!(fill_run(&mut cts, 0, 2, 7), (2, 2));
+        // A run of four billion from sample 2 writes the three samples left, not four billion slots.
+        assert_eq!(fill_run(&mut cts, 2, u32::MAX, -3), (2 + u32::MAX as usize, 3));
+        assert_eq!(cts, [7, 7, -3, -3, -3]);
+        // A run that starts past the end writes nothing.
+        assert_eq!(fill_run(&mut cts, 9, 10, 1), (19, 0));
+        assert_eq!(fill_run(&mut cts, usize::MAX, 10, 1), (usize::MAX, 0));
+        assert_eq!(cts, [7, 7, -3, -3, -3]);
+    }
+}
+
+#[cfg(test)]
+mod stsc_tests {
+    use super::ChunkRuns;
+
+    /// What the code did before: the last run in file order whose first chunk is at or before the chunk.
+    fn scanned(runs: &[(u32, u32)], chunk_no: u32) -> u32 {
+        runs.iter().rev().find(|(first, _)| *first <= chunk_no).map_or(0, |r| r.1)
+    }
+
+    #[test]
+    fn the_answers_are_the_old_scans_for_any_order_of_runs() {
+        let mut seed = 0x2545_f491_4f6c_dd1du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        for _ in 0..500 {
+            let runs: Vec<(u32, u32)> = (0..next() % 12).map(|_| ((next() % 20) as u32, (next() % 9) as u32)).collect();
+            let mut cursor = ChunkRuns::new(&runs);
+            for chunk in 1..=25u32 {
+                assert_eq!(cursor.samples_per_chunk(&runs, chunk), scanned(&runs, chunk), "{runs:?} chunk {chunk}");
+            }
+        }
+    }
+
+    #[test]
+    fn the_work_is_runs_plus_chunks_not_their_product() {
+        // 120,000 runs and 120,000 chunks: the old scan compared up to 14,400,000,000 pairs for them.
+        let n = 120_000u32;
+        let runs: Vec<(u32, u32)> = (1..=n).map(|c| (c, 1 + c % 3)).collect();
+        let mut cursor = ChunkRuns::new(&runs);
+        let total: u64 = (1..=n).map(|c| u64::from(cursor.samples_per_chunk(&runs, c))).sum();
+        assert_eq!(total, (1..=n).map(|c| u64::from(1 + c % 3)).sum::<u64>());
+        assert!(cursor.visited <= 2 * n as usize + 1, "visited {} entries", cursor.visited);
+        // The same with the runs in the opposite order in the file.
+        let backwards: Vec<(u32, u32)> = runs.iter().rev().copied().collect();
+        let mut cursor = ChunkRuns::new(&backwards);
+        for c in 1..=n {
+            cursor.samples_per_chunk(&backwards, c);
+        }
+        assert!(cursor.visited <= 2 * n as usize + 1, "visited {} entries", cursor.visited);
+    }
 }

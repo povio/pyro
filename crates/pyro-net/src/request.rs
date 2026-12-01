@@ -77,6 +77,23 @@ impl Destination {
         )
     }
 
+    /// The destinations whose opaque (`no-cors`, cross-origin) responses are subject to Opaque
+    /// Response Blocking (`crate::orb`): what a page consumes as a script, style sheet, image or
+    /// media element, and a `no-cors` `fetch()` (its blocked response is an opaque one with an
+    /// empty body, not an error: see `client::orb_neuters`). Not navigations, workers' own scripts,
+    /// beacons and reports (their response is never observable), nor prefetches.
+    pub fn is_orb_checked(self) -> bool {
+        matches!(
+            self,
+            Destination::Script
+                | Destination::Style
+                | Destination::Image
+                | Destination::Audio
+                | Destination::Video
+                | Destination::Fetch
+        )
+    }
+
     /// CDP `Network.ResourceType` name.
     pub fn cdp_type(self) -> &'static str {
         match self {
@@ -268,6 +285,11 @@ pub struct Request {
     pub method: Method,
     pub url: Url,
     pub headers: HeaderMap,
+    /// The spelling the author gave a header name in (`THIS-is-A-test`; the first one wins when the
+    /// name is set again), for HTTP/1 where Chrome writes a name as it was given. `HeaderMap`
+    /// lowercases every name. A name without an entry goes out Title-Case. The client uses an entry
+    /// only when it is the name in other ASCII letter case, so it cannot add bytes to a head.
+    pub header_case: Vec<(http::HeaderName, Bytes)>,
     pub defaults: RequestDefaults,
     pub body: Option<Bytes>,
     pub destination: Destination,
@@ -472,6 +494,7 @@ impl Request {
             method: Method::GET,
             url,
             headers: HeaderMap::new(),
+            header_case: Vec::new(),
             defaults: RequestDefaults::default(),
             body: None,
             destination,

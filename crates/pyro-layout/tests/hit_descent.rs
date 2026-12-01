@@ -468,3 +468,43 @@ fn elements_from_point_lists_every_box_holding_the_point() {
     }
     assert!(p.compare("elementsFromPoint list") > 3);
 }
+
+/// A flex container's items are hit in order-modified document order (css-flexbox-1 5.4 "Z-axis
+/// ordering"): `#right` (`order: 1`) paints over `#left` where they overlap though it comes first in
+/// the source. WPT css/css-flexbox `hittest-overlapping-order`.
+#[test]
+fn flex_items_are_hit_in_order_modified_document_order() {
+    let p = page(
+        "<!doctype html><body style='margin:0'><div style='display:flex;width:600px'>\
+         <div id=right style='width:300px;height:50px;margin-left:-100px;order:1'></div>\
+         <div id=left style='width:300px;height:50px;order:0'></div></div>",
+    );
+    let (left, right) = (p.id("left"), p.id("right"));
+    for (x, want) in [(100.0, left), (250.0, right), (400.0, right)] {
+        assert_eq!(p.layout.element_from_point_descent(&p.dom, x, 5.0), Some(want), "descent at x={x}");
+        assert_eq!(p.layout.element_from_point_indexed(&p.dom, x, 5.0), Some(want), "index at x={x}");
+    }
+}
+
+/// `elementsFromPoint` lists each SVG shape the point is in, not only the topmost, and a container
+/// (`<g>`, a nested `<svg>`) only where its own `pointer-events: bounding-box` holds the point; a
+/// `pointer-events: none` shape is not listed. WPT css/cssom-view `elementsFromPoint-svg`.
+#[test]
+fn elements_from_point_lists_every_svg_shape_under_the_point() {
+    let p = page(
+        "<!doctype html><html id=h><body id=bd style='margin:0'>\
+         <svg id=s width=300 height=300 style='display:block'>\
+         <rect id=a x=5 y=5 width=90 height=90 />\
+         <rect id=skipped x=10 y=10 width=80 height=80 style='pointer-events:none' />\
+         <rect id=b x=15 y=15 width=70 height=70 />\
+         <g id=g style='pointer-events:bounding-box'><rect id=m1 x=105 y=105 width=90 height=90 /><rect id=m2 x=110 y=110 width=80 height=80 /></g>\
+         <svg id=n x=205 y=5 width=90 height=90 style='pointer-events:bounding-box'><rect id=n1 x=5 y=5 width=80 height=80 /></svg>\
+         </svg></body>",
+    );
+    let ids = |x: f64, y: f64| p.layout.elements_from_point(&p.dom, x, y);
+    let [h, bd, s, a, b, g, m1, m2, n, n1] = ["h", "bd", "s", "a", "b", "g", "m1", "m2", "n", "n1"].map(|id| p.id(id));
+    assert_eq!(ids(50.0, 50.0), vec![b, a, s, bd, h], "two shapes, the one with pointer-events none left out");
+    assert_eq!(ids(150.0, 150.0), vec![m2, m1, g, s, bd, h], "shapes in a container that hits by its bounding box");
+    assert_eq!(ids(220.0, 20.0), vec![n1, n, s, bd, h], "a nested svg that hits by its bounding box");
+    assert_eq!(ids(150.0, 150.0).first().copied(), p.layout.element_from_point(&p.dom, 150.0, 150.0));
+}

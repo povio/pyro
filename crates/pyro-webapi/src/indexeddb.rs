@@ -87,7 +87,9 @@ struct Db {
     upgrade: Option<Upgrade>,
     /// Committed serialized record bytes and the net change of each active write transaction.
     committed_bytes: u64,
-    changes: FxHashMap<u64, (i128, Reservation)>,
+    /// A named bucket's transactions also hold a quota reservation; the default bucket (no lease) only
+    /// tracks the net change, which `estimate()` reads once the transaction commits.
+    changes: FxHashMap<u64, (i128, Option<Reservation>)>,
 }
 
 struct Conn {
@@ -311,17 +313,22 @@ impl Record {
 }
 
 impl Db {
-    fn resize_reservation(&mut self, lease: &Lease, tx: u64, removed: u64, added: u64) -> JsResult<()> {
+    fn resize_reservation(&mut self, lease: Option<&Lease>, tx: u64, removed: u64, added: u64) -> JsResult<()> {
         let delta = i128::from(added) - i128::from(removed);
         if delta == 0 {
             return Ok(());
         }
         if let Some((net, reservation)) = self.changes.get_mut(&tx) {
             let next = *net + delta;
-            reservation.resize(next.max(0) as u64).map_err(bucket_error)?;
+            if let Some(reservation) = reservation {
+                reservation.resize(next.max(0) as u64).map_err(bucket_error)?;
+            }
             *net = next;
         } else {
-            let reservation = lease.reserve(Endpoint::IndexedDb, delta.max(0) as u64).map_err(bucket_error)?;
+            let reservation = match lease {
+                Some(lease) => Some(lease.reserve(Endpoint::IndexedDb, delta.max(0) as u64).map_err(bucket_error)?),
+                None => None,
+            };
             self.changes.insert(tx, (delta, reservation));
         }
         Ok(())
@@ -332,7 +339,9 @@ impl Db {
             let (removed, added) = ((-delta).max(0) as u64, delta.max(0) as u64);
             let total = self.committed_bytes.checked_sub(removed).and_then(|n| n.checked_add(added))
                 .ok_or_else(|| bucket_error(BucketError::QuotaExceeded))?;
-            reservation.commit(removed, added).map_err(bucket_error)?;
+            if let Some(reservation) = reservation {
+                reservation.commit(removed, added).map_err(bucket_error)?;
+            }
             self.committed_bytes = total;
         }
         Ok(())
@@ -1399,9 +1408,9 @@ fn natives<'s>(
     add(s, &natives, &ctx, "deleteStore", |s, ctx, a| {
         let (name, store) = (a.get(0).to_string()?, a.get(1).to_string()?);
         ctx.db(&name, |db| {
-            if let (Some(lease), Some(upgrade), Some(st)) = (&ctx.namespace.1, &db.upgrade, db.stores.get(&store)) {
+            if let (Some(upgrade), Some(st)) = (&db.upgrade, db.stores.get(&store)) {
                 let removed = st.records.iter().map(|(k, r)| r.stored_bytes(k)).sum();
-                db.resize_reservation(lease, upgrade.tx, removed, 0)?;
+                db.resize_reservation(ctx.namespace.1.as_ref(), upgrade.tx, removed, 0)?;
             }
             db.stores.remove(&store);
             Ok(())
@@ -1437,13 +1446,13 @@ fn natives<'s>(
             let st = db.store(&store)?;
             if let Some(ix) = st.indexes.get(&index) {
                 let id = ix.id;
-                if let Some(lease) = &ctx.namespace.1 {
+                {
                     let removed = st.records.iter().filter_map(|(key, record)| {
                         record.keys.iter().find(|(index_id, _)| *index_id == id)
                             .map(|(_, keys)| Record::index_bytes(key, keys))
                     }).sum();
                     let tx = db.upgrade.as_ref().ok_or_else(unavailable)?.tx;
-                    db.resize_reservation(lease, tx, removed, 0)?;
+                    db.resize_reservation(ctx.namespace.1.as_ref(), tx, removed, 0)?;
                 }
                 let st = db.store(&store)?;
                 st.indexes.remove(&index);
@@ -1496,9 +1505,9 @@ fn natives<'s>(
                 return Ok(false);
             }
             let id = ix.id;
-            if let Some(lease) = &ctx.namespace.1 {
+            {
                 let tx = db.upgrade.as_ref().ok_or_else(unavailable)?.tx;
-                db.resize_reservation(lease, tx, 0, Record::index_bytes(&key, &keys))?;
+                db.resize_reservation(ctx.namespace.1.as_ref(), tx, 0, Record::index_bytes(&key, &keys))?;
             }
             let st = db.store(&store)?;
             let ix = st.indexes.get_mut(&index).ok_or_else(unavailable)?;
@@ -1576,9 +1585,9 @@ fn natives<'s>(
                 keys.push((ix.id, list));
             }
             let record = Record { value, keys };
-            if let Some(lease) = &ctx.namespace.1 {
+            {
                 let removed = st.records.get(&key).map_or(0, |r| r.stored_bytes(&key));
-                db.resize_reservation(lease, tx, removed, record.stored_bytes(&key))?;
+                db.resize_reservation(ctx.namespace.1.as_ref(), tx, removed, record.stored_bytes(&key))?;
             }
             let st = db.store(&store)?;
             let old = st.remove(&key);
@@ -1681,9 +1690,9 @@ fn natives<'s>(
                 .take_while(|k| range.contains(k))
                 .cloned()
                 .collect();
-            if let Some(lease) = &ctx.namespace.1 {
+            {
                 let removed = keys.iter().map(|k| st.records[k].stored_bytes(k)).sum();
-                db.resize_reservation(lease, tx, removed, 0)?;
+                db.resize_reservation(ctx.namespace.1.as_ref(), tx, removed, 0)?;
             }
             for key in keys {
                 let old = db.store(&store)?.remove(&key);
@@ -1712,9 +1721,9 @@ fn natives<'s>(
                 records: BTreeMap::new(),
                 indexes,
             };
-            if let Some(lease) = &ctx.namespace.1 {
+            {
                 let removed = st.records.iter().map(|(k, r)| r.stored_bytes(k)).sum();
-                db.resize_reservation(lease, tx, removed, 0)?;
+                db.resize_reservation(ctx.namespace.1.as_ref(), tx, removed, 0)?;
             }
             let old = std::mem::replace(db.store(&store)?, emptied);
             db.log(tx, || Undo::Store { name: store.clone(), old: Box::new(old) });
@@ -1835,25 +1844,46 @@ mod tests {
         let key = StorageKey { origin: "https://idb.test".into(), top_level_site: None, cross_site_ancestor: false };
         let bucket = catalog.open(&key, "mail", Options { quota: Some(100), ..Default::default() }).unwrap();
         let mut db = Db::default();
-        db.resize_reservation(&bucket.lease, 1, 0, 60).unwrap();
+        db.resize_reservation(Some(&bucket.lease), 1, 0, 60).unwrap();
         assert_eq!(bucket.estimate().unwrap().usage, 0);
-        assert!(db.resize_reservation(&bucket.lease, 2, 0, 50).is_err());
-        assert!(db.resize_reservation(&bucket.lease, 1, 0, 41).is_err());
+        assert!(db.resize_reservation(Some(&bucket.lease), 2, 0, 50).is_err());
+        assert!(db.resize_reservation(Some(&bucket.lease), 1, 0, 41).is_err());
         db.rollback(1);
-        db.resize_reservation(&bucket.lease, 2, 0, 100).unwrap();
+        db.resize_reservation(Some(&bucket.lease), 2, 0, 100).unwrap();
         db.commit_usage(2).unwrap();
         assert_eq!(bucket.estimate().unwrap().usage, 100);
-        db.resize_reservation(&bucket.lease, 3, 80, 0).unwrap();
-        db.resize_reservation(&bucket.lease, 3, 0, 30).unwrap();
+        db.resize_reservation(Some(&bucket.lease), 3, 80, 0).unwrap();
+        db.resize_reservation(Some(&bucket.lease), 3, 0, 30).unwrap();
         db.commit_usage(3).unwrap();
         assert_eq!(bucket.estimate().unwrap().usage, 50);
-        db.resize_reservation(&bucket.lease, 4, 0, 40).unwrap();
+        db.resize_reservation(Some(&bucket.lease), 4, 0, 40).unwrap();
         catalog.delete(&key, "mail").unwrap();
         assert!(db.commit_usage(4).is_err());
         assert!(bucket.indexed_db.check_live().is_err());
         let fresh = catalog.open(&key, "mail", Options::default()).unwrap();
         assert_eq!(fresh.estimate().unwrap().usage, 0);
         assert!(fresh.indexed_db.check_live().is_ok());
+    }
+
+    #[test]
+    fn default_bucket_idb_usage_counts_committed_records_only() {
+        // The default bucket has no lease: its usage (estimate()) still follows the committed
+        // record bytes, not the rolled back ones.
+        let mut db = Db::default();
+        db.resize_reservation(None, 1, 0, 1_000_000).unwrap();
+        assert_eq!(db.committed_bytes, 0);
+        db.commit_usage(1).unwrap();
+        assert_eq!(db.committed_bytes, 1_000_000);
+        db.resize_reservation(None, 2, 0, 500).unwrap();
+        db.rollback(2);
+        db.commit_usage(2).unwrap();
+        assert_eq!(db.committed_bytes, 1_000_000);
+        db.resize_reservation(None, 3, 400_000, 0).unwrap();
+        db.commit_usage(3).unwrap();
+        assert_eq!(db.committed_bytes, 600_000);
+        let context = Namespace::default();
+        context.lock().origins.entry("http://one.test".into()).or_default().insert("db".into(), db);
+        assert_eq!(context.usage("http://one.test"), 64 + 2 + 600_000);
     }
 
     #[test]

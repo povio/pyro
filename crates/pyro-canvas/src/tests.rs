@@ -492,3 +492,60 @@ fn resizing_closes_layers() {
     s.end_layer(&state(&[]));
     assert!(near(shown(&mut s, 1, 1), [0, 255, 0, 255]));
 }
+
+/// `getContext('2d', {alpha: false})`: opaque black from the start, black again after `clearRect`
+/// and `copy`/`destination-out` draws, a translucent draw lands over black, and no pixel is ever
+/// transparent (WPT html/canvas/element/manual/context-attributes `*_alpha_false`).
+#[test]
+fn an_opaque_surface_is_never_transparent() {
+    let mut s = Surface::new(10, 10);
+    s.set_opaque();
+    assert!(s.is_opaque() && s.is_allocated());
+    assert_eq!(px(&mut s, 5, 5), [0, 0, 0, 255], "black before anything is drawn");
+    let mut st = state(&[]);
+    st.alpha = 0.5;
+    s.fill(&rect(0.0, 0.0, 5.0, 5.0), false, &rgb(255, 255, 255), &st);
+    let lit = px(&mut s, 2, 2);
+    assert_eq!(lit[3], 255);
+    assert!(lit[0] > 100 && lit[0] < 160, "half white over black: {lit:?}");
+    let mut st = state(&[]);
+    st.composite = Composite::Copy;
+    s.fill(&rect(0.0, 0.0, 2.0, 2.0), false, &rgb(0, 255, 0), &st);
+    assert_eq!(px(&mut s, 1, 1), [0, 255, 0, 255]);
+    assert_eq!(px(&mut s, 7, 7), [0, 0, 0, 255], "copy leaves black outside the shape");
+    st.composite = Composite::DestinationOut;
+    s.fill(&rect(0.0, 0.0, 10.0, 10.0), false, &rgb(0, 0, 255), &st);
+    assert_eq!(px(&mut s, 1, 1), [0, 0, 0, 255]);
+    s.fill(&rect(0.0, 0.0, 10.0, 10.0), false, &rgb(255, 0, 0), &state(&[]));
+    s.clear_rect(Rect::new(0.0, 0.0, 4.0, 4.0), Affine::IDENTITY, &[]);
+    assert_eq!(px(&mut s, 2, 2), [0, 0, 0, 255], "clearRect clears to opaque black");
+    assert_eq!(px(&mut s, 7, 7), [255, 0, 0, 255]);
+    s.clear_rect(Rect::new(-1.0, -1.0, 20.0, 20.0), Affine::IDENTITY, &[]);
+    assert_eq!(px(&mut s, 7, 7), [0, 0, 0, 255], "a whole clear too");
+    s.fill(&rect(0.0, 0.0, 10.0, 10.0), false, &rgb(255, 0, 0), &state(&[]));
+    s.resize(10, 10);
+    assert_eq!(px(&mut s, 7, 7), [0, 0, 0, 255], "a resize (reset) restores black");
+}
+
+/// Antialiased edges of source-over draws onto an opaque bitmap leave every alpha at 255 (the
+/// batched path does no alpha pass), and nothing but the touched pixels is looked at.
+#[test]
+fn an_opaque_surface_stays_opaque_under_antialiasing() {
+    let mut s = Surface::new(40, 40);
+    s.set_opaque();
+    assert!(!s.is_allocated() || s.is_opaque(), "no bitmap needed for a fresh opaque surface");
+    let mut st = state(&[]);
+    st.alpha = 0.37;
+    for i in 0..20 {
+        let f = f64::from(i) * 0.37;
+        s.fill(&rect(1.3 + f, 2.7 + f, 17.4, 9.1), false, &rgb(200, 30, 90), &st);
+    }
+    for y in 0..40 {
+        for x in 0..40 {
+            assert_eq!(px(&mut s, x, y)[3], 255, "alpha at {x},{y}");
+        }
+    }
+    // putImageData of a transparent pixel: only its rectangle is made opaque again.
+    s.put_image_data(&[9, 9, 9, 0], 1, 1, 3, 3, (0, 0, 1, 1));
+    assert_eq!(px(&mut s, 3, 3)[3], 255);
+}

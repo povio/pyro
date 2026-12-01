@@ -298,9 +298,9 @@ fn blobs_become_files_with_an_integer_last_modified() {
         ),
         "true,blank.txt,2,true,true,true,blob,true"
     );
-    // A File keeps its own (possibly fractional) lastModified when not renamed.
+    // A File keeps its own lastModified when not renamed (a `long long`: 1.5 reads 1, as in Chrome).
     assert_eq!(
-        eval(r, "{ const fd = new FormData(); const f = new File([], 'a', {lastModified: 1.5}); fd.append('k', f); fd.get('k') === f && f.lastModified === 1.5 }"),
+        eval(r, "{ const fd = new FormData(); const f = new File([], 'a', {lastModified: 1.5}); fd.append('k', f); fd.get('k') === f && f.lastModified === 1 }"),
         "true"
     );
 }

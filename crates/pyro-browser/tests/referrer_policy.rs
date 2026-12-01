@@ -162,6 +162,125 @@ fn the_attribute_overrides_the_documents_policy_and_its_empty_state_does_not() {
     );
 }
 
+/// HTML defines `referrerpolicy` on `a`, `area`, `img`, `iframe`, `link` and `script` only: an
+/// `<object>` or `<embed>` carrying it is requested under the document's policy, as the `<iframe>`
+/// beside them is not (WPT referrer-policy/generic/unsupported-elements; Chrome and Firefox).
+#[test]
+fn referrerpolicy_is_ignored_on_object_and_embed() {
+    let (mut thread, page, loader) = setup();
+    loader.insert(
+        PAGE,
+        "text/html",
+        "<!doctype html><meta name=referrer content=unsafe-url>\
+         <object data=\"https://other.test/f.html\" referrerpolicy=no-referrer></object>\
+         <embed src=\"https://other.test/n.html\" type=text/html referrerpolicy=no-referrer>\
+         <iframe src=\"https://site.test/f.html\" referrerpolicy=no-referrer></iframe>",
+        Duration::ZERO,
+    );
+    thread.browser.navigate(page, NavigateOpts::address_bar(PAGE)).unwrap();
+    settle(&mut thread);
+    assert_eq!(loader.referer_of("https://other.test/f.html"), Some(FULL.map(str::to_owned)), "<object>");
+    assert_eq!(loader.referer_of("https://other.test/n.html"), Some(FULL.map(str::to_owned)), "<embed>");
+    assert_eq!(loader.referer_of("https://site.test/f.html"), Some(None), "<iframe> keeps its attribute");
+}
+
+/// The same for a `<frame>` of a frameset (`referrerpolicy=no-referrer` on it changes nothing), and
+/// the elements HTML does give the attribute to keep honouring it.
+#[test]
+fn referrerpolicy_is_ignored_on_frame_and_honoured_where_html_defines_it() {
+    let (mut thread, page, loader) = setup();
+    loader.insert(
+        PAGE,
+        "text/html",
+        "<!doctype html><iframe src=\"https://site.test/fs.html\"></iframe>\
+         <script src=\"https://other.test/s.js\" referrerpolicy=no-referrer></script>\
+         <link rel=stylesheet href=\"https://other.test/c.css\" referrerpolicy=no-referrer>\
+         <img src=\"https://other.test/i.png\" referrerpolicy=no-referrer>",
+        Duration::ZERO,
+    );
+    loader.insert(
+        "https://site.test/fs.html",
+        "text/html",
+        "<!doctype html><meta name=referrer content=unsafe-url>\
+         <frameset><frame src=\"https://other.test/g.html\" referrerpolicy=no-referrer></frameset>",
+        Duration::ZERO,
+    );
+    loader.insert("https://other.test/g.html", "text/html", "<p>frame</p>", Duration::ZERO);
+    thread.browser.navigate(page, NavigateOpts::address_bar(PAGE)).unwrap();
+    settle(&mut thread);
+    assert_eq!(
+        loader.referer_of("https://other.test/g.html"),
+        Some(Some("https://site.test/fs.html".to_owned())),
+        "<frame> falls back to its document's policy"
+    );
+    for url in ["https://other.test/s.js", "https://other.test/c.css", "https://other.test/i.png"] {
+        assert_eq!(loader.referer_of(url), Some(None), "{url} honours its attribute");
+    }
+}
+
+/// The request of an `@import` is made under the policy of the importing sheet's response when it
+/// has one, else the DOCUMENT's (its referrer is the importing sheet): the default policy that its
+/// `url()` requests have when the sheet came without a header is not the import's. Chrome 158 by
+/// document policy and parent, for a parent at other.test importing a child at other.test (same
+/// origin) or at third.test (cross-origin); P is the parent's URL with its query:
+///
+/// | document policy | parent header | same-origin child | cross-origin child |
+/// |---|---|---|---|
+/// | no-referrer | none | none | none |
+/// | same-origin | none | P | none |
+/// | origin | none | its origin | its origin |
+/// | unsafe-url | none | P | P |
+/// | no-referrer | unsafe-url | P | P |
+/// | unsafe-url | origin | its origin | its origin |
+#[test]
+fn an_imports_request_follows_the_parents_header_else_the_documents_policy() {
+    const P: &str = "https://other.test/p.css?token=1";
+    const O: &str = "https://other.test/";
+    // (document policy, the parent's header, the same-origin child's Referer, the cross-origin child's)
+    let cells: [(&str, Option<&str>, Option<&str>, Option<&str>); 6] = [
+        ("no-referrer", None, None, None),
+        ("same-origin", None, Some(P), None),
+        ("origin", None, Some(O), Some(O)),
+        ("unsafe-url", None, Some(P), Some(P)),
+        ("no-referrer", Some("unsafe-url"), Some(P), Some(P)),
+        ("unsafe-url", Some("origin"), Some(O), Some(O)),
+    ];
+    for (document, header, same, cross) in cells {
+        let (mut thread, page, loader) = setup();
+        loader.insert(
+            PAGE,
+            "text/html",
+            &format!(
+                "<!doctype html><meta name=referrer content=\"{document}\">\
+                 <link rel=stylesheet href=\"{P}\">\
+                 <style>@import url(\"https://other.test/inline-child.css\");</style>"
+            ),
+            Duration::ZERO,
+        );
+        loader.insert(P, "text/css", "@import url(\"https://other.test/same.css\"); @import url(\"https://third.test/cross.css\");", Duration::ZERO);
+        if let Some(header) = header {
+            loader.set_referrer_policy(P, header);
+        }
+        for child in ["https://other.test/same.css", "https://third.test/cross.css", "https://other.test/inline-child.css"] {
+            loader.insert(child, "text/css", "p { margin: 0 }", Duration::ZERO);
+        }
+        thread.browser.navigate(page, NavigateOpts::address_bar(PAGE)).unwrap();
+        settle(&mut thread);
+        let want = |r: Option<&str>| Some(r.map(str::to_owned));
+        let cell = format!("document {document}, parent header {header:?}");
+        assert_eq!(loader.referer_of("https://other.test/same.css"), want(same), "same-origin import, {cell}");
+        assert_eq!(loader.referer_of("https://third.test/cross.css"), want(cross), "cross-origin import, {cell}");
+        // The import of the document's own <style>: the document's policy, its own URL (never the sheet's).
+        let own = match document {
+            "origin" => Some("https://site.test/"),
+            "unsafe-url" => Some(PAGE),
+            // (no-referrer, and same-origin across origins)
+            _ => None,
+        };
+        assert_eq!(loader.referer_of("https://other.test/inline-child.css"), want(own), "inline import, {cell}");
+    }
+}
+
 /// A `<meta name=referrer>` sets the document's policy when it is inserted
 /// or its `content` changes, wherever it is; an unknown value or the
 /// element's removal leaves the policy as it was; legacy keywords map.

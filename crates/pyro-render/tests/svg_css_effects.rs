@@ -433,3 +433,23 @@ fn an_svg_references_the_resources_of_another_inline_svg() {
     assert_eq!(px(&img, 130, 25), BLUE, "inside the clip path of the other svg");
     assert_eq!(px(&img, 150, 25), WHITE, "outside it");
 }
+
+/// A `<use>` names a `<symbol>` (and a `<g>`, styled by the page's CSS) of another inline `<svg>`
+/// of the page, the usual hidden sprite sheet: the target is copied into the referencing source
+/// as well, as the resources are (WPT svg/linking `use-template`,
+/// svg/struct `use-referencing-non-svg-fragment-element`). Before, such a `<use>` drew nothing.
+#[test]
+fn a_use_draws_a_symbol_or_group_of_another_inline_svg() {
+    let img = render(
+        r##"<style>.paint { fill: #0000ff }</style>
+            <svg width="0" height="0" style="position:absolute">
+              <symbol id="s"><rect width="50" height="50" fill="green"/></symbol>
+              <g id="g"><rect class="paint" width="50" height="50"/></g></svg>
+            <svg width="200" height="50">
+              <use href="#s"/>
+              <use href="#g" x="60"/></svg>"##,
+    );
+    assert_eq!(px(&img, 25, 25), GREEN, "the symbol of the other svg");
+    assert_eq!(px(&img, 85, 25), BLUE, "the group, with the page's rule for its rect");
+    assert_eq!(px(&img, 150, 25), WHITE);
+}
