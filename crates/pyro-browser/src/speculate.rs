@@ -242,6 +242,7 @@ impl Requester {
             module,
             part: None,
             accept_signature: None,
+            integrity: None,
         }
     }
 }

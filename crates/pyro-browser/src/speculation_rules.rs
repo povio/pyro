@@ -881,6 +881,7 @@ impl Browser {
                 module: None,
                 part: None,
                 accept_signature: None,
+                integrity: None,
             };
             if let Some(cancel) = self.fetch_document_resource(page, &loader, request, Box::new(finish)) {
                 cancel.disarm();

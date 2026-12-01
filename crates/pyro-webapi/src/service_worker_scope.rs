@@ -654,7 +654,7 @@ pub(crate) fn preload_ready(s: &Scope<'_>, key: u64) {
     let body = (!matches!(head.kind, ResponseKind::OpaqueRedirect)).then_some(body);
     // The preload response's own Cross-Origin-Resource-Policy travels with it (checked where it is used).
     let corp = head.headers.get("cross-origin-resource-policy").and_then(|v| v.to_str().ok()).map(str::to_owned);
-    match crate::response::stored(s, corp.as_deref(), kind, head.url.as_str(), head.status.as_u16(), head.status_text.clone(), headers, head.redirected, body) {
+    match crate::response::stored(s, corp.as_deref(), kind, head.url.as_str(), head.status.as_u16(), head.status_text.clone(), headers, head.redirected, head.timing.timing_allow_failed, body) {
         Ok(response) => call(s, "preloadDone", &[s.number(key as f64), response]),
         Err(_) => failure("The service worker navigation preload response could not be made"),
     }
@@ -792,9 +792,14 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
         }
         checked = pyro_net::Url::parse(source_url).ok();
     }
-    // Fetch "main fetch": a no-cors request's response goes through the cross-origin resource policy
-    // check whatever made it, the worker's included.
+    // Fetch "main fetch": a service worker response whose URL differs from the request's must pass
+    // the request's CSP check (as a redirect, ignoring path components), and a no-cors request's
+    // response goes through the cross-origin resource policy check whatever made it.
     if let Some(url) = &checked {
+        if url != &request.url && request.csp.as_ref().is_some_and(|csp| !csp.allows_redirect(url)) {
+            sink(ResponseEvent::Failed(NetError::Blocked(pyro_net::csp::BLOCKED_BY_CSP.into())));
+            return false;
+        }
         if let Err(error) = pyro_net::client::corp_check(&request, url, &headers) {
             sink(ResponseEvent::Failed(error));
             return false;
@@ -835,7 +840,7 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
         };
         let check_url = checked.as_ref().unwrap_or(&request.url);
         let req_origin = request.timing_origin.as_deref().or(request.origin.as_deref()).unwrap_or("null");
-        let tao_ok = pyro_net::timing_allowed(check_url, tao_headers, req_origin);
+        let tao_ok = !info.timing_allow_failed && pyro_net::timing_allowed(check_url, tao_headers, req_origin);
         timing.timing_allow_checked = true;
         timing.timing_allow_failed = !tao_ok;
         if tao_ok && kind == ResponseKind::Opaque {
