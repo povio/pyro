@@ -1073,6 +1073,71 @@ impl Layout {
         self.layout_box(dom, el).is_some()
     }
 
+    /// Resolve 1% of the nearest size query container ancestor's content box for a
+    /// container-relative length unit (`cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`),
+    /// falling back to the small viewport size when no matching container exists
+    /// (CSS Conditional 5 § 5).
+    pub fn container_unit_px(&self, dom: &Dom, el: Option<NodeId>, unit: &str) -> f64 {
+        use style::values::specified::ContainerType;
+        let vp = self.viewport();
+        let (vw, vh) = (vp.width as f64 / 100.0, vp.height as f64 / 100.0);
+        let el_horiz = el
+            .and_then(|id| self.style.stylo_style(dom, id))
+            .is_none_or(|s| s.writing_mode.is_horizontal());
+
+        let find_axis = |axis: &str| -> f64 {
+            let mut cur = el.and_then(|id| dom.parent_element(id).ok().flatten());
+            while let Some(anc) = cur {
+                if let Some(style) = self.style.stylo_style(dom, anc) {
+                    let kind = style.get_box().slow_clone_container_type();
+                    let both = kind.intersects(ContainerType::SIZE);
+                    let inline = kind.intersects(ContainerType::INLINE_SIZE);
+                    if both || inline {
+                        let horiz = style.writing_mode.is_horizontal();
+                        let matches = match axis {
+                            "cqw" => both || (inline && horiz),
+                            "cqh" => both || (inline && !horiz),
+                            "cqi" => both || inline,
+                            "cqb" => both,
+                            _ => false,
+                        };
+                        if matches {
+                            if let Some(b) = self.layout_box(dom, anc) {
+                                let zoom = f64::from(style.effective_zoom.value());
+                                let zoom = if zoom > 0.0 { zoom } else { 1.0 };
+                                let cw = (b.client_width - b.padding[LEFT] - b.padding[RIGHT]).max(0.0) / zoom;
+                                let ch = (b.client_height - b.padding[TOP] - b.padding[BOTTOM]).max(0.0) / zoom;
+                                let dim = match axis {
+                                    "cqw" => cw,
+                                    "cqh" => ch,
+                                    "cqi" => if horiz { cw } else { ch },
+                                    "cqb" => if horiz { ch } else { cw },
+                                    _ => 0.0,
+                                };
+                                return dim / 100.0;
+                            }
+                        }
+                    }
+                }
+                cur = dom.parent_element(anc).ok().flatten();
+            }
+            match axis {
+                "cqw" => vw,
+                "cqh" => vh,
+                "cqi" => if el_horiz { vw } else { vh },
+                "cqb" => if el_horiz { vh } else { vw },
+                _ => 0.0,
+            }
+        };
+
+        match unit {
+            "cqw" | "cqh" | "cqi" | "cqb" => find_axis(unit),
+            "cqmin" => find_axis("cqi").min(find_axis("cqb")),
+            "cqmax" => find_axis("cqi").max(find_axis("cqb")),
+            _ => 0.0,
+        }
+    }
+
     /// Changes when DOM/style/viewport/focus/hover or a scroll offset changes.
     pub fn observation_stamp(&self, dom: &Dom) -> ((u64, u64, u32, u32), u64) {
         (self.style.observation_stamp(dom), self.scroll_generation)

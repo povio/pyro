@@ -2383,6 +2383,118 @@ fn parse_svg_length(text: &str) -> Option<(f64, u16)> {
     svg_number(text).map(|v| (v, 1))
 }
 
+/// Evaluates a CSS math expression (`calc(...)`, `min(...)`, `max(...)`, `clamp(...)`)
+/// in an SVG `<length>` attribute, returning user-unit pixels.
+fn eval_svg_calc(text: &str, factor: &impl Fn(u16) -> f64) -> Option<f64> {
+    let text = text.trim_matches(|c: char| c.is_ascii_whitespace());
+    let (head, rest) = text.split_once('(')?;
+    let inner = rest.strip_suffix(')')?;
+    let func = head.trim_matches(|c: char| c.is_ascii_whitespace());
+    if !func.eq_ignore_ascii_case("calc")
+        && !func.eq_ignore_ascii_case("min")
+        && !func.eq_ignore_ascii_case("max")
+        && !func.eq_ignore_ascii_case("clamp")
+    {
+        return None;
+    }
+
+    fn split_top_level(s: &str, sep: char) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut depth = 0usize;
+        let mut start = 0usize;
+        for (i, ch) in s.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                c if c == sep && depth == 0 => {
+                    out.push(&s[start..i]);
+                    start = i + c.len_utf8();
+                }
+                _ => {}
+            }
+        }
+        out.push(&s[start..]);
+        out
+    }
+
+    fn eval_expr(s: &str, factor: &impl Fn(u16) -> f64) -> Option<f64> {
+        let s = s.trim_matches(|c: char| c.is_ascii_whitespace());
+        if s.is_empty() {
+            return None;
+        }
+        // Scan right-to-left for top-level `+` or `-` surrounded by whitespace (CSS Values 4).
+        let bytes = s.as_bytes();
+        let mut depth = 0usize;
+        let mut i = bytes.len();
+        while i > 0 {
+            i -= 1;
+            match bytes[i] {
+                b')' => depth += 1,
+                b'(' => depth = depth.saturating_sub(1),
+                b'+' | b'-' if depth == 0 && i > 0 && i + 1 < bytes.len()
+                    && bytes[i - 1].is_ascii_whitespace()
+                    && bytes[i + 1].is_ascii_whitespace() =>
+                {
+                    let lhs = eval_expr(&s[..i], factor)?;
+                    let rhs = eval_expr(&s[i + 1..], factor)?;
+                    return Some(if bytes[i] == b'+' { lhs + rhs } else { lhs - rhs });
+                }
+                _ => {}
+            }
+        }
+        // Scan right-to-left for top-level `*` or `/`.
+        depth = 0;
+        i = bytes.len();
+        while i > 0 {
+            i -= 1;
+            match bytes[i] {
+                b')' => depth += 1,
+                b'(' => depth = depth.saturating_sub(1),
+                b'*' | b'/' if depth == 0 && i > 0 && i + 1 < bytes.len() => {
+                    let lhs = eval_expr(&s[..i], factor)?;
+                    let rhs = eval_expr(&s[i + 1..], factor)?;
+                    return Some(if bytes[i] == b'*' { lhs * rhs } else { lhs / rhs });
+                }
+                _ => {}
+            }
+        }
+        if let Some(inner) = s.strip_prefix('(').and_then(|t| t.strip_suffix(')')) {
+            return eval_expr(inner, factor);
+        }
+        if let Some((f, rest)) = s.split_once('(') {
+            if let Some(inner) = rest.strip_suffix(')') {
+                let f = f.trim_matches(|c: char| c.is_ascii_whitespace());
+                if f.eq_ignore_ascii_case("calc") {
+                    return eval_expr(inner, factor);
+                }
+                let args: Option<Vec<f64>> = split_top_level(inner, ',')
+                    .into_iter()
+                    .map(|a| eval_expr(a, factor))
+                    .collect();
+                let args = args?;
+                if f.eq_ignore_ascii_case("min") {
+                    return args.into_iter().reduce(f64::min);
+                }
+                if f.eq_ignore_ascii_case("max") {
+                    return args.into_iter().reduce(f64::max);
+                }
+                if f.eq_ignore_ascii_case("clamp") && args.len() == 3 {
+                    return Some(args[1].min(args[2]).max(args[0]));
+                }
+            }
+        }
+        let (v, k) = parse_svg_length(s)?;
+        Some(v * factor(k))
+    }
+
+    let val = if func.eq_ignore_ascii_case("calc") {
+        eval_expr(inner, factor)?
+    } else {
+        eval_expr(text, factor)?
+    };
+    val.is_finite().then_some(val)
+}
+
 fn length_to_string(value: f64, kind: u16) -> String {
     // The float's shortest form, as Chromium and Firefox serialize SVG numbers.
     format!("{}{}", value as f32, LENGTH_UNITS[kind as usize])
@@ -2400,10 +2512,16 @@ impl SvgLengthData {
         match self {
             Self::Item { item, .. } => item.value(),
             Self::Attribute { el, a, anim } => {
-                let base = el.page.dom.borrow().get_attribute(el.id, a.attr)
+                let raw = el.page.dom.borrow().get_attribute(el.id, a.attr)
                     .ok()
                     .flatten()
-                    .and_then(parse_svg_length)
+                    .map(str::to_owned);
+                let base = raw.as_deref()
+                    .and_then(|raw| {
+                        parse_svg_length(raw).or_else(|| {
+                            eval_svg_calc(raw, &|k| Self::attribute_factor(el, a.dir, k)).map(|v| (v, 0))
+                        })
+                    })
                     .or_else(|| parse_svg_length(a.initial))
                     .unwrap_or((0.0, 1));
                 if !*anim {
@@ -2462,7 +2580,7 @@ impl SvgLengthData {
     /// User units per unit of `kind`, in the current attribute's coordinate system.
     fn unit_factor(page: &PageDom, context: Option<(NodeId, SvgLengthDir)>, kind: u16) -> f64 {
         match kind {
-            1 | 5 => 1.0,
+            0 | 1 | 5 => 1.0,
             2 => context.map_or(1.0, |(id, dir)| Self::viewport_percent(page, id, dir)),
             3 => context.map_or(16.0, |(id, _)| {
                 page.layout().style().computed_font_size(&page.dom.borrow(), Some(id))
@@ -2501,9 +2619,17 @@ impl SvgLengthData {
                 // the root element, or the initial font for a detached item.
                 page.layout().style().svg_relative_unit(&dom, root, &LENGTH_UNITS[usize::from(kind)][1..])
             }
-            _ => page.layout().style().svg_relative_unit(
-                &page.dom.borrow(), context.map(|(id, _)| id), LENGTH_UNITS[usize::from(kind)],
-            ),
+            _ => {
+                let unit = LENGTH_UNITS[usize::from(kind)];
+                match unit {
+                    "cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax" => {
+                        page.layout().container_unit_px(&page.dom.borrow(), context.map(|(id, _)| id), unit)
+                    }
+                    _ => page.layout().style().svg_relative_unit(
+                        &page.dom.borrow(), context.map(|(id, _)| id), unit,
+                    ),
+                }
+            }
         }
     }
     /// One percent of the nearest `svg` ancestor's viewport: its `viewBox`, else its absolute
@@ -2599,7 +2725,11 @@ impl JsClass for SvgLength {
                 let user = finite_float(v, "SVGLength")?;
                 let (_, k) = t.get();
                 let f = t.factor(k);
-                if f == 0.0 {
+                let is_container_unit = matches!(
+                    LENGTH_UNITS.get(usize::from(k)).copied(),
+                    Some("cqw" | "cqh" | "cqi" | "cqb" | "cqmin" | "cqmax")
+                );
+                if k == 0 || is_container_unit || f == 0.0 {
                     return t.write(user, 1);
                 }
                 t.write(user / f, k)

@@ -2915,7 +2915,10 @@ impl LayoutPassState<'_> {
                 run_mode: inputs.run_mode,
                 sizing_mode: taffy::SizingMode::InherentSize,
                 axis: taffy::RequestedAxis::Both,
-                known_dimensions: taffy::Size { width: Some(own_width.unwrap_or(inner)), height: None },
+                known_dimensions: taffy::Size {
+                    width: if orthogonal { None } else { Some(own_width.unwrap_or(inner)) },
+                    height: None,
+                },
                 known_dimensions_are_definite: taffy::Size { width: true, height: true },
                 parent_size: taffy::Size { width: Some(width), height: None },
                 available_space: taffy::Size {
@@ -2926,10 +2929,11 @@ impl LayoutPassState<'_> {
             };
             let caption_output = self.compute_child_layout(taffy_node_id(caption), caption_inputs);
             // pyro: the `auto` margins of a caption narrower than the table share the room (CSS 2.1
-            // § 10.3.3 for the table wrapper's block-level caption; an orthogonal caption's inline size
-            // is not known here); WPT css-tables `tentative/caption`.
+            // § 10.3.3 for the table wrapper's block-level caption; also orthogonal captions whose
+            // laid-out size along the table's inline axis is `caption_output.size.width`); WPT
+            // css-tables `tentative/caption` and `caption-writing-mode-001`.
             let mut margin = margin;
-            if own_width.is_some() {
+            if own_width.is_some() || orthogonal {
                 let free = width - margin.left - margin.right - caption_output.size.width;
                 #[cfg(feature = "writing-mode")]
                 let auto = {
