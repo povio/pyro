@@ -33555,7 +33555,7 @@ diff --git a/packages/blitz-dom/src/layout/multicol.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/multicol.rs
-@@ -0,0 +1,5716 @@
+@@ -0,0 +1,5811 @@
 +//! pyro: CSS Multi-column Layout (<https://drafts.csswg.org/css-multicol/>).
 +//!
 +//! A multi-column container lays its content out once, in a strip one column wide (its flow
@@ -33979,6 +33979,10 @@ new file mode 100644
 +    /// lowest one the last row's columns show. Each is with the middle of its line box, which says the column
 +    /// the line is in (a baseline on a column's bottom edge, as of a line of `line-height: 0`, is that column's).
 +    baselines: Vec<(f32, f32)>,
++    /// pyro: inline line ranges `(lines, orphans)` for blocks with `orphans > 1`, so `fill_range`
++    /// enforces per-fragment `orphans` when a `widows` break would otherwise leave too few lines
++    /// in a continuation column (CSS Break 3 § 3.3; WPT `widows-orphans-018`, `-019`).
++    orphan_groups: Vec<(Vec<(f32, f32)>, usize)>,
 +    /// pyro: the boxes of `box-decoration-break: clone` (their border boxes' block ranges and
 +    /// block-start and block-end border and padding): a column that starts inside one shows its
 +    /// block-start border and padding again first, so its content is that much lower, and a column
@@ -34252,6 +34256,28 @@ new file mode 100644
 +            .find_map(|r| r.footer.filter(|_| end > r.top + EPSILON && end < r.bottom - EPSILON))
 +    }
 +
++    /// pyro: minimum block-end in this fragment required by `orphans` when a column starts inside
++    /// an inline formatting context (CSS Break 3 § 3.3).
++    fn orphans_min_end(&self, start: f32, limit: f32) -> Option<f32> {
++        let mut req: Option<f32> = None;
++        for (lines, orphans) in &self.orphan_groups {
++            if *orphans <= 1 || lines.len() < *orphans {
++                continue;
++            }
++            if start < lines[0].0 - EPSILON || start >= lines[lines.len() - 1].1 - EPSILON {
++                continue;
++            }
++            let k = lines.partition_point(|&(_, b)| b <= start + EPSILON);
++            if k + *orphans <= lines.len() {
++                let end = lines[k + *orphans - 1].1;
++                if end <= limit + EPSILON {
++                    req = Some(req.map_or(end, |r| r.max(end)));
++                }
++            }
++        }
++        req
++    }
++
 +    /// pyro: [`Self::fill`] for the part `from..to` of the strip (no copy of the breaks per
 +    /// part or row).
 +    fn fill_range(&self, from: f32, to: f32, height: f32, max_columns: usize) -> FillRun {
@@ -34320,7 +34346,15 @@ new file mode 100644
 +                }
 +                _ => strict_short,
 +            };
-+            let strict = strict.filter(holds_content);
++            let strict = strict.filter(holds_content).map(|end| {
++                if let Some(min_end) = self.orphans_min_end(start, limit)
++                    && end < min_end - EPSILON
++                {
++                    min_end
++                } else {
++                    end
++                }
++            });
 +            note(&mut run, strict_short);
 +            let end = match strict {
 +                Some(end) => end,
@@ -36830,6 +36864,7 @@ new file mode 100644
 +            parallel_margins: found.parallel_margins,
 +            nested: found.nested,
 +            baselines: found.baselines,
++            orphan_groups: found.orphan_groups,
 +            clones: found.clones,
 +            repeats: found.repeats,
 +        }
@@ -37006,9 +37041,22 @@ new file mode 100644
 +            }
 +        }
 +        let range = |section: Option<(crate::NodeId, f32, f32)>| section.map(|(_, from, to)| (from, to)).filter(|&(from, to)| to - from > EPSILON);
-+        let (header, footer) = (range(header), range(footer));
++        let (mut header, footer) = (range(header), range(footer));
 +        let own = node.unrounded_layout();
-+        (header.is_some() || footer.is_some()).then_some(Repeat { top, bottom: top + own.size.height, header, footer })
++        let table_bottom = top + own.size.height;
++        // pyro: a repeated header in a `border-collapse: separate` table carries its trailing
++        // vertical `border-spacing` into each continuation fragment (WPT css-break
++        // `table/repeated-section/repeated-header-border-spacing.tentative`).
++        if let Some((_, ref mut to)) = header
++            && let Some(style) = node.primary_styles()
++            && style.get_inherited_table().border_collapse == style::computed_values::border_collapse::T::Separate
++        {
++            let spacing_y = style.get_inherited_table().border_spacing.vertical().to_f32_px();
++            if spacing_y > EPSILON && *to + spacing_y < table_bottom - EPSILON {
++                *to += spacing_y;
++            }
++        }
++        (header.is_some() || footer.is_some()).then_some(Repeat { top, bottom: table_bottom, header, footer })
 +    }
 +
 +    /// pyro: the block ranges of table `id`'s rows (its border box at strip position `top`): its
@@ -37158,6 +37206,19 @@ new file mode 100644
 +            if !before_split {
 +                found.strict.push((lines[n - widows.min(n)].0, lines[n - 1].1));
 +            }
++            if orphans > 1 && n >= orphans {
++                found.orphan_groups.push((lines, orphans));
++            }
++            // Also visit any fragmented OOF children whose containing block is inside this
++            // multicol container (e.g. `position: relative` inline root with `position: absolute`
++            // child: WPT css-break `out-of-flow-in-multicolumn-064`).
++            if let Some(children) = node.layout_children.borrow().as_deref() {
++                for &child_id in children {
++                    if self.nodes[child_id].is_out_of_flow() {
++                        self.collect_oof_break(child_id, found, trims);
++                    }
++                }
++            }
 +            return;
 +        }
 +        let children = node.layout_children.borrow();
@@ -37201,21 +37262,7 @@ new file mode 100644
 +                continue;
 +            }
 +            if child.is_out_of_flow() {
-+                // pyro: an out-of-flow box whose containing block is its parent in the strip (not
-+                // the container, whose own are not fragmented) is fragmented with the columns:
-+                // they go on as far as it does (Chromium; WPT css-multicol
-+                // `fixed-in-multicol-with-transform-container`).
-+                // (A monolithic one is not: it stays whole in the column of its static position,
-+                // overflowing it; WPT css-contain `contain-size-monolithic-002`.)
-+                if child.containing_block() == Some(parent)
-+                    && found.container.is_some_and(|c| c != parent)
-+                    && fragmentable(child, &style)
-+                {
-+                    let layout = child.unrounded_layout();
-+                    let child_top = top + layout.location.y;
-+                    found.bottom = found.bottom.max(child_top + layout.size.height);
-+                    crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, trims));
-+                }
++                self.collect_oof_break(child_id, found, trims);
 +                continue;
 +            }
 +            let layout = child.unrounded_layout();
@@ -37515,6 +37562,52 @@ new file mode 100644
 +                found.gaps.push((last_bottom, content_bottom));
 +            }
 +        }
++    }
++
++    /// pyro: collects breaks for a fragmented out-of-flow box whose containing block is strictly
++    /// inside `found.container` (including inline-root CBs and ancestor CBs such as a transformed
++    /// block containing a `position: fixed` descendant; WPT `out-of-flow-in-multicolumn-064`, `-065`).
++    fn collect_oof_break(&self, child_id: crate::NodeId, found: &mut Found, trims: (bool, bool)) {
++        let Some(container) = found.container else {
++            return;
++        };
++        let child = &self.nodes[child_id];
++        let Some(cb) = child.containing_block() else {
++            return;
++        };
++        if cb == container {
++            return;
++        }
++        let Some(style) = child.primary_styles() else {
++            return;
++        };
++        if !fragmentable(child, &style) {
++            return;
++        }
++        // Walk from `cb` up to `container` to verify `cb` is inside `container` and compute its
++        // strip block-start offset.
++        let mut cb_top = 0.0f32;
++        let mut cur = cb;
++        let mut inside = false;
++        for _ in 0..64 {
++            let n = &self.nodes[cur];
++            cb_top += n.unrounded_layout().location.y;
++            match n.layout_parent.get() {
++                Some(p) if p == container => {
++                    inside = true;
++                    break;
++                }
++                Some(p) => cur = p,
++                None => break,
++            }
++        }
++        if !inside {
++            return;
++        }
++        let layout = child.unrounded_layout();
++        let child_top = cb_top + layout.location.y;
++        found.bottom = found.bottom.max(child_top + layout.size.height);
++        crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, trims));
 +    }
 +
 +    /// pyro: maximum positive `margin-top` of `id` and its leading in-flow non-BFC descendants
@@ -38567,6 +38660,7 @@ new file mode 100644
 +    floats: Vec<(f32, f32)>,
 +    /// pyro: see [`Breaks::baselines`].
 +    baselines: Vec<(f32, f32)>,
++    orphan_groups: Vec<(Vec<(f32, f32)>, usize)>,
 +    /// pyro: see [`Breaks::clones`].
 +    clones: Vec<(f32, f32, f32, f32)>,
 +    /// pyro: see [`Breaks::repeats`].
@@ -39057,6 +39151,7 @@ new file mode 100644
 +            parallel_margins: Vec::new(),
 +            nested: Vec::new(),
 +            baselines: Vec::new(),
++            orphan_groups: Vec::new(),
 +            clones: Vec::new(),
 +            repeats: Vec::new(),
 +        }
