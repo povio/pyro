@@ -172,8 +172,8 @@ pub(crate) fn check_track_resource(page: &Rc<PageDom>, node: NodeId) {
     page.post_task(Box::new(move || {
         let Some(page) = weak.upgrade() else { return };
         if !current(&page, node, generation) {
-            page.unkeep_node(None, node.index());
-            page.unkeep_node(None, parent.index());
+            unkeep_if_detached(&page, node);
+            unkeep_if_detached(&page, parent);
             return;
         }
         if aborted {
@@ -183,28 +183,28 @@ pub(crate) fn check_track_resource(page: &Rc<PageDom>, node: NodeId) {
                 crate::media::text_tracks_settled(&page, parent);
             }
             if !current(&page, node, generation) {
-                page.unkeep_node(None, node.index());
-                page.unkeep_node(None, parent.index());
+                unkeep_if_detached(&page, node);
+                unkeep_if_detached(&page, parent);
                 return;
             }
         }
         let Some(parent) = media_parent(&page, node) else {
-            page.unkeep_node(None, node.index());
-            page.unkeep_node(None, parent.index());
+            unkeep_if_detached(&page, node);
+            unkeep_if_detached(&page, parent);
             return;
         };
         let key = source(&page, node, parent);
         if !page.media.track_loads.tracks.borrow().get(&node).is_some_and(|l| l.source == key) {
-            page.unkeep_node(None, node.index());
-            page.unkeep_node(None, parent.index());
+            unkeep_if_detached(&page, node);
+            unkeep_if_detached(&page, parent);
             check_track_resource(&page, node);
             return;
         }
         // Mode may change again before the queued selection begins.
         if helper(&page, node, "trackMode", None, |v| v.to_string()).is_none_or(|m| m == "disabled") {
             page.media.track_loads.tracks.borrow_mut().remove(&node);
-            page.unkeep_node(None, node.index());
-            page.unkeep_node(None, parent.index());
+            unkeep_if_detached(&page, node);
+            unkeep_if_detached(&page, parent);
             crate::media::text_tracks_settled(&page, parent);
             return;
         }
@@ -223,28 +223,34 @@ pub(crate) fn check_track_resource(page: &Rc<PageDom>, node: NodeId) {
     }));
 }
 
+fn unkeep_if_detached(page: &PageDom, node: NodeId) {
+    if !page.dom.borrow().is_in_active_document(node) {
+        page.unkeep_node(None, node.index());
+    }
+}
+
 fn finish(page: &Rc<PageDom>, node: NodeId, pinned_parent: NodeId, generation: u64, result: Result<MediaResponse, String>) {
     if !current(page, node, generation) {
-        page.unkeep_node(None, node.index());
-        page.unkeep_node(None, pinned_parent.index());
+        unkeep_if_detached(page, node);
+        unkeep_if_detached(page, pinned_parent);
         return;
     }
     let Some(parent) = media_parent(page, node) else {
-        page.unkeep_node(None, node.index());
-        page.unkeep_node(None, pinned_parent.index());
+        unkeep_if_detached(page, node);
+        unkeep_if_detached(page, pinned_parent);
         return;
     };
     if !page.media.track_loads.tracks.borrow().get(&node).is_some_and(|l| l.source == source(page, node, parent)) {
-        page.unkeep_node(None, node.index());
-        page.unkeep_node(None, pinned_parent.index());
+        unkeep_if_detached(page, node);
+        unkeep_if_detached(page, pinned_parent);
         check_track_resource(page, node);
         return;
     }
     let success = result.ok().filter(|r| (200..300).contains(&r.status) && r.clean && r.partial.is_none())
         .is_some_and(|r| helper(page, node, "loadText", Some(&String::from_utf8_lossy(&r.body)), |v| Ok(v.to_bool())) == Some(true));
     if !current(page, node, generation) {
-        page.unkeep_node(None, node.index());
-        page.unkeep_node(None, pinned_parent.index());
+        unkeep_if_detached(page, node);
+        unkeep_if_detached(page, pinned_parent);
         return;
     }
     {
@@ -254,8 +260,8 @@ fn finish(page: &Rc<PageDom>, node: NodeId, pinned_parent: NodeId, generation: u
         load.fetch.take();
     }
     crate::input::fire_simple(page, node, if success { "load" } else { "error" }, false, false);
-    page.unkeep_node(None, node.index());
-    page.unkeep_node(None, pinned_parent.index());
+    unkeep_if_detached(page, node);
+    unkeep_if_detached(page, pinned_parent);
     if let Some(parent) = media_parent(page, node) {
         crate::media::text_tracks_settled(page, parent);
     }
