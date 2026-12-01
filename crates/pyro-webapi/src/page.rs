@@ -467,6 +467,8 @@ pub struct PageDom {
     /// weakly, and converted rows) for one that is not.
     #[allow(clippy::type_complexity)]
     pub(crate) canvas_surfaces: RefCell<Vec<(NodeId, std::rc::Weak<RefCell<pyro_canvas::Surface>>, pyro_dom::canvas_color::Space, RefCell<Option<(std::sync::Weak<Vec<u8>>, std::sync::Arc<Vec<u8>>)>>)>>,
+    /// `<canvas>` elements whose WebGL/WebGL2 default framebuffer has been drawn to (for Paint Timing FCP).
+    pub(crate) webgl_drawn_canvases: RefCell<FxHashSet<NodeId>>,
     /// Canvas elements whose control went to an `OffscreenCanvas`
     /// (`transferControlToOffscreen`), with the frame it shows there.
     pub(crate) canvas_placeholders: RefCell<Vec<(NodeId, std::sync::Arc<crate::canvas::Placeholder>)>>,
@@ -1434,6 +1436,7 @@ impl PageDom {
             image_bytes_kept: Cell::new((0, 0)),
             image_bytes_refused: Cell::new(0),
             canvas_surfaces: RefCell::new(Vec::new()),
+            webgl_drawn_canvases: RefCell::new(FxHashSet::default()),
             canvas_placeholders: RefCell::new(Vec::new()),
             canvas_commits: RefCell::new(Vec::new()),
             canvas_used: Cell::new(false),

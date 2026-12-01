@@ -1080,6 +1080,8 @@
             }
           }
         }
+      } else if (st.canvas && native.markDrawn) {
+        native.markDrawn(st.canvas);
       }
     }
     enable(cap) {
@@ -1142,6 +1144,9 @@
     }
     drawArrays(mode, first, count) {
       const st = glContexts.get(this);
+      if (!st.boundFb && st.canvas && native.markDrawn) {
+        native.markDrawn(st.canvas);
+      }
       if (st.boundFb) {
         const fi = glFramebuffers.get(st.boundFb);
         if (fi && fi.opaque && fi.session && !sessions.get(fi.session)?.inAnimFrame) {

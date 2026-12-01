@@ -40,6 +40,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.boolean(crate::permissions_policy::check_feature(s, &page, "xr-spatial-tracking")))
     })?;
     native.set_atom("xrSpatialTrackingAllowed", xr_allowed.value())?;
+    let mark_drawn = s.function("markDrawn", |s, _, a| {
+        if let Ok(el) = crate::node::node_arg(s, a.get(0), "markDrawn") {
+            let page = crate::target::page_of(s)?;
+            page.webgl_drawn_canvases.borrow_mut().insert(el);
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("markDrawn", mark_drawn.value())?;
     Ok(native)
 }
 

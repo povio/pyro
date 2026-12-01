@@ -79,7 +79,9 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
         }
         return;
     }
-    let contentful = !scan.candidates.is_empty() || text_control_painted(page, scan.viewport);
+    let contentful = !scan.candidates.is_empty()
+        || text_control_painted(page, scan.viewport)
+        || scrollable_text_painted(page, scan.viewport);
     // Content implies a first paint; a document with none looks for boxes that paint.
     let painted = !has("first-paint") && (contentful || non_default_paint(page, scan.viewport));
     let report = |name: &'static str| {
@@ -129,6 +131,55 @@ fn transparent(value: &str) -> bool {
 
 fn on_screen(rect: Rect, view: (f64, f64)) -> bool {
     rect.width > 0.0 && rect.height > 0.0 && rect.right() > 0.0 && rect.bottom() > 0.0 && rect.left() < view.0 && rect.top() < view.1
+}
+
+/// Text painted outside the initial viewport but within the document's scrollable area
+/// (Paint Timing: content reachable by scrolling counts as contentful, e.g. `right: -100px`
+/// in LTR vs RTL; WPT `paint-timing/fcp-only/fcp-with-rtl.html`).
+fn scrollable_text_painted(page: &PageDom, viewport: (f64, f64)) -> bool {
+    let dom = page.dom.borrow();
+    let layout = page.layout();
+    let document = page.document();
+    let (sw, sh) = layout.document_scroll_size(&dom);
+    if sw <= viewport.0 && sh <= viewport.1 {
+        return false;
+    }
+    let rtl = dom
+        .body(document)
+        .ok()
+        .flatten()
+        .or_else(|| dom.document_element(document).ok().flatten())
+        .is_some_and(|root| layout.computed_style_value(&dom, root, "direction") == "rtl");
+    let (x_min, x_max) = if rtl { (viewport.0 - sw, viewport.0) } else { (0.0, sw) };
+    let (y_min, y_max) = (0.0, sh);
+    let shown = CheckVisibilityOptions { check_visibility: true, check_opacity: true };
+    let Ok(nodes) = dom.descendants(document) else { return false };
+    for id in nodes {
+        if !matches!(dom.node_type(id), Ok(NodeType::Text)) {
+            continue;
+        }
+        if !dom.text_content_ref(id).ok().flatten().is_some_and(|t| !t.trim().is_empty()) {
+            continue;
+        }
+        let Some(parent) = dom.parent_element(id).ok().flatten() else { continue };
+        if !layout.check_visibility(&dom, parent, shown) {
+            continue;
+        }
+        if transparent(&layout.computed_style_value(&dom, parent, "color")) {
+            continue;
+        }
+        let rect = layout.laid_out_client_rect(&dom, parent);
+        if rect.width > 0.0
+            && rect.height > 0.0
+            && rect.right() > x_min
+            && rect.left() < x_max
+            && rect.bottom() > y_min
+            && rect.top() < y_max
+        {
+            return true;
+        }
+    }
+    false
 }
 
 /// Text controls (`input`, `textarea`) whose value has something to show.

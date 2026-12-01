@@ -710,8 +710,11 @@ struct ImageInfo {
     source: Option<String>,
 }
 
-/// Whether something was drawn on the 2D canvas `el` (`pyro_canvas::Surface::is_allocated`).
+/// Whether something was drawn on the 2D or WebGL canvas `el`.
 fn canvas_drawn(page: &PageDom, el: NodeId) -> bool {
+    if page.webgl_drawn_canvases.borrow().contains(&el) {
+        return true;
+    }
     let list = page.canvas_surfaces.borrow();
     for (canvas, surface, _, _) in list.iter() {
         if *canvas != el {
