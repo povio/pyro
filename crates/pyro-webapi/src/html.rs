@@ -4598,19 +4598,19 @@ simple_class!(SvgSvgElement, "SVGSVGElement", SvgGraphicsElement, |def| {
                 "Failed to execute 'setCurrentTime' on 'SVGSVGElement': The provided float value is non-finite.".into(),
             ));
         }
-        crate::smil::set_current_time(n.page(), seconds);
+        crate::smil::set_current_time(n.page(), n.id, seconds);
         Ok(s.undefined())
     });
-    def.method("getCurrentTime", 0, |s, n, _a| Ok(s.number(crate::smil::current_time(n.page()))));
+    def.method("getCurrentTime", 0, |s, n, _a| Ok(s.number(crate::smil::current_time(n.page(), n.id))));
     def.method("pauseAnimations", 0, |s, n, _a| {
-        crate::smil::set_paused(n.page(), true);
+        crate::smil::set_paused(n.page(), n.id, true);
         Ok(s.undefined())
     });
     def.method("unpauseAnimations", 0, |s, n, _a| {
-        crate::smil::set_paused(n.page(), false);
+        crate::smil::set_paused(n.page(), n.id, false);
         Ok(s.undefined())
     });
-    def.method("animationsPaused", 0, |s, n, _a| Ok(s.boolean(crate::smil::paused(n.page()))));
+    def.method("animationsPaused", 0, |s, n, _a| Ok(s.boolean(crate::smil::paused(n.page(), n.id))));
     def.method("createSVGNumber", 0, |s, _n, _a| {
         collections::number_value(s, pyro_dom::svg_point_list::NumberItem::detached(0.0))
     });

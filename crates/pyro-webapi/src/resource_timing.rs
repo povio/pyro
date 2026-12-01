@@ -144,6 +144,8 @@ pub struct ReportedResponse {
     /// navigation's destination, HTML "create the navigation timing entry"): Navigation Timing then
     /// exposes the redirect fields it hides otherwise.
     pub redirects_exposed: bool,
+    /// Whether the final URL after redirects uses HTTPS (`None` when unknown, e.g. unit tests).
+    pub final_is_https: Option<bool>,
 }
 
 /// Resource Timing's `contentEncoding` of a response's `Content-Encoding` header lines: the
@@ -206,6 +208,7 @@ impl ReportedResponse {
                 ""
             },
             redirects_exposed: false,
+            final_is_https: Some(head.url.scheme() == "https"),
         }
     }
 }
@@ -348,7 +351,7 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
             e.domain_lookup_end = fetch_start;
             e.connect_start = fetch_start;
             e.connect_end = fetch_start;
-            if report.url.starts_with("https:") {
+            if r.final_is_https.unwrap_or_else(|| report.url.starts_with("https:")) {
                 e.secure_connection_start = fetch_start;
             }
         }

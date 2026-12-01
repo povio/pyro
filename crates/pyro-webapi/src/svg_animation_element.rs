@@ -32,7 +32,7 @@ impl JsClass for SvgAnimationElement {
             Some(seconds) => Ok(s.number(seconds)),
             None => Err(JsError::dom("InvalidStateError", "Failed to execute 'getStartTime' on 'SVGAnimationElement': the element has no current interval.")),
         });
-        def.method("getCurrentTime", 0, |s, n, _a| Ok(s.number(crate::smil::current_time(n.page()))));
+        def.method("getCurrentTime", 0, |s, n, _a| Ok(s.number(crate::smil::current_time(n.page(), n.id))));
         def.method("getSimpleDuration", 0, |s, n, _a| match crate::smil::simple_duration(n.page(), n.id) {
             Some(seconds) => Ok(s.number(seconds)),
             None => Err(JsError::dom("NotSupportedError", "Failed to execute 'getSimpleDuration' on 'SVGAnimationElement': the simple duration is indefinite.")),

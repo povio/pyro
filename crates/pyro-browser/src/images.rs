@@ -218,6 +218,27 @@ impl Browser {
             });
             if of_element {
                 request.initiator = None;
+            } else {
+                // `<body background="...">` is fetched through the layout engine's CSS background
+                // image path, but Resource Timing requires its initiatorType to be "body".
+                let of_body_bg = self.doc(frame).is_some_and(|state| {
+                    let Some(page) = state.main_frame.page_dom.clone() else { return false };
+                    let dom = page.dom.borrow();
+                    let Ok(Some(body)) = dom.body(page.document()) else { return false };
+                    let Ok(Some(bg)) = dom.get_attribute(body, "background") else { return false };
+                    let bg = bg.trim();
+                    if bg.is_empty() { return false; }
+                    let base = crate::loader::node_base_url(&dom, body)
+                        .and_then(|b| url::Url::parse(&b).ok());
+                    let resolved = base
+                        .as_ref()
+                        .and_then(|b| b.join(bg).ok())
+                        .or_else(|| url::Url::parse(bg).ok());
+                    resolved.is_some_and(|u| u.as_str() == request.url)
+                });
+                if of_body_bg {
+                    request.initiator = Some(pyro_webapi::resource_timing::Initiator::Body);
+                }
             }
         }
         // The layout engine's request for the image of an `<img>` that already went through its

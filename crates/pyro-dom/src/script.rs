@@ -280,6 +280,9 @@ impl Dom {
         if e.name.ns == ns!(svg) && e.name.local == local_name!("script") {
             return Some(ResourceKind::Script);
         }
+        if e.name.ns == ns!(svg) && e.name.local == local_name!("style") {
+            return Some(ResourceKind::StyleText);
+        }
         if e.name.ns == ns!(svg) && e.name.local == local_name!("use") {
             return Some(ResourceKind::SvgUse);
         }
