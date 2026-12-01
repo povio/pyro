@@ -6517,6 +6517,14 @@ impl ElementCx<'_, '_> {
     /// the background they enclose.
     #[allow(clippy::too_many_arguments)]
     fn draw_clone_fragment(&self, scene: &mut impl PaintScene, container: NodeId, child_id: NodeId, start: f32, end: f32, transform: Affine, after: bool) {
+        self.draw_clone_fragment_inner(scene, container, child_id, start, end, transform, after, 0);
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn draw_clone_fragment_inner(&self, scene: &mut impl PaintScene, container: NodeId, child_id: NodeId, start: f32, end: f32, transform: Affine, after: bool, depth: usize) {
+        if depth > 32 {
+            return;
+        }
         let tree = self.context.dom.as_ref().tree();
         let child = &tree[child_id];
         let Some(style) = child.primary_styles() else { return };
@@ -6526,51 +6534,76 @@ impl ElementCx<'_, '_> {
         // (So are a nested multi-column container's: its rows leave room for them.)
         let border_box = style.get_position().box_sizing == style::computed_values::box_sizing::T::BorderBox
             || child.column_fragments().is_some_and(|columns| columns.nested.is_some());
+        let nested_multicol = child.column_fragments().is_some();
         drop(style);
         let layout = *child.final_layout();
-        // (Not one whose content overflows it: `Breaks::clones`.)
-        if !clone || child.element_data().is_none() || layout.scrollable_overflow_rect.bottom() > layout.size.height + 0.01 {
-            return;
-        }
-        let mut origin = Vec2::new(layout.location.x as f64, layout.location.y as f64);
-        let mut at = child.layout_parent.get();
-        let mut steps = 0;
-        while let Some(parent) = at.filter(|&p| p != container) {
-            steps += 1;
-            if steps > 64 {
-                return;
+        if clone && child.element_data().is_some() && layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01 {
+            let mut origin = Vec2::new(layout.location.x as f64, layout.location.y as f64);
+            let mut at = child.layout_parent.get();
+            let mut steps = 0;
+            while let Some(parent) = at.filter(|&p| p != container) {
+                steps += 1;
+                if steps > 64 {
+                    break;
+                }
+                let location = tree[parent].final_layout().location;
+                origin += Vec2::new(location.x as f64, location.y as f64);
+                at = tree[parent].layout_parent.get();
             }
-            let location = tree[parent].final_layout().location;
-            origin += Vec2::new(location.x as f64, location.y as f64);
-            at = tree[parent].layout_parent.get();
+            if at.is_some() && steps <= 64 {
+                let (top, bottom) = (origin.y as f32, origin.y as f32 + layout.size.height);
+                let (cut_start, cut_end) = (top < start - 0.01, bottom > end + 0.01);
+                if (cut_start || cut_end) && bottom > start + 0.01 && top < end - 0.01 {
+                    let (above, below) = if border_box {
+                        (0.0, 0.0)
+                    } else {
+                        (layout.border.top + layout.padding.top, layout.border.bottom + layout.padding.bottom)
+                    };
+                    let from = if cut_start { start - above } else { top };
+                    let col_bottom = tree[container]
+                        .column_fragments()
+                        .and_then(|cols| cols.fragments.iter().find(|f| !f.spanner && f.start == start && f.end == end))
+                        .map(|f| f.top + f.height - f.extended - f.offset.y);
+                    let to = if cut_end {
+                        let base = end + below;
+                        if !border_box {
+                            col_bottom.map_or(base, |cb| base.max(cb)).min(bottom + below)
+                        } else {
+                            base
+                        }
+                    } else {
+                        bottom
+                    };
+                    let mut piece = layout;
+                    piece.size.height = (to - from).max(0.0);
+                    let box_transform = transform.pre_translate(Vec2::new(origin.x * self.scale, from as f64 * self.scale));
+                    let cx = self.context.element_cx(child, piece, box_transform, None);
+                    if !after {
+                        cx.draw_outset_box_shadow(scene);
+                        if !border_box {
+                            cx.draw_background(scene);
+                            cx.draw_border(scene);
+                        }
+                    } else {
+                        if border_box {
+                            cx.draw_border(scene);
+                        }
+                        cx.draw_outline(scene);
+                    }
+                }
+            }
         }
-        if at.is_none() {
-            return;
+        // Recurse into in-flow children so nested `box-decoration-break: clone` boxes (flex/grid
+        // items, blocks inside flow-root, etc.) also paint their cloned fragment decorations.
+        if !nested_multicol {
+            let children = child.layout_children.borrow();
+            for &grandchild_id in children.iter().flatten() {
+                let gc = &tree[grandchild_id];
+                if !gc.is_out_of_flow() && gc.element_data().is_some() {
+                    self.draw_clone_fragment_inner(scene, container, grandchild_id, start, end, transform, after, depth + 1);
+                }
+            }
         }
-        let (top, bottom) = (origin.y as f32, origin.y as f32 + layout.size.height);
-        // (Its border box, not what overflows it, is in the column and a break goes through it.)
-        let (cut_start, cut_end) = (top < start - 0.01, bottom > end + 0.01);
-        if (!cut_start && !cut_end) || bottom <= start + 0.01 || top >= end - 0.01 {
-            return;
-        }
-        let (above, below) = if border_box {
-            (0.0, 0.0)
-        } else {
-            (layout.border.top + layout.padding.top, layout.border.bottom + layout.padding.bottom)
-        };
-        let from = if cut_start { start - above } else { top };
-        let to = if cut_end { end + below } else { bottom };
-        let mut piece = layout;
-        piece.size.height = (to - from).max(0.0);
-        let box_transform = transform.pre_translate(Vec2::new(origin.x * self.scale, from as f64 * self.scale));
-        let cx = self.context.element_cx(child, piece, box_transform, None);
-        if after != border_box {
-            return;
-        }
-        if !border_box {
-            cx.draw_background(scene);
-        }
-        cx.draw_border(scene);
     }
 
     /// pyro: how a column with strip range `start..end` of multi-column container `container`
