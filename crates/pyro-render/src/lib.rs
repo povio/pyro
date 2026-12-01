@@ -2193,6 +2193,10 @@ impl Renderer {
         self.mirrors.get_mut(&page).and_then(|mirror| Some(mirror.doc.set_transition_samples(mirror.node(root)?,values))).unwrap_or(false)
     }
 
+    pub fn set_transition_scripted(&mut self, page: u64, root: u64, values: &[(String, String)]) -> bool {
+        self.mirrors.get_mut(&page).and_then(|mirror| Some(mirror.doc.set_transition_scripted(mirror.node(root)?, values))).unwrap_or(false)
+    }
+
     pub fn transition_animation_styles(&self, page: u64, root: u64) -> Option<Vec<(usize,String, style::servo_arc::Arc<style::properties::ComputedValues>)>> {
         if self.element_displayed(page, root) == Some(false) { return None; }
         let mirror = self.mirrors.get(&page)?;
@@ -2238,8 +2242,9 @@ impl Renderer {
         let viewport_size = (f64::from(viewport_width), f64::from(viewport_height));
         let scope = mirror.node(root).filter(|id| Some(*id) != document_root);
         *work = work.checked_sub(doc.tree().len() as u64)?;
-        // The old state's group styles by participant name (`BaseDocument::set_transition_old_styles`).
+        // The old state's group styles and classes by participant name (`BaseDocument::set_transition_old_styles`).
         let mut group_styles: Vec<(String, String)> = Vec::new();
+        let mut group_classes: Vec<(String, Vec<style::Atom>)> = Vec::new();
         let (valid, _) = self.collect_transition_boxes(page, root, |id, key, name| {
             if name.len() > 1024 { return false; }
             let Some(node) = doc.get_node(id) else { return false; };
@@ -2257,7 +2262,21 @@ impl Renderer {
                 current = ancestor.containing_block();
             }
             let scroll = doc.viewport_scroll();
-            if scope.is_none() {
+            if let Some(scope_id) = scope {
+                if id != scope_id {
+                    if let Some(scope_node) = doc.get_node(scope_id) {
+                        let border = scope_node.final_layout().border;
+                        let s_scroll = scope_node.scroll_offset();
+                        transform = Affine::translate((
+                            -(border.left as f64 + s_scroll.x) * scale,
+                            -(border.top as f64 + s_scroll.y) * scale,
+                        )) * transform;
+                    }
+                } else {
+                    let border = node.final_layout().border;
+                    transform = Affine::translate((-(border.left as f64) * scale, -(border.top as f64) * scale));
+                }
+            } else {
                 let (x,y) = self.timeline_scroll.get(&page).map_or((scroll.x,scroll.y), |state|state.viewport);
                 transform = Affine::translate((-x * scale, -y * scale)) * transform;
             }
@@ -2265,7 +2284,22 @@ impl Renderer {
             let size = if Some(id) == document_root { viewport_size } else { (size.width as f64 * scale, size.height as f64 * scale) };
             boxes.push(TransitionBox { key, name: name.to_owned(), size, transform: transform.as_coeffs(), ink: [0.0, 0.0, size.0, size.1], image: None });
             ids.push(id);
-            if old { group_styles.push((if name == "match-element" { format!("-ua-vt-{key}") } else { name.to_owned() }, doc.group_style_declarations(id))); }
+            if old {
+                let effective = if name == "match-element" { format!("-ua-vt-{key}") } else { name.to_owned() };
+                group_styles.push((effective.clone(), doc.group_style_declarations(id)));
+                if let Some(classes) = node.primary_styles().map(|s| {
+                    s.get_view_transition_class()
+                        .value
+                        .iter()
+                        .take(33)
+                        .map(|item| item.0.clone())
+                        .collect::<Vec<_>>()
+                }) {
+                    if !classes.is_empty() {
+                        group_classes.push((effective, classes));
+                    }
+                }
+            }
             true
         });
         if !valid { return None; }
@@ -2312,7 +2346,10 @@ impl Renderer {
         }
         if old {
             if let Some(mirror) = self.mirrors.get_mut(&page) {
-                if let Some(origin) = mirror.node(root) { mirror.doc.set_transition_old_styles(origin, group_styles); }
+                if let Some(origin) = mirror.node(root) {
+                    mirror.doc.set_transition_old_styles(origin, group_styles);
+                    mirror.doc.set_transition_old_classes(origin, group_classes);
+                }
             }
         }
         Some(boxes)
@@ -2510,7 +2547,11 @@ impl Renderer {
                                                 | C::Time(_)
                                                 | C::Resolution(_) => "numeric",
                                             };
-                                            (kind, component.clone().to_resolved_value(&context).to_css_string())
+                                            let serialized = match component {
+                                                C::Image(_) => component.to_css_string(),
+                                                _ => component.clone().to_resolved_value(&context).to_css_string(),
+                                            };
+                                            (kind, serialized)
                                         })
                                         .collect();
                                     properties.push((prop_name.clone(), PaintWorkletPropValue::Registered(comps)));
