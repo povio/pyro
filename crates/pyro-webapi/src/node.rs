@@ -2289,7 +2289,14 @@ impl JsClass for Document {
             let f = n.page().dom.borrow().active_element(n.id).js()?;
             node_value(s, n.page(), f)
         });
-        def.pure_method("hasFocus", 0, |s, n, _a| Ok(s.boolean(n.page().document() == n.id && !n.page().is_detached() && !n.page().is_prerendering())));
+        def.pure_method("hasFocus", 0, |s, n, _a| {
+            Ok(s.boolean(
+                n.page().document() == n.id
+                    && !n.page().is_detached()
+                    && !n.page().is_prerendering()
+                    && n.page().hooks().is_none_or(|h| h.window_has_focus()),
+            ))
+        });
         // HTML `setSequentialFocusStartingPoint(node)`: Tab and Shift+Tab continue from `node`
         // while nothing is focused, without moving focus. The starting point is an element: a
         // non-element node stands for its parent element (as the text directive's holder does).

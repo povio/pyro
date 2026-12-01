@@ -7,10 +7,11 @@ use std::rc::Rc;
 pub(crate) struct FocusState {
     target: FrameKey,
     transition: Option<FocusTransition>,
+    window_focused: bool,
 }
 impl FocusState {
     pub fn new(page: PageId) -> Self {
-        Self { target: page.into(), transition: None }
+        Self { target: page.into(), transition: None, window_focused: true }
     }
 }
 
@@ -69,6 +70,27 @@ impl FrameHost {
         self.focus.borrow().target == key
             && self.matches(key, loader)
             && self.page_dom(key).is_some_and(|p| !p.is_disposed())
+    }
+
+    pub fn window_has_focus(&self) -> bool {
+        self.focus.borrow().window_focused
+    }
+
+    /// Updates this top-level window's focus state (e.g. when a popup opens or closes),
+    /// dispatching `blur`/`focus` to the currently focused leaf frame without clearing
+    /// `document.activeElement` so focus restores cleanly when the popup closes.
+    pub fn set_window_focused(&self, focused: bool) {
+        let target = {
+            let mut state = self.focus.borrow_mut();
+            if state.window_focused == focused {
+                return;
+            }
+            state.window_focused = focused;
+            state.target
+        };
+        if let Some(page) = self.page_dom(target).filter(|p| !p.is_disposed()) {
+            pyro_webapi::input::fire_window_focus_transition(&page, focused);
+        }
     }
 
     /// Called by native bindings before local focusing steps, including no-op

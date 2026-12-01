@@ -744,6 +744,32 @@ pub fn focus_window_with_transition(page: &Rc<PageDom>, token: &FocusTransition)
     blur_document_with_transition(page, token);
 }
 
+/// Fires element and window `blur`/`focus` events when a top-level browsing context loses or
+/// regains OS/window focus without clearing `document.activeElement` (HTML "focus update steps").
+pub fn fire_window_focus_transition(page: &Rc<PageDom>, focused: bool) {
+    if page.is_disposed() || page.is_detached() {
+        return;
+    }
+    let el = page.dom.borrow().focused(page.document()).ok().flatten();
+    if focused {
+        crate::lifecycle::window_focus(page, true);
+        if let Some(el) = el {
+            if page.dom.borrow().is_connected(el).unwrap_or(false) {
+                fire_focus_event(page, el, "focus", false, None);
+                fire_focus_event(page, el, "focusin", true, None);
+            }
+        }
+    } else {
+        if let Some(el) = el {
+            if page.dom.borrow().is_connected(el).unwrap_or(false) {
+                fire_focus_event(page, el, "blur", false, None);
+                fire_focus_event(page, el, "focusout", true, None);
+            }
+        }
+        crate::lifecycle::window_focus(page, false);
+    }
+}
+
 /// Owner blur of an old document, without recursively invoking the owner hook.
 pub fn blur_document_with_transition(page: &Rc<PageDom>, token: &FocusTransition) {
     if !token.is_current() || !focus_document_is_live(page) {

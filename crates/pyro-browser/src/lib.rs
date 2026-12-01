@@ -2271,6 +2271,10 @@ impl Browser {
             p.script_closable = true;
             p.popup_creator = Some(opener);
         }
+        // Opening a popup transfers top-level window focus away from the opener.
+        if let Some(opener_host) = self.page(opener).map(|p| p.frames.clone()) {
+            opener_host.set_window_focused(false);
+        }
         let Some(ticket) = ticket else {
             // A `noopener` popup has no opener, but its local-scheme documents (a `blob:` URL it
             // navigates to, WPT coep-blob-popup `<a rel=noopener>`) still take the policy container of
@@ -3338,6 +3342,8 @@ impl Browser {
             self.bounce_page_closed(page);
         }
         let host = self.pages[pos].frames.clone();
+        let was_window_focused = host.window_has_focus();
+        let popup_creator = self.pages[pos].popup_creator;
         host.invalidate_focus(page.into(), false);
         host.retire_children(page.into());
         host.drain_retired_disposing();
@@ -3348,6 +3354,12 @@ impl Browser {
         let mut p = self.pages.remove(pos);
         if let Some((into, history, url)) = activation {
             self.adopt_tab(into, &mut p, history, url);
+        } else if was_window_focused {
+            if let Some(opener) = popup_creator {
+                if let Some(opener_host) = self.page(opener).map(|op| op.frames.clone()) {
+                    opener_host.set_window_focused(true);
+                }
+            }
         }
         if let Some(dom) = &p.main_frame.page_dom {
             dom.dispose();

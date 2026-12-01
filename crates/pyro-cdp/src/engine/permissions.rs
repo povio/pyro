@@ -194,6 +194,7 @@ impl EngineHost {
                     "clipboard-read",
                     "clipboard-write",
                     "display-capture",
+                    "fullscreen",
                     "geolocation",
                     "gyroscope",
                     "idle-detection",
