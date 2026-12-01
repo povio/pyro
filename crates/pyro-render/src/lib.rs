@@ -3678,11 +3678,17 @@ impl Renderer {
         if ops.is_empty() || ops.len() > 16 || !Self::snapshot_eligible_for_fb_cache(snap, live) {
             return None;
         }
-        // Only handle pure non-empty text-node content edits: CSS selectors never match
-        // text content (and non-empty -> non-empty cannot toggle `:empty`).
+        // Handle small batches of non-empty text-node content edits and safe HTML
+        // element attribute/style/class edits.
+        let mut has_element_ops = false;
         for op in ops {
             match op {
                 DeltaOp::Node { kind: TreeKind::Text(text), .. } if !text.is_empty() => {}
+                DeltaOp::Node { kind: TreeKind::Element { name, .. }, .. }
+                    if is_safe_dirty_element_name(name) =>
+                {
+                    has_element_ops = true;
+                }
                 _ => return None,
             }
         }
@@ -3718,27 +3724,53 @@ impl Renderer {
             }
             (fb.page_dark, fb.opaque)
         };
-        // Collect pre-mutation layout & screen ink bounds of each affected inline root.
-        let mut tracked: Vec<(blitz_dom::NodeId, (f32, f32), (f32, f32), Rect, Rect)> = Vec::new();
+        // Collect pre-mutation layout & screen ink bounds of each affected target
+        // (inline root for text/inline elements, or the element itself for blocks),
+        // plus pre-mutation style pointers for element subtrees so we can prove
+        // post-layout that no outside element was restyled by selector invalidation.
+        let mut tracked: Vec<(blitz_dom::NodeId, bool, (f32, f32), (f32, f32), Rect, Rect)> = Vec::new();
+        let mut tracked_styles: Vec<(blitz_dom::NodeId, usize, bool)> = Vec::new();
+        let mut mutated_els: Vec<blitz_dom::NodeId> = Vec::new();
         {
             let m = self.mirrors.get(&live.page)?;
             for op in ops {
-                let DeltaOp::Node { key, .. } = op else { return None };
-                let text_id = m.node(*key)?;
-                let text_node = m.doc.get_node(text_id)?;
-                if text_node.text_data().is_none_or(|t| t.content.is_empty()) {
-                    return None;
-                }
-                let root_id = find_safe_inline_root(&m.doc, text_id)?;
-                if tracked.iter().any(|(id, ..)| *id == root_id) {
+                let target_id = match op {
+                    DeltaOp::Node { key, kind: TreeKind::Text(_) } => {
+                        let text_id = m.node(*key)?;
+                        let text_node = m.doc.get_node(text_id)?;
+                        if text_node.text_data().is_none_or(|t| t.content.is_empty()) {
+                            return None;
+                        }
+                        find_safe_inline_root(&m.doc, text_id)?
+                    }
+                    DeltaOp::Node { key, kind: TreeKind::Element { attrs, .. } } => {
+                        // Reject attributes that trigger global counter/language invalidation.
+                        if attrs.iter().any(|(n, _)| {
+                            matches!(&*n.local, "lang" | "start" | "reversed" | "value")
+                        }) {
+                            return None;
+                        }
+                        let el_id = m.node(*key)?;
+                        if !mutated_els.contains(&el_id) {
+                            mutated_els.push(el_id);
+                        }
+                        find_safe_dirty_target(&m.doc, el_id)?
+                    }
+                    _ => return None,
+                };
+                if tracked.iter().any(|(id, ..)| *id == target_id) {
                     continue;
                 }
-                let node = m.doc.get_node(root_id)?;
+                let node = m.doc.get_node(target_id)?;
+                if has_element_ops && !collect_safe_subtree_styles(&m.doc, target_id, &mut tracked_styles) {
+                    return None;
+                }
                 let layout = *node.final_layout();
-                let bounds = element_bounds(&m.doc, root_id, dpr)?;
-                let ink = node_ink_screen_bbox(&m.doc, root_id, dpr, snap.scroll_x, snap.scroll_y)?;
+                let bounds = element_bounds(&m.doc, target_id, dpr)?;
+                let ink = node_ink_screen_bbox(&m.doc, target_id, dpr, snap.scroll_x, snap.scroll_y)?;
                 tracked.push((
-                    root_id,
+                    target_id,
+                    node.flags.is_inline_root(),
                     (layout.size.width, layout.size.height),
                     (layout.location.x, layout.location.y),
                     bounds,
@@ -3749,6 +3781,8 @@ impl Renderer {
         if tracked.is_empty() {
             return None;
         }
+
+        let styled_before = blitz_style_stats()[0];
 
         // Now apply the delta and settle layout once.
         let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
@@ -3776,9 +3810,39 @@ impl Renderer {
         let opaque = a == 255;
         let page_dark = doc.page_color_scheme_is_dark();
 
-        // Post-layout safety check: verify no global effects, no rebuild, no layout ripple.
+        // Post-layout safety check: verify no global effects, no rebuild, no outside
+        // selector restyle, and no layout ripple.
+        let delta_styled = blitz_style_stats()[0].saturating_sub(styled_before);
+        let styles_contained = if has_element_ops {
+            let mut known_inside_styled = 0u64;
+            let mut all_safe = true;
+            for &(sub_id, old_ptr, is_target) in &tracked_styles {
+                let Some(sub_node) = doc.get_node(sub_id) else {
+                    all_safe = false;
+                    break;
+                };
+                if let Some(style) = sub_node.primary_styles() {
+                    if !style_is_dirty_safe(&style, is_target) {
+                        all_safe = false;
+                        break;
+                    }
+                    let new_ptr = (&*style as *const _) as usize;
+                    if new_ptr != old_ptr || mutated_els.contains(&sub_id) {
+                        known_inside_styled += 1;
+                    }
+                } else {
+                    all_safe = false;
+                    break;
+                }
+            }
+            all_safe && delta_styled <= known_inside_styled
+        } else {
+            delta_styled == 0
+        };
+
         let mut dirty: Option<Rect> = None;
-        let safe = timings.mirror.is_some_and(|m| m.rebuilt.is_none())
+        let safe = styles_contained
+            && timings.mirror.is_some_and(|m| m.rebuilt.is_none())
             && timings.layout_passes <= 1
             && doc.effect_nodes().is_empty()
             && !doc.has_scroll_driven_animations()
@@ -3787,9 +3851,9 @@ impl Renderer {
             && !doc.viewport_scrollbars.any()
             && fb_page_dark == page_dark
             && fb_opaque == opaque
-            && tracked.iter().all(|&(root_id, old_size, old_loc, old_bounds, old_ink)| {
-                let Some(node) = doc.get_node(root_id) else { return false };
-                if !node.flags.is_inline_root() {
+            && tracked.iter().all(|&(target_id, was_inline_root, old_size, old_loc, old_bounds, old_ink)| {
+                let Some(node) = doc.get_node(target_id) else { return false };
+                if node.flags.is_inline_root() != was_inline_root {
                     return false;
                 }
                 let layout = *node.final_layout();
@@ -3798,11 +3862,11 @@ impl Renderer {
                 {
                     return false;
                 }
-                let Some(new_bounds) = element_bounds(doc, root_id, dpr) else { return false };
+                let Some(new_bounds) = element_bounds(doc, target_id, dpr) else { return false };
                 if new_bounds != old_bounds {
                     return false;
                 }
-                let Some(new_ink) = node_ink_screen_bbox(doc, root_id, dpr, snap.scroll_x, snap.scroll_y) else {
+                let Some(new_ink) = node_ink_screen_bbox(doc, target_id, dpr, snap.scroll_x, snap.scroll_y) else {
                     return false;
                 };
                 let u = old_ink.union(new_ink);
@@ -4945,8 +5009,9 @@ fn pdf_extras(doc: &blitz_dom::BaseDocument, runs: &[blitz_paint::TextRun], dpr:
     let mut ex = pdf::Extras { tagged, ..pdf::Extras::default() };
     let root = doc.root_element();
     ex.lang = root.element_data().and_then(|e| e.attr(local_name!("lang"))).map(str::to_owned);
-    // Element to its structure element.
-    let mut structs: HashMap<blitz_dom::NodeId, u32> = HashMap::new();
+    // Element to its structure element (`None` cached too so text runs inside
+    // plain divs/tds/spans don't re-walk to the document root on every run).
+    let mut structs: rustc_hash::FxHashMap<blitz_dom::NodeId, Option<u32>> = rustc_hash::FxHashMap::default();
     let kind_of = |id: blitz_dom::NodeId| -> Option<pdf::StructKind> {
         let e = doc.get_node(id)?.element_data()?;
         match &*e.name.local {
@@ -4978,15 +5043,20 @@ fn pdf_extras(doc: &blitz_dom::BaseDocument, runs: &[blitz_paint::TextRun], dpr:
         id: blitz_dom::NodeId,
         doc: &blitz_dom::BaseDocument,
         ex: &mut pdf::Extras,
-        structs: &mut HashMap<blitz_dom::NodeId, u32>,
+        structs: &mut rustc_hash::FxHashMap<blitz_dom::NodeId, Option<u32>>,
         kind_of: &dyn Fn(blitz_dom::NodeId) -> Option<pdf::StructKind>,
         link_target: &dyn Fn(blitz_dom::NodeId) -> Option<pdf::LinkTarget>,
         dpr: f64,
     ) -> Option<u32> {
+        if let Some(&cached) = structs.get(&id) {
+            return cached;
+        }
+        let mut visited: Vec<blitz_dom::NodeId> = Vec::new();
         let mut cur = Some(id);
-        while let Some(c) = cur {
-            if let Some(&s) = structs.get(&c) {
-                return Some(s);
+        let result = loop {
+            let Some(c) = cur else { break None };
+            if let Some(&cached) = structs.get(&c) {
+                break cached;
             }
             if let Some(mut kind) = kind_of(c) {
                 let parent = doc.get_node(c).and_then(|n| n.parent).and_then(|p| {
@@ -4994,7 +5064,7 @@ fn pdf_extras(doc: &blitz_dom::BaseDocument, runs: &[blitz_paint::TextRun], dpr:
                 });
                 let index = ex.structs.len() as u32;
                 if let pdf::StructKind::Link(_) = kind {
-                    let node = doc.get_node(c)?;
+                    let Some(node) = doc.get_node(c) else { break None };
                     // Boxes of their own (block, inline-block): the border box;
                     // inline links get their text's.
                     let boxed = node.primary_styles().is_some_and(|s| !s.clone_display().is_inline_flow());
@@ -5007,19 +5077,24 @@ fn pdf_extras(doc: &blitz_dom::BaseDocument, runs: &[blitz_paint::TextRun], dpr:
                         }
                         // Not a link we can write: its content goes to its parent.
                         None => {
-                            structs.insert(c, parent?);
-                            return parent;
+                            structs.insert(c, parent);
+                            break parent;
                         }
                     }
                 }
                 ex.structs.push(pdf::Struct { kind, parent });
-                structs.insert(c, index);
-                return Some(index);
+                structs.insert(c, Some(index));
+                break Some(index);
             }
+            visited.push(c);
             cur = doc.get_node(c).and_then(|n| n.parent);
+        };
+        for v in visited {
+            structs.insert(v, result);
         }
-        None
+        result
     }
+    ex.run_struct.reserve(runs.len());
     for run in runs {
         let s = structure(run.node, doc, &mut ex, &mut structs, &kind_of, &link_target, dpr);
         ex.run_struct.push(s);
@@ -5045,10 +5120,13 @@ fn pdf_extras(doc: &blitz_dom::BaseDocument, runs: &[blitz_paint::TextRun], dpr:
         }
     }
     // Links with no text (images, empty boxes) that have a box.
-    for id in doc.query_selector_all("a[href]").unwrap_or_default() {
-        if !structs.contains_key(&id) {
-            let boxed =
-                doc.get_node(id).and_then(|n| n.primary_styles()).is_some_and(|s| !s.clone_display().is_inline_flow());
+    for (id, node) in doc.tree().iter() {
+        let Some(el) = node.element_data() else { continue };
+        if el.name.local == local_name!("a")
+            && el.attr(local_name!("href")).is_some()
+            && !structs.contains_key(&id)
+        {
+            let boxed = node.primary_styles().is_some_and(|s| !s.clone_display().is_inline_flow());
             if boxed {
                 structure(id, doc, &mut ex, &mut structs, &kind_of, &link_target, dpr);
             }
@@ -5158,6 +5236,162 @@ fn bounds_of(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, dpr: f64, sna
         }
     }
     Some(transform.transform_rect_bbox(Rect::new(0.0, 0.0, size.width as f64 * dpr, size.height as f64 * dpr)))
+}
+
+/// Whether an HTML element's attribute/style/class mutation is eligible for the
+/// dirty-rect partial-paint fast path (excludes document roots, replaced/media/form
+/// elements, and table structural containers whose attributes can affect external layout).
+fn is_safe_dirty_element_name(name: &blitz_dom::QualName) -> bool {
+    if name.ns != blitz_dom::ns!(html) {
+        return false;
+    }
+    !matches!(
+        &*name.local,
+        "html"
+            | "body"
+            | "head"
+            | "style"
+            | "link"
+            | "script"
+            | "title"
+            | "meta"
+            | "base"
+            | "img"
+            | "picture"
+            | "source"
+            | "svg"
+            | "math"
+            | "canvas"
+            | "video"
+            | "audio"
+            | "iframe"
+            | "object"
+            | "embed"
+            | "input"
+            | "textarea"
+            | "select"
+            | "option"
+            | "optgroup"
+            | "button"
+            | "progress"
+            | "meter"
+            | "details"
+            | "summary"
+            | "dialog"
+            | "fieldset"
+            | "legend"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "colgroup"
+            | "col"
+    )
+}
+
+/// Checks that `style` has no effects (`filter`, `backdrop-filter`, `mix-blend-mode`)
+/// or out-of-flow positioning that could escape the tracked dirty bounding box.
+fn style_is_dirty_safe(style: &style::properties::ComputedValues, is_target: bool) -> bool {
+    let effects = style.get_effects();
+    if !effects.filter.0.is_empty()
+        || !effects.backdrop_filter.0.is_empty()
+        || effects.mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal
+    {
+        return false;
+    }
+    let pos = style.get_box().position;
+    if pos == style::computed_values::position::T::Fixed {
+        return false;
+    }
+    if !is_target && pos == style::computed_values::position::T::Absolute {
+        return false;
+    }
+    true
+}
+
+/// Finds the paint target for an element mutation: if the element sits inside an
+/// inline root (e.g. a `<span>` inside `<p>`), returns that enclosing inline root;
+/// otherwise returns the element itself. Rejects elements under `<svg>`, `<math>`,
+/// `<style>`, `<script>`, `<textarea>`, `<option>`, or any ancestor with CSS
+/// `filter`, `backdrop-filter`, or `mix-blend-mode`.
+fn find_safe_dirty_target(doc: &blitz_dom::BaseDocument, el_id: blitz_dom::NodeId) -> Option<blitz_dom::NodeId> {
+    let node = doc.get_node(el_id)?;
+    let el = node.element_data()?;
+    if !is_safe_dirty_element_name(&el.name) {
+        return None;
+    }
+    let style = node.primary_styles()?;
+    if !style_is_dirty_safe(&style, true) {
+        return None;
+    }
+    let mut inline_root = None;
+    let mut cur = node.parent;
+    while let Some(id) = cur {
+        let ancestor = doc.get_node(id)?;
+        if let Some(ael) = ancestor.element_data() {
+            if ael.name.ns == blitz_dom::ns!(svg) || ael.name.ns == blitz_dom::ns!(mathml) {
+                return None;
+            }
+            if matches!(&*ael.name.local, "style" | "script" | "title" | "textarea" | "option") {
+                return None;
+            }
+        }
+        if let Some(style) = ancestor.primary_styles() {
+            let effects = style.get_effects();
+            if !effects.filter.0.is_empty()
+                || !effects.backdrop_filter.0.is_empty()
+                || effects.mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal
+            {
+                return None;
+            }
+        }
+        if inline_root.is_none() && ancestor.flags.is_inline_root() {
+            inline_root = Some(id);
+        }
+        cur = ancestor.parent;
+    }
+    Some(inline_root.unwrap_or(el_id))
+}
+
+/// Walks `target_id`'s element subtree (capped at 64 elements), verifying every
+/// element is dirty-safe and recording `(node_id, primary_style_ptr, is_target)`
+/// so post-layout we can prove no outside element was restyled.
+fn collect_safe_subtree_styles(
+    doc: &blitz_dom::BaseDocument,
+    target_id: blitz_dom::NodeId,
+    out: &mut Vec<(blitz_dom::NodeId, usize, bool)>,
+) -> bool {
+    const MAX_SUBTREE_ELEMENTS: usize = 64;
+    let mut stack = vec![target_id];
+    let mut count = 0usize;
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.get_node(id) else { return false };
+        if let Some(el) = node.element_data() {
+            count += 1;
+            if count > MAX_SUBTREE_ELEMENTS {
+                return false;
+            }
+            if el.name.ns == blitz_dom::ns!(svg)
+                || el.name.ns == blitz_dom::ns!(mathml)
+                || matches!(&*el.name.local, "style" | "script" | "iframe" | "canvas" | "video")
+            {
+                return false;
+            }
+            let is_target = id == target_id;
+            let Some(style) = node.primary_styles() else { return false };
+            if !style_is_dirty_safe(&style, is_target) {
+                return false;
+            }
+            if !out.iter().any(|&(existing, ..)| existing == id) {
+                let ptr = (&*style as *const _) as usize;
+                out.push((id, ptr, is_target));
+            }
+        }
+        for &child in &node.children {
+            stack.push(child);
+        }
+    }
+    true
 }
 
 /// Walks up from a text node to its enclosing inline root, rejecting text inside
@@ -5297,10 +5531,10 @@ fn media_type(print: bool) -> style::media_queries::MediaType {
 }
 
 /// Frames of at least this many device px (3840x2160 is 8.3 M) are rasterized
-/// on [`raster_threads`] threads. vello_cpu's threads cost CPU time for the
-/// hand-offs: a 3840x2160 page took 20-60 % more of it, in 0.35-0.45 of the
-/// time; at 1280x720 twice the CPU for little time saved (M1 Max).
-const THREADED_RASTER_PIXELS: usize = 4_000_000;
+/// on [`raster_threads`] threads. At 1280x720 (921 K px) worker hand-offs cost
+/// extra CPU and IPC contention, so 2M+ px frames use threads while 720p stays
+/// single-threaded.
+const THREADED_RASTER_PIXELS: usize = 2_000_000;
 
 /// Raster threads for large frames: `PYRO_RASTER_THREADS` (0: none, every
 /// frame on the render thread), else vello_cpu's default, one less than the

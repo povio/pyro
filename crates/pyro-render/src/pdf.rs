@@ -21,7 +21,7 @@
 //! (headings, paragraphs, links). Blurred outset box shadows are drawn on
 //! both (`PYRO_PDF_SHADOWS=0` skips them).
 
-use std::collections::HashMap;
+use rustc_hash::FxHashMap;
 
 use anyrender::recording::{RenderCommand, Scene};
 use anyrender::Paint;
@@ -93,7 +93,7 @@ struct FontEntry {
     font: Font,
     /// A variable font at the other instances runs were shaped at, by their
     /// normalized coordinates.
-    instances: HashMap<Box<[i16]>, Font>,
+    instances: FxHashMap<Box<[i16]>, Font>,
     /// By glyph id: the character the cmap maps to it (the lowest code point).
     chars: Vec<Option<char>>,
     /// The bundled font list bullets are drawn with.
@@ -177,8 +177,8 @@ const MAX_CACHED_IMAGES: usize = 256;
 #[derive(Default)]
 pub struct PdfCache {
     tick: u64,
-    fonts: HashMap<(u64, u32), (u64, Option<FontEntry>)>,
-    images: HashMap<u64, (u64, Option<krilla::image::Image>)>,
+    fonts: FxHashMap<(u64, u32), (u64, Option<FontEntry>)>,
+    images: FxHashMap<u64, (u64, Option<krilla::image::Image>)>,
 }
 
 impl PdfCache {
@@ -187,7 +187,7 @@ impl PdfCache {
         self.tick
     }
 
-    fn evict_lru<K: Eq + std::hash::Hash + Copy, V>(map: &mut HashMap<K, (u64, V)>, max: usize) {
+    fn evict_lru<K: Eq + std::hash::Hash + Copy, V>(map: &mut FxHashMap<K, (u64, V)>, max: usize) {
         if map.len() < max {
             return;
         }
@@ -236,7 +236,7 @@ impl PdfCache {
                 }
             }
             let marker = data.data.as_ref() == blitz_dom::BULLET_FONT;
-            (now, Some(FontEntry { font, instances: HashMap::new(), chars, marker }))
+            (now, Some(FontEntry { font, instances: FxHashMap::default(), chars, marker }))
         });
         slot.0 = now;
         let entry = slot.1.as_mut()?;
@@ -430,6 +430,9 @@ pub fn write(
             dpr,
             glyph_runs: 0,
             leaves: if tagged { Some(&mut leaves) } else { None },
+            glyph_buf: Vec::new(),
+            text_buf: String::new(),
+            ranges_buf: Vec::new(),
         };
         match &spatial {
             Some((buckets, glyph_run_idx)) => replay.run_indexed(scene, &buckets[page_idx], glyph_run_idx),
@@ -630,6 +633,10 @@ struct Replay<'a, 'b> {
     glyph_runs: usize,
     /// Tagged content written, with its structure element.
     leaves: Option<&'a mut Leaves>,
+    /// Scratch buffers reused across glyph runs on this page.
+    glyph_buf: Vec<KrillaGlyph>,
+    text_buf: String,
+    ranges_buf: Vec<std::ops::Range<usize>>,
 }
 
 /// The text runs Blitz painted ([`blitz_paint::paint_scene_recording_text`])
@@ -640,12 +647,12 @@ struct Recorded<'a> {
     /// For each glyph run command of the scene, in order: the run it draws.
     run_of: Vec<Option<usize>>,
     /// [`Recorded::learned`].
-    learned: std::cell::OnceCell<HashMap<(u64, u32, u32), Box<str>>>,
+    learned: std::cell::OnceCell<FxHashMap<(u64, u32, u32), Box<str>>>,
 }
 
 impl<'a> Recorded<'a> {
     fn new(scene: &'a Scene, runs: &'a [blitz_paint::TextRun]) -> Recorded<'a> {
-        let mut run_of = Vec::new();
+        let mut run_of = Vec::with_capacity(runs.len());
         let mut next = 0;
         for c in glyph_runs(scene) {
             // Runs are recorded in paint order; glyph runs Blitz's text
@@ -664,9 +671,9 @@ impl<'a> Recorded<'a> {
     /// index, glyph id) to the text the first of them stands for: what a
     /// glyph the cmap does not reach stands for in a run painted without its
     /// source text. Made when first needed.
-    fn learned(&self) -> &HashMap<(u64, u32, u32), Box<str>> {
+    fn learned(&self) -> &FxHashMap<(u64, u32, u32), Box<str>> {
         self.learned.get_or_init(|| {
-            let mut learned = HashMap::new();
+            let mut learned = FxHashMap::default();
             for (c, run) in glyph_runs(self.scene).zip(&self.run_of) {
                 let Some(r) = run.and_then(|i| self.runs.get(i)).filter(|r| !r.text.is_empty()) else { continue };
                 for (i, g) in c.glyphs.iter().enumerate() {
@@ -706,14 +713,17 @@ fn glyph_runs(scene: &Scene) -> impl Iterator<Item = &anyrender::recording::Glyp
 ///
 /// Without source text a glyph stands for its cmap character, else for what
 /// the same glyph stands for in the recorded runs ([`Recorded::learned`]).
-fn glyph_texts(
+fn glyph_texts_into(
     c: &anyrender::recording::GlyphRunCommand,
-    shown: &[usize],
+    shown: Option<&[usize]>,
     source: Option<&blitz_paint::TextRun>,
     entry: &FontEntry,
     recorded: &Recorded,
-) -> (String, Vec<std::ops::Range<usize>>) {
-    let mut text = String::new();
+    text: &mut String,
+    ranges: &mut Vec<std::ops::Range<usize>>,
+) {
+    text.clear();
+    ranges.clear();
     let push = |text: &mut String, s: &str| {
         let start = text.len();
         text.push_str(s);
@@ -727,8 +737,11 @@ fn glyph_texts(
         }
     };
     let Some(r) = source else {
-        let ranges = shown.iter().map(|&i| fallback(&mut text, c.glyphs[i].id)).collect();
-        return (text, ranges);
+        match shown {
+            Some(shown) => ranges.extend(shown.iter().map(|&i| fallback(text, c.glyphs[i].id))),
+            None => ranges.extend(c.glyphs.iter().map(|g| fallback(text, g.id))),
+        }
+        return;
     };
     text.push_str(&r.text);
     use skrifa::MetadataProvider;
@@ -746,7 +759,7 @@ fn glyph_texts(
         (mapped || (ch.is_whitespace() && own.is_whitespace())).then_some(own)
     };
     let n = c.glyphs.len();
-    let mut ranges = Vec::with_capacity(n);
+    ranges.reserve(n);
     let mut i = 0;
     while i < n {
         let cluster = r.glyph_text[i].start as usize..r.glyph_text[i].end as usize;
@@ -760,7 +773,7 @@ fn glyph_texts(
         if let ([g], Some(ch), None) = (glyphs, one.next(), one.next()) {
             // One glyph for one character: most text.
             ranges.push(match as_cmap(ch, g.id) {
-                Some(own) if own != ch => push(&mut text, own.encode_utf8(&mut [0; 4])),
+                Some(own) if own != ch => push(text, own.encode_utf8(&mut [0; 4])),
                 _ => cluster,
             });
             i = end;
@@ -772,14 +785,14 @@ fn glyph_texts(
             .then(|| glyphs.iter().zip(&chars).map(|(g, &(_, ch))| as_cmap(ch, g.id)).collect())
             .flatten();
         if chars.is_empty() {
-            ranges.extend(glyphs.iter().map(|g| fallback(&mut text, g.id)));
+            ranges.extend(glyphs.iter().map(|g| fallback(text, g.id)));
         } else if let Some(own) = own {
             for (k, (&(at, ch), own)) in chars.iter().zip(own).enumerate() {
                 if own == ch {
                     let to = chars.get(k + 1).map_or(cluster.end, |&(next, _)| cluster.start + next);
                     ranges.push(cluster.start + at..to);
                 } else {
-                    ranges.push(push(&mut text, own.encode_utf8(&mut [0; 4])));
+                    ranges.push(push(text, own.encode_utf8(&mut [0; 4])));
                 }
             }
         } else {
@@ -787,7 +800,10 @@ fn glyph_texts(
         }
         i = end;
     }
-    (text, shown.iter().map(|&i| ranges[i].clone()).collect())
+    if let Some(shown) = shown {
+        let filtered: Vec<_> = shown.iter().map(|&idx| ranges[idx].clone()).collect();
+        *ranges = filtered;
+    }
 }
 
 struct BucketLayer {
@@ -1089,18 +1105,19 @@ impl Replay<'_, '_> {
                     if c.glyphs.is_empty() {
                         continue;
                     }
-                    let size = c.font_size as f64;
-                    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
-                    for g in &c.glyphs {
-                        x0 = x0.min(g.x as f64);
-                        y0 = y0.min(g.y as f64);
-                        x1 = x1.max(g.x as f64);
-                        y1 = y1.max(g.y as f64);
-                    }
-                    let bounds = Rect::new(x0 - size, y0 - size * 1.5, x1 + size * 2.0, y1 + size);
                     let bounds = match self.extras.and(source).and_then(|i| self.recorded.runs.get(i)) {
                         Some(r) => r.bounds.inflate(-0.5, 0.5 - r.bounds.height() / 2.0),
-                        None => c.transform.transform_rect_bbox(bounds),
+                        None => {
+                            let size = c.font_size as f64;
+                            let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+                            for g in &c.glyphs {
+                                x0 = x0.min(g.x as f64);
+                                y0 = y0.min(g.y as f64);
+                                x1 = x1.max(g.x as f64);
+                                y1 = y1.max(g.y as f64);
+                            }
+                            c.transform.transform_rect_bbox(Rect::new(x0 - size, y0 - size * 1.5, x1 + size * 2.0, y1 + size))
+                        }
                     };
                     if !self.visible(bounds) {
                         continue;
@@ -1466,8 +1483,8 @@ impl Replay<'_, '_> {
     }
 
     fn fill(&mut self, shape: &BezPath, t: Affine, fill: Fill, brush: &Paint, brush_transform: Option<Affine>) {
-        let Some(path) = to_path(shape, Affine::IDENTITY) else { return };
         if let Paint::Image(img) = brush {
+            let Some(path) = to_path(shape, Affine::IDENTITY) else { return };
             let Some(image) = self.cache.image(img) else {
                 self.stats.brushes_skipped += 1;
                 return;
@@ -1522,6 +1539,7 @@ impl Replay<'_, '_> {
             });
             return;
         }
+        let Some(path) = to_path(shape, Affine::IDENTITY) else { return };
         let Some((paint, opacity)) = self.paint(brush, brush_transform) else { return };
         self.flush();
         self.with_transform(t, |s| {
@@ -1540,9 +1558,20 @@ impl Replay<'_, '_> {
         }
         // Clipped glyphs and outlined bullets: only a paper-cut page.
         let paper_cut = self.extras.is_some();
-        let shown: Vec<usize> =
-            if paper_cut && !self.run_all_shown(c) { self.glyphs_shown(c) } else { (0..c.glyphs.len()).collect() };
-        let Some(&first) = shown.first() else { return };
+        let shown_vec: Option<Vec<usize>> =
+            if paper_cut && !self.run_all_shown(c) { Some(self.glyphs_shown(c)) } else { None };
+        let first = match &shown_vec {
+            Some(v) => match v.first() {
+                Some(&f) => f,
+                None => return,
+            },
+            None => {
+                if c.glyphs.is_empty() {
+                    return;
+                }
+                0
+            }
+        };
         let Some((paint, opacity)) = self.paint(&c.brush, None) else { return };
         let opacity = norm(opacity.get() * c.brush_alpha);
         let Some((font, entry)) = self.cache.font(&c.font_data, &c.normalized_coords) else {
@@ -1554,37 +1583,71 @@ impl Replay<'_, '_> {
         // font, drawn as outlines.
         let outlined = paper_cut && entry.marker;
         let size = c.font_size;
-        let mut glyphs = Vec::with_capacity(shown.len());
         let (gx, gy) = (c.glyphs[first].x, c.glyphs[first].y);
         let ex = self.extras;
         let run = source.and_then(|i| self.recorded.runs.get(i)).filter(|r| !r.text.is_empty());
         if run.is_some() {
             self.stats.runs_with_source += 1;
         }
-        let (text, ranges) = glyph_texts(c, &shown, run, entry, self.recorded);
-        for (at, (&i, range)) in shown.iter().zip(ranges).enumerate() {
-            let g = &c.glyphs[i];
-            if range.is_empty() {
-                self.stats.glyphs_without_text += 1;
+        glyph_texts_into(
+            c,
+            shown_vec.as_deref(),
+            run,
+            entry,
+            self.recorded,
+            &mut self.text_buf,
+            &mut self.ranges_buf,
+        );
+        self.glyph_buf.clear();
+        match &shown_vec {
+            Some(shown) => {
+                self.glyph_buf.reserve(shown.len());
+                for (at, (&i, range)) in shown.iter().zip(self.ranges_buf.drain(..)).enumerate() {
+                    let g = &c.glyphs[i];
+                    if range.is_empty() {
+                        self.stats.glyphs_without_text += 1;
+                    }
+                    let advance = shown.get(at + 1).map_or(0.0, |&n| c.glyphs[n].x - g.x);
+                    self.glyph_buf.push(KrillaGlyph::new(
+                        GlyphId::new(g.id),
+                        advance / size,
+                        0.0,
+                        -(g.y - gy) / size,
+                        0.0,
+                        range,
+                        None,
+                    ));
+                }
             }
-            let advance = shown.get(at + 1).map_or(0.0, |&n| c.glyphs[n].x - g.x);
-            glyphs.push(KrillaGlyph::new(
-                GlyphId::new(g.id),
-                advance / size,
-                0.0,
-                -(g.y - gy) / size,
-                0.0,
-                range,
-                None,
-            ));
+            None => {
+                let n = c.glyphs.len();
+                self.glyph_buf.reserve(n);
+                for (at, (g, range)) in c.glyphs.iter().zip(self.ranges_buf.drain(..)).enumerate() {
+                    if range.is_empty() {
+                        self.stats.glyphs_without_text += 1;
+                    }
+                    let advance = if at + 1 < n { c.glyphs[at + 1].x - g.x } else { 0.0 };
+                    self.glyph_buf.push(KrillaGlyph::new(
+                        GlyphId::new(g.id),
+                        advance / size,
+                        0.0,
+                        -(g.y - gy) / size,
+                        0.0,
+                        range,
+                        None,
+                    ));
+                }
+            }
         }
         let structure = source.and_then(|i| ex?.run_struct.get(i).copied().flatten());
         self.stats.glyph_runs += 1;
-        self.stats.glyphs += glyphs.len() as u32;
+        self.stats.glyphs += self.glyph_buf.len() as u32;
         self.flush();
         let style = c.style.clone();
         let glyph_transform = c.glyph_transform;
         let mut leaves = self.leaves.take();
+        let glyphs = std::mem::take(&mut self.glyph_buf);
+        let text = std::mem::take(&mut self.text_buf);
         self.with_transform(c.transform, |s| {
             let span = krilla::tagging::ContentTag::Span(krilla::tagging::SpanTag::empty());
             let tag = leaves.as_deref_mut().map(|l| (l, s.start_tagged(span)));
@@ -1601,8 +1664,9 @@ impl Replay<'_, '_> {
             match glyph_transform {
                 // Per-glyph transform (synthetic italic): one glyph at a time.
                 Some(gt) => {
-                    for (&i, kg) in shown.iter().zip(&glyphs) {
-                        let g = &c.glyphs[i];
+                    for (at, kg) in glyphs.iter().enumerate() {
+                        let idx = shown_vec.as_deref().map_or(at, |v| v[at]);
+                        let g = &c.glyphs[idx];
                         s.push_transform(&transform(Affine::translate((g.x as f64, g.y as f64)) * gt));
                         let one = KrillaGlyph { y_offset: 0.0, ..kg.clone() };
                         s.draw_glyphs(KPoint::from_xy(0.0, 0.0), &[one], font.clone(), &text, size, outlined);
@@ -1617,6 +1681,8 @@ impl Replay<'_, '_> {
                 leaves.push((id, structure));
             }
         });
+        self.glyph_buf = glyphs;
+        self.text_buf = text;
         self.leaves = leaves;
     }
 }

@@ -101,10 +101,20 @@ pub fn scene_hash(scene: &Scene, width: u32, height: u32, blob_hashes: &mut Hash
                 h.update(&c.brush_alpha.to_bits().to_le_bytes());
                 affine(&mut h, &c.transform);
                 opt_affine(&mut h, &c.glyph_transform);
+                let mut gbuf = [0u8; 240]; // 20 glyphs * 12 bytes
+                let mut gpos = 0usize;
                 for g in &c.glyphs {
-                    h.update(&g.id.to_le_bytes());
-                    h.update(&g.x.to_bits().to_le_bytes());
-                    h.update(&g.y.to_bits().to_le_bytes());
+                    gbuf[gpos..gpos + 4].copy_from_slice(&g.id.to_le_bytes());
+                    gbuf[gpos + 4..gpos + 8].copy_from_slice(&g.x.to_bits().to_le_bytes());
+                    gbuf[gpos + 8..gpos + 12].copy_from_slice(&g.y.to_bits().to_le_bytes());
+                    gpos += 12;
+                    if gpos == gbuf.len() {
+                        h.update(&gbuf);
+                        gpos = 0;
+                    }
+                }
+                if gpos > 0 {
+                    h.update(&gbuf[..gpos]);
                 }
             }
             RenderCommand::BoxShadow(c) => {
@@ -120,26 +130,39 @@ pub fn scene_hash(scene: &Scene, width: u32, height: u32, blob_hashes: &mut Hash
     h.digest()
 }
 
+#[inline]
 fn affine(h: &mut Xxh3, a: &Affine) {
-    for v in a.as_coeffs() {
-        h.update(&v.to_bits().to_le_bytes());
+    let c = a.as_coeffs();
+    let mut buf = [0u8; 48];
+    for i in 0..6 {
+        buf[i * 8..(i + 1) * 8].copy_from_slice(&c[i].to_bits().to_le_bytes());
     }
+    h.update(&buf);
 }
 
+#[inline]
 fn opt_affine(h: &mut Xxh3, a: &Option<Affine>) {
     match a {
         Some(a) => {
-            h.update(&[1]);
-            affine(h, a);
+            let c = a.as_coeffs();
+            let mut buf = [0u8; 49];
+            buf[0] = 1;
+            for i in 0..6 {
+                buf[1 + i * 8..1 + (i + 1) * 8].copy_from_slice(&c[i].to_bits().to_le_bytes());
+            }
+            h.update(&buf);
         }
         None => h.update(&[0]),
     }
 }
 
+#[inline]
 fn color(h: &mut Xxh3, c: &Color) {
-    for v in c.components {
-        h.update(&v.to_bits().to_le_bytes());
+    let mut buf = [0u8; 16];
+    for i in 0..4 {
+        buf[i * 4..(i + 1) * 4].copy_from_slice(&c.components[i].to_bits().to_le_bytes());
     }
+    h.update(&buf);
 }
 
 /// Blobs [`scene_hash`] remembers the hash of, at most.
@@ -206,40 +229,55 @@ fn paint(h: &mut Xxh3, p: &Paint, blob_hashes: &mut HashMap<u64, u64>) {
 }
 
 fn path(h: &mut Xxh3, p: &BezPath) {
+    let mut buf = [0u8; 256];
+    let mut pos = 0usize;
+    let flush = |h: &mut Xxh3, buf: &[u8], pos: &mut usize| {
+        if *pos > 0 {
+            h.update(&buf[..*pos]);
+            *pos = 0;
+        }
+    };
     for el in p.elements() {
-        let pts: &[kurbo::Point] = match el {
+        // Max single PathEl is 1 + 6 * 8 = 49 bytes.
+        if pos + 49 > buf.len() {
+            flush(h, &buf, &mut pos);
+        }
+        match *el {
             PathEl::MoveTo(p) => {
-                h.update(&[0]);
-                std::slice::from_ref(p)
+                buf[pos] = 0;
+                buf[pos + 1..pos + 9].copy_from_slice(&p.x.to_bits().to_le_bytes());
+                buf[pos + 9..pos + 17].copy_from_slice(&p.y.to_bits().to_le_bytes());
+                pos += 17;
             }
             PathEl::LineTo(p) => {
-                h.update(&[1]);
-                std::slice::from_ref(p)
+                buf[pos] = 1;
+                buf[pos + 1..pos + 9].copy_from_slice(&p.x.to_bits().to_le_bytes());
+                buf[pos + 9..pos + 17].copy_from_slice(&p.y.to_bits().to_le_bytes());
+                pos += 17;
             }
             PathEl::QuadTo(a, b) => {
-                h.update(&[2]);
-                for p in [a, b] {
-                    h.update(&p.x.to_bits().to_le_bytes());
-                    h.update(&p.y.to_bits().to_le_bytes());
-                }
-                &[]
+                buf[pos] = 2;
+                buf[pos + 1..pos + 9].copy_from_slice(&a.x.to_bits().to_le_bytes());
+                buf[pos + 9..pos + 17].copy_from_slice(&a.y.to_bits().to_le_bytes());
+                buf[pos + 17..pos + 25].copy_from_slice(&b.x.to_bits().to_le_bytes());
+                buf[pos + 25..pos + 33].copy_from_slice(&b.y.to_bits().to_le_bytes());
+                pos += 33;
             }
             PathEl::CurveTo(a, b, c) => {
-                h.update(&[3]);
-                for p in [a, b, c] {
-                    h.update(&p.x.to_bits().to_le_bytes());
-                    h.update(&p.y.to_bits().to_le_bytes());
-                }
-                &[]
+                buf[pos] = 3;
+                buf[pos + 1..pos + 9].copy_from_slice(&a.x.to_bits().to_le_bytes());
+                buf[pos + 9..pos + 17].copy_from_slice(&a.y.to_bits().to_le_bytes());
+                buf[pos + 17..pos + 25].copy_from_slice(&b.x.to_bits().to_le_bytes());
+                buf[pos + 25..pos + 33].copy_from_slice(&b.y.to_bits().to_le_bytes());
+                buf[pos + 33..pos + 41].copy_from_slice(&c.x.to_bits().to_le_bytes());
+                buf[pos + 41..pos + 49].copy_from_slice(&c.y.to_bits().to_le_bytes());
+                pos += 49;
             }
             PathEl::ClosePath => {
-                h.update(&[4]);
-                &[]
+                buf[pos] = 4;
+                pos += 1;
             }
-        };
-        for p in pts {
-            h.update(&p.x.to_bits().to_le_bytes());
-            h.update(&p.y.to_bits().to_le_bytes());
         }
     }
+    flush(h, &buf, &mut pos);
 }
