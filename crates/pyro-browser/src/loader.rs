@@ -227,9 +227,19 @@ pub struct FetchRequest {
 impl FetchRequest {
     pub(crate) fn effective_credentials(&self) -> pyro_net::Credentials {
         // HTML CORS settings "No CORS": a no-cors request whose credentials mode is "include"
-        // (a classic script or style sheet without `crossorigin`, cross-origin cookies too).
-        if matches!(self.kind, ResourceKind::Stylesheet | ResourceKind::Script | ResourceKind::Prefetch)
-            && self.crossorigin.is_none()
+        // (scripts, stylesheets, images, media, objects, prefetch without `crossorigin`).
+        if matches!(
+            self.kind,
+            ResourceKind::Stylesheet
+                | ResourceKind::Script
+                | ResourceKind::Prefetch
+                | ResourceKind::Image
+                | ResourceKind::Audio
+                | ResourceKind::Video
+                | ResourceKind::SvgImage
+                | ResourceKind::Object
+                | ResourceKind::Embed
+        ) && self.crossorigin.is_none()
             && self.credentials.is_none()
         {
             return pyro_net::Credentials::Include;
@@ -369,6 +379,9 @@ pub struct Resource {
     /// pyro: the response's tainting is "opaque" (Fetch): a no-cors request that reached another
     /// origin at any hop of its redirect chain, even one that ended back at its own origin.
     pub opaque: bool,
+    /// Fetch: the response passed a CORS check (`ResponseKind::Cors`, e.g. from a service worker
+    /// answering a no-cors request with a CORS response), so it is CORS-same-origin / origin-clean.
+    pub cors_same_origin: bool,
 }
 
 impl Resource {
@@ -937,6 +950,7 @@ impl ResourceLoader for NetLoader {
                 partial: None,
                 nosniff: false,
                 opaque: false,
+                cors_same_origin: false,
             };
             browser.scheduler().post(TaskSource::Networking, move |b| {
                 b.report_resource_delivery(
@@ -1032,6 +1046,7 @@ impl ResourceLoader for NetLoader {
                     timing: t,
                     partial: None,
                     opaque: h.kind == pyro_net::ResponseKind::Opaque,
+                    cors_same_origin: h.kind == pyro_net::ResponseKind::Cors,
                     nosniff: pyro_net::is_nosniff(&h.headers),
                     url: h.url.to_string(),
                     status: h.status.as_u16(),
@@ -1256,6 +1271,7 @@ impl ResourceLoader for NetLoader {
                         partial: None,
                         nosniff: false,
                         opaque: h.kind == pyro_net::ResponseKind::Opaque,
+                        cors_same_origin: h.kind == pyro_net::ResponseKind::Cors,
                     };
                     let priority = priority.clone();
                     let _ = handle.post(move |b: &mut Browser| b.fetch_ready(priority, id, Ok(resource)));
@@ -1353,6 +1369,7 @@ impl ResourceLoader for NetLoader {
                     partial: (!whole).then_some(pyro_webapi::Partial { total }),
                     nosniff: false,
                     opaque: h.kind == pyro_net::ResponseKind::Opaque,
+                    cors_same_origin: h.kind == pyro_net::ResponseKind::Cors,
                 };
                 let priority = priority.clone();
                 let _ = handle.post(move |b: &mut Browser| b.fetch_ready(priority, id, Ok(resource)));
@@ -2048,6 +2065,13 @@ pub(crate) fn service_worker_route(
         if page.bypass_service_worker {
             return None;
         }
+        // A frame sandboxed into an opaque origin (without `allow-same-origin`) cannot be
+        // intercepted by a service worker.
+        if let Some(key) = req.frame_id.as_deref().and_then(|id| page.frames.key_of(id)) {
+            if page.frames.frame(key).is_some_and(|f| f.sandbox.opaque) {
+                return None;
+            }
+        }
         return pyro_webapi::navigation_route(&settings.services, req);
     }
     let key = page.frames.key_of(req.frame_id.as_deref()?)?;
@@ -2512,6 +2536,7 @@ impl ResourceLoader for StaticLoader {
                         partial,
                         nosniff: false,
                         opaque: false,
+                        cors_same_origin: false,
                     })
                 }
                 None => Err(format!("net::ERR_FILE_NOT_FOUND {url}")),
@@ -3234,7 +3259,7 @@ impl ScriptFetch {
 /// one), else the final URL's origin for a loader that does not report it.
 pub(crate) fn is_opaque(resource: &Resource, cors: bool, document_origin: &str) -> bool {
     resource.opaque
-        || (!cors && {
+        || (!cors && !resource.cors_same_origin && {
             let origin = origin_of(&resource.url);
             origin != "null" && origin != document_origin
         })
@@ -4011,6 +4036,7 @@ impl Browser {
             partial: None,
                 nosniff: false,
             opaque: false,
+            cors_same_origin: false,
         };
         if let Err(e) =
             self.begin_document_with(page, &document, loader_id.clone(), resource, history, Some(unreachable))
@@ -7380,6 +7406,7 @@ mod disposition_tests {
             partial: None,
             nosniff: false,
             opaque,
+            cors_same_origin: false,
         };
         assert!(integrity_error(&resource(false), Some(&integrity), false, "http://site.test").is_none());
         assert!(integrity_error(&resource(true), Some(&integrity), false, "http://site.test").is_some());

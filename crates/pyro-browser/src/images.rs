@@ -861,7 +861,7 @@ impl Browser {
                     sent_referrer: None,
                     timing: None,
                     partial: None,
-                nosniff: false, opaque: false,
+                nosniff: false, opaque: false, cors_same_origin: false,
                 })
                 .ok_or_else(|| "revoked or unknown blob URL".to_owned());
             self.scheduler().post(TaskSource::Networking, move |b| finish(b, result, None));
@@ -1030,7 +1030,7 @@ impl Browser {
         }
         // pyro: a no-cors response is clean only if its tainting is "basic": not one whose redirect
         // chain went to another origin, though it ended at the document's.
-        let clean = raster.as_ref().is_some_and(|r| cors || (!r.opaque && self.image_origin_clean(page, &r.url)));
+        let clean = raster.as_ref().is_some_and(|r| cors || r.cors_same_origin || (!r.opaque && self.image_origin_clean(page, &r.url)));
         if outcome.is_some() && density == 1.0 {
             bindings.remember_available_image(
                 &request_url,
@@ -1539,7 +1539,7 @@ impl Browser {
         if url.starts_with("blob:") || about {
             let ok = about || bindings.blob_url(&url).is_some();
             self.scheduler().post(TaskSource::Networking, move |b| {
-                finish(b, if ok { Ok(Resource { url: String::new(), status: 200, mime: String::new(), charset: None, body: Default::default(), immutable_local: false, content_disposition: None, header_csp: None, allow_csp_from: None, refresh: None, content_language: None, last_modified: None, reporting_endpoints: None, permissions_policy: None, dictionary_links: Vec::new(), speculation_rules: Vec::new(), no_vary_search: None, referrer_policy: None, sent_referrer: None, origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false, embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone, embedder_reporting: Default::default(), coop: Vec::new(), timing: None, partial: None, nosniff: false, opaque: false, connection_allowlist: None, link_fetches: Vec::new(), integrity_headers: None, integrity_policy: None, x_frame_options: None, allow_connection_allowlist_from: None }) } else { Err("revoked or unknown blob URL".into()) })
+                finish(b, if ok { Ok(Resource { url: String::new(), status: 200, mime: String::new(), charset: None, body: Default::default(), immutable_local: false, content_disposition: None, header_csp: None, allow_csp_from: None, refresh: None, content_language: None, last_modified: None, reporting_endpoints: None, permissions_policy: None, dictionary_links: Vec::new(), speculation_rules: Vec::new(), no_vary_search: None, referrer_policy: None, sent_referrer: None, origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false, embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone, embedder_reporting: Default::default(), coop: Vec::new(), timing: None, partial: None, nosniff: false, opaque: false, cors_same_origin: false, connection_allowlist: None, link_fetches: Vec::new(), integrity_headers: None, integrity_policy: None, x_frame_options: None, allow_connection_allowlist_from: None }) } else { Err("revoked or unknown blob URL".into()) })
             });
             return;
         }
@@ -1624,7 +1624,7 @@ impl Browser {
             bindings.set_svg_image_broken(node, (!decoded).then_some(url.as_str()));
             if let Some(r) = result.as_ref().ok().filter(|r| (200..300).contains(&r.status) && r.body.len() <= MAX_IMAGE_BYTES) {
                 if let Some((w, h)) = pyro_dom::image::dimensions(&r.body) {
-                    let clean = cors != 0 || (!r.opaque && self.image_origin_clean(page, &r.url));
+                    let clean = cors != 0 || r.cors_same_origin || (!r.opaque && self.image_origin_clean(page, &r.url));
                     bindings.remember_available_image(
                         &url,
                         cors,

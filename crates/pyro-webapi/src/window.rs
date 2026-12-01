@@ -266,6 +266,7 @@ where
     geolocation_global!("Geolocation", false);
     geolocation_global!("GeolocationPositionError", false);
     geolocation_global!("GeolocationPosition", true);
+    geolocation_global!("NavigatorUAData", true);
     geolocation_global!("GeolocationCoordinates", true);
     crate::streams::define_globals(def);
     crate::scheduler::define_global(def);

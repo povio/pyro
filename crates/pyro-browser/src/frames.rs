@@ -3763,6 +3763,7 @@ impl Browser {
             partial: None,
             nosniff: false,
             opaque: false,
+            cors_same_origin: false,
         };
         let (resource, enforce) =
             crate::csp_embedded::judge(self, key, requirement.as_ref(), resource).map_err(JsError::type_error)?;
@@ -3858,6 +3859,7 @@ impl Browser {
                 partial: None,
                 nosniff: false,
                 opaque: false,
+                cors_same_origin: false,
             },
             HistoryHandling::Replace,
         );
