@@ -2684,8 +2684,8 @@ fn effective_domain(s: &Scope<'_>, n: &NodeData) -> Option<String> {
         return None;
     }
     let source = match origin {
-        Some(origin) if n.page().document() == n.id => origin.to_string(),
-        _ => n.page().dom.borrow().document_data(n.id).ok()?.url.to_string(),
+        Some(origin) => origin.to_string(),
+        None => n.page().dom.borrow().document_data(n.id).ok()?.url.to_string(),
     };
     pyro_net::Url::parse(&source).ok()?.host_str().map(str::to_owned)
 }

@@ -1298,17 +1298,27 @@ impl JsClass for MimeTypeArray {
 struct BarProp;
 impl JsClass for BarProp {
     const NAME: &'static str = "BarProp";
-    type Data = std::rc::Weak<PageDom>;
+    type Data = std::cell::RefCell<std::rc::Weak<PageDom>>;
     type Parent = NoParent;
 
     fn define(def: &mut ClassDef<Self>) {
-        def.getter("visible", |s, page| Ok(s.boolean(page.upgrade().is_some_and(|p| p.bars_visible()))));
+        def.getter("visible", |s, page| {
+            Ok(s.boolean(page.borrow().upgrade().is_some_and(|p| p.bars_visible())))
+        });
     }
 }
 
 fn bar_prop<'s>(s: &Scope<'s>, page: &Rc<PageDom>, slot: u64) -> JsResult<Value<'s>> {
-    let key = pyro_js::IdentityKey(page.id() | (1 << 57), slot);
-    same_object(s, page, key, || s.wrap::<BarProp>(Rc::downgrade(page), Some(key)))
+    // HTML: BarProp objects are tied to the Window (same realm across initial about:blank reuse).
+    let key = pyro_js::IdentityKey(u64::from(s.realm().id().0) | (1 << 58), slot);
+    if let Some(existing) = s.lookup_identity(key) {
+        if let Some(cell) = s.unwrap::<BarProp>(existing.value()) {
+            *cell.borrow_mut() = Rc::downgrade(page);
+        }
+        return Ok(existing.value());
+    }
+    let obj = s.wrap::<BarProp>(std::cell::RefCell::new(Rc::downgrade(page)), Some(key))?;
+    Ok(obj.value())
 }
 
 pub(crate) fn register(engine: &pyro_js::Engine) {

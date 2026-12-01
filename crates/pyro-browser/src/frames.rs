@@ -2261,7 +2261,7 @@ impl FrameHost {
         // relations: what it reaches through `parent`, `top` or `frames` would be reached as the document the
         // frame shows now, which can be of another origin.
         let name = self.world_of(source, s.realm().id())?;
-        if self.same_origin(source, target) {
+        if self.same_origin_domain(source, target) {
             let realm = self.realm(target, name.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
@@ -2345,7 +2345,7 @@ impl FrameHost {
             .filter(|k| k.page == opener.page && opener.frame(*k).is_some())
             .unwrap_or_else(|| FrameKey::from(opener.page));
         let (Some(mine_frame), Some(theirs)) = (self.frame(mine), opener.frame(target)) else { return Ok(s.null()) };
-        let same_origin = frames_same_origin(&mine_frame, &theirs);
+        let same_origin = frames_same_origin_domain(&mine_frame, &theirs);
         let world = self.world_of(mine, s.realm().id())?;
         if same_origin {
             let realm = opener.realm(target, world.as_deref())?;
@@ -2400,7 +2400,7 @@ impl FrameHost {
         key: FrameKey,
     ) -> pyro_js::JsResult<pyro_js::Value<'s>> {
         let parent = self.parent_key(key);
-        if parent == key || !self.same_origin(key, parent) {
+        if parent == key || !self.same_origin_domain(key, parent) {
             return Ok(s.null());
         }
         let frame = self.frame(key).ok_or(JsError::ContextDestroyed)?;
@@ -2466,7 +2466,7 @@ impl FrameHost {
         };
         // The accessor's realm must be one of its frame's present realms, and a world's script has its own window.
         let world = accessor.0.world_of(accessor.1, s.realm().id())?;
-        if frames_same_origin(&theirs, &mine) {
+        if frames_same_origin_domain(&theirs, &mine) {
             let realm = self.realm(target, world.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
