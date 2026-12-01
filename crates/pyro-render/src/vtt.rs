@@ -275,12 +275,11 @@ pub(crate) fn build_overlay(
     let html = format!(
         "<!DOCTYPE html><html><head><style>\
         {font_faces}\
-        html,body{{margin:0;padding:0;width:{video_width}px;height:{video_height}px;background:transparent;position:relative;}}\
+        html,body{{margin:0;padding:0;width:{video_width}px;height:{video_height}px;background:transparent;position:relative;overflow:hidden;}}\
         .vtt-cue-box{{position:absolute;unicode-bidi:plaintext;overflow-wrap:break-word;text-wrap:balance;font-family:sans-serif;font-size:{font_size_px:.4}px;white-space:pre-line;}}\
         .vtt-cue{{color:rgba(255,255,255,1);background-color:rgba(0,0,0,0.8);white-space:pre-line;}}\
-        .vtt-region{{position:absolute;writing-mode:horizontal-tb;background:rgba(0,0,0,0.8);overflow-wrap:break-word;font-family:sans-serif;font-size:{font_size_px:.4}px;color:rgba(255,255,255,1);overflow:hidden;min-height:0;display:inline-flex;flex-flow:column;justify-content:flex-end;}}\
+        .vtt-region{{position:absolute;writing-mode:horizontal-tb;overflow-wrap:break-word;font-family:sans-serif;font-size:{font_size_px:.4}px;color:rgba(255,255,255,1);overflow:hidden;min-height:0;display:inline-flex;flex-flow:column;justify-content:flex-end;}}\
         .vtt-region-child{{position:relative;unicode-bidi:plaintext;width:auto;text-align:center;}}\
-        :where(.vtt-region .vtt-cue){{background:transparent;}}\
         b{{font-weight:bold;}}i{{font-style:italic;}}u{{text-decoration:underline;}}\
         ruby{{display:ruby;}}rt{{display:ruby-text;font-size:50%;}}\
         {author_cue_css}\
@@ -658,7 +657,12 @@ fn rewrite_block(css: &str, embedded: bool, out: &mut String) {
             }
         }
         if !func_cue_selectors.is_empty() {
-            let (cue_decls, _) = filter_vtt_declarations(decls, true);
+            let (cue_decls, box_decls) = filter_vtt_declarations(decls, true);
+            if !box_decls.is_empty() {
+                out.push_str(".vtt-cue-box { ");
+                out.push_str(&box_decls);
+                out.push_str(" }\n");
+            }
             if !cue_decls.is_empty() {
                 out.push_str(&func_cue_selectors.join(", "));
                 out.push_str(" { ");
@@ -800,22 +804,30 @@ fn filter_vtt_declarations(decls: &str, is_cue_function: bool) -> (String, Strin
         cue_out.push_str(val);
         cue_out.push(';');
 
-        if matches!(
-            prop.as_str(),
-            "font"
-                | "font-family"
-                | "font-size"
-                | "font-style"
-                | "font-weight"
-                | "font-variant"
-                | "font-stretch"
-                | "line-height"
-                | "white-space"
-        ) {
+        if !is_cue_function
+            && matches!(
+                prop.as_str(),
+                "font"
+                    | "font-family"
+                    | "font-size"
+                    | "font-style"
+                    | "font-weight"
+                    | "font-variant"
+                    | "font-stretch"
+                    | "line-height"
+                    | "white-space"
+            )
+        {
             box_out.push_str(&prop);
             box_out.push(':');
             box_out.push_str(val);
             box_out.push(';');
+        }
+        if prop == "white-space" {
+            let ws_val = val.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            if matches!(ws_val.as_str(), "pre" | "nowrap") {
+                box_out.push_str("overflow:hidden;");
+            }
         }
     }
     (cue_out, box_out)

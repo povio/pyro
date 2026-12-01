@@ -181,6 +181,17 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         .value(),
     )?;
     methods.set_atom(
+        "pin",
+        s.function("pinTrackNode", |s, _, a| {
+            let val = a.get(0);
+            if let (Some(n), Some(obj)) = (s.unwrap::<Node>(val), val.as_object()) {
+                n.page().pin_node_wrapper(s, n.id.index(), obj);
+            }
+            Ok(s.undefined())
+        })?
+        .value(),
+    )?;
+    methods.set_atom(
         "fire",
         s.function("fireTrackEvent", |s, _, a| {
             let t = s.unwrap::<crate::target::EventTarget>(a.get(0)).ok_or(JsError::ContextDestroyed)?;

@@ -180,6 +180,7 @@
       if (!track) {
         track=new TextTrack(token,{element:el,media:null,mode:'disabled',src:native.sourceURL(el)});
         elementTracks.set(el,track);
+        native.pin(el);
       }
       return track;
     }
@@ -233,6 +234,7 @@
       if (!list) {
         const l={media, items:[], script:[], lastTime:mediaTime.call(media)};
         list=new TextTrackList(token,l); mediaLists.set(media,list);
+        native.pin(media);
       }
       const l=lists.get(list);
       const elements=native.children(media).map(elementTrack);
