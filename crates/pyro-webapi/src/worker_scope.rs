@@ -326,7 +326,7 @@ impl WorkerStart {
             policy: Default::default(),
             usb: page.context_services().usb.for_worker_of(page),
             module,
-            credentials: Credentials::SameOrigin,
+            credentials: if module { Credentials::Omit } else { Credentials::SameOrigin },
             referrer: None,
             nested: None,
             early: Vec::new(),
@@ -723,9 +723,10 @@ fn run(mut start: WorkerStart, ready: mpsc::SyncSender<LoopHandle<WorkerLoop>>) 
         return;
     }
     let (id, shared, poster, module) = (start.id, start.shared.clone(), start.poster.clone(), start.module);
-    // A module shared worker's graph is fetched and linked before it runs:
-    // a failure there is a failure to load, not an exception of the worker.
-    let phased = module && start.shared_worker;
+    // A module dedicated or shared worker's graph is fetched and linked before it runs:
+    // a failure there is a failure to load, not an exception of the worker, and static
+    // imports are cleanly distinguished from dynamic `import()`.
+    let phased = module && start.service.is_none() && pyro_js::Scope::has_module_phases();
     let classic_script = !module && start.service.is_none();
     let service = start.service.as_ref().map(|s| s.version);
     // A service worker's version learns whether its script ran.
@@ -904,6 +905,7 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
         if !service.csp_enforce.is_empty() || !service.csp_report_only.is_empty() {
             let _ = page.dom.borrow_mut().set_trusted_types_policies(page.document(), &service.csp_enforce, &service.csp_report_only);
         }
+        page.set_referrer_policy_header(service.referrer_policy);
     }
     // The same for the owner's `Connection-Allowlist`; a fetched script's own is its response's
     // (`fetch_script`; a service worker's, which its registration fetched, comes in `inherited_allowlist`).
@@ -1000,6 +1002,8 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
         performance: Cell::new(None),
         // The URL its nested workers' requests are sent with as their referrer.
         response_url: RefCell::new(response_url),
+        script_resource_map: RefCell::new(HashMap::new()),
+        sw_installed: Cell::new(false),
     };
     if start.service.is_some() {
         realm.set_global_data::<ServiceWorkerGlobalScope>(scope)?;
@@ -1652,7 +1656,8 @@ fn fetch_script(
         let url = request.url.clone();
         crate::resource_timing::timed_sink(page, crate::resource_timing::Initiator::Other, &url, false, sink)
     };
-    let id = net.fetch(request, sink);
+    let id = net.next_request_id();
+    crate::service_worker::route(page, net, id, request, sink);
     let mut body: Vec<u8> = Vec::new();
     let mut mime = String::new();
     // The response's URL after redirects (a script that ends cross-origin is "muted").
@@ -1754,6 +1759,16 @@ pub struct ScopeData {
     /// or `blob:` script): the referrer source of the worker's nested
     /// workers' script requests.
     response_url: RefCell<Option<pyro_net::Url>>,
+    /// Service Worker script resource map for `importScripts`: URL -> (source text, muted errors).
+    script_resource_map: RefCell<HashMap<String, (String, bool)>>,
+    /// Service Worker "installed" flag: once true, `importScripts` rejects uncached URLs with NetworkError.
+    sw_installed: Cell<bool>,
+}
+
+pub(crate) fn mark_sw_installed(s: &Scope<'_>) {
+    if let Some(g) = s.global_data::<WorkerGlobalScope>() {
+        g.sw_installed.set(true);
+    }
 }
 
 fn set_timer<'s>(s: &Scope<'s>, g: &ScopeData, a: Args<'s>, repeat: bool) -> JsResult<Value<'s>> {
@@ -1950,9 +1965,22 @@ impl JsClass for WorkerGlobalScope {
             let page = &g.target.page;
             let net = page.net.borrow().clone().ok_or(JsError::ContextDestroyed)?;
             let origin = s.realm().origin();
+            let sw = s.global_data::<ServiceWorkerGlobalScope>().is_some();
             let mut scripts = Vec::with_capacity(urls.len());
             for url in urls {
                 let name = url.to_string();
+                if sw {
+                    if let Some((text, muted)) = g.script_resource_map.borrow().get(&name).cloned() {
+                        scripts.push((text, name, muted));
+                        continue;
+                    }
+                    if g.sw_installed.get() {
+                        return Err(JsError::dom(
+                            "NetworkError",
+                            format!("Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '{name}' was not imported during installation."),
+                        ));
+                    }
+                }
                 // CSP: the worker's own policies, `script-src-elem` (violations at the global).
                 let request = pyro_net::csp::CspRequest::new(url.clone(), pyro_net::csp::RequestDest::Script);
                 let guard = crate::csp::check_request(page, request, None).map_err(|_| {
@@ -1991,7 +2019,6 @@ impl JsClass for WorkerGlobalScope {
                 let mut muted = false;
                 if let Some((mime, final_url)) = &response {
                     // A service worker's imports must have a JavaScript MIME type, an absent one fails too.
-                    let sw = s.global_data::<ServiceWorkerGlobalScope>().is_some();
                     if (!mime.is_empty() || sw) && !pyro_net::is_javascript_mime(mime) {
                         return Err(JsError::dom(
                             "NetworkError",
@@ -2003,7 +2030,11 @@ impl JsClass for WorkerGlobalScope {
                     // CORS-same-origin, its errors are the script's own; WPT importScripts/004, 006.)
                     muted = matches!(final_url.scheme(), "http" | "https") && !pyro_net::cors::same_origin(final_url, &g.url);
                 }
-                scripts.push((script_text(&bytes), name, muted));
+                let text = script_text(&bytes);
+                if sw {
+                    g.script_resource_map.borrow_mut().insert(name.clone(), (text.clone(), muted));
+                }
+                scripts.push((text, name, muted));
             }
             for (text, name, muted) in scripts {
                 match s.eval(&text, Some(&name), 1) {
@@ -2032,6 +2063,11 @@ impl JsClass for WorkerGlobalScope {
             "EventSource",
             |s, g| crate::event_source::global(s, &g.target.page, "EventSource"),
             |s, g, value| crate::event_source::replace(s, &g.target.page, "EventSource", value),
+        );
+        def.accessor(
+            "NavigatorUAData",
+            |s, g| crate::navigator_extras::global(s, &g.target.page, "NavigatorUAData"),
+            |s, g, value| crate::lazy_module::replace(s, &g.target.page, "NavigatorUAData", value),
         );
     }
 }
@@ -2203,6 +2239,7 @@ impl JsClass for WorkerNavigator {
         def.getter("connection", |s, _ua| crate::network_information::connection(s, &crate::target::page_of(s)?));
         // [SecureContext]: removed from the prototype of a non-secure worker (`install_worker_realm`).
         def.getter("deviceMemory", |s, _ua| Ok(s.number(crate::network_information::device_memory())));
+        def.getter("userAgentData", |s, _ua| crate::navigator_extras::member(s, &crate::target::page_of(s)?, "userAgentData"));
     }
 }
 
@@ -2411,6 +2448,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
             proto.delete("usb")?;
             proto.delete("storageBuckets")?;
             proto.delete("deviceMemory")?;
+            proto.delete("userAgentData")?;
         }
     }
     if !page.is_cross_origin_isolated() {
@@ -2419,6 +2457,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     if secure_worker(s) != Some(true) {
         s.global().delete("StorageBucketManager")?;
         s.global().delete("StorageBucket")?;
+        s.global().delete("NavigatorUAData")?;
         // `[SecureContext]` Web Crypto: an insecure worker has no `crypto.subtle`, `SubtleCrypto` or `CryptoKey`.
         crate::secure_context::hide_subtle_crypto(s)?;
     }

@@ -472,7 +472,7 @@ pub(crate) struct Registration {
     partition: Option<String>,
     site: SiteContext,
     cookies: Arc<crate::cookie_store::subscriptions::Subscriptions>,
-    update_via_cache: String,
+    update_via_cache: RefCell<String>,
     module: Cell<bool>,
     installing: RefCell<Option<Rc<Version>>>,
     waiting: RefCell<Option<Rc<Version>>>,
@@ -484,7 +484,7 @@ pub(crate) struct Registration {
     /// An update (script fetch, evaluation, install) is under way.
     updating: Cell<bool>,
     /// Register jobs waiting for it, oldest first.
-    jobs: RefCell<VecDeque<(Weak<PageDom>, pyro_net::Url, Settle)>>,
+    jobs: RefCell<VecDeque<(Weak<PageDom>, pyro_net::Url, bool, String, Settle)>>,
     /// The version whose script runs for the first time (before `installing`).
     evaluating: RefCell<Option<Rc<Version>>>,
     /// Navigation preload (`NavigationPreloadManager`): whether a navigation the active worker
@@ -505,6 +505,7 @@ const WORKER_UPDATE_COOLDOWN: std::time::Duration = std::time::Duration::from_se
 pub(crate) struct Version {
     id: u64,
     script_url: String,
+    module: bool,
     script: Bytes,
     state: Cell<State>,
     registration: Weak<Registration>,
@@ -626,7 +627,7 @@ impl Registration {
             self.id,
             self.seq.get(),
             quote(&self.scope),
-            quote(&self.update_via_cache),
+            quote(&self.update_via_cache.borrow()),
             slot(&self.installing),
             slot(&self.waiting),
             slot(&self.active),
@@ -905,7 +906,14 @@ pub(crate) fn route(page: &PageDom, net: &NetClient, id: RequestId, request: Req
     let link = page.context_services().service_workers.remote.borrow().clone();
     if let Some(link) = link {
         let version = link.version.load(Ordering::Acquire);
-        if version != 0 && !request.skip_interception && matches!(request.url.scheme(), "http" | "https") && !is_embedded_content(&request) {
+        let same_origin_blocked = request.mode == RequestMode::SameOrigin
+            && request.origin.as_deref() != Some(request.url.origin().ascii_serialization().as_str());
+        if version != 0
+            && !same_origin_blocked
+            && !request.skip_interception
+            && matches!(request.url.scheme(), "http" | "https")
+            && !is_embedded_content(&request)
+        {
             let (client_id, net) = (link.client_id.clone(), net.clone());
             (link.poster)(Box::new(move || remote_route(version, client_id, net, id, request, sink)));
             return;
@@ -1104,6 +1112,8 @@ pub fn subresource_route(document: &PageDom, request: &Request) -> Option<LoadRo
         || is_embedded_content(request)
         || document.bypass_service_worker()
         || !matches!(request.url.scheme(), "http" | "https")
+        || (request.mode == RequestMode::SameOrigin
+            && request.origin.as_deref() != Some(request.url.origin().ascii_serialization().as_str()))
     {
         return None;
     }
@@ -1454,16 +1464,17 @@ fn lifecycle_done(version: &Rc<Version>, kind: Lifecycle, ok: bool) {
             }
             registration.installing.take();
             if !ok {
-                version.redundant();
                 registration.notify();
+                version.redundant();
                 end_update(&registration);
                 return;
             }
-            if let Some(old) = registration.waiting.replace(Some(version.clone())) {
-                old.redundant();
-            }
+            let old = registration.waiting.replace(Some(version.clone()));
             version.set_state(State::Installed);
             registration.notify();
+            if let Some(old) = old {
+                old.redundant();
+            }
             try_activate(&registration);
             end_update(&registration);
         }
@@ -1525,12 +1536,19 @@ fn try_activate(registration: &Rc<Registration>) {
 fn end_update(registration: &Rc<Registration>) {
     registration.updating.set(false);
     loop {
-        let Some((page, url, settle)) = registration.jobs.borrow_mut().pop_front() else { break };
+        let Some((page, url, module, update_via_cache, settle)) = registration.jobs.borrow_mut().pop_front() else { break };
         let Some(page) = page.upgrade().filter(|p| !p.is_disposed()) else { continue };
-        if registration.newest().is_some_and(|v| v.script_url == url.as_str()) {
+        let same = registration.newest().is_some_and(|v| v.script_url == url.as_str() && v.module == module)
+            && *registration.update_via_cache.borrow() == update_via_cache;
+        if same {
             settle.registration(registration);
             continue;
         }
+        if *registration.update_via_cache.borrow() != update_via_cache {
+            *registration.update_via_cache.borrow_mut() = update_via_cache;
+            registration.bump();
+        }
+        registration.module.set(module);
         update(&page, registration, url, settle);
         if registration.updating.get() {
             return;
@@ -1775,8 +1793,8 @@ fn register(
         .find(|r| r.scope == scope && r.shares_storage(&client) && !r.uninstalling.get()).cloned();
     let registration = match existing {
         Some(registration) => {
-            let same = registration.newest().is_some_and(|v| v.script_url == script_url.as_str())
-                && registration.update_via_cache == update_via_cache;
+            let same = registration.newest().is_some_and(|v| v.script_url == script_url.as_str() && v.module == module)
+                && *registration.update_via_cache.borrow() == update_via_cache;
             if registration.updating.get() {
                 // Jobs on one registration run one after another.
                 if registration.jobs.borrow().len() >= MAX_QUEUED_JOBS {
@@ -1785,12 +1803,16 @@ fn register(
                         format!("{prefix}: Too many pending registrations."),
                     ));
                 }
-                registration.jobs.borrow_mut().push_back((Rc::downgrade(page), script_url, settle));
+                registration.jobs.borrow_mut().push_back((Rc::downgrade(page), script_url, module, update_via_cache, settle));
                 return Ok(());
             }
             if same {
                 settle.registration(&registration);
                 return Ok(());
+            }
+            if *registration.update_via_cache.borrow() != update_via_cache {
+                *registration.update_via_cache.borrow_mut() = update_via_cache;
+                registration.bump();
             }
             registration
         }
@@ -1807,7 +1829,7 @@ fn register(
                 cookies: crate::cookie_store::subscriptions::Subscriptions::new(
                     scope_url.clone(), client.partition.clone(), client.site, page.net.borrow().as_ref().map(|net| net.cookies()),
                 ),
-                update_via_cache,
+                update_via_cache: RefCell::new(update_via_cache),
                 module: Cell::new(module),
                 installing: RefCell::new(None),
                 waiting: RefCell::new(None),
@@ -1848,7 +1870,11 @@ fn update(page: &Rc<PageDom>, registration: &Rc<Registration>, script_url: pyro_
     registration.updating.set(true);
     let mut request = Request::get(script_url.clone(), Destination::ServiceWorker);
     request.mode = RequestMode::SameOrigin;
-    request.credentials = pyro_net::Credentials::SameOrigin;
+    request.credentials = if registration.module.get() {
+        pyro_net::Credentials::Omit
+    } else {
+        pyro_net::Credentials::SameOrigin
+    };
     request.origin = Some(registration.origin.clone());
     request.referrer = page.document_url_parsed();
     request.referrer_policy = page.referrer_policy();
@@ -1859,7 +1885,7 @@ fn update(page: &Rc<PageDom>, registration: &Rc<Registration>, script_url: pyro_
     // A redirect would take the body from a URL the max scope was not computed for.
     request.redirect = pyro_net::RedirectMode::Error;
     request.cache =
-        if registration.update_via_cache == "all" { pyro_net::CacheMode::Default } else { pyro_net::CacheMode::NoCache };
+        if *registration.update_via_cache.borrow() == "all" { pyro_net::CacheMode::Default } else { pyro_net::CacheMode::NoCache };
     request.headers.insert("service-worker", pyro_net::http::HeaderValue::from_static("script"));
     page.apply_request_defaults(&mut request);
     // The script is fetched by the browser, not a document: no UA client hints go with it (an empty
@@ -2014,7 +2040,7 @@ fn fetched_script(
         // Fetch with the redirect mode "error": no service worker script comes from a redirect.
         Err(error) if error == "redirected" => {
             return fail(reply_error(
-                "SecurityError",
+                "TypeError",
                 &format!("{prefix}: The script resource is behind a redirect, which is disallowed."),
             ))
         }
@@ -2067,7 +2093,10 @@ fn fetched_script(
         ));
     }
     if let Some(newest) = registration.newest() {
-        if newest.script_url == script_url.as_str() && newest.script == body {
+        if newest.script_url == script_url.as_str()
+            && newest.module == registration.module.get()
+            && newest.script == body
+        {
             settle.registration(registration);
             end_update(registration);
             return;
@@ -2091,7 +2120,10 @@ fn fetched_script(
     // ... and so is its CSP list (CSP3 §4.2.2): `eval`, `importScripts`, `fetch` and WebAssembly in the
     // worker follow it, and a service worker inherits nothing from the page that registered it.
     let csp = crate::csp::response_policies(&head.headers);
-    start_version(page, registration, script_url, body, allowlist, embedder, csp, settle);
+    let referrer_policy = pyro_net::ReferrerPolicy::from_header(
+        head.headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
+    );
+    start_version(page, registration, script_url, body, allowlist, embedder, csp, referrer_policy, settle);
 }
 
 fn start_version(
@@ -2102,6 +2134,7 @@ fn start_version(
     allowlist: Option<Arc<pyro_net::connection_allowlist::ConnectionPolicy>>,
     embedder: (pyro_net::EmbedderPolicy, pyro_net::EmbedderReporting),
     csp: (String, String),
+    referrer_policy: Option<pyro_net::ReferrerPolicy>,
     settle: Settle,
 ) {
     if VERSIONS.with(|v| v.borrow().len()) >= MAX_VERSIONS {
@@ -2121,9 +2154,10 @@ fn start_version(
         cookies: registration.cookies.clone(),
         scope: registration.scope.clone(),
         script_url: script_url.to_string(),
-        update_via_cache: registration.update_via_cache.clone(),
+        update_via_cache: registration.update_via_cache.borrow().clone(),
         csp_enforce: csp.0,
         csp_report_only: csp.1,
+        referrer_policy,
         registration_state: registration.json(false),
     };
     let start = WorkerStart::for_service(
@@ -2152,6 +2186,7 @@ fn start_version(
     let version = Rc::new(Version {
         id,
         script_url: script_url.to_string(),
+        module: registration.module.get(),
         script,
         state: Cell::new(State::Parsed),
         registration: Rc::downgrade(registration),
@@ -2279,6 +2314,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
     })?;
     native.set_atom("cookieManager", f.value())?;
     native.set_atom("registrationCookies", crate::streams::shared_slot(s, page, "ServiceWorkerRegistration.cookies")?)?;
+    native.set_atom("containers", crate::streams::shared_slot(s, page, "ServiceWorkerContainer.methods")?)?;
     let f = s.function("register", |s, _, a| {
         let page = crate::target::page_of(s)?;
         let id = a.get(0).to_number()? as u64;
@@ -2375,7 +2411,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         let registration = same_origin_registration(&page, a.get(1).to_number()? as u64);
         let Some(registration) = registration.filter(|r| !r.uninstalling.get()) else {
             settle.done(reply_error(
-                "InvalidStateError",
+                "TypeError",
                 "Failed to update a ServiceWorker: The registration is not active.",
             ));
             return Ok(s.undefined());
@@ -2412,12 +2448,12 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
     // posts nothing.
     let f = s.function("detached", |s, _, _| {
         let page = crate::target::page_of(s)?;
-        Ok(s.boolean(page.is_detached() || page.is_disposed()))
+        Ok(s.boolean(!page.is_fully_active()))
     })?;
     native.set_atom("detached", f.value())?;
     let f = s.function("postMessage", |s, _, a| {
         let page = crate::target::page_of(s)?;
-        if page.is_detached() || page.is_disposed() {
+        if !page.is_fully_active() {
             return Err(JsError::dom(
                 "InvalidStateError",
                 "Failed to execute 'postMessage' on 'ServiceWorker': Cannot post a message from a detached context.",

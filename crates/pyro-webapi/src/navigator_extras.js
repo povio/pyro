@@ -897,6 +897,7 @@
     GeolocationCoordinates,
     GeolocationPositionError,
     userAgentData: new NavigatorUAData(token),
+    NavigatorUAData,
     permissions: new Permissions(token),
     clipboard: new Clipboard(token),
     get keyboard() {

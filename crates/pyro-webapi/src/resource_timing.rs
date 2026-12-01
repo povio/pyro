@@ -292,7 +292,7 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     // A service worker's fetch handling: `workerStart` lies between `startTime` and `fetchStart`
     // (and `redirectStart`), and is exposed whatever the Timing-Allow-Origin check says.
     if let Some(worker) = t.worker_start {
-        e.worker_start = ms(worker).max(start);
+        e.worker_start = ms(worker).max(start).max(0.1);
         e.fetch_start = e.worker_start;
     }
     if t.redirect_count > 0 {
@@ -308,7 +308,7 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
         e.fetch_start = after(e.fetch_start.max(e.critical_ch_restart + 0.1), t.fetch_start);
     }
     e.response_status = if r.opaque { 0 } else { r.status };
-    e.content_type = r.mime.clone();
+    e.content_type = if r.opaque { String::new() } else { r.mime.clone() };
     e.content_encoding = r.content_encoding;
     if t.timing_allow_failed {
         // Opaque timing (Resource Timing "mark resource timing" / Fetch "create an opaque timing info"): the page
