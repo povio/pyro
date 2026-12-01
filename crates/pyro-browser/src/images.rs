@@ -350,7 +350,7 @@ fn svg_reported_size(body: &[u8], density: f64) -> Option<((f64, f64), bool)> {
     }, intrinsic))
 }
 
-fn svg_size(body: &[u8]) -> Option<(f64, f64)> {
+pub(crate) fn svg_size(body: &[u8]) -> Option<(f64, f64)> {
     let text = std::str::from_utf8(body.get(..body.len().min(4096))?).ok()?;
     let start = text.find("<svg")?;
     let tag = &text[start..start + text[start..].find('>')?];

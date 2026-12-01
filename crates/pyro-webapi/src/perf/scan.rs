@@ -500,7 +500,11 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                 // `content: url()`): a contentful image of its own, whatever its background.
                 let content = layout.computed_style_value(&dom, el, "content");
                 // A background image painted into a tile of no area paints nothing (`background-size: 0 0`).
-                let background = if zero_sized_tiles(&layout.computed_style_value(&dom, el, "background-size")) { None } else { first_url(&value) };
+                let backgrounds = if zero_sized_tiles(&layout.computed_style_value(&dom, el, "background-size")) {
+                    Vec::new()
+                } else {
+                    all_urls(&value)
+                };
                 // `border-image-source` and `mask-image` paint images too (a border image of width 0
                 // paints nothing).
                 let border = layout.computed_style_value(&dom, el, "border-image-source");
@@ -513,13 +517,17 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                     None
                 };
                 let mask = first_url(&layout.computed_style_value(&dom, el, "mask-image"));
-                for (url, kind) in [
-                    (background, Kind::BackgroundImage),
-                    (first_url(&content), Kind::Image),
-                    (border, Kind::BackgroundImage),
-                    (mask, Kind::BackgroundImage),
-                ] {
-                    let Some(url) = url else { continue };
+                let mut styled_urls: Vec<(String, Kind)> = backgrounds.into_iter().map(|u| (u, Kind::BackgroundImage)).collect();
+                if let Some(u) = first_url(&content) {
+                    styled_urls.push((u, Kind::Image));
+                }
+                if let Some(u) = border {
+                    styled_urls.push((u, Kind::BackgroundImage));
+                }
+                if let Some(u) = mask {
+                    styled_urls.push((u, Kind::BackgroundImage));
+                }
+                for (url, kind) in styled_urls {
                     if !visible_el(el) {
                         continue;
                     }
@@ -827,6 +835,32 @@ fn paints_canvas(dom: &Dom, layout: &pyro_dom::layout::Layout, el: NodeId) -> bo
         Some(root) => layout.computed_style_value(dom, root, "background-image").trim() == "none",
         None => true,
     }
+}
+
+/// All `url(...)` values of a computed `background-image` (gradients have none).
+pub(super) fn all_urls(value: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut rest = value;
+    while let Some(pos) = rest.find("url(") {
+        let after = rest[pos + 4..].trim_start();
+        let (quote, inner) = match after.chars().next() {
+            Some(q @ ('"' | '\'')) => (Some(q), &after[1..]),
+            Some(_) => (None, after),
+            None => break,
+        };
+        let Some(end) = (match quote {
+            Some(q) => inner.find(q),
+            None => inner.find(')'),
+        }) else {
+            break;
+        };
+        let u = inner[..end].trim();
+        if !u.is_empty() {
+            urls.push(u.to_owned());
+        }
+        rest = &inner[end + 1..];
+    }
+    urls
 }
 
 /// The first `url(...)` of a computed `background-image` (gradients have none).

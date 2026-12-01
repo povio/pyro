@@ -584,13 +584,32 @@
   // ---- Lightweight WebGL1 / WebGL2 Context ----------------------------------------------------
   const glContexts = new WeakMapC();
   const glFramebuffers = new WeakMapC();
-  class WebGLFramebuffer { constructor(t, info = {}) { if (t !== token) throw illegal('WebGLFramebuffer'); glFramebuffers.set(this, info); } }
-  class WebGLTexture { constructor(t, info = {}) { if (t !== token) throw illegal('WebGLTexture'); this._info = info; } }
+  class WebGLFramebuffer {
+    constructor(t, info = {}) {
+      if (t !== token) throw illegal('WebGLFramebuffer');
+      glFramebuffers.set(this, O.assign({ attachments: new MapC() }, info));
+    }
+  }
+  class WebGLTexture {
+    constructor(t, info = {}) {
+      if (t !== token) throw illegal('WebGLTexture');
+      this._info = O.assign({ levels: new MapC(), rgba: null, width: 0, height: 0 }, info);
+    }
+  }
   class WebGLRenderbuffer { constructor(t) { if (t !== token) throw illegal('WebGLRenderbuffer'); } }
   class WebGLBuffer { constructor(t) { if (t !== token) throw illegal('WebGLBuffer'); } }
-  class WebGLShader { constructor(t, type) { if (t !== token) throw illegal('WebGLShader'); this._type = type; } }
-  class WebGLProgram { constructor(t) { if (t !== token) throw illegal('WebGLProgram'); } }
-  class WebGLUniformLocation { constructor(t) { if (t !== token) throw illegal('WebGLUniformLocation'); } }
+  class WebGLShader { constructor(t, type) { if (t !== token) throw illegal('WebGLShader'); this._type = type; this._source = ''; } }
+  class WebGLProgram {
+    constructor(t) {
+      if (t !== token) throw illegal('WebGLProgram');
+      this._shaders = new SetC();
+      this._activeUniforms = [];
+      this._uniformLocs = new MapC();
+      this._uniformValues = new MapC();
+      this._linked = false;
+    }
+  }
+  class WebGLUniformLocation { constructor(t, name = '') { if (t !== token) throw illegal('WebGLUniformLocation'); this._name = name; } }
   class WebGLActiveInfo { constructor(t, name, size, type) { if (t !== token) throw illegal('WebGLActiveInfo'); this.name = name; this.size = size; this.type = type; } }
   for (const [c, n] of [
     [WebGLFramebuffer, 'WebGLFramebuffer'], [WebGLTexture, 'WebGLTexture'], [WebGLRenderbuffer, 'WebGLRenderbuffer'],
@@ -603,23 +622,86 @@
     INVALID_FRAMEBUFFER_OPERATION: 0x0506, CONTEXT_LOST_WEBGL: 0x9242,
     DEPTH_BUFFER_BIT: 0x0100, STENCIL_BUFFER_BIT: 0x0400, COLOR_BUFFER_BIT: 0x4000,
     POINTS: 0x0000, LINES: 0x0001, TRIANGLES: 0x0004, TRIANGLE_STRIP: 0x0005, TRIANGLE_FAN: 0x0006,
-    ZERO: 0, ONE: 1, KEEP: 0x1E00, REPLACE: 0x1E01,
-    FRONT: 0x0404, BACK: 0x0405, CULL_FACE: 0x0B44, DEPTH_TEST: 0x0B71, BLEND: 0x0BE2, SCISSOR_TEST: 0x0C11,
+    ZERO: 0, ONE: 1, KEEP: 0x1E00, REPLACE: 0x1E01, INCR: 0x1E02, DECR: 0x1E03, INVERT: 0x150A, INCR_WRAP: 0x8507, DECR_WRAP: 0x8508,
+    NEVER: 0x0200, LESS: 0x0201, EQUAL: 0x0202, LEQUAL: 0x0203, GREATER: 0x0204, NOTEQUAL: 0x0205, GEQUAL: 0x0206, ALWAYS: 0x0207,
+    FRONT: 0x0404, BACK: 0x0405, FRONT_AND_BACK: 0x0408,
+    CULL_FACE: 0x0B44, DEPTH_TEST: 0x0B71, STENCIL_TEST: 0x0B90, BLEND: 0x0BE2, SCISSOR_TEST: 0x0C11,
+    STENCIL_VALUE_MASK: 0x0B93, STENCIL_WRITEMASK: 0x0B98, STENCIL_BACK_VALUE_MASK: 0x8CA4, STENCIL_BACK_WRITEMASK: 0x8CA5,
+    RED_BITS: 0x0D52, GREEN_BITS: 0x0D53, BLUE_BITS: 0x0D54, ALPHA_BITS: 0x0D55, DEPTH_BITS: 0x0D56, STENCIL_BITS: 0x0D57,
     ARRAY_BUFFER: 0x8892, ELEMENT_ARRAY_BUFFER: 0x8893, STATIC_DRAW: 0x88E4, DYNAMIC_DRAW: 0x88E8,
     FRAGMENT_SHADER: 0x8B30, VERTEX_SHADER: 0x8B31, COMPILE_STATUS: 0x8B81, LINK_STATUS: 0x8B82,
+    ACTIVE_UNIFORMS: 0x8B86, ACTIVE_ATTRIBUTES: 0x8B89,
     BYTE: 0x1400, UNSIGNED_BYTE: 0x1401, SHORT: 0x1402, UNSIGNED_SHORT: 0x1403, INT: 0x1404, UNSIGNED_INT: 0x1405, FLOAT: 0x1406,
+    FLOAT_VEC2: 0x8B50, FLOAT_VEC3: 0x8B51, FLOAT_VEC4: 0x8B52, INT_VEC2: 0x8B53, INT_VEC3: 0x8B54, INT_VEC4: 0x8B55,
+    BOOL: 0x8B56, FLOAT_MAT2: 0x8B5A, FLOAT_MAT3: 0x8B5B, FLOAT_MAT4: 0x8B5C, SAMPLER_2D: 0x8B5E, SAMPLER_CUBE: 0x8B60,
     ALPHA: 0x1906, RGB: 0x1907, RGBA: 0x1908, LUMINANCE: 0x1909, LUMINANCE_ALPHA: 0x190A,
-    RGBA8: 0x8058, DEPTH_COMPONENT16: 0x81A5, DEPTH_COMPONENT24: 0x81A6, DEPTH24_STENCIL8: 0x88F0,
-    TEXTURE_2D: 0x0DE1, TEXTURE_CUBE_MAP: 0x8513, TEXTURE_2D_ARRAY: 0x8C1A, TEXTURE0: 0x84C0,
+    RGB8: 0x8051, RGBA8: 0x8058, RGBA16F: 0x881A, DEPTH_COMPONENT16: 0x81A5, DEPTH_COMPONENT24: 0x81A6, DEPTH_STENCIL: 0x84F9, DEPTH24_STENCIL8: 0x88F0,
+    TEXTURE_2D: 0x0DE1, TEXTURE_3D: 0x806F, TEXTURE_CUBE_MAP: 0x8513, TEXTURE_2D_ARRAY: 0x8C1A, TEXTURE0: 0x84C0,
+    TEXTURE_BINDING_2D: 0x8069, TEXTURE_BINDING_3D: 0x806A, TEXTURE_BINDING_2D_ARRAY: 0x8C1D,
     TEXTURE_MAG_FILTER: 0x2800, TEXTURE_MIN_FILTER: 0x2801, TEXTURE_WRAP_S: 0x2802, TEXTURE_WRAP_T: 0x2803,
     NEAREST: 0x2600, LINEAR: 0x2601, CLAMP_TO_EDGE: 0x812F, REPEAT: 0x2901,
     FRAMEBUFFER: 0x8D40, READ_FRAMEBUFFER: 0x8CA8, DRAW_FRAMEBUFFER: 0x8CA9, RENDERBUFFER: 0x8D41,
     COLOR_ATTACHMENT0: 0x8CE0, DEPTH_ATTACHMENT: 0x8D00, STENCIL_ATTACHMENT: 0x8D20, DEPTH_STENCIL_ATTACHMENT: 0x821A,
     FRAMEBUFFER_COMPLETE: 0x8CD5, FRAMEBUFFER_UNSUPPORTED: 0x8CDD,
-    FRAMEBUFFER_BINDING: 0x8CA6, RENDERBUFFER_BINDING: 0x8CA7, MAX_TEXTURE_SIZE: 0x0D33, MAX_VIEWPORT_DIMS: 0x0D3A,
+    FRAMEBUFFER_BINDING: 0x8CA6, RENDERBUFFER_BINDING: 0x8CA7,
+    MAX_TEXTURE_SIZE: 0x0D33, MAX_3D_TEXTURE_SIZE: 0x8073, MAX_ARRAY_TEXTURE_LAYERS: 0x88FF, MAX_VIEWPORT_DIMS: 0x0D3A,
     VIEWPORT: 0x0BA2, SCISSOR_BOX: 0x0C10, CURRENT_PROGRAM: 0x8B8D,
-    PACK_ALIGNMENT: 0x0D05, UNPACK_ALIGNMENT: 0x0CF5,
+    PACK_ALIGNMENT: 0x0D05, UNPACK_ALIGNMENT: 0x0CF5, UNPACK_FLIP_Y_WEBGL: 0x9240, UNPACK_PREMULTIPLY_ALPHA_WEBGL: 0x9241,
+    COMPRESSED_TEXTURE_FORMATS: 0x86A3,
+    VERTEX_ATTRIB_ARRAY_ENABLED: 0x8622, VERTEX_ATTRIB_ARRAY_SIZE: 0x8623, VERTEX_ATTRIB_ARRAY_STRIDE: 0x8624,
+    VERTEX_ATTRIB_ARRAY_TYPE: 0x8625, CURRENT_VERTEX_ATTRIB: 0x8626, VERTEX_ATTRIB_ARRAY_NORMALIZED: 0x886A,
     VENDOR: 0x1F00, RENDERER: 0x1F01, VERSION: 0x1F02, SHADING_LANGUAGE_VERSION: 0x8B8C,
+  };
+  const GL2_ONLY_CONSTS = {
+    HALF_FLOAT: 0x140B,
+  };
+  const S3TC_EXT = {
+    COMPRESSED_RGB_S3TC_DXT1_EXT: 0x83F0,
+    COMPRESSED_RGBA_S3TC_DXT1_EXT: 0x83F1,
+    COMPRESSED_RGBA_S3TC_DXT3_EXT: 0x83F2,
+    COMPRESSED_RGBA_S3TC_DXT5_EXT: 0x83F3,
+  };
+  const S3TC_FORMATS = new SetC(O.values(S3TC_EXT));
+  const GLSL_TYPES = {
+    float: GL_CONSTS.FLOAT, vec2: GL_CONSTS.FLOAT_VEC2, vec3: GL_CONSTS.FLOAT_VEC3, vec4: GL_CONSTS.FLOAT_VEC4,
+    int: GL_CONSTS.INT, ivec2: GL_CONSTS.INT_VEC2, ivec3: GL_CONSTS.INT_VEC3, ivec4: GL_CONSTS.INT_VEC4,
+    uint: GL_CONSTS.UNSIGNED_INT, bool: GL_CONSTS.BOOL,
+    mat2: GL_CONSTS.FLOAT_MAT2, mat3: GL_CONSTS.FLOAT_MAT3, mat4: GL_CONSTS.FLOAT_MAT4,
+    sampler2D: GL_CONSTS.SAMPLER_2D, samplerCube: GL_CONSTS.SAMPLER_CUBE,
+  };
+  const isTexImageSource = (v) => {
+    if (!v || typeof v !== 'object') return false;
+    const G = globalThis;
+    if (G.ImageData && v instanceof G.ImageData) return true;
+    if (G.HTMLCanvasElement && v instanceof G.HTMLCanvasElement) return true;
+    if (G.HTMLImageElement && v instanceof G.HTMLImageElement) return true;
+    if (G.HTMLVideoElement && v instanceof G.HTMLVideoElement) return true;
+    if (G.ImageBitmap && v instanceof G.ImageBitmap) return true;
+    if (G.OffscreenCanvas && v instanceof G.OffscreenCanvas) return true;
+    return false;
+  };
+  const boundTexFor = (st, target) => {
+    if (target === GL_CONSTS.TEXTURE_3D) return st.boundTex3D;
+    if (target === GL_CONSTS.TEXTURE_2D_ARRAY) return st.boundTex2DArray;
+    if (target === GL_CONSTS.TEXTURE_CUBE_MAP) return st.boundTexCube;
+    return st.boundTex2D;
+  };
+  const uploadTexSource = (st, tex, src, reqW, reqH) => {
+    if (!tex || !src || !globalThis.HTMLCanvasElement || !(src instanceof globalThis.HTMLCanvasElement)) return;
+    const ctx2d = src.getContext('2d');
+    if (!ctx2d || typeof ctx2d.getImageData !== 'function') return;
+    const w = reqW || src.width || 0;
+    const h = reqH || src.height || 0;
+    if (w <= 0 || h <= 0) return;
+    const img = ctx2d.getImageData(0, 0, w, h);
+    const out = new Uint8Array(w * h * 4);
+    for (let y = 0; y < h; y++) {
+      const srcY = st.unpackFlipY ? (h - 1 - y) : y;
+      out.set(img.data.subarray(srcY * w * 4, (srcY + 1) * w * 4), y * w * 4);
+    }
+    tex._info.width = w;
+    tex._info.height = h;
+    tex._info.rgba = out;
   };
 
   class WebGLRenderingContextBase {
@@ -627,8 +709,13 @@
       if (t !== token) throw illegal(isV2 ? 'WebGL2RenderingContext' : 'WebGLRenderingContext');
       const a = (opts && typeof opts === 'object') ? opts : {};
       glContexts.set(this, {
-        canvas, isV2, lost: false, error: 0, boundFb: null, boundTex: null, boundBuf: null, boundRb: null,
-        program: null,
+        canvas, isV2, lost: false, error: 0, boundFb: null, boundTex: null,
+        boundTex2D: null, boundTex3D: null, boundTex2DArray: null, boundTexCube: null,
+        boundBuf: null, boundRb: null, program: null,
+        stencilWriteMask: 0xffffffff >>> 0, stencilBackWriteMask: 0xffffffff >>> 0,
+        stencilValueMask: 0xffffffff >>> 0, stencilBackValueMask: 0xffffffff >>> 0,
+        unpackAlignment: 4, packAlignment: 4, unpackFlipY: false, unpackPremultiplyAlpha: false,
+        enabledExts: new SetC(), vertexAttribs: new MapC(),
         attrs: {
           alpha: a.alpha === undefined ? true : !!a.alpha,
           antialias: a.antialias === undefined ? true : !!a.antialias,
@@ -664,25 +751,49 @@
       return e;
     }
     getExtension(name) {
+      const st = glContexts.get(this);
       if (name === 'WEBGL_lose_context') {
-        const self = this;
         return {
-          loseContext() { glContexts.get(self).lost = true; },
-          restoreContext() { glContexts.get(self).lost = false; },
+          loseContext() { st.lost = true; },
+          restoreContext() { st.lost = false; },
         };
+      }
+      if (name === 'WEBGL_compressed_texture_s3tc') {
+        st.enabledExts.add(name);
+        return O.assign({}, S3TC_EXT);
       }
       if (name === 'OCULUS_multiview' || name === 'OVR_multiview2') return {};
       return null;
     }
-    getSupportedExtensions() { return ['WEBGL_lose_context', 'OVR_multiview2']; }
+    getSupportedExtensions() { return ['WEBGL_lose_context', 'WEBGL_compressed_texture_s3tc', 'OVR_multiview2']; }
     getParameter(pname) {
       const st = glContexts.get(this);
       if (pname === GL_CONSTS.FRAMEBUFFER_BINDING) return st.boundFb;
       if (pname === GL_CONSTS.RENDERBUFFER_BINDING) return st.boundRb;
+      if (pname === GL_CONSTS.TEXTURE_BINDING_2D) return st.boundTex2D;
+      if (pname === GL_CONSTS.TEXTURE_BINDING_3D) return st.boundTex3D;
+      if (pname === GL_CONSTS.TEXTURE_BINDING_2D_ARRAY) return st.boundTex2DArray;
       if (pname === GL_CONSTS.CURRENT_PROGRAM) return st.program;
       if (pname === GL_CONSTS.MAX_TEXTURE_SIZE) return 4096;
+      if (pname === GL_CONSTS.MAX_3D_TEXTURE_SIZE) return 2048;
+      if (pname === GL_CONSTS.MAX_ARRAY_TEXTURE_LAYERS) return 2048;
       if (pname === GL_CONSTS.MAX_VIEWPORT_DIMS) return new Int32Array([4096, 4096]);
       if (pname === GL_CONSTS.VIEWPORT || pname === GL_CONSTS.SCISSOR_BOX) return new Int32Array([0, 0, this.drawingBufferWidth, this.drawingBufferHeight]);
+      if (pname === GL_CONSTS.RED_BITS || pname === GL_CONSTS.GREEN_BITS || pname === GL_CONSTS.BLUE_BITS) return 8;
+      if (pname === GL_CONSTS.ALPHA_BITS) return st.attrs.alpha ? 8 : 0;
+      if (pname === GL_CONSTS.DEPTH_BITS) return st.attrs.depth ? 24 : 0;
+      if (pname === GL_CONSTS.STENCIL_BITS) return st.attrs.stencil ? 8 : 0;
+      if (pname === GL_CONSTS.STENCIL_WRITEMASK) return st.stencilWriteMask;
+      if (pname === GL_CONSTS.STENCIL_BACK_WRITEMASK) return st.stencilBackWriteMask;
+      if (pname === GL_CONSTS.STENCIL_VALUE_MASK) return st.stencilValueMask;
+      if (pname === GL_CONSTS.STENCIL_BACK_VALUE_MASK) return st.stencilBackValueMask;
+      if (pname === GL_CONSTS.UNPACK_ALIGNMENT) return st.unpackAlignment;
+      if (pname === GL_CONSTS.PACK_ALIGNMENT) return st.packAlignment;
+      if (pname === GL_CONSTS.UNPACK_FLIP_Y_WEBGL) return st.unpackFlipY;
+      if (pname === GL_CONSTS.UNPACK_PREMULTIPLY_ALPHA_WEBGL) return st.unpackPremultiplyAlpha;
+      if (pname === GL_CONSTS.COMPRESSED_TEXTURE_FORMATS) {
+        return st.enabledExts.has('WEBGL_compressed_texture_s3tc') ? new Uint32Array(O.values(S3TC_EXT)) : new Uint32Array(0);
+      }
       if (pname === GL_CONSTS.VENDOR) return 'Pyro';
       if (pname === GL_CONSTS.RENDERER) return 'Pyro WebGL';
       if (pname === GL_CONSTS.VERSION) return st.isV2 ? 'WebGL 2.0' : 'WebGL 1.0';
@@ -706,22 +817,81 @@
       }
       return GL_CONSTS.FRAMEBUFFER_COMPLETE;
     }
-    framebufferTexture2D() {
+    framebufferTexture2D(target, attachment, textarget, texture, level) {
       const st = glContexts.get(this);
-      if (st.boundFb && glFramebuffers.get(st.boundFb)?.opaque) st.error = GL_CONSTS.INVALID_OPERATION;
+      const fi = st.boundFb ? glFramebuffers.get(st.boundFb) : null;
+      if (fi?.opaque) { st.error = GL_CONSTS.INVALID_OPERATION; return; }
+      if (fi) fi.attachments.set(attachment, texture || null);
     }
-    framebufferRenderbuffer() {
+    framebufferRenderbuffer(target, attachment, renderbuffertarget, renderbuffer) {
       const st = glContexts.get(this);
-      if (st.boundFb && glFramebuffers.get(st.boundFb)?.opaque) st.error = GL_CONSTS.INVALID_OPERATION;
+      const fi = st.boundFb ? glFramebuffers.get(st.boundFb) : null;
+      if (fi?.opaque) { st.error = GL_CONSTS.INVALID_OPERATION; return; }
+      if (fi) fi.attachments.set(attachment, renderbuffer || null);
     }
     createTexture() { return new WebGLTexture(token); }
     deleteTexture() {}
-    bindTexture(target, tex) { glContexts.get(this).boundTex = tex || null; }
+    bindTexture(target, tex) {
+      const st = glContexts.get(this);
+      const t = tex || null;
+      st.boundTex = t;
+      if (target === GL_CONSTS.TEXTURE_2D) st.boundTex2D = t;
+      else if (target === GL_CONSTS.TEXTURE_3D) st.boundTex3D = t;
+      else if (target === GL_CONSTS.TEXTURE_2D_ARRAY) st.boundTex2DArray = t;
+      else if (target === GL_CONSTS.TEXTURE_CUBE_MAP) st.boundTexCube = t;
+    }
     activeTexture() {}
     texParameteri() {}
     texParameterf() {}
-    texImage2D() {}
-    texSubImage2D() {}
+    texImage2D(...args) {
+      const st = glContexts.get(this);
+      if (args.length === 6) {
+        const [target, level, _internalformat, _format, type, source] = args;
+        if (!isTexImageSource(source)) throw new TypeErrorC("Failed to execute 'texImage2D': parameter 6 is not of type 'TexImageSource'.");
+        if ((st.isV2 && type === 0x8D61) || (!st.isV2 && type === 0x140B)) { st.error = GL_CONSTS.INVALID_ENUM; return; }
+        const tex = boundTexFor(st, target);
+        if (tex) { tex._info.levels.set(level, { compressed: false }); uploadTexSource(st, tex, source, 0, 0); }
+        return;
+      }
+      if (args.length >= 9) {
+        const [target, level, _internalformat, width, height, _border, _format, type, pixels] = args;
+        if ((st.isV2 && type === 0x8D61) || (!st.isV2 && type === 0x140B)) { st.error = GL_CONSTS.INVALID_ENUM; return; }
+        const tex = boundTexFor(st, target);
+        if (tex) {
+          tex._info.levels.set(level, { width, height, compressed: false });
+          if (isTexImageSource(pixels)) uploadTexSource(st, tex, pixels, width, height);
+        }
+      }
+    }
+    texSubImage2D(...args) {
+      const st = glContexts.get(this);
+      if (args.length === 7) {
+        const source = args[6];
+        if (!isTexImageSource(source)) throw new TypeErrorC("Failed to execute 'texSubImage2D': parameter 7 is not of type 'TexImageSource'.");
+      }
+    }
+    compressedTexImage2D(target, level, internalformat, width, height, border, data) {
+      if (arguments.length < 7) throw new TypeErrorC("Failed to execute 'compressedTexImage2D': 7 arguments required.");
+      const st = glContexts.get(this);
+      if (!st.enabledExts.has('WEBGL_compressed_texture_s3tc') || !S3TC_FORMATS.has(internalformat)) {
+        st.error = GL_CONSTS.INVALID_ENUM;
+        return;
+      }
+      const tex = boundTexFor(st, target);
+      if (tex) tex._info.levels.set(level, { width, height, compressed: true });
+    }
+    compressedTexSubImage2D(target, level, xoffset, yoffset, width, height, format, data) {
+      if (arguments.length < 8) throw new TypeErrorC("Failed to execute 'compressedTexSubImage2D': 8 arguments required.");
+      const st = glContexts.get(this);
+      if (!st.enabledExts.has('WEBGL_compressed_texture_s3tc') || !S3TC_FORMATS.has(format)) {
+        st.error = GL_CONSTS.INVALID_ENUM;
+        return;
+      }
+      const tex = boundTexFor(st, target);
+      if (!tex || !tex._info.levels.has(level)) {
+        st.error = GL_CONSTS.INVALID_OPERATION;
+      }
+    }
     generateMipmap() {}
     createRenderbuffer() { return new WebGLRenderbuffer(token); }
     deleteRenderbuffer() {}
@@ -734,24 +904,106 @@
     bufferSubData() {}
     createShader(type) { return new WebGLShader(token, type); }
     deleteShader() {}
-    shaderSource() {}
+    shaderSource(shader, source) { if (shader instanceof WebGLShader) shader._source = String(source); }
     compileShader() {}
     getShaderParameter(s, p) { return p === GL_CONSTS.COMPILE_STATUS ? true : 0; }
     getShaderInfoLog() { return ''; }
     createProgram() { return new WebGLProgram(token); }
     deleteProgram() {}
-    attachShader() {}
-    detachShader() {}
-    linkProgram() {}
+    attachShader(program, shader) { if (program instanceof WebGLProgram && shader instanceof WebGLShader) program._shaders.add(shader); }
+    detachShader(program, shader) { if (program instanceof WebGLProgram) program._shaders.delete(shader); }
+    linkProgram(program) {
+      if (!(program instanceof WebGLProgram)) return;
+      program._activeUniforms = [];
+      program._uniformLocs.clear();
+      const seen = new SetC();
+      for (const sh of program._shaders) {
+        const src = (sh._source || '').replace(/\/\/[^\n]*/g, '').replace(/\/\*[\s\S]*?\*\//g, '');
+        const blockRe = /\buniform\s+[A-Za-z_]\w*\s*\{([^}]*)\}\s*(?:[A-Za-z_]\w*\s*)?;/g;
+        let m;
+        while ((m = blockRe.exec(src)) !== null) {
+          const declRe = /\b([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*(?:\[\s*(\d+)\s*\])?\s*;/g;
+          let d;
+          while ((d = declRe.exec(m[1])) !== null) {
+            const name = d[2];
+            if (seen.has(name)) continue;
+            seen.add(name);
+            program._activeUniforms.push({ name, size: d[3] ? +d[3] : 1, type: GLSL_TYPES[d[1]] || GL_CONSTS.FLOAT, inBlock: true });
+          }
+        }
+        const stripped = src.replace(blockRe, '');
+        const uniRe = /\buniform\s+(?:(?:lowp|mediump|highp)\s+)?([A-Za-z_]\w*)\s+([A-Za-z_]\w*)\s*(?:\[\s*(\d+)\s*\])?\s*;/g;
+        while ((m = uniRe.exec(stripped)) !== null) {
+          const name = m[2];
+          if (seen.has(name)) continue;
+          seen.add(name);
+          program._activeUniforms.push({ name, size: m[3] ? +m[3] : 1, type: GLSL_TYPES[m[1]] || GL_CONSTS.FLOAT, inBlock: false });
+          program._uniformLocs.set(name, new WebGLUniformLocation(token, name));
+        }
+      }
+      program._linked = true;
+    }
     useProgram(p) { glContexts.get(this).program = p || null; }
-    getProgramParameter(p, pname) { return pname === GL_CONSTS.LINK_STATUS ? true : 0; }
+    getProgramParameter(p, pname) {
+      if (pname === GL_CONSTS.LINK_STATUS) return true;
+      if (pname === GL_CONSTS.ACTIVE_UNIFORMS) return (p instanceof WebGLProgram) ? p._activeUniforms.length : 0;
+      return 0;
+    }
     getProgramInfoLog() { return ''; }
+    getActiveUniform(p, index) {
+      if (!(p instanceof WebGLProgram)) return null;
+      const u = p._activeUniforms[index];
+      return u ? new WebGLActiveInfo(token, u.name, u.size, u.type) : null;
+    }
     getAttribLocation() { return 0; }
-    getUniformLocation() { return new WebGLUniformLocation(token); }
-    enableVertexAttribArray() {}
-    disableVertexAttribArray() {}
-    vertexAttribPointer() {}
-    uniform1i() {} uniform1f() {} uniform2f() {} uniform3f() {} uniform4f() {}
+    getUniformLocation(p, name) {
+      const n = String(name);
+      if (p instanceof WebGLProgram && p._shaders.size > 0) {
+        return p._uniformLocs.get(n) || null;
+      }
+      return new WebGLUniformLocation(token, n);
+    }
+    getUniform(p, loc) {
+      if (!(p instanceof WebGLProgram) || !(loc instanceof WebGLUniformLocation)) return null;
+      return p._uniformValues.get(loc._name) ?? null;
+    }
+    enableVertexAttribArray(index) {
+      const st = glContexts.get(this);
+      const a = st.vertexAttribs.get(index) || { type: GL_CONSTS.FLOAT, size: 4, stride: 0, normalized: false, enabled: false };
+      a.enabled = true;
+      st.vertexAttribs.set(index, a);
+    }
+    disableVertexAttribArray(index) {
+      const st = glContexts.get(this);
+      const a = st.vertexAttribs.get(index);
+      if (a) a.enabled = false;
+    }
+    vertexAttribPointer(index, size, type, normalized, stride, offset) {
+      const st = glContexts.get(this);
+      const a = st.vertexAttribs.get(index) || { type: GL_CONSTS.FLOAT, size: 4, stride: 0, normalized: false, enabled: false };
+      a.size = size;
+      a.type = type;
+      a.normalized = !!normalized;
+      a.stride = stride;
+      st.vertexAttribs.set(index, a);
+    }
+    getVertexAttrib(index, pname) {
+      const st = glContexts.get(this);
+      const a = st.vertexAttribs.get(index) || { type: GL_CONSTS.FLOAT, size: 4, stride: 0, normalized: false, enabled: false };
+      if (pname === GL_CONSTS.VERTEX_ATTRIB_ARRAY_TYPE) return a.type;
+      if (pname === GL_CONSTS.VERTEX_ATTRIB_ARRAY_SIZE) return a.size;
+      if (pname === GL_CONSTS.VERTEX_ATTRIB_ARRAY_STRIDE) return a.stride;
+      if (pname === GL_CONSTS.VERTEX_ATTRIB_ARRAY_NORMALIZED) return a.normalized;
+      if (pname === GL_CONSTS.VERTEX_ATTRIB_ARRAY_ENABLED) return a.enabled;
+      return 0;
+    }
+    vertexAttrib1f() {} vertexAttrib2f() {} vertexAttrib3f() {} vertexAttrib4f() {}
+    vertexAttrib1fv() {} vertexAttrib2fv() {} vertexAttrib3fv() {} vertexAttrib4fv() {}
+    uniform1i(loc, x) { const p = glContexts.get(this).program; if (p && loc instanceof WebGLUniformLocation) p._uniformValues.set(loc._name, x | 0); }
+    uniform1f(loc, x) { const p = glContexts.get(this).program; if (p && loc instanceof WebGLUniformLocation) p._uniformValues.set(loc._name, +x); }
+    uniform2f(loc, x, y) { const p = glContexts.get(this).program; if (p && loc instanceof WebGLUniformLocation) p._uniformValues.set(loc._name, new Float32ArrayC([x, y])); }
+    uniform3f(loc, x, y, z) { const p = glContexts.get(this).program; if (p && loc instanceof WebGLUniformLocation) p._uniformValues.set(loc._name, new Float32ArrayC([x, y, z])); }
+    uniform4f(loc, x, y, z, w) { const p = glContexts.get(this).program; if (p && loc instanceof WebGLUniformLocation) p._uniformValues.set(loc._name, new Float32ArrayC([x, y, z, w])); }
     uniform1iv() {} uniform1fv() {} uniform2fv() {} uniform3fv() {} uniform4fv() {}
     uniformMatrix2fv() {} uniformMatrix3fv() {} uniformMatrix4fv() {}
     viewport() {} scissor() {} clearColor() {} clearDepth() {} clearStencil() {}
@@ -765,6 +1017,31 @@
       }
     }
     enable() {} disable() {} blendFunc() {} depthFunc() {} depthMask() {} colorMask() {} cullFace() {}
+    stencilMask(mask) {
+      const st = glContexts.get(this);
+      const m = mask >>> 0;
+      st.stencilWriteMask = m;
+      st.stencilBackWriteMask = m;
+    }
+    stencilMaskSeparate(face, mask) {
+      const st = glContexts.get(this);
+      const m = mask >>> 0;
+      if (face === GL_CONSTS.FRONT || face === GL_CONSTS.FRONT_AND_BACK) st.stencilWriteMask = m;
+      if (face === GL_CONSTS.BACK || face === GL_CONSTS.FRONT_AND_BACK) st.stencilBackWriteMask = m;
+    }
+    stencilFunc(func, ref, mask) {
+      const st = glContexts.get(this);
+      const m = mask >>> 0;
+      st.stencilValueMask = m;
+      st.stencilBackValueMask = m;
+    }
+    stencilFuncSeparate(face, func, ref, mask) {
+      const st = glContexts.get(this);
+      const m = mask >>> 0;
+      if (face === GL_CONSTS.FRONT || face === GL_CONSTS.FRONT_AND_BACK) st.stencilValueMask = m;
+      if (face === GL_CONSTS.BACK || face === GL_CONSTS.FRONT_AND_BACK) st.stencilBackValueMask = m;
+    }
+    stencilOp() {} stencilOpSeparate() {}
     drawArrays() {
       const st = glContexts.get(this);
       if (st.boundFb) {
@@ -775,7 +1052,48 @@
       }
     }
     drawElements() { this.drawArrays(); }
-    finish() {} flush() {} pixelStorei() {} readPixels() {}
+    finish() {} flush() {}
+    pixelStorei(pname, param) {
+      const st = glContexts.get(this);
+      if (pname === GL_CONSTS.UNPACK_ALIGNMENT) st.unpackAlignment = param | 0;
+      else if (pname === GL_CONSTS.PACK_ALIGNMENT) st.packAlignment = param | 0;
+      else if (pname === GL_CONSTS.UNPACK_FLIP_Y_WEBGL) st.unpackFlipY = !!param;
+      else if (pname === GL_CONSTS.UNPACK_PREMULTIPLY_ALPHA_WEBGL) st.unpackPremultiplyAlpha = !!param;
+    }
+    readPixels(x, y, width, height, format, type, pixels) {
+      const st = glContexts.get(this);
+      if (st.boundFb) {
+        const fi = glFramebuffers.get(st.boundFb);
+        if (fi && !fi.opaque) {
+          const colorAtt = fi.attachments.get(GL_CONSTS.COLOR_ATTACHMENT0);
+          if (!colorAtt) {
+            st.error = GL_CONSTS.INVALID_OPERATION;
+            return;
+          }
+          if (colorAtt instanceof WebGLTexture && colorAtt._info.rgba && pixels && pixels.length) {
+            const tw = colorAtt._info.width;
+            const th = colorAtt._info.height;
+            const src = colorAtt._info.rgba;
+            for (let row = 0; row < height; row++) {
+              const sy = y + row;
+              if (sy < 0 || sy >= th) continue;
+              for (let col = 0; col < width; col++) {
+                const sx = x + col;
+                if (sx < 0 || sx >= tw) continue;
+                const si = (sy * tw + sx) * 4;
+                const di = (row * width + col) * 4;
+                if (di + 3 < pixels.length) {
+                  pixels[di] = src[si];
+                  pixels[di + 1] = src[si + 1];
+                  pixels[di + 2] = src[si + 2];
+                  pixels[di + 3] = src[si + 3];
+                }
+              }
+            }
+          }
+        }
+      }
+    }
     getFramebufferAttachmentParameter() { return 0; }
   }
   O.assign(WebGLRenderingContextBase.prototype, GL_CONSTS);
@@ -792,15 +1110,32 @@
     framebufferTextureLayer() {}
     texStorage2D() {}
     texStorage3D() {}
-    texImage3D() {}
+    texImage3D(target, level, internalformat, width, height, depth, border, format, type, srcData) {
+      const st = glContexts.get(this);
+      if (type === 0x8D61) { st.error = GL_CONSTS.INVALID_ENUM; return; }
+      if (level < 0 || width < 0 || height < 0 || depth < 0) { st.error = GL_CONSTS.INVALID_VALUE; return; }
+      if (target === GL_CONSTS.TEXTURE_2D_ARRAY) {
+        if (level > 12 || width > (4096 >> level) || height > (4096 >> level) || depth > 2048) {
+          st.error = GL_CONSTS.INVALID_VALUE;
+          return;
+        }
+      } else if (target === GL_CONSTS.TEXTURE_3D) {
+        if (level > 11 || width > (2048 >> level) || height > (2048 >> level) || depth > (2048 >> level)) {
+          st.error = GL_CONSTS.INVALID_VALUE;
+          return;
+        }
+      }
+    }
     texSubImage3D() {}
+    vertexAttribI4i() {} vertexAttribI4iv() {} vertexAttribI4ui() {} vertexAttribI4uiv() {}
     drawBuffers() {}
     clearBufferfv() {}
     clearBufferiv() {}
     clearBufferuiv() {}
     clearBufferfi() {}
   }
-  O.assign(WebGL2RenderingContext, GL_CONSTS);
+  O.assign(WebGL2RenderingContext.prototype, GL2_ONLY_CONSTS);
+  O.assign(WebGL2RenderingContext, GL_CONSTS, GL2_ONLY_CONSTS);
   idl(WebGL2RenderingContext, 'WebGL2RenderingContext');
 
   const createWebGLContext = (canvas, isV2, opts) => {
@@ -2329,6 +2664,9 @@
       const m = String(mode);
       if (!SESSION_MODES.includes(m)) return PromiseC.reject(new TypeErrorC(`Invalid XRSessionMode '${m}'.`));
       if (m === 'inline') return PromiseC.resolve(true);
+      if (!native.xrSpatialTrackingAllowed()) {
+        return PromiseC.reject(dom("XR spatial tracking is not allowed in this document.", 'SecurityError'));
+      }
       const dev = xrSystemState.device;
       return PromiseC.resolve(!!(dev && dev.connected && dev.supportedModes.includes(m)));
     }
