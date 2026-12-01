@@ -9364,7 +9364,7 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-12-01 16:05:31
++++ b/style_adjuster.rs	2026-12-01 19:14:01
 @@ -186,6 +186,87 @@
              .set_adjusted_display(new_display, false);
      }
@@ -9499,7 +9499,28 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
  
          let is_item_or_root = blockify;
-@@ -392,7 +501,8 @@
+@@ -240,12 +349,19 @@
+         blockify_if!(self.style.is_floating());
+         blockify_if!(self.style.is_absolutely_positioned());
+ 
++        let is_top_layer = self.style.pseudo == Some(&crate::selector_parser::PseudoElement::Backdrop)
++            || element.is_some_and(|e| {
++                let s = e.state();
++                s.contains(dom::ElementState::MODAL) || s.contains(dom::ElementState::FULLSCREEN)
++            });
++        blockify_if!(is_top_layer);
++
+         if !blockify {
+             return;
+         }
+ 
+         let display = *self.style.get_box().get_display();
+-        let blockified_display = display.equivalent_block_display(self.style.is_root_element);
++        let blockified_display = display.equivalent_block_display(self.style.is_root_element || is_top_layer);
+         if display != blockified_display {
+             self.style
+                 .mutate_box()
+@@ -392,7 +508,8 @@
          let parent_writing_mode = *layout_parent_style.get_inherited_box().get_writing_mode();
  
          if our_writing_mode != parent_writing_mode
@@ -9509,7 +9530,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          {
              // TODO(emilio): Figure out if we can just set the adjusted display
              // on Gecko too and unify this code path.
-@@ -406,6 +516,51 @@
+@@ -406,6 +523,51 @@
          }
      }
  
@@ -9561,7 +9582,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// CSS overflow-x and overflow-y require some fixup as well in some cases.
      /// https://drafts.csswg.org/css-overflow-3/#overflow-properties
      /// "Computed value: as specified, except with `visible`/`clip` computing to
-@@ -419,9 +574,14 @@
+@@ -419,9 +581,14 @@
          }
  
          if overflow_x.is_scrollable() != overflow_y.is_scrollable() {
@@ -9578,7 +9599,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
      }
  
-@@ -493,6 +653,31 @@
+@@ -493,6 +660,31 @@
              return;
          }
  
@@ -9610,7 +9631,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          let pos = self.style.mutate_position();
          if let Some(width) = new_width {
              pos.set_contain_intrinsic_width(width);
-@@ -793,7 +978,9 @@
+@@ -793,7 +985,9 @@
              a => a,
          };
  
@@ -9621,7 +9642,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              if *self.style.get_font().get_line_height() == LineHeight::normal() {
                  return;
              }
-@@ -821,6 +1008,200 @@
+@@ -821,6 +1015,200 @@
      /// for web-compat reasons.
      /// We intentionally don't check 'list-style-image' below since we want it to use
      /// the same font as its fallback ('list-style-type') in case it fails to load.
@@ -9822,13 +9843,10 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      #[cfg(feature = "gecko")]
      fn adjust_for_marker_pseudo(&mut self, author_or_user_specified_properties: &LonghandIdSet) {
          use crate::values::computed::counters::Content;
-@@ -1029,7 +1410,32 @@
-             pos.set_align_self(flipped);
-         } else {
-             pos.set_justify_self(flipped);
-+        }
-+    }
-+
+@@ -1032,6 +1420,31 @@
+         }
+     }
+ 
 +    /// pyro: `backface-visibility: hidden` on an element participating in a 3D rendering context
 +    /// (its layout parent `preserve-3d`) makes it the containing block of its absolutely and
 +    /// fixed positioned descendants, as in Chromium (WPT css-transforms
@@ -9850,12 +9868,14 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        let display = *box_style.get_display();
 +        if display.is_none() || display.is_contents() || display.is_inline_flow() {
 +            return;
-         }
++        }
 +        self.style.mutate_box().will_change.bits |= WillChangeBits::FIXPOS_CB_NON_SVG;
-     }
- 
++    }
++
      /// Adjusts the style to account for various fixups that don't fit naturally into the cascade.
-@@ -1064,7 +1470,20 @@
+     #[allow(unused_variables)]
+     pub fn adjust<E>(
+@@ -1064,7 +1477,20 @@
          //     "Should always have an element around for non-pseudo styles"
          // );
  
@@ -9876,7 +9896,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.adjust_for_prohibited_display_contents(element);
          #[cfg(feature = "gecko")]
          {
-@@ -1072,6 +1491,8 @@
+@@ -1072,6 +1498,8 @@
              self.adjust_for_text_control_editing_root();
          }
          self.adjust_for_top_layer();
@@ -9885,7 +9905,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.blockify_if_necessary(layout_parent_style, element);
          #[cfg(feature = "gecko")]
          self.adjust_for_webkit_line_clamp();
-@@ -1082,14 +1503,25 @@
+@@ -1082,14 +1510,25 @@
              self.adjust_for_contain();
              self.adjust_for_contain_intrinsic_size();
          }

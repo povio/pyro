@@ -349,12 +349,19 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         blockify_if!(self.style.is_floating());
         blockify_if!(self.style.is_absolutely_positioned());
 
+        let is_top_layer = self.style.pseudo == Some(&crate::selector_parser::PseudoElement::Backdrop)
+            || element.is_some_and(|e| {
+                let s = e.state();
+                s.contains(dom::ElementState::MODAL) || s.contains(dom::ElementState::FULLSCREEN)
+            });
+        blockify_if!(is_top_layer);
+
         if !blockify {
             return;
         }
 
         let display = *self.style.get_box().get_display();
-        let blockified_display = display.equivalent_block_display(self.style.is_root_element);
+        let blockified_display = display.equivalent_block_display(self.style.is_root_element || is_top_layer);
         if display != blockified_display {
             self.style
                 .mutate_box()

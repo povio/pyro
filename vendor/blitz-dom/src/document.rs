@@ -227,6 +227,17 @@ impl UserAgentStylesheet {
         SHEET.clone()
     }
 
+    /// Quirks-mode user-agent stylesheet rules (HTML § 15.3.5: bare `<li>` outside list
+    /// containers defaults to `list-style-position: inside` in quirks mode).
+    pub fn quirks_sheet() -> Self {
+        static SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
+            UserAgentStylesheet::parse(
+                "li { list-style-position: inside; }\n:is(ul, ol, menu, dir) li { list-style-position: outside; }\n",
+            )
+        });
+        SHEET.clone()
+    }
+
     pub fn sheet(&self) -> &DocumentStyleSheet {
         &self.0
     }
@@ -1253,6 +1264,9 @@ impl BaseDocument {
 
         for sheet in config.ua_stylesheets {
             doc.add_user_agent_stylesheet(sheet);
+        }
+        if doc.nodes.quirks_mode {
+            doc.add_user_agent_stylesheet(UserAgentStylesheet::quirks_sheet());
         }
 
         // Stylo data on the root node container is needed to render the node

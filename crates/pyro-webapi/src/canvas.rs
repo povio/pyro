@@ -762,8 +762,67 @@ fn canvas_filter(page: &PageDom, value: &str) -> (Option<pyro_canvas::CanvasFilt
         rest = &after[end + 1..];
     }
     let Some(data) = dom.document_data(doc).ok() else { return (None, taints) };
-    let spec = pyro_canvas::CanvasFilter { page: data.raster_budget.clone(), value: trimmed.to_string(), defs };
+    let resolved = resolve_filter_system_colors(trimmed);
+    let spec = pyro_canvas::CanvasFilter { page: data.raster_budget.clone(), value: resolved, defs };
     (Some(spec), taints)
+}
+
+/// Replace CSS Color 4 system color keywords in a canvas `filter` string with their resolved
+/// light-mode sRGB values (matching Stylo's `Device::system_color`) so `usvg` can parse them.
+fn resolve_filter_system_colors(input: &str) -> String {
+    fn system_color_rgb(word: &str) -> Option<&'static str> {
+        match word.to_ascii_lowercase().as_str() {
+            "accentcolor" => Some("rgb(0, 102, 204)"),
+            "accentcolortext" => Some("rgb(255, 255, 255)"),
+            "activetext" => Some("rgb(238, 0, 0)"),
+            "linktext" => Some("rgb(0, 0, 238)"),
+            "visitedtext" => Some("rgb(85, 26, 139)"),
+            "buttonborder" | "activeborder" | "inactiveborder" | "threeddarkshadow"
+            | "threedhighlight" | "threedlightshadow" | "threedshadow" | "windowframe" => Some("rgb(153, 153, 153)"),
+            "buttonface" | "buttonhighlight" | "buttonshadow" | "threedface" => Some("rgb(239, 239, 239)"),
+            "buttontext" | "canvastext" | "captiontext" | "infotext" | "menutext"
+            | "windowtext" | "fieldtext" | "highlighttext" | "marktext" => Some("rgb(0, 0, 0)"),
+            "canvas" | "activecaption" | "appworkspace" | "background" | "inactivecaption"
+            | "infobackground" | "menu" | "scrollbar" | "window" | "field" => Some("rgb(255, 255, 255)"),
+            "graytext" | "inactivecaptiontext" => Some("rgb(109, 109, 109)"),
+            "highlight" => Some("rgb(0, 65, 198)"),
+            "mark" => Some("rgb(255, 235, 59)"),
+            "selecteditem" => Some("rgb(0, 102, 204)"),
+            "selecteditemtext" => Some("rgb(255, 255, 255)"),
+            _ => None,
+        }
+    }
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() {
+            let start = i;
+            while i < bytes.len() && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'-') {
+                i += 1;
+            }
+            let word = &input[start..i];
+            // Skip function names (followed by '(') and url(...) contents.
+            let is_fn = i < bytes.len() && bytes[i] == b'(';
+            if is_fn && word.eq_ignore_ascii_case("url") {
+                if let Some(close) = input[i..].find(')') {
+                    out.push_str(&input[start..i + close + 1]);
+                    i += close + 1;
+                    continue;
+                }
+            }
+            if let Some(rgb) = (!is_fn).then(|| system_color_rgb(word)).flatten() {
+                out.push_str(rgb);
+            } else {
+                out.push_str(word);
+            }
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
 }
 
 /// pyro: `value` as a canvas `filter` string: the filter to draw with and whether it taints, or
@@ -1805,6 +1864,37 @@ fn pattern_paint(record: Object<'_>) -> JsResult<Option<(Paint, bool)>> {
 
 // ---- Drawing -------------------------------------------------------------------
 
+/// Filter Effects 1 § 15 ("Security"): `<feDisplacementMap>` whose `in2` displacement map comes
+/// from a tainted source (a tainted canvas's `SourceGraphic`/`SourceAlpha`, or a tainted
+/// `FillPaint`/`StrokePaint` pattern) must have no effect.
+fn filter_displaced_by_tainted(s: &Scope<'_>, c: &ContextData, fill_style: &Style, stroke_style: &Style, defs: &str) -> JsResult<bool> {
+    let lower = defs.to_ascii_lowercase();
+    if !lower.contains("<fedisplacementmap") {
+        return Ok(false);
+    }
+    let has_in2 = |name: &str| {
+        lower.contains(&format!("in2=\"{name}\"")) || lower.contains(&format!("in2='{name}'"))
+    };
+    if !c.clean.get() && (has_in2("sourcealpha") || has_in2("sourcegraphic") || !lower.contains("in2=")) {
+        return Ok(true);
+    }
+    if has_in2("fillpaint") {
+        if let Some((_, clean)) = paint_of(s, c, fill_style)? {
+            if !clean {
+                return Ok(true);
+            }
+        }
+    }
+    if has_in2("strokepaint") {
+        if let Some((_, clean)) = paint_of(s, c, stroke_style)? {
+            if !clean {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
+}
+
 /// Draws with the fill or stroke style: `draw` gets the surface, the paint
 /// and the state.
 fn with_paint(
@@ -1814,13 +1904,11 @@ fn with_paint(
     draw: impl FnOnce(&mut Surface, &Paint, &State),
 ) -> JsResult<()> {
     c.sync_size();
-    let style = {
+    let (style, fill_style, stroke_style, filter_defs) = {
         let state = c.state.borrow();
-        if fill {
-            state.fill_style.clone()
-        } else {
-            state.stroke_style.clone()
-        }
+        let chosen = if fill { state.fill_style.clone() } else { state.stroke_style.clone() };
+        let defs = state.filter_spec.as_ref().map(|f| f.defs.clone());
+        (chosen, state.fill_style.clone(), state.stroke_style.clone(), defs)
     };
     // No page script runs while the state is borrowed: reading the style
     // object (canvas2d.js records) happens before.
@@ -1828,8 +1916,18 @@ fn with_paint(
     if !clean || c.state.borrow().filter_taints {
         c.clean.set(false);
     }
-    let state = c.state.borrow();
-    draw(&mut c.surface.borrow_mut(), &paint, &state);
+    let suppress_filter = match filter_defs.as_deref() {
+        Some(defs) if !defs.is_empty() => filter_displaced_by_tainted(s, c, &fill_style, &stroke_style, defs)?,
+        _ => false,
+    };
+    if suppress_filter {
+        let mut state = c.state.borrow().clone();
+        state.filter_spec = None;
+        draw(&mut c.surface.borrow_mut(), &paint, &state);
+    } else {
+        let state = c.state.borrow();
+        draw(&mut c.surface.borrow_mut(), &paint, &state);
+    }
     Ok(())
 }
 
