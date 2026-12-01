@@ -547,6 +547,15 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(s.boolean(matches!(crate::target::page_of(s)?.container(), crate::page::FrameContainer::Top)))
     })?;
     native.set_atom("topLevel", top_level.value())?;
+    let has_tuple_origin = s.function("hasTupleOrigin", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(s.boolean(crate::storage::tuple_origin(s, &page).is_some()))
+    })?;
+    native.set_atom("hasTupleOrigin", has_tuple_origin.value())?;
+    let has_activation = s.function("hasActivation", |s, _, _| {
+        Ok(s.boolean(crate::target::page_of(s)?.has_transient_activation()))
+    })?;
+    native.set_atom("hasActivation", has_activation.value())?;
     // policy(feature): whether the document's permissions policy lets it use `feature`; a refusal is
     // also reported (`crate::permissions_policy::check_feature`).
     let policy = s.function("policy", |s, _, args| {

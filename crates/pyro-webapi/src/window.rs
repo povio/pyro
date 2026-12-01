@@ -257,6 +257,15 @@ where
         "PushManager",
         "CrashReportContext",
         "Viewport",
+        "Serial",
+        "SerialPort",
+        "HID",
+        "NavigatorManagedData",
+        "SyncManager",
+        "PeriodicSyncManager",
+        "BackgroundFetchManager",
+        "BackgroundFetchRegistration",
+        "BackgroundFetchRecord",
         "SpeechGrammar",
         "SpeechGrammarList",
         "SpeechRecognitionErrorEvent",
@@ -798,6 +807,9 @@ impl JsClass for Navigator {
         def.getter("mediaSession", |s, p| crate::media_session::media_session(s, p));
         def.getter("presentation", |s, p| crate::presentation::presentation(s, p));
         def.getter("usb", |s, p| crate::usb::usb(s, p));
+        def.getter("serial", |s, p| crate::navigator_extras::member(s, p, "serial"));
+        def.getter("hid", |s, p| crate::navigator_extras::member(s, p, "hid"));
+        def.getter("managed", |s, p| crate::navigator_extras::member(s, p, "managed"));
         def.getter("mediaCapabilities", |s, p| crate::media_capabilities::media_capabilities(s, p));
         def.getter("connection", |s, p| crate::network_information::connection(s, p));
         // [SecureContext] (Device Memory API); removed from a non-secure window by `secure_context`.
@@ -838,6 +850,7 @@ impl JsClass for Navigator {
             let resolve = promise.get_atom("resolve")?.as_object().ok_or_else(|| JsError::Type("Promise.resolve unavailable".into()))?;
             resolve.call(Some(promise), &[arr])
         });
+        def.promise_method("install", 0, |s, p, a| navigator_install(s, p, &a));
         def.method("sendBeacon", 1, |s, p, a| {
             a.require(1, "Navigator.sendBeacon")?;
             let url = crate::util::dom_string(a.get(0))?;
@@ -1867,4 +1880,38 @@ fn show_file_picker<'s>(s: &Scope<'s>, page: &Rc<PageDom>, opts: Value<'s>, has_
         return Err(JsError::dom("SecurityError", "Must be handling a user gesture to show a file picker."));
     }
     Err(JsError::dom("AbortError", "The user aborted a request."))
+}
+
+fn navigator_install<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>) -> JsResult<Value<'s>> {
+    // Web Install API: optional WebInstallOptions dictionary { required USVString manifest; USVString? manifestId; }.
+    if let Some(arg) = a.opt(0).filter(|v| !v.is_nullish()) {
+        let Some(obj) = arg.as_object() else {
+            return Err(JsError::Type("Failed to execute 'install' on 'Navigator': parameter 1 is not of type 'WebInstallOptions'.".into()));
+        };
+        let manifest_val = obj.get_atom("manifest")?;
+        if manifest_val.is_undefined() {
+            return Err(JsError::Type("Failed to execute 'install' on 'Navigator': Required member 'manifest' is missing.".into()));
+        }
+        let manifest = crate::util::dom_string(manifest_val)?;
+        if manifest.trim().is_empty() || pyro_net::Url::parse(manifest.trim()).is_err() {
+            return Err(JsError::Type("Failed to execute 'install' on 'Navigator': Invalid manifest URL.".into()));
+        }
+        let id_val = obj.get_atom("manifestId")?;
+        if !id_val.is_nullish() {
+            let id = crate::util::dom_string(id_val)?;
+            if id.trim().is_empty() || pyro_net::Url::parse(id.trim()).is_err() {
+                return Err(JsError::Type("Failed to execute 'install' on 'Navigator': Invalid manifestId URL.".into()));
+            }
+        }
+    }
+    if crate::storage::tuple_origin(s, page).is_none() || page.document_domain_sandboxed() {
+        return Err(JsError::dom("SecurityError", "navigator.install() is not allowed in a sandboxed context."));
+    }
+    if !matches!(page.container(), crate::page::FrameContainer::Top) {
+        return Err(JsError::dom("InvalidStateError", "navigator.install() is only allowed in top-level frames."));
+    }
+    if !page.has_transient_activation() {
+        return Err(JsError::dom("NotAllowedError", "navigator.install() requires user activation."));
+    }
+    Err(JsError::dom("AbortError", "Installation aborted."))
 }
