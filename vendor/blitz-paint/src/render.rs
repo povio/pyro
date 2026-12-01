@@ -2911,11 +2911,22 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             blitz_dom::node::SpecialElementData::TableRoot(table) => match *table.grid_box.borrow() {
                 Some((top, height)) => {
                     let mut grid = layout;
-                    grid.size.height = height;
+                    let wm = style.writing_mode;
+                    let delta = if wm.is_vertical() {
+                        grid.size.width = height;
+                        let x = if wm.is_vertical_lr() {
+                            top
+                        } else {
+                            layout.size.width - top - height
+                        };
+                        Vec2::new(x as f64 * scale, 0.0)
+                    } else {
+                        grid.size.height = height;
+                        Vec2::new(0.0, top as f64 * scale)
+                    };
                     let frame = create_css_rect(&style, &grid, scale);
-                    let dy = Vec2::new(0.0, top as f64 * scale);
                     CssBox::new(
-                        frame.border_box + dy,
+                        frame.border_box + delta,
                         frame.border_width,
                         frame.padding_width,
                         frame.outline_width,

@@ -6845,7 +6845,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              |scene| {
                  // If the element has a CSS `mask`, then push an isolation layer for the
                  // masked content. The mask is applied when the layer is popped below.
-@@ -608,684 +1940,6459 @@
+@@ -608,684 +1940,6470 @@
                  // Save it so that the mask can be drawn untransformed by scroll offsets.
                  let unscrolled_transform = cx.transform;
  
@@ -8403,11 +8403,22 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            blitz_dom::node::SpecialElementData::TableRoot(table) => match *table.grid_box.borrow() {
 +                Some((top, height)) => {
 +                    let mut grid = layout;
-+                    grid.size.height = height;
++                    let wm = style.writing_mode;
++                    let delta = if wm.is_vertical() {
++                        grid.size.width = height;
++                        let x = if wm.is_vertical_lr() {
++                            top
++                        } else {
++                            layout.size.width - top - height
++                        };
++                        Vec2::new(x as f64 * scale, 0.0)
++                    } else {
++                        grid.size.height = height;
++                        Vec2::new(0.0, top as f64 * scale)
++                    };
 +                    let frame = create_css_rect(&style, &grid, scale);
-+                    let dy = Vec2::new(0.0, top as f64 * scale);
 +                    CssBox::new(
-+                        frame.border_box + dy,
++                        frame.border_box + delta,
 +                        frame.border_width,
 +                        frame.padding_width,
 +                        frame.outline_width,
@@ -13940,7 +13951,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      fn with_replaced_content_clip<S: PaintScene>(
          &self,
          scene: &mut S,
-@@ -1293,15 +8400,38 @@
+@@ -1293,15 +8411,38 @@
          paint_size: taffy::Size<f32>,
          x_offset: f32,
          y_offset: f32,
@@ -13980,7 +13991,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              BlendMode::default(),
              1.0,
              self.transform,
-@@ -1310,9 +8440,226 @@
+@@ -1310,9 +8451,226 @@
              None,
              paint,
          );
@@ -14207,7 +14218,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if let Some(image) = self.element.raster_image_data() {
              let width = self.frame.content_box.width() as u32;
              let height = self.frame.content_box.height() as u32;
-@@ -1329,9 +8676,22 @@
+@@ -1329,9 +8687,22 @@
                  width: width as f32,
                  height: height as f32,
              };
@@ -14233,7 +14244,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              };
              let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1347,10 +8707,28 @@
+@@ -1347,10 +8718,28 @@
  
              let x_scale = paint_size.width as f64 / object_size.width as f64;
              let y_scale = paint_size.height as f64 / object_size.height as f64;
@@ -14262,7 +14273,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
              self.with_replaced_content_clip(
                  scene,
-@@ -1358,13 +8736,68 @@
+@@ -1358,13 +8747,68 @@
                  paint_size,
                  x_offset.px(),
                  y_offset.px(),
@@ -14332,7 +14343,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      #[cfg(feature = "custom-widget")]
      fn draw_custom_widget(&self, scene: &mut impl PaintScene) {
          if let Some(widget_scene) = self.custom_widget_scene {
-@@ -1379,26 +8812,52 @@
+@@ -1379,26 +8823,52 @@
  
      fn draw_sub_document(&self, scene: &mut impl PaintScene) {
          if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
@@ -14396,7 +14407,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          }
      }
  
-@@ -1427,6 +8886,32 @@
+@@ -1427,6 +8897,32 @@
      }
  }
  
@@ -14429,7 +14440,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
      Insets {
          x0: input.left,
-@@ -1438,6 +8923,13 @@
+@@ -1438,6 +8934,13 @@
  
  /// Convert Stylo and Taffy types into Kurbo types
  fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
@@ -14443,7 +14454,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      // Resolve and rescale
      // We have to scale since document pixels are not same same as rendered pixels
      let width: f64 = layout.size.width as f64;
-@@ -1457,12 +8949,435 @@
+@@ -1457,12 +8960,435 @@
          }
      };
      let s_border = style.get_border();
@@ -16105,7 +16116,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +        // the right in `vertical-rl` (WPT css-tables `paint/col-paint-vrl-rtl`).
 +        let vertical = self.node.primary_styles().and_then(|style| {
 +            let wm = style.writing_mode;
-+            wm.is_vertical().then(|| (!wm.is_vertical_lr(), self.frame.border_box.width() / self.scale))
++            wm.is_vertical().then(|| (!wm.is_vertical_lr(), self.node.final_layout().size.width as f64))
 +        });
 +        (!columns.is_empty() && !rows.is_empty()).then_some(TablePartRects { columns, rows, vertical })
 +    }
@@ -18554,7 +18565,7 @@ diff --git a/packages/blitz-paint/src/render/border.rs b/packages/blitz-paint/sr
 +        }
 +        let position = self.context.dom.physical_unrounded_geometry(self.node.id).0;
 +        let (ax, ay) = (position.x as f64, position.y as f64);
-+        let table_width = self.frame.border_box.width() / self.scale;
++        let table_width = self.node.final_layout().size.width as f64;
 +        // A rule is snapped to whole pixels of the page, as Chromium paints it: it starts at its centered
 +        // position, rounded, and is its width wide. `snap_x` and `snap_y` take where a rule `w` wide
 +        // starts on the grid's x and y axes and give where it starts once its physical start is
