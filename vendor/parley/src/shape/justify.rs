@@ -40,7 +40,7 @@ pub(crate) fn apply<B: Brush>(
         .collect();
     atomic.sort_unstable();
     let mut atomic = atomic.into_iter().peekable();
-    let shaped_text = &mut layout.data.shaped_text;
+    let shaped_text = layout.data.shaped_text_mut();
     let count = shaped_text.characters().len();
     // Whether an opportunity follows the previous character (Blink's `is_after_expansion`).
     let mut after_expansion = false;

@@ -1511,7 +1511,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                 shown = true;
                 true
             } else if clusters.contains(&cluster) {
-                data.shaped_text.restore_cluster(cluster, saved);
+                alloc::sync::Arc::make_mut(&mut data.shaped_text).restore_cluster(cluster, saved);
                 false
             } else {
                 true
@@ -1526,12 +1526,13 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                 for index in core::iter::once(left).chain(right) {
                     let part = &data.broken_forms[index];
                     let cluster = part.clusters.start;
-                    let saved = data.shaped_text.set_fragment_placeholder(cluster, part.layout.full_width());
+                    let width = part.layout.full_width();
+                    let saved = data.shaped_text_mut().set_fragment_placeholder(cluster, width);
                     data.active_forms.push((shy.cluster, index, saved));
                 }
             }
             if !shown
-                && let Some(saved) = data.shaped_text.show_hyphen(shy.cluster, shy.glyph.as_slice(), shy.keep, shy.rtl)
+                && let Some(saved) = data.shaped_text_mut().show_hyphen(shy.cluster, shy.glyph.as_slice(), shy.keep, shy.rtl)
             {
                 data.shown_hyphens.push((shy.cluster, saved, shy.replacement.map(|index| (index, shy.keep))));
                 shown = true;
@@ -1541,8 +1542,11 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             }
         }
         // pyro: the line's tabs take the advances that reach their stops.
-        for (cluster, advance) in self.state.line.tabs.drain(..) {
-            self.layout.data.shaped_text.set_cluster_advance(cluster, advance);
+        if !self.state.line.tabs.is_empty() {
+            let shaped = self.layout.data.shaped_text_mut();
+            for (cluster, advance) in self.state.line.tabs.drain(..) {
+                shaped.set_cluster_advance(cluster, advance);
+            }
         }
         // pyro: and its edges their fullwidth punctuation trimming.
         if let Some((cluster, dx, d_advance)) = self.state.line.start_trim.take() {
@@ -1706,12 +1710,13 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             if cluster < self.state.cluster_idx {
                 return true;
             }
-            data.shaped_text.restore_cluster(cluster, saved);
+            alloc::sync::Arc::make_mut(&mut data.shaped_text).restore_cluster(cluster, saved);
             false
         });
         while data.active_forms.last().is_some_and(|entry| entry.0 >= self.state.cluster_idx) {
             let (_, index, saved) = data.active_forms.pop().unwrap();
-            data.shaped_text.restore_cluster(data.broken_forms[index].clusters.start, saved);
+            let start = data.broken_forms[index].clusters.start;
+            alloc::sync::Arc::make_mut(&mut data.shaped_text).restore_cluster(start, saved);
         }
         self.lines.truncate(self.state.lines);
         self.lines.line_items.truncate(self.state.items);

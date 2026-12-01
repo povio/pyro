@@ -126,14 +126,16 @@ pub(crate) fn apply<B: Brush>(
         }
         last = Some((class, position));
     }
-    for &(cluster, space, trailing) in &spaces {
-        let advance = layout.data.shaped_text.shaped_clusters()[cluster as usize].advance;
-        layout.data.shaped_text.set_cluster_advance(cluster, advance + space);
-        if trailing {
-            layout.data.autospace.push((cluster, space));
+    if !spaces.is_empty() {
+        for &(cluster, space, trailing) in &spaces {
+            let advance = layout.data.shaped_text.shaped_clusters()[cluster as usize].advance;
+            layout.data.shaped_text_mut().set_cluster_advance(cluster, advance + space);
+            if trailing {
+                layout.data.autospace.push((cluster, space));
+            }
         }
+        layout.data.autospace.sort_by_key(|&(cluster, _)| cluster);
     }
-    layout.data.autospace.sort_by_key(|&(cluster, _)| cluster);
 }
 
 #[cfg(test)]

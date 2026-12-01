@@ -16,7 +16,7 @@ use std::cell::{Cell, RefCell};
 use std::fmt::Write;
 use std::ops::Deref;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use style::computed_values::flex_direction::T as FlexDirection;
 use style::computed_values::isolation::T as Isolation;
 use style::computed_values::white_space_collapse::T as WhiteSpaceCollapse;
@@ -468,6 +468,10 @@ pub struct Node {
     /// Written by the style traversal from the node's new primary style, so that layout
     /// passes can test it without reading styles.
     pub out_of_flow: AtomicBool,
+    /// pyro: cached index of this node in `parent.children`, validated in O(1) on read
+    /// (`Node::child_index`) with self-healing linear scan fallback. Eliminates O(N^2)/O(N^3)
+    /// sibling walks during `:nth-child()` / Stylo traversal.
+    pub(crate) child_index_hint: AtomicU32,
 
     /// Node type (Element, TextNode, etc) specific data.
     ///
@@ -916,6 +920,7 @@ impl Node {
 
             flags: NodeFlags::PAINT_TREE_DIRTY,
             out_of_flow: AtomicBool::new(false),
+            child_index_hint: AtomicU32::new(0),
             data,
         }
     }
@@ -2215,11 +2220,16 @@ impl Node {
     }
 
     // Get the index of the current node in the parents child list
+    #[inline]
     pub fn child_index(&self) -> Option<usize> {
-        self.tree()[self.parent?]
-            .children
-            .iter()
-            .position(|id| *id == self.id)
+        let children = &self.tree()[self.parent?].children;
+        let hint = self.child_index_hint.load(Ordering::Relaxed) as usize;
+        if children.get(hint) == Some(&self.id) {
+            return Some(hint);
+        }
+        let idx = children.iter().position(|id| *id == self.id)?;
+        self.child_index_hint.store(idx as u32, Ordering::Relaxed);
+        Some(idx)
     }
 
     // Get the nth node in the parents child list
@@ -2494,6 +2504,38 @@ impl Node {
         };
         let cell = match stylo.get().as_ref().and_then(|data| data.styles.get_primary()) {
             Some(style) => super::stylo_data::cell_layout_style(style, collapsed_border),
+            None => None,
+        };
+        stylo.layout_styles_mut().cell = cell;
+    }
+
+    /// pyro: batch variant of `set_collapsed_border` used by `build_table_context`:
+    /// reuses a shared `Arc<ComputedValues>` across cells with identical primary style
+    /// pointer and collapsed border widths, avoiding O(cells) full `ComputedValues` clones.
+    pub(crate) fn set_collapsed_border_cached(
+        &mut self,
+        collapsed_border: Option<[f32; 4]>,
+        cache: &mut rustc_hash::FxHashMap<(usize, Option<[u32; 4]>), Option<ServoArc<ComputedValues>>>,
+    ) {
+        if self.collapsed_border() == collapsed_border {
+            return;
+        }
+        self.layout_data_mut().collapsed_border = collapsed_border;
+        self.clear_layout_cache();
+        let Some(stylo) = self.try_stylo_element_data_mut() else {
+            return;
+        };
+        let cell = match stylo.get().as_ref().and_then(|data| data.styles.get_primary()) {
+            Some(style) => {
+                let key = (
+                    (&**style) as *const ComputedValues as usize,
+                    collapsed_border.map(|b| [b[0].to_bits(), b[1].to_bits(), b[2].to_bits(), b[3].to_bits()]),
+                );
+                cache
+                    .entry(key)
+                    .or_insert_with(|| super::stylo_data::cell_layout_style(style, collapsed_border))
+                    .clone()
+            }
             None => None,
         };
         stylo.layout_styles_mut().cell = cell;
