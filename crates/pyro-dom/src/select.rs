@@ -968,7 +968,7 @@ impl Dom {
             }
             FocusWithin => {
                 let f = self.focused_idx(self.n(idx).owner_doc);
-                f != NIL && self.user_action_chain_holds(idx, f)
+                f != NIL && self.user_action_chain_holds_with(idx, f, true)
             }
             Hover => {
                 let h = self.hovered_idx(self.n(idx).owner_doc);
