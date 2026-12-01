@@ -33531,7 +33531,7 @@ diff --git a/packages/blitz-dom/src/layout/multicol.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/multicol.rs
-@@ -0,0 +1,5507 @@
+@@ -0,0 +1,5686 @@
 +//! pyro: CSS Multi-column Layout (<https://drafts.csswg.org/css-multicol/>).
 +//!
 +//! A multi-column container lays its content out once, in a strip one column wide (its flow
@@ -33940,6 +33940,10 @@ new file mode 100644
 +    parallel_floats: Vec<(crate::NodeId, f32, f32, f32)>,
 +    /// pyro: monolithic children inside side-by-side flex/grid items `(child_id, parent_top, top, bottom)`.
 +    parallel_items: Vec<(crate::NodeId, f32, f32, f32)>,
++    /// pyro: collapsed top margins `(parent, child_index, gap_start, child_top)` overlapped by an
++    /// earlier sibling's parallel overflow; truncated at unforced breaks by shifting the child up
++    /// rather than truncating the whole strip (CSS Break 3 § 5.2).
++    parallel_margins: Vec<(crate::NodeId, usize, f32, f32)>,
 +    /// pyro: the multi-column containers in the strip's flow (no other break context between
 +    /// them and the container) and their tops.
 +    nested: Vec<(crate::NodeId, f32)>,
@@ -35014,6 +35018,100 @@ new file mode 100644
 +        } else {
 +            self.column_fragment_budget
 +        };
++        // pyro: CSS Break 3 § 5.2 — truncate collapsed top margins that cross an unforced column
++        // break while an earlier sibling's overflow runs in parallel across that break (WPT
++        // css-break `margin-at-break-001`..`-005`).
++        if !vertical
++            && spanners.is_empty()
++            && !breaks.parallel_margins.is_empty()
++            && let Some(height) = fragmentainer
++            && height > EPSILON
++        {
++            for _ in 0..4 {
++                if breaks.parallel_margins.is_empty() {
++                    break;
++                }
++                let run = breaks.fill(height, MAX_COLUMNS);
++                let mut shifted = false;
++                let mut seen_parents = std::collections::HashSet::new();
++                for &(parent_id, child_index, gap_start, child_top) in &breaks.parallel_margins {
++                    if !seen_parents.insert((parent_id, child_index)) {
++                        continue;
++                    }
++                    let break_at = run
++                        .columns
++                        .iter()
++                        .take(run.columns.len().saturating_sub(1))
++                        .map(|&(_, end)| end)
++                        .find(|&col_end| {
++                            gap_start < col_end - EPSILON
++                                && col_end < child_top - EPSILON
++                                && !breaks.forced.iter().any(|&f| (f - col_end).abs() <= EPSILON)
++                        });
++                    let Some(col_end) = break_at else {
++                        continue;
++                    };
++                    let delta = child_top - col_end;
++                    if delta <= EPSILON {
++                        continue;
++                    }
++                    let siblings: Vec<crate::NodeId> = self.doc.nodes[parent_id]
++                        .layout_children
++                        .borrow()
++                        .as_deref()
++                        .map(|c| c[child_index..].to_vec())
++                        .unwrap_or_default();
++                    for sid in siblings {
++                        if self.doc.nodes[sid].is_out_of_flow() {
++                            continue;
++                        }
++                        self.doc.nodes[sid].update_unrounded_layout(|l| l.location.y -= delta);
++                        self.doc.nodes[sid].final_layout_mut().location.y -= delta;
++                    }
++                    // Shrink auto-height ancestor wrappers up to `dom_id` and shift their
++                    // following siblings up by the same delta.
++                    let mut cur = parent_id;
++                    while cur != dom_id {
++                        let auto_h = self.doc.nodes[cur].primary_styles().is_some_and(|s| {
++                            s.get_position().height == style::values::computed::Size::Auto
++                        });
++                        if auto_h {
++                            self.doc.nodes[cur].update_unrounded_layout(|l| {
++                                l.size.height = (l.size.height - delta).max(0.0);
++                            });
++                            let fl = self.doc.nodes[cur].final_layout_mut();
++                            fl.size.height = (fl.size.height - delta).max(0.0);
++                        }
++                        let Some(anc) = self.doc.nodes[cur].layout_parent.get() else {
++                            break;
++                        };
++                        if auto_h {
++                            let following: Vec<crate::NodeId> = self.doc.nodes[anc]
++                                .layout_children
++                                .borrow()
++                                .as_deref()
++                                .and_then(|c| c.iter().position(|&id| id == cur).map(|i| c[i + 1..].to_vec()))
++                                .unwrap_or_default();
++                            for fid in following {
++                                if self.doc.nodes[fid].is_out_of_flow() {
++                                    continue;
++                                }
++                                self.doc.nodes[fid].update_unrounded_layout(|l| l.location.y -= delta);
++                                self.doc.nodes[fid].final_layout_mut().location.y -= delta;
++                            }
++                        } else {
++                            break;
++                        }
++                        cur = anc;
++                    }
++                    shifted = true;
++                }
++                if !shifted {
++                    break;
++                }
++                breaks = self.doc.multicol_breaks(dom_id, content_top, None, fragments_nested, fragmentainer.is_some());
++            }
++        }
 +        let mut sink = FragmentSink::new(start_budget, breaks.end, column_x(0), column_width, pb.left);
 +        let mut pushed = false;
 +        // pyro: the rows a nested container of `box-decoration-break: clone` adds after its first,
@@ -36694,6 +36792,7 @@ new file mode 100644
 +            overflow_continuations: found.overflow_continuations,
 +            parallel_floats: found.parallel_floats,
 +            parallel_items: found.parallel_items,
++            parallel_margins: found.parallel_margins,
 +            nested: found.nested,
 +            baselines: found.baselines,
 +            clones: found.clones,
@@ -36715,6 +36814,7 @@ new file mode 100644
 +            let layout = child.unrounded_layout();
 +            let child_top = top + layout.location.y;
 +            let child_bottom = child_top + layout.size.height;
++            let prev_found_bottom = found.bottom;
 +            found.bottom = found.bottom.max(child_bottom);
 +            found.floats.push((child_top, child_bottom));
 +            if found.parallel && avoids_column_break_inside(&style) {
@@ -37102,6 +37202,7 @@ new file mode 100644
 +            if parallel_tail {
 +                found.overflow_parents.push(FlowContinuation { owner: parent, resume: child_id, origin: top, consumed: child_bottom - top });
 +            }
++            let prev_found_bottom = found.bottom;
 +            found.bottom = found.bottom.max(child_bottom);
 +            if container_content_top.is_some() {
 +                // The content's end: margin edges (the strip is a formatting context root).
@@ -37189,8 +37290,16 @@ new file mode 100644
 +                previous_unit_top = if leaf { child_top } else { self.last_unit_top(child_id, child_top, child_bottom) };
 +                if let Some((bottom, margin)) = previous.filter(|&(b, _)| child_top >= b) {
 +                    // The collapsed margin, no more (clearance is no margin).
-+                    let margin = margin.max(layout.margin.top).max(0.0);
-+                    found.gaps.push(((child_top - margin).max(bottom), child_top));
++                    let collapsed_top = self.first_in_flow_collapsed_margin_top(child_id);
++                    let margin = margin.max(layout.margin.top).max(collapsed_top).max(0.0);
++                    let gap_start = (child_top - margin).max(bottom);
++                    if child_top > gap_start + EPSILON {
++                        if prev_found_bottom > gap_start + EPSILON {
++                            found.parallel_margins.push((parent, child_index, gap_start, child_top));
++                        } else {
++                            found.gaps.push((gap_start, child_top));
++                        }
++                    }
 +                } else if previous.is_none() && layout.margin.top > 0.0 && container_content_top.is_some() {
 +                    // pyro: the first child's own top margin, which a break before it truncates too
 +                    // (a column with nothing but it before the break holds no content: `fill_range`).
@@ -37350,6 +37459,74 @@ new file mode 100644
 +                }
 +            }
 +        }
++        // pyro: CSS Break 3 § 5.2 — a trailing child's bottom margin contained by an auto-height
++        // non-collapsing block container (e.g. `flow-root`, `fieldset`) is truncated when an
++        // unforced break falls within it (WPT css-break `trailing-child-margin-000`, `-002`).
++        if found.container != Some(parent)
++            && let Some((last_bottom, last_margin)) = previous
++            && last_margin > EPSILON
++        {
++            let parent_layout = node.unrounded_layout();
++            let content_bottom = top + parent_layout.size.height - parent_layout.border.bottom - parent_layout.padding.bottom;
++            let gap_end = (last_bottom + last_margin).min(content_bottom);
++            if gap_end > last_bottom + EPSILON
++                && (content_bottom - gap_end).abs() <= 0.5
++                && parent_layout.border.bottom + parent_layout.padding.bottom <= EPSILON
++                && parent_layout.scrollable_overflow_rect.bottom() <= parent_layout.size.height + EPSILON
++                && node.primary_styles().is_some_and(|s| {
++                    s.get_position().height == style::values::computed::Size::Auto
++                        && s.get_position().min_height.is_auto()
++                })
++            {
++                found.gaps.push((last_bottom, content_bottom));
++            }
++        }
++    }
++
++    /// pyro: maximum positive `margin-top` of `id` and its leading in-flow non-BFC descendants
++    /// that can collapse with `id`'s own top margin (CSS 2 § 8.3.1).
++    fn first_in_flow_collapsed_margin_top(&self, id: crate::NodeId) -> f32 {
++        let mut cur = id;
++        let mut max_m = 0.0f32;
++        for _ in 0..16 {
++            let node = &self.nodes[cur];
++            let layout = node.unrounded_layout();
++            max_m = max_m.max(layout.margin.top.max(0.0));
++            if layout.border.top > EPSILON || layout.padding.top > EPSILON || node.flags.is_inline_root() {
++                break;
++            }
++            if let Some(style) = node.primary_styles() {
++                let d = style.clone_display();
++                let b = style.get_box();
++                let is_bfc = d.inside() != DisplayInside::Flow
++                    || b.overflow_x != Overflow::Visible
++                    || b.overflow_y != Overflow::Visible
++                    || b.used_containment().contains(style::values::specified::box_::Contain::LAYOUT)
++                    || style.clone_float() != Float::None;
++                if is_bfc {
++                    break;
++                }
++            }
++            let first = node
++                .layout_children
++                .borrow()
++                .as_deref()
++                .and_then(|children| {
++                    children.iter().copied().find(|&c| {
++                        let n = &self.nodes[c];
++                        !n.is_out_of_flow()
++                            && n.primary_styles().is_some_and(|s| !s.get_box().display.is_none() && s.clone_float() == Float::None)
++                    })
++                });
++            let Some(first) = first else {
++                break;
++            };
++            if self.nodes[first].unrounded_layout().location.y.abs() > EPSILON {
++                break;
++            }
++            cur = first;
++        }
++        max_m
 +    }
 +
 +    /// pyro: records `break-inside: avoid`, block-start/end border+padding unbreakable ranges,
@@ -38332,6 +38509,7 @@ new file mode 100644
 +    overflow_breaks: Vec<FlowContinuation>,
 +    overflow_parents: Vec<FlowContinuation>,
 +    overflow_continuations: std::collections::HashMap<crate::NodeId, f32>,
++    parallel_margins: Vec<(crate::NodeId, usize, f32, f32)>,
 +    /// The floats' block ranges.
 +    floats: Vec<(f32, f32)>,
 +    /// pyro: see [`Breaks::baselines`].
@@ -38822,6 +39000,7 @@ new file mode 100644
 +            overflow_continuations: Default::default(),
 +            parallel_floats: Vec::new(),
 +            parallel_items: Vec::new(),
++            parallel_margins: Vec::new(),
 +            nested: Vec::new(),
 +            baselines: Vec::new(),
 +            clones: Vec::new(),
