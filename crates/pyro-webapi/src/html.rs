@@ -5721,6 +5721,7 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsR
     }
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
+    check_same_origin_for_open(page)?;
     let document = node_value(s, page, Some(n.id))?;
     // From a script the active parser is running: no-op.
     if (page.script_parser_active.get() || writes_to_network_parser(page, n.id)) && page.script_nesting.get() > 0 {
@@ -5730,7 +5731,28 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsR
     Ok(document)
 }
 
+/// HTML document open steps step 7: document's origin must be same-origin (not merely
+/// same-origin-domain) with the entry document's origin; bail out before any side effects.
+fn check_same_origin_for_open(page: &Rc<PageDom>) -> JsResult<()> {
+    if let Some(realm) = pyro_js::entry_realm() {
+        if let Ok(scope) = realm.scope() {
+            if let Ok(entry) = crate::target::page_of(&scope) {
+                let p_origin = page.origin_key();
+                let e_origin = entry.origin_key();
+                if !Rc::ptr_eq(&entry, page) && !p_origin.is_empty() && !e_origin.is_empty() && e_origin != p_origin {
+                    return Err(JsError::dom(
+                        "SecurityError",
+                        "Failed to execute 'open' on 'Document': Refused to open a cross-origin document.",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn open_document(page: &Rc<PageDom>, doc: NodeId) -> JsResult<()> {
+    check_same_origin_for_open(page)?;
     if network_parser_active(page, doc) {
         return Err(JsError::dom(
             "NotSupportedError",

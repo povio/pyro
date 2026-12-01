@@ -4665,7 +4665,7 @@ impl Browser {
         // head, body). A document made from a body at that URL (a `javascript:` URL's string
         // result replacing an about:blank document keeps its URL) must start empty: the parser
         // cannot add its html element to a document that has one, and the string's markup is lost.
-        if resource.url == "about:blank" {
+        if crate::matches_about_blank(&resource.url) {
             let mut dom = dom.borrow_mut();
             let children: Vec<NodeId> = dom.children(doc).map(|c| c.collect()).unwrap_or_default();
             for child in children {
@@ -5100,9 +5100,10 @@ impl Browser {
         if src_url.is_none() && !self.inline_script_allowed(page, &info, nonce.as_deref()) {
             return;
         }
-        if src_url.is_some() {
-            // A parser-blocking script is implicitly render-blocking.
-            self.block_rendering_on_script(page, node, ty == ScriptType::Classic && !info.async_ && !info.defer);
+        if src_url.is_some() || ty == ScriptType::Module {
+            // A parser-blocking script is implicitly render-blocking; inline module scripts with
+            // `blocking="render"` are explicitly render-blocking until their module graph executes.
+            self.block_rendering_on_script(page, node, src_url.is_some() && ty == ScriptType::Classic && !info.async_ && !info.defer);
         }
         match (ty, src_url) {
             (ScriptType::Classic, None) => {
@@ -5910,6 +5911,7 @@ impl Browser {
                 }
             }
             (ScriptType::Module, None) => {
+                self.block_rendering_on_script(page, node, false);
                 let script_base = node_base_url(&element.dom.borrow(), node).unwrap_or(base);
                 let url = self.dynamic_inline_module_identity(page, &script_base);
                 self.execute_module(page, &at_start_line(&info.inline_text, info.start_line), &url, false, Some(element), false);
