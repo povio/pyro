@@ -746,8 +746,12 @@ pub(crate) struct DrawTextContext {
     /// pyro: where the next `stroke_text` puts the top of each line (none: where the layout has it).
     pub(crate) line_tops: Option<LineTops>,
     /// pyro: the next `stroke_text` draws only the runs of this element and its descendants (an
-    /// inline box's `background-clip: text` mask).
+    /// inline box's `background-clip: text` mask, or an inline view-transition participant).
     pub(crate) only_within: Option<NodeId>,
+    /// pyro: view-transition participants whose runs are omitted when recording another participant.
+    pub(crate) transition_exclude: Option<Vec<NodeId>>,
+    /// pyro: the view-transition participant currently being recorded (exempt from `transition_exclude`).
+    pub(crate) transition_root: Option<NodeId>,
     /// pyro: the inline box whose `background-clip: text` mask is being drawn, where its inline
     /// root's text goes ([`InlineTextMask`]).
     pub(crate) inline_mask: Option<InlineTextMask>,
@@ -1747,6 +1751,8 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
         cut,
         line_tops,
         only_within,
+        transition_exclude,
+        transition_root,
         inline_mask: _,
         spans,
         spans_layout,
@@ -1866,7 +1872,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
             .filter(|layout| layout.is_rtl() && hanging > 0.0)
             .and_then(|_| glyph_runs.iter().map(|run| run.offset()).reduce(f32::min))
             .map(|start| f64::from(start + hanging));
-        // pyro: an inline box's text mask: its own runs only.
+        // pyro: an inline box's text mask (or inline view-transition participant): its own runs only.
         if let Some(element) = only_within {
             glyph_runs.retain(|run| {
                 let mut id = run.style().brush.id;
@@ -1877,6 +1883,29 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                     match doc.get_node(id).and_then(|node| node.parent) {
                         Some(parent) if id != inline_root_id => id = parent,
                         _ => return false,
+                    }
+                }
+            });
+        }
+        // pyro: omit runs inside nested view-transition participants (or suppressed live elements).
+        let suppressed = doc.transition_paint.as_deref().map(|s| &s.suppressed).filter(|s| !s.is_empty());
+        if transition_exclude.is_some() || suppressed.is_some() {
+            let exclude = transition_exclude.as_deref();
+            let root_exempt = *transition_root;
+            glyph_runs.retain(|run| {
+                let mut id = run.style().brush.id;
+                loop {
+                    if root_exempt == Some(id) {
+                        return true;
+                    }
+                    if exclude.is_some_and(|ex| ex.contains(&id))
+                        || suppressed.is_some_and(|s| s.contains(&id))
+                    {
+                        return false;
+                    }
+                    match doc.get_node(id).and_then(|node| node.parent) {
+                        Some(parent) if id != inline_root_id => id = parent,
+                        _ => return true,
                     }
                 }
             });

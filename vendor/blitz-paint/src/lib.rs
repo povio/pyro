@@ -99,6 +99,7 @@ pub fn record_transition_boxes(
     doc: &mut BaseDocument,
     participants: &[NodeId],
     phases: &[(f64,f64)],
+    inline_rects: &[Option<kurbo::Rect>],
     recordings: &mut usize,
     work: &mut u64,
     mut consume: impl FnMut(NodeId, Scene, kurbo::Rect) -> Option<()>,
@@ -115,18 +116,26 @@ pub fn record_transition_boxes(
     let named = participants.iter().copied().collect();
     let mut painter = BlitzDomPainter::new(doc, scale, width, height, 0.0, 0.0, &widgets);
     painter.transition_children = Some(&named);
-    if phases.len() != participants.len() { return None; }
-    pyro_raster::capture::scope(work, |budget| { let mut painter = painter; painter.capture_budget = Some(budget); for (&id,&phase) in participants.iter().zip(phases) {
+    painter.draw_text_context.borrow_mut().transition_exclude = Some(participants.to_vec());
+    if phases.len() != participants.len() || inline_rects.len() != participants.len() { return None; }
+    pyro_raster::capture::scope(work, |budget| { let mut painter = painter; painter.capture_budget = Some(budget); for ((&id,&phase), &inline_rect) in participants.iter().zip(phases).zip(inline_rects) {
         if !budget.take(1) { return None; }
         let node = doc.get_node(id)?;
-        let size = node.final_layout().size;
-        let local = kurbo::Rect::new(phase.0, phase.1, size.width as f64 * scale+phase.0, size.height as f64 * scale+phase.1);
-        let parent = kurbo::Affine::translate(phase) * painter.node_transform(node, kurbo::Affine::IDENTITY).inverse();
-        if !parent.is_finite() { return None; }
         painter.top_layer_root.set(Some(id));
+        painter.draw_text_context.borrow_mut().transition_root = Some(id);
         *recordings += 1;
         let mut scene = Scene::new();
-        painter.render_element(&mut capture::Recording(&mut scene, budget), id, parent, kurbo::Rect::new(-1e7, -1e7, 1e7, 1e7));
+        let local = if let Some(r) = inline_rect {
+            let offset = (phase.0 - r.x0 * scale, phase.1 - r.y0 * scale);
+            painter.render_inline_participant(&mut capture::Recording(&mut scene, budget), id, offset);
+            kurbo::Rect::new(phase.0, phase.1, r.width() * scale + phase.0, r.height() * scale + phase.1)
+        } else {
+            let size = node.final_layout().size;
+            let parent = kurbo::Affine::translate(phase) * painter.node_transform(node, kurbo::Affine::IDENTITY).inverse();
+            if !parent.is_finite() { return None; }
+            painter.render_element(&mut capture::Recording(&mut scene, budget), id, parent, kurbo::Rect::new(-1e7, -1e7, 1e7, 1e7));
+            kurbo::Rect::new(phase.0, phase.1, size.width as f64 * scale+phase.0, size.height as f64 * scale+phase.1)
+        };
         if budget.exhausted.get() { return None; }
         let ink = bounds::scene_bounds(&scene.commands).map_or(local, |bounds| local.union(bounds));
         consume(id, scene, ink.expand())?;

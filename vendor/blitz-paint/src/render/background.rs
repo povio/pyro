@@ -1421,8 +1421,9 @@ impl ElementCx<'_, '_> {
         // may lack an intrinsic width, height, and/or aspect ratio, so each is
         // passed separately (usvg's resolved `Tree::size` is only used as the
         // source coordinate space of the rendered tree).
-        let intrinsic_width = svg.intrinsic_width().filter(|w| w.is_finite() && *w > 0.0);
-        let intrinsic_height = svg.intrinsic_height().filter(|h| h.is_finite() && *h > 0.0);
+        let zoom = self.style.effective_zoom.value();
+        let intrinsic_width = svg.intrinsic_width().filter(|w| w.is_finite() && *w > 0.0).map(|w| w * zoom);
+        let intrinsic_height = svg.intrinsic_height().filter(|h| h.is_finite() && *h > 0.0).map(|h| h * zoom);
         let aspect_ratio = match (intrinsic_width, intrinsic_height) {
             (Some(w), Some(h)) => Some(w / h),
             _ => svg.viewbox_aspect_ratio(),
@@ -1558,9 +1559,10 @@ impl ElementCx<'_, '_> {
         };
         let unoriented = blitz_dom::util::image_unoriented(&self.style) && image_data.orientation != 1;
         let (image_width, image_height) = image_data.shown_size(unoriented);
+        let zoom = self.style.effective_zoom.value();
         let size_mode = BackgroundSizeComputeMode::Size(
-            image_width as f32 / layer.resolution,
-            image_height as f32 / layer.resolution,
+            image_width as f32 * zoom / layer.resolution,
+            image_height as f32 * zoom / layer.resolution,
         );
         self.draw_raster_image_data(scene, layer, area, image_data, size_mode);
     }
@@ -1722,8 +1724,9 @@ impl ElementCx<'_, '_> {
                 {
                     return false;
                 }
-                let width = svg.intrinsic_width().filter(|w| w.is_finite() && *w > 0.0);
-                let height = svg.intrinsic_height().filter(|h| h.is_finite() && *h > 0.0);
+                let zoom = self.style.effective_zoom.value();
+                let width = svg.intrinsic_width().filter(|w| w.is_finite() && *w > 0.0).map(|w| w * zoom);
+                let height = svg.intrinsic_height().filter(|h| h.is_finite() && *h > 0.0).map(|h| h * zoom);
                 let ratio = match (width, height) {
                     (Some(w), Some(h)) => Some(w / h),
                     _ => svg.viewbox_aspect_ratio(),
@@ -2378,7 +2381,10 @@ pub struct PaintWorkletBox {
 
 /// pyro: collects every `GenericImage::PaintWorklet` in `doc` (background-image, border-image,
 /// mask-image) with its exact concrete object size in CSS px.
-pub fn collect_paint_worklets(doc: &blitz_dom::BaseDocument) -> Vec<PaintWorkletBox> {
+pub fn collect_paint_worklets(
+    doc: &blitz_dom::BaseDocument,
+    mut inline_size: impl FnMut(NodeId) -> Option<(f64, f64)>,
+) -> Vec<PaintWorkletBox> {
     let mut out = Vec::new();
     let scale = doc.viewport().scale_f64();
     let viewport = doc.viewport().window_size;
@@ -2389,8 +2395,11 @@ pub fn collect_paint_worklets(doc: &blitz_dom::BaseDocument) -> Vec<PaintWorklet
         let Some(element) = node.element_data() else { continue };
         let Some(style) = node.primary_styles() else { continue };
         let layout = node.final_layout();
-        let border_w = layout.size.width as f64;
-        let border_h = layout.size.height as f64;
+        let (border_w, border_h) = if layout.size.width == 0.0 && layout.size.height == 0.0 {
+            inline_size(node_id).unwrap_or((0.0, 0.0))
+        } else {
+            (layout.size.width as f64, layout.size.height as f64)
+        };
         let padding_w = (border_w - layout.border.left as f64 - layout.border.right as f64).max(0.0);
         let padding_h = (border_h - layout.border.top as f64 - layout.border.bottom as f64).max(0.0);
         let content_w = (padding_w - layout.padding.left as f64 - layout.padding.right as f64).max(0.0);

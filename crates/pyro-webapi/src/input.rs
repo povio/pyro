@@ -323,6 +323,7 @@ pub fn focus_element_with_transition(page: &Rc<PageDom>, el: NodeId, token: &Foc
     if is_text_control(&page.dom.borrow(), el) {
         page.editing_target.set(Some(el));
     }
+    page.caret_hidden.set(false);
     crate::editing::caret_on_focus(page, el);
     page.remember_focus_value(el);
     let scrolled = if token.prevents_scroll() {
@@ -751,6 +752,9 @@ pub fn blur_document_with_transition(page: &Rc<PageDom>, token: &FocusTransition
     let doc = page.document();
     let prev = page.dom.borrow().focused(doc).ok().flatten();
     if let Some(prev) = prev {
+        if crate::editing::editing_host(&page.dom.borrow(), prev).is_some() {
+            page.caret_hidden.set(true);
+        }
         run_blur(page, doc, prev, None, token);
         if live_document(page, doc, token) {
             crate::interest::focus_changed(page, Some(prev), None);

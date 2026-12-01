@@ -863,6 +863,112 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             * self.combined_text_compression(node)
     }
 
+    /// pyro: whether inline box `id` (inside inline root `stop_at`) is skipped because it is
+    /// outside `only_within` or inside a nested/suppressed view-transition participant.
+    pub(crate) fn is_inline_transition_excluded(&self, mut id: NodeId, stop_at: NodeId) -> bool {
+        let only = self.draw_text_context.borrow().only_within;
+        let top = self.top_layer_root.get();
+        let suppressed = self.dom.transition_paint.as_deref().map(|s| &s.suppressed).filter(|s| !s.is_empty());
+        if self.transition_children.is_none() && suppressed.is_none() && only.is_none() {
+            return false;
+        }
+        let mut within_only = only.is_none();
+        loop {
+            if only == Some(id) {
+                within_only = true;
+            }
+            if top == Some(id) {
+                break;
+            }
+            if self.transition_children.is_some_and(|c| c.contains(&id))
+                || suppressed.is_some_and(|s| s.contains(&id))
+            {
+                return true;
+            }
+            if id == stop_at {
+                break;
+            }
+            match self.dom.get_node(id).and_then(|n| n.parent) {
+                Some(parent) => id = parent,
+                None => break,
+            }
+        }
+        !within_only
+    }
+
+    /// pyro: document-space transform of `target_id` (device px, before its own scroll).
+    fn doc_transform_of(&self, target_id: NodeId) -> Affine {
+        let mut chain = Vec::new();
+        let mut cur = Some(target_id);
+        while let Some(id) = cur {
+            chain.push(id);
+            cur = self.dom.get_node(id).and_then(|n| n.parent);
+        }
+        let mut t = Affine::IDENTITY;
+        for &id in chain.iter().rev() {
+            let Some(node) = self.dom.get_node(id) else { continue };
+            t = self.node_transform(node, t);
+            if id != target_id {
+                t = self.scrolled_transform(node, t);
+            }
+        }
+        t
+    }
+
+    /// pyro: paints an inline view-transition participant `id` from its enclosing inline root(s),
+    /// translated by `offset` (device px) so `id`'s inline bounding box top-left lands at `phase`.
+    pub(crate) fn render_inline_participant(
+        &self,
+        scene: &mut impl PaintScene,
+        id: NodeId,
+        offset: (f64, f64),
+    ) -> bool {
+        fn holds_child(root: NodeId, children: &[NodeId], target: NodeId) -> bool {
+            children.iter().any(|&c| c == target && c != root)
+        }
+        let mut child = id;
+        let mut cur = self.dom.get_node(id).and_then(|n| n.parent);
+        let roots: Vec<NodeId> = loop {
+            let Some(r) = cur else { return false };
+            let Some(n) = self.dom.get_node(r) else { return false };
+            if n.flags.is_inline_root() {
+                break vec![r];
+            }
+            let anon: Vec<NodeId> = n
+                .anonymous_blocks
+                .iter()
+                .copied()
+                .filter(|&a| {
+                    self.dom
+                        .get_node(a)
+                        .is_some_and(|an| an.flags.is_inline_root() && holds_child(a, &an.children, child))
+                })
+                .collect();
+            if !anon.is_empty() {
+                break anon;
+            }
+            child = r;
+            cur = n.parent;
+        };
+        let prev_only = self.draw_text_context.borrow_mut().only_within.replace(id);
+        for root_id in roots {
+            let Some(ifc_node) = self.dom.get_node(root_id) else { continue };
+            let layout = ifc_node.final_layout();
+            let scaled_pb = (layout.padding + layout.border + ifc_node.gutter_insets()).map(f64::from);
+            let scroll = ifc_node.scroll_offset();
+            let content_position = Point {
+                x: scaled_pb.left - scroll.x,
+                y: scaled_pb.top - scroll.y,
+            };
+            let doc_t = self.doc_transform_of(root_id);
+            let transform = Affine::translate(offset) * self.scrolled_transform(ifc_node, doc_t);
+            let cx = self.element_cx(ifc_node, *layout, transform, None);
+            cx.draw_inline_layout(scene, content_position);
+        }
+        self.draw_text_context.borrow_mut().only_within = prev_only;
+        true
+    }
+
     /// pyro: `text-combine-upright: all` text wider than its 1em square (an inline-block of
     /// `horizontal-tb` writing in a vertical line, Stylo's `adjust_for_text_combine_upright`) is
     /// compressed horizontally to fit it, from its left edge (CSS Writing Modes 4 § 9.1.1: the UA
@@ -4455,6 +4561,9 @@ impl ElementCx<'_, '_> {
         transform: Affine,
         tops: Option<crate::text::LineTops>,
     ) {
+        if self.context.is_inline_transition_excluded(fragment.node, self.node.id) {
+            return;
+        }
         let Some(node) = self.context.dom.get_node(fragment.node) else {
             return;
         };
