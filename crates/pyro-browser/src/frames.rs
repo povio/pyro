@@ -1706,6 +1706,8 @@ pub(crate) struct FullscreenContainer {
     /// The legacy `allowpaymentrequest` attribute (`allow="payment *"`).
     pub allowpaymentrequest: bool,
     pub allow: Option<String>,
+    /// The container's raw `src` attribute, for `potential-permissions-policy-violation` reports.
+    pub src: Option<String>,
     /// A `sandbox` without `allow-same-origin`: the declared origin is opaque, as its document's.
     pub sandboxed: bool,
     /// For a sandboxed container, the origin its `src` (`'src'` in `allow`) names, which its opaque
@@ -1754,6 +1756,7 @@ pub(crate) fn fullscreen_container(dom: &pyro_dom::Dom, owner: NodeId, parent_or
         allowfullscreen: attr("allowfullscreen").is_some(),
         allowpaymentrequest: attr("allowpaymentrequest").is_some(),
         allow: attr("allow"),
+        src: attr("src"),
         sandboxed,
         sandbox_src_origin,
         declared_origin,

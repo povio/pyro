@@ -275,6 +275,9 @@ enum Step {
     /// pyro: the sheet of an `xml-stylesheet` processing instruction, as a `<style>` element of that
     /// key (the node's own) with the instruction's `media`.
     PiSheet(u64, std::rc::Rc<str>, String),
+    /// pyro: the external sheet of an `xml-stylesheet` processing instruction, as a `<link rel=stylesheet>`
+    /// carrying its response URL, sheet cache key, optional `Referrer-Policy`, and `media`.
+    PiLink(u64, String, String, Option<String>, String),
     Close,
     /// Text standing for element `.0`'s children.
     Synthetic(u32, String, TextKind),
@@ -635,11 +638,20 @@ impl Dom {
             }
             let id = self.id_of(c);
             let Some(sheet) = self.pi_stylesheet(id) else { continue };
-            let Some(text) = (opts.style_text)(id).filter(|text| !text.is_empty()) else { continue };
-            sheets.push((render_key(id), std::rc::Rc::<str>::from(text), sheet.media));
+            if let Some(href) = (opts.stylesheet_href)(id) {
+                sheets.push(Step::PiLink(
+                    render_key(id),
+                    href,
+                    self.sheet_key(id),
+                    self.sheet_policies.get(&c).cloned(),
+                    sheet.media,
+                ));
+            } else if let Some(text) = (opts.style_text)(id).filter(|text| !text.is_empty()) {
+                sheets.push(Step::PiSheet(render_key(id), std::rc::Rc::<str>::from(text), sheet.media));
+            }
         }
-        for (key, text, media) in sheets.into_iter().rev() {
-            stack.push(Step::PiSheet(key, text, media));
+        for step in sheets.into_iter().rev() {
+            stack.push(step);
         }
     }
 
@@ -695,6 +707,24 @@ impl Dom {
                     sink.open(key, "style", &name, attrs, false, false);
                     sink.text(key | SYNTHETIC_TEXT, &text, TextKind::Style);
                     sink.close("style");
+                    continue;
+                }
+                Step::PiLink(key, href, sheet_key, policy, media) => {
+                    let name = QualName::new(None, ns!(html), markup5ever::local_name!("link"));
+                    let plain = |local: &str| Cow::Owned(QualName::new(None, ns!(), local.into()));
+                    let sheet_attr = engine_name(&walk_nonce, SHEET_ATTRIBUTE);
+                    let policy_attr = engine_name(&walk_nonce, SHEET_POLICY_ATTRIBUTE);
+                    let mut attrs = Vec::with_capacity(5);
+                    attrs.push(RAttr { name: plain("rel"), value: Cow::Borrowed("stylesheet"), valueless: false });
+                    attrs.push(RAttr { name: plain("href"), value: Cow::Borrowed(href.as_str()), valueless: false });
+                    attrs.push(RAttr { name: plain(&sheet_attr), value: Cow::Borrowed(sheet_key.as_str()), valueless: false });
+                    if let Some(policy) = policy.as_deref() {
+                        attrs.push(RAttr { name: plain(&policy_attr), value: Cow::Borrowed(policy), valueless: false });
+                    }
+                    if !media.is_empty() {
+                        attrs.push(RAttr { name: plain("media"), value: Cow::Borrowed(media.as_str()), valueless: false });
+                    }
+                    sink.open(key, "link", &name, &attrs, true, false);
                     continue;
                 }
                 Step::DetailsSlot(key, content, kids, kids_scope) => {

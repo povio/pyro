@@ -1690,21 +1690,29 @@ fn permissions_policy_in(
     } else {
         Some(crate::loader::origin_of(url)).filter(|o| o != "null")
     };
-    inherit(
-        &pd,
-        &Container {
-            allowfullscreen: container.allowfullscreen,
-            allowpaymentrequest: container.allowpaymentrequest,
-            allow: container.allow.as_deref(),
-            parent_origin: parent_origin.as_deref(),
-            declared_origin: container.declared_origin.as_deref(),
-            sandboxed: container.sandboxed,
-            sandbox_src_origin: container.sandbox_src_origin.as_deref(),
-            child_precursor: child_precursor.as_deref(),
-            opaque_src: container.opaque_src,
-        },
-        child_origin.as_deref(),
-    )
+    let container_arg = Container {
+        allowfullscreen: container.allowfullscreen,
+        allowpaymentrequest: container.allowpaymentrequest,
+        allow: container.allow.as_deref(),
+        parent_origin: parent_origin.as_deref(),
+        declared_origin: container.declared_origin.as_deref(),
+        sandboxed: container.sandboxed,
+        sandbox_src_origin: container.sandbox_src_origin.as_deref(),
+        child_precursor: child_precursor.as_deref(),
+        opaque_src: container.opaque_src,
+    };
+    if let Some(allow_attr) = container.allow.as_deref() {
+        if !url.starts_with("about:") || container.src.is_none() {
+            pyro_webapi::permissions_policy::report_potential_violations(
+                &pd,
+                allow_attr,
+                container.src.as_deref(),
+                &container_arg,
+                child_origin.as_deref(),
+            );
+        }
+    }
+    inherit(&pd, &container_arg, child_origin.as_deref())
 }
 
 pub(crate) fn create(
