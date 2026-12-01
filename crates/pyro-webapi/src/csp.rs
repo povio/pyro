@@ -621,7 +621,14 @@ impl SourceLocation {
     /// The location of the page script running in `s`, `None` when none is on the stack (only
     /// engine-internal frames, or a stack the engine could not give).
     pub fn running(s: &Scope<'_>) -> Option<SourceLocation> {
-        let (url, line, column) = running_script_location(s)?;
+        let (mut url, line, column) = running_script_location(s)?;
+        if url.starts_with("https://opaque.invalid/pyro-sanitized/") {
+            if let Ok(page) = crate::target::page_of(s) {
+                if let Some(real) = page.resolve_sanitized_script_url(&url) {
+                    url = real;
+                }
+            }
+        }
         Some(SourceLocation { source_file: strip_source_file(&url), line, column })
     }
 

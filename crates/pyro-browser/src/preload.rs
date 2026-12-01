@@ -487,6 +487,10 @@ impl Preloads {
         self.import_map_integrity.get(url).cloned()
     }
 
+    pub(crate) fn has_module(&self, url: &str) -> bool {
+        self.modules.contains_key(url)
+    }
+
     /// HTML "fetch a single module script": a module response's `Referrer-Policy` becomes the
     /// referrer policy of the modules it imports.
     pub(crate) fn note_module_referrer_policy(&mut self, key: String, policy: pyro_net::ReferrerPolicy) {

@@ -5323,14 +5323,23 @@ impl Browser {
             && opts.module.is_none_or(|ty| ty == ModuleType::JavaScript)
             && opts.crossorigin.as_deref().is_none_or(|c| !c.eq_ignore_ascii_case("use-credentials"));
         if shared {
-            // CSP: the element's own check (its nonce and parser metadata, violations at the
-            // element) before it joins the document's module fetches, which then attach its
-            // guard instead of checking the request again.
-            let guard = match self.script_csp_check(page, &url, None, opts.element, opts.parser_inserted, None, None) {
-                Ok(guard) => guard,
-                Err(error) => {
-                    self.scheduler().post(TaskSource::Networking, move |b| done(b, Err(error)));
-                    return;
+            // HTML / CSP3: if `<link rel="modulepreload">` already fetched this URL into the
+            // document's module map, `<script type="module" src="...">` reuses that entry without
+            // starting a new fetch or running a second `script-src` check (which would fail
+            // `'strict-dynamic'` on a parser-inserted `<script>`).
+            let already_preloaded = self.doc(page).is_some_and(|d| d.preloads.has_module(&url));
+            let guard = if already_preloaded {
+                None
+            } else {
+                // CSP: the element's own check (its nonce and parser metadata, violations at the
+                // element) before it joins the document's module fetches, which then attach its
+                // guard instead of checking the request again.
+                match self.script_csp_check(page, &url, None, opts.element, opts.parser_inserted, None, None) {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        self.scheduler().post(TaskSource::Networking, move |b| done(b, Err(error)));
+                        return;
+                    }
                 }
             };
             let options = self.script_fetch_options(page, &opts);
@@ -6508,11 +6517,7 @@ impl Browser {
         let sanitized_url = bindings
             .as_ref()
             .filter(|dom| dom.script_url_muted_exact(url))
-            .map(|dom| {
-                let s = "https://opaque.invalid/pyro-sanitized".to_owned();
-                dom.set_script_errors_muted(&s, true);
-                s
-            })
+            .map(|dom| dom.register_sanitized_script_url(url))
             .or_else(|| {
                 let info = element.dom.try_borrow().ok()?.script_info(element.node).ok()?;
                 if info.src.is_some()
