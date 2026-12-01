@@ -5607,9 +5607,42 @@ pub(crate) fn ready_state(page: &PageDom, doc: NodeId) -> &'static str {
     page.ready_state(doc)
 }
 
-pub(crate) fn document_cookie(page: &PageDom, doc: NodeId) -> String {
-    let url = page.dom.borrow().document_data(doc).map(|d| d.url.to_string()).unwrap_or_default();
-    let (Some(net), Ok(url)) = (page.net.borrow().clone(), pyro_net::Url::parse(&url)) else { return String::new() };
+fn cookie_url_for(page: &PageDom, doc: NodeId, realm_origin: Option<&str>) -> Option<pyro_net::Url> {
+    let (raw, fallback) = {
+        let dom = page.dom.borrow();
+        let raw = dom.document_data(doc).map(|d| d.url.to_string()).unwrap_or_default();
+        let fallback = dom.document_fallback_base_url(doc).ok().map(str::to_owned);
+        (raw, fallback)
+    };
+    if let Ok(url) = pyro_net::Url::parse(&raw) {
+        if matches!(url.scheme(), "http" | "https") {
+            return Some(url);
+        }
+    }
+    if raw == "about:blank" || raw.is_empty() {
+        if let Some(fb) = fallback {
+            if let Ok(url) = pyro_net::Url::parse(&fb) {
+                if matches!(url.scheme(), "http" | "https") {
+                    return Some(url);
+                }
+            }
+        }
+        if let Some(origin) = realm_origin.filter(|o| o.starts_with("http://") || o.starts_with("https://")) {
+            if let Ok(url) = pyro_net::Url::parse(&format!("{origin}/")) {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn document_cookie_in(page: &PageDom, doc: NodeId, realm_origin: Option<&str>) -> String {
+    if page.document() != doc || !page.is_fully_active() {
+        return String::new();
+    }
+    let (Some(net), Some(url)) = (page.net.borrow().clone(), cookie_url_for(page, doc, realm_origin)) else {
+        return String::new();
+    };
     // A third party without storage access sees no unpartitioned cookies (`crate::storage_access`).
     if page.cookie_blocking().is_some_and(|b| b.blocks(&url)) {
         return String::new();
@@ -5619,9 +5652,13 @@ pub(crate) fn document_cookie(page: &PageDom, doc: NodeId) -> String {
     jar.document_cookie_in(&url, pyro_net::cookies::now_secs(), page.cookie_partition_key().as_deref(), page.cookie_site_context())
 }
 
-pub(crate) fn set_document_cookie(page: &PageDom, doc: NodeId, value: &str) {
-    let url = page.dom.borrow().document_data(doc).map(|d| d.url.to_string()).unwrap_or_default();
-    let (Some(net), Ok(url)) = (page.net.borrow().clone(), pyro_net::Url::parse(&url)) else { return };
+pub(crate) fn set_document_cookie_in(page: &PageDom, doc: NodeId, realm_origin: Option<&str>, value: &str) {
+    if page.document() != doc || !page.is_fully_active() {
+        return;
+    }
+    let (Some(net), Some(url)) = (page.net.borrow().clone(), cookie_url_for(page, doc, realm_origin)) else {
+        return;
+    };
     if !matches!(url.scheme(), "http" | "https") || page.cookie_blocking().is_some_and(|b| b.blocks(&url)) {
         return;
     }

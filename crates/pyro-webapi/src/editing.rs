@@ -596,9 +596,26 @@ fn before_edit(
     transfer: Option<&crate::data_transfer::NativeTransfer>,
 ) -> bool {
     let doc = page.document();
-    input_event_with(page, host, "beforeinput", input_type, data, transfer, true)
-        && page.document() == doc
-        && connected(page, host)
+    if !input_event_with(page, host, "beforeinput", input_type, data, transfer, true)
+        || page.document() != doc
+        || !connected(page, host)
+    {
+        return false;
+    }
+    let text_data = match input_type {
+        "insertText" => data,
+        "insertLineBreak" | "insertParagraph" => Some("\n"),
+        _ => None,
+    };
+    if let Some(text) = text_data {
+        if !crate::input::fire_text_input(page, host, text)
+            || page.document() != doc
+            || !connected(page, host)
+        {
+            return false;
+        }
+    }
+    true
 }
 
 pub(crate) fn apply_edit(

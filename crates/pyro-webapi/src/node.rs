@@ -2341,16 +2341,18 @@ impl JsClass for Document {
         def.accessor(
             "cookie",
             |s, n| {
-                if s.realm().origin().as_deref() == Some("null") {
+                let origin = s.realm().origin();
+                if origin.as_deref() == Some("null") {
                     return Err(JsError::dom("SecurityError", "Cookies are unavailable for an opaque origin."));
                 }
-                Ok(s.string(&crate::html::document_cookie(n.page(), n.id)))
+                Ok(s.string(&crate::html::document_cookie_in(n.page(), n.id, origin.as_deref())))
             },
             |s, n, v| {
-                if s.realm().origin().as_deref() == Some("null") {
+                let origin = s.realm().origin();
+                if origin.as_deref() == Some("null") {
                     return Err(JsError::dom("SecurityError", "Cookies are unavailable for an opaque origin."));
                 }
-                crate::html::set_document_cookie(n.page(), n.id, &dom_string(v)?);
+                crate::html::set_document_cookie_in(n.page(), n.id, origin.as_deref(), &dom_string(v)?);
                 Ok(())
             },
         );

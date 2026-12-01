@@ -683,6 +683,24 @@ impl Io {
             headers: headers.clone(),
             wall_time: wall_time(),
         });
+        // RFC 6455 § 4.1: serialize opening handshakes per (host, port) so at most one
+        // connection to the same host/port is in the CONNECTING handshake state at a time.
+        let handshake_lock = {
+            static LOCKS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<(String, u16), std::sync::Arc<tokio::sync::Mutex<()>>>>> =
+                std::sync::OnceLock::new();
+            let key = (
+                http_url.host_str().unwrap_or_default().to_ascii_lowercase(),
+                http_url.port_or_known_default().unwrap_or(80),
+            );
+            LOCKS
+                .get_or_init(Default::default)
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .entry(key)
+                .or_insert_with(|| std::sync::Arc::new(tokio::sync::Mutex::new(())))
+                .clone()
+        };
+        let _handshake_guard = handshake_lock.lock().await;
         let mut target = http_url.clone();
         target.set_path("/");
         target.set_query(None);
@@ -715,6 +733,7 @@ impl Io {
                 format!("Error during WebSocket handshake: {e}")
             }
         })?;
+        drop(_handshake_guard);
         let status = response.status();
         delivery.observe(|| WebSocketActivity::HandshakeResponseReceived {
             status: status.as_u16(),

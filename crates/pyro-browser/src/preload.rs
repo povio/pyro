@@ -223,6 +223,7 @@ pub struct LinkFetch {
     pub srcset: Option<String>,
     pub sizes: Option<String>,
     pub integrity: Option<String>,
+    pub nonce: Option<String>,
 }
 
 /// The destination a `rel=preload`'s `as` names (HTML "preload": the `as` keywords, matched ASCII
@@ -334,6 +335,7 @@ pub(crate) fn link_header_fetches<'a>(values: impl Iterator<Item = &'a str>, bas
             srcset: srcset.map(str::to_owned),
             sizes: link_param(params, "imagesizes").map(str::to_owned),
             integrity: link_param(params, "integrity").filter(|v| !pyro_webapi::sri::is_empty(v)).map(str::to_owned),
+            nonce: link_param(params, "nonce").map(str::to_owned),
         };
         if !out.contains(&link) {
             out.push(link);
@@ -1400,7 +1402,7 @@ impl Browser {
                         continue;
                     }
                     let Some(finish) = self.module_header(page, &frame, &url, link.integrity) else { continue };
-                    self.fetch_header(page, &frame, &resource_loader, url, ResourceKind::ModuleScript, link.crossorigin, finish);
+                    self.fetch_header(page, &frame, &resource_loader, url, ResourceKind::ModuleScript, link.crossorigin, link.nonce, finish);
                 }
                 kind => {
                     let cors = link.crossorigin.is_some();
@@ -1409,7 +1411,7 @@ impl Browser {
                         // A failed integrity check is reported to the console, as the element's.
                         let _ = preload_outcome(b, page, result, integrity.as_deref(), cors, None);
                     };
-                    self.fetch_header(page, &frame, &resource_loader, url, kind, link.crossorigin, Box::new(finish));
+                    self.fetch_header(page, &frame, &resource_loader, url, kind, link.crossorigin, link.nonce, Box::new(finish));
                 }
             }
         }
@@ -1425,9 +1427,10 @@ impl Browser {
         url: String,
         kind: ResourceKind,
         crossorigin: Option<String>,
+        nonce: Option<String>,
         finish: crate::loader::FetchDone,
     ) {
-        let request = FetchRequest {
+        let mut request = FetchRequest {
             purpose: None,
             csp: None,
             required_csp: None,
@@ -1448,6 +1451,12 @@ impl Browser {
             module: None,
             part: None,
             accept_signature: None,
+        };
+        let finish = if let Some(nonce) = nonce.filter(|n| !n.is_empty()) {
+            let Some(finish) = self.nonce_csp_check(page, &mut request, &nonce, finish) else { return };
+            finish
+        } else {
+            finish
         };
         if let Some(cancel) = self.fetch_preload(page, resource_loader, request, finish) {
             cancel.disarm();
@@ -1528,7 +1537,7 @@ impl Browser {
             self.scheduler().post(TaskSource::Networking, move |b| finish(b, Err("no resource loader".into())));
             return;
         };
-        self.fetch_header(page, frame, &resource_loader, url, ResourceKind::Prefetch, crossorigin, Box::new(finish));
+        self.fetch_header(page, frame, &resource_loader, url, ResourceKind::Prefetch, crossorigin, None, Box::new(finish));
     }
 
     /// The document's `Link` headers with `rel=compression-dictionary`: each is fetched once the

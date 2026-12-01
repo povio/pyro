@@ -2178,7 +2178,7 @@ fn wall_time() -> f64 {
 /// worker's `FetchEvent.request` has it, as the network sees it).
 pub fn default_accept(d: Destination) -> &'static str {
     match d {
-        Destination::Document | Destination::Iframe => {
+        Destination::Document | Destination::Iframe | Destination::Prefetch => {
             "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
         }
         Destination::Style => "text/css,*/*;q=0.1",
