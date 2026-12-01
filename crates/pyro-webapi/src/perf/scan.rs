@@ -524,7 +524,13 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                         continue;
                     }
                     let url = crate::html::resolve_url(&dom, el, &url);
-                    let load_time = if url.starts_with("data:") { Some(0.0) } else { finished.get(&url).copied() };
+                    let load_time = if url.starts_with("data:") {
+                        Some(frame.start.max(0.1))
+                    } else if page.css_image_dimensions(&url).is_none() {
+                        None
+                    } else {
+                        finished.get(&url).copied()
+                    };
                     if load_time.is_none() {
                         waiting |= !failed.contains(&url);
                         continue;
@@ -571,7 +577,7 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                 for (url, kind) in [(first_url(&content), Kind::Image), (background, Kind::BackgroundImage)] {
                     let Some(url) = url else { continue };
                     let url = crate::html::resolve_url(&dom, el, &url);
-                    let load_time = if url.starts_with("data:") { Some(0.0) } else { finished.get(&url).copied() };
+                    let load_time = if url.starts_with("data:") { Some(frame.start.max(0.1)) } else { finished.get(&url).copied() };
                     if load_time.is_none() {
                         waiting |= !failed.contains(&url);
                         continue;

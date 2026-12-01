@@ -3442,12 +3442,14 @@
     constructor(configuration = {}) {
       super();
       const config = readConfiguration(configuration, "Failed to construct 'RTCPeerConnection'", null);
+      const blockedByAllowlist = native.checkWebRtcAllowlist();
+      if (blockedByAllowlist) config.iceServers = [];
       if (livePcs >= MAX_PEER_CONNECTIONS) throw dom("Failed to construct 'RTCPeerConnection': too many peer connections in this page.", 'OperationError');
       livePcs++;
       const gcState = { counted: true };
       if (pcGone) prim.register(pcGone, this, gcState);
       const P = {
-        obj: this, config, closed: false, signalingState: 'stable', iceConnectionState: 'new', connectionState: 'new', gathering: 'new',
+        obj: this, config, blockedByAllowlist, closed: false, signalingState: 'stable', iceConnectionState: 'new', connectionState: 'new', gathering: 'new',
         gcState, transceivers: [], channels: new Set(), channelIds: new Set(), remoteStreams: new Map(), pendingLocal: null, pendingRemote: null, currentLocal: null, currentRemote: null,
         lastOffer: null, lastAnswer: null, chain: [], nnFlag: false, nnAfterChain: false, ufrag: null, pwd: null, cert: null, certs: null, ptMap: new Map(),
         ptUsed: new Map(), mlines: [], seq: 1, dataSeq: config.alwaysNegotiateDataChannels ? 0 : null, midCounter: 0, sctp: null, snap: null, canTrickle: null,
@@ -3457,7 +3459,7 @@
       };
       P.remoteMids = () => remoteMidsOf(P);
       P.recyclable = (i) => recyclable(P, i);
-      loopbackPeers.add(P);
+      if (!blockedByAllowlist) loopbackPeers.add(P);
       pcs.set(this, P);
     }
     get localDescription() { const P = getPc(this, 'localDescription'); return pendingOrCurrent(P.pendingLocal, P.currentLocal); }
@@ -3538,6 +3540,21 @@
         if (P.closed) return closedWhilePending();
         const r = setLocal(P, d);
         updateNegotiationNeeded(P);
+        if (P.blockedByAllowlist) {
+          return PromiseC.resolve(r).then((val) => {
+            if (!P.closed && P.signalingState === 'stable' && P.currentLocal && P.currentRemote && P.iceConnectionState === 'new') {
+              task(() => {
+                if (P.closed || P.iceConnectionState !== 'new') return;
+                P.iceConnectionState = 'failed';
+                P.connectionState = 'failed';
+                P.iceFailed = true;
+                fire(P.obj, new EventC('iceconnectionstatechange'));
+                fire(P.obj, new EventC('connectionstatechange'));
+              });
+            }
+            return val;
+          });
+        }
         return r;
       });
     }
@@ -3557,6 +3574,21 @@
         if (P.closed) return closedWhilePending();
         const r = setRemote(P, d);
         updateNegotiationNeeded(P);
+        if (P.blockedByAllowlist) {
+          return PromiseC.resolve(r).then((val) => {
+            if (!P.closed && P.signalingState === 'stable' && P.currentLocal && P.currentRemote && P.iceConnectionState === 'new') {
+              task(() => {
+                if (P.closed || P.iceConnectionState !== 'new') return;
+                P.iceConnectionState = 'failed';
+                P.connectionState = 'failed';
+                P.iceFailed = true;
+                fire(P.obj, new EventC('iceconnectionstatechange'));
+                fire(P.obj, new EventC('connectionstatechange'));
+              });
+            }
+            return val;
+          });
+        }
         return r;
       });
     }
@@ -3567,6 +3599,7 @@
       } catch (e) {
         return PromiseC.reject(e);
       }
+      if (P.blockedByAllowlist) return PromiseC.resolve(undefined);
       let init;
       try {
         if (candidate !== undefined && candidate !== null && !isObj(candidate)) throw new TypeErrorC("Failed to execute 'addIceCandidate' on 'RTCPeerConnection': The provided value is not of type 'RTCIceCandidateInit'.");

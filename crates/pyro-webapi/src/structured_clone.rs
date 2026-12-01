@@ -19,6 +19,10 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                     if let Some(handle) = crate::opfs::handle_of(s, value) {
                         if let Some(marker) = args.get(3).as_object() {
                             marker.set_index(0, s.boolean(true))?;
+                            return Ok(value);
+                        }
+                        if args.get(3).is_boolean() && args.get(3).to_bool() {
+                            return Ok(value);
                         }
                         return crate::opfs::clone_handle(s, &handle);
                     }

@@ -167,6 +167,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         })?
         .value(),
     )?;
+    natives.set_atom(
+        "speakerSelectionAllowed",
+        s.function("speakerSelectionAllowed", |s, _, _| {
+            let page = crate::target::page_of(s)?;
+            Ok(s.boolean(crate::permissions_policy::check_feature(s, &page, "speaker-selection")))
+        })?
+        .value(),
+    )?;
     let decode = s.function("decode", |s, _this, a| {
         let page = crate::target::page_of(s)?;
         let bytes = crate::encoding::buffer_source_bytes(s, a.get(0))?.unwrap_or_default();

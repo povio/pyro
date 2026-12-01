@@ -2310,10 +2310,17 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
         let wrapper = node_value(s, n.page(), Some(n.id))?;
         crate::media_stream::stream_helper(s, n.page(), "mediaSinkId", &[wrapper])
     });
-    def.method("setSinkId", 1, |s, n, a| {
+    def.promise_method("setSinkId", 1, |s, n, a| {
         a.require(1, "HTMLMediaElement.setSinkId")?;
-        let wrapper = node_value(s, n.page(), Some(n.id))?;
-        crate::media_stream::stream_helper(s, n.page(), "mediaSetSinkId", &[wrapper, a.get(0)])
+        let page = page_rc(n);
+        if !crate::permissions_policy::check_feature(s, &page, "speaker-selection") {
+            return Err(JsError::dom(
+                "NotAllowedError",
+                "Failed to execute 'setSinkId' on 'HTMLMediaElement': Access to the feature \"speaker-selection\" is disallowed by permissions policy.",
+            ));
+        }
+        let wrapper = node_value(s, &page, Some(n.id))?;
+        crate::media_stream::stream_helper(s, &page, "mediaSetSinkId", &[wrapper, a.get(0)])
     });
     def.accessor(
         "onencrypted",

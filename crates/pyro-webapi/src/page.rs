@@ -432,6 +432,8 @@ pub struct PageDom {
     /// pyro: HTML's list of available images, by (absolute URL, CORS state: 0 none, 1 anonymous,
     /// 2 use-credentials), oldest first.
     available_images: RefCell<Vec<((String, u8), AvailableImage)>>,
+    /// Decoded natural `(width, height)` of CSS images loaded for this document (for Element Timing / LCP).
+    css_image_dims: RefCell<FxHashMap<String, (f64, f64)>>,
     /// pyro: SVG `<image>` elements whose last request gave no image, with its URL
     /// ([`PageDom::set_svg_image_broken`]).
     svg_images_broken: RefCell<FxHashMap<NodeId, String>>,
@@ -1406,6 +1408,7 @@ impl PageDom {
             hovered: Cell::new(None),
             images: RefCell::new(FxHashMap::default()),
             available_images: RefCell::new(Vec::new()),
+            css_image_dims: RefCell::new(FxHashMap::default()),
             svg_images_broken: RefCell::new(FxHashMap::default()),
             images_sweep_at: Cell::new(64),
             image_decodes: RefCell::new(FxHashMap::default()),
@@ -4007,6 +4010,17 @@ impl PageDom {
     /// pyro: adds what the completed request for `url` in CORS state `cors` gave to the list of
     /// available images (HTML "update the image data": a successful load), replacing an older
     /// entry for it. The bytes are kept within a budget of their own.
+    pub fn record_css_image_dimensions(&self, url: &str, dims: (f64, f64)) {
+        let mut map = self.css_image_dims.borrow_mut();
+        if map.len() < 512 || map.contains_key(url) {
+            map.insert(url.to_owned(), dims);
+        }
+    }
+
+    pub fn css_image_dimensions(&self, url: &str) -> Option<(f64, f64)> {
+        self.css_image_dims.borrow().get(url).copied()
+    }
+
     pub fn remember_available_image(&self, url: &str, cors: u8, image: AvailableImage) {
         let mut list = self.available_images.borrow_mut();
         list.retain(|(key, existing)| {

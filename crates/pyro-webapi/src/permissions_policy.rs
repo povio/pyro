@@ -111,6 +111,7 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("web-share", SelfOrigin),
         ("webnn", SelfOrigin),
         ("xr-spatial-tracking", SelfOrigin),
+        ("speaker-selection", SelfOrigin),
     ]
 };
 

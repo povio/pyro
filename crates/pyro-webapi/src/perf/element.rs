@@ -359,8 +359,13 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
             name: if image { "image-paint" } else { "text-paint" },
             identifier,
             id,
-            url: source.unwrap_or("").to_owned(),
-            natural: c.natural.or_else(|| source.and_then(data_url_dimensions)).unwrap_or((0.0, 0.0)),
+            url: source
+                .map(|u| if u.starts_with("data:") { u.chars().take(100).collect::<String>() } else { u.to_owned() })
+                .unwrap_or_default(),
+            natural: c
+                .natural
+                .or_else(|| source.and_then(|u| page.css_image_dimensions(u).or_else(|| data_url_dimensions(u))))
+                .unwrap_or((0.0, 0.0)),
             render_time,
             load_time: if image { c.load_time.unwrap_or(0.0) } else { 0.0 },
             paint_time,

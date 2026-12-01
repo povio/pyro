@@ -202,7 +202,7 @@
   }
 
   async function getDirectory() {
-    await undefined;
+    await new Promise((resolve) => native.nextTask(resolve));
     return wrap(native.root());
   }
   return {
