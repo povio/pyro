@@ -633,6 +633,12 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
         false
     }
 
+    /// pyro: whether `stretch` heights of the container's children resolve against the container's
+    /// own containing block (true for split inlines, false for the quirks-mode percentage height quirk).
+    fn block_container_passes_stretch_height(&self, node_id: NodeId) -> bool {
+        self.block_container_passes_percentage_height(node_id)
+    }
+
     /// pyro: the border-box height the container's children resolve percentage heights against
     /// when its own height is not known: a multi-column container's strip, laid out as tall as its
     /// content, whose children's percentages resolve against the column height.

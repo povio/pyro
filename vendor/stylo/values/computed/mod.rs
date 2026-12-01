@@ -556,6 +556,38 @@ impl<'a> Context<'a> {
         self.element_context.lookup_function(stylist, self.current_scope(), name, scope_skip)
     }
 
+    pub(crate) fn matches_function_container(
+        &self,
+        stylist: &Stylist,
+        condition: &crate::stylesheets::container_rule::ContainerCondition,
+    ) -> bool {
+        let mut flags = ComputedValueFlags::empty();
+        let originating = self.builder.pseudo.is_some().then_some(self.builder.inherited_style);
+        let matched = self.element_context.matches_container(stylist, condition, originating, &mut flags);
+        if !flags.is_empty() {
+            self.builder.add_flags(flags);
+        }
+        if condition.has_size_query() {
+            self.builder.add_flags(ComputedValueFlags::USES_CONTAINER_UNITS);
+            self.rule_cache_conditions.borrow_mut().set_uncacheable();
+        }
+        matched
+    }
+
+    pub(crate) fn matches_function_media(
+        &self,
+        stylist: &Stylist,
+        media: &crate::media_queries::MediaList,
+    ) -> bool {
+        self.builder.add_flags(ComputedValueFlags::USES_VIEWPORT_UNITS);
+        self.rule_cache_conditions.borrow_mut().set_uncacheable();
+        media.evaluate(
+            stylist.device(),
+            self.quirks_mode,
+            &mut crate::stylesheets::CustomMediaEvaluator::none(),
+        )
+    }
+
     /// Returns the random base value for the given random cache key. This constructs a
     /// PRNG seed by hashing the components of the key's specified random cache name,
     /// and then generating a random value from the seed. This ensures that the same
