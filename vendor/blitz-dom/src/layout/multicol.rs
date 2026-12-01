@@ -2259,15 +2259,24 @@ impl LayoutPassState<'_> {
                 if candidate.containing_block.is_some() {
                     continue;
                 }
-                let y = candidate.static_position.y.area.start;
-                let ends_early = columns.fragments.iter().any(|f| {
-                    !f.spanner
-                        && f.end.is_finite()
-                        && (f.end - y).abs() <= EPSILON
-                        && f.end + f.offset.y < f.top + f.height - f.extended - EPSILON
-                });
+                let area = candidate.static_position.y.area;
+                let (y, bias_earlier) = match candidate.static_position.y.align.keyword {
+                    taffy::AxisStaticEdge::Start => (area.start, false),
+                    taffy::AxisStaticEdge::Center => {
+                        let mid = (area.start + area.end) * 0.5;
+                        (mid, mid > area.start + EPSILON)
+                    }
+                    taffy::AxisStaticEdge::End => (area.end, area.end > area.start + EPSILON),
+                };
+                let ends_early = !bias_earlier
+                    && columns.fragments.iter().any(|f| {
+                        !f.spanner
+                            && f.end.is_finite()
+                            && (f.end - y).abs() <= EPSILON
+                            && f.end + f.offset.y < f.top + f.height - f.extended - EPSILON
+                    });
                 let (dx, dy) = columns.shift_at(
-                    if ends_early || columns.fragment_at(y).is_some_and(|f| f.spanner && f.start == y) {
+                    if bias_earlier || ends_early || columns.fragment_at(y).is_some_and(|f| f.spanner && f.start == y) {
                         y - EPSILON
                     } else {
                         y
