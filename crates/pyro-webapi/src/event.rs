@@ -220,6 +220,7 @@ pub struct EventFields {
     pub media_query: String,
     pub media_matches: bool,
     pub touch: Option<Rc<TouchLists>>,
+    pub(crate) touch_objects: Option<[Vec<Persistent>; 3]>,
     /// `AnimationEvent.animationName`.
     pub animation_name: String,
     pub css_animation: Option<Persistent>,
@@ -2942,14 +2943,18 @@ fn event_target_key(s: &Scope<'_>, v: pyro_js::Value<'_>) -> Option<TargetKey> {
     s.unwrap::<crate::target::EventTarget>(v).map(|t| t.key)
 }
 
-/// A `TouchList`'s state: the touches, wrapped on access.
+/// A `TouchList`'s state: the touches, wrapped on access (or preserved from `TouchEventInit`).
 pub struct TouchListData {
     page: Rc<PageDom>,
     points: Vec<TouchPoint>,
+    objects: Vec<Option<Persistent>>,
 }
 
 impl TouchListData {
     fn touch<'s>(&self, s: &Scope<'s>, i: usize) -> JsResult<Option<pyro_js::Value<'s>>> {
+        if let Some(Some(obj)) = self.objects.get(i) {
+            return Ok(Some(obj.get(s)));
+        }
         let Some(point) = self.points.get(i) else { return Ok(None) };
         Ok(Some(s.wrap::<Touch>(Rc::new(TouchData { page: self.page.clone(), point: point.clone() }), None)?.value()))
     }
@@ -2974,55 +2979,78 @@ impl JsClass for TouchList {
     }
 }
 
-/// A `TouchList` over `points`.
-fn touch_list<'s>(s: &Scope<'s>, page: &Rc<PageDom>, points: &[TouchPoint]) -> JsResult<pyro_js::Value<'s>> {
-    Ok(s.wrap::<TouchList>(Rc::new(TouchListData { page: page.clone(), points: points.to_vec() }), None)?.value())
+/// A `TouchList` over `points` and optional preserved `Touch` objects.
+fn touch_list<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    points: Vec<TouchPoint>,
+    objects: Vec<Option<Persistent>>,
+) -> JsResult<pyro_js::Value<'s>> {
+    Ok(s.wrap::<TouchList>(Rc::new(TouchListData { page: page.clone(), points, objects }), None)?.value())
 }
 
-fn touch_points<'s>(s: &Scope<'s>, init: Option<Object<'s>>, name: &'static str) -> JsResult<Vec<TouchPoint>> {
+fn touch_points<'s>(s: &Scope<'s>, init: Option<Object<'s>>, name: &'static str) -> JsResult<(Vec<TouchPoint>, Vec<Persistent>)> {
     let Some(list) = init.map(|o| o.get_atom(name)).transpose()?.and_then(|v| v.as_object()) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     let mut out = Vec::new();
+    let mut objs = Vec::new();
     for i in 0..list.get_atom("length")?.to_number()? as u32 {
         let v = list.get_index(i)?;
         let touch = s.unwrap::<Touch>(v).ok_or_else(|| {
             JsError::Type(format!("Failed to construct 'TouchEvent': Failed to read the '{name}' property from 'TouchEventInit': Failed to convert value to 'Touch'.").into())
         })?;
         out.push(touch.point.clone());
+        objs.push(Persistent::new(s, v));
     }
-    Ok(out)
+    Ok((out, objs))
 }
 
 fn fill_touch<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
     fill_ui(s, f, init)?;
     fill_modifiers(f, init)?;
-    f.touch = Some(Rc::new(TouchLists {
-        touches: touch_points(s, init, "touches")?,
-        target_touches: touch_points(s, init, "targetTouches")?,
-        changed_touches: touch_points(s, init, "changedTouches")?,
-    }));
+    let (touches, touches_objs) = touch_points(s, init, "touches")?;
+    let (target_touches, target_objs) = touch_points(s, init, "targetTouches")?;
+    let (changed_touches, changed_objs) = touch_points(s, init, "changedTouches")?;
+    f.touch = Some(Rc::new(TouchLists { touches, target_touches, changed_touches }));
+    f.touch_objects = Some([touches_objs, target_objs, changed_objs]);
     Ok(())
 }
 
-fn retarget_touches(e: &EventData, points: &[TouchPoint]) -> Vec<TouchPoint> {
+fn retarget_touches(
+    e: &EventData,
+    points: &[TouchPoint],
+    objs: Option<&[Persistent]>,
+) -> (Vec<TouchPoint>, Vec<Option<Persistent>>) {
     let cur = e.state.borrow().current_target;
-    let Some(cur) = cur else { return points.to_vec() };
+    let Some(cur) = cur else {
+        let kept = match objs {
+            Some(list) => list.iter().map(|p| Some(p.clone())).collect(),
+            None => Vec::new(),
+        };
+        return (points.to_vec(), kept);
+    };
     let dom = e.page.dom.borrow();
     let viewer = match cur {
         TargetKey::Node(_) => cur,
         _ => dom.node_key(e.page.document()).unwrap_or(cur),
     };
-    points
-        .iter()
-        .map(|p| {
-            let mut p = p.clone();
-            if let Some(t) = p.target {
-                p.target = Some(dom.retarget_live(t, viewer));
+    let mut out_points = Vec::with_capacity(points.len());
+    let mut out_objs = Vec::with_capacity(points.len());
+    for (i, p) in points.iter().enumerate() {
+        let mut p = p.clone();
+        let mut retargeted = false;
+        if let Some(t) = p.target {
+            let rt = dom.retarget_live(t, viewer);
+            if rt != t {
+                p.target = Some(rt);
+                retargeted = true;
             }
-            p
-        })
-        .collect()
+        }
+        out_points.push(p);
+        out_objs.push(if retargeted { None } else { objs.and_then(|list| list.get(i).cloned()) });
+    }
+    (out_points, out_objs)
 }
 
 pub struct TouchEvent;
@@ -3033,19 +3061,25 @@ impl JsClass for TouchEvent {
     fn define(def: &mut ClassDef<Self>) {
         def.constructor(1, |s, nt, a| construct::<TouchEvent>(s, nt, a, EventInterface::TouchEvent, fill_touch));
         def.getter("touches", |s, e| {
-            let lists = e.fields.borrow().touch.clone().unwrap_or_default();
-            let points = retarget_touches(e, &lists.touches);
-            touch_list(s, &e.page, &points)
+            let fields = e.fields.borrow();
+            let lists = fields.touch.clone().unwrap_or_default();
+            let (points, objs) = retarget_touches(e, &lists.touches, fields.touch_objects.as_ref().map(|a| a[0].as_slice()));
+            drop(fields);
+            touch_list(s, &e.page, points, objs)
         });
         def.getter("targetTouches", |s, e| {
-            let lists = e.fields.borrow().touch.clone().unwrap_or_default();
-            let points = retarget_touches(e, &lists.target_touches);
-            touch_list(s, &e.page, &points)
+            let fields = e.fields.borrow();
+            let lists = fields.touch.clone().unwrap_or_default();
+            let (points, objs) = retarget_touches(e, &lists.target_touches, fields.touch_objects.as_ref().map(|a| a[1].as_slice()));
+            drop(fields);
+            touch_list(s, &e.page, points, objs)
         });
         def.getter("changedTouches", |s, e| {
-            let lists = e.fields.borrow().touch.clone().unwrap_or_default();
-            let points = retarget_touches(e, &lists.changed_touches);
-            touch_list(s, &e.page, &points)
+            let fields = e.fields.borrow();
+            let lists = fields.touch.clone().unwrap_or_default();
+            let (points, objs) = retarget_touches(e, &lists.changed_touches, fields.touch_objects.as_ref().map(|a| a[2].as_slice()));
+            drop(fields);
+            touch_list(s, &e.page, points, objs)
         });
         def.getter("ctrlKey", |s, e| Ok(s.boolean(e.fields.borrow().ctrl_key)));
         def.getter("shiftKey", |s, e| Ok(s.boolean(e.fields.borrow().shift_key)));

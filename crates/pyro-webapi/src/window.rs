@@ -254,6 +254,9 @@ where
         "Ink",
         "DelegatedInkTrailPresenter",
         "EyeDropper",
+        "PushManager",
+        "CrashReportContext",
+        "Viewport",
         "SpeechGrammar",
         "SpeechGrammarList",
         "SpeechRecognitionErrorEvent",
@@ -294,6 +297,13 @@ where
     }
     speech_recognition_global!("SpeechRecognition");
     speech_recognition_global!("webkitSpeechRecognition");
+    def.global_getter("crashReport", |s, w| {
+        if !w.page().is_fully_active() {
+            return Ok(s.null());
+        }
+        crate::navigator_extras::member(s, w.page(), "crashReport")
+    });
+    def.global_getter("viewport", |s, w| crate::navigator_extras::member(s, w.page(), "viewport"));
     // Geolocation interfaces: data properties once read. GeolocationPosition and GeolocationCoordinates are
     // [SecureContext]; the other two are exposed everywhere.
     macro_rules! geolocation_global {
@@ -813,6 +823,18 @@ impl JsClass for Navigator {
         def.promise_method("getBattery", 0, |s, p, _a| crate::battery::get_battery(s, p));
         def.promise_method("setAppBadge", 0, |s, _p, a| set_app_badge(s, a));
         def.promise_method("clearAppBadge", 0, |s, _p, _a| resolved_undefined(s));
+        def.promise_method("getInstalledRelatedApps", 0, |s, p, _a| {
+            if !matches!(p.container(), crate::page::FrameContainer::Top) {
+                return Err(JsError::dom(
+                    "InvalidStateError",
+                    "getInstalledRelatedApps() is only supported in top-level browsing contexts.",
+                ));
+            }
+            let arr = s.array(&[])?.value();
+            let promise = s.global().get_atom("Promise")?.as_object().ok_or_else(|| JsError::Type("Promise unavailable".into()))?;
+            let resolve = promise.get_atom("resolve")?.as_object().ok_or_else(|| JsError::Type("Promise.resolve unavailable".into()))?;
+            resolve.call(Some(promise), &[arr])
+        });
         def.method("sendBeacon", 1, |s, p, a| {
             a.require(1, "Navigator.sendBeacon")?;
             let url = crate::util::dom_string(a.get(0))?;
@@ -957,6 +979,7 @@ impl JsClass for Screen {
         def.getter("availTop", |s, _p| Ok(s.number(0.0)));
         def.getter("colorDepth", |s, _p| Ok(s.number(24.0)));
         def.getter("pixelDepth", |s, _p| Ok(s.number(24.0)));
+        def.getter("isExtended", |s, _p| Ok(s.boolean(false)));
         def.getter("orientation", |s, p| {
             let key = viewport_identity(p, ViewportTarget::Orientation);
             same_object(s, p, key, || {

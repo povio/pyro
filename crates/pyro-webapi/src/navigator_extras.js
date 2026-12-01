@@ -41,20 +41,26 @@
   // `brands`, a plain one from getHighEntropyValues.
   const brandList = (list) => list.map((b) => ({ brand: b.brand, version: b.version }));
 
+  const uaDataSet = new WeakSet();
   class NavigatorUAData {
-    constructor(t) {
-      if (t !== token) throw illegal('NavigatorUAData');
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('NavigatorUAData');
+      uaDataSet.add(this);
     }
     get brands() {
+      if (!uaDataSet.has(this)) throw illegalOp('brands', 'NavigatorUAData');
       return freeze(brandList(native.uaLow().brands));
     }
     get mobile() {
+      if (!uaDataSet.has(this)) throw illegalOp('mobile', 'NavigatorUAData');
       return native.uaLow().mobile;
     }
     get platform() {
+      if (!uaDataSet.has(this)) throw illegalOp('platform', 'NavigatorUAData');
       return native.uaLow().platform;
     }
     getHighEntropyValues(hints) {
+      if (!uaDataSet.has(this)) return rejected(illegalOp('getHighEntropyValues', 'NavigatorUAData'));
       if (arguments.length === 0) {
         return rejected(new TypeErrorC("Failed to execute 'getHighEntropyValues' on 'NavigatorUAData': 1 argument required, but only 0 present."));
       }
@@ -76,6 +82,7 @@
       return resolved(out);
     }
     toJSON() {
+      if (!uaDataSet.has(this)) throw illegalOp('toJSON', 'NavigatorUAData');
       return { brands: this.brands, mobile: this.mobile, platform: this.platform };
     }
   }
@@ -1405,6 +1412,105 @@
   enumerate(SpeechSynthesisErrorEvent);
   tag(SpeechSynthesisErrorEvent, 'SpeechSynthesisErrorEvent');
 
+  enumerate(NavigatorUAData);
+
+  // Push API (https://w3c.github.io/push-api/): PushManager.supportedContentEncodings
+  const PUSH_ENCODINGS = freeze(['aes128gcm', 'aesgcm']);
+  class PushManager {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('PushManager');
+    }
+    static get supportedContentEncodings() {
+      return PUSH_ENCODINGS;
+    }
+  }
+  enumerate(PushManager);
+  tag(PushManager, 'PushManager');
+
+  // CrashReportContext API (https://wicg.github.io/crash-reporting/)
+  const crashReportData = new WeakMap();
+  class CrashReportContext {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('CrashReportContext');
+      ownTag(this, 'CrashReportContext');
+      crashReportData.set(this, { initializing: false, initialized: false, maxBytes: 0, entries: new Map() });
+    }
+    initialize(length) {
+      const d = crashReportData.get(this);
+      if (!d) return rejected(illegalOp('initialize', 'CrashReportContext'));
+      if (!native.active()) {
+        return rejected(new DOMExceptionC("Failed to execute 'initialize' on 'CrashReportContext': Document is not fully active.", 'InvalidStateError'));
+      }
+      if (d.initializing || d.initialized) {
+        return rejected(new DOMExceptionC("Failed to execute 'initialize' on 'CrashReportContext': Already initialized.", 'InvalidStateError'));
+      }
+      const n = Number(length);
+      if (n > 5 * 1024 * 1024) {
+        return rejected(new DOMExceptionC("Failed to execute 'initialize' on 'CrashReportContext': Requested size exceeds maximum allowed (5MB).", 'NotAllowedError'));
+      }
+      d.initializing = true;
+      d.maxBytes = n;
+      return new PromiseC((resolve) => {
+        globalThis.setTimeout(() => {
+          d.initialized = true;
+          resolve();
+        }, 0);
+      });
+    }
+    set(key, value) {
+      const d = crashReportData.get(this);
+      if (!d) throw illegalOp('set', 'CrashReportContext');
+      if (!native.active()) {
+        throw new DOMExceptionC("Failed to execute 'set' on 'CrashReportContext': Document is not fully active.", 'InvalidStateError');
+      }
+      if (!d.initialized) {
+        throw new DOMExceptionC("Failed to execute 'set' on 'CrashReportContext': Not initialized.", 'InvalidStateError');
+      }
+      const k = String(key);
+      const v = String(value);
+      const next = new Map(d.entries);
+      next.set(k, v);
+      const obj = {};
+      for (const [ek, ev] of next) obj[ek] = ev;
+      const bytes = new TextEncoder().encode(stringify(obj)).length;
+      if (bytes > d.maxBytes) {
+        throw new DOMExceptionC("Failed to execute 'set' on 'CrashReportContext': Not enough memory.", 'NotAllowedError');
+      }
+      d.entries = next;
+    }
+    delete(key) {
+      const d = crashReportData.get(this);
+      if (!d) throw illegalOp('delete', 'CrashReportContext');
+      if (!native.active()) {
+        throw new DOMExceptionC("Failed to execute 'delete' on 'CrashReportContext': Document is not fully active.", 'InvalidStateError');
+      }
+      if (!d.initialized) {
+        throw new DOMExceptionC("Failed to execute 'delete' on 'CrashReportContext': Not initialized.", 'InvalidStateError');
+      }
+      d.entries.delete(String(key));
+    }
+  }
+  enumerate(CrashReportContext);
+  tag(CrashReportContext, 'CrashReportContext');
+
+  // CSS Viewport Segments API (https://drafts.csswg.org/css-viewport-1/)
+  const viewportData = new WeakSet();
+  class Viewport {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('Viewport');
+      ownTag(this, 'Viewport');
+      viewportData.add(this);
+    }
+    get segments() {
+      if (!viewportData.has(this)) throw illegalOp('segments', 'Viewport');
+      const w = globalThis.innerWidth || 0;
+      const h = globalThis.innerHeight || 0;
+      return [new globalThis.DOMRect(0, 0, w, h)];
+    }
+  }
+  enumerate(Viewport);
+  tag(Viewport, 'Viewport');
+
   enumerate(Permissions);
   enumerate(PermissionStatus);
 
@@ -1412,6 +1518,8 @@
   let keyboard = null;
   let virtualKeyboard = null;
   let ink = null;
+  let crashReport = null;
+  let viewport = null;
   return {
     geolocation: new Geolocation(token),
     Geolocation,
@@ -1431,6 +1539,12 @@
     get ink() {
       return ink ??= new Ink(token);
     },
+    get crashReport() {
+      return crashReport ??= new CrashReportContext(token);
+    },
+    get viewport() {
+      return viewport ??= new Viewport(token);
+    },
     ClipboardItem,
     Notification,
     Clipboard,
@@ -1442,6 +1556,9 @@
     Ink,
     DelegatedInkTrailPresenter,
     EyeDropper,
+    PushManager,
+    CrashReportContext,
+    Viewport,
     SpeechGrammar,
     SpeechGrammarList,
     SpeechRecognition,

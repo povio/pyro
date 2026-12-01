@@ -341,12 +341,14 @@ fn validate_preflight(status: u16, resp: &HeaderMap, req: &Request, origin: &str
             ));
         }
     }
-    let max_age = resp
-        .get(header::ACCESS_CONTROL_MAX_AGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(5)
-        .min(7200);
+    let max_age = match resp.get(header::ACCESS_CONTROL_MAX_AGE).and_then(|v| v.to_str().ok()).map(str::trim) {
+        Some(v) => match v.parse::<i64>() {
+            Ok(n) if n <= 0 => 0,
+            Ok(n) => (n as u64).min(7200),
+            Err(_) => 5,
+        },
+        None => 5,
+    };
     Ok(PreflightEntry {
         methods,
         headers,
