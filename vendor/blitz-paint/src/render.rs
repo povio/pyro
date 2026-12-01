@@ -7798,9 +7798,6 @@ impl ElementCx<'_, '_> {
         let clips = overflow.overflow_x != style::values::computed::Overflow::Visible
             || overflow.overflow_y != style::values::computed::Overflow::Visible;
         drop(style);
-        if clips {
-            scene.push_clip_layer(Fill::NonZero, transform, &Rect::new(0.0, 0.0, width * scale, height * scale));
-        }
         let clip_rect = Rect::new(-1e9, -1e9, 1e9, 1e9);
         let pb = (layout.padding + layout.border).map(f64::from);
         let content_position = Point { x: pb.left * scale, y: pb.top * scale };
@@ -7821,6 +7818,14 @@ impl ElementCx<'_, '_> {
             scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, transform, &border_box, None, Some(backdrop));
             scene.pop_layer();
         }
+        // pyro: SVG 2 / Compositing 2: `<foreignObject>` establishes a stacking context (isolated
+        // compositing group), so descendants with `mix-blend-mode` do not blend with content outside it.
+        let layer_clip = if clips {
+            Rect::new(0.0, 0.0, width * scale, height * scale)
+        } else {
+            Rect::new(-1e6, -1e6, 1e6, 1e6)
+        };
+        scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, transform, &layer_clip, None, None);
         if cx.style.get_inherited_box().visibility == StyloVisibility::Visible {
             cx.draw_background(scene);
             cx.draw_border(scene);
@@ -7837,9 +7842,7 @@ impl ElementCx<'_, '_> {
                 cx.draw_inline_boxes_over_atomics(scene, content_position);
             }
         }
-        if clips {
-            scene.pop_layer();
-        }
+        scene.pop_layer();
     }
 
     /// pyro: see [`Self::draw_svg`]; `false` when the image is drawn from its usvg tree.

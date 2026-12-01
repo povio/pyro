@@ -25432,7 +25432,7 @@ diff --git a/packages/blitz-dom/src/layout/math/fraction.rs b/packages/blitz-dom
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/math/fraction.rs
-@@ -0,0 +1,392 @@
+@@ -0,0 +1,402 @@
 +//! pyro: MathML fractions (`<mfrac>`, MathML Core § 3.3.2), the ordinary kind only: an `mfrac`
 +//! of `display: inline` (its default) with exactly two element children, each in flow, holding
 +//! no block box, with no `::before` or `::after` and no text of its own beside them. Its two
@@ -25690,8 +25690,9 @@ new file mode 100644
 +        // depth lowers its baseline: `measure_math_child`).
 +        // MathML Core § 3.3.2: fraction gap calculations use the numerator's and denominator's ink
 +        // ascent/descent (for token elements, their glyph ink bounds).
-+        let num = self.measure_math_child(numerator, Size::NONE);
-+        let den = self.measure_math_child(denominator, Size::NONE);
++        let mut child_oofs: Vec<(NodeId, taffy::OofCandidates)> = Vec::new();
++        let num = self.measure_math_child_with_oofs(numerator, Size::NONE, Some(&mut child_oofs));
++        let den = self.measure_math_child_with_oofs(denominator, Size::NONE, Some(&mut child_oofs));
 +        let (up, down) = params.shifts((num.ink_ascent, num.ink_descent), (den.ink_ascent, den.ink_descent));
 +        let ascent = (up + num.ascent).max(den.ascent - down);
 +        let descent = (num.descent - up).max(down + den.descent);
@@ -25718,12 +25719,13 @@ new file mode 100644
 +                    style.border().resolve_or_zero(None, resolve_calc_value),
 +                )
 +            };
++            let location = Point {
++                x: inset.left + (content_width - metrics.margin_box_width()) / 2.0 + metrics.margin.left,
++                y: top + metrics.margin.top,
++            };
 +            let layout = taffy::Layout {
 +                order: order as u32,
-+                location: Point {
-+                    x: inset.left + (content_width - metrics.margin_box_width()) / 2.0 + metrics.margin.left,
-+                    y: top + metrics.margin.top,
-+                },
++                location,
 +                size: metrics.size,
 +                scrollable_overflow_rect: metrics.overflow,
 +                scrollbar_size: Size::ZERO,
@@ -25732,6 +25734,12 @@ new file mode 100644
 +                margin: metrics.margin,
 +            };
 +            self.set_unrounded_layout(taffy_node_id(child), &layout);
++            for (cid, oofs) in &mut child_oofs {
++                if *cid == child && !oofs.is_empty() {
++                    oofs.translate(location);
++                    output.oof_candidates.append(oofs);
++                }
++            }
 +        }
 +        // The bar, centred on the math axis (Chromium's `MathMLPainter::PaintFractionBar`).
 +        let bar = (params.thickness > 0.0).then(|| [baseline - params.axis_height - params.thickness / 2.0, params.thickness]);
@@ -25752,6 +25760,8 @@ new file mode 100644
 +                    static_position,
 +                });
 +            }
++        }
++        if !output.oof_candidates.is_empty() {
 +            output.oof_positioning_area = Some(OofPositioningArea {
 +                size: output.size - border.sum_axes(),
 +                offset: Point { x: border.left, y: border.top },
@@ -25829,7 +25839,7 @@ diff --git a/packages/blitz-dom/src/layout/math/mod.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/math/mod.rs
-@@ -0,0 +1,670 @@
+@@ -0,0 +1,711 @@
 +//! pyro: MathML layout (MathML Core § 3): a box class for the MathML elements that have a layout
 +//! algorithm of their own (`NodeFlags::IS_MATH_BOX`), a `MathKind` dispatch, and the OpenType
 +//! MATH constants the algorithms read. An element without one is built and laid out as it was
@@ -26241,6 +26251,15 @@ new file mode 100644
 +    /// height where given (a stretched operator), laid out as an independent formatting context.
 +    #[inline(never)]
 +    pub(crate) fn measure_math_child(&mut self, child: NodeId, known: Size<Option<f32>>) -> ChildMetrics {
++        self.measure_math_child_with_oofs(child, known, None)
++    }
++
++    pub(crate) fn measure_math_child_with_oofs(
++        &mut self,
++        child: NodeId,
++        known: Size<Option<f32>>,
++        mut out_oofs: Option<&mut Vec<(NodeId, taffy::OofCandidates)>>,
++    ) -> ChildMetrics {
 +        let margin = self.nodes[child].layout_style().margin().resolve_or_zero(None, resolve_calc_value);
 +        let inputs = LayoutInput {
 +            run_mode: RunMode::PerformLayout,
@@ -26252,7 +26271,12 @@ new file mode 100644
 +            available_space: Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent },
 +            vertical_margins_are_collapsible: taffy::Line::FALSE,
 +        };
-+        let output = self.compute_child_layout(taffy_node_id(child), inputs);
++        let mut output = self.compute_child_layout(taffy_node_id(child), inputs);
++        if let Some(oofs) = out_oofs.as_deref_mut()
++            && !output.oof_candidates.is_empty()
++        {
++            oofs.push((child, output.oof_candidates.take()));
++        }
 +        // A child without a baseline has one at its bottom border edge (Chromium's
 +        // `FirstBaselineOrSynthesize`).
 +        let baseline = mspace_ascent(&self.nodes[child])
@@ -26319,7 +26343,11 @@ new file mode 100644
 +        let listed: Vec<NodeId> = self.nodes[dom_id].layout_children.borrow().as_ref().map(|c| c.to_vec()).unwrap_or_default();
 +        let Some(ctx) = self.math_context(dom_id, kind, inputs.parent_size.width) else { return LayoutOutput::HIDDEN };
 +        let (flow, out_of_flow): (Vec<NodeId>, Vec<NodeId>) = listed.into_iter().partition(|&child| !self.nodes[child].is_out_of_flow());
-+        let mut metrics: Vec<ChildMetrics> = flow.iter().map(|&child| self.measure_math_child(child, Size::NONE)).collect();
++        let mut child_oofs: Vec<(NodeId, taffy::OofCandidates)> = Vec::new();
++        let mut metrics: Vec<ChildMetrics> = flow
++            .iter()
++            .map(|&child| self.measure_math_child_with_oofs(child, Size::NONE, Some(&mut child_oofs)))
++            .collect();
 +        // The operators of a row stretch to the row's children (Core § 3.2.4.2): an `msqrt`, an
 +        // `mpadded` and a cell lay their children out as a row.
 +        if matches!(kind, MathKind::Row | MathKind::Sqrt | MathKind::Padded | MathKind::Table(TableKind::Cell)) {
@@ -26363,6 +26391,7 @@ new file mode 100644
 +            // A table cell centres its content in the width the column gives it (`text-align: center`).
 +            || kind == MathKind::Table(TableKind::Cell);
 +        let centre = if centred { ((content_box_width - layout.content_width) / 2.0).max(0.0) } else { 0.0 };
++        let mut placed_rects: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(layout.children.len());
 +        for (order, placement) in layout.children.iter().enumerate() {
 +            let metrics = &placement.metrics;
 +            let inline = placement.inline_offset + centre;
@@ -26375,9 +26404,10 @@ new file mode 100644
 +                    style.border().resolve_or_zero(None, resolve_calc_value),
 +                )
 +            };
++            let location = Point { x: left + metrics.margin.left, y: top + metrics.margin.top };
 +            let child_layout = taffy::Layout {
 +                order: order as u32,
-+                location: Point { x: left + metrics.margin.left, y: top + metrics.margin.top },
++                location,
 +                size: metrics.size,
 +                scrollable_overflow_rect: metrics.overflow,
 +                scrollbar_size: Size::ZERO,
@@ -26386,7 +26416,26 @@ new file mode 100644
 +                margin: metrics.margin,
 +            };
 +            self.set_unrounded_layout(taffy_node_id(metrics.id), &child_layout);
++            if metrics.size.width > 0.0 && metrics.size.height > 0.0 {
++                placed_rects.push((location.x, location.y, location.x + metrics.size.width, location.y + metrics.size.height));
++            }
++            for (cid, oofs) in &mut child_oofs {
++                if *cid == metrics.id && !oofs.is_empty() {
++                    oofs.translate(location);
++                    output.oof_candidates.append(oofs);
++                }
++            }
 +        }
++        let mut overlap = false;
++        'check: for (i, &a) in placed_rects.iter().enumerate() {
++            for &b in &placed_rects[i + 1..] {
++                if a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3 {
++                    overlap = true;
++                    break 'check;
++                }
++            }
++        }
++        self.nodes[dom_id].flags.set(crate::node::NodeFlags::FLOW_BOXES_OVERLAP, overlap);
 +
 +        // Out-of-flow children are positioned by their containing block: their static position is
 +        // the content box's start.
@@ -26401,6 +26450,8 @@ new file mode 100644
 +                    static_position,
 +                });
 +            }
++        }
++        if !output.oof_candidates.is_empty() {
 +            output.oof_positioning_area = Some(OofPositioningArea {
 +                size: output.size - ctx.border.sum_axes(),
 +                offset: Point { x: ctx.border.left, y: ctx.border.top },
@@ -60959,7 +61010,7 @@ diff --git a/packages/blitz-dom/src/node/svg_css.rs b/packages/blitz-dom/src/nod
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/node/svg_css.rs
-@@ -0,0 +1,3699 @@
+@@ -0,0 +1,3716 @@
 +//! pyro: an inline `<svg>` subtree as a standalone SVG document for usvg, with
 +//! the page's CSS applied.
 +//!
@@ -62572,6 +62623,23 @@ new file mode 100644
 +            if is_svg && matches!(tag, "image" | "feImage") && local == "href" && !attr.value.starts_with('#') && !attr.value.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) && styles.as_ref().is_some_and(|style| crate::util::image_unoriented(style)) {
 +                self.write_attr(&attr.name, &format!("pyro-unoriented:{}", attr.value), None);
 +                continue;
++            }
++            if is_svg && attr.name.ns == ns!() && local == "requiredExtensions" {
++                // pyro: SVG 2 § 5.8.2: usvg drops any element with `requiredExtensions`. Strip it
++                // when every listed extension URI is supported (XHTML, MathML, SVG).
++                let mut tokens = attr.value.split_ascii_whitespace().peekable();
++                if tokens.peek().is_some()
++                    && tokens.all(|u| {
++                        matches!(
++                            u,
++                            "http://www.w3.org/1999/xhtml"
++                                | "http://www.w3.org/1998/Math/MathML"
++                                | "http://www.w3.org/2000/svg"
++                        )
++                    })
++                {
++                    continue;
++                }
 +            }
 +            if attr.name.ns == ns!() && local == "style" && is_svg {
 +                style_attr = data.inline_declarations();

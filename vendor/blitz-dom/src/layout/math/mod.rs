@@ -409,6 +409,15 @@ impl LayoutPassState<'_> {
     /// height where given (a stretched operator), laid out as an independent formatting context.
     #[inline(never)]
     pub(crate) fn measure_math_child(&mut self, child: NodeId, known: Size<Option<f32>>) -> ChildMetrics {
+        self.measure_math_child_with_oofs(child, known, None)
+    }
+
+    pub(crate) fn measure_math_child_with_oofs(
+        &mut self,
+        child: NodeId,
+        known: Size<Option<f32>>,
+        mut out_oofs: Option<&mut Vec<(NodeId, taffy::OofCandidates)>>,
+    ) -> ChildMetrics {
         let margin = self.nodes[child].layout_style().margin().resolve_or_zero(None, resolve_calc_value);
         let inputs = LayoutInput {
             run_mode: RunMode::PerformLayout,
@@ -420,7 +429,12 @@ impl LayoutPassState<'_> {
             available_space: Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent },
             vertical_margins_are_collapsible: taffy::Line::FALSE,
         };
-        let output = self.compute_child_layout(taffy_node_id(child), inputs);
+        let mut output = self.compute_child_layout(taffy_node_id(child), inputs);
+        if let Some(oofs) = out_oofs.as_deref_mut()
+            && !output.oof_candidates.is_empty()
+        {
+            oofs.push((child, output.oof_candidates.take()));
+        }
         // A child without a baseline has one at its bottom border edge (Chromium's
         // `FirstBaselineOrSynthesize`).
         let baseline = mspace_ascent(&self.nodes[child])
@@ -487,7 +501,11 @@ impl LayoutPassState<'_> {
         let listed: Vec<NodeId> = self.nodes[dom_id].layout_children.borrow().as_ref().map(|c| c.to_vec()).unwrap_or_default();
         let Some(ctx) = self.math_context(dom_id, kind, inputs.parent_size.width) else { return LayoutOutput::HIDDEN };
         let (flow, out_of_flow): (Vec<NodeId>, Vec<NodeId>) = listed.into_iter().partition(|&child| !self.nodes[child].is_out_of_flow());
-        let mut metrics: Vec<ChildMetrics> = flow.iter().map(|&child| self.measure_math_child(child, Size::NONE)).collect();
+        let mut child_oofs: Vec<(NodeId, taffy::OofCandidates)> = Vec::new();
+        let mut metrics: Vec<ChildMetrics> = flow
+            .iter()
+            .map(|&child| self.measure_math_child_with_oofs(child, Size::NONE, Some(&mut child_oofs)))
+            .collect();
         // The operators of a row stretch to the row's children (Core § 3.2.4.2): an `msqrt`, an
         // `mpadded` and a cell lay their children out as a row.
         if matches!(kind, MathKind::Row | MathKind::Sqrt | MathKind::Padded | MathKind::Table(TableKind::Cell)) {
@@ -531,6 +549,7 @@ impl LayoutPassState<'_> {
             // A table cell centres its content in the width the column gives it (`text-align: center`).
             || kind == MathKind::Table(TableKind::Cell);
         let centre = if centred { ((content_box_width - layout.content_width) / 2.0).max(0.0) } else { 0.0 };
+        let mut placed_rects: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(layout.children.len());
         for (order, placement) in layout.children.iter().enumerate() {
             let metrics = &placement.metrics;
             let inline = placement.inline_offset + centre;
@@ -543,9 +562,10 @@ impl LayoutPassState<'_> {
                     style.border().resolve_or_zero(None, resolve_calc_value),
                 )
             };
+            let location = Point { x: left + metrics.margin.left, y: top + metrics.margin.top };
             let child_layout = taffy::Layout {
                 order: order as u32,
-                location: Point { x: left + metrics.margin.left, y: top + metrics.margin.top },
+                location,
                 size: metrics.size,
                 scrollable_overflow_rect: metrics.overflow,
                 scrollbar_size: Size::ZERO,
@@ -554,7 +574,26 @@ impl LayoutPassState<'_> {
                 margin: metrics.margin,
             };
             self.set_unrounded_layout(taffy_node_id(metrics.id), &child_layout);
+            if metrics.size.width > 0.0 && metrics.size.height > 0.0 {
+                placed_rects.push((location.x, location.y, location.x + metrics.size.width, location.y + metrics.size.height));
+            }
+            for (cid, oofs) in &mut child_oofs {
+                if *cid == metrics.id && !oofs.is_empty() {
+                    oofs.translate(location);
+                    output.oof_candidates.append(oofs);
+                }
+            }
         }
+        let mut overlap = false;
+        'check: for (i, &a) in placed_rects.iter().enumerate() {
+            for &b in &placed_rects[i + 1..] {
+                if a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3 {
+                    overlap = true;
+                    break 'check;
+                }
+            }
+        }
+        self.nodes[dom_id].flags.set(crate::node::NodeFlags::FLOW_BOXES_OVERLAP, overlap);
 
         // Out-of-flow children are positioned by their containing block: their static position is
         // the content box's start.
@@ -569,6 +608,8 @@ impl LayoutPassState<'_> {
                     static_position,
                 });
             }
+        }
+        if !output.oof_candidates.is_empty() {
             output.oof_positioning_area = Some(OofPositioningArea {
                 size: output.size - ctx.border.sum_axes(),
                 offset: Point { x: ctx.border.left, y: ctx.border.top },
