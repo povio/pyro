@@ -242,7 +242,9 @@ impl ElementCx<'_, '_> {
                 continue;
             }
             let crosses = rule.from < from_y - 0.5
-                && (rule.to > from_y + 0.5 || ((rule.to - from_y).abs() <= 0.5 && rule.end.is_some()));
+                && (rule.to > from_y + 0.5
+                    || ((rule.to - from_y).abs() <= 0.5 && rule.end.is_some())
+                    || rule.end.is_some_and(|j| rule.to + j.gap >= from_y - 0.5));
             if !crosses {
                 continue;
             }
@@ -276,7 +278,7 @@ impl ElementCx<'_, '_> {
         }
         let mut rules = Vec::new();
         self.multicol_gap_rules(&mut rules);
-        self.paint_gap_rules(scene, clip_rect, &rules, false);
+        self.paint_gap_rules(scene, clip_rect, &rules, true);
     }
 
     fn paint_gap_rules(&self, scene: &mut impl PaintScene, clip_rect: Rect, rules: &[GapRule], merge_solid: bool) {
@@ -422,7 +424,7 @@ impl ElementCx<'_, '_> {
                     continue;
                 }
                 if merge_solid && style == BorderStyle::Solid {
-                    if let Some(entry) = solid_runs.iter_mut().find(|e| e.0 == rule.index && e.1 == horizontal && e.2 == across && e.3 == thickness && e.4 == color) {
+                    if let Some(entry) = solid_runs.iter_mut().find(|e| e.1 == horizontal && e.2 == across && e.3 == thickness && e.4 == color) {
                         entry.5.push((p_from, p_to));
                     } else {
                         solid_runs.push((rule.index, horizontal, across, thickness, color, vec![(p_from, p_to)]));

@@ -4350,6 +4350,30 @@ impl BaseDocument {
             }
         }
 
+        // Record row gaps from the grid's own row track positions so sparse grids and
+        // grids containing empty/sparse row-subgrids still suppress row gaps at breaks
+        // (CSS Grid 1 / CSSWG #11520).
+        if let Some(el) = self.nodes[grid_id].element_data()
+            && let taffy::DetailedLayoutInfo::Grid(info) = &el.detailed_layout_info
+        {
+            let mut prev_end: Option<f32> = None;
+            for (i, pos) in info.rows.positions.iter().enumerate() {
+                if info.rows.collapsed_tracks.iter().any(|r| r.contains(&i)) {
+                    continue;
+                }
+                if let Some(pe) = prev_end {
+                    let gap_start = top + pe;
+                    let gap_end = top + pos.start;
+                    if gap_end > gap_start + EPSILON
+                        && !items.iter().any(|it| it.top < gap_end - EPSILON && it.bottom > gap_start + EPSILON)
+                    {
+                        found.gaps.push((gap_start, gap_end));
+                    }
+                }
+                prev_end = Some(pos.end);
+            }
+        }
+
         if items.is_empty() {
             return;
         }
