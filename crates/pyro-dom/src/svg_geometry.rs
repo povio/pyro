@@ -1194,6 +1194,30 @@ fn text_cell_hittable(computed: &style::properties::ComputedValues) -> bool {
     fill || stroke
 }
 
+/// Whether `el` has an SVG ancestor that never renders (SVG 2 § "Rendered vs. Non-rendered
+/// Elements"): descendants of these containers generate no boxes.
+pub fn has_non_rendered_svg_ancestor(dom: &Dom, el: NodeId) -> bool {
+    let mut current = dom.parent_element(el).ok().flatten();
+    let mut hops = 0;
+    while let Some(id) = current {
+        if let Some(tag) = local_name(dom, id) {
+            if matches!(
+                tag.as_str(),
+                "defs" | "clipPath" | "mask" | "marker" | "pattern" | "symbol"
+                    | "linearGradient" | "radialGradient" | "filter" | "title" | "desc" | "metadata"
+            ) {
+                return true;
+            }
+        }
+        hops += 1;
+        if hops > 4096 {
+            break;
+        }
+        current = dom.parent_element(id).ok().flatten();
+    }
+    false
+}
+
 /// The resolved value `getComputedStyle` reports for the `width` or `height` of a `rect`, `image` or
 /// `foreignObject` (SVG 2 geometry.html "Sizing"): the used size, `auto` being 0 and a percentage or
 /// `calc()` resolved against the nearest viewport. None: the computed value stands.
@@ -1206,6 +1230,9 @@ pub fn resolved_geometry_value(
 ) -> Option<String> {
     let tag = local_name(dom, el)?;
     if !matches!(name, "width" | "height") || !matches!(tag.as_str(), "rect" | "image" | "foreignObject") {
+        return None;
+    }
+    if has_non_rendered_svg_ancestor(dom, el) {
         return None;
     }
     let value = declared.map(str::trim).filter(|v| !v.is_empty() && *v != "auto");
@@ -1500,8 +1527,8 @@ pub fn intersection_list(
     found
 }
 
-/// `checkIntersection` / `checkEnclosure`: whether `el`, or a graphics element below it, is in
-/// that list for `rect`.
+/// `checkIntersection` / `checkEnclosure`: whether `el` (when a graphics element) or every
+/// rendered graphics element below `el` (when a container, with at least one) matches `rect`.
 pub fn check_intersection(
     dom: &Dom,
     layout: &crate::layout::Layout,
@@ -1517,9 +1544,70 @@ pub fn check_intersection(
         to_svg = affine_of(dom, id) * to_svg;
         ancestor = dom.parent_element(id).ok().flatten();
     }
-    let mut any = false;
-    visit_graphics(dom, layout, el, query, enclosure, to_svg, 0, &mut |_| any = true);
-    any
+    let mut seen = false;
+    let mut all_match = true;
+    check_graphics_all(dom, layout, el, query, enclosure, to_svg, 0, &mut seen, &mut all_match);
+    seen && all_match
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_graphics_all(
+    dom: &Dom,
+    layout: &crate::layout::Layout,
+    el: NodeId,
+    query: kurbo::Rect,
+    enclosure: bool,
+    to_svg: kurbo::Affine,
+    depth: u8,
+    seen: &mut bool,
+    all_match: &mut bool,
+) {
+    if depth > 32 || !*all_match {
+        return;
+    }
+    let Some(tag) = local_name(dom, el) else { return };
+    if matches!(
+        tag.as_str(),
+        "defs" | "clipPath" | "mask" | "marker" | "pattern" | "symbol" | "linearGradient" | "radialGradient"
+            | "filter" | "style" | "script" | "title" | "desc" | "metadata"
+    ) || layout.style().has_display_none(dom, el)
+    {
+        return;
+    }
+    let mut matrix = to_svg * affine_of(dom, el);
+    match tag.as_str() {
+        "g" | "a" | "switch" | "svg" => {
+            if tag == "svg" {
+                matrix = matrix * kurbo::Affine::translate((num(dom, el, "x"), num(dom, el, "y")));
+            }
+            for child in dom.element_children(el).into_iter().flatten() {
+                check_graphics_all(dom, layout, child, query, enclosure, matrix, depth + 1, seen, all_match);
+            }
+        }
+        "use" => {
+            let xlink = dom.get_attribute_ns(el, Some("http://www.w3.org/1999/xlink"), "href").ok().flatten();
+            let href = dom.get_attribute(el, "href").ok().flatten().or(xlink);
+            let target = href.and_then(|h| h.strip_prefix('#')).and_then(|id| {
+                let doc = dom.node_document(el).ok()?;
+                dom.get_element_by_id(doc, id).ok().flatten()
+            });
+            let Some(target) = target else { return };
+            let placed = matrix * kurbo::Affine::translate((num(dom, el, "x"), num(dom, el, "y")));
+            let mut any = false;
+            visit_graphics(dom, layout, target, query, enclosure, placed, depth + 1, &mut |_| any = true);
+            *seen = true;
+            if !any {
+                *all_match = false;
+            }
+        }
+        "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "path" | "text" | "image" | "foreignObject" => {
+            *seen = true;
+            if !leaf_matches(dom, layout, el, &tag, query, enclosure, matrix) {
+                *all_match = false;
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Reports `el` when it is a graphics element that matches, or the matching ones below a container.

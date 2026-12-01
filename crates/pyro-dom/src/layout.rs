@@ -7098,7 +7098,7 @@ impl Layout {
                 }
             }
             // (The style's own typed value is the declared one, not the fallback option's used one.)
-            if !used_value && css.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '.') {
+            if !used_value && (matches!(name, "letter-spacing" | "animation-duration") || css.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '.')) {
                 if let Some(value) = self.style.stylo_style(dom, el)
                     .and_then(|style| crate::stylo::precise_typed_numeric(&style, name, &css)) {
                     return Some(value);
@@ -7158,7 +7158,10 @@ impl Layout {
             "display" if self.style.has_display_none(dom, el) => return "none".into(),
             "display" => return self.style.computed_display(dom, el).unwrap_or_default(),
             "pointer-events" if self.style.has_pointer_events_none(dom, el) => return "none".into(),
-            "text-transform" => return self.style.text_transform(dom, el).keyword().into(),
+            "text-transform" => {
+                return self.style.computed_value(dom, el, "text-transform")
+                    .unwrap_or_else(|| self.style.text_transform(dom, el).keyword().into());
+            }
             "overflow-x" | "overflow-y" | "overflow" => {
                 let x = self.style.used_value(dom, el, "overflow-x");
                 let y = self.style.used_value(dom, el, "overflow-y");
@@ -7274,6 +7277,11 @@ impl Layout {
                 }) {
                     return format!("{}px", crate::computed::fmt_num(f64::from(size)));
                 }
+            }
+            // SVG 2: elements inside non-rendered SVG containers (e.g. `<pattern>`, `<defs>`,
+            // `<radialGradient>`) generate no layout boxes, so their computed value stands.
+            if crate::svg_geometry::has_non_rendered_svg_ancestor(dom, el) {
+                return declared.unwrap_or_else(|| "auto".into());
             }
             // SVG 2 geometry: a `rect`, `image` or `foreignObject` reports its used size (a percentage
             // resolved against the viewport, `auto` as 0).
