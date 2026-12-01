@@ -58,6 +58,8 @@ struct GapRule {
     total: usize,
     /// The middle of the gap, across the bar.
     center: f64,
+    /// Half the width of the gap across the bar (`(hi - lo) / 2.0`), for fragment-break suppression.
+    gap_half: f64,
     /// Where the bar starts and ends, along it, and what its ends are: a junction or a cap.
     from: f64,
     to: f64,
@@ -349,7 +351,11 @@ impl ElementCx<'_, '_> {
                 let (mut rule_from, mut rule_to, mut rule_start, mut rule_end) = (rule.from, rule.to, rule.start, rule.end);
                 if let Some((frag_lo, frag_hi)) = frag_bounds {
                     if !rule.vertical {
-                        if rule.center <= frag_lo + 0.5 || rule.center >= frag_hi - 0.5 {
+                        // CSSWG #11520: suppress a row gap decoration if the gap is split across
+                        // a fragmentainer break or is the last/first content at a break boundary.
+                        let gap_lo = rule.center - rule.gap_half;
+                        let gap_hi = rule.center + rule.gap_half;
+                        if gap_lo <= frag_lo + 0.5 || gap_hi >= frag_hi - 0.5 {
                             continue;
                         }
                     } else {
@@ -467,7 +473,12 @@ impl ElementCx<'_, '_> {
             (layout.size.height as f64, layout.size.width as f64, inset.top, inset.bottom, top, bottom)
         };
         let column = self.style.get_column();
-        let flex_direction = self.style.get_position().flex_direction;
+        let flex_direction = match taffy::FlexboxContainerStyle::flex_direction(&self.node.layout_style()) {
+            taffy::FlexDirection::Row => FlexDirection::Row,
+            taffy::FlexDirection::RowReverse => FlexDirection::RowReverse,
+            taffy::FlexDirection::Column => FlexDirection::Column,
+            taffy::FlexDirection::ColumnReverse => FlexDirection::ColumnReverse,
+        };
         let row = matches!(flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
         // Whether the items run from the end of the main axis (the gaps of a line are counted from there).
         let inline_rtl = self.inline_is_reversed();
@@ -532,7 +543,8 @@ impl ElementCx<'_, '_> {
         for (i, gap) in cross.iter().enumerate() {
             let Some((lo, hi)) = *gap else { continue };
             let center = (lo + hi) / 2.0;
-            let rule = |from: f64, to: f64, start: Option<Join>, end: Option<Join>| GapRule { row, vertical: !row, index: i, total: lines_total, center, from, to, start, end, snap_outwards: false };
+            let gap_half = (hi - lo) / 2.0;
+            let rule = |from: f64, to: f64, start: Option<Join>, end: Option<Join>| GapRule { row, vertical: !row, index: i, total: lines_total, center, gap_half, from, to, start, end, snap_outwards: false };
             if cross_break != RuleBreak::Intersection {
                 out.push(rule(content.0, content.1, None, None));
                 continue;
@@ -620,7 +632,7 @@ impl ElementCx<'_, '_> {
             }
             for (j, region) in line_regions.iter().enumerate() {
                 let Some((a, b)) = *region else { continue };
-                out.push(GapRule { row: !row, vertical: row, index: first_gap[k] + j, total: most, center: (a + b) / 2.0, from, to, start, end, snap_outwards: false });
+                out.push(GapRule { row: !row, vertical: row, index: first_gap[k] + j, total: most, center: (a + b) / 2.0, gap_half: (b - a) / 2.0, from, to, start, end, snap_outwards: false });
             }
         }
     }
@@ -702,7 +714,7 @@ impl ElementCx<'_, '_> {
                     }
                 })
                 .collect();
-            Self::grid_pieces(out, false, g, column_gaps, (lo + hi) / 2.0, column.column_rule_break, &bands, &junctions, false);
+            Self::grid_pieces(out, false, g, column_gaps, (lo + hi) / 2.0, (hi - lo) / 2.0, column.column_rule_break, &bands, &junctions, false);
         }
         for h in 0..row_gaps {
             let (lo, hi) = between(rows[h], rows[h + 1]);
@@ -729,14 +741,14 @@ impl ElementCx<'_, '_> {
                     }
                 })
                 .collect();
-            Self::grid_pieces(out, true, h, row_gaps, (lo + hi) / 2.0, column.row_rule_break, &bands, &junctions, inline_rtl);
+            Self::grid_pieces(out, true, h, row_gaps, (lo + hi) / 2.0, (hi - lo) / 2.0, column.row_rule_break, &bands, &junctions, inline_rtl);
         }
     }
 
     /// The rules of one grid gap (css-gaps-1 §3.3): runs of the bands where a rule shows (an item that
     /// spans the gap ends a run, but for `none`, which runs behind it).
     #[allow(clippy::too_many_arguments)]
-    fn grid_pieces(out: &mut Vec<GapRule>, row: bool, index: usize, total: usize, center: f64, mode: RuleBreak, bands: &[Band], junctions: &[Junction], reversed: bool) {
+    fn grid_pieces(out: &mut Vec<GapRule>, row: bool, index: usize, total: usize, center: f64, gap_half: f64, mode: RuleBreak, bands: &[Band], junctions: &[Junction], reversed: bool) {
         let painted = |band: &Band| if mode == RuleBreak::None { band.visible } else { band.exists && band.visible };
         // A rule's end at junction `j`: present whenever a crossing gap exists on at least one side
         // (`touched` distinguishes a real junction with a painted crossing rule from a dangling cap).
@@ -774,7 +786,7 @@ impl ElementCx<'_, '_> {
             } else {
                 (bands[first].from, bands[i].to, j_first, j_last)
             };
-            out.push(GapRule { row, vertical: !row, index, total, center, from, to, start, end, snap_outwards: false });
+            out.push(GapRule { row, vertical: !row, index, total, center, gap_half, from, to, start, end, snap_outwards: false });
             i += 1;
         }
     }
@@ -923,6 +935,7 @@ impl ElementCx<'_, '_> {
                 })
                 .collect();
             let mode = column.column_rule_break;
+            let in_overflow_cols = g >= used_cols.saturating_sub(1);
             let mut i = 0;
             while i < nr {
                 if !bands[i].visible {
@@ -930,7 +943,10 @@ impl ElementCx<'_, '_> {
                     continue;
                 }
                 let first = i;
-                while i + 1 < nr && bands[i + 1].visible && mode == RuleBreak::None {
+                while i + 1 < nr
+                    && bands[i + 1].visible
+                    && (mode == RuleBreak::None || (in_overflow_cols && col_rows[i + 1].has_spanner_before))
+                {
                     i += 1;
                 }
                 let make_join = |j: usize| -> Option<Join> {
@@ -949,6 +965,7 @@ impl ElementCx<'_, '_> {
                     index: g,
                     total: column_gaps,
                     center,
+                    gap_half: (hi - lo) / 2.0,
                     from: bands[first].from,
                     to: bands[i].to,
                     start,
@@ -986,7 +1003,7 @@ impl ElementCx<'_, '_> {
                     }
                 })
                 .collect();
-            Self::grid_pieces(out, true, rgi, total_row_gaps, (lo + hi) / 2.0, column.row_rule_break, &bands, &junctions, inline_rtl);
+            Self::grid_pieces(out, true, rgi, total_row_gaps, (lo + hi) / 2.0, (hi - lo) / 2.0, column.row_rule_break, &bands, &junctions, inline_rtl);
         }
     }
 }

@@ -6836,7 +6836,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
                  // Apply the CSS `mask` (if any) to the content drawn above
                  cx.transform = unscrolled_transform;
-@@ -708,530 +1794,6029 @@
+@@ -708,530 +1794,6065 @@
              },
          );
  
@@ -8054,12 +8054,48 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        // in them.
 +        let mut layout = layout;
 +        if let Some((container, origin)) = self.column_inline_origin.get()
-+            && node.layout_parent.get() == Some(container)
++            && !node.primary_styles().is_some_and(|s| s.get_box().position.is_absolutely_positioned())
 +        {
++            let tree = self.dom.as_ref().tree();
 +            let exact = node.unrounded_layout();
-+            let left = f64::from(origin + exact.location.x) * scale;
-+            let right = left + f64::from(exact.size.width) * scale;
-+            layout.size.width = ((right.round() - left.round()) / scale) as f32;
++            let mut exact_x = exact.location.x;
++            let mut rounded_x = layout.location.x;
++            let mut cur = node.layout_parent.get();
++            let mut direct_child_width = None;
++            let mut prev = node.id;
++            for _ in 0..32 {
++                match cur {
++                    Some(p) if p == container => {
++                        direct_child_width = Some(tree[prev].unrounded_layout().size.width);
++                        break;
++                    }
++                    Some(p) => {
++                        let pnode = &tree[p];
++                        if self.dom.column_fragments(p).is_some()
++                            || pnode.primary_styles().is_some_and(|s| s.get_box().position.is_absolutely_positioned())
++                        {
++                            break;
++                        }
++                        exact_x += pnode.unrounded_layout().location.x;
++                        rounded_x += pnode.final_layout().location.x;
++                        prev = p;
++                        cur = pnode.layout_parent.get();
++                    }
++                    None => break,
++                }
++            }
++            if let Some(col_w) = direct_child_width {
++                // Direct children of the multicol container, and descendants whose right edge is
++                // flush with that column child's right edge, snap to the column's global device-px
++                // right edge so fractional column widths (e.g. 100px / 3) leave no 1px seam.
++                let flush_right = node.layout_parent.get() == Some(container)
++                    || ((exact_x + exact.size.width) - col_w).abs() < 0.5;
++                if flush_right {
++                    let right = f64::from(origin + exact_x + exact.size.width) * scale;
++                    let painted_left = (f64::from(origin) * scale).round() + f64::from(rounded_x) * scale;
++                    layout.size.width = ((right.round() - painted_left) / scale).max(0.0) as f32;
++                }
++            }
 +        }
 +        if let blitz_dom::node::SpecialElementData::TableRoot(table) = &element.special_data
 +            && table.border_collapse == style::computed_values::border_collapse::T::Collapse
@@ -13322,7 +13358,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          let svg_size = svg.tree.size();
  
          let x = self.frame.content_box.origin().x;
-@@ -1246,17 +7831,28 @@
+@@ -1246,17 +7867,28 @@
                      && svg.viewbox_aspect_ratio().is_some() =>
              {
                  ObjectFit::Contain
@@ -13361,7 +13397,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
          // Compute object-position
-@@ -1266,26 +7862,255 @@
+@@ -1266,26 +7898,255 @@
          let y_offset = object_position.vertical.resolve(
              CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
          ) * self.scale as f32;
@@ -13619,7 +13655,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      fn with_replaced_content_clip<S: PaintScene>(
          &self,
          scene: &mut S,
-@@ -1293,15 +8118,38 @@
+@@ -1293,15 +8154,38 @@
          paint_size: taffy::Size<f32>,
          x_offset: f32,
          y_offset: f32,
@@ -13659,7 +13695,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              BlendMode::default(),
              1.0,
              self.transform,
-@@ -1312,7 +8160,224 @@
+@@ -1312,7 +8196,224 @@
          );
      }
  
@@ -13884,7 +13920,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if let Some(image) = self.element.raster_image_data() {
              let width = self.frame.content_box.width() as u32;
              let height = self.frame.content_box.height() as u32;
-@@ -1329,9 +8394,22 @@
+@@ -1329,9 +8430,22 @@
                  width: width as f32,
                  height: height as f32,
              };
@@ -13910,7 +13946,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              };
              let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1347,10 +8425,28 @@
+@@ -1347,10 +8461,28 @@
  
              let x_scale = paint_size.width as f64 / object_size.width as f64;
              let y_scale = paint_size.height as f64 / object_size.height as f64;
@@ -13939,7 +13975,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
              self.with_replaced_content_clip(
                  scene,
-@@ -1358,13 +8454,68 @@
+@@ -1358,13 +8490,68 @@
                  paint_size,
                  x_offset.px(),
                  y_offset.px(),
@@ -14009,7 +14045,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      #[cfg(feature = "custom-widget")]
      fn draw_custom_widget(&self, scene: &mut impl PaintScene) {
          if let Some(widget_scene) = self.custom_widget_scene {
-@@ -1379,26 +8530,52 @@
+@@ -1379,26 +8566,52 @@
  
      fn draw_sub_document(&self, scene: &mut impl PaintScene) {
          if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
@@ -14073,7 +14109,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          }
      }
  
-@@ -1427,6 +8604,32 @@
+@@ -1427,6 +8640,32 @@
      }
  }
  
@@ -14106,7 +14142,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
      Insets {
          x0: input.left,
-@@ -1438,6 +8641,13 @@
+@@ -1438,6 +8677,13 @@
  
  /// Convert Stylo and Taffy types into Kurbo types
  fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
@@ -14120,7 +14156,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      // Resolve and rescale
      // We have to scale since document pixels are not same same as rendered pixels
      let width: f64 = layout.size.width as f64;
-@@ -1457,12 +8667,365 @@
+@@ -1457,12 +8703,365 @@
          }
      };
      let s_border = style.get_border();
@@ -23281,7 +23317,7 @@ diff --git a/packages/blitz-paint/src/render/gap_decorations.rs b/packages/blitz
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-paint/src/render/gap_decorations.rs
-@@ -0,0 +1,992 @@
+@@ -0,0 +1,1009 @@
 +//! pyro: gap decorations of flex and grid containers (css-gaps-1).
 +//!
 +//! A rule is painted in the middle of each gap between two items of a flex line, between two flex
@@ -23342,6 +23378,8 @@ new file mode 100644
 +    total: usize,
 +    /// The middle of the gap, across the bar.
 +    center: f64,
++    /// Half the width of the gap across the bar (`(hi - lo) / 2.0`), for fragment-break suppression.
++    gap_half: f64,
 +    /// Where the bar starts and ends, along it, and what its ends are: a junction or a cap.
 +    from: f64,
 +    to: f64,
@@ -23633,7 +23671,11 @@ new file mode 100644
 +                let (mut rule_from, mut rule_to, mut rule_start, mut rule_end) = (rule.from, rule.to, rule.start, rule.end);
 +                if let Some((frag_lo, frag_hi)) = frag_bounds {
 +                    if !rule.vertical {
-+                        if rule.center <= frag_lo + 0.5 || rule.center >= frag_hi - 0.5 {
++                        // CSSWG #11520: suppress a row gap decoration if the gap is split across
++                        // a fragmentainer break or is the last/first content at a break boundary.
++                        let gap_lo = rule.center - rule.gap_half;
++                        let gap_hi = rule.center + rule.gap_half;
++                        if gap_lo <= frag_lo + 0.5 || gap_hi >= frag_hi - 0.5 {
 +                            continue;
 +                        }
 +                    } else {
@@ -23751,7 +23793,12 @@ new file mode 100644
 +            (layout.size.height as f64, layout.size.width as f64, inset.top, inset.bottom, top, bottom)
 +        };
 +        let column = self.style.get_column();
-+        let flex_direction = self.style.get_position().flex_direction;
++        let flex_direction = match taffy::FlexboxContainerStyle::flex_direction(&self.node.layout_style()) {
++            taffy::FlexDirection::Row => FlexDirection::Row,
++            taffy::FlexDirection::RowReverse => FlexDirection::RowReverse,
++            taffy::FlexDirection::Column => FlexDirection::Column,
++            taffy::FlexDirection::ColumnReverse => FlexDirection::ColumnReverse,
++        };
 +        let row = matches!(flex_direction, FlexDirection::Row | FlexDirection::RowReverse);
 +        // Whether the items run from the end of the main axis (the gaps of a line are counted from there).
 +        let inline_rtl = self.inline_is_reversed();
@@ -23816,7 +23863,8 @@ new file mode 100644
 +        for (i, gap) in cross.iter().enumerate() {
 +            let Some((lo, hi)) = *gap else { continue };
 +            let center = (lo + hi) / 2.0;
-+            let rule = |from: f64, to: f64, start: Option<Join>, end: Option<Join>| GapRule { row, vertical: !row, index: i, total: lines_total, center, from, to, start, end, snap_outwards: false };
++            let gap_half = (hi - lo) / 2.0;
++            let rule = |from: f64, to: f64, start: Option<Join>, end: Option<Join>| GapRule { row, vertical: !row, index: i, total: lines_total, center, gap_half, from, to, start, end, snap_outwards: false };
 +            if cross_break != RuleBreak::Intersection {
 +                out.push(rule(content.0, content.1, None, None));
 +                continue;
@@ -23904,7 +23952,7 @@ new file mode 100644
 +            }
 +            for (j, region) in line_regions.iter().enumerate() {
 +                let Some((a, b)) = *region else { continue };
-+                out.push(GapRule { row: !row, vertical: row, index: first_gap[k] + j, total: most, center: (a + b) / 2.0, from, to, start, end, snap_outwards: false });
++                out.push(GapRule { row: !row, vertical: row, index: first_gap[k] + j, total: most, center: (a + b) / 2.0, gap_half: (b - a) / 2.0, from, to, start, end, snap_outwards: false });
 +            }
 +        }
 +    }
@@ -23986,7 +24034,7 @@ new file mode 100644
 +                    }
 +                })
 +                .collect();
-+            Self::grid_pieces(out, false, g, column_gaps, (lo + hi) / 2.0, column.column_rule_break, &bands, &junctions, false);
++            Self::grid_pieces(out, false, g, column_gaps, (lo + hi) / 2.0, (hi - lo) / 2.0, column.column_rule_break, &bands, &junctions, false);
 +        }
 +        for h in 0..row_gaps {
 +            let (lo, hi) = between(rows[h], rows[h + 1]);
@@ -24013,14 +24061,14 @@ new file mode 100644
 +                    }
 +                })
 +                .collect();
-+            Self::grid_pieces(out, true, h, row_gaps, (lo + hi) / 2.0, column.row_rule_break, &bands, &junctions, inline_rtl);
++            Self::grid_pieces(out, true, h, row_gaps, (lo + hi) / 2.0, (hi - lo) / 2.0, column.row_rule_break, &bands, &junctions, inline_rtl);
 +        }
 +    }
 +
 +    /// The rules of one grid gap (css-gaps-1 §3.3): runs of the bands where a rule shows (an item that
 +    /// spans the gap ends a run, but for `none`, which runs behind it).
 +    #[allow(clippy::too_many_arguments)]
-+    fn grid_pieces(out: &mut Vec<GapRule>, row: bool, index: usize, total: usize, center: f64, mode: RuleBreak, bands: &[Band], junctions: &[Junction], reversed: bool) {
++    fn grid_pieces(out: &mut Vec<GapRule>, row: bool, index: usize, total: usize, center: f64, gap_half: f64, mode: RuleBreak, bands: &[Band], junctions: &[Junction], reversed: bool) {
 +        let painted = |band: &Band| if mode == RuleBreak::None { band.visible } else { band.exists && band.visible };
 +        // A rule's end at junction `j`: present whenever a crossing gap exists on at least one side
 +        // (`touched` distinguishes a real junction with a painted crossing rule from a dangling cap).
@@ -24058,7 +24106,7 @@ new file mode 100644
 +            } else {
 +                (bands[first].from, bands[i].to, j_first, j_last)
 +            };
-+            out.push(GapRule { row, vertical: !row, index, total, center, from, to, start, end, snap_outwards: false });
++            out.push(GapRule { row, vertical: !row, index, total, center, gap_half, from, to, start, end, snap_outwards: false });
 +            i += 1;
 +        }
 +    }
@@ -24207,6 +24255,7 @@ new file mode 100644
 +                })
 +                .collect();
 +            let mode = column.column_rule_break;
++            let in_overflow_cols = g >= used_cols.saturating_sub(1);
 +            let mut i = 0;
 +            while i < nr {
 +                if !bands[i].visible {
@@ -24214,7 +24263,10 @@ new file mode 100644
 +                    continue;
 +                }
 +                let first = i;
-+                while i + 1 < nr && bands[i + 1].visible && mode == RuleBreak::None {
++                while i + 1 < nr
++                    && bands[i + 1].visible
++                    && (mode == RuleBreak::None || (in_overflow_cols && col_rows[i + 1].has_spanner_before))
++                {
 +                    i += 1;
 +                }
 +                let make_join = |j: usize| -> Option<Join> {
@@ -24233,6 +24285,7 @@ new file mode 100644
 +                    index: g,
 +                    total: column_gaps,
 +                    center,
++                    gap_half: (hi - lo) / 2.0,
 +                    from: bands[first].from,
 +                    to: bands[i].to,
 +                    start,
@@ -24270,7 +24323,7 @@ new file mode 100644
 +                    }
 +                })
 +                .collect();
-+            Self::grid_pieces(out, true, rgi, total_row_gaps, (lo + hi) / 2.0, column.row_rule_break, &bands, &junctions, inline_rtl);
++            Self::grid_pieces(out, true, rgi, total_row_gaps, (lo + hi) / 2.0, (hi - lo) / 2.0, column.row_rule_break, &bands, &junctions, inline_rtl);
 +        }
 +    }
 +}

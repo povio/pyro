@@ -2682,12 +2682,48 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // in them.
         let mut layout = layout;
         if let Some((container, origin)) = self.column_inline_origin.get()
-            && node.layout_parent.get() == Some(container)
+            && !node.primary_styles().is_some_and(|s| s.get_box().position.is_absolutely_positioned())
         {
+            let tree = self.dom.as_ref().tree();
             let exact = node.unrounded_layout();
-            let left = f64::from(origin + exact.location.x) * scale;
-            let right = left + f64::from(exact.size.width) * scale;
-            layout.size.width = ((right.round() - left.round()) / scale) as f32;
+            let mut exact_x = exact.location.x;
+            let mut rounded_x = layout.location.x;
+            let mut cur = node.layout_parent.get();
+            let mut direct_child_width = None;
+            let mut prev = node.id;
+            for _ in 0..32 {
+                match cur {
+                    Some(p) if p == container => {
+                        direct_child_width = Some(tree[prev].unrounded_layout().size.width);
+                        break;
+                    }
+                    Some(p) => {
+                        let pnode = &tree[p];
+                        if self.dom.column_fragments(p).is_some()
+                            || pnode.primary_styles().is_some_and(|s| s.get_box().position.is_absolutely_positioned())
+                        {
+                            break;
+                        }
+                        exact_x += pnode.unrounded_layout().location.x;
+                        rounded_x += pnode.final_layout().location.x;
+                        prev = p;
+                        cur = pnode.layout_parent.get();
+                    }
+                    None => break,
+                }
+            }
+            if let Some(col_w) = direct_child_width {
+                // Direct children of the multicol container, and descendants whose right edge is
+                // flush with that column child's right edge, snap to the column's global device-px
+                // right edge so fractional column widths (e.g. 100px / 3) leave no 1px seam.
+                let flush_right = node.layout_parent.get() == Some(container)
+                    || ((exact_x + exact.size.width) - col_w).abs() < 0.5;
+                if flush_right {
+                    let right = f64::from(origin + exact_x + exact.size.width) * scale;
+                    let painted_left = (f64::from(origin) * scale).round() + f64::from(rounded_x) * scale;
+                    layout.size.width = ((right.round() - painted_left) / scale).max(0.0) as f32;
+                }
+            }
         }
         if let blitz_dom::node::SpecialElementData::TableRoot(table) = &element.special_data
             && table.border_collapse == style::computed_values::border_collapse::T::Collapse
