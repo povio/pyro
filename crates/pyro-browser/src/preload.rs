@@ -656,8 +656,9 @@ impl Browser {
             let module = rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("modulepreload"));
             let preload = rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("preload"));
             let prefetch = rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("prefetch"));
+            let manifest = rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("manifest"));
             let dictionary = rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("compression-dictionary"));
-            (connected && (module || preload || prefetch || dictionary))
+            (connected && (module || preload || prefetch || manifest || dictionary))
                 .then(|| {
                     // An image preload's source set chooses its URL as an `<img>`'s would (`imagesizes`
                     // the source size, the viewport's pixel ratio the density); no other link fetches

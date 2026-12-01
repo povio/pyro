@@ -1058,6 +1058,7 @@ impl Browser {
                 }
             } else if event.kind == pyro_dom::script::ResourceKind::SvgUse {
                 pyro_webapi::svg_use::update(&bindings, event.node);
+                self.svg_use_event(target, event.node);
             } else if event.kind == pyro_dom::script::ResourceKind::Meta {
                 // A refresh pragma acts on insertion only.
                 if event.reason == pyro_dom::script::ResourceReason::Connected {
