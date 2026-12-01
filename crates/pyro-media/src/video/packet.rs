@@ -15,9 +15,11 @@ pub struct PacketConfig(Format);
 enum Format {
     Av1(Option<Av1Color>),
     Avc { length_size: usize, parameter_sets: Vec<u8>, limited_bt709: bool, webcodecs: bool, low_latency: bool },
+    /// VP8 or VP9 (libvpx); `color`: what a `vp09` string with a colour description declares.
+    Vpx { vp9: bool, color: Option<Av1Color> },
 }
 
-/// Explicit SDR codec parameters used when the AV1 sequence leaves a
+/// Explicit SDR codec parameters used when the AV1 sequence (or a VP9 frame header) leaves a
 /// transfer or matrix unspecified. A signaled bitstream value takes precedence.
 #[derive(Clone, Copy, Debug)]
 pub(super) struct Av1Color {
@@ -97,13 +99,70 @@ fn av1_codec(codec: &str) -> Option<Format> {
     Some(Format::Av1(color))
 }
 
+// VP9 codec parameter syntax (VP Codec ISO Media File Format Binding): vp09.PP.LL.DD[.CC[.cp.tc.mc.FF]]. Chrome 158's
+// WebCodecs (measured with isConfigSupported over about 100 strings) takes decimal fields of one to three digits, the
+// first three required and every later one optional from the end, a profile 0 to 3, a level of the VP9 level table, a bit
+// depth of 8, 10 or 12, chroma 0 to 3 and a full-range flag of 0 or 1. No whitespace, no case folding, no trailing field
+// after the ninth. One departure from Chrome: the binding's profile pairing is enforced (profiles 0 and 1 are 8-bit, 2 and
+// 3 are 10 or 12-bit, profiles 0 and 2 have chroma 0 or 1, profiles 1 and 3 chroma 2 or 3 when it is given), as WPT's
+// webcodecs/vp9-codec-string-profile-constraints expects: Chrome answers "supported" for those inconsistent strings and
+// fails that page, which passed here before VP9 was supported at all.
+fn vp09_codec(rest: &str) -> Option<Format> {
+    let number = |field: Option<&str>| -> Option<Option<u32>> {
+        match field {
+            None => Some(None),
+            Some(f) if (1..=3).contains(&f.len()) && f.bytes().all(|b| b.is_ascii_digit()) => Some(f.parse().ok()),
+            Some(_) => None,
+        }
+    };
+    let mut fields = rest.split('.');
+    let profile = number(fields.next())??;
+    let level = number(fields.next())??;
+    let depth = number(fields.next())??;
+    if profile > 3 || !matches!(level, 10 | 11 | 20 | 21 | 30 | 31 | 40 | 41 | 50 | 51 | 52 | 60 | 61 | 62) {
+        return None;
+    }
+    if !(if profile < 2 { depth == 8 } else { matches!(depth, 10 | 12) }) {
+        return None;
+    }
+    let chroma = number(fields.next())?;
+    let primaries = number(fields.next())?;
+    let transfer = number(fields.next())?;
+    let matrix = number(fields.next())?;
+    let range = number(fields.next())?;
+    if fields.next().is_some() || chroma.is_some_and(|c| c > 3) || range.is_some_and(|r| r > 1) {
+        return None;
+    }
+    if chroma.is_some_and(|c| if profile % 2 == 0 { c > 1 } else { c < 2 }) {
+        return None;
+    }
+    // The output is SDR RGB, so a string that declares HDR or wide-gamut colour is not supported (as for AV1, where Chrome
+    // says yes and we say no): primaries BT.709, unspecified, BT.470BG or SMPTE 170M, transfer BT.709, unspecified, BT.601
+    // or sRGB, matrix BT.709, unspecified, BT.470BG or SMPTE 170M.
+    if !primaries.is_none_or(|p| matches!(p, 1 | 2 | 5 | 6))
+        || !transfer.is_none_or(|t| matches!(t, 1 | 2 | 6 | 13))
+        || !matrix.is_none_or(|m| matches!(m, 1 | 2 | 5 | 6))
+    {
+        return None;
+    }
+    // The matrix a stream that does not say takes: BT.709 (Chrome), BT.601 only when the string says so.
+    let color = matrix.map(|m| Av1Color { srgb_transfer: transfer == Some(13), bt709_matrix: matches!(m, 1 | 2) });
+    Some(Format::Vpx { vp9: true, color })
+}
+
 impl PacketConfig {
     /// Returns the supported configuration for an AV1 low-overhead temporal
-    /// unit or H.264 access unit. Without an AVC description, chunks use
+    /// unit, VP8 or VP9 packet, or H.264 access unit. Without an AVC description, chunks use
     /// Annex B start codes. AV1 carries its sequence header in the stream.
     pub fn parse(codec: &str, description: Option<&[u8]>) -> Option<Self> {
         if codec.starts_with("av01.") {
             return av1_codec(codec).filter(|_| super::AV1).map(Self);
+        }
+        if matches!(codec, "vp8" | "vp8.0") {
+            return super::VPX.then_some(Self(Format::Vpx { vp9: false, color: None }));
+        }
+        if let Some(rest) = codec.strip_prefix("vp09.") {
+            return vp09_codec(rest).filter(|_| super::VPX).map(Self);
         }
         let hex = codec.strip_prefix("avc1.").or_else(|| codec.strip_prefix("avc3."))?;
         if !super::H264 || hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
@@ -163,6 +222,10 @@ impl PacketConfig {
             Format::Avc { length_size, parameter_sets, limited_bt709, webcodecs, low_latency } => {
                 Some(Box::new(super::h264::H264::packets(*length_size, parameter_sets.clone(), *limited_bt709, *webcodecs, *low_latency)?))
             }
+            #[cfg(feature = "vpx")]
+            Format::Vpx { vp9, color } => {
+                Some(Box::new(super::vpx::Vpx::new(*vp9, u64::from(MAX_PICTURE_PIXELS), Some(*color))?))
+            }
             #[allow(unreachable_patterns)]
             _ => None,
         }
@@ -183,6 +246,16 @@ impl PacketConfig {
         }
         match &self.0 {
             Format::Av1(_) => av1_unit(data),
+            #[cfg(feature = "vpx")]
+            Format::Vpx { vp9, .. } => {
+                if *vp9 {
+                    super::vpx::vp9_is_key(data)
+                } else {
+                    super::vpx::vp8_is_key(data)
+                }
+            }
+            #[cfg(not(feature = "vpx"))]
+            Format::Vpx { .. } => None,
             Format::Avc { length_size, parameter_sets, .. } => {
                 let mut first_vcl_is_key = None;
                 let mut sps = !parameter_sets.is_empty();
@@ -351,6 +424,11 @@ impl PacketDecoder {
         let backend = self.backend.as_mut().ok_or("Could not start video decoder")?;
         let decoded = collect(|want, out| backend.feed(data, tag, want, out))?;
         packet_frames(self.config.limited_bt709() || backend.native_i420(), decoded)
+    }
+
+    /// What the decoder did so far (VP8/VP9 only), for tests: packets that reached libvpx and packets refused before it.
+    pub fn counters(&self) -> Option<super::DecodeCounters> {
+        self.backend.as_ref()?.counters()
     }
 
     /// Drains delayed pictures in display order. A subsequent decode opens a

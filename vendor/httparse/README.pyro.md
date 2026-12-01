@@ -29,3 +29,10 @@ forbids 0x00, 0x0A and 0x0D, and Chrome's response parser takes every other byte
 * Unit tests at the end of the `tests` module in `src/lib.rs` (`pyro_*`): every control byte at the start,
   middle and end of values of 0..70 bytes (crossing the 8, 16 and 32 byte blocks) parses in a response; NUL and a
   bare CR fail; a request value and a response header name with a control byte still fail.
+
+## UPSTREAM.patch
+
+`UPSTREAM.patch` is the whole diff between the published `httparse` 1.10.1 crate (crates.io, as its `.crate` file has it) and this
+directory, as `git apply` takes it on a copy of that crate: the files this directory has (`Cargo.toml` included, where the
+copy cut the `[dev-dependencies]`, `[[test]]`, `[[bench]]`/`[[example]]` and `[profile.*]` sections of the published manifest). The crate's own metadata and the directories left out of the copy are not in it. `scripts/vendor/regen-patch httparse` rewrites it
+and `--check` verifies it (`.github/workflows/vendor-patches.yml`).

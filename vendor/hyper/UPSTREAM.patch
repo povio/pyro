@@ -1,0 +1,118 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index ce9c769..403961d 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -182,67 +182,6 @@ default-features = false
+ version = "0.3.2"
+ optional = true
+ 
+-[dev-dependencies.form_urlencoded]
+-version = "1"
+-
+-[dev-dependencies.futures-channel]
+-version = "0.3"
+-features = ["sink"]
+-
+-[dev-dependencies.futures-util]
+-version = "0.3"
+-features = [
+-    "alloc",
+-    "sink",
+-]
+-default-features = false
+-
+-[dev-dependencies.http-body-util]
+-version = "0.1"
+-
+-[dev-dependencies.pin-project-lite]
+-version = "0.2.4"
+-
+-[dev-dependencies.pretty_env_logger]
+-version = "0.6"
+-
+-[dev-dependencies.serde]
+-version = "1.0"
+-features = ["derive"]
+-
+-[dev-dependencies.serde_json]
+-version = "1.0"
+-
+-[dev-dependencies.spmc]
+-version = "0.3"
+-
+-[dev-dependencies.tokio]
+-version = "1"
+-features = [
+-    "fs",
+-    "macros",
+-    "net",
+-    "io-std",
+-    "io-util",
+-    "rt",
+-    "rt-multi-thread",
+-    "sync",
+-    "time",
+-    "test-util",
+-]
+-
+-[dev-dependencies.tokio-test]
+-version = "0.4"
+-
+-[dev-dependencies.tokio-util]
+-version = "0.7.10"
+-
+-[dev-dependencies.tracing]
+-version = "0.1"
+-
+-[dev-dependencies.tracing-subscriber]
+-version = "0.3"
+-
+ [lints.clippy]
+ absolute_paths = "allow"
+ arbitrary_source_item_ordering = "allow"
+@@ -333,11 +272,3 @@ check-cfg = [
+     "cfg(hyper_unstable_tracing)",
+     "cfg(hyper_unstable_ffi)",
+ ]
+-
+-[profile.bench]
+-codegen-units = 1
+-incremental = false
+-
+-[profile.release]
+-codegen-units = 1
+-incremental = false
+diff --git a/src/ext/mod.rs b/src/ext/mod.rs
+index ba6886b..7ea36d6 100644
+--- a/src/ext/mod.rs
++++ b/src/ext/mod.rs
+@@ -158,10 +158,16 @@ impl fmt::Debug for Protocol {
+ /// [`preserve_header_case`]: /client/struct.Client.html#method.preserve_header_case
+ #[cfg(all(any(feature = "client", feature = "server"), feature = "http1"))]
+ #[derive(Clone, Debug)]
+-pub(crate) struct HeaderCaseMap(HeaderMap<Bytes>);
++pub struct HeaderCaseMap(HeaderMap<Bytes>);
+ 
+ #[cfg(all(any(feature = "client", feature = "server"), feature = "http1"))]
+ impl HeaderCaseMap {
++    /// pyro: an empty map, to be put in a request's extensions so the HTTP/1 writer sends a
++    /// name as the author spelled it (upstream keeps this type crate-private).
++    pub fn new() -> Self {
++        Self(HeaderMap::default())
++    }
++
+     /// Returns a view of all spellings associated with that header name,
+     /// in the order they were found.
+     #[cfg(feature = "client")]
+@@ -189,8 +195,10 @@ impl HeaderCaseMap {
+         self.0.insert(name, orig);
+     }
+ 
++    /// pyro: records one more spelling of `name`; the writer pairs the spellings of a name with
++    /// its values in order, and a value without a spelling is written as the title-case fallback.
+     #[cfg(any(feature = "client", feature = "server"))]
+-    pub(crate) fn append<N>(&mut self, name: N, orig: Bytes)
++    pub fn append<N>(&mut self, name: N, orig: Bytes)
+     where
+         N: IntoHeaderName,
+     {

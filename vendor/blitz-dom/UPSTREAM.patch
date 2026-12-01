@@ -13118,7 +13118,7 @@ diff --git a/packages/blitz-dom/src/layout/counters.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/counters.rs
-@@ -0,0 +1,2062 @@
+@@ -0,0 +1,2246 @@
 +//! pyro: CSS counters and quotes in generated content (CSS Lists 3 4, CSS 2.1 12.3-12.4).
 +//!
 +//! Before construction, a walk over the document in tree order applies each box's
@@ -14104,6 +14104,15 @@ new file mode 100644
 +/// The most symbols a representation repeats or adds up: a larger one (`symbolic` with one symbol
 +/// at a value of two billion) has no representation, so its style's fallback prints instead.
 +const MAX_REPEAT: i64 = 1 << 20;
++/// The most bytes a representation may have, with its `negative` sign and `pad`, before a list
++/// marker's prefix and suffix. The symbols are the page's own strings of any length, so a count
++/// of repeats alone does not bound the text (`symbolic` of a 64 KiB symbol at a value of a million
++/// is 64 GiB): a representation that would be longer has none, and its style's fallback prints
++/// instead, as at `MAX_REPEAT`. Chrome stops far lower, at 120 symbols (`symbolic` repeats,
++/// `additive` symbols in all, `pad` minimum length), so no result it gives has this many bytes
++/// unless its symbols average more than 546 bytes. A list marker's prefix and suffix are one copy
++/// of the page's string each, and not counted.
++const MAX_TEXT: usize = 1 << 16;
 +/// The font size (px) the font-relative lengths in a descriptor's `calc()` are taken against: a
 +/// descriptor has no element, so the initial font (CSS Values 4 § 6.1.1; WPT `descriptor-calc`).
 +const MEDIUM: f32 = 16.0;
@@ -14237,10 +14246,20 @@ new file mode 100644
 +            let sign = if negative { clusters(before) + clusters(after) } else { 0 };
 +            let length = clusters(&text) + sign;
 +            if length < *minimum {
-+                text.insert_str(0, &pad.repeat((*minimum).min(MAX_PAD) - length.min(MAX_PAD)));
++                let count = (*minimum).min(MAX_PAD) - length.min(MAX_PAD);
++                // The pad symbol is the page's string too: the bytes are counted before it is repeated.
++                let bytes = count.checked_mul(pad.len()).and_then(|bytes| bytes.checked_add(text.len()));
++                if bytes.is_none_or(|bytes| bytes > MAX_TEXT) {
++                    return None;
++                }
++                text.insert_str(0, &pad.repeat(count));
 +            }
 +        }
-+        Some(if negative { format!("{before}{text}{after}") } else { text })
++        if !negative {
++            return (text.len() <= MAX_TEXT).then_some(text);
++        }
++        let bytes = text.len().saturating_add(before.len()).saturating_add(after.len());
++        (bytes <= MAX_TEXT).then(|| format!("{before}{text}{after}"))
 +    }
 +}
 +
@@ -14917,14 +14936,22 @@ new file mode 100644
 +    })
 +}
 +
++/// `symbol` as a representation: none when it alone is longer than `MAX_TEXT`.
++fn single(symbol: &str) -> Option<String> {
++    (symbol.len() <= MAX_TEXT).then(|| symbol.to_string())
++}
++
 +fn cyclic<S: AsRef<str>>(value: i64, symbols: &[S]) -> Option<String> {
 +    let n = symbols.len() as i64;
-+    (n > 0).then(|| symbols[(value - 1).rem_euclid(n) as usize].as_ref().to_string())
++    if n == 0 {
++        return None;
++    }
++    single(symbols[(value - 1).rem_euclid(n) as usize].as_ref())
 +}
 +
 +fn fixed<S: AsRef<str>>(value: i64, first: i64, symbols: &[S]) -> Option<String> {
 +    let index = usize::try_from(value.checked_sub(first)?).ok()?;
-+    symbols.get(index).map(|symbol| symbol.as_ref().to_string())
++    single(symbols.get(index)?.as_ref())
 +}
 +
 +fn symbolic<S: AsRef<str>>(value: i64, symbols: &[S]) -> Option<String> {
@@ -14936,7 +14963,12 @@ new file mode 100644
 +    if times > MAX_REPEAT {
 +        return None;
 +    }
-+    Some(symbols[((value - 1) % n) as usize].as_ref().repeat(times as usize))
++    let symbol: &str = symbols[((value - 1) % n) as usize].as_ref();
++    // The bytes are counted before the symbol is repeated (the count alone bounds nothing).
++    if (times as usize).checked_mul(symbol.len())? > MAX_TEXT {
++        return None;
++    }
++    Some(symbol.repeat(times as usize))
 +}
 +
 +fn alphabetic<S: AsRef<str>>(value: i64, symbols: &[S]) -> Option<String> {
@@ -14951,7 +14983,8 @@ new file mode 100644
 +        parts.push(symbols[(value % n) as usize].as_ref());
 +        value /= n;
 +    }
-+    Some(parts.into_iter().rev().collect())
++    // (At most 63 digits: the parts are references, the sum is taken before the string is made.)
++    (parts.iter().map(|part| part.len()).sum::<usize>() <= MAX_TEXT).then(|| parts.into_iter().rev().collect())
 +}
 +
 +/// `value` (not negative: the caller writes the sign) in the positional system of `symbols`.
@@ -14969,7 +15002,7 @@ new file mode 100644
 +            break;
 +        }
 +    }
-+    Some(parts.into_iter().rev().collect())
++    (parts.iter().map(|part| part.len()).sum::<usize>() <= MAX_TEXT).then(|| parts.into_iter().rev().collect())
 +}
 +
 +/// `value` as a sum of the weights of `tuples` (heaviest first), each as often as it fits; a
@@ -14979,7 +15012,7 @@ new file mode 100644
 +        return None;
 +    }
 +    if value == 0 {
-+        return tuples.iter().find(|(weight, _)| *weight == 0).map(|(_, symbol)| symbol.as_ref().to_string());
++        return tuples.iter().find(|(weight, _)| *weight == 0).and_then(|(_, symbol)| single(symbol.as_ref()));
 +    }
 +    let mut value = value;
 +    let mut text = String::new();
@@ -14989,13 +15022,18 @@ new file mode 100644
 +        if weight == 0 {
 +            continue;
 +        }
++        let symbol: &str = symbol.as_ref();
 +        let times = value / weight;
 +        count += times;
 +        if count > MAX_REPEAT {
 +            return None;
 +        }
++        // The bytes of the symbols so far, counted before they are added.
++        if (times as usize).checked_mul(symbol.len()).and_then(|bytes| bytes.checked_add(text.len()))? > MAX_TEXT {
++            return None;
++        }
 +        for _ in 0..times {
-+            text.push_str(symbol.as_ref());
++            text.push_str(symbol);
 +        }
 +        value %= weight;
 +    }
@@ -15179,6 +15217,152 @@ new file mode 100644
 +        assert_eq!(predef_suffix("ethiopic-numeric"), "/ ");
 +        assert_eq!(predef_suffix("hebrew"), ". ");
 +        assert_eq!(predef_suffix("disc"), " ");
++    }
++}
++
++/// The output cap (`MAX_TEXT`): every case below was a page-sized allocation before it (a
++/// 64 KiB symbol at a value of half a million asked for 32 GiB). Each is checked by the text it
++/// makes, which is the style's fallback (`decimal`) where the representation would be too long;
++/// nothing here allocates what the cap refuses.
++#[cfg(test)]
++mod output_cap_tests {
++    use super::{
++        Algo, Def, LOWER_LATIN, MAX_PAD, MAX_REPEAT, MAX_TEXT, ROMAN, additive, alphabetic, cyclic, fixed, numeric,
++        represent, symbolic,
++    };
++
++    fn text(def: &Def, value: i32) -> String {
++        represent(None, def, value, 0)
++    }
++
++    fn symbols(list: &[&str]) -> Vec<String> {
++        list.iter().map(|symbol| symbol.to_string()).collect()
++    }
++
++    fn long(bytes: usize) -> String {
++        "a".repeat(bytes)
++    }
++
++    #[test]
++    fn ordinary_representations_are_unchanged() {
++        assert_eq!(symbolic(1, &["x", "y"]).as_deref(), Some("x"));
++        assert_eq!(symbolic(2, &["x", "y"]).as_deref(), Some("y"));
++        assert_eq!(symbolic(5, &["x", "y"]).as_deref(), Some("xxx"));
++        assert_eq!(additive(1994, &ROMAN).as_deref(), Some("MCMXCIV"));
++        assert_eq!(additive(7, &[(5, "V"), (1, "I")]).as_deref(), Some("VII"));
++        assert_eq!(additive(0, &[(1, "I"), (0, "nil")]).as_deref(), Some("nil"));
++        assert_eq!(numeric(5, &["0", "1"]).as_deref(), Some("101"));
++        assert_eq!(alphabetic(28, &LOWER_LATIN).as_deref(), Some("ab"));
++        assert_eq!(cyclic(4, &["a", "b", "c"]).as_deref(), Some("a"));
++        assert_eq!(fixed(2, 1, &["a", "b", "c"]).as_deref(), Some("b"));
++        let def = Def { pad: Some((3, "*".into())), ..Def::with(Algo::Symbolic(symbols(&["x"]))) };
++        assert_eq!(text(&def, 1), "**x");
++        let def = Def { negative: Some(("(".into(), ")".into())), ..Def::with(Algo::Numeric(symbols(&["0", "1"]))) };
++        assert_eq!(text(&def, -5), "(101)");
++        // The count cap is what it was: an empty symbol has no bytes, so only the count stops it.
++        assert_eq!(symbolic(MAX_REPEAT, &[""]).as_deref(), Some(""));
++        assert_eq!(symbolic(MAX_REPEAT + 1, &[""]), None);
++    }
++
++    #[test]
++    fn symbolic_stops_at_the_byte_cap_not_the_repeat_count() {
++        // As many bytes as the cap allows, and one more.
++        assert_eq!(symbolic(MAX_TEXT as i64, &["a"]).map(|text| text.len()), Some(MAX_TEXT));
++        assert_eq!(symbolic(MAX_TEXT as i64 + 1, &["a"]), None);
++        // The repeat count is far under MAX_REPEAT in each of these.
++        let symbol = long(1000);
++        assert_eq!(symbolic(2000, &[symbol.as_str()]), None);
++        let def = Def::with(Algo::Symbolic(vec![symbol]));
++        assert_eq!(text(&def, 2000), "2000", "the fallback is decimal");
++        let def = Def::with(Algo::Symbolic(vec![long(MAX_TEXT)]));
++        assert_eq!(symbolic(1 << 19, &[long(MAX_TEXT).as_str()]), None);
++        assert_eq!(text(&def, 1 << 19), (1 << 19).to_string());
++        assert_eq!(text(&def, 1).len(), MAX_TEXT, "one copy of a symbol of the cap's size is still its representation");
++        assert_eq!(text(&def, 2), "2");
++        assert_eq!(text(&def, i32::MAX), i32::MAX.to_string());
++    }
++
++    #[test]
++    fn additive_stops_at_the_byte_cap_not_the_repeat_count() {
++        assert_eq!(additive(MAX_TEXT as i64, &[(1, "a")]).map(|text| text.len()), Some(MAX_TEXT));
++        assert_eq!(additive(MAX_TEXT as i64 + 1, &[(1, "a")]), None);
++        let symbol = long(1000);
++        assert_eq!(additive(100_000, &[(1, symbol.as_str())]), None);
++        let def = Def::with(Algo::Additive(vec![(1, symbol)]));
++        assert_eq!(text(&def, 100_000), "100000");
++        // Over several weights, the bytes of all of them count: 200 copies of 400 bytes.
++        let heavy = long(400);
++        let tuples = [(100, heavy.as_str()), (1, "b")];
++        assert_eq!(additive(250, &tuples).map(|text| text.len()), Some(2 * 400 + 50));
++        assert_eq!(additive(20_000, &tuples), None);
++        // A symbol for 0 is one copy, bounded the same way.
++        let zero = long(MAX_TEXT + 1);
++        assert_eq!(additive(0, &[(1, "I"), (0, zero.as_str())]), None);
++    }
++
++    #[test]
++    fn a_pad_symbol_is_counted_in_bytes() {
++        // 4095 copies of a 64 KiB symbol would be 256 MiB.
++        let def = Def { pad: Some((MAX_PAD, long(MAX_TEXT))), ..Def::with(Algo::Cyclic(symbols(&["x"]))) };
++        assert_eq!(text(&def, 1), "1");
++        // A minimum length over MAX_PAD pads to MAX_PAD, as before.
++        let def = Def { pad: Some((usize::MAX, "*".into())), ..Def::with(Algo::Cyclic(symbols(&["x"]))) };
++        let padded = text(&def, 1);
++        assert_eq!((padded.len(), padded.ends_with('x')), (MAX_PAD, true));
++        // The text and the pad together are counted: 100 copies of a 600-byte pad symbol.
++        let def = Def { pad: Some((101, long(600))), ..Def::with(Algo::Cyclic(symbols(&["x"]))) };
++        assert_eq!(text(&def, 1).len(), 100 * 600 + 1);
++        let def = Def { pad: Some((200, long(600))), ..Def::with(Algo::Cyclic(symbols(&["x"]))) };
++        assert_eq!(text(&def, 1), "1");
++    }
++
++    #[test]
++    fn digits_of_long_symbols_are_counted_in_bytes() {
++        // 31 digits of 20,000 bytes would be 620,000 bytes.
++        let digits = [long(20_000), "b".repeat(20_000)];
++        assert_eq!(numeric(i64::from(i32::MAX), &digits), None);
++        assert_eq!(alphabetic(i64::from(i32::MAX), &digits), None);
++        let def = Def::with(Algo::Numeric(digits.to_vec()));
++        assert_eq!(text(&def, i32::MAX), i32::MAX.to_string());
++        let def = Def::with(Algo::Alphabetic(digits.to_vec()));
++        assert_eq!(text(&def, i32::MAX), i32::MAX.to_string());
++        // Three digits are 60,000 bytes: under the cap.
++        assert_eq!(numeric(5, &digits).map(|text| text.len()), Some(3 * 20_000));
++        assert_eq!(text(&Def::with(Algo::Numeric(digits.to_vec())), 5).len(), 3 * 20_000);
++    }
++
++    #[test]
++    fn one_symbol_longer_than_the_cap_has_no_representation() {
++        let big = long(MAX_TEXT + 1);
++        let fits = long(MAX_TEXT);
++        assert_eq!(cyclic(3, &[big.as_str()]), None);
++        assert_eq!(fixed(1, 1, &[big.as_str()]), None);
++        assert_eq!(text(&Def::with(Algo::Cyclic(vec![big.clone()])), 3), "3");
++        assert_eq!(text(&Def::with(Algo::Fixed(1, vec![big])), 1), "1");
++        assert_eq!(text(&Def::with(Algo::Cyclic(vec![fits.clone()])), 3), fits);
++        assert_eq!(text(&Def::with(Algo::Fixed(1, vec![fits.clone()])), 1), fits);
++    }
++
++    #[test]
++    fn a_long_negative_sign_is_counted() {
++        let digits = symbols(&["0", "1"]);
++        let def = Def { negative: Some((long(MAX_TEXT), String::new())), ..Def::with(Algo::Numeric(digits.clone())) };
++        assert_eq!(text(&def, -5), "-5", "the sign and the digits together are over the cap: decimal");
++        assert_eq!(text(&def, 5), "101", "a positive value has no sign");
++        let def = Def { negative: Some((long(MAX_TEXT - 3), String::new())), ..Def::with(Algo::Numeric(digits)) };
++        assert_eq!(text(&def, -5).len(), MAX_TEXT, "exactly the cap is allowed");
++    }
++
++    #[test]
++    fn a_style_that_cannot_make_the_value_ends_in_decimal() {
++        // No symbols: no representation; the fallback is decimal, and past the 16th fallback of a
++        // chain (`represent` is handed the depth it is at) it stops and writes the number. (A cycle
++        // of rules needs a document: see style_scoping_round4.rs in pyro-render.)
++        let empty = Def::with(Algo::Symbolic(Vec::new()));
++        assert_eq!(text(&empty, 7), "7");
++        assert_eq!(represent(None, &empty, 7, 15), "7");
++        assert_eq!(represent(None, &empty, 7, 16), "7");
++        assert_eq!(represent(None, &empty, -7, 255), "-7");
 +    }
 +}
 diff --git a/packages/blitz-dom/src/layout/damage.rs b/packages/blitz-dom/src/layout/damage.rs
@@ -53739,6 +53923,15 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
      /// The source picked from the `src` list of each `@font-face` rule in `css`
      fn preferred_sources(css: &str) -> Vec<Option<(String, FontFaceSourceFormatKeyword)>> {
          let lock = SharedRwLock::new();
+@@ -673,7 +1362,7 @@
+                 CssRule::FontFace(font_face) => font_face.read_with(&guard).descriptors.src.clone(),
+                 _ => None,
+             })
+-            .map(|src| preferred_font_source(&src).map(|(url, format)| (url.to_string(), format)))
++            .map(|src| preferred_font_source(&src).map(|(url, format, _)| (url.to_string(), format)))
+             .collect()
+     }
+ 
 @@ -800,3 +1489,11 @@
          );
      }
@@ -55993,25 +56186,38 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      /// Clears the damaged_descendants flag on this node.
      pub fn unset_damaged_descendants(&self) {
          if let Some(flag) = self.damaged_descendants_flag() {
-@@ -649,6 +1759,8 @@
+@@ -646,9 +1756,18 @@
+     /// The invariant is: if a node carries damage (or needs damage-phase
+     /// processing such as pseudo-element style syncing), then it and all of
+     /// its ancestors have `damaged_descendants` set.
++    ///
++    /// pyro: an anonymous box's flag is not maintained (`mark_layout_changed`, the invariant's
++    /// exception): a transition tree's boxes are created flagged and no clearing pass reaches
++    /// them, so one with the flag set says nothing about its ancestors. The walk goes on past
++    /// such a box, as `mark_layout_changed` does, or the damage of a box of the tree (its
++    /// containing block lost a hoisted box) would stop there and never reach the scope's
++    /// element or the root.
      pub fn mark_damaged(&self) {
          if let Some(flag) = self.damaged_descendants_flag() {
-             if flag.swap(true, Ordering::Relaxed) {
+-            if flag.swap(true, Ordering::Relaxed) {
++            if flag.swap(true, Ordering::Relaxed) && !self.is_anonymous() {
 +                #[cfg(debug_assertions)]
 +                self.debug_assert_ancestors_flagged(self);
                  return;
              }
          }
-@@ -659,6 +1771,8 @@
+@@ -658,7 +1777,9 @@
+             // If this ancestor already has damaged_descendants set, we can stop
              // because all further ancestors must also have it set
              if let Some(flag) = parent.damaged_descendants_flag() {
-                 if flag.swap(true, Ordering::Relaxed) {
+-                if flag.swap(true, Ordering::Relaxed) {
++                if flag.swap(true, Ordering::Relaxed) && !parent.is_anonymous() {
 +                    #[cfg(debug_assertions)]
 +                    self.debug_assert_ancestors_flagged(parent);
                      break;
                  }
              }
-@@ -666,6 +1780,55 @@
+@@ -666,6 +1787,55 @@
          }
      }
  
@@ -56067,7 +56273,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      // pub fn damage_mut(&mut self) -> Option<&mut RestyleDamage> {
      //     self.stylo_element_data
      //         .get_mut()
-@@ -761,8 +1924,8 @@
+@@ -761,8 +1931,8 @@
  
      pub fn focus(&mut self, shell_provider: Arc<dyn ShellProvider>) {
          if let Some(data) = self.element_data_mut() {
@@ -56078,7 +56284,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          }
          self.mark_ancestors_dirty();
  
-@@ -864,9 +2027,13 @@
+@@ -864,9 +2034,13 @@
              .and_then(|el| el.text_input_data())
          {
              if !input_data.is_multiline {
@@ -56094,7 +56300,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  
                  return y_offset as f64;
              }
-@@ -945,6 +2112,11 @@
+@@ -945,6 +2119,11 @@
          self.downcast_element()?.attr(name)
      }
  
@@ -56106,7 +56312,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      pub fn has_attr(&self, name: impl PartialEq<LocalName>) -> bool {
          self.downcast_element()
              .is_some_and(|elem| elem.has_attr(name))
-@@ -965,11 +2137,14 @@
+@@ -965,11 +2144,14 @@
  pub struct TextNodeData {
      /// The textual content of the text node
      pub content: String,
@@ -56122,7 +56328,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      }
  }
  
-@@ -1061,6 +2236,11 @@
+@@ -1061,6 +2243,11 @@
          matches!(self.data, NodeData::Element { .. })
      }
  
@@ -56134,7 +56340,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      pub fn is_anonymous(&self) -> bool {
          matches!(self.data, NodeData::AnonymousBlock { .. })
      }
-@@ -1148,6 +2328,11 @@
+@@ -1148,6 +2335,11 @@
          Some(&attr.value)
      }
  
@@ -56146,7 +56352,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      pub fn primary_styles(&self) -> Option<impl Deref<Target = ServoArc<ComputedValues>>> {
          self.try_stylo_element_data()
              .and_then(|stylo| stylo.primary_styles())
-@@ -1161,35 +2346,176 @@
+@@ -1161,37 +2353,178 @@
      pub fn layout_style(&self) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'_>> {
          let styles = self
              .try_stylo_element_data()
@@ -56248,9 +56454,9 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
 +            style.scrollbar_size_limit = self.layout_data().scrollbar_size_limit;
 +            style.natural_ratio = natural_ratio;
 +            style
-+        }
-+    }
-+
+         }
+     }
+ 
 +    /// The half collapsed borders of a cell in a table without uniform ones.
 +    pub(crate) fn collapsed_border(&self) -> Option<[f32; 4]> {
 +        match &self.data {
@@ -56284,7 +56490,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
 +    pub(crate) fn set_collapsed_border(&mut self, collapsed_border: Option<[f32; 4]>) {
 +        if self.collapsed_border() == collapsed_border {
 +            return;
-         }
++        }
 +        self.layout_data_mut().collapsed_border = collapsed_border;
 +        self.clear_layout_cache();
 +        let Some(stylo) = self.try_stylo_element_data_mut() else {
@@ -56325,10 +56531,12 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
 +    #[inline]
 +    pub(crate) fn is_fieldset(&self) -> bool {
 +        self.data.downcast_element().is_some_and(|el| el.name.local == local_name!("fieldset"))
-     }
- 
++    }
++
      /// The node's style for Taffy, expressed in the axes of the writing mode `layout_wm` (the writing
-@@ -1234,12 +2560,24 @@
+     /// mode of the box laying this node out). Used for the child-style getters.
+     #[cfg(feature = "writing-mode")]
+@@ -1234,12 +2567,24 @@
              .unwrap_or(stylo_taffy::WritingMode::empty())
      }
  
@@ -56356,7 +56564,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                  if self.element_data().is_some_and(|el| el.is_button_input())
                      && !matches!(
                          display.inside(),
-@@ -1290,7 +2628,7 @@
+@@ -1290,7 +2635,7 @@
              }
              NodeData::Element(..) | NodeData::AnonymousBlock(..) => {
                  for child_id in self.children.iter() {
@@ -56365,7 +56573,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                  }
              }
              _ => {}
-@@ -1327,8 +2665,47 @@
+@@ -1327,8 +2672,47 @@
              .unwrap_or(0)
      }
  
@@ -56414,7 +56622,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          let Some(style) = self.primary_styles() else {
              return false;
          };
-@@ -1336,7 +2713,7 @@
+@@ -1336,7 +2720,7 @@
          let position = style.clone_position();
          let has_z_index = !style.clone_z_index().is_auto();
  
@@ -56423,7 +56631,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              return true;
          }
  
-@@ -1358,10 +2735,37 @@
+@@ -1358,10 +2742,37 @@
              return true;
          }
  
@@ -56461,7 +56669,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          if style.get_box().isolation == Isolation::Isolate {
              return true;
          }
-@@ -1369,7 +2773,48 @@
+@@ -1369,7 +2780,48 @@
          if style.get_effects().mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal {
              return true;
          }
@@ -56511,7 +56719,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  
          false
      }
-@@ -1397,12 +2842,14 @@
+@@ -1397,12 +2849,14 @@
              return true;
          }
  
@@ -56532,7 +56740,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
      }
  
      /// Takes an (x, y) position (relative to the *parent's* top-left corner) and returns:
-@@ -1431,9 +2878,32 @@
+@@ -1431,9 +2885,32 @@
          y: f32,
          scale: f64,
          scrollbar: &mut Option<crate::node::ScrollbarRef>,
@@ -56565,7 +56773,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  
          // Don't hit on visbility:hidden elements
          if let Some(style) = self.primary_styles() {
-@@ -1500,11 +2970,15 @@
+@@ -1500,11 +2977,15 @@
              || y < overflow_rect.top() + client_y
              || y > overflow_rect.bottom() + client_y);
  
@@ -56581,7 +56789,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                  x >= bbox.left && x <= bbox.right && y >= bbox.top && y <= bbox.bottom
              }
              None => false,
-@@ -1519,7 +2993,25 @@
+@@ -1519,7 +3000,25 @@
              && y >= (overflow.y0 / scale) as f32
              && y <= (overflow.y1 / scale) as f32;
  
@@ -56608,7 +56816,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              return None;
          }
  
-@@ -1533,6 +3025,8 @@
+@@ -1533,6 +3032,8 @@
          {
              *scrollbar = Some(sb);
          }
@@ -56617,7 +56825,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  
          // Text clusters and callers of the returned coordinates work in the
          // inline root's content box, but embedded boxes store border-box
-@@ -1541,10 +3035,7 @@
+@@ -1541,10 +3042,7 @@
          // padded inline root are hit one padding down and right of where
          // they are painted.
          let content_box_offset = if self.flags.is_inline_root() {
@@ -56629,7 +56837,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          } else {
              taffy::Point { x: 0.0, y: 0.0 }
          };
-@@ -1556,30 +3047,46 @@
+@@ -1556,30 +3054,46 @@
                      let Some(child) = self.tree().get(hoisted_child.node_id) else {
                          continue;
                      };
@@ -56688,7 +56896,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
                      child_x -= self.scroll_offset().x as f32;
                      child_y -= self.scroll_offset().y as f32;
                      let viewport_scroll = self.tree().viewport_scroll();
-@@ -1590,25 +3097,93 @@
+@@ -1590,25 +3104,93 @@
                  child_x -= offset.x;
                  child_y -= offset.y;
              }
@@ -56797,7 +57005,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              }
          }
  
-@@ -1642,6 +3217,24 @@
+@@ -1642,6 +3224,24 @@
              }
          }
  
@@ -56822,7 +57030,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          // Self (this node)
          if matches_self && !pointer_events_none {
              return Some(HitResult {
-@@ -1716,7 +3309,7 @@
+@@ -1716,7 +3316,7 @@
              return false;
          };
          if self.flags.is_inline_root()
@@ -56831,7 +57039,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
          {
              return false;
          }
-@@ -1741,8 +3334,13 @@
+@@ -1741,8 +3341,13 @@
          let y = y + self.final_layout().location.y - self.scroll_offset().y as f32;
  
          // Recurse up the positioning hierarchy
@@ -56846,7 +57054,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              .unwrap_or(crate::util::Point { x, y })
      }
  
-@@ -1818,8 +3416,28 @@
+@@ -1818,8 +3423,28 @@
  
          let root_layout = inline_root.unrounded_layout();
          let content_box_inset = root_layout.padding + root_layout.border;
@@ -56877,7 +57085,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
  
          fn union(acc: &mut Option<taffy::Rect<f32>>, left: f32, top: f32, right: f32, bottom: f32) {
              *acc = Some(match *acc {
-@@ -1877,11 +3495,36 @@
+@@ -1877,11 +3502,36 @@
                  }
              }
  
@@ -56919,7 +57127,7 @@ diff --git a/packages/blitz-dom/src/node/node.rs b/packages/blitz-dom/src/node/n
              })
          }))
      }
-@@ -1938,14 +3581,14 @@
+@@ -1938,14 +3588,14 @@
      /// borders and scrollbar)
      pub fn client_width(&self) -> f32 {
          let layout = self.final_layout();

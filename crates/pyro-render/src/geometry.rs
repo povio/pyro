@@ -237,6 +237,9 @@ struct IndexedRoot {
 struct InlineCache {
     generation: u64,
     roots: FxHashMap<NodeId, std::rc::Rc<IndexedRoot>>,
+    /// Inline roots (of short text) an element was already asked about in this generation: the
+    /// second ask indexes the root, so one ask costs a walk and many cost one walk and an index.
+    asked: rustc_hash::FxHashSet<NodeId>,
 }
 
 impl Geometry {
@@ -1269,13 +1272,30 @@ impl Geometry {
         let scale = text.layout.scale() as f64;
         // pyro: lines in a multi-column container's columns.
         let columns = line_column_shift(doc, root_id);
-        if text.text.len() >= INDEXED_INLINE_TEXT {
-            let generation = doc.root_node().tree().geometry_generation();
+        // The offset in the text of the newline of `id`, when it is a `<br>` of this root.
+        let br_offset = text.br_offsets.iter().find(|&&(_, n)| n == id).map(|&(offset, _)| offset);
+        let generation = doc.root_node().tree().geometry_generation();
+        let long = text.text.len() >= INDEXED_INLINE_TEXT;
+        // (A `<br>`'s rect is not a fragment of the layout: only the walk below makes it.)
+        let indexed = long || (br_offset.is_none() && {
+            let mut cache = self.inline_cache.borrow_mut();
+            if cache.generation != generation {
+                cache.roots.clear();
+                cache.asked.clear();
+                cache.generation = generation;
+            }
+            if cache.asked.len() >= 4096 {
+                cache.asked.clear();
+            }
+            !cache.asked.insert(root_id)
+        });
+        if indexed {
             let key = (std::ptr::from_ref::<blitz_dom::node::TextLayout>(text) as usize, text.layout.len(), origin.as_coeffs().map(f64::to_bits));
             let cached = {
                 let mut cache = self.inline_cache.borrow_mut();
                 if cache.generation != generation {
                     cache.roots.clear();
+                    cache.asked.clear();
                     cache.generation = generation;
                 }
                 cache.roots.get(&root_id).filter(|r| r.layout == key).cloned()
@@ -1323,8 +1343,7 @@ impl Geometry {
             }
             return Some(indexed.lines);
         }
-        // The offset in the text of the newline of `id`, when it is a `<br>` of this root.
-        let br_offset = text.br_offsets.iter().find(|&&(_, n)| n == id).map(|&(offset, _)| offset);
+        INLINE_WALKS.with(|c| c.set(c.get() + 1));
         // Whether `start` is `id` or inside it (below the root).
         let within = |start: Option<NodeId>| {
             let mut cur = start;
@@ -1960,6 +1979,17 @@ thread_local! {
 thread_local! {
     /// Inline roots indexed so far ([`InlineCache`]; a counter: tests assert work, never time).
     static INLINE_INDEX_BUILDS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+thread_local! {
+    /// Times a whole inline root's fragments were walked for one element, not looked up in the
+    /// index (a counter: tests assert work, never time).
+    static INLINE_WALKS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Walks of a whole inline root's fragments for one element on this thread so far.
+pub fn inline_root_walks() -> u64 {
+    INLINE_WALKS.with(|c| c.get())
 }
 
 /// Inline roots [`InlineCache`] indexed on this thread so far.

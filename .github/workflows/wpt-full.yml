@@ -61,17 +61,21 @@ permissions:
   actions: read
 
 # A pull request's new push cancels its smoke run. Scheduled and manual runs queue behind a running one instead (the
-# 01:17 nightly used to cancel a manual run 4 h in); a third run replaces the queued one.
+# 01:17 nightly used to cancel a manual run 4 h in); a third run replaces the queued one. The runs that follow a push
+# to main are a group of their own, and a newer one cancels the older: several merges in a row cost one whole-suite
+# run of the newest main, not one per merge, and none of them cancels a nightly or manual run.
 concurrency:
-  group: wpt-full-${{ github.event.pull_request.number || github.ref }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+  group: ${{ github.event_name == 'workflow_run' && 'wpt-full-main-push' || format('wpt-full-{0}', github.event.pull_request.number || github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_run' }}
 
 jobs:
   # The newest main build's browser (wpt.yml uploads it as `wpt-browser` when its build job runs); a pull request's own
   # WPT run's, when it has one.
   prepare:
-    # Of main's WPT runs, only a push's (not a manual rerun's).
-    if: ${{ github.event_name != 'workflow_run' || github.event.workflow_run.event == 'push' }}
+    # Of main's WPT runs, only a push's (not a manual rerun's), and only one that succeeded: `completed` is also a
+    # cancelled or failed run, which built no browser for this workflow to test (a cancelled run used to start a
+    # whole-suite run of the previous build each time).
+    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -332,8 +336,8 @@ jobs:
 
   # The status site (bench/wpt/status-export.mjs): a main run's whole-suite baselines join the gates' committed ones
   # in that commit's run on the `wpt-results` branch (runs/<sha>.json.gz is replaced with the superset), and the site
-  # rebuilds when this workflow completes (docs.yml). A main push's own export (wpt.yml `status`) reads the
-  # whole-suite baselines committed in bench/wpt/full/.
+  # rebuilds when this workflow completes (docs.yml). A main push's own export (wpt.yml `status`) takes the
+  # pages its gates do not run from the newest whole-suite run on that branch.
   status:
     needs: results
     if: ${{ !cancelled() && needs.results.result == 'success' && github.ref == 'refs/heads/main' && (github.event_name != 'workflow_dispatch' || inputs.reruns) }}

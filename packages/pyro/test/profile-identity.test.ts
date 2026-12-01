@@ -196,10 +196,19 @@ test("what layout, screenshots and PDFs load for a profile's pages goes through 
       // Chrome 158 makes no second request for a page's CSS background when Page.captureScreenshot paints it).
       // Counted against the loads of the document itself, so that another page of the profile (a pool page)
       // loading the same document is not mistaken for the screenshot loading the image again.
+      // Such a page may have loaded its document and not yet its image when the count is taken, so both counts
+      // are taken once the site has seen nothing new for a while.
       const beyondDocuments = () => requests(`${dir}bg.png `).length - requests(`${dir}assets-page `).length;
-      const before = beyondDocuments();
+      const settled = async () => {
+        for (let seen = -1, quietSince = Date.now(); Date.now() - quietSince < 400; await new Promise((r) => setTimeout(r, 50))) {
+          const now = requests(dir).length;
+          if (now !== seen) [seen, quietSince] = [now, Date.now()];
+        }
+        return beyondDocuments();
+      };
+      const before = await settled();
       expect((await page.send('Page.captureScreenshot', {})).data.length).toBeGreaterThan(0);
-      expect(beyondDocuments()).toBe(before);
+      expect(await settled()).toBe(before);
       // A PDF of a document nothing laid out yet: its layout loads what it prints first.
       await page.run([goto(`http://site.test${dir}pdf-assets-page`)]);
       expect((await page.send('Page.printToPDF', {})).data.length).toBeGreaterThan(0);

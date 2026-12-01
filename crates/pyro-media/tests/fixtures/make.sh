@@ -21,3 +21,9 @@ TAGS=(-map_metadata -1 -pix_fmt yuv420p -colorspace bt709 -color_primaries bt709
 $F "${V[@]}" "${TAGS[@]}" -c:v libx264 -profile:v high -x264-params bframes=2:b-adapt=0:keyint=5:min-keyint=5:scenecut=0 -movflags +faststart frames-h264.mp4
 $F "${V[@]}" "${TAGS[@]}" -c:v libsvtav1 -g 5 frames-av1.mp4
 $F "${V[@]}" "${TAGS[@]}" -c:v libsvtav1 -g 5 frames-av1.webm
+# VP8 and VP9: the same ten frames through libvpx's vpxenc (built from libvpx v1.17.0 with --enable-examples; the input
+# is a y4m of the frames as limited-range BT.709 4:2:0; vpxenc reads stdin unless it is closed). The ffmpeg above has no
+# libvpx. VP9 says BT.709 in its headers; VP8 headers carry no colour description.
+V="--webm --limit=10 --fps=10/1 --kf-max-dist=5 --kf-min-dist=5 --end-usage=q --cq-level=4 --min-q=0 --max-q=10 --lag-in-frames=0 --auto-alt-ref=0 --threads=1"
+# vpxenc --codec=vp8 $V -o frames-vp8.webm frames.y4m </dev/null
+# vpxenc --codec=vp9 $V --color-space=bt709 -o frames-vp9.webm frames.y4m </dev/null

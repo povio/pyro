@@ -69,6 +69,7 @@ exceptions = [
     { allow = ["AGPL-3.0-only"], crate = "pyro-raster" },
     { allow = ["AGPL-3.0-only"], crate = "pyro-render" },
     { allow = ["AGPL-3.0-only"], crate = "pyro-runtime" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-vpx-sys" },
     { allow = ["AGPL-3.0-only"], crate = "pyro-webapi" },
 ]
 
