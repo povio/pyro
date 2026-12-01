@@ -556,8 +556,15 @@ impl StyleData {
     /// The declarations of `text` that can change what `name` reads (those
     /// setting one of its longhands), as a block's text.
     fn relevant(text: &str, name: &str) -> Option<String> {
-        let relevant: Vec<Declaration> =
-            parse_declarations(text).into_iter().filter(|d| declarations::overlaps(&d.name, name)).collect();
+        let relevant: Vec<Declaration> = pyro_dom::style::parse_declarations(text)
+            .into_iter()
+            .filter_map(|mut d| {
+                if !d.name.starts_with("--") {
+                    d.name.make_ascii_lowercase();
+                }
+                declarations::overlaps(&d.name, name).then_some(d)
+            })
+            .collect();
         (!relevant.is_empty()).then(|| {
             let mut block = serialize_declarations(&relevant);
             // No `;` after the last declaration: a url, string or block left open at the end of the source

@@ -85,10 +85,11 @@ impl Node {
                 break true;
             }
             let layout = anchor.final_layout();
-            let (mut x, mut y) = (layout.location.x, layout.location.y);
+            let sticky = anchor.sticky_offset();
+            let (mut x, mut y) = (layout.location.x + sticky.x as f32, layout.location.y + sticky.y as f32);
             let mut right = x + layout.size.width;
             let mut bottom = y + layout.size.height;
-            let mut cursor = anchor.containing_block();
+            let mut cursor = anchor.containing_block().or_else(|| anchor.inline_root_ancestor().map(|n| n.id));
             for _ in 0..tree.len() {
                 if cursor == target.containing_block() {
                     break;
@@ -118,10 +119,11 @@ impl Node {
                         }
                     }
                 }
-                x += layout.location.x;
-                right += layout.location.x;
-                y += layout.location.y;
-                bottom += layout.location.y;
+                let parent_sticky = parent.sticky_offset();
+                x += layout.location.x + parent_sticky.x as f32;
+                right += layout.location.x + parent_sticky.x as f32;
+                y += layout.location.y + parent_sticky.y as f32;
+                bottom += layout.location.y + parent_sticky.y as f32;
                 cursor = parent.containing_block();
             }
             // An anchor inside a box that is hidden (a chained box's own child) is not shown
@@ -453,6 +455,27 @@ impl BaseDocument {
         let anchor_style = anchor.primary_styles()?;
         if anchor_style.get_box().display.is_none() {
             return None;
+        }
+        // pyro: a top-layer box is laid out after non-top-layer boxes and earlier top-layer boxes
+        // (css-anchor-position-1 § 2.2 acceptable anchor element; WPT `anchor-position-top-layer-005`, `-006`).
+        if !self.top_layer.is_empty() {
+            let top_layer_order = |mut at: Option<crate::NodeId>| -> Option<usize> {
+                for _ in 0..self.nodes.len() {
+                    let cur = at?;
+                    if let Some(pos) = self.top_layer.iter().position(|t| t == cur) {
+                        return Some(pos);
+                    }
+                    at = self.nodes.get(cur).and_then(|n| n.parent);
+                }
+                None
+            };
+            if let Some(anchor_tl) = top_layer_order(Some(id)) {
+                match top_layer_order(Some(node.id)) {
+                    None => return None,
+                    Some(node_tl) if anchor_tl > node_tl => return None,
+                    _ => {}
+                }
+            }
         }
         // pyro: an anchor in skipped contents is not acceptable (CSS Anchor Positioning 1 § 2.2,
         // as Chrome), unless the positioned box is in the same skipped subtree (WPT css-contain

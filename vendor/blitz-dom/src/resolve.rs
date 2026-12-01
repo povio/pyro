@@ -4060,7 +4060,16 @@ impl BaseDocument {
         } else {
             (size.width as f64).max(overflow.x1).max(vw)
         };
-        (width, (size.height as f64).max(overflow.y1).max(vh))
+        let scrolls_upward = root
+            .primary_styles()
+            .is_some_and(|s| s.writing_mode.is_vertical() && !s.writing_mode.is_bidi_ltr());
+        let height = if scrolls_upward {
+            let location = root.final_layout().location.y as f64;
+            ((size.height as f64) + location).max(vh) - (location + overflow.y0).min(0.0)
+        } else {
+            (size.height as f64).max(overflow.y1).max(vh)
+        };
+        (width, height)
     }
 }
 

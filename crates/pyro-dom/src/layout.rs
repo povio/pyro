@@ -1598,6 +1598,31 @@ impl Layout {
         Some((self.metric(dom, el, scroll) - self.metric(dom, el, client)).max(0.0))
     }
 
+    /// Delta (`transitioned - base`, in CSS px) when `el` has a running CSS transition on
+    /// `left`/`top`/`width`/`height` (the layout engine samples no transitions, so offset metrics
+    /// adjust by the live transition delta).
+    fn transition_metric_delta(&self, dom: &Dom, el: NodeId, prop: &str, slot: usize) -> f64 {
+        let Some(crate::animation::TransitionValue::Style(sample)) = self.style.transition_value(el, prop) else {
+            return 0.0;
+        };
+        let Some(base) = self.style.stylo_style(dom, el) else { return 0.0 };
+        let px_of = |s: &style::properties::ComputedValues| -> Option<f32> {
+            use style::values::computed::{length::Size, position::Inset};
+            let pos = s.get_position();
+            match slot {
+                0 => match &pos.left { Inset::LengthPercentage(lp) => lp.to_length().map(|l| l.px()), _ => None },
+                2 => match &pos.top { Inset::LengthPercentage(lp) => lp.to_length().map(|l| l.px()), _ => None },
+                4 => match &pos.width { Size::LengthPercentage(lp) => lp.0.to_length().map(|l| l.px()), _ => None },
+                5 => match &pos.height { Size::LengthPercentage(lp) => lp.0.to_length().map(|l| l.px()), _ => None },
+                _ => None,
+            }
+        };
+        let Some(trans_px) = px_of(&sample) else { return 0.0 };
+        let base_px = px_of(&base).or_else(|| self.style.anchor_used(el).and_then(|used| used[slot]));
+        let Some(base_px) = base_px else { return 0.0 };
+        f64::from(trans_px - base_px) * f64::from(base.effective_zoom.value())
+    }
+
     /// `offsetWidth` / `offsetHeight` (Element.zig:1915-1927).
     /// Layout sizes, as Chromium's: a CSS transform on the element or an
     /// ancestor scales its client rect, not its `offsetWidth`.
@@ -1605,14 +1630,14 @@ impl Layout {
         if !self.is_visible(dom, el) {
             return 0.0;
         }
-        self.untransformed_size(dom, el).0
+        (self.untransformed_size(dom, el).0 + self.transition_metric_delta(dom, el, "width", 4)).max(0.0)
     }
 
     pub fn offset_height(&self, dom: &Dom, el: NodeId) -> f64 {
         if !self.is_visible(dom, el) {
             return 0.0;
         }
-        self.untransformed_size(dom, el).1
+        (self.untransformed_size(dom, el).1 + self.transition_metric_delta(dom, el, "height", 5)).max(0.0)
     }
 
     /// The border box's size before transforms (the engine's quads keep it);
@@ -1651,7 +1676,7 @@ impl Layout {
         if !self.is_visible(dom, el) {
             return 0.0;
         }
-        self.box_offset(dom, el).1
+        self.box_offset(dom, el).1 + self.transition_metric_delta(dom, el, "top", 2)
     }
 
     /// `offsetLeft` (Element.zig:1936-1941).
@@ -1659,7 +1684,7 @@ impl Layout {
         if !self.is_visible(dom, el) {
             return 0.0;
         }
-        self.box_offset(dom, el).0
+        self.box_offset(dom, el).0 + self.transition_metric_delta(dom, el, "left", 0)
     }
 
     /// An element metric as script reads it, pixel-snapped to whole pixels
@@ -4051,7 +4076,18 @@ impl Layout {
         let limit = |size: f64, visible: f64| (round_layout_unit(size) - round_layout_unit(visible)).clamp(0.0, i32::MAX as f64) as i32;
         let (mx, my) = (limit(w, vw), limit(h, vh));
         let x = if self.viewport_x_reversed(dom) { (-mx, 0) } else { (0, mx) };
-        (x, (0, my))
+        let y_reversed = {
+            let doc = self.style.document();
+            let root = dom.document_element(doc).ok().flatten();
+            let root_wm = root.and_then(|r| self.style.stylo_style(dom, r)).map(|s| s.writing_mode);
+            let wm = match root_wm {
+                Some(wm) if wm.is_vertical() => Some(wm),
+                _ => dom.body(doc).ok().flatten().and_then(|b| self.style.stylo_style(dom, b)).map(|s| s.writing_mode).or(root_wm),
+            };
+            wm.is_some_and(|wm| wm.is_vertical() && !wm.is_bidi_ltr())
+        };
+        let y = if y_reversed { (-my, 0) } else { (0, my) };
+        (x, y)
     }
 
     /// `window.scrollTo` (Window.zig:780-794): each given axis is clamped to
@@ -4551,7 +4587,18 @@ impl Layout {
             return unchanged;
         }
         let words: Vec<&str> = snap_type.split_whitespace().collect();
-        let mode = self.style.stylo_style(dom, styled).map_or_else(style::logical_geometry::WritingMode::horizontal_tb, |style| style.writing_mode);
+        let mode = {
+            let root_mode = self.style.stylo_style(dom, styled).map_or_else(style::logical_geometry::WritingMode::horizontal_tb, |style| style.writing_mode);
+            if scroller.is_none() && root_mode.is_horizontal() {
+                dom.body(doc)
+                    .ok()
+                    .flatten()
+                    .and_then(|body| self.style.stylo_style(dom, body))
+                    .map_or(root_mode, |style| style.writing_mode)
+            } else {
+                root_mode
+            }
+        };
         let (snap_x, snap_y) = snap_axes(words.first().copied().unwrap_or("none"), mode);
         let mandatory = words.get(1).copied() == Some("mandatory");
         // `pair` (CSS Scroll Snap 2): both axes snap to ONE area aligned on both.
@@ -5057,7 +5104,38 @@ impl Layout {
                 None => self.window_scroll,
             };
             let (tx, ty) = (Some(current.0 as i64), Some(current.1 as i64));
-            let alive = targets.map(|t| t.filter(|(el, _)| dom.is_connected(*el).unwrap_or(false)));
+            let mut alive = targets.map(|t| t.filter(|(el, _)| dom.is_connected(*el).unwrap_or(false)));
+            if let Some(peers) = self.snap_peers.get(&scroller) {
+                let doc = self.style.document();
+                let focused = dom.focused(doc).ok().flatten();
+                let url_target = dom.url_target_element(doc);
+                let contains = |ancestor: NodeId, desc: NodeId| {
+                    let mut cur = Some(desc);
+                    for _ in 0..256 {
+                        let Some(id) = cur else { break };
+                        if id == ancestor {
+                            return true;
+                        }
+                        cur = dom.parent(id).ok().flatten().or_else(|| dom.fragment_host(id).ok().flatten());
+                    }
+                    false
+                };
+                for axis in 0..2 {
+                    if peers[axis].len() <= 1 {
+                        continue;
+                    }
+                    let pick = |wanted: Option<NodeId>| {
+                        let wanted = wanted?;
+                        peers[axis]
+                            .iter()
+                            .copied()
+                            .find(|&(el, _)| dom.is_connected(el).unwrap_or(false) && contains(el, wanted))
+                    };
+                    if let Some(preferred) = pick(focused).or_else(|| pick(url_target)) {
+                        alive[axis] = Some(preferred);
+                    }
+                }
+            }
             let (mut x, mut y, mut chosen) = self.snap_positions(dom, scroller, current, tx, ty, Some(alive), None);
             // The box it snapped to has no snap position any more: the nearest one.
             if chosen[0].is_none() && chosen[1].is_none() {
