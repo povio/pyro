@@ -208,7 +208,7 @@
         if (!Number.isFinite(qx) || !Number.isFinite(qy) || !Number.isFinite(qz) || !Number.isFinite(qw)) {
           throw new TypeErrorC("Failed to construct 'XRRigidTransform': non-finite orientation.");
         }
-        const len = MathC.hypot(qx, qy, qz, qw);
+        const len = MathC.sqrt(qx * qx + qy * qy + qz * qz + qw * qw);
         if (len === 0 || !Number.isFinite(len) || MathC.fround(len) === 0 || MathC.hypot(MathC.fround(qx), MathC.fround(qy), MathC.fround(qz), MathC.fround(qw)) === 0) {
           throw dom("Failed to construct 'XRRigidTransform': orientation cannot have zero length.", 'InvalidStateError');
         }
@@ -442,7 +442,10 @@
       super(t, transform, false);
       this._radius = radius;
     }
-    get radius() { return this._radius; }
+    get radius() {
+      if (!O.prototype.hasOwnProperty.call(this, '_radius')) throw new TypeErrorC('Illegal invocation');
+      return this._radius;
+    }
   }
   idl(XRJointPose, 'XRJointPose');
 
@@ -522,7 +525,7 @@
     entries() { return this._map.entries(); }
     forEach(cb, thisArg = undefined) { this._map.forEach((v, k) => cb.call(thisArg, v, k, this)); }
   }
-  XRHand.prototype[Symbol.iterator] = XRHand.prototype.entries;
+  O.defineProperty(XRHand.prototype, Symbol.iterator, { value: XRHand.prototype.entries, writable: true, configurable: true, enumerable: false });
   idl(XRHand, 'XRHand');
 
   const inputSourcesMap = new WeakMapC();
@@ -1446,10 +1449,16 @@
       super(t, init);
       this.space = init.space || null;
       this.transform = init.transform || new XRRigidTransform();
-      this.radius = init.radius === undefined ? 2.0 : +init.radius;
-      this.centralAngle = init.centralAngle === undefined ? 0.78539 : +init.centralAngle;
-      this.aspectRatio = init.aspectRatio === undefined ? 2.0 : +init.aspectRatio;
+      this._radius = init.radius === undefined ? 2.0 : MathC.max(1e-4, +init.radius || 0);
+      this._centralAngle = init.centralAngle === undefined ? 0.78539 : MathC.min(1.9 * MathC.PI, MathC.max(1e-4, +init.centralAngle || 0));
+      this._aspectRatio = init.aspectRatio === undefined ? 2.0 : MathC.max(1e-4, +init.aspectRatio || 0);
     }
+    get radius() { return this._radius; }
+    set radius(v) { this._radius = MathC.max(1e-4, +v || 0); }
+    get centralAngle() { return this._centralAngle; }
+    set centralAngle(v) { this._centralAngle = MathC.min(1.9 * MathC.PI, MathC.max(1e-4, +v || 0)); }
+    get aspectRatio() { return this._aspectRatio; }
+    set aspectRatio(v) { this._aspectRatio = MathC.max(1e-4, +v || 0); }
   }
   idl(XRCylinderLayer, 'XRCylinderLayer');
 
@@ -1525,7 +1534,15 @@
       this._session = session;
     }
     createQuadLayer(video, init = {}) { return new XRMediaQuadLayer(token, init); }
-    createCylinderLayer(video, init = {}) { return new XRMediaCylinderLayer(token, init); }
+    createCylinderLayer(video, init = {}) {
+      const d = init || {};
+      if (d.radius !== undefined && +d.radius < 0) throw new TypeErrorC('radius must be non-negative.');
+      if (d.aspectRatio !== undefined && +d.aspectRatio <= 0) throw new TypeErrorC('aspectRatio must be positive.');
+      if (d.centralAngle !== undefined && (+d.centralAngle < 0 || +d.centralAngle > 2 * MathC.PI)) {
+        throw new TypeErrorC('centralAngle must be between 0 and 2*PI.');
+      }
+      return new XRMediaCylinderLayer(token, d);
+    }
     createEquirectLayer(video, init = {}) { return new XRMediaEquirectLayer(token, init); }
   }
   idl(XRMediaBinding, 'XRMediaBinding');
@@ -1630,7 +1647,7 @@
     entries() { const s = anchorSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); return s.entries(); }
     forEach(cb, thisArg = undefined) { const s = anchorSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); s.forEach((v) => cb.call(thisArg, v, v, this)); }
   }
-  XRAnchorSet.prototype[Symbol.iterator] = XRAnchorSet.prototype.values;
+  O.defineProperty(XRAnchorSet.prototype, Symbol.iterator, { value: XRAnchorSet.prototype.values, writable: true, configurable: true, enumerable: false });
   idl(XRAnchorSet, 'XRAnchorSet');
 
   const planesMap = new WeakMapC();
@@ -1659,7 +1676,7 @@
     entries() { const s = planeSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); return s.entries(); }
     forEach(cb, thisArg = undefined) { const s = planeSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); s.forEach((v) => cb.call(thisArg, v, v, this)); }
   }
-  XRPlaneSet.prototype[Symbol.iterator] = XRPlaneSet.prototype.values;
+  O.defineProperty(XRPlaneSet.prototype, Symbol.iterator, { value: XRPlaneSet.prototype.values, writable: true, configurable: true, enumerable: false });
   idl(XRPlaneSet, 'XRPlaneSet');
 
   const hitTestSourcesMap = new WeakMapC();
@@ -1766,6 +1783,12 @@
       if (!gl.isV2 && d.colorFormat !== undefined && WEBGL2_ONLY.includes(d.colorFormat)) {
         throw new TypeErrorC('colorFormat requires WebGL2.');
       }
+      if (d.textureType === 'texture-array' && !gl.isV2) {
+        throw dom("textureType 'texture-array' requires WebGL2.", 'InvalidStateError');
+      }
+      if (d.textureType !== 'texture-array' && d.layout === 'stereo') {
+        d.layout = 'stereo-left-right';
+      }
       if (d.viewPixelWidth !== undefined && (+d.viewPixelWidth <= 0 || +d.viewPixelWidth > 4096)) throw new TypeErrorC('viewPixelWidth out of range.');
       if (d.viewPixelHeight !== undefined && (+d.viewPixelHeight <= 0 || +d.viewPixelHeight > 4096)) throw new TypeErrorC('viewPixelHeight out of range.');
     }
@@ -1774,13 +1797,14 @@
       if (ss.ended) throw dom('Session has ended.', 'InvalidStateError');
       const d = O.assign({}, init || {});
       this._checkColorFormat(d);
+      if (d.depthFormat === 0) d.ignoreDepthValues = true;
       const sf = d.scaleFactor === undefined ? 1.0 : MathC.max(0.2, MathC.min(2.0, +d.scaleFactor));
       d.textureWidth = MathC.round(512 * sf);
       d.textureHeight = MathC.round(512 * sf);
       return new XRProjectionLayer(token, d);
     }
     createQuadLayer(init = {}) {
-      const d = init || {};
+      const d = O.assign({}, init || {});
       this._checkColorFormat(d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.width !== undefined && +d.width <= 0) throw new TypeErrorC('width must be positive.');
@@ -1790,7 +1814,7 @@
       return new XRQuadLayer(token, d);
     }
     createCylinderLayer(init = {}) {
-      const d = init || {};
+      const d = O.assign({}, init || {});
       this._checkColorFormat(d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.radius !== undefined && +d.radius <= 0) throw new TypeErrorC('radius must be positive.');
@@ -2019,12 +2043,16 @@
       const dev = ss.device;
       if (ss.visibilityState === 'hidden') return null;
       if (dev && dev.viewerOrigin === null && sp.refType !== 'viewer') return null;
-      if (ss.mode !== 'inline' && (!dev || dev.viewerOrigin === null)) return null;
-      const viewerMat = (dev && dev.viewerOrigin) ? dev.viewerOrigin : matIdentity();
-      const refMat = resolveSpaceMatrix(f.session, referenceSpace);
-      if (!refMat) return null;
-      const refInv = matInvRigid(refMat);
-      const relViewer = matMul(refInv, viewerMat);
+      if (ss.mode !== 'inline' && (!dev || (dev.viewerOrigin === null && sp.refType !== 'viewer'))) return null;
+      let relViewer;
+      if (sp.refType === 'viewer') {
+        relViewer = matInvRigid(sp.offset || matIdentity());
+      } else {
+        const viewerMat = (dev && dev.viewerOrigin) ? dev.viewerOrigin : matIdentity();
+        const refMat = resolveSpaceMatrix(f.session, referenceSpace);
+        if (!refMat) return null;
+        relViewer = matMul(matInvRigid(refMat), viewerMat);
+      }
       const viewerTransform = transformFromMat(relViewer);
       const rs = ss.renderState;
       const near = rs.depthNear;
@@ -2746,18 +2774,24 @@
     }
     setWorld(world) {
       this.world = world;
+      this.incompletePlaneData = false;
       // Also populate planes from world hitTestRegions if plane-detection is active
       if (world && Array.isArray(world.hitTestRegions)) {
         this._syncPlanesFromWorld(world);
+      } else {
+        this._syncPlanesFromWorld(null);
       }
     }
-    clearWorld() { this.world = null; }
+    clearWorld() {
+      this.world = null;
+      this._syncPlanesFromWorld(null);
+    }
     _syncPlanesFromWorld(world) {
       for (const s of sessionsActive) {
         const ss = sessions.get(s);
         if (!ss || ss.ended || ss.device !== this || !ss.enabledFeatures.has('plane-detection')) continue;
         ss.planes.clear();
-        if (this.incompletePlaneData) continue;
+        if (!world || this.incompletePlaneData) continue;
         for (const reg of world.hitTestRegions || []) {
           if (reg.type !== 'plane') continue;
           const pi = reg.planeInfo || {};
