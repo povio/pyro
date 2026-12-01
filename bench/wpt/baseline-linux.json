@@ -77,7 +77,7 @@
   "FileAPI/blob/Blob-slice-overflow.any.html": {"status":"complete","ms":20,"n":4,"fail":[],"h":"44374590"},
   "FileAPI/blob/Blob-slice.any.html": {"status":"complete","ms":10,"n":150,"fail":[],"h":"5129e4da"},
   "FileAPI/blob/Blob-stream.any.html": {"status":"complete","ms":30,"n":6,"fail":[],"h":"150ed9b4"},
-  "FileAPI/blob/Blob-text.any.html": {"status":"complete","ms":20,"n":16,"fail":["Blob.text() strips a UTF-8 byte order mark","Blob.text() strips a UTF-8 byte order mark split across blob parts","Blob.text() strips only one UTF-8 byte order mark"],"h":"b1a369a4"},
+  "FileAPI/blob/Blob-text.any.html": {"status":"complete","ms":20,"n":16,"fail":[],"h":"b1a369a4"},
   "FileAPI/blob/Blob-textStream.any.html": {"status":"complete","ms":10,"n":8,"fail":[],"h":"c22ef508"},
   "FileAPI/file/File-constructor-endings.any.html": {"status":"complete","ms":10,"n":11,"fail":[],"h":"3f98b3fa"},
   "FileAPI/file/File-constructor-endings.html": {"status":"complete","ms":20,"n":34,"fail":[],"h":"893557cb"},
