@@ -314,7 +314,7 @@ impl Browser {
             initiator: Some(pyro_webapi::resource_timing::Initiator::Link),
             module: None,
             part: None,
-            accept_signature: None,
+            accept_signature: None, ch_width: None,
         };
         // CSP `style-src-elem`, with the link's nonce.
         let Some(finish) = self.element_csp_check(page, &mut request, node, Box::new(finish)) else { return };
@@ -705,7 +705,7 @@ impl Browser {
             },
             module: None,
             part: None,
-            accept_signature: None,
+            accept_signature: None, ch_width: None,
         };
         *layout_key.borrow_mut() = Some(crate::layout_key_of(&frame, &request, import.integrity.as_deref()));
         let cancel = self.fetch_document_resource(page, &resource_loader, request, Box::new(finish));

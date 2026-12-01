@@ -96,7 +96,7 @@ impl Browser {
             initiator: Some(initiator),
             module: None,
             part,
-            accept_signature: None,
+            accept_signature: None, ch_width: None,
         };
         resource_loader.fetch_cancellable(
             self,

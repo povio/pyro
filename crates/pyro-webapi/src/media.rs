@@ -1982,6 +1982,12 @@ pub fn run_video_frame_callbacks(page: &Rc<PageDom>, now_ms: f64) {
                 meta.set_atom("height", s.number(f64::from(h)))?;
                 meta.set_atom("mediaTime", s.number(media_time))?;
                 meta.set_atom("presentedFrames", s.number(f64::from(presented)))?;
+                if peek(page, node, |st| st.stream.is_some()) {
+                    let rtp = ((now_ms.max(0.0) * 90.0) as u64 & 0xFFFF_FFFF) as f64;
+                    meta.set_atom("rtpTimestamp", s.number(rtp))?;
+                    meta.set_atom("receiveTime", s.number(now_ms))?;
+                    meta.set_atom("captureTime", s.number(now_ms))?;
+                }
                 let Some(f) = callback.get(&s).as_object() else { return Ok(()) };
                 f.call(None, &[s.number(now_ms), meta.value()])?;
                 Ok(())

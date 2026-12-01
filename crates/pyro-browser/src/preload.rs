@@ -819,7 +819,7 @@ impl Browser {
             }),
             module: module_type,
             part: None,
-            accept_signature: None,
+            accept_signature: None, ch_width: None,
         };
         // CSP for the preload's destination, with the link's nonce.
         let Some(finish) = self.element_csp_check(page, &mut request, node, Box::new(finish)) else { return };
@@ -1114,7 +1114,7 @@ impl Browser {
                 initiator: Some(pyro_webapi::resource_timing::Initiator::EarlyHints),
                 module: None,
                 part: None,
-                accept_signature: None,
+                accept_signature: None, ch_width: None,
             };
             if let Some(list) = &eh_csp {
                 if let (Some(dest), Ok(parsed)) = (crate::loader::csp_dest(&request), url::Url::parse(&url)) {
@@ -1281,7 +1281,7 @@ fn dictionary_request(
         initiator: Some(pyro_webapi::resource_timing::Initiator::Link),
         module: None,
         part: None,
-        accept_signature: None,
+        accept_signature: None, ch_width: None,
     }
 }
 
@@ -1451,7 +1451,7 @@ impl Browser {
             initiator: Some(pyro_webapi::resource_timing::Initiator::Link),
             module: None,
             part: None,
-            accept_signature: None,
+            accept_signature: None, ch_width: None,
         };
         let finish = if let Some(nonce) = nonce.filter(|n| !n.is_empty()) {
             let Some(finish) = self.nonce_csp_check(page, &mut request, &nonce, finish) else { return };
@@ -1719,7 +1719,7 @@ impl Browser {
             initiator: Some(pyro_webapi::resource_timing::Initiator::Link),
             module: None,
             part: None,
-            accept_signature: None,
+            accept_signature: None, ch_width: None,
         };
         // CSP: default-src or any fetch directive (`RequestDest::Prefetch`), with the link's
         // nonce.

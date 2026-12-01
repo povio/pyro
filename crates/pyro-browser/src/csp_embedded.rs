@@ -1262,7 +1262,7 @@ mod tests {
             header_csp: header_csp.map(str::to_owned),
             allow_csp_from: allow_csp_from.map(str::to_owned),
             refresh: None,
-            content_language: None,
+            content_language: None, content_dpr: None,
             last_modified: None,
             reporting_endpoints: None, permissions_policy: None,
             connection_allowlist: None,

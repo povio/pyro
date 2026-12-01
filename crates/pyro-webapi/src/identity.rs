@@ -35,6 +35,8 @@ impl UserAgentOverride {
             ch_meta: None,
             ch_delegation: None,
             ch_top_origin: None,
+            ch_viewport: None,
+            ch_width: None,
         })
     }
 }
@@ -234,6 +236,7 @@ impl PageDom {
         request.cross_site_ancestor = self.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite;
         let cookie_blocking = self.cookie_blocking();
         let ch_meta = self.client_hints_meta();
+        let vp = self.device_viewport();
         let identity = self.identity.borrow();
         request.defaults = RequestDefaults {
             cookie_blocking,
@@ -247,6 +250,8 @@ impl PageDom {
             ch_meta,
             ch_delegation: crate::permissions_policy::client_hint_delegation(self),
             ch_top_origin: None,
+            ch_viewport: Some((vp.width, vp.height)),
+            ch_width: None,
             ..identity.defaults.clone()
         };
         drop(identity);

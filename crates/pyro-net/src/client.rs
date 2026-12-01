@@ -580,13 +580,13 @@ impl Shared {
             };
             if own_set_allowed && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
                 let denied = req.defaults.ch_denied.as_deref().map_or(&[][..], |v| v.as_slice());
-                self.client_hints.lock().unwrap().add_to_unless(&req.url, default_agent, denied, &mut h);
+                self.client_hints.lock().unwrap().add_to_unless(&req.url, default_agent, denied, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
             }
             // Another origin's request: the hints the requesting top-level document's own `Permissions-Policy`
             // header delegates to it (a document that names no `ch-*` feature delegates nothing).
             if let Some(delegation) = req.defaults.ch_delegation.as_deref() {
                 if (!same_origin || framed) && req.destination != Destination::Document && !req.cross_site_prefetch && !req.defaults.no_accept_ch {
-                    self.client_hints.lock().unwrap().add_delegated(&req.url, delegation, default_agent, &mut h);
+                    self.client_hints.lock().unwrap().add_delegated(&req.url, delegation, default_agent, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
                 }
             }
             // The document's own `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` elements: its requests, not a
@@ -600,7 +600,7 @@ impl Shared {
                     let doc_origin = if framed { req.defaults.embedder_origin.clone() } else { req.origin.clone() };
                     let doc_origin = doc_origin.or_else(|| (!framed && same_origin).then(|| target.clone()));
                     let to_own_origin = doc_origin.as_deref() == Some(target.as_str());
-                    meta.add_to(&req.url, doc_origin.as_deref(), to_own_origin, framed, default_agent, denied, &mut h);
+                    meta.add_to(&req.url, doc_origin.as_deref(), to_own_origin, framed, default_agent, denied, req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
                 }
             }
         }
@@ -1057,7 +1057,7 @@ impl NetClient {
         let settings = self.inner.shared.settings.lock().unwrap();
         let default_agent = req.defaults.user_agent.is_none() && settings.user_agent.is_none() && req.defaults.client_hints.is_none();
         drop(settings);
-        self.inner.shared.client_hints.lock().unwrap().add_to_unless(&req.url, default_agent, &[], &mut h);
+        self.inner.shared.client_hints.lock().unwrap().add_to_unless(&req.url, default_agent, &[], req.defaults.ch_viewport, req.defaults.ch_width, &mut h);
         h
     }
     pub fn set_interceptor(&self, i: Option<Arc<dyn Interceptor>>) {

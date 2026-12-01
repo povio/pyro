@@ -224,6 +224,42 @@ impl Dom {
         self.picture_candidate_auto(img, viewport, None)
     }
 
+    /// Returns the effective `sizes` length in CSS px for an `<img>` (or its matching `<picture><source>`),
+    /// for computing the `Sec-CH-Width` client hint (`ceil(width * dpr)`). `None` if no `sizes` applies.
+    pub fn image_source_size(&self, img: NodeId, viewport: &Viewport, auto_width: Option<f64>) -> Option<f64> {
+        let i = self.check(img).ok()?;
+        let lazy = self.n(i).element().and_then(|e| e.attr_local(&markup5ever::local_name!("loading"))).is_some_and(|l| l.eq_ignore_ascii_case("lazy"));
+        let auto = auto_width.filter(|_| lazy);
+        let img_sizes = self.n(i).element().and_then(|e| e.attr_local(&markup5ever::local_name!("sizes")));
+        let parent = self.n(i).parent;
+        let html =
+            |idx: u32, local: &str| self.n(idx).element().is_some_and(|e| e.is_html() && &*e.name.local == local);
+        if parent != NIL && html(parent, "picture") {
+            let mut child = self.n(parent).first_child;
+            while child != NIL && child != i {
+                if html(child, "source") {
+                    let e = self.n(child).element().expect("source element");
+                    let media_ok = e.attr_local(&markup5ever::local_name!("media")).is_none_or(|m| {
+                        m.trim().is_empty() || crate::cssom::MediaQueryList::parse(m).matches(&sizes_device(viewport))
+                    });
+                    let type_ok = e.attr_local(&markup5ever::local_name!("type")).is_none_or(supported_image_type);
+                    if media_ok && type_ok && e.attr_local(&markup5ever::local_name!("srcset")).is_some() {
+                        let own = e.attr_local(&markup5ever::local_name!("sizes"));
+                        return match (own, img_sizes) {
+                            (Some(s), _) => Some(source_size_auto(Some(s), viewport, auto)),
+                            (None, Some(s)) if s.split(',').next().is_some_and(|f| f.trim().eq_ignore_ascii_case("auto")) => {
+                                Some(source_size_auto(Some(s), viewport, auto))
+                            }
+                            _ => None,
+                        };
+                    }
+                }
+                child = self.n(child).next;
+            }
+        }
+        img_sizes.map(|s| source_size_auto(Some(s), viewport, auto))
+    }
+
     /// [`Dom::picture_candidate`] where `sizes="auto"` of a lazy-loaded `<img>` (HTML: the first
     /// entry `auto`) is `auto_width`, the image's concrete width in CSS px; `None` leaves the
     /// `auto` entry out, as for an image that is not lazy.
