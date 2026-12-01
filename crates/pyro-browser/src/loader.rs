@@ -773,6 +773,7 @@ impl ResourceLoader for NetLoader {
         }
         req.is_frame_element = request.kind == ResourceKind::Iframe
             && request.initiator == Some(pyro_webapi::resource_timing::Initiator::Frame);
+        req.is_imageset = request.initiator == Some(pyro_webapi::resource_timing::Initiator::Imageset);
         let part = request.part;
         // HTML "sandboxed downloads browsing context flag": a navigation of a frame sandboxed
         // without `allow-downloads` that turns out to be a download (`Content-Disposition:
@@ -1440,7 +1441,11 @@ impl ResourceLoader for NetLoader {
         });
         let sink = match &timed {
             Some((initiator, page)) => {
-                pyro_webapi::resource_timing::timed_sink(page, *initiator, &url, render_blocking, sink)
+                let mut timing_url = url.clone();
+                if pyro_net::should_upgrade_insecure(req.defaults.insecure, req.destination, req.is_imageset, &timing_url) {
+                    let _ = timing_url.set_scheme("https");
+                }
+                pyro_webapi::resource_timing::timed_sink(page, *initiator, &timing_url, render_blocking, sink)
             }
             None => sink,
         };

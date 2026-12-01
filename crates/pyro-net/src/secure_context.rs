@@ -47,7 +47,12 @@ pub(crate) enum InsecureStep {
 }
 
 /// Upgrade Insecure Requests §3.1 and Mixed Content §4.4 / §4.1 for one hop whose URL is `http:`.
-pub(crate) fn insecure_step(policy: crate::request::InsecurePolicy, destination: crate::request::Destination, url: &Url) -> InsecureStep {
+pub(crate) fn insecure_step(
+    policy: crate::request::InsecurePolicy,
+    destination: crate::request::Destination,
+    is_imageset: bool,
+    url: &Url,
+) -> InsecureStep {
     use crate::request::Destination;
     if url.scheme() != "http" || destination == Destination::Document {
         return InsecureStep::Allow;
@@ -56,12 +61,26 @@ pub(crate) fn insecure_step(policy: crate::request::InsecurePolicy, destination:
         return InsecureStep::Upgrade;
     }
     if policy.prohibits_mixed && !is_potentially_trustworthy_url(url) {
+        if is_imageset {
+            return InsecureStep::Block;
+        }
         return match destination {
             Destination::Image | Destination::Audio | Destination::Video => InsecureStep::Upgrade,
             _ => InsecureStep::Block,
         };
     }
     InsecureStep::Allow
+}
+
+/// Whether `url` will be upgraded from `http:` to `https:` by Upgrade Insecure Requests or Mixed
+/// Content autoupgrade.
+pub fn should_upgrade_insecure(
+    policy: crate::request::InsecurePolicy,
+    destination: crate::request::Destination,
+    is_imageset: bool,
+    url: &Url,
+) -> bool {
+    insecure_step(policy, destination, is_imageset, url) == InsecureStep::Upgrade
 }
 
 #[cfg(test)]
@@ -117,12 +136,14 @@ mod tests {
         let local = Url::parse("http://localhost/").unwrap();
         let mixed = InsecurePolicy { prohibits_mixed: true, upgrade: false };
         let upgrade = InsecurePolicy { prohibits_mixed: false, upgrade: true };
-        assert_eq!(insecure_step(InsecurePolicy::default(), Destination::Fetch, &http), InsecureStep::Allow);
-        assert_eq!(insecure_step(mixed, Destination::Fetch, &http), InsecureStep::Block);
-        assert_eq!(insecure_step(mixed, Destination::Image, &http), InsecureStep::Upgrade);
-        assert_eq!(insecure_step(mixed, Destination::Fetch, &local), InsecureStep::Allow);
-        assert_eq!(insecure_step(mixed, Destination::Document, &http), InsecureStep::Allow);
-        assert_eq!(insecure_step(upgrade, Destination::Script, &http), InsecureStep::Upgrade);
-        assert_eq!(insecure_step(upgrade, Destination::Document, &http), InsecureStep::Allow);
+        assert_eq!(insecure_step(InsecurePolicy::default(), Destination::Fetch, false, &http), InsecureStep::Allow);
+        assert_eq!(insecure_step(mixed, Destination::Fetch, false, &http), InsecureStep::Block);
+        assert_eq!(insecure_step(mixed, Destination::Image, false, &http), InsecureStep::Upgrade);
+        assert_eq!(insecure_step(mixed, Destination::Image, true, &http), InsecureStep::Block);
+        assert_eq!(insecure_step(mixed, Destination::Fetch, false, &local), InsecureStep::Allow);
+        assert_eq!(insecure_step(mixed, Destination::Document, false, &http), InsecureStep::Allow);
+        assert_eq!(insecure_step(upgrade, Destination::Script, false, &http), InsecureStep::Upgrade);
+        assert_eq!(insecure_step(upgrade, Destination::Image, true, &http), InsecureStep::Upgrade);
+        assert_eq!(insecure_step(upgrade, Destination::Document, false, &http), InsecureStep::Allow);
     }
 }

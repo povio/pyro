@@ -42,8 +42,10 @@ pub enum Prescanned {
     /// `type_` is the `type` attribute as written (a type the destination does not handle is not fetched).
     Preload { href: String, as_: Option<String>, type_: Option<String>, crossorigin: Option<String>, referrer_policy: Option<String> },
     /// An eager image: the source an `<img>` (its `src`, `srcset` or the
-    /// `<picture><source>` before it, at density 1) requests.
-    Image { src: String, referrer_policy: Option<String> },
+    /// `<picture><source>` before it, at density 1) requests. `imageset` is
+    /// true when the `<img>` has a `srcset` attribute or sits in a `<picture>`
+    /// (HTML §4.8.4.3.5 / Mixed Content §4.1).
+    Image { src: String, referrer_policy: Option<String>, imageset: bool },
     /// A `<video poster>` image (Resource Timing initiator `"video"`).
     VideoPoster { src: String },
     /// An SVG `<image href|xlink:href>`: requested as the element's own
@@ -518,10 +520,12 @@ impl Prescan {
                 return;
             }
             if let Some(src) = &picture.selected {
-                emit(Prescanned::Image { src: src.clone(), referrer_policy });
+                emit(Prescanned::Image { src: src.clone(), referrer_policy, imageset: true });
                 return;
             }
         }
+        let has_srcset = attr(attrs, "srcset").is_some();
+        let in_picture = !self.pictures.is_empty();
         let src = match attr(attrs, "srcset") {
             None => attr(attrs, "src").filter(|v| !v.trim().is_empty()).map(str::to_owned),
             Some(srcset) => {
@@ -538,7 +542,7 @@ impl Prescan {
             }
         };
         if let Some(src) = src {
-            emit(Prescanned::Image { src, referrer_policy });
+            emit(Prescanned::Image { src, referrer_policy, imageset: has_srcset || in_picture });
         }
     }
 
@@ -878,7 +882,11 @@ mod tests {
     }
 
     fn img(src: &str) -> Prescanned {
-        Prescanned::Image { src: src.into(), referrer_policy: None }
+        Prescanned::Image { src: src.into(), referrer_policy: None, imageset: false }
+    }
+
+    fn imgset(src: &str) -> Prescanned {
+        Prescanned::Image { src: src.into(), referrer_policy: None, imageset: true }
     }
 
     #[test]
@@ -910,7 +918,7 @@ mod tests {
                 img("/eager.png"),
                 img("/i.png"),
                 // `src` is the 1x candidate of a set without one.
-                img("/set.png"),
+                imgset("/set.png"),
             ]
         );
     }
@@ -928,7 +936,7 @@ mod tests {
             [
                 img("/alias.png"),
                 Prescanned::SvgImage { href: "/foreign.png".into(), crossorigin: None },
-                img("/fallback.png"),
+                imgset("/fallback.png"),
             ]
         );
     }
@@ -968,7 +976,7 @@ mod tests {
             found,
             [
                 Prescanned::Script { src: "/a.js".into(), module: false, crossorigin: None, referrer_policy: Some("origin".into()) },
-                Prescanned::Image { src: "/a.png".into(), referrer_policy: Some("no-referrer".into()) },
+                Prescanned::Image { src: "/a.png".into(), referrer_policy: Some("no-referrer".into()), imageset: false },
                 Prescanned::Stylesheet { href: "/a.css".into(), crossorigin: None, referrer_policy: Some("unsafe-url".into()) },
                 script("/b.js"),
             ]
@@ -1002,11 +1010,11 @@ mod tests {
         assert_eq!(
             found,
             [
-                img("/br.png"),
-                img("/second.png"),
-                img("/only.png"),
-                img("/c.png"),
-                img("/d.png"),
+                imgset("/br.png"),
+                imgset("/second.png"),
+                imgset("/only.png"),
+                imgset("/c.png"),
+                imgset("/d.png"),
                 Prescanned::VideoPoster { src: "/poster.png".into() },
                 script("/x.js"),
                 script("/h.js"),
