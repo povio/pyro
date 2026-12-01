@@ -1215,15 +1215,47 @@ impl Dom {
         Ok(d.parsed_url.get_or_init(|| url::Url::parse(&d.url).ok()).as_ref())
     }
     pub fn set_document_url(&mut self, doc: NodeId, url: &str) -> DomResult<()> {
+        self.set_document_url_inner(doc, url, true)
+    }
+
+    /// Updates the document URL without updating its `:target` fragment (used when a Navigation API
+    /// `intercept()` commits a navigation whose scroll behavior has not been processed yet).
+    pub fn set_document_url_preserving_target(&mut self, doc: NodeId, url: &str) -> DomResult<()> {
+        self.set_document_url_inner(doc, url, false)
+    }
+
+    /// Updates the document's `:target` element from `url`'s fragment (HTML "scroll to the fragment").
+    pub fn set_document_url_target(&mut self, doc: NodeId, url: &str) -> DomResult<()> {
+        let i = self.check(doc)?;
+        let retargeted = match &mut self.n_mut(i).kind {
+            NodeKind::Document(d) => {
+                let target = url_target(url);
+                let retargeted = d.url_target != target;
+                d.url_target = target;
+                retargeted
+            }
+            _ => return Err(DomError::Type("not a document")),
+        };
+        if retargeted {
+            self.bump();
+        }
+        Ok(())
+    }
+
+    fn set_document_url_inner(&mut self, doc: NodeId, url: &str, update_target: bool) -> DomResult<()> {
         let i = self.check(doc)?;
         let retargeted = match &mut self.n_mut(i).kind {
             NodeKind::Document(d) => {
                 d.url = url.into();
                 d.parsed_url.take();
-                let target = url_target(url);
-                let retargeted = d.url_target != target;
-                d.url_target = target;
-                retargeted
+                if update_target {
+                    let target = url_target(url);
+                    let retargeted = d.url_target != target;
+                    d.url_target = target;
+                    retargeted
+                } else {
+                    false
+                }
             }
             _ => return Err(DomError::Type("not a document")),
         };

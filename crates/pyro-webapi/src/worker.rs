@@ -65,7 +65,7 @@ use crate::worker_scope::{self, WorkerContext, WorkerLoop, WorkerStart};
 use pyro_dom::events::TargetKey;
 
 /// Live workers of one document.
-pub const MAX_WORKERS_PER_DOCUMENT: usize = 16;
+pub const MAX_WORKERS_PER_DOCUMENT: usize = 32;
 /// Live workers of one browser thread, that is one CDP connection (iframes
 /// have their own documents).
 pub const MAX_WORKERS_PER_THREAD: usize = 64;

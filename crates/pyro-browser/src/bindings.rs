@@ -1126,7 +1126,11 @@ impl Hooks {
                 && host.frame(page).is_some_and(|f| !f.sandbox.popups_blocked);
             if new_context {
                 match host.prebuild_popup(page, ticket.session_storage(), ticket.name().to_owned(), request.window_features) {
-                    Ok(prebuilt) => {
+                    Ok(mut prebuilt) => {
+                        if request.url != "about:blank" && crate::matches_about_blank(&request.url) {
+                            prebuilt.nav.update_initial_blank_url(&request.url);
+                            prebuilt.frame.url = request.url.clone();
+                        }
                         if let Some(dom) = &prebuilt.frame.page_dom {
                             ticket.attach_page(dom);
                         }

@@ -8,6 +8,7 @@ publish = false
 [dependencies]
 sha2 = "0.10"
 image = { version = "0.25", default-features = false }
+png = "0.18"
 libjpeg-turbo-rs = "0.9.0"
 moxcms = "0.8"
 imagesize = "0.14"

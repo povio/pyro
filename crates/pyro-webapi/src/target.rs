@@ -140,7 +140,7 @@ impl JsClass for EventTarget {
             a.require(1, "EventTarget.when")?;
             crate::observable::when(s, this.value(), a.get(0), a.get(1))
         });
-        def.method("dispatchEvent", 1, |s, t, a| {
+        def.method_this("dispatchEvent", 1, |s, t, this, a| {
             a.require(1, "EventTarget.dispatchEvent")?;
             let ev = s
                 .unwrap::<crate::event::Event>(a.get(0))
@@ -163,7 +163,7 @@ impl JsClass for EventTarget {
             let node = t.page.dom.borrow().key_node(t.key);
             Ok(s.boolean(match node {
                 Some(n) => crate::input::dispatch_with_activation(&t.page, n, &ev),
-                None => fire(&t.page, t.key, &ev),
+                None => fire_with_object(s, &t.page, t.key, this.value(), &ev),
             }))
         });
     }
@@ -193,9 +193,48 @@ pub(crate) fn target_object<'s>(s: &Scope<'s>, page: &PageDom, key: TargetKey) -
             // `visualViewport` / `screen.orientation` keep a per-window
             // identity ([SameObject]); this realm's wrapper must own `key`.
             None => Ok(crate::window::viewport_target_object(s, page, key)
-                .or_else(|| sibling_window(s, page, key))),
+                .or_else(|| sibling_window(s, page, key))
+                .or_else(|| explicit_target_object(s, key))),
         },
     }
+}
+
+thread_local! {
+    /// Standalone `EventTarget` wrappers currently being dispatched to directly (e.g. an
+    /// `EventTarget` such as `window.navigation` created before `adopt_window` / `reuse_realm`,
+    /// whose `IdentityKey` belonged to the previous `PageDom`).
+    static EXPLICIT_TARGETS: std::cell::RefCell<Vec<(TargetKey, Persistent)>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+fn explicit_target_object<'s>(s: &Scope<'s>, key: TargetKey) -> Option<Object<'s>> {
+    EXPLICIT_TARGETS.with(|stack| {
+        stack
+            .borrow()
+            .iter()
+            .rev()
+            .find(|(k, _)| *k == key)
+            .and_then(|(_, p)| p.get(s).as_object())
+    })
+}
+
+pub(crate) fn fire_with_object(
+    s: &Scope<'_>,
+    page: &PageDom,
+    key: TargetKey,
+    receiver: Value<'_>,
+    event: &EventData,
+) -> bool {
+    let pushed = matches!(key, TargetKey::Other(_)) && receiver.as_object().is_some();
+    if pushed {
+        EXPLICIT_TARGETS.with(|stack| stack.borrow_mut().push((key, Persistent::new(s, receiver))));
+    }
+    let res = fire(page, key, event);
+    if pushed {
+        EXPLICIT_TARGETS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+    res
 }
 
 /// The window of a sibling document, for an event of one document dispatched

@@ -155,16 +155,14 @@ impl Browser {
         // does not.
         self.scheduler().set_timer(delay, false, time <= 1, move |b| {
             let Some(doc) = b.doc(page).filter(|d| d.main_frame.loader_id == loader) else { return };
-            // HTML "shared declarative refresh steps" -> "navigate" (same-document fragment):
-            // if the target differs only by fragment, perform a same-document fragment navigation
-            // instead of reloading from the network (preserving document.referrer).
             let nav = doc.nav.clone();
-            if nav.is_fragment_navigation(&url) {
+            // HTML "shared declarative refresh steps" -> "navigate" (same-document fragment):
+            // if the target differs only by fragment (and is not an exact-URL reload), perform a
+            // same-document fragment navigation instead of reloading from the network.
+            if url != doc.main_frame.url && nav.is_fragment_navigation(&url) {
                 drop(doc);
                 let source = crate::nav::NavigateSource { replace: time <= 1, ..Default::default() };
-                if nav.navigate_to_fragment_from(&url, &source) {
-                    return;
-                }
+                let _ = nav.navigate_to_fragment_from(&url, &source);
                 return;
             }
             let referrer = doc.main_frame.url.clone();
@@ -173,6 +171,22 @@ impl Browser {
             // The document's own policies go to a local-scheme document its refresh navigates to.
             let initiator_csp = doc.main_frame.page_dom.as_ref().and_then(|dom| crate::initiator_csp(&url, dom));
             drop(doc);
+            let is_reload = url == referrer;
+            let (history, nav_type) = if is_reload {
+                (HistoryHandling::Reload, "reload")
+            } else if time <= 1 {
+                (HistoryHandling::Replace, "replace")
+            } else {
+                (HistoryHandling::Push, "push")
+            };
+            match nav.navigate_event(nav_type, &url, true) {
+                crate::nav::NavigateDecision::Cancel => return,
+                crate::nav::NavigateDecision::Intercept => {
+                    nav.commit_intercepted(&url, nav_type);
+                    return;
+                }
+                crate::nav::NavigateDecision::Proceed => {}
+            }
             let opts = NavigateOpts {
                 post: None,
                 url: url.clone(),
@@ -184,7 +198,6 @@ impl Browser {
                 initiator_document,
                 initiator_csp,
             };
-            let history = if time <= 1 { HistoryHandling::Replace } else { HistoryHandling::Push };
             let _ = b.navigate_frame_with_handling(page, opts, history);
         });
     }

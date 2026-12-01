@@ -3107,6 +3107,7 @@ dependencies = [
  "libjpeg-turbo-rs",
  "linebender_resource_handle",
  "moxcms",
+ "png",
  "sha2",
 ]
 

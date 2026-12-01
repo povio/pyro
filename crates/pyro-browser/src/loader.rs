@@ -3331,6 +3331,9 @@ impl Browser {
             };
             if initiator.is_some_and(|o| o.starts_with("http:") || o.starts_with("https:")) {
                 self.navigation_failed(page, &opts, loader_id, "net::ERR_ACCESS_DENIED".into());
+                if let Some(nav) = self.doc(page).map(|d| d.nav.clone()) {
+                    nav.navigation_stopped();
+                }
                 return Ok(());
             }
         }

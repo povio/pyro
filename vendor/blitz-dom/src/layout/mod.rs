@@ -1207,6 +1207,18 @@ impl LayoutPassState<'_> {
                     .iter()
                     .map(|&c| &self.nodes[c])
                     .filter(|c| c.data.downcast_element().is_some_and(|e| e.name.local == local_name!("option")));
+                let option_label_len = |c: &Node| -> usize {
+                    if let Some(label) = c.element_data().and_then(|e| {
+                        e.attrs()
+                            .iter()
+                            .find(|a| a.name.ns == markup5ever::ns!() && a.name.local == local_name!("label"))
+                            .map(|a| a.value.as_str())
+                            .filter(|v| !v.is_empty())
+                    }) {
+                        return label.trim().chars().count();
+                    }
+                    c.text_content().trim().chars().count()
+                };
                 // pyro: `field-sizing: content` sizes a drop-down by the label it shows, the
                 // selected option's (the first when none is), not by its longest (CSS UI 4 § 6.2).
                 if !listbox
@@ -1215,13 +1227,13 @@ impl LayoutPassState<'_> {
                     })
                 {
                     let mut options = options.peekable();
-                    let first = options.peek().map(|c| c.text_content().trim().chars().count());
+                    let first = options.peek().map(|c| option_label_len(c));
                     let selected = options
                         .find(|c| c.data.downcast_element().is_some_and(|e| e.element_state.contains(style_dom::ElementState::CHECKED)))
-                        .map(|c| c.text_content().trim().chars().count());
+                        .map(|c| option_label_len(c));
                     return (listbox, selected.or(first).unwrap_or(0));
                 }
-                let longest = options.map(|c| c.text_content().trim().chars().count()).max().unwrap_or(0);
+                let longest = options.map(option_label_len).max().unwrap_or(0);
                 (listbox, longest)
             })
         };
@@ -1687,6 +1699,14 @@ impl LayoutPassState<'_> {
                             let none = node.primary_styles().is_some_and(|s| {
                                 *s.get_box().get_appearance() == style::computed_values::appearance::T::None
                             });
+                            // pyro: when `appearance: none` has `::before`/`::after` layout children,
+                            // lay them out as normal block/inline content rather than an empty leaf.
+                            if none
+                                && kind != Some("range")
+                                && node.layout_children.borrow().as_ref().is_some_and(|c| !c.is_empty())
+                            {
+                                return ChildLayout::Block;
+                            }
                             let (w, h): (f32, f32) = match kind {
                                 Some("range") => (129.0, 16.0),
                                 _ if none => (0.0, 0.0),

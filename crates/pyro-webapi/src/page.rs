@@ -4256,6 +4256,33 @@ impl PageDom {
         }
         Some((bitmap, entry.clean))
     }
+
+    /// Like [`PageDom::image_pixmap`], but when the image is a PNG carrying a `cICP` chunk for a
+    /// wide-gamut or linear canvas color space (`srgb-linear`, `display-p3`, `display-p3-linear`),
+    /// decodes the raw PNG channels without clamping to sRGB and returns the `cICP` bytes.
+    pub(crate) fn image_pixmap_with_cicp(
+        &self,
+        node: NodeId,
+        oriented: bool,
+    ) -> Option<(pyro_canvas::Bitmap, bool, Option<[u8; 4]>)> {
+        let cicp_raw = {
+            let images = self.image_bytes.borrow();
+            let entry = images.get(&node)?;
+            let cicp = pyro_canvas::codec::png_cicp(entry.bytes.bytes());
+            match cicp {
+                Some([1, 8, 0, 1] | [12, 13, 0, 1] | [12, 8, 0, 1]) => {
+                    let budget = self.raster_budget()?;
+                    let bitmap = pyro_canvas::codec::decode_raw_png_bitmap(entry.bytes.bytes(), &budget)?;
+                    Some((bitmap, entry.clean, cicp))
+                }
+                _ => None,
+            }
+        };
+        if cicp_raw.is_some() {
+            return cicp_raw;
+        }
+        self.image_pixmap(node, oriented).map(|(b, clean)| (b, clean, None))
+    }
     /// Records the committed document response's `Last-Modified` time (Unix milliseconds;
     /// `None`: no valid header).
     pub fn set_last_modified(&self, ms: Option<f64>) {

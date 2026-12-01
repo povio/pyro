@@ -2158,7 +2158,7 @@ impl Browser {
             return false;
         }
         // (A document the opener opened took the opener's URL: only an untouched one is renamed.)
-        let untouched = p.nav.is_initial_blank() && p.main_frame.url == "about:blank";
+        let untouched = p.nav.is_initial_blank() && (p.main_frame.url == "about:blank" || p.main_frame.url == url);
         if url != "about:blank" && !untouched {
             return false;
         }
@@ -3155,6 +3155,7 @@ impl Browser {
             }
             _ => None,
         };
+        nav.clear_navigation_hooks_except(reused.as_ref().map(|r| r.id()));
         // A child frame's previous document stays usable while script of
         // other documents holds it (its parent's, through a saved
         // `contentDocument`): HTML only makes it not fully active. Its realms
