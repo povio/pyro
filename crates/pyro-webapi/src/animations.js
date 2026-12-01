@@ -874,9 +874,14 @@
     const [, start, end, , c0, c1, size] = state;
     const length = end - start;
     if (!(length > 0)) return null;
+    // `size` is `entry-crossing` span (`b - a`), and `{c0, c1}` is `{b, c}` (order swapped when
+    // subject > port), so `exit-crossing` starts at `c = c0 + c1 - b` even for sticky subjects
+    // whose entry-crossing and exit-crossing spans differ.
+    const entryCrossEnd = start + size;
+    const exitCrossStart = c0 + c1 - entryCrossEnd;
     const named = {
       cover: [start, end], contain: [c0, c1], entry: [start, c0], exit: [c1, end],
-      'entry-crossing': [start, start + size], 'exit-crossing': [end - size, end],
+      'entry-crossing': [start, entryCrossEnd], 'exit-crossing': [exitCrossStart, end],
     };
     const [lo, hi] = named[rangeName];
     return (lo + (hi - lo) * pct / 100 - start) / length * 100;
@@ -891,9 +896,11 @@
     const [, start, end, , c0, c1, size] = state;
     const length = end - start;
     if (!(length > 0)) return [0, 100];
+    const entryCrossEnd = start + size;
+    const exitCrossStart = c0 + c1 - entryCrossEnd;
     const named = {
       cover: [start, end], contain: [c0, c1], entry: [start, c0], exit: [c1, end],
-      'entry-crossing': [start, start + size], 'exit-crossing': [end - size, end], scroll: [start, end],
+      'entry-crossing': [start, entryCrossEnd], 'exit-crossing': [exitCrossStart, end], scroll: [start, end],
     };
     const at = (r, dflt) => {
       if (r === 'normal') return dflt;
