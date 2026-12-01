@@ -39,14 +39,24 @@ pub(crate) fn fetch_text(fetcher: &Arc<dyn Fetcher>, address: &str, timeout: Dur
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
-/// The element of `source` (an SVG document) with id `fragment`, as source,
-/// its id replaced by `local_id`.
-fn definition(source: &str, fragment: &str) -> Result<(std::ops::Range<usize>, std::ops::Range<usize>), String> {
+/// The element of `source` (an SVG document) with id `fragment` (or the root element when
+/// `fragment` is `None`, per SVG 2 § 5.6), as source, its id replaced by `local_id` (or
+/// split after the root opening tag name when the root has no `id` attribute).
+fn definition(source: &str, fragment: Option<&str>) -> Result<(std::ops::Range<usize>, std::ops::Range<usize>), String> {
     let parsed = roxmltree::Document::parse(source).map_err(|error| error.to_string())?;
-    let symbol = parsed.descendants().find(|node| node.attribute("id") == Some(fragment))
-        .ok_or_else(|| format!("missing SVG fragment {fragment}"))?;
-    let id = symbol.attribute_node("id").ok_or("missing SVG id")?.range_value();
-    Ok((symbol.range().start..id.start, id.end..symbol.range().end))
+    let symbol = match fragment {
+        Some(frag) => parsed
+            .descendants()
+            .find(|node| node.attribute("id") == Some(frag))
+            .ok_or_else(|| format!("missing SVG fragment {frag}"))?,
+        None => parsed.root_element(),
+    };
+    if let Some(id) = symbol.attribute_node("id").map(|a| a.range_value()) {
+        Ok((symbol.range().start..id.start, id.end..symbol.range().end))
+    } else {
+        let insert = symbol.range().start + 1 + symbol.tag_name().name().len();
+        Ok((symbol.range().start..insert, insert..symbol.range().end))
+    }
 }
 
 /// Resolves the external `<use href>` values `hrefs` of `doc` (a persistent
@@ -74,7 +84,11 @@ fn resolve_sprite(doc: &mut BaseDocument, href: String, base: &url::Url, scope: 
     sources: &mut HashMap<(String, String), Arc<SvgResource>>, fetcher: &Arc<dyn Fetcher>, timeout: Duration) -> Result<(), String> {
     if doc.svg_sprites.contains_key(&href) { return Ok(()); }
     let mut url = base.join(&href).map_err(|error| error.to_string())?;
-    let fragment = url.fragment().ok_or("external SVG use has no fragment")?.to_owned();
+    // SVG 2 / Chromium security: `<use>` must not load `data:` URLs or cross-origin resources.
+    if url.scheme() == "data" || (matches!(url.scheme(), "http" | "https") && url.origin() != base.origin()) {
+        return Ok(());
+    }
+    let fragment = url.fragment().filter(|f| !f.is_empty()).map(str::to_owned);
     url.set_fragment(None);
     let key = (scope.to_owned(), url.to_string());
     let source = match sources.get(&key).filter(|resource| resource.belongs_to(&doc.raster_budget)) {
@@ -89,7 +103,7 @@ fn resolve_sprite(doc: &mut BaseDocument, href: String, base: &url::Url, scope: 
             source
         }
     };
-    let (prefix, suffix) = definition(std::str::from_utf8(&source.bytes).map_err(|error| error.to_string())?, &fragment)?;
+    let (prefix, suffix) = definition(std::str::from_utf8(&source.bytes).map_err(|error| error.to_string())?, fragment.as_deref())?;
     if !source.bindings.is_empty() {
         let mut images = doc.svg_images.write().unwrap();
         for (name, image) in &source.bindings {

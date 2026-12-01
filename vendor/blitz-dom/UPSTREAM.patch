@@ -7663,7 +7663,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn clear_hover(&mut self) -> bool {
          // The pointer is no longer over the document, so stop re-resolving
          // hover state against it.
-@@ -2147,10 +4305,321 @@
+@@ -2147,10 +4305,327 @@
          self.mousedown_node_id
      }
  
@@ -7870,7 +7870,13 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
 +            let Ok(text) = std::str::from_utf8(&sprite.source.bytes) else { continue };
 +            svg = svg.replace(&attr, &replacement);
 +            defs.push_str(&text[sprite.prefix.clone()]);
-+            defs.push_str(&sprite.local);
++            if text[sprite.prefix.clone()].ends_with(['"', '\'']) {
++                defs.push_str(&sprite.local);
++            } else {
++                defs.push_str(" id=\"");
++                defs.push_str(&sprite.local);
++                defs.push('"');
++            }
 +            defs.push_str(&text[sprite.suffix.clone()]);
 +        }
 +        if let (false, Some(end)) = (defs.is_empty(), svg.find('>')) {
@@ -7985,7 +7991,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      }
  
      /// Returns the current CSS media type used to evaluate `@media` rules.
-@@ -2168,6 +4637,13 @@
+@@ -2168,6 +4643,13 @@
          self.queue_device_changes(DeviceChanges::MEDIA_TYPE);
      }
  
@@ -7999,7 +8005,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn viewport(&self) -> &Viewport {
          &self.viewport
      }
-@@ -2188,6 +4664,12 @@
+@@ -2188,6 +4670,12 @@
          self.viewport.clone()
      }
  
@@ -8012,7 +8018,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Returns whether incremental layout is currently enabled for this document.
      ///
      /// Both modes run the same style → damage → box construction → layout
-@@ -2248,6 +4730,111 @@
+@@ -2248,6 +4736,111 @@
  
      /// Record pending [`DeviceChanges`] and request a redraw so that they are
      /// flushed (via [`Self::flush_pending_device_changes`]) on the next resolve.
@@ -8124,7 +8130,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub(crate) fn queue_device_changes(&mut self, changes: DeviceChanges) {
          if changes.is_empty() {
              return;
-@@ -2264,12 +4851,15 @@
+@@ -2264,12 +4857,15 @@
              return;
          }
  
@@ -8145,7 +8151,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          // Text is shaped at a specific scale factor, so cached inline layouts
          // must be invalidated when the scale changes, as must every node's
-@@ -2314,9 +4904,26 @@
+@@ -2314,9 +4910,26 @@
          drop(root_styles);
  
          let old_device = self.stylist.device();
@@ -8173,7 +8179,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let origins = {
              let guard = &self.guard;
              let guards = StylesheetGuards {
-@@ -2338,7 +4945,9 @@
+@@ -2338,7 +4951,9 @@
          // when the viewport size changes, even if no media query results
          // changed. Invalidate just the elements whose styles use viewport
          // units (tracked via per-element computed value flags).
@@ -8184,7 +8190,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              if self
                  .stylist
                  .get_custom_property_initial_values_flags()
-@@ -2460,10 +5069,19 @@
+@@ -2460,10 +5075,19 @@
              pos.x += node.unrounded_layout().location.x - node.scroll_offset().x as f32;
              pos.y += node.unrounded_layout().location.y - node.scroll_offset().y as f32;
              current = node.containing_block();
@@ -8204,7 +8210,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Computes the size and position of the `Node` relative to the viewport
      pub fn get_client_bounding_rect(&self, node_id: NodeId) -> Option<BoundingRect> {
          // Non-atomic inline elements have no layout box of their own: return
-@@ -2620,6 +5238,35 @@
+@@ -2620,6 +5244,35 @@
          self.find_element_by_tag_name(&local_name!("title"))
      }
  
@@ -8240,7 +8246,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn with_text_input(
          &mut self,
          node_id: NodeId,
-@@ -2643,12 +5290,22 @@
+@@ -2643,12 +5296,22 @@
      /// Recompute the scroll offset of the text input at `node_id` (if any) so that its caret
      /// remains visible within the input's content box.
      pub(crate) fn clamp_text_input_scroll(&mut self, node_id: NodeId) {
@@ -8268,7 +8274,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          if let Some(text_input) = node
              .element_data_mut()
-@@ -2677,7 +5334,7 @@
+@@ -2677,7 +5340,7 @@
      /// Find the text position (inline_root_id, byte_offset) at a given point.
      /// Uses hit() for proper coordinate transformation, then finds the inline root
      /// and byte offset.
@@ -8277,7 +8283,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let hit = self.hit(x, y)?;
          let hit_node = self.get_node(hit.node_id)?;
          let inline_root = hit_node.inline_root_ancestor()?;
-@@ -2835,6 +5492,10 @@
+@@ -2835,6 +5498,10 @@
      /// Get all selection ranges as Vec<(node_id, start_offset, end_offset)>.
      /// Returns empty vec if no selection.
      pub fn get_text_selection_ranges(&self) -> Vec<(NodeId, usize, usize)> {
@@ -8288,7 +8294,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let lookup = |parent_id, idx| self.find_anonymous_block_by_index(parent_id, idx);
  
          let anchor_node = match self.text_selection.anchor.resolve_node_id(lookup) {
-@@ -3782,6 +6443,7 @@
+@@ -3782,6 +6449,7 @@
                      family_name: Some(String::from(ALIAS)),
                      weight: Some(800.0),
                      style: Some(parley::fontique::FontStyle::Italic),
@@ -8296,7 +8302,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                  },
              )),
          };
-@@ -3804,6 +6466,52 @@
+@@ -3804,6 +6472,52 @@
               not the font file's internal `name` table entry",
          );
      }
@@ -8349,7 +8355,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  }
  
  #[cfg(test)]
-@@ -3846,3 +6554,154 @@
+@@ -3846,3 +6560,154 @@
          assert!(doc.has_changes());
      }
  }
@@ -61118,7 +61124,7 @@ diff --git a/packages/blitz-dom/src/node/svg_css.rs b/packages/blitz-dom/src/nod
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/node/svg_css.rs
-@@ -0,0 +1,3716 @@
+@@ -0,0 +1,3778 @@
 +//! pyro: an inline `<svg>` subtree as a standalone SVG document for usvg, with
 +//! the page's CSS applied.
 +//!
@@ -61579,6 +61585,51 @@ new file mode 100644
 +    local_urls(&value)
 +}
 +
++/// Percent-decodes an SVG URL fragment (`%66%6f%6f` -> `foo`) per WHATWG URL / SVG 2.
++fn percent_decode_fragment(frag: &str) -> std::borrow::Cow<'_, str> {
++    if !frag.contains('%') {
++        return std::borrow::Cow::Borrowed(frag);
++    }
++    let bytes = frag.as_bytes();
++    let mut out = Vec::with_capacity(bytes.len());
++    let mut i = 0;
++    while i < bytes.len() {
++        if bytes[i] == b'%' && i + 2 < bytes.len() {
++            let hex = |b: u8| match b {
++                b'0'..=b'9' => Some(b - b'0'),
++                b'a'..=b'f' => Some(b - b'a' + 10),
++                b'A'..=b'F' => Some(b - b'A' + 10),
++                _ => None,
++            };
++            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
++                out.push((hi << 4) | lo);
++                i += 3;
++                continue;
++            }
++        }
++        out.push(bytes[i]);
++        i += 1;
++    }
++    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
++}
++
++/// Escapes ASCII whitespace in an SVG `id` or `#fragment` so `svgtypes::IRI` / `FuncIRI`
++/// (which reject whitespace) can resolve references like `<rect id="a b">` + `<use href="#a%20b">`.
++fn usvg_safe_id(id: &str) -> std::borrow::Cow<'_, str> {
++    if !id.bytes().any(|b| b.is_ascii_whitespace()) {
++        return std::borrow::Cow::Borrowed(id);
++    }
++    let mut out = String::with_capacity(id.len() + 4);
++    for c in id.chars() {
++        if c.is_ascii_whitespace() {
++            let _ = write!(out, "%{:02X}", c as u32);
++        } else {
++            out.push(c);
++        }
++    }
++    std::borrow::Cow::Owned(out)
++}
++
 +/// `value` with each `url(...)` written as `url(#fragment)`.
 +fn local_urls(value: &str) -> String {
 +    if !value.contains("url(") {
@@ -61596,8 +61647,9 @@ new file mode 100644
 +        let inner = after[..end].trim().trim_matches(|c| c == '"' || c == '\'');
 +        match inner.rfind('#') {
 +            Some(hash) => {
-+                out.push_str("url(");
-+                out.push_str(&inner[hash..]);
++                out.push_str("url(#");
++                let decoded = percent_decode_fragment(&inner[hash + 1..]);
++                out.push_str(&usvg_safe_id(&decoded));
 +                out.push(')');
 +            }
 +            None => out.push_str(&rest[start..start + 4 + end + 1]),
@@ -62728,6 +62780,22 @@ new file mode 100644
 +            if text_path.is_some() && matches!(local, "path" | "href") {
 +                continue;
 +            }
++            if is_svg && attr.name.ns == ns!() && local == "id" && attr.value.bytes().any(|b| b.is_ascii_whitespace()) {
++                let safe = usvg_safe_id(&attr.value);
++                self.write_attr(&attr.name, &safe, None);
++                continue;
++            }
++            if is_svg && local == "href" && attr.value.starts_with('#') && (attr.value.contains('%') || attr.value.bytes().any(|b| b.is_ascii_whitespace())) {
++                let decoded = percent_decode_fragment(&attr.value[1..]);
++                let safe = format!("#{}", usvg_safe_id(&decoded));
++                self.write_attr(&attr.name, &safe, None);
++                continue;
++            }
++            if is_svg && attr.name.ns == ns!() && matches!(local, "patternTransform" | "gradientTransform") && attr.value.trim().is_empty() {
++                // SVG 2: an empty `patternTransform`/`gradientTransform` attribute (or one
++                // cleared via `baseVal.clear()`) must not block inheritance from a template.
++                continue;
++            }
 +            if is_svg && matches!(tag, "image" | "feImage") && local == "href" && !attr.value.starts_with('#') && !attr.value.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) && styles.as_ref().is_some_and(|style| crate::util::image_unoriented(style)) {
 +                self.write_attr(&attr.name, &format!("pyro-unoriented:{}", attr.value), None);
 +                continue;
@@ -63340,7 +63408,7 @@ new file mode 100644
 +        });
 +        let attr_transform = data
 +            .attr(markup5ever::LocalName::from(attribute_name))
-+            .filter(|v| is_transform_list(v))
++            .filter(|v| if attribute_name == "transform" { is_transform_list(v) } else { is_specified_transform(v) })
 +            .and_then(|v| v.parse::<svgtypes::Transform>().ok())
 +            .map(|t| Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]));
 +        if !css_transform && attr_transform.is_none() {

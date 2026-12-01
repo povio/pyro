@@ -458,6 +458,51 @@ fn computed_value(style: &ComputedValues, id: LonghandId) -> String {
     local_urls(&value)
 }
 
+/// Percent-decodes an SVG URL fragment (`%66%6f%6f` -> `foo`) per WHATWG URL / SVG 2.
+fn percent_decode_fragment(frag: &str) -> std::borrow::Cow<'_, str> {
+    if !frag.contains('%') {
+        return std::borrow::Cow::Borrowed(frag);
+    }
+    let bytes = frag.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Escapes ASCII whitespace in an SVG `id` or `#fragment` so `svgtypes::IRI` / `FuncIRI`
+/// (which reject whitespace) can resolve references like `<rect id="a b">` + `<use href="#a%20b">`.
+fn usvg_safe_id(id: &str) -> std::borrow::Cow<'_, str> {
+    if !id.bytes().any(|b| b.is_ascii_whitespace()) {
+        return std::borrow::Cow::Borrowed(id);
+    }
+    let mut out = String::with_capacity(id.len() + 4);
+    for c in id.chars() {
+        if c.is_ascii_whitespace() {
+            let _ = write!(out, "%{:02X}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// `value` with each `url(...)` written as `url(#fragment)`.
 fn local_urls(value: &str) -> String {
     if !value.contains("url(") {
@@ -475,8 +520,9 @@ fn local_urls(value: &str) -> String {
         let inner = after[..end].trim().trim_matches(|c| c == '"' || c == '\'');
         match inner.rfind('#') {
             Some(hash) => {
-                out.push_str("url(");
-                out.push_str(&inner[hash..]);
+                out.push_str("url(#");
+                let decoded = percent_decode_fragment(&inner[hash + 1..]);
+                out.push_str(&usvg_safe_id(&decoded));
                 out.push(')');
             }
             None => out.push_str(&rest[start..start + 4 + end + 1]),
@@ -1607,6 +1653,22 @@ impl<'a> Writer<'a> {
             if text_path.is_some() && matches!(local, "path" | "href") {
                 continue;
             }
+            if is_svg && attr.name.ns == ns!() && local == "id" && attr.value.bytes().any(|b| b.is_ascii_whitespace()) {
+                let safe = usvg_safe_id(&attr.value);
+                self.write_attr(&attr.name, &safe, None);
+                continue;
+            }
+            if is_svg && local == "href" && attr.value.starts_with('#') && (attr.value.contains('%') || attr.value.bytes().any(|b| b.is_ascii_whitespace())) {
+                let decoded = percent_decode_fragment(&attr.value[1..]);
+                let safe = format!("#{}", usvg_safe_id(&decoded));
+                self.write_attr(&attr.name, &safe, None);
+                continue;
+            }
+            if is_svg && attr.name.ns == ns!() && matches!(local, "patternTransform" | "gradientTransform") && attr.value.trim().is_empty() {
+                // SVG 2: an empty `patternTransform`/`gradientTransform` attribute (or one
+                // cleared via `baseVal.clear()`) must not block inheritance from a template.
+                continue;
+            }
             if is_svg && matches!(tag, "image" | "feImage") && local == "href" && !attr.value.starts_with('#') && !attr.value.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) && styles.as_ref().is_some_and(|style| crate::util::image_unoriented(style)) {
                 self.write_attr(&attr.name, &format!("pyro-unoriented:{}", attr.value), None);
                 continue;
@@ -2219,7 +2281,7 @@ impl<'a> Writer<'a> {
         });
         let attr_transform = data
             .attr(markup5ever::LocalName::from(attribute_name))
-            .filter(|v| is_transform_list(v))
+            .filter(|v| if attribute_name == "transform" { is_transform_list(v) } else { is_specified_transform(v) })
             .and_then(|v| v.parse::<svgtypes::Transform>().ok())
             .map(|t| Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]));
         if !css_transform && attr_transform.is_none() {

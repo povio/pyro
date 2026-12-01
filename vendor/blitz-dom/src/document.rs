@@ -4508,7 +4508,13 @@ impl BaseDocument {
             let Ok(text) = std::str::from_utf8(&sprite.source.bytes) else { continue };
             svg = svg.replace(&attr, &replacement);
             defs.push_str(&text[sprite.prefix.clone()]);
-            defs.push_str(&sprite.local);
+            if text[sprite.prefix.clone()].ends_with(['"', '\'']) {
+                defs.push_str(&sprite.local);
+            } else {
+                defs.push_str(" id=\"");
+                defs.push_str(&sprite.local);
+                defs.push('"');
+            }
             defs.push_str(&text[sprite.suffix.clone()]);
         }
         if let (false, Some(end)) = (defs.is_empty(), svg.find('>')) {
