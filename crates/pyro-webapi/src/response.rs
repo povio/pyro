@@ -51,6 +51,24 @@ impl Drop for ResponseData {
         }
     }
 }
+impl ResponseData {
+    /// Raw network response header (including non-CORS-safelisted headers like `Referrer-Policy`).
+    pub(crate) fn raw_header(&self, name: &str) -> Option<String> {
+        let mut out = String::new();
+        for (k, v) in &self.head.headers {
+            if k.as_str().eq_ignore_ascii_case(name) {
+                if let Ok(val) = v.to_str() {
+                    if !out.is_empty() {
+                        out.push_str(", ");
+                    }
+                    out.push_str(val);
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+}
+
 pub struct Response;
 impl JsClass for Response {
     const NAME: &'static str = "Response";

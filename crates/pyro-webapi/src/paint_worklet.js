@@ -89,12 +89,12 @@
           const loading = native.fetch(url, { credentials, mode: 'cors' }).then(
             (response) => {
               if (!response.ok) throw aborted();
-              return response.text().then((source) => [source, response.url || url]);
+              return response.text().then((source) => [source, response.url || url, response]);
             },
             () => { throw aborted(); },
-          ).then(([source, finalUrl]) => {
+          ).then(([source, finalUrl, response]) => {
             const id = nextGraph++;
-            const run = graphs.then(() => native.evaluate(source, finalUrl, credentials, id));
+            const run = graphs.then(() => native.evaluate(source, finalUrl, credentials, id, response));
             runs.set(id, run);
             run.then(undefined, () => {});
             graphs = run.then(() => {}, () => {});

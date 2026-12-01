@@ -89,8 +89,9 @@ fn natives<'s>(s: &Scope<'s>, global: Weak<AudioWorkletGlobal>) -> JsResult<Obje
         let url = a.get(1).to_string()?;
         let credentials = a.get(2).to_string()?;
         let graph = a.get(3).to_number()? as u64;
+        let referrer_policy = s.unwrap::<crate::response::Response>(a.get(4)).and_then(|r| r.raw_header("referrer-policy"));
         let Some(global) = g.upgrade() else { return Err(gone()) };
-        evaluate(s, &global, &source, &url, &credentials, graph)
+        evaluate(s, &global, &source, &url, &credentials, referrer_policy.as_deref(), graph)
     })?;
     native.set_atom("evaluate", evaluate_fn.value())?;
     let g = global.clone();
@@ -140,6 +141,7 @@ fn evaluate<'s>(
     source: &str,
     url: &str,
     credentials: &str,
+    referrer_policy: Option<&str>,
     graph: u64,
 ) -> JsResult<Value<'s>> {
     let page = crate::target::page_of(s)?;
@@ -194,7 +196,9 @@ fn evaluate<'s>(
     };
     // "Fetch a worklet script graph" with the document's fetch client, in the global's own module map.
     realm.set_module_fetcher(
-        s.realm().module_fetcher().and_then(|f| f.for_worklet_graph(credentials, global.modules.clone(), graph)),
+        s.realm()
+            .module_fetcher()
+            .and_then(|f| f.for_worklet_graph(credentials, referrer_policy, global.modules.clone(), graph)),
     );
     let ws = realm.scope()?;
     let settle = Settle::new(s, deferred);

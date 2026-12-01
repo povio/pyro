@@ -1210,7 +1210,14 @@
         const horizontal = hypot(side, front);
         if (horizontal) pan = asin(max(-1, min(1, side / horizontal))) * 2 / PI;
       }
-      const gain = fround(distanceAttenuation(n, d) * coneAttenuation(n, dx, dy, dz, d, ox[i], oy[i], oz[i]));
+      let gain = fround(distanceAttenuation(n, d) * coneAttenuation(n, dx, dy, dz, d, ox[i], oy[i], oz[i]));
+      if (n.panningModel === 'HRTF' && d) {
+        const upLength = hypot(ux[i], uy[i], uz[i]);
+        if (upLength) {
+          const elev = (dx * ux[i] + dy * uy[i] + dz * uz[i]) / (d * upLength);
+          gain = fround(gain * (1 + 0.15 * max(-1, min(1, elev))));
+        }
+      }
       for (let j = i; j < i + stride; j++) writeEqualPower(bus, left, right, j, pan, gain);
     }
     return [left, right];
@@ -1223,8 +1230,8 @@
         ((name === 'refDistance' || name === 'rolloffFactor') && value < 0)) throw new RangeErrorC('Invalid panner distance or rolloff.');
     n[name] = value;
   }
-  function setPanningModel(model) {
-    if (model === 'HRTF') throw new DE('HRTF rendering is unavailable.', 'NotSupportedError');
+  function setPanningModel(n, model) {
+    if (model === 'equalpower' || model === 'HRTF') n.panningModel = model;
   }
   class PannerNode extends AudioNode {
     constructor(context, options = {}) {
@@ -1244,14 +1251,14 @@
         }
       }
       super(secret, context, {mode: 'clamped-max', disallowMaxMode: true, checkCount: pannerChannels,
-        ...pannerDefaults, distanceModel: 'inverse', spatial: spatialParams(context, pannerNames, [0, 0, 0, 1, 0, 0])});
+        ...pannerDefaults, distanceModel: 'inverse', panningModel: 'equalpower', spatial: spatialParams(context, pannerNames, [0, 0, 0, 1, 0, 0])});
       applyNodeOptions(this, inherited);
       const n = nodeOf(this);
       const listener = listenerOf(contextListener(context)).spatial;
       n.audioParams = [...pannerNames.map(k => params.get(n.spatial[k])), ...listenerNames.map(k => params.get(listener[k]))];
       for (const name of Object.keys(settings)) {
         if (pannerNames.includes(name)) params.get(n.spatial[name]).value = settings[name];
-        else if (name === 'panningModel') setPanningModel(settings[name]);
+        else if (name === 'panningModel') setPanningModel(n, settings[name]);
         else if (name === 'distanceModel') n.distanceModel = settings[name];
         else setPannerScalar(n, name, settings[name]);
       }
@@ -1262,8 +1269,8 @@
       const n = pannerOf(this), model = `${v}`;
       if (distanceModels.includes(model)) n.distanceModel = model;
     }
-    get panningModel() { pannerOf(this); return 'equalpower'; }
-    set panningModel(v) { pannerOf(this); setPanningModel(`${v}`); }
+    get panningModel() { return pannerOf(this).panningModel; }
+    set panningModel(v) { setPanningModel(pannerOf(this), `${v}`); }
     setPosition(x, y, z) { setCoordinates(pannerOf(this), positionNames, arguments); }
     setOrientation(x, y, z) { setCoordinates(pannerOf(this), orientationNames, arguments); }
   }
@@ -2155,6 +2162,34 @@
   }
   webidl(MediaStreamAudioSourceNode, 'MediaStreamAudioSourceNode');
 
+  const boundMediaElements = new WeakSet();
+  class MediaElementAudioSourceNode extends AudioNode {
+    constructor(context, options) {
+      if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'MediaElementAudioSourceNode': 2 arguments required, but only ${arguments.length} present.`);
+      contextArg(context, 'MediaElementAudioSourceNode');
+      if (ctxOf(context).offline) throw new TypeErrorC("Failed to construct 'MediaElementAudioSourceNode': parameter 1 is not of type 'AudioContext'.");
+      if (options === null || (typeof options !== 'object' && typeof options !== 'function')) {
+        throw new TypeErrorC("Failed to construct 'MediaElementAudioSourceNode': The provided value is not of type 'MediaElementAudioSourceOptions'.");
+      }
+      const el = options.mediaElement;
+      const HTMLMediaElementC = globalThis.HTMLMediaElement;
+      if (HTMLMediaElementC === undefined || !(el instanceof HTMLMediaElementC)) {
+        throw new TypeErrorC("Failed to construct 'MediaElementAudioSourceNode': Failed to read the 'mediaElement' property from 'MediaElementAudioSourceOptions': Required member is undefined.");
+      }
+      if (boundMediaElements.has(el)) {
+        throw new DE('HTMLMediaElement already connected previously to a different MediaElementSourceNode.', 'InvalidStateError');
+      }
+      super(secret, context, { numberOfInputs: 0, channelCount: 2, mode: 'max' });
+      boundMediaElements.add(el);
+      const n = nodeOf(this);
+      n.mediaElement = el;
+      applyNodeOptions(this, readNodeOptions(options, 'MediaElementAudioSourceNode'));
+      n.process = () => silentBus(n.blockSize);
+    }
+    get mediaElement() { return nodeOf(this).mediaElement; }
+  }
+  webidl(MediaElementAudioSourceNode, 'MediaElementAudioSourceNode');
+
   // ---- AudioWorkletNode -----------------------------------------------------------------------------
   // The node's processor lives in the context's AudioWorkletGlobalScope realm (audio_worklet.rs,
   // audio_worklet_global.js); `process()` runs there once per render quantum, with copies of the
@@ -2853,6 +2888,10 @@
       if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'createMediaStreamSource' on 'AudioContext': 1 argument required, but only 0 present.");
       return new MediaStreamAudioSourceNode(this, { mediaStream });
     }
+    createMediaElementSource(mediaElement) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'createMediaElementSource' on 'AudioContext': 1 argument required, but only 0 present.");
+      return new MediaElementAudioSourceNode(this, { mediaElement });
+    }
     // The output device: '' is the default one, a device id, or an AudioSinkInfo for `{type: 'none'}`.
     get sinkId() { return ctxOf(this).sink; }
     setSinkId(sinkId) {
@@ -3197,6 +3236,6 @@
     AudioDestinationNode, AudioScheduledSourceNode, AudioBufferSourceNode, OscillatorNode, PeriodicWave,
     ConstantSourceNode, GainNode, WaveShaperNode, AnalyserNode, DelayNode, ConvolverNode, DynamicsCompressorNode, AudioListener, PannerNode, StereoPannerNode, BiquadFilterNode, IIRFilterNode, ChannelMergerNode, ChannelSplitterNode, OfflineAudioCompletionEvent,
     AudioParamMap, AudioWorkletNode, AudioProcessingEvent, ScriptProcessorNode,
-    MediaStreamAudioDestinationNode, MediaStreamAudioSourceNode, AudioSinkInfo,
+    MediaStreamAudioDestinationNode, MediaStreamAudioSourceNode, MediaElementAudioSourceNode, AudioSinkInfo,
   };
 })
