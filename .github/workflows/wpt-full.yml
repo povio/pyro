@@ -132,7 +132,7 @@ jobs:
           sparse-checkout: bench
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.3'
+          bun-version: '1.4.4'
       - working-directory: bench
         run: bun install --frozen-lockfile
       - name: Python
@@ -178,7 +178,7 @@ jobs:
           sparse-checkout: bench
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.3'
+          bun-version: '1.4.4'
       - working-directory: bench
         run: bun install --frozen-lockfile
       - name: Prepare local full WPT checkout and venv
@@ -270,7 +270,7 @@ jobs:
           sparse-checkout: bench
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.3'
+          bun-version: '1.4.4'
       - uses: actions/download-artifact@v4
         with:
           pattern: wpt-full-*
@@ -361,7 +361,7 @@ jobs:
           ref: ${{ github.event.workflow_run.head_sha || github.sha }}
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.3'
+          bun-version: '1.4.4'
       - uses: actions/download-artifact@v4
         with:
           name: wpt-full-baselines

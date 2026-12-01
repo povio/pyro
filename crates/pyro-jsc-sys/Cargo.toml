@@ -4,6 +4,7 @@ description = "Raw FFI bindings to the JavaScriptCore C API (patched source buil
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 links = "JavaScriptCore"
 build = "build.rs"
 

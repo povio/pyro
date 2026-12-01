@@ -32,6 +32,11 @@ pub fn scope<T>(work: &mut u64, run: impl FnOnce(&Budget) -> T) -> Option<T> {
     (!budget.exhausted.get()).then_some(result)
 }
 
+/// Whether work on this thread is charged to a budget ([`scope`]).
+pub fn active() -> bool {
+    ACTIVE.with_borrow(Option::is_some)
+}
+
 pub fn charge(units: usize) -> bool {
     ACTIVE.with_borrow(|budget| budget.as_ref().is_none_or(|budget| budget.take(units)))
 }

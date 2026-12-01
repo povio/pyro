@@ -20,12 +20,14 @@ runs:
     - name: Rust with llvm-tools (llvm-profdata of rustc's LLVM)
       shell: bash
       run: |
-        rustup toolchain install stable --profile minimal --component llvm-tools --no-self-update
-        rustup default stable
+        channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+        rustup toolchain install "$channel" --profile minimal --component llvm-tools --no-self-update
         v="$(rustc -vV | sed -n 's/^LLVM version: //p')"
         echo "LLVM_VERSION=$v" >> "$GITHUB_ENV"
         echo "LLVM_MAJOR=${v%%.*}" >> "$GITHUB_ENV"
     - uses: oven-sh/setup-bun@v2
+      with:
+        bun-version: '1.4.4'
     - name: Build tools for JavaScriptCore
       shell: bash
       run: command -v ninja >/dev/null || brew install ninja

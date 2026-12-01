@@ -5735,6 +5735,30 @@ const DRIVER_API_PAGE: &str = r#"<!doctype html><body><p id="out"></p>
 const PATCH_CALL: &str = "call('/api', {method: 'PATCH', headers: {'x-idempotency-key': 'k1', \
                           'content-type': 'application/json'}, body: JSON.stringify({remarks: 'x'})}); 1";
 
+/// A run's `requests` report a subresource's long `data:` URL cut to 1,024 bytes
+/// (`urlTruncated`): a page of photos given as `data:` URLs would list megabytes of them. A
+/// document's own `data:` URL is whole, however long.
+#[test]
+fn driver_run_requests_cut_long_data_urls_of_subresources() {
+    let mut h = Harness::new();
+    let image = format!("data:image/png;base64,{}", "A".repeat(5000));
+    let short = "data:image/png;base64,AAAA";
+    let document = format!("data:text/html,<img src='{image}'><img src='{short}'><p>{}</p>", "x".repeat(3000));
+    let r = h.page("Pyro.run", json!({"steps": [{"goto": {"url": document}}]}));
+    assert!(r.get("error").is_none(), "{r}");
+    let requests = r["result"]["requests"].as_array().unwrap_or_else(|| panic!("{r}"));
+    let of = |start: &str| {
+        requests.iter().find(|q| q["url"].as_str().is_some_and(|u| u.starts_with(start))).unwrap_or_else(|| panic!("{start}: {r}"))
+    };
+    let cut = of("data:image/png;base64,AAAAA");
+    assert_eq!(cut["url"].as_str().unwrap(), &image[..1024], "{r}");
+    assert_eq!(cut["urlTruncated"], true, "{r}");
+    let whole = requests.iter().find(|q| q["url"] == short).unwrap_or_else(|| panic!("{r}"));
+    assert!(whole.get("urlTruncated").is_none(), "{r}");
+    let doc = of("data:text/html,");
+    assert!(doc["url"].as_str().unwrap().len() > 8000 && doc.get("urlTruncated").is_none(), "{r}");
+}
+
 /// `Pyro.run`'s request log carries each request's headers and body, and
 /// `request` steps match on them (`body` pattern, `bodyJson`, `bodyKeys`,
 /// `headers`).

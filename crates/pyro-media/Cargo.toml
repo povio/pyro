@@ -4,6 +4,7 @@ description = "Audio and video decoding for media elements, Web Audio and canvas
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+publish = false
 
 [features]
 default = ["av1", "h264", "vpx"]

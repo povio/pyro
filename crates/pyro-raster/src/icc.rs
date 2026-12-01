@@ -9,14 +9,17 @@ use moxcms::{ColorProfile, DataColorSpace, Layout, TransformExecutor, TransformO
 type Transform = Arc<dyn TransformExecutor<u8> + Send + Sync>;
 
 /// Converts `rgba` (RGBA8, unpremultiplied) from the colour space of the ICC profile `icc` to sRGB.
-pub fn to_srgb(icc: &[u8], rgba: &mut [u8]) {
-    if let Some(transform) = transform_to_srgb(icc) {
+/// False when there was nothing to convert (see [`transform_to_srgb`]): the pixels are untouched.
+pub fn to_srgb(icc: &[u8], rgba: &mut [u8]) -> bool {
+    let transform = transform_to_srgb(icc);
+    if let Some(transform) = &transform {
         let mut source = [0; 4096];
         for chunk in rgba.chunks_mut(source.len()) {
             source[..chunk.len()].copy_from_slice(chunk);
             let _ = transform.transform(&source[..chunk.len()], chunk);
         }
     }
+    transform.is_some()
 }
 
 /// The transform from `icc`'s colour space to sRGB, `None` when there is nothing to convert:

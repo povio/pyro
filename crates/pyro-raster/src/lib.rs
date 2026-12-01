@@ -1,6 +1,8 @@
 pub mod capture;
 mod gif;
 mod icc;
+mod jpeg_source;
+pub use jpeg_source::jpeg_source;
 pub use icc::to_srgb as apply_icc_to_srgb;
 mod webp;
 
@@ -83,6 +85,13 @@ pub fn unturn(orientation: u8, width: u32, height: u32) -> [f64; 6] {
 /// Decode stored JPEG pixels within the caller's scratch budget. Orientation
 /// is returned separately; color conversion can be disabled by WebCodecs.
 pub fn decode_jpeg_with_budget(bytes: &[u8], available: usize, color_convert: bool) -> ImageResult<(image::DynamicImage, Orientation)> {
+    decode_jpeg_noting(bytes, available, color_convert).map(|(image, orientation, _)| (image, orientation))
+}
+
+/// [`decode_jpeg_with_budget`], and whether the pixels are the file's own: decoded without a
+/// warning (a truncated or damaged file decodes to what a lenient decoder makes of it) and not
+/// converted from another colour space by an embedded profile.
+fn decode_jpeg_noting(bytes: &[u8], available: usize, color_convert: bool) -> ImageResult<(image::DynamicImage, Orientation, bool)> {
     use libjpeg_turbo_rs::{DecodeLimits, Decoder, PixelFormat};
     let limits = DecodeLimits { max_memory: Some((available as u64).min(Limits::default().max_alloc.unwrap_or(u64::MAX))), ..Default::default() };
     let error = |err| ImageError::Decoding(image::error::DecodingError::new(image::ImageFormat::Jpeg.into(), err));
@@ -103,12 +112,13 @@ pub fn decode_jpeg_with_budget(bytes: &[u8], available: usize, color_convert: bo
     let orientation = decoded.exif_orientation().and_then(Orientation::from_exif).unwrap_or(Orientation::NoTransforms);
     let mut pixels =
         image::RgbaImage::from_raw(decoded.width as u32, decoded.height as u32, decoded.data).ok_or_else(limit)?;
+    let mut own = decoded.warnings.is_empty();
     if color_convert {
         if let Some(profile) = decoded.icc_profile {
-            icc::to_srgb(&profile, &mut pixels);
+            own &= !icc::to_srgb(&profile, &mut pixels);
         }
     }
-    Ok((pixels.into(), orientation))
+    Ok((pixels.into(), orientation, own))
 }
 
 #[derive(Clone, Debug)]
@@ -124,6 +134,44 @@ pub struct PageRasters {
     used: Arc<AtomicUsize>,
     cache: Arc<Mutex<VecDeque<Entry>>>,
     sources: Arc<SourceRegistry>,
+    /// The files being decoded ahead ([`PageRasters::admit`]), by digest: one decode each.
+    ahead: Arc<Mutex<Vec<[u8; 32]>>>,
+}
+
+/// A file admitted for decoding ahead of its turn ([`PageRasters::admit`]): its pixels and
+/// scratch are reserved, so [`Admitted::decode`] takes nothing from the page and can run on
+/// any thread.
+pub struct Admitted {
+    format: image::ImageFormat,
+    charge: Reservation,
+    scratch: Reservation,
+    ahead: Ahead,
+}
+
+/// What [`Admitted::decode`] made, for [`PageRasters::decode_prepared`].
+pub struct Prepared {
+    result: ImageResult<Raster>,
+    ahead: Ahead,
+}
+
+/// A digest's place among the files being decoded ahead, given up when dropped.
+struct Ahead(Arc<Mutex<Vec<[u8; 32]>>>, [u8; 32]);
+
+impl Drop for Ahead {
+    fn drop(&mut self) {
+        let mut ahead = self.0.lock().unwrap_or_else(|err| err.into_inner());
+        if let Some(index) = ahead.iter().position(|digest| *digest == self.1) {
+            ahead.swap_remove(index);
+        }
+    }
+}
+
+impl Admitted {
+    /// The file's pixels, as [`PageRasters::decode`] decodes them. `bytes` is the file admitted.
+    pub fn decode(self, bytes: &[u8]) -> Prepared {
+        let Admitted { format, charge, scratch, ahead } = self;
+        Prepared { result: decode_reserved(format, bytes, charge, &scratch), ahead }
+    }
 }
 
 type SourceRegistry = Mutex<BTreeMap<usize, Weak<SourceLease>>>;
@@ -181,7 +229,17 @@ impl Drop for Reservation {
     fn drop(&mut self) { self.0.fetch_sub(self.1, Ordering::AcqRel); }
 }
 
-struct Pixels(Vec<u8>, #[allow(dead_code)] Reservation);
+/// A decoded image's pixels and their charge; the third field is the blob id its JPEG source is
+/// kept under ([`jpeg_source`]), which goes with the pixels.
+struct Pixels(Vec<u8>, #[allow(dead_code)] Reservation, std::sync::OnceLock<u64>);
+
+impl Drop for Pixels {
+    fn drop(&mut self) {
+        if let Some(id) = self.2.get() {
+            jpeg_source::forget(*id);
+        }
+    }
+}
 
 impl AsRef<[u8]> for Pixels {
     fn as_ref(&self) -> &[u8] { &self.0 }
@@ -213,9 +271,48 @@ impl PageRasters {
     }
 
     pub fn decode(&self, bytes: &[u8]) -> ImageResult<Raster> {
+        self.decode_prepared(bytes, None)
+    }
+
+    /// Reserves what decoding `bytes` takes, for a decode ahead of the file's turn on another
+    /// thread: a page of photos decodes them on several. `None` when the file is not decoded
+    /// ahead: it is in the cache or already being decoded ahead, the page has no room for it
+    /// without evicting (its turn then decides, as ever), or this thread's work is charged to
+    /// a capture budget, which another thread's would not be.
+    ///
+    /// Files are admitted in the order of their turns, on the thread that takes them. A file's
+    /// turn ([`Self::decode_prepared`]) gives the result its decode there would have given.
+    pub fn admit(&self, bytes: &[u8]) -> Option<Admitted> {
+        if capture::active() {
+            return None;
+        }
+        let format = image::guess_format(bytes).ok()?;
+        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
+        if cache.iter().any(|entry| entry.0 == digest) {
+            return None;
+        }
+        let mut ahead = self.ahead.lock().unwrap_or_else(|err| err.into_inner());
+        if ahead.contains(&digest) {
+            return None;
+        }
+        let (size, scratch_size) = demand(format, bytes).ok()?;
+        let charge = self.reserve(size).ok()?;
+        let scratch = self.reserve(scratch_size).ok()?;
+        ahead.push(digest);
+        Some(Admitted { format, charge, scratch, ahead: Ahead(self.ahead.clone(), digest) })
+    }
+
+    /// [`Self::decode`], with the pixels decoded ahead when `prepared` has them.
+    pub fn decode_prepared(&self, bytes: &[u8], prepared: Option<Prepared>) -> ImageResult<Raster> {
+        // (A capture budget charges the decode it sees: one made ahead is made again.)
+        let prepared = prepared.filter(|_| !capture::active());
         if !capture::charge(bytes.len().div_ceil(64).saturating_mul(64)) { return Err(limit()); }
         let format = image::guess_format(bytes)?;
-        let digest: [u8; 32] = Sha256::digest(bytes).into();
+        let digest: [u8; 32] = match &prepared {
+            Some(prepared) => prepared.ahead.1,
+            None => Sha256::digest(bytes).into(),
+        };
         let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
         if let Some(index) = cache.iter().position(|entry| entry.0 == digest) {
             let entry = cache.remove(index).unwrap();
@@ -223,20 +320,15 @@ impl PageRasters {
             cache.push_back(entry);
             return Ok(result);
         }
-        let dimensions = imagesize::blob_size(bytes).map_err(|_| limit())?;
-        let size = rgba_bytes(dimensions.width as u64, dimensions.height as u64)?;
-        let scratch_size = if bytes.starts_with(&[0xff, 0xd8]) {
-            let header = libjpeg_turbo_rs::Decoder::new_header_only(bytes, Default::default()).map_err(|_| limit())?;
-            if (usize::from(header.header().width), usize::from(header.header().height)) != (dimensions.width, dimensions.height) { return Err(limit()); }
-            size.checked_mul(if header.header().is_progressive { 4 } else { 1 })
-        } else {
-            size.checked_mul(4)
-        }.and_then(|scratch| scratch.checked_add(64 << 10)).ok_or_else(limit)?;
-        let scratch_size = match format {
-            image::ImageFormat::WebP => scratch_size.max(webp::check(bytes)?),
-            image::ImageFormat::Gif => scratch_size.max(gif::scratch(bytes)),
-            _ => scratch_size,
-        };
+        if let Some(prepared) = prepared {
+            let raster = prepared.result?;
+            while cache.len() >= 64 { cache.pop_front(); }
+            if let Ok(key) = self.reserve(std::mem::size_of::<Entry>()) {
+                cache.push_back((digest, key, raster.clone()));
+            }
+            return Ok(raster);
+        }
+        let (size, scratch_size) = demand(format, bytes)?;
         if !capture::charge(size.saturating_add(scratch_size).div_ceil(256)) { return Err(limit()); }
         let (charge, scratch) = loop {
             match self.reserve(size).and_then(|pixels| self.reserve(scratch_size).map(|scratch| (pixels, scratch))) {
@@ -255,11 +347,36 @@ impl PageRasters {
     }
 }
 
+/// The bytes of `bytes`' decoded pixels and of the scratch its decode may take.
+fn demand(format: image::ImageFormat, bytes: &[u8]) -> ImageResult<(usize, usize)> {
+    {
+        let dimensions = imagesize::blob_size(bytes).map_err(|_| limit())?;
+        let size = rgba_bytes(dimensions.width as u64, dimensions.height as u64)?;
+        let scratch_size = if bytes.starts_with(&[0xff, 0xd8]) {
+            let header = libjpeg_turbo_rs::Decoder::new_header_only(bytes, Default::default()).map_err(|_| limit())?;
+            if (usize::from(header.header().width), usize::from(header.header().height)) != (dimensions.width, dimensions.height) { return Err(limit()); }
+            size.checked_mul(if header.header().is_progressive { 4 } else { 1 })
+        } else {
+            size.checked_mul(4)
+        }.and_then(|scratch| scratch.checked_add(64 << 10)).ok_or_else(limit)?;
+        let scratch_size = match format {
+            image::ImageFormat::WebP => scratch_size.max(webp::check(bytes)?),
+            image::ImageFormat::Gif => scratch_size.max(gif::scratch(bytes)),
+            _ => scratch_size,
+        };
+        Ok((size, scratch_size))
+    }
+}
+
 fn decode_reserved(format: image::ImageFormat, bytes: &[u8], charge: Reservation, scratch: &Reservation) -> ImageResult<Raster> {
     let available = charge.1;
+    let mut source = None;
     let (mut image, profile, orientation) = if bytes.starts_with(&[0xff, 0xd8]) {
-        let (image, orientation) = decode_jpeg_with_budget(bytes, available + scratch.1, true)?;
+        let (image, orientation, own) = decode_jpeg_noting(bytes, available + scratch.1, true)?;
         if rgba_bytes(image.width().into(), image.height().into())? != available { return Err(limit()); }
+        if own && orientation == Orientation::NoTransforms {
+            source = jpeg_source::embeddable(bytes, image.width(), image.height());
+        }
         (image, None, orientation)
     } else {
         let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
@@ -287,13 +404,19 @@ fn decode_reserved(format: image::ImageFormat, bytes: &[u8], charge: Reservation
         icc::to_srgb(&profile, &mut pixels);
     }
     if pixels.capacity() != charge.1 { return Err(limit()); }
-    let raster = Raster {
-        width,
-        height,
-        blob: linebender_resource_handle::Blob::new(Arc::new(Pixels(pixels, charge))),
-        orientation: orientation.to_exif(),
-    };
-    Ok(raster)
+    // The source is charged to the page the pixels are (it is freed with them); a page with no
+    // room for it prints the pixels.
+    let source = source.and_then(|source| {
+        let page = PageRasters { used: charge.0.clone(), ..Default::default() };
+        Some((page.reserve(source.capacity()).ok()?, source))
+    });
+    let pixels = Arc::new(Pixels(pixels, charge, Default::default()));
+    let blob = linebender_resource_handle::Blob::new(pixels.clone());
+    if let Some((charge, source)) = source {
+        let _ = pixels.2.set(blob.id());
+        jpeg_source::keep(blob.id(), source, charge);
+    }
+    Ok(Raster { width, height, blob, orientation: orientation.to_exif() })
 }
 
 #[cfg(test)]
@@ -332,6 +455,59 @@ mod tests {
         drop(second);
         assert_eq!(page.used(), 0);
         assert!(page.sources.lock().unwrap().is_empty());
+    }
+
+    fn photo(seed: u8) -> Vec<u8> {
+        let mut output = Cursor::new(Vec::new());
+        let pixels = image::RgbImage::from_fn(64, 48, |x, y| image::Rgb([x as u8 ^ seed, y as u8, seed]));
+        pixels.write_to(&mut output, image::ImageFormat::Jpeg).unwrap();
+        output.into_inner()
+    }
+
+    #[test]
+    fn a_decode_ahead_on_another_thread_is_the_decode_in_turn() {
+        let files: Vec<Vec<u8>> = (0..12).map(photo).collect();
+        let serial = PageRasters::default();
+        let expected: Vec<Raster> = files.iter().map(|file| serial.decode(file).unwrap()).collect();
+
+        let page = PageRasters::default();
+        let admitted: Vec<Admitted> = files.iter().map(|file| page.admit(file).expect("room for it")).collect();
+        // Being decoded ahead already: a second request for the same file waits for its turn.
+        assert!(page.admit(&files[0]).is_none());
+        let prepared: Vec<Prepared> = std::thread::scope(|scope| {
+            let jobs: Vec<_> = admitted.into_iter().zip(&files).map(|(job, file)| scope.spawn(move || job.decode(file))).collect();
+            jobs.into_iter().map(|job| job.join().unwrap()).collect()
+        });
+        for ((file, prepared), expected) in files.iter().zip(prepared).zip(&expected) {
+            let raster = page.decode_prepared(file, Some(prepared)).unwrap();
+            assert_eq!((raster.width, raster.height, raster.orientation), (expected.width, expected.height, expected.orientation));
+            assert_eq!(raster.blob.data(), expected.blob.data());
+            assert_eq!(jpeg_source(raster.blob.id()), jpeg_source(expected.blob.id()));
+            // In the cache, as after a decode in turn; and not decoded ahead again.
+            assert_eq!(page.decode(file).unwrap().blob.id(), raster.blob.id());
+            assert!(page.admit(file).is_none());
+        }
+        assert_eq!(page.used(), serial.used());
+        assert!(page.ahead.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_decode_ahead_takes_no_more_than_the_page_has() {
+        let file = photo(1);
+        let page = PageRasters::default();
+        // Room for the pixels, not for the scratch beside them: its turn decides.
+        let occupied = page.reserve(BYTE_BUDGET - 64 * 48 * 4).unwrap();
+        assert!(page.admit(&file).is_none());
+        assert_eq!(page.used(), BYTE_BUDGET - 64 * 48 * 4);
+        drop(occupied);
+        // Given up without its turn: nothing stays reserved, and the file can be admitted again.
+        drop(page.admit(&file).unwrap());
+        assert_eq!(page.used(), 0);
+        drop(page.admit(&file).unwrap().decode(&file));
+        assert_eq!(page.used(), 0);
+        assert!(page.admit(&file).is_some());
+        // Not a file a decoder takes.
+        assert!(page.admit(b"not an image").is_none());
     }
 
     #[test]
@@ -376,6 +552,8 @@ mod tests {
             assert_eq!(actual.blob.id(), expected.blob.id());
         }
         assert_eq!(PIXEL_DECODES.get() - before, 1);
-        assert_eq!(budget.used(), expected.blob.len() + std::mem::size_of::<Entry>());
+        // The pixels, the file they print as in a PDF, and the cache's key.
+        let source = jpeg_source(expected.blob.id()).unwrap().capacity();
+        assert_eq!(budget.used(), expected.blob.len() + source + std::mem::size_of::<Entry>());
     }
 }

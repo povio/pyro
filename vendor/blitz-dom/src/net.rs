@@ -1083,10 +1083,12 @@ pub struct ImageHandler {
     /// without CORS is opaque, and shown as its EXIF orientation says whatever
     /// `image-orientation` says (CSS Images 3 § 5.1).
     document: Option<Url>,
+    /// pyro: the pixels decoded ahead of the response's delivery ([`NetHandler::prepare`]).
+    prepared: Option<Arc<std::sync::Mutex<Option<pyro_raster::Prepared>>>>,
 }
 impl ImageHandler {
     pub fn new(kind: ImageType, budget: &pyro_raster::PageRasters) -> Self {
-        Self { kind, budget: budget.clone(), options: Default::default(), document: None }
+        Self { kind, budget: budget.clone(), options: Default::default(), document: None, prepared: None }
     }
 
     /// pyro: the image is for the document at `url` ([`Self::document`]).
@@ -1111,6 +1113,19 @@ impl ImageHandler {
 impl NetHandler for ResourceHandler<ImageHandler> {
     fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
         self.bytes_from(resolved_url.clone(), resolved_url, false, bytes)
+    }
+
+    /// pyro: a raster image's decode, with its pixels reserved here (in delivery order): a page
+    /// of photos decodes them on several threads.
+    fn prepare(&mut self, bytes: &Bytes) -> Option<Box<dyn FnOnce() + Send>> {
+        let admitted = self.data.budget.admit(bytes)?;
+        let slot = Arc::new(std::sync::Mutex::new(None));
+        self.data.prepared = Some(slot.clone());
+        let bytes = bytes.clone();
+        Some(Box::new(move || {
+            let prepared = admitted.decode(&bytes);
+            *slot.lock().unwrap_or_else(|err| err.into_inner()) = Some(prepared);
+        }))
     }
 
     /// pyro: the response's tainting, as the network saw it, decides an opaque image (a no-cors
@@ -1214,7 +1229,8 @@ fn note_opaque_image(key: u64, alive: Alive) {
 
 impl ImageHandler {
     fn parse(&self, url: &str, bytes: Bytes) -> Result<Resource, String> {
-        let image_err = match self.budget.decode(&bytes) {
+        let prepared = self.prepared.as_ref().and_then(|slot| slot.lock().unwrap_or_else(|err| err.into_inner()).take());
+        let image_err = match self.budget.decode_prepared(&bytes, prepared) {
             Ok(image) => return Ok(Resource::Image(self.kind, image.width, image.height, image.blob, image.orientation)),
             Err(error) => error.to_string(),
         };

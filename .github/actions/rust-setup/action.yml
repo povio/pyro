@@ -1,0 +1,69 @@
+name: Rust setup
+description: >-
+  Installs the pinned Rust toolchain from rust-toolchain.toml (plus optional targets/components),
+  restores the Cargo registry cache via Swatinem/rust-cache, and optionally starts an isolated
+  sccache server backed by the GitHub Actions cache.
+
+inputs:
+  cache-key:
+    description: Shared cache key for Swatinem/rust-cache (Cargo registry/git downloads only)
+    required: true
+  save-cache:
+    description: Whether to save the Cargo registry cache ('true' or 'false')
+    required: false
+    default: 'false'
+  sccache:
+    description: Whether to configure sccache ('true' or 'false')
+    required: false
+    default: 'true'
+  target:
+    description: Optional Rust target triple to install via rustup target add
+    required: false
+    default: ''
+  components:
+    description: Optional space-separated rustup components to install (e.g. llvm-tools)
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Install pinned Rust toolchain
+      shell: bash
+      env:
+        RUST_TARGET: ${{ inputs.target }}
+        COMPONENTS: ${{ inputs.components }}
+      run: |
+        set -euo pipefail
+        channel="$(sed -n 's/^channel = "\(.*\)"/\1/p' rust-toolchain.toml)"
+        if [ -z "$channel" ]; then
+          echo "::error::Could not read channel from rust-toolchain.toml"
+          exit 1
+        fi
+        rustup toolchain install "$channel" --profile minimal --no-self-update
+        if [ -n "$COMPONENTS" ]; then
+          read -r -a comps <<< "$COMPONENTS"
+          rustup component add --toolchain "$channel" "${comps[@]}"
+        fi
+        if [ -n "$RUST_TARGET" ]; then
+          rustup target add --toolchain "$channel" "$RUST_TARGET"
+        fi
+    # Registry/git downloads only: target archives are large and do not retain workspace/path crates.
+    # sccache covers compiler objects, including vendored path dependencies.
+    # cache-bin: false avoids deleting rustup from ~/.cargo/bin on self-hosted runners.
+    - uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: ${{ inputs.cache-key }}
+        cache-targets: false
+        cache-bin: false
+        save-if: ${{ inputs.save-cache }}
+    - name: Isolate the sccache server socket
+      if: inputs.sccache == 'true' && runner.os == 'macOS'
+      shell: bash
+      run: |
+        socket_dir=$(mktemp -d "$RUNNER_TEMP/sccache.XXXXXX")
+        echo "SCCACHE_SERVER_UDS=$socket_dir/sock" >> "$GITHUB_ENV"
+    - uses: mozilla-actions/sccache-action@v0.0.9
+      if: inputs.sccache == 'true'
+      with:
+        disable_annotations: ${{ runner.os == 'macOS' && 'true' || 'false' }}

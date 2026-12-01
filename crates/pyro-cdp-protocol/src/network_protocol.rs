@@ -802,22 +802,48 @@ impl Drop for BodyStore {
 /// Standard base64 with padding, as CDP carries binary bodies.
 pub fn base64_encode(input: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    for chunk in input.chunks(3) {
-        let b = [chunk[0], *chunk.get(1).unwrap_or(&0), *chunk.get(2).unwrap_or(&0)];
-        let n = (u32::from(b[0]) << 16) | (u32::from(b[1]) << 8) | u32::from(b[2]);
-        out.push(ALPHABET[(n >> 18) as usize & 63] as char);
-        out.push(ALPHABET[(n >> 12) as usize & 63] as char);
-        out.push(if chunk.len() > 1 { ALPHABET[(n >> 6) as usize & 63] as char } else { '=' });
-        out.push(if chunk.len() > 2 { ALPHABET[n as usize & 63] as char } else { '=' });
+    // Bytes, not `String::push`: a printed PDF or a screenshot is megabytes of it.
+    let mut out = Vec::with_capacity(input.len().div_ceil(3) * 4);
+    let whole = input.chunks_exact(3);
+    let rest = whole.remainder();
+    for chunk in whole {
+        let n = (u32::from(chunk[0]) << 16) | (u32::from(chunk[1]) << 8) | u32::from(chunk[2]);
+        out.extend_from_slice(&[
+            ALPHABET[(n >> 18) as usize & 63],
+            ALPHABET[(n >> 12) as usize & 63],
+            ALPHABET[(n >> 6) as usize & 63],
+            ALPHABET[n as usize & 63],
+        ]);
     }
-    out
+    if !rest.is_empty() {
+        let n = (u32::from(rest[0]) << 16) | (u32::from(*rest.get(1).unwrap_or(&0)) << 8);
+        out.extend_from_slice(&[
+            ALPHABET[(n >> 18) as usize & 63],
+            ALPHABET[(n >> 12) as usize & 63],
+            if rest.len() > 1 { ALPHABET[(n >> 6) as usize & 63] } else { b'=' },
+            b'=',
+        ]);
+    }
+    String::from_utf8(out).expect("the base64 alphabet is ASCII")
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use http::{Method, StatusCode};
+
+    #[test]
+    fn base64_encodes_every_length_with_its_padding() {
+        // RFC 4648 § 10.
+        for (input, expected) in
+            [("", ""), ("f", "Zg=="), ("fo", "Zm8="), ("foo", "Zm9v"), ("foob", "Zm9vYg=="), ("fooba", "Zm9vYmE="), ("foobar", "Zm9vYmFy")]
+        {
+            assert_eq!(base64_encode(input.as_bytes()), expected);
+        }
+        assert_eq!(base64_encode(&[0xfb, 0xff, 0xfe]), "+//+");
+        assert_eq!(base64_encode(&[0xff; 4]), "/////w==");
+    }
+
     use pyro_net::{Destination, NetError, RequestInfo, ResponseKind, Url};
 
     fn tr(t: &mut NetworkTranslator, event: &NetEvent) -> Option<(&'static str, Value)> {

@@ -68,6 +68,173 @@ index 5ee14db..c4cc6e6 100644
  fn create_base_font(prefer_ui_font: bool) -> CFRetained<CTFont> {
      if prefer_ui_font
          && let Some(font) =
+diff --git a/src/backend/fontconfig.rs b/src/backend/fontconfig.rs
+index 093093a..d5da1c3 100644
+--- a/src/backend/fontconfig.rs
++++ b/src/backend/fontconfig.rs
+@@ -600,6 +600,47 @@ pub(crate) struct SystemFonts {
+ 
+ unsafe impl Send for SystemFonts {}
+ 
++/// pyro: fontconfig's configuration for a system that has none: `fontconfig_builtin.conf`, read
++/// from memory. `None` when the system has its own (`/etc/fonts/fonts.conf`, or one the
++/// environment names), which fontconfig then loads as ever.
++///
++/// Pyro's Linux browser has fontconfig linked into it (scripts/linux/static-fontconfig.sh), so it
++/// runs where the distribution's fontconfig packages are not installed, and there
++/// `FcInitLoadConfig` finds no `fonts.conf`: it prints "Fontconfig error: Cannot load default
++/// config file" and falls back to the font directories alone, with no rule for what `serif` or
++/// `Arial` stand for. The built-in file has those rules and reads what font packages put under
++/// `/etc/fonts/conf.d`.
++///
++/// The check is on the file, not `FcConfigFilename`: that call loads the default configuration
++/// itself (for its sysroot) and prints the error. The configuration is also made the current
++/// one, so that nothing in fontconfig that reaches for the current configuration loads the
++/// missing default later.
++#[cfg(all(target_os = "linux", not(feature = "fontconfig-dlopen")))]
++unsafe fn builtin_config() -> Option<*mut FcConfig> {
++    use fontconfig_sys::{FcBool, FcConfigCreate, FcConfigSetCurrent};
++    unsafe extern "C" {
++        // fontconfig 2.12.5 (2017); not among fontconfig-sys's declarations.
++        fn FcConfigParseAndLoadFromMemory(config: *mut FcConfig, buffer: *const FcChar8, complain: FcBool) -> FcBool;
++    }
++    const BUILT_IN: &str = concat!(include_str!("fontconfig_builtin.conf"), "\0");
++    let named = ["FONTCONFIG_FILE", "FONTCONFIG_PATH", "FONTCONFIG_SYSROOT"].iter().any(|name| std::env::var_os(name).is_some());
++    if named || std::path::Path::new("/etc/fonts/fonts.conf").exists() {
++        return None;
++    }
++    unsafe {
++        let config = FcConfigCreate();
++        if config.is_null() {
++            return None;
++        }
++        if FcConfigParseAndLoadFromMemory(config, BUILT_IN.as_ptr(), 0) == 0 {
++            FcConfigDestroy(config);
++            return None;
++        }
++        FcConfigSetCurrent(config);
++        Some(config)
++    }
++}
++
+ impl SystemFonts {
+     pub(crate) fn new() -> Self {
+         // We couldn't find the fontconfig library; maybe it doesn't exist. Just
+@@ -612,6 +653,10 @@ impl SystemFonts {
+         }
+ 
+         // Initialize the config
++        // pyro: the built-in one on a system with none of its own (`builtin_config`).
++        #[cfg(all(target_os = "linux", not(feature = "fontconfig-dlopen")))]
++        let config = unsafe { builtin_config() }.unwrap_or_else(|| unsafe { FcInitLoadConfig() });
++        #[cfg(not(all(target_os = "linux", not(feature = "fontconfig-dlopen"))))]
+         let config =
+             unsafe { ffi_dispatch!(feature = "fontconfig-dlopen", LIB, FcInitLoadConfig,) };
+         // fontconfig returns a new config object each time we call FcInitLoadConfig
+diff --git a/src/backend/fontconfig_builtin.conf b/src/backend/fontconfig_builtin.conf
+new file mode 100644
+index 0000000..6167b74
+--- /dev/null
++++ b/src/backend/fontconfig_builtin.conf
+@@ -0,0 +1,98 @@
++<?xml version="1.0"?>
++<!DOCTYPE fontconfig SYSTEM "urn:fontconfig:fonts.dtd">
++<!--
++  pyro: the configuration fontconfig is given on a system that has none (no /etc/fonts/fonts.conf:
++  a container image without the distribution's fontconfig packages, which the browser no longer
++  needs since fontconfig is linked into it). It has what a distribution's fonts.conf gives a page:
++  where fonts are, what font packages add under /etc/fonts/conf.d, the families the generic names
++  stand for, and the usual stand-ins for the fonts pages ask for by name. A system with a
++  configuration of its own never sees this one.
++-->
++<fontconfig>
++  <dir>/usr/share/fonts</dir>
++  <dir>/usr/local/share/fonts</dir>
++  <dir prefix="xdg">fonts</dir>
++  <dir>~/.fonts</dir>
++
++  <!-- Other names for the generic families. -->
++  <match target="pattern">
++    <test qual="any" name="family"><string>mono</string></test>
++    <edit name="family" mode="assign" binding="same"><string>monospace</string></edit>
++  </match>
++  <match target="pattern">
++    <test qual="any" name="family"><string>sans serif</string></test>
++    <edit name="family" mode="assign" binding="same"><string>sans-serif</string></edit>
++  </match>
++  <match target="pattern">
++    <test qual="any" name="family"><string>sans</string></test>
++    <edit name="family" mode="assign" binding="same"><string>sans-serif</string></edit>
++  </match>
++
++  <!-- What font packages installed for themselves. -->
++  <include ignore_missing="yes">/etc/fonts/conf.d</include>
++
++  <!-- Metric-compatible stand-ins for the fonts pages name. -->
++  <alias binding="same">
++    <family>Arial</family>
++    <accept><family>Liberation Sans</family><family>Arimo</family><family>Albany</family></accept>
++  </alias>
++  <alias binding="same">
++    <family>Helvetica</family>
++    <accept><family>Liberation Sans</family><family>Arimo</family><family>Nimbus Sans</family><family>Nimbus Sans L</family></accept>
++  </alias>
++  <alias binding="same">
++    <family>Times New Roman</family>
++    <accept><family>Liberation Serif</family><family>Tinos</family><family>Thorndale</family></accept>
++  </alias>
++  <alias binding="same">
++    <family>Times</family>
++    <accept><family>Liberation Serif</family><family>Tinos</family><family>Nimbus Roman</family><family>Nimbus Roman No9 L</family></accept>
++  </alias>
++  <alias binding="same">
++    <family>Courier New</family>
++    <accept><family>Liberation Mono</family><family>Cousine</family><family>Cumberland</family></accept>
++  </alias>
++  <alias binding="same">
++    <family>Courier</family>
++    <accept><family>Liberation Mono</family><family>Cousine</family><family>Nimbus Mono PS</family><family>Nimbus Mono L</family></accept>
++  </alias>
++  <alias binding="same">
++    <family>Calibri</family>
++    <accept><family>Carlito</family></accept>
++  </alias>
++  <alias binding="same">
++    <family>Cambria</family>
++    <accept><family>Caladea</family></accept>
++  </alias>
++
++  <!-- The families the generic names stand for, in the order of fontconfig's own 60-latin.conf. -->
++  <alias>
++    <family>serif</family>
++    <prefer>
++      <family>DejaVu Serif</family><family>Bitstream Vera Serif</family><family>Times New Roman</family>
++      <family>Liberation Serif</family><family>Noto Serif</family><family>Nimbus Roman</family><family>Times</family>
++    </prefer>
++  </alias>
++  <alias>
++    <family>sans-serif</family>
++    <prefer>
++      <family>DejaVu Sans</family><family>Bitstream Vera Sans</family><family>Verdana</family><family>Arial</family>
++      <family>Liberation Sans</family><family>Noto Sans</family><family>Nimbus Sans</family><family>Helvetica</family>
++    </prefer>
++  </alias>
++  <alias>
++    <family>monospace</family>
++    <prefer>
++      <family>DejaVu Sans Mono</family><family>Bitstream Vera Sans Mono</family><family>Inconsolata</family>
++      <family>Courier New</family><family>Liberation Mono</family><family>Noto Sans Mono</family>
++      <family>Nimbus Mono PS</family><family>Courier</family>
++    </prefer>
++  </alias>
++  <alias>
++    <family>emoji</family>
++    <prefer><family>Noto Color Emoji</family><family>Twemoji</family><family>Noto Emoji</family></prefer>
++  </alias>
++
++  <cachedir>/var/cache/fontconfig</cachedir>
++  <cachedir prefix="xdg">fontconfig</cachedir>
++</fontconfig>
 diff --git a/src/charmap.rs b/src/charmap.rs
 index ecf0b24..5d1a9b8 100644
 --- a/src/charmap.rs

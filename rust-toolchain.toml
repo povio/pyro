@@ -1,0 +1,6 @@
+# Pinned stable Rust toolchain for reproducible local and CI builds.
+# Keeps sccache, browser caches, and PGO LLVM versions stable across 6-week Rust releases.
+# Must remain a stable release channel (see deny.toml RUSTSEC-2026-0620 and scripts/ci/check-stable-toolchain.sh).
+[toolchain]
+channel = "1.100.1"
+profile = "minimal"

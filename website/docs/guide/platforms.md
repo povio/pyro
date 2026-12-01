@@ -74,14 +74,14 @@ For Playwright-style tests on Windows, set `PYRO_WS=ws://pyro-host:9222/`. Note 
 ## Docker and Linux notes
 
 - Use a base image with glibc 2.39 or newer: `ubuntu:24.04`, `debian:trixie`, or newer. Alpine and other musl-based images do not work.
-- The Linux browser links `libfontconfig.so.1` and `libstdc++.so.6`, and on x64 also `libatomic.so.1` (from JavaScriptCore). Its JavaScriptCore is linked into the binary and its ICU libraries ship in `lib/`. Slim images need fontconfig and at least one font package for text in screenshots and PDFs.
+- The Linux browser links `libstdc++.so.6`, and on x64 also `libatomic.so.1` (from JavaScriptCore). Its JavaScriptCore and fontconfig are linked into the binary and its ICU libraries ship in `lib/`, so no fontconfig package is needed. Slim images need at least one font package for text in screenshots and PDFs. Versions up to 0.0.50-rc.17 load `libfontconfig.so.1` instead: install `libfontconfig1` for those.
 - To reach the browser from outside the container, start it with `--host 0.0.0.0` and publish the port. Pass `--advertise-host` with a name clients can resolve if they read `/json/version`.
 - Linux browsers are built and tested in CI only. The project has not yet published Linux performance numbers.
 
 ```dockerfile
 FROM ubuntu:24.04
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates curl unzip libatomic1 libfontconfig1 fonts-dejavu-core \
+ && apt-get install -y --no-install-recommends ca-certificates curl unzip libatomic1 fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/*
 RUN curl -fsSL https://bun.sh/install | bash
 ENV PATH=/root/.bun/bin:$PATH

@@ -141,6 +141,19 @@ codegen-units = 64
 [profile.test-fast.package.pyro-psl]
 opt-level = 0
 
+# CI WPT and native-test profile: release-fast without LTO, non-incremental so sccache can cache
+# every object, and without debug info. Defined here instead of repeating CARGO_PROFILE_WPTITER_*
+# env vars across workflows. Same reftest results as release-fast.
+[profile.wptiter]
+inherits = "release-fast"
+lto = "off"
+codegen-units = 16
+incremental = false
+debug = false
+
+[profile.wptiter.package.pyro-psl]
+opt-level = 0
+
 [profile.dev]
 # Backtraces keep file:line; debuggers lose local variables. Cuts clean builds
 # and target/ size; incremental rebuilds are unaffected.
