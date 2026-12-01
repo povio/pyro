@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+use std::cell::RefCell;
 use std::sync::Arc;
 
 use anyrender::recording::{LayerCommand, RenderCommand};
@@ -20,28 +22,180 @@ const DEFAULT_TOLERANCE: f64 = 0.1;
 /// this finely, each is the curve.
 const FINE: f64 = 0.02;
 
-/// pyro: `path` under `transform` for vello_cpu: a path with curves in device space, flattened to
-/// [`FINE`], with the identity left to apply; a path of lines only as it is, under `transform`.
-/// Only a path that lies near the raster (`bounds`, device px) is flattened here: flattening the
-/// whole of one reaching far past it (a huge ellipse of which an arc shows) would cost what is out
-/// of view; such a path is left to vello_cpu, which culls what lies outside as it flattens.
-fn device_path(path: BezPath, transform: Affine, bounds: Rect) -> (BezPath, Affine) {
-    use kurbo::PathEl;
-    if !path.elements().iter().any(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..))) {
-        return (path, transform);
+const FLAT_CACHE_SIZE: usize = 256;
+const FLAT_CACHE_MAX_SOURCE_ELS: usize = 32;
+const FLAT_CACHE_MAX_FLAT_ELS: usize = 2048;
+
+struct FlatCacheEntry {
+    hash: u64,
+    linear: [u64; 4],
+    source: Vec<PathEl>,
+    flattened: BezPath,
+}
+
+thread_local! {
+    static FLAT_CACHE: RefCell<Vec<Option<FlatCacheEntry>>> = const { RefCell::new(Vec::new()) };
+}
+
+#[inline]
+fn hash_path_and_linear(elements: &[PathEl], linear: [u64; 4]) -> u64 {
+    const OFFSET: u64 = 0xcbf29ce484222325;
+    const PRIME: u64 = 0x100000001b3;
+    #[inline]
+    fn mix(mut h: u64, v: u64) -> u64 {
+        h ^= v;
+        h.wrapping_mul(PRIME)
     }
-    if !near_raster(transform.transform_rect_bbox(curves_bbox(&path)), bounds) {
-        return (path, transform);
+    let mut h = OFFSET;
+    for c in linear {
+        h = mix(h, c);
+    }
+    h = mix(h, elements.len() as u64);
+    for el in elements {
+        match *el {
+            PathEl::MoveTo(p) => {
+                h = mix(h, 1);
+                h = mix(h, p.x.to_bits());
+                h = mix(h, p.y.to_bits());
+            }
+            PathEl::LineTo(p) => {
+                h = mix(h, 2);
+                h = mix(h, p.x.to_bits());
+                h = mix(h, p.y.to_bits());
+            }
+            PathEl::QuadTo(a, p) => {
+                h = mix(h, 3);
+                h = mix(h, a.x.to_bits());
+                h = mix(h, a.y.to_bits());
+                h = mix(h, p.x.to_bits());
+                h = mix(h, p.y.to_bits());
+            }
+            PathEl::CurveTo(a, b, p) => {
+                h = mix(h, 4);
+                h = mix(h, a.x.to_bits());
+                h = mix(h, a.y.to_bits());
+                h = mix(h, b.x.to_bits());
+                h = mix(h, b.y.to_bits());
+                h = mix(h, p.x.to_bits());
+                h = mix(h, p.y.to_bits());
+            }
+            PathEl::ClosePath => {
+                h = mix(h, 5);
+            }
+        }
+    }
+    h
+}
+
+#[inline]
+fn path_els_bit_eq(a: &[PathEl], b: &[PathEl]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b.iter()).all(|(x, y)| match (*x, *y) {
+        (PathEl::MoveTo(p), PathEl::MoveTo(q)) | (PathEl::LineTo(p), PathEl::LineTo(q)) => {
+            p.x.to_bits() == q.x.to_bits() && p.y.to_bits() == q.y.to_bits()
+        }
+        (PathEl::QuadTo(a1, p1), PathEl::QuadTo(a2, p2)) => {
+            a1.x.to_bits() == a2.x.to_bits()
+                && a1.y.to_bits() == a2.y.to_bits()
+                && p1.x.to_bits() == p2.x.to_bits()
+                && p1.y.to_bits() == p2.y.to_bits()
+        }
+        (PathEl::CurveTo(a1, b1, p1), PathEl::CurveTo(a2, b2, p2)) => {
+            a1.x.to_bits() == a2.x.to_bits()
+                && a1.y.to_bits() == a2.y.to_bits()
+                && b1.x.to_bits() == b2.x.to_bits()
+                && b1.y.to_bits() == b2.y.to_bits()
+                && p1.x.to_bits() == p2.x.to_bits()
+                && p1.y.to_bits() == p2.y.to_bits()
+        }
+        (PathEl::ClosePath, PathEl::ClosePath) => true,
+        _ => false,
+    })
+}
+
+/// pyro: `path` under `transform` for vello_cpu: a path with curves in device space, flattened to
+/// [`FINE`], with at most a translation left to apply; a path of lines only as it is, under
+/// `transform`. Only a path that lies near the raster (`bounds`, device px) is flattened here:
+/// flattening the whole of one reaching far past it (a huge ellipse of which an arc shows) would
+/// cost what is out of view; such a path is left to vello_cpu, which culls what lies outside as it
+/// flattens. Repeated small curved shapes (e.g. rounded rects across tables/cards) reuse a
+/// thread-local flattened path cache keyed on the local path and linear transform part.
+fn device_path_ref<'a>(path: &'a BezPath, transform: Affine, bounds: Rect) -> (Cow<'a, BezPath>, Affine) {
+    let elements = path.elements();
+    if !elements.iter().any(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..))) {
+        return (Cow::Borrowed(path), transform);
+    }
+    if !near_raster(transform.transform_rect_bbox(curves_bbox(path)), bounds) {
+        return (Cow::Borrowed(path), transform);
+    }
+    let [a, b, c, d, tx, ty] = transform.as_coeffs();
+    let linear_affine = Affine::new([a, b, c, d, 0.0, 0.0]);
+    let cacheable = elements.len() <= FLAT_CACHE_MAX_SOURCE_ELS;
+    if cacheable {
+        let linear_bits = [a.to_bits(), b.to_bits(), c.to_bits(), d.to_bits()];
+        let hash = hash_path_and_linear(elements, linear_bits);
+        let slot = (hash as usize) & (FLAT_CACHE_SIZE - 1);
+        let hit = FLAT_CACHE.with(|cache| {
+            let cache = cache.borrow();
+            cache.get(slot).and_then(|entry| {
+                let entry = entry.as_ref()?;
+                if entry.hash == hash
+                    && entry.linear == linear_bits
+                    && path_els_bit_eq(&entry.source, elements)
+                {
+                    Some(entry.flattened.clone())
+                } else {
+                    None
+                }
+            })
+        });
+        if let Some(flattened) = hit {
+            return (Cow::Owned(flattened), Affine::translate((tx, ty)));
+        }
+        let linear_path = linear_affine * path.clone();
+        let est = flattened_segments(&linear_path, FINE);
+        if est > MAX_FINE_SEGMENTS {
+            return (Cow::Borrowed(path), transform);
+        }
+        let mut out = BezPath::from_vec(Vec::with_capacity(est));
+        kurbo::flatten(linear_path, FINE, |el| out.push(el));
+        count_segments(out.elements().len());
+        if out.elements().len() <= FLAT_CACHE_MAX_FLAT_ELS {
+            let entry = FlatCacheEntry {
+                hash,
+                linear: linear_bits,
+                source: elements.to_vec(),
+                flattened: out.clone(),
+            };
+            FLAT_CACHE.with(|cache| {
+                let mut cache = cache.borrow_mut();
+                if cache.is_empty() {
+                    cache.resize_with(FLAT_CACHE_SIZE, || None);
+                }
+                cache[slot] = Some(entry);
+            });
+        }
+        return (Cow::Owned(out), Affine::translate((tx, ty)));
     }
     // (At most `MAX_FINE_SEGMENTS`, counted before: past them, vello_cpu's own coarser flattening.)
-    let device = transform * path;
-    if flattened_segments(&device, FINE) > MAX_FINE_SEGMENTS {
-        return (transform.inverse() * device, transform);
+    let device = transform * path.clone();
+    let est = flattened_segments(&device, FINE);
+    if est > MAX_FINE_SEGMENTS {
+        return (Cow::Borrowed(path), transform);
     }
-    let mut out = BezPath::new();
+    let mut out = BezPath::from_vec(Vec::with_capacity(est));
     kurbo::flatten(device, FINE, |el| out.push(el));
     count_segments(out.elements().len());
-    (out, Affine::IDENTITY)
+    (Cow::Owned(out), Affine::IDENTITY)
+}
+
+fn device_path(path: BezPath, transform: Affine, bounds: Rect) -> (BezPath, Affine) {
+    match device_path_ref(&path, transform, bounds) {
+        (Cow::Borrowed(_), t) => (path, t),
+        (Cow::Owned(out), t) => (out, t),
+    }
 }
 
 /// pyro: the most segments one path is flattened into at [`FINE`] here (a path of countless tiny
@@ -603,10 +757,22 @@ impl PaintScene for VelloCpuScenePainter {
     /// pyro: replays `scene` as anyrender does, except that a layer with a filter this backend
     /// does (`blur()`, `drop-shadow()`, the colour functions) is filtered: see [`Self::replay`].
     fn append_scene(&mut self, scene: anyrender::recording::Scene, scene_transform: Affine) {
-        self.blending = scene.commands.iter().any(blends);
-        self.backdrop_filters = scene.commands.iter().any(
-            |command| matches!(command, RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some()),
-        );
+        let (mut blending, mut backdrop_filters) = (false, false);
+        for command in &scene.commands {
+            if !blending && blends(command) {
+                blending = true;
+            }
+            if !backdrop_filters
+                && matches!(command, RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
+            {
+                backdrop_filters = true;
+            }
+            if blending && backdrop_filters {
+                break;
+            }
+        }
+        self.blending = blending;
+        self.backdrop_filters = backdrop_filters;
         self.backdrops.clear();
         self.frame_to_ctx = Affine::IDENTITY;
         self.replay(&scene.commands, scene_transform);
@@ -677,7 +843,7 @@ impl VelloCpuScenePainter {
                 && matches!(commands.get(i + 1), Some(RenderCommand::PopLayer))
             {
                 if let Some(RenderCommand::PushClipLayer(clip)) = commands.get(i + 2) {
-                    let (path, path_transform) = device_path(clip.clip.clone(), transform * clip.transform, self.raster_bounds());
+                    let (path, path_transform) = device_path_ref(&clip.clip, transform * clip.transform, self.raster_bounds());
                     self.render_ctx.set_transform(path_transform);
                     self.render_ctx.set_fill_rule(clip.fill);
                     self.render_ctx.push_clip_path(&path);
@@ -701,7 +867,7 @@ impl VelloCpuScenePainter {
                 // the edge of the fills it clips or meets (a blended child in a rounded clip blends
                 // with its parent's background edge at the coverage that edge has: WPT
                 // `mix-blend-mode-parent-element-overflow-hidden-and-border-radius`).
-                let (path, path_transform) = device_path(clip.clip.clone(), transform * clip.transform, self.raster_bounds());
+                let (path, path_transform) = device_path_ref(&clip.clip, transform * clip.transform, self.raster_bounds());
                 self.render_ctx.set_transform(path_transform);
                 self.render_ctx.set_fill_rule(clip.fill);
                 self.render_ctx.push_clip_path(&path);
@@ -718,7 +884,7 @@ impl VelloCpuScenePainter {
                 // the edge of the fills it clips or meets (a blended child in a rounded clip blends
                 // with its parent's background edge at the coverage that edge has: WPT
                 // `mix-blend-mode-parent-element-overflow-hidden-and-border-radius`).
-                let (path, path_transform) = device_path(clip.clip.clone(), transform * clip.transform, self.raster_bounds());
+                let (path, path_transform) = device_path_ref(&clip.clip, transform * clip.transform, self.raster_bounds());
                 self.render_ctx.set_transform(path_transform);
                 self.render_ctx.set_fill_rule(clip.fill);
                 self.render_ctx.push_clip_path(&path);

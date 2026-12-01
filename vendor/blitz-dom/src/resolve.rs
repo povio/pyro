@@ -109,18 +109,42 @@ impl BaseDocument {
     }
 
     fn has_queried_container_units(&self) -> bool {
-        use style::computed_value_flags::ComputedValueFlags;
-        !self.nodes.container_query_sizes.lock().unwrap().is_empty()
-            && self.nodes.iter().any(|(_, node)| {
-                node.primary_styles().is_some_and(|style| style.flags.contains(ComputedValueFlags::USES_CONTAINER_UNITS))
-            })
+        !self.container_unit_nodes.is_empty()
+            && !self.nodes.container_query_sizes.lock().unwrap().is_empty()
     }
 
     /// pyro: whether an element's restyle damage reaches layout (a box changed, not only what
     /// paints): the styles were resolved since the last layout ([`Self::resolve_style`]).
     pub(crate) fn has_layout_damage(&self) -> bool {
-        self.root_element().has_damaged_descendants()
-            && self.nodes.iter().any(|(_, node)| node.damage().is_some_and(crate::layout::damage::reaches_layout))
+        if !self.root_element().has_damaged_descendants() {
+            return false;
+        }
+        if self.has_layout_damage {
+            return true;
+        }
+        // Fallback for damage inserted outside `RecalcStyle`: walk only damaged subtrees.
+        let mut stack = vec![self.root_element().id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.nodes.get(id) else { continue };
+            if node.damage().is_some_and(crate::layout::damage::reaches_layout) {
+                return true;
+            }
+            if !node.has_damaged_descendants() {
+                continue;
+            }
+            for &child in &node.children {
+                if self.nodes.get(child).is_some_and(|c| c.has_damaged_descendants() || c.damage().is_some_and(|d| !d.is_empty())) {
+                    stack.push(child);
+                }
+            }
+            if let Some(before) = node.before() {
+                stack.push(before);
+            }
+            if let Some(after) = node.after() {
+                stack.push(after);
+            }
+        }
+        false
     }
 
     pub fn resolve(&mut self, current_time_for_animations: f64) {
@@ -361,6 +385,7 @@ impl BaseDocument {
         // marked as (potentially) containing damage.
         let doc_node_id = self.root_node().id;
         self.clear_damage_and_dirty_flags(doc_node_id);
+        self.has_layout_damage = false;
         #[cfg(debug_assertions)]
         self.assert_no_damage_left();
         timer.record_time("c_damage");

@@ -259,11 +259,11 @@ from the root of an upstream checkout at that commit) is the whole diff.
     `filterN`, and those take the notes of the uses with the same primitives and colours. A `<filter href>`
     template's primitives are read through the reference. What its filters make past its box is cut off by its
     viewport clip (below). Covered by `crates/pyro-render/tests/svg_filter_primitives.rs`.
-  - `src/layers.rs` (`blend_isolation`), `src/render.rs` (`render_element`): a stacking context that holds an element
+  - `src/layers.rs` (`blend_isolation`, `document_effects`), `src/render.rs` (`render_element`): a stacking context that holds an element
     with a `mix-blend-mode` (its nearest ancestor that is one, the root element's at the latest) is painted as an
     isolated group, as Chromium isolates one: the element blends with what the context painted, not with what lies
-    under it (the page under an absolutely positioned parent, the canvas under the root element's group). The
-    contexts are found in one pass over the nodes' styles when the painter is made. Covered by
+    under it (the page under an absolutely positioned parent, the canvas under the root element's group). `document_effects`
+    reads `blitz-dom`'s maintained `BaseDocument::effect_nodes()` set instead of scanning every node in the tree on each paint. Covered by
     `crates/pyro-render/tests/mix_blend_mode.rs`.
   - `src/text.rs` (`TextShadow`, `draw_shadow`, `stroke_text`, `flush_line_decorations`): `text-shadow`. Each glyph
     run draws its shadows, the last first, right before its glyphs (Chromium paints a text fragment's shadows right

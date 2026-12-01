@@ -78,7 +78,8 @@ impl Attributes {
     /// serialised with `nonce` gives them (`data-pyro-<nonce>-<field>`, `urn:x-pyro:state:<nonce>`;
     /// canonical without a nonce). Never for author-facing paths.
     pub fn wire(&self, nonce: &str) -> Vec<(QualName, String)> {
-        let mut out: Vec<(QualName, String)> = self.inner.iter().map(|a| (a.name.clone(), a.value.clone())).collect();
+        let mut out = Vec::with_capacity(self.inner.len() + self.reserved.len());
+        out.extend(self.inner.iter().map(|a| (a.name.clone(), a.value.clone())));
         for a in &self.reserved {
             let name = if &*a.name.ns == crate::PYRO_STATE_NS {
                 let ns = if nonce.is_empty() { crate::PYRO_STATE_NS.to_owned() } else { format!("{}:{nonce}", crate::PYRO_STATE_NS) };
@@ -93,6 +94,130 @@ impl Attributes {
             out.push((name, a.value.clone()));
         }
         out
+    }
+
+    /// pyro: total number of attributes in [`Self::wire`] without allocating.
+    #[inline]
+    pub fn wire_len(&self) -> usize {
+        self.inner.len() + self.reserved.len()
+    }
+
+    /// pyro: direct read-only slice of the engine's reserved attributes (never for author-facing paths).
+    #[inline]
+    pub fn reserved_slice(&self) -> &[Attribute] {
+        &self.reserved
+    }
+
+    /// pyro: order-sensitive zero-allocation equality check against a wire-format attribute slice
+    /// (same semantics as `self.wire(nonce) == expected`, without allocating).
+    pub fn wire_eq_slice(&self, nonce: &str, expected: &[(QualName, String)]) -> bool {
+        if self.inner.len() + self.reserved.len() != expected.len() {
+            return false;
+        }
+        for (a, (exp_name, exp_val)) in self.inner.iter().zip(expected.iter()) {
+            if a.name != *exp_name || a.value != *exp_val {
+                return false;
+            }
+        }
+        for (a, (exp_name, exp_val)) in self.reserved.iter().zip(expected[self.inner.len()..].iter()) {
+            if a.value != *exp_val {
+                return false;
+            }
+            if &*a.name.ns == crate::PYRO_STATE_NS {
+                if a.name.local != exp_name.local {
+                    return false;
+                }
+                let exp_ns: &str = &exp_name.ns;
+                if nonce.is_empty() {
+                    if exp_ns != crate::PYRO_STATE_NS {
+                        return false;
+                    }
+                } else {
+                    let Some(rest) = exp_ns.strip_prefix(crate::PYRO_STATE_NS) else {
+                        return false;
+                    };
+                    let Some(rest) = rest.strip_prefix(':') else {
+                        return false;
+                    };
+                    if rest != nonce {
+                        return false;
+                    }
+                }
+            } else {
+                if exp_name.ns != markup5ever::ns!() {
+                    return false;
+                }
+                let exp_local: &str = &exp_name.local;
+                match a.name.local.strip_prefix("data-pyro-") {
+                    Some(field) if !nonce.is_empty() => {
+                        let Some(rest) = exp_local.strip_prefix("data-pyro-") else {
+                            return false;
+                        };
+                        let Some(rest) = rest.strip_prefix(nonce) else {
+                            return false;
+                        };
+                        let Some(rest) = rest.strip_prefix('-') else {
+                            return false;
+                        };
+                        if rest != field {
+                            return false;
+                        }
+                    }
+                    _ => {
+                        if exp_local != &*a.name.local {
+                            return false;
+                        }
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// pyro: zero-allocation FNV-1a 64-bit hash of the wire-format attributes (same stream as
+    /// [`Self::wire`]), useful for O(1) unchanged-attribute fast paths in embedders.
+    pub fn wire_hash(&self, nonce: &str) -> u64 {
+        const OFFSET: u64 = 0xcbf29ce484222325;
+        const PRIME: u64 = 0x100000001b3;
+        #[inline]
+        fn mix(mut h: u64, bytes: &[u8]) -> u64 {
+            for &b in bytes {
+                h ^= b as u64;
+                h = h.wrapping_mul(PRIME);
+            }
+            h ^ 0xff
+        }
+        let mut h = OFFSET;
+        for a in &self.inner {
+            h = mix(h, a.name.ns.as_bytes());
+            h = mix(h, a.name.local.as_bytes());
+            h = mix(h, a.value.as_bytes());
+        }
+        for a in &self.reserved {
+            if &*a.name.ns == crate::PYRO_STATE_NS {
+                h = mix(h, crate::PYRO_STATE_NS.as_bytes());
+                if !nonce.is_empty() {
+                    h = mix(h, b":");
+                    h = mix(h, nonce.as_bytes());
+                }
+                h = mix(h, a.name.local.as_bytes());
+            } else {
+                h = mix(h, b"");
+                match a.name.local.strip_prefix("data-pyro-") {
+                    Some(field) if !nonce.is_empty() => {
+                        h = mix(h, b"data-pyro-");
+                        h = mix(h, nonce.as_bytes());
+                        h = mix(h, b"-");
+                        h = mix(h, field.as_bytes());
+                    }
+                    _ => {
+                        h = mix(h, a.name.local.as_bytes());
+                    }
+                }
+            }
+            h = mix(h, a.value.as_bytes());
+        }
+        h
     }
 
     /// pyro: the engine's state attribute `local` (`urn:x-pyro:state`: pseudo-class state, the top
@@ -212,5 +337,24 @@ mod reserved_tests {
         assert_eq!((attrs.reserved("data-pyro-sheet"), attrs.reserved("data-pyro-n")), (Some("k"), None));
         assert_eq!(attrs.remove_reserved("data-pyro-sheet").map(|a| a.value), Some("k".into()));
         assert_eq!(attrs.reserved("data-pyro-sheet"), None);
+    }
+
+    #[test]
+    fn wire_eq_slice_and_hash_match_wire() {
+        let mut attrs = Attributes::new(vec![
+            Attribute { name: name("id"), value: "a".into() },
+            Attribute { name: name("class"), value: "btn".into() },
+        ]);
+        attrs.set_reserved("data-pyro-sheet", "s1");
+        attrs.set_state("hover", "1");
+        for nonce in ["", "abc123"] {
+            let wire = attrs.wire(nonce);
+            assert_eq!(attrs.wire_len(), wire.len());
+            assert!(attrs.wire_eq_slice(nonce, &wire));
+            assert_eq!(attrs.wire_hash(nonce), attrs.wire_hash(nonce));
+            let mut mutated = wire.clone();
+            mutated[0].1.push('x');
+            assert!(!attrs.wire_eq_slice(nonce, &mutated));
+        }
     }
 }

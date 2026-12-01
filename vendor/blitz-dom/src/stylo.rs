@@ -214,6 +214,13 @@ impl crate::document::BaseDocument {
                 std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
             self.sticky_nodes
                 .extend(std::mem::take(traverser.sticky_nodes.get_mut().unwrap()));
+            self.effect_nodes
+                .extend(std::mem::take(traverser.effect_nodes.get_mut().unwrap()));
+            self.container_unit_nodes
+                .extend(std::mem::take(traverser.container_unit_nodes.get_mut().unwrap()));
+            if traverser.has_layout_damage.into_inner() {
+                self.has_layout_damage = true;
+            }
             self.cis_auto
                 .extend(std::mem::take(traverser.cis_auto_nodes.get_mut().unwrap()));
             style_changes = std::mem::take(traverser.style_changes.get_mut().unwrap());
@@ -266,6 +273,22 @@ impl crate::document::BaseDocument {
             let nodes = &self.nodes;
             self.sticky_nodes
                 .retain(|id| nodes.get(*id).is_some_and(|node| is_sticky(node)));
+        }
+        if !self.effect_nodes.is_empty() {
+            let nodes = &self.nodes;
+            self.effect_nodes.retain(|id| {
+                nodes
+                    .get(*id)
+                    .is_some_and(|node| node.primary_styles().is_some_and(|s| has_document_effects(&s)))
+            });
+        }
+        if !self.container_unit_nodes.is_empty() {
+            let nodes = &self.nodes;
+            self.container_unit_nodes.retain(|id| {
+                nodes
+                    .get(*id)
+                    .is_some_and(|node| node.primary_styles().is_some_and(|s| uses_container_units(&s)))
+            });
         }
         // pyro: restyled elements that lost `contain-intrinsic-size: auto` forget their remembered
         // size in that axis now (`BaseDocument::retain_contain_intrinsic_auto`).
@@ -3163,6 +3186,14 @@ pub struct RecalcStyle<'a> {
     /// pyro: elements styled `position: sticky` in this traversal
     /// (`BaseDocument::sticky_nodes`).
     sticky_nodes: Mutex<Vec<NodeId>>,
+    /// pyro: elements styled with `backdrop-filter` or `mix-blend-mode != normal`
+    /// in this traversal (`BaseDocument::effect_nodes`).
+    effect_nodes: Mutex<Vec<NodeId>>,
+    /// pyro: elements styled with `ComputedValueFlags::USES_CONTAINER_UNITS`
+    /// in this traversal (`BaseDocument::container_unit_nodes`).
+    container_unit_nodes: Mutex<Vec<NodeId>>,
+    /// pyro: whether any restyled element in this traversal produced layout damage.
+    has_layout_damage: std::sync::atomic::AtomicBool,
     /// pyro: elements styled with `contain-intrinsic-size: auto` in an axis (or
     /// `content-visibility: auto`) in this traversal (`BaseDocument::cis_auto`).
     cis_auto_nodes: Mutex<Vec<NodeId>>,
@@ -3210,6 +3241,9 @@ impl<'a> RecalcStyle<'a> {
             nodes_needing_style_image_flush: Mutex::new(Vec::new()),
             generated_before_after: std::sync::atomic::AtomicBool::new(false),
             sticky_nodes: Mutex::new(Vec::new()),
+            effect_nodes: Mutex::new(Vec::new()),
+            container_unit_nodes: Mutex::new(Vec::new()),
+            has_layout_damage: std::sync::atomic::AtomicBool::new(false),
             cis_auto_nodes: Mutex::new(Vec::new()),
             style_changes: Mutex::new(Vec::new()),
             first_styled: Mutex::new(Vec::new()),
@@ -3591,9 +3625,25 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 after.styles_reused - before.styles_reused,
             ]);
 
-            sync_pseudo_element_styles(el, &data, &self.nodes_needing_style_image_flush);
+            sync_pseudo_element_styles(
+                el,
+                &data,
+                &self.nodes_needing_style_image_flush,
+                &self.effect_nodes,
+                &self.container_unit_nodes,
+                &self.has_layout_damage,
+            );
+            if crate::layout::damage::reaches_layout(data.damage) {
+                self.has_layout_damage.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             if let Some(style) = data.styles.get_primary() {
                 el.record_out_of_flow(style);
+                if has_document_effects(style) {
+                    self.effect_nodes.lock().unwrap().push(el.id);
+                }
+                if uses_container_units(style) {
+                    self.container_unit_nodes.lock().unwrap().push(el.id);
+                }
                 if !style.slow_clone_text_box_trim().is_empty() {
                     self.text_box_trim_styles.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -3747,6 +3797,22 @@ pub(crate) fn is_sticky(node: &Node) -> bool {
         .is_some_and(|style| style.clone_position() == style::computed_values::position::T::Sticky)
 }
 
+/// pyro: whether `style` has a non-empty `backdrop-filter` or `mix-blend-mode != normal`.
+#[inline]
+pub(crate) fn has_document_effects(style: &ComputedValues) -> bool {
+    let effects = style.get_effects();
+    !effects.backdrop_filter.0.is_empty()
+        || effects.mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal
+}
+
+/// pyro: whether `style` uses container query length units.
+#[inline]
+pub(crate) fn uses_container_units(style: &ComputedValues) -> bool {
+    style
+        .flags
+        .contains(style::computed_value_flags::ComputedValueFlags::USES_CONTAINER_UNITS)
+}
+
 /// Flush updated pseudo-element (`::before`/`::after`) styles from the owning
 /// element's freshly-computed stylo data to the pseudo-element's anonymous node.
 ///
@@ -3773,6 +3839,9 @@ fn sync_pseudo_element_styles(
     el: &Node,
     data: &style::data::ElementData,
     nodes_needing_style_image_flush: &Mutex<Vec<NodeId>>,
+    effect_nodes: &Mutex<Vec<NodeId>>,
+    container_unit_nodes: &Mutex<Vec<NodeId>>,
+    has_layout_damage: &std::sync::atomic::AtomicBool,
 ) {
     let before_node_id = el.before();
     let after_node_id = el.after();
@@ -3828,6 +3897,15 @@ fn sync_pseudo_element_styles(
             stylo_data
                 .layout_styles()
                 .assert_current(&pe_style, pe_node.collapsed_border(), false, pe_node_id);
+        }
+        if crate::layout::damage::reaches_layout(diff.damage) {
+            has_layout_damage.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if has_document_effects(&pe_style) {
+            effect_nodes.lock().unwrap().push(pe_node_id);
+        }
+        if uses_container_units(&pe_style) {
+            container_unit_nodes.lock().unwrap().push(pe_node_id);
         }
         pe_node.record_out_of_flow(&pe_style);
         pe_data.styles.primary = Some(pe_style);

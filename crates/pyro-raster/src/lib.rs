@@ -7,9 +7,9 @@ pub use icc::to_srgb as apply_icc_to_srgb;
 mod webp;
 
 use image::{metadata::Orientation, ImageDecoder, ImageError, ImageResult, Limits};
-use sha2::{Digest, Sha256};
+use rustc_hash::{FxHashMap, FxHashSet};
 use std::{
-    collections::{BTreeMap, VecDeque},
+    collections::BTreeMap,
     io::Cursor,
     sync::{Arc, Mutex, Weak, atomic::{AtomicUsize, Ordering}},
 };
@@ -85,23 +85,47 @@ pub fn unturn(orientation: u8, width: u32, height: u32) -> [f64; 6] {
 /// Decode stored JPEG pixels within the caller's scratch budget. Orientation
 /// is returned separately; color conversion can be disabled by WebCodecs.
 pub fn decode_jpeg_with_budget(bytes: &[u8], available: usize, color_convert: bool) -> ImageResult<(image::DynamicImage, Orientation)> {
-    decode_jpeg_noting(bytes, available, color_convert).map(|(image, orientation, _)| (image, orientation))
+    decode_jpeg_noting(bytes, available, color_convert, None).map(|(image, orientation, _)| (image, orientation))
 }
 
 /// [`decode_jpeg_with_budget`], and whether the pixels are the file's own: decoded without a
 /// warning (a truncated or damaged file decodes to what a lenient decoder makes of it) and not
 /// converted from another colour space by an embedded profile.
-fn decode_jpeg_noting(bytes: &[u8], available: usize, color_convert: bool) -> ImageResult<(image::DynamicImage, Orientation, bool)> {
+fn decode_jpeg_noting(
+    bytes: &[u8],
+    available: usize,
+    color_convert: bool,
+    known_dims: Option<(u32, u32)>,
+) -> ImageResult<(image::DynamicImage, Orientation, bool)> {
     use libjpeg_turbo_rs::{DecodeLimits, Decoder, PixelFormat};
     let limits = DecodeLimits { max_memory: Some((available as u64).min(Limits::default().max_alloc.unwrap_or(u64::MAX))), ..Default::default() };
-    let error = |err| ImageError::Decoding(image::error::DecodingError::new(image::ImageFormat::Jpeg.into(), err));
-    let (width, height, _) = jpeg_geometry(bytes)?;
-    if !capture::surface(width.into(), height.into(), 5) { return Err(limit()); }
-    if rgba_bytes(width.into(), height.into())? > available {
-        return Err(limit());
+    let error = |err: libjpeg_turbo_rs::JpegError| {
+        if matches!(err, libjpeg_turbo_rs::JpegError::LimitExceeded { .. }) {
+            limit()
+        } else {
+            ImageError::Decoding(image::error::DecodingError::new(image::ImageFormat::Jpeg.into(), err))
+        }
+    };
+    if let Some((width, height)) = known_dims {
+        if !capture::surface(width.into(), height.into(), 5) { return Err(limit()); }
+        if rgba_bytes(width.into(), height.into())? > available {
+            return Err(limit());
+        }
     }
     let decoder = Decoder::new_with_limits(bytes, limits).map_err(error)?.with_output_format(PixelFormat::Rgba);
-    if decoder.output_buffer_size().map_err(error)? != rgba_bytes(width.into(), height.into())? { return Err(limit()); }
+    let (width, height) = (u32::from(decoder.header().width), u32::from(decoder.header().height));
+    if let Some((kw, kh)) = known_dims {
+        if (width, height) != (kw, kh) {
+            return Err(limit());
+        }
+    } else {
+        if !capture::surface(width.into(), height.into(), 5) { return Err(limit()); }
+        if rgba_bytes(width.into(), height.into())? > available {
+            return Err(limit());
+        }
+    }
+    let expected_bytes = rgba_bytes(width.into(), height.into())?;
+    if decoder.output_buffer_size().map_err(error)? != expected_bytes { return Err(limit()); }
     #[cfg(any(test, feature = "test-budgets"))]
     PIXEL_DECODES.update(|count| count + 1);
     let decoded = contained(image::ImageFormat::Jpeg, || decoder.decode_image().map_err(error))?;
@@ -129,13 +153,157 @@ pub struct Raster {
     pub orientation: u8,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+struct CacheKey {
+    hash: u64,
+    len: usize,
+}
+
+impl CacheKey {
+    #[inline]
+    fn of(bytes: &[u8]) -> Self {
+        Self { hash: xxhash_rust::xxh3::xxh3_64(bytes), len: bytes.len() }
+    }
+}
+
+const LRU_NONE: usize = usize::MAX;
+const MAX_CACHE_ENTRIES: usize = 64;
+
+#[derive(Debug)]
+struct LruNode {
+    entry: Option<Entry>,
+    prev: usize,
+    next: usize,
+}
+
+#[derive(Debug)]
+struct RasterCache {
+    index: FxHashMap<CacheKey, usize>,
+    nodes: Vec<LruNode>,
+    free: Vec<usize>,
+    /// Least recently used (front).
+    head: usize,
+    /// Most recently used (back).
+    tail: usize,
+}
+
+impl Default for RasterCache {
+    fn default() -> Self {
+        Self {
+            index: FxHashMap::default(),
+            nodes: Vec::new(),
+            free: Vec::new(),
+            head: LRU_NONE,
+            tail: LRU_NONE,
+        }
+    }
+}
+
+impl RasterCache {
+    #[inline]
+    fn len(&self) -> usize {
+        self.index.len()
+    }
+
+    #[cfg(test)]
+    fn clear(&mut self) {
+        self.index.clear();
+        self.nodes.clear();
+        self.free.clear();
+        self.head = LRU_NONE;
+        self.tail = LRU_NONE;
+    }
+
+    #[inline]
+    fn contains(&self, key: &CacheKey) -> bool {
+        self.index.contains_key(key)
+    }
+
+    #[inline]
+    fn move_to_back(&mut self, idx: usize) {
+        if idx == self.tail {
+            return;
+        }
+        let prev = self.nodes[idx].prev;
+        let next = self.nodes[idx].next;
+        if prev != LRU_NONE {
+            self.nodes[prev].next = next;
+        } else {
+            self.head = next;
+        }
+        if next != LRU_NONE {
+            self.nodes[next].prev = prev;
+        } else {
+            self.tail = prev;
+        }
+        self.nodes[idx].prev = self.tail;
+        self.nodes[idx].next = LRU_NONE;
+        if self.tail != LRU_NONE {
+            self.nodes[self.tail].next = idx;
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
+    }
+
+    #[inline]
+    fn get(&mut self, key: &CacheKey) -> Option<Raster> {
+        let &idx = self.index.get(key)?;
+        self.move_to_back(idx);
+        self.nodes[idx].entry.as_ref().map(|entry| entry.2.clone())
+    }
+
+    fn pop_front(&mut self) -> Option<Entry> {
+        if self.head == LRU_NONE {
+            return None;
+        }
+        let idx = self.head;
+        let next = self.nodes[idx].next;
+        self.head = next;
+        if next != LRU_NONE {
+            self.nodes[next].prev = LRU_NONE;
+        } else {
+            self.tail = LRU_NONE;
+        }
+        self.nodes[idx].prev = LRU_NONE;
+        self.nodes[idx].next = LRU_NONE;
+        let entry = self.nodes[idx].entry.take().unwrap();
+        self.index.remove(&entry.0);
+        self.free.push(idx);
+        Some(entry)
+    }
+
+    fn insert(&mut self, key: CacheKey, charge: Reservation, raster: Raster) {
+        if let Some(&idx) = self.index.get(&key) {
+            self.nodes[idx].entry = Some((key, charge, raster));
+            self.move_to_back(idx);
+            return;
+        }
+        let idx = if let Some(slot) = self.free.pop() {
+            self.nodes[slot] = LruNode { entry: Some((key, charge, raster)), prev: self.tail, next: LRU_NONE };
+            slot
+        } else {
+            let slot = self.nodes.len();
+            self.nodes.push(LruNode { entry: Some((key, charge, raster)), prev: self.tail, next: LRU_NONE });
+            slot
+        };
+        if self.tail != LRU_NONE {
+            self.nodes[self.tail].next = idx;
+        } else {
+            self.head = idx;
+        }
+        self.tail = idx;
+        self.index.insert(key, idx);
+    }
+}
+
 #[derive(Clone, Default, Debug)]
 pub struct PageRasters {
     used: Arc<AtomicUsize>,
-    cache: Arc<Mutex<VecDeque<Entry>>>,
+    cache: Arc<Mutex<RasterCache>>,
     sources: Arc<SourceRegistry>,
     /// The files being decoded ahead ([`PageRasters::admit`]), by digest: one decode each.
-    ahead: Arc<Mutex<Vec<[u8; 32]>>>,
+    ahead: Arc<Mutex<FxHashSet<CacheKey>>>,
 }
 
 /// A file admitted for decoding ahead of its turn ([`PageRasters::admit`]): its pixels and
@@ -143,6 +311,7 @@ pub struct PageRasters {
 /// any thread.
 pub struct Admitted {
     format: image::ImageFormat,
+    jpeg_dims: Option<(u32, u32)>,
     charge: Reservation,
     scratch: Reservation,
     ahead: Ahead,
@@ -155,22 +324,20 @@ pub struct Prepared {
 }
 
 /// A digest's place among the files being decoded ahead, given up when dropped.
-struct Ahead(Arc<Mutex<Vec<[u8; 32]>>>, [u8; 32]);
+struct Ahead(Arc<Mutex<FxHashSet<CacheKey>>>, CacheKey);
 
 impl Drop for Ahead {
     fn drop(&mut self) {
         let mut ahead = self.0.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(index) = ahead.iter().position(|digest| *digest == self.1) {
-            ahead.swap_remove(index);
-        }
+        ahead.remove(&self.1);
     }
 }
 
 impl Admitted {
     /// The file's pixels, as [`PageRasters::decode`] decodes them. `bytes` is the file admitted.
     pub fn decode(self, bytes: &[u8]) -> Prepared {
-        let Admitted { format, charge, scratch, ahead } = self;
-        Prepared { result: decode_reserved(format, bytes, charge, &scratch), ahead }
+        let Admitted { format, jpeg_dims, charge, scratch, ahead } = self;
+        Prepared { result: decode_reserved(format, bytes, charge, &scratch, jpeg_dims), ahead }
     }
 }
 
@@ -245,7 +412,7 @@ impl AsRef<[u8]> for Pixels {
     fn as_ref(&self) -> &[u8] { &self.0 }
 }
 
-type Entry = ([u8; 32], Reservation, Raster);
+type Entry = (CacheKey, Reservation, Raster);
 
 impl PageRasters {
     pub fn retain_source(&self, bytes: Arc<Vec<u8>>) -> ImageResult<Arc<SourceLease>> {
@@ -287,20 +454,22 @@ impl PageRasters {
             return None;
         }
         let format = image::guess_format(bytes).ok()?;
-        let digest: [u8; 32] = Sha256::digest(bytes).into();
-        let cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
-        if cache.iter().any(|entry| entry.0 == digest) {
-            return None;
+        let digest = CacheKey::of(bytes);
+        {
+            let cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
+            if cache.contains(&digest) {
+                return None;
+            }
         }
         let mut ahead = self.ahead.lock().unwrap_or_else(|err| err.into_inner());
         if ahead.contains(&digest) {
             return None;
         }
-        let (size, scratch_size) = demand(format, bytes).ok()?;
+        let Demand { size, scratch_size, jpeg_dims } = demand(format, bytes).ok()?;
         let charge = self.reserve(size).ok()?;
         let scratch = self.reserve(scratch_size).ok()?;
-        ahead.push(digest);
-        Some(Admitted { format, charge, scratch, ahead: Ahead(self.ahead.clone(), digest) })
+        ahead.insert(digest);
+        Some(Admitted { format, jpeg_dims, charge, scratch, ahead: Ahead(self.ahead.clone(), digest) })
     }
 
     /// [`Self::decode`], with the pixels decoded ahead when `prepared` has them.
@@ -309,70 +478,100 @@ impl PageRasters {
         let prepared = prepared.filter(|_| !capture::active());
         if !capture::charge(bytes.len().div_ceil(64).saturating_mul(64)) { return Err(limit()); }
         let format = image::guess_format(bytes)?;
-        let digest: [u8; 32] = match &prepared {
+        let digest = match &prepared {
             Some(prepared) => prepared.ahead.1,
-            None => Sha256::digest(bytes).into(),
+            None => CacheKey::of(bytes),
         };
-        let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
-        if let Some(index) = cache.iter().position(|entry| entry.0 == digest) {
-            let entry = cache.remove(index).unwrap();
-            let result = entry.2.clone();
-            cache.push_back(entry);
-            return Ok(result);
+        {
+            let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
+            if let Some(result) = cache.get(&digest) {
+                return Ok(result);
+            }
         }
         if let Some(prepared) = prepared {
             let raster = prepared.result?;
-            while cache.len() >= 64 { cache.pop_front(); }
-            if let Ok(key) = self.reserve(std::mem::size_of::<Entry>()) {
-                cache.push_back((digest, key, raster.clone()));
+            let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
+            if !cache.contains(&digest) {
+                while cache.len() >= MAX_CACHE_ENTRIES { cache.pop_front(); }
+                if let Ok(key) = self.reserve(std::mem::size_of::<Entry>()) {
+                    cache.insert(digest, key, raster.clone());
+                }
             }
             return Ok(raster);
         }
-        let (size, scratch_size) = demand(format, bytes)?;
+        let Demand { size, scratch_size, jpeg_dims } = demand(format, bytes)?;
         if !capture::charge(size.saturating_add(scratch_size).div_ceil(256)) { return Err(limit()); }
-        let (charge, scratch) = loop {
-            match self.reserve(size).and_then(|pixels| self.reserve(scratch_size).map(|scratch| (pixels, scratch))) {
-                Ok(charges) => break charges,
-                Err(_) if cache.pop_front().is_some() => continue,
-                Err(error) => return Err(error),
+        let (charge, scratch) = match self.reserve(size).and_then(|pixels| self.reserve(scratch_size).map(|scratch| (pixels, scratch))) {
+            Ok(charges) => charges,
+            Err(_) => {
+                let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
+                loop {
+                    match self.reserve(size).and_then(|pixels| self.reserve(scratch_size).map(|scratch| (pixels, scratch))) {
+                        Ok(charges) => break charges,
+                        Err(_) if cache.pop_front().is_some() => continue,
+                        Err(error) => return Err(error),
+                    }
+                }
             }
         };
-        let raster = decode_reserved(format, bytes, charge, &scratch)?;
+        // Cache lock is NOT held during pixel decoding so parallel decodes never serialize.
+        let raster = decode_reserved(format, bytes, charge, &scratch, jpeg_dims)?;
         drop(scratch);
-        while cache.len() >= 64 { cache.pop_front(); }
-        if let Ok(key) = self.reserve(std::mem::size_of::<Entry>()) {
-            cache.push_back((digest, key, raster.clone()));
+        let mut cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
+        if !cache.contains(&digest) {
+            while cache.len() >= MAX_CACHE_ENTRIES { cache.pop_front(); }
+            if let Ok(key) = self.reserve(std::mem::size_of::<Entry>()) {
+                cache.insert(digest, key, raster.clone());
+            }
         }
         Ok(raster)
     }
 }
 
-/// The bytes of `bytes`' decoded pixels and of the scratch its decode may take.
-fn demand(format: image::ImageFormat, bytes: &[u8]) -> ImageResult<(usize, usize)> {
-    {
-        let dimensions = imagesize::blob_size(bytes).map_err(|_| limit())?;
-        let size = rgba_bytes(dimensions.width as u64, dimensions.height as u64)?;
-        let scratch_size = if bytes.starts_with(&[0xff, 0xd8]) {
-            let header = libjpeg_turbo_rs::Decoder::new_header_only(bytes, Default::default()).map_err(|_| limit())?;
-            if (usize::from(header.header().width), usize::from(header.header().height)) != (dimensions.width, dimensions.height) { return Err(limit()); }
-            size.checked_mul(if header.header().is_progressive { 4 } else { 1 })
-        } else {
-            size.checked_mul(4)
-        }.and_then(|scratch| scratch.checked_add(64 << 10)).ok_or_else(limit)?;
-        let scratch_size = match format {
-            image::ImageFormat::WebP => scratch_size.max(webp::check(bytes)?),
-            image::ImageFormat::Gif => scratch_size.max(gif::scratch(bytes)),
-            _ => scratch_size,
-        };
-        Ok((size, scratch_size))
-    }
+struct Demand {
+    size: usize,
+    scratch_size: usize,
+    jpeg_dims: Option<(u32, u32)>,
 }
 
-fn decode_reserved(format: image::ImageFormat, bytes: &[u8], charge: Reservation, scratch: &Reservation) -> ImageResult<Raster> {
+/// The bytes of `bytes`' decoded pixels and of the scratch its decode may take.
+fn demand(format: image::ImageFormat, bytes: &[u8]) -> ImageResult<Demand> {
+    if bytes.starts_with(&[0xff, 0xd8]) {
+        let limits = libjpeg_turbo_rs::DecodeLimits { max_memory: Limits::default().max_alloc, ..Default::default() };
+        let header = libjpeg_turbo_rs::Decoder::new_header_only(bytes, limits).map_err(|_| limit())?;
+        let (width, height) = (u32::from(header.header().width), u32::from(header.header().height));
+        let size = rgba_bytes(width.into(), height.into())?;
+        let scratch_size = size
+            .checked_mul(if header.header().is_progressive { 4 } else { 1 })
+            .and_then(|scratch| scratch.checked_add(64 << 10))
+            .ok_or_else(limit)?;
+        return Ok(Demand { size, scratch_size, jpeg_dims: Some((width, height)) });
+    }
+    let dimensions = imagesize::blob_size(bytes).map_err(|_| limit())?;
+    let size = rgba_bytes(dimensions.width as u64, dimensions.height as u64)?;
+    let scratch_size = size
+        .checked_mul(4)
+        .and_then(|scratch| scratch.checked_add(64 << 10))
+        .ok_or_else(limit)?;
+    let scratch_size = match format {
+        image::ImageFormat::WebP => scratch_size.max(webp::check(bytes)?),
+        image::ImageFormat::Gif => scratch_size.max(gif::scratch(bytes)),
+        _ => scratch_size,
+    };
+    Ok(Demand { size, scratch_size, jpeg_dims: None })
+}
+
+fn decode_reserved(
+    format: image::ImageFormat,
+    bytes: &[u8],
+    charge: Reservation,
+    scratch: &Reservation,
+    jpeg_dims: Option<(u32, u32)>,
+) -> ImageResult<Raster> {
     let available = charge.1;
     let mut source = None;
     let (mut image, profile, orientation) = if bytes.starts_with(&[0xff, 0xd8]) {
-        let (image, orientation, own) = decode_jpeg_noting(bytes, available + scratch.1, true)?;
+        let (image, orientation, own) = decode_jpeg_noting(bytes, available + scratch.1, true, jpeg_dims)?;
         if rgba_bytes(image.width().into(), image.height().into())? != available { return Err(limit()); }
         if own && orientation == Orientation::NoTransforms {
             source = jpeg_source::embeddable(bytes, image.width(), image.height());
@@ -555,5 +754,37 @@ mod tests {
         // The pixels, the file they print as in a PDF, and the cache's key.
         let source = jpeg_source(expected.blob.id()).unwrap().capacity();
         assert_eq!(budget.used(), expected.blob.len() + source + std::mem::size_of::<Entry>());
+    }
+
+    #[test]
+    fn lru_cache_evicts_least_recently_used_and_handles_parallel_decodes() {
+        let page = PageRasters::default();
+        let files: Vec<Vec<u8>> = (0..66).map(photo).collect();
+        // Decode 0..64, then touch 0 so 1 becomes the LRU entry.
+        let r0 = page.decode(&files[0]).unwrap();
+        for f in &files[1..64] {
+            page.decode(f).unwrap();
+        }
+        assert_eq!(page.decode(&files[0]).unwrap().blob.id(), r0.blob.id());
+        // Inserting #64 evicts #1 (not #0).
+        page.decode(&files[64]).unwrap();
+        assert_eq!(page.cache.lock().unwrap().len(), MAX_CACHE_ENTRIES);
+        assert!(page.cache.lock().unwrap().contains(&CacheKey::of(&files[0])));
+        assert!(!page.cache.lock().unwrap().contains(&CacheKey::of(&files[1])));
+
+        // Parallel synchronous decodes on the same PageRasters succeed and populate cache cleanly.
+        let parallel_page = PageRasters::default();
+        let results: Vec<Raster> = std::thread::scope(|s| {
+            let handles: Vec<_> = files[..8]
+                .iter()
+                .map(|f| {
+                    let p = parallel_page.clone();
+                    s.spawn(move || p.decode(f).unwrap())
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        assert_eq!(results.len(), 8);
+        assert_eq!(parallel_page.cache.lock().unwrap().len(), 8);
     }
 }
