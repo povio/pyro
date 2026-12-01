@@ -1402,7 +1402,9 @@ impl ResourceLoader for NetLoader {
             }
             pyro_net::ResponseEvent::Finished { encoded_len, decoded_len } => {
                 if streaming {
-                    let _ = handle.post(move |b: &mut Browser| b.stream_document_eof(id));
+                    let _ = handle.post(move |b: &mut Browser| {
+                        b.stream_document_eof(id, Some((encoded_len, decoded_len)));
+                    });
                     return;
                 }
                 let finished = head.take();
@@ -1427,7 +1429,7 @@ impl ResourceLoader for NetLoader {
             }
             pyro_net::ResponseEvent::Failed(e) => {
                 if streaming {
-                    let _ = handle.post(move |b: &mut Browser| b.stream_document_eof(id));
+                    let _ = handle.post(move |b: &mut Browser| b.stream_document_eof(id, None));
                     return;
                 }
                 let msg = e.to_string();
@@ -4857,6 +4859,9 @@ impl Browser {
         p.main_frame.dom = Some(dom.clone());
         p.main_frame.document = Some(doc);
         p.nav.set_document(Some((dom.clone(), doc)));
+        if stream_id.is_some() {
+            p.nav.set_streaming_pending();
+        }
         let stops = p.nav.stop_count();
         let aborts = p.nav.abort_count();
         p.load = Some(DocumentLoad {
@@ -4995,8 +5000,11 @@ impl Browser {
         }
     }
 
-    pub(crate) fn stream_document_eof(&mut self, id: u64) {
+    pub(crate) fn stream_document_eof(&mut self, id: u64, sizes: Option<(u64, u64)>) {
         let Some(page) = self.streaming_docs.remove(&id) else { return };
+        if let Some(nav) = self.doc(page).map(|p| p.nav.clone()) {
+            nav.finish_streaming_fetch(sizes);
+        }
         let resume = {
             let Some(mut load) = self.load_mut(page) else { return };
             if load.stream_id != Some(id) || load.parsing_done {

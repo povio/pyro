@@ -1063,9 +1063,9 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  }
  
 +/* HTML inertness applies to the attribute owner even with author declarations.
-+ * A modal dialog can escape an inherited inert state. */
++ * A modal dialog or fullscreen element can escape an inherited inert state. */
 +[inert] { interactivity: inert !important; }
-+dialog:modal { interactivity: auto; }
++dialog:modal, :fullscreen { interactivity: auto; }
 +
  dialog:not([open]) {
      display: none;

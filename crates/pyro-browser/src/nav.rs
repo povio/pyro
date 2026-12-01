@@ -1068,6 +1068,33 @@ impl PageNav {
         *self.incoming_fetch.borrow_mut() = fetch;
     }
 
+    /// Marks the committed navigation's response body as still streaming:
+    /// `responseEnd` stays `0` until [`Self::finish_streaming_fetch`] runs at EOF.
+    pub(crate) fn set_streaming_pending(&self) {
+        if let Some(entry) = self.fetch_timing.borrow_mut().as_mut() {
+            Rc::make_mut(entry).response_end = 0.0;
+        }
+    }
+
+    /// Completes the committed navigation's `PerformanceNavigationTiming` when a
+    /// streaming document response reaches EOF, filling in `responseEnd` and
+    /// body/transfer sizes.
+    pub(crate) fn finish_streaming_fetch(&self, sizes: Option<(u64, u64)>) {
+        if let Some(entry) = self.fetch_timing.borrow_mut().as_mut() {
+            let e = Rc::make_mut(entry);
+            let origin = self.time_origin.get();
+            let end = (crate::clock::now().saturating_duration_since(origin).as_micros() / 100) as f64 / 10.0;
+            e.response_end = end.max(e.response_start);
+            if let Some((encoded, decoded)) = sizes {
+                e.encoded_body_size = encoded;
+                e.decoded_body_size = decoded;
+                if e.transfer_size > 0 || encoded > 0 {
+                    e.transfer_size = encoded.saturating_add(300);
+                }
+            }
+        }
+    }
+
     pub(crate) fn set_document(&self, document: Option<(DomRef, NodeId)>) {
         *self.document.borrow_mut() = document;
     }

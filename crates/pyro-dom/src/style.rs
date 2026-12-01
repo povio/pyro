@@ -1615,13 +1615,12 @@ impl StyleEngine {
         if parent.is_some_and(|p| dom.element(p).is_ok_and(is_menu_list) && !dom.is_select_picker_open(p)) {
             c.in_display_none = true;
         }
-        // A modal dialog blocks its document: the root is inert and the
-        // topmost modal dialog's subtree is not (HTML "blocked by a modal
-        // dialog"). One empty-set check when there is no modal dialog.
-        if let Some(modal) = dom.topmost_modal() {
-            if modal == el {
+        // A modal dialog or fullscreen element blocks its document: the root is inert and the
+        // topmost blocking element's subtree escapes ancestor inertness.
+        if let Some(blocking) = dom.topmost_blocking() {
+            if blocking == el {
                 c.host_inert = e.is_html() && e.attr("inert").is_some();
-            } else if parent.is_none() && dom.check(modal).is_ok_and(|m| dom.n(m).owner_doc == dom.n(idx).owner_doc) {
+            } else if parent.is_none() && dom.check(blocking).is_ok_and(|m| dom.n(m).owner_doc == dom.n(idx).owner_doc) {
                 c.host_inert = true;
             }
         }
@@ -2732,6 +2731,11 @@ pub fn is_menu_list(e: &crate::node::ElementData) -> bool {
 /// its host. Slot assignment is not modeled (pyro-dom has no assigned-slot
 /// state), so a slotted node takes its DOM parent.
 pub(crate) fn flat_tree_parent_element(dom: &Dom, idx: u32) -> Option<u32> {
+    if let Ok(Some(slot)) = dom.assigned_slot(dom.id_of(idx)) {
+        if let Ok(s_idx) = dom.check(slot) {
+            return Some(s_idx);
+        }
+    }
     let p = dom.n(idx).parent;
     if p == NIL {
         return None;

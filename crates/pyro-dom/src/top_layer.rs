@@ -328,6 +328,22 @@ impl Dom {
         tl.modal.iter().filter_map(|&e| Some((tl.rank_of(e)?, e))).max_by_key(|&(r, _)| r).map(|(_, e)| e)
     }
 
+    /// The highest-ranked modal dialog or fullscreen element in the top layer:
+    /// both block the rest of the document and escape ancestor `inert` (HTML
+    /// "blocked by a modal dialog" and Fullscreen inertness).
+    pub fn topmost_blocking(&self) -> Option<NodeId> {
+        if self.top_layer.modal.is_empty() && self.top_layer.fullscreen.is_empty() {
+            return None;
+        }
+        let tl = &self.top_layer;
+        tl.modal
+            .iter()
+            .chain(tl.fullscreen.iter())
+            .filter_map(|&e| Some((tl.rank_of(e)?, e)))
+            .max_by_key(|&(r, _)| r)
+            .map(|(_, e)| e)
+    }
+
     /// Sets a popover's visibility state: showing (`true`) or hidden. A
     /// showing popover enters the top layer; a hidden one leaves it and its
     /// popover stack.
@@ -603,15 +619,18 @@ impl Dom {
     }
 
     /// Whether `el` is inert: it or a shadow-including ancestor has the
-    /// `inert` attribute, or a modal dialog blocks its document and `el` is
-    /// outside the topmost one.
+    /// `inert` attribute, or a modal dialog / fullscreen element blocks its
+    /// document and `el` is outside the topmost one.
     pub fn is_inert(&self, el: NodeId) -> bool {
         let Ok(start) = self.check(el) else { return false };
-        if let Some(modal) = self.topmost_modal() {
-            if let Ok(m) = self.check(modal) {
-                if self.n(m).owner_doc == self.n(start).owner_doc && !self.shadow_including_inclusive_ancestor(m, start)
-                {
-                    return true;
+        let mut blocking_idx = None;
+        if let Some(blocking) = self.topmost_blocking() {
+            if let Ok(m) = self.check(blocking) {
+                if self.n(m).owner_doc == self.n(start).owner_doc {
+                    if !self.shadow_including_inclusive_ancestor(m, start) {
+                        return true;
+                    }
+                    blocking_idx = Some(m);
                 }
             }
         }
@@ -623,6 +642,9 @@ impl Dom {
                 .is_some_and(|e| e.is_html() && e.attr_local(&markup5ever::local_name!("inert")).is_some())
             {
                 return true;
+            }
+            if blocking_idx == Some(i) {
+                return false;
             }
             let parent = self.n(i).parent;
             i = match &self.n(i).kind {
