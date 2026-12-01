@@ -79,13 +79,17 @@ jobs:
           start=$(date +%s)
           # Libraries, binaries and tests only: some examples are macOS measuring tools (proc_pid_rusage, malloc zones).
           targets=(--lib --bins --tests)
-          cargo test --locked --profile wptiter --workspace "${targets[@]}" --no-run
-          built=$(date +%s)
           if [ "$EVENT" = workflow_dispatch ]; then
+            cargo test --locked --profile wptiter --workspace "${targets[@]}" --no-run
+            built=$(date +%s)
             cargo test --locked --profile wptiter --workspace "${targets[@]}" --no-fail-fast
             cargo test --locked --profile wptiter --workspace --doc --no-fail-fast
             echo "build $((built - start)) s, run $(( $(date +%s) - built )) s" | tee -a "$GITHUB_STEP_SUMMARY"
           else
-            echo "compile-checked all workspace tests in $((built - start)) s (full execution is workflow_dispatch until Linux-portable)" | tee -a "$GITHUB_STEP_SUMMARY"
+            # On PRs, `cargo check` catches all compile/type/borrow regressions in unit and integration tests
+            # without LLVM codegen or linking ~20 test binaries (~2 min instead of ~10 min).
+            cargo check --locked --workspace "${targets[@]}"
+            built=$(date +%s)
+            echo "type-checked all workspace tests in $((built - start)) s (full execution is workflow_dispatch until Linux-portable)" | tee -a "$GITHUB_STEP_SUMMARY"
           fi
           sccache --show-stats || true

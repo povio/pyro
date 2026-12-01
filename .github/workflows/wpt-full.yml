@@ -15,13 +15,8 @@ name: WPT full
 on:
   schedule:
     - cron: '7 3 * * *'
-  # After each push to main: its WPT run (wpt.yml) builds the browser this workflow tests, so the whole suite follows
-  # that run rather than the push. The status site publishes from this run (docs.yml), so it never shows a new
-  # commit with an older commit's whole-suite numbers.
-  workflow_run:
-    workflows: [WPT]
-    types: [completed]
-    branches: [main]
+  # Nightly and manual only (not workflow_run on every main push): 8 shards (~80 min of lp-m1 time)
+  # after every merge starved pull requests in the self-hosted runner queue during the workday.
   workflow_dispatch:
     inputs:
       runner:
@@ -61,21 +56,15 @@ permissions:
   actions: read
 
 # A pull request's new push cancels its smoke run. Scheduled and manual runs queue behind a running one instead (the
-# 01:17 nightly used to cancel a manual run 4 h in); a third run replaces the queued one. The runs that follow a push
-# to main are a group of their own, and a newer one cancels the older: several merges in a row cost one whole-suite
-# run of the newest main, not one per merge, and none of them cancels a nightly or manual run.
+# 01:17 nightly used to cancel a manual run 4 h in); a third run replaces the queued one.
 concurrency:
-  group: ${{ github.event_name == 'workflow_run' && 'wpt-full-main-push' || format('wpt-full-{0}', github.event.pull_request.number || github.ref) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.event_name == 'workflow_run' }}
+  group: ${{ format('wpt-full-{0}', github.event.pull_request.number || github.ref) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   # The newest main build's browser (wpt.yml uploads it as `wpt-browser` when its build job runs); a pull request's own
   # WPT run's, when it has one.
   prepare:
-    # Of main's WPT runs, only a push's (not a manual rerun's), and only one that succeeded: `completed` is also a
-    # cancelled or failed run, which built no browser for this workflow to test (a cancelled run used to start a
-    # whole-suite run of the previous build each time).
-    if: ${{ github.event_name != 'workflow_run' || (github.event.workflow_run.event == 'push' && github.event.workflow_run.conclusion == 'success') }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
     outputs:
@@ -358,7 +347,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.event.workflow_run.head_sha || github.sha }}
+          ref: ${{ github.sha }}
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.4'
@@ -368,7 +357,7 @@ jobs:
           path: full-baselines
       - name: Export the whole suite to the wpt-results branch
         env:
-          SHA: ${{ github.event.workflow_run.head_sha || github.sha }}
+          SHA: ${{ github.sha }}
           GH_TOKEN: ${{ github.token }}
         run: |
           git config user.name "github-actions[bot]"
