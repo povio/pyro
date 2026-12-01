@@ -930,6 +930,22 @@ fn text_decoder_streams_split_characters() {
 }
 
 #[test]
+fn blob_text_drops_a_leading_utf8_bom_only() {
+    let server = Server::new();
+    let env = Env::new(&server.url);
+    env.eval(
+        r#"globalThis.state='pending';
+        (async()=>{
+          const codes=async(parts)=>[...await new Blob(parts).text()].map(c=>c.codePointAt(0)).join(',');
+          const bom=new Uint8Array([0xef,0xbb,0xbf]);
+          state=[await codes(['\uFEFFa']),await codes([bom,bom,'a']),await codes(['a\uFEFF']),await codes([bom])].join('|');
+        })().catch(e=>state='ERROR '+e);"#,
+    );
+    env.until("state!=='pending'");
+    assert_eq!(env.eval("state"), "97|65279,97|97,65279|");
+}
+
+#[test]
 fn blob_text_stream_decodes_utf8_and_ignores_type() {
     let server = Server::new();
     let env = Env::new(&server.url);

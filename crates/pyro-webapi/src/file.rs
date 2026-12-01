@@ -144,7 +144,8 @@ impl JsClass for Blob {
         });
         def.promise_method("text", 0, |s, b, _a| {
             let d = s.deferred()?;
-            let text = String::from_utf8_lossy(&b.bytes).into_owned();
+            // "UTF-8 decode": a leading BOM is dropped, as `Response.text()` and `TextDecoder` do.
+            let text = crate::module_script::utf8_decode(&b.bytes);
             d.resolve(s, s.string(&text))?;
             Ok(d.promise.get(s))
         });
