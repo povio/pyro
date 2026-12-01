@@ -149,7 +149,12 @@ pub fn compute_root_layout_in(
     // containing block is the containing block for `position: fixed` boxes and for
     // `position: absolute` boxes with no positioned ancestor.
     if !candidates.is_empty() {
-        let overflow = tree.get_core_container_style(root).overflow();
+        // CSS Overflow 3 § 3.2: on the viewport (ICB), `overflow: visible` behaves as `auto`
+        // (scrollable) for default overflow alignment (`css-align-3 § auto-safety-position`).
+        let overflow = tree.get_core_container_style(root).overflow().map(|o| match o {
+            Overflow::Visible => Overflow::Scroll,
+            other => other,
+        });
 
         // The initial containing block has the dimensions of the viewport (the available space) and is
         // anchored at the canvas origin. In an axis where the available space is indefinite, fall back

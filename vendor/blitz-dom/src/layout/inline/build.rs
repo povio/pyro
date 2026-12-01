@@ -988,7 +988,7 @@ fn build_inline_layout_with(
             Some((build_annotation(nodes, layout_ctx, font_ctx, scale, node_id, kind)?, holder))
         })
         .collect();
-    let space = annotation_room(&built, scale);
+    let space = annotation_room(nodes, &built, scale);
     let extra = if ruby_extra.is_empty() {
         ruby_inline_room(nodes, &mut text_layout.layout, &text_layout.text, &built, scale)
     } else {
@@ -1874,7 +1874,7 @@ fn ruby_extra_of(extra: &[(NodeId, f32, f32)], node_id: NodeId) -> (f32, f32) {
 fn is_ruby_overhang_space(ch: char) -> bool {
     matches!(
         ch,
-        ' ' | '\t' | '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+        ' ' | '\t' | '\n' | '\r' | '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
     )
 }
 
@@ -2081,14 +2081,52 @@ fn ruby_inline_room(
 /// content area of each annotation (laid out at `scale`), over or under the text as it is drawn, on
 /// top of those of the annotations before it whose bases overlap its own on the same side (nested
 /// ruby: an annotation of a base that has one goes outside it).
-fn annotation_room(built: &[(TextAnnotation, NodeId)], scale: f32) -> Vec<(NodeId, parley::AnnotationSpace)> {
+fn annotation_room(nodes: &crate::NodeTree, built: &[(TextAnnotation, NodeId)], scale: f32) -> Vec<(NodeId, parley::AnnotationSpace)> {
     let mut space: Vec<(NodeId, parley::AnnotationSpace)> = Vec::new();
     let mut stacked: Vec<f32> = Vec::with_capacity(built.len());
     for (index, (annotation, holder)) in built.iter().enumerate() {
-        let height = annotation.layout.lines().next().map_or(0.0, |line| {
+        let mut height = annotation.layout.lines().next().map_or(0.0, |line| {
             let metrics = line.metrics();
             (metrics.content_block_max_coord - metrics.content_block_min_coord) / scale
         });
+        if matches!(annotation.kind, TextAnnotationKind::Ruby { .. }) {
+            if let Some(style) = nodes[annotation.node_id].primary_styles() {
+                let m = style.get_margin();
+                let p = style.get_padding();
+                let b = style.get_border();
+                let mt = match &m.margin_top {
+                    style::values::generics::length::GenericMargin::LengthPercentage(lp) => {
+                        lp.to_length().map_or(0.0, |l| l.px())
+                    }
+                    _ => 0.0,
+                };
+                let mb = match &m.margin_bottom {
+                    style::values::generics::length::GenericMargin::LengthPercentage(lp) => {
+                        lp.to_length().map_or(0.0, |l| l.px())
+                    }
+                    _ => 0.0,
+                };
+                let pt = p.padding_top.0.to_length().map_or(0.0, |l| l.px());
+                let pb = p.padding_bottom.0.to_length().map_or(0.0, |l| l.px());
+                let bt = if matches!(
+                    b.border_top_style,
+                    style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden
+                ) {
+                    0.0
+                } else {
+                    b.border_top_width.0.to_f32_px()
+                };
+                let bb = if matches!(
+                    b.border_bottom_style,
+                    style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden
+                ) {
+                    0.0
+                } else {
+                    b.border_bottom_width.0.to_f32_px()
+                };
+                height += mt + mb + pt + pb + bt + bb;
+            }
+        }
         let inside = built[..index]
             .iter()
             .zip(&stacked)

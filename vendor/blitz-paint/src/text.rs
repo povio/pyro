@@ -2625,10 +2625,52 @@ fn draw_annotation<S: PaintScene>(
     let baseline = f64::from(metrics.baseline) * fit;
     let (content_min, content_max) =
         (f64::from(metrics.content_block_min_coord) * fit, f64::from(metrics.content_block_max_coord) * fit);
-    let y = if annotation.under {
-        content.1 + baseline - content_min
+    let (rt_top_inset, rt_bottom_inset) = if matches!(annotation.kind, TextAnnotationKind::Ruby { .. }) {
+        doc.get_node(annotation.node_id)
+            .and_then(|node| node.primary_styles())
+            .map_or((0.0, 0.0), |style| {
+                let m = style.get_margin();
+                let p = style.get_padding();
+                let b = style.get_border();
+                let mt = match &m.margin_top {
+                    style::values::generics::length::GenericMargin::LengthPercentage(lp) => {
+                        lp.to_length().map_or(0.0, |l| f64::from(l.px()))
+                    }
+                    _ => 0.0,
+                };
+                let mb = match &m.margin_bottom {
+                    style::values::generics::length::GenericMargin::LengthPercentage(lp) => {
+                        lp.to_length().map_or(0.0, |l| f64::from(l.px()))
+                    }
+                    _ => 0.0,
+                };
+                let pt = p.padding_top.0.to_length().map_or(0.0, |l| f64::from(l.px()));
+                let pb = p.padding_bottom.0.to_length().map_or(0.0, |l| f64::from(l.px()));
+                let bt = if matches!(
+                    b.border_top_style,
+                    style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden
+                ) {
+                    0.0
+                } else {
+                    f64::from(b.border_top_width.0.to_f32_px())
+                };
+                let bb = if matches!(
+                    b.border_bottom_style,
+                    style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden
+                ) {
+                    0.0
+                } else {
+                    f64::from(b.border_bottom_width.0.to_f32_px())
+                };
+                ((mt + pt + bt) * scale * fit, (mb + pb + bb) * scale * fit)
+            })
     } else {
-        content.0 - (content_max - baseline)
+        (0.0, 0.0)
+    };
+    let y = if annotation.under {
+        content.1 + rt_top_inset + baseline - content_min
+    } else {
+        content.0 - rt_bottom_inset - (content_max - baseline)
     };
     let ruby_align = matches!(annotation.kind, TextAnnotationKind::Ruby { .. })
         .then(|| {
@@ -2652,11 +2694,11 @@ fn draw_annotation<S: PaintScene>(
         let color = color.unwrap_or_else(|| text_fill_color(doc, glyph_run.style().brush.id));
         draw_glyph_run(scene, &glyph_run, color, transform, scale, snap);
     }
-    // The outer edge of its content area.
+    // The outer edge of its content area (including ruby annotation margin/border/padding).
     if annotation.under {
-        y + content_max - baseline
+        y + content_max - baseline + rt_bottom_inset
     } else {
-        y - (baseline - content_min)
+        y - (baseline - content_min) - rt_top_inset
     }
 }
 
