@@ -32,22 +32,22 @@
   };
   const handler = (ctor, name, getMap) => {
     const prop = 'on' + name;
-    O.defineProperty(ctor.prototype, prop, {
-      configurable: true, enumerable: true,
-      get() {
-        const st = getMap(this, prop);
-        return st.handlers ? (st.handlers[name] || null) : null;
-      },
-      set(v) {
-        const st = getMap(this, prop);
-        if (!st.handlers) st.handlers = O.create(null);
-        const prev = st.handlers[name];
-        if (prev) this.removeEventListener(name, prev);
-        const fn = typeof v === 'function' ? v : null;
-        st.handlers[name] = fn;
-        if (fn) this.addEventListener(name, fn);
-      },
-    });
+    const getter = function() {
+      const st = getMap(this, prop);
+      return st.handlers ? (st.handlers[name] || null) : null;
+    };
+    const setter = function(v) {
+      const st = getMap(this, prop);
+      if (!st.handlers) st.handlers = O.create(null);
+      const prev = st.handlers[name];
+      if (prev) this.removeEventListener(name, prev);
+      const fn = typeof v === 'function' ? v : null;
+      st.handlers[name] = fn;
+      if (fn) this.addEventListener(name, fn);
+    };
+    O.defineProperty(getter, 'name', { value: 'get ' + prop, configurable: true });
+    O.defineProperty(setter, 'name', { value: 'set ' + prop, configurable: true });
+    O.defineProperty(ctor.prototype, prop, { configurable: true, enumerable: true, get: getter, set: setter });
   };
   const task = (fn) => setTimeout(fn, 0);
   const fire = (target, ev) => { try { target.dispatchEvent(ev); } catch (_) {} };
@@ -209,7 +209,9 @@
           throw new TypeErrorC("Failed to construct 'XRRigidTransform': non-finite orientation.");
         }
         const len = MathC.hypot(qx, qy, qz, qw);
-        if (len === 0 || !Number.isFinite(len) || MathC.fround(len) === 0) throw dom("Failed to construct 'XRRigidTransform': orientation cannot have zero length.", 'InvalidStateError');
+        if (len === 0 || !Number.isFinite(len) || MathC.fround(len) === 0 || MathC.hypot(MathC.fround(qx), MathC.fround(qy), MathC.fround(qz), MathC.fround(qw)) === 0) {
+          throw dom("Failed to construct 'XRRigidTransform': orientation cannot have zero length.", 'InvalidStateError');
+        }
         qx /= len; qy /= len; qz /= len; qw /= len;
       }
       const pos = new DOMPointReadOnlyC(px, py, pz, 1);
@@ -307,9 +309,9 @@
         matrix: mat,
       });
     }
-    get origin() { return rays.get(this).origin; }
-    get direction() { return rays.get(this).direction; }
-    get matrix() { return rays.get(this).matrix; }
+    get origin() { const st = rays.get(this); if (!st) throw new TypeErrorC('Illegal invocation'); return st.origin; }
+    get direction() { const st = rays.get(this); if (!st) throw new TypeErrorC('Illegal invocation'); return st.direction; }
+    get matrix() { const st = rays.get(this); if (!st) throw new TypeErrorC('Illegal invocation'); return st.matrix; }
   }
   idl(XRRay, 'XRRay');
 
@@ -518,9 +520,9 @@
     keys() { return this._map.keys(); }
     values() { return this._map.values(); }
     entries() { return this._map.entries(); }
-    forEach(cb, thisArg) { this._map.forEach((v, k) => cb.call(thisArg, v, k, this)); }
-    [Symbol.iterator]() { return this._map.entries(); }
+    forEach(cb, thisArg = undefined) { this._map.forEach((v, k) => cb.call(thisArg, v, k, this)); }
   }
+  XRHand.prototype[Symbol.iterator] = XRHand.prototype.entries;
   idl(XRHand, 'XRHand');
 
   const inputSourcesMap = new WeakMapC();
@@ -574,7 +576,7 @@
     entries() { return this._list.entries(); }
     keys() { return this._list.keys(); }
     values() { return this._list.values(); }
-    forEach(cb, thisArg) { this._list.forEach((v, i) => cb.call(thisArg, v, i, this)); }
+    forEach(cb, thisArg = undefined) { this._list.forEach((v, i) => cb.call(thisArg, v, i, this)); }
     [Symbol.iterator]() { return this._list[Symbol.iterator](); }
   }
   idl(XRInputSourceArray, 'XRInputSourceArray');
@@ -947,11 +949,19 @@
       super(t, init);
       this.space = init.space || null;
       this.transform = init.transform || new XRRigidTransform();
-      this.radius = init.radius === undefined ? 0 : +init.radius;
-      this.centralHorizontalAngle = init.centralHorizontalAngle === undefined ? 2 * MathC.PI : +init.centralHorizontalAngle;
-      this.upperVerticalAngle = init.upperVerticalAngle === undefined ? MathC.PI / 2 : +init.upperVerticalAngle;
-      this.lowerVerticalAngle = init.lowerVerticalAngle === undefined ? -MathC.PI / 2 : +init.lowerVerticalAngle;
+      this._radius = init.radius === undefined ? 0 : MathC.max(0, +init.radius);
+      this._centralHorizontalAngle = init.centralHorizontalAngle === undefined ? 2 * MathC.PI : MathC.max(0, MathC.min(2 * MathC.PI, +init.centralHorizontalAngle));
+      this._upperVerticalAngle = init.upperVerticalAngle === undefined ? MathC.PI / 2 : MathC.max(-MathC.PI / 2, MathC.min(MathC.PI / 2, +init.upperVerticalAngle));
+      this._lowerVerticalAngle = init.lowerVerticalAngle === undefined ? -MathC.PI / 2 : MathC.max(-MathC.PI / 2, MathC.min(MathC.PI / 2, +init.lowerVerticalAngle));
     }
+    get radius() { return this._radius; }
+    set radius(v) { this._radius = MathC.max(0, +v); }
+    get centralHorizontalAngle() { return this._centralHorizontalAngle; }
+    set centralHorizontalAngle(v) { this._centralHorizontalAngle = MathC.max(0, MathC.min(2 * MathC.PI, +v)); }
+    get upperVerticalAngle() { return this._upperVerticalAngle; }
+    set upperVerticalAngle(v) { this._upperVerticalAngle = MathC.max(-MathC.PI / 2, MathC.min(MathC.PI / 2, +v)); }
+    get lowerVerticalAngle() { return this._lowerVerticalAngle; }
+    set lowerVerticalAngle(v) { this._lowerVerticalAngle = MathC.max(-MathC.PI / 2, MathC.min(MathC.PI / 2, +v)); }
   }
   idl(XREquirectLayer, 'XREquirectLayer');
 
@@ -1055,30 +1065,28 @@
   }
   idl(XRWebGLDepthInformation, 'XRWebGLDepthInformation');
 
+  const lightProbes = new WeakMapC();
   class XRLightProbe extends EventTargetC {
     constructor(t, session, format) {
       if (t !== token) throw illegal('XRLightProbe');
       super();
-      this._session = session;
-      this._format = format;
-      this._probeSpace = new XRSpace(token, { kind: 'light-probe', session, mat: matIdentity() });
-      this.handlers = O.create(null);
+      const probeSpace = new XRSpace(token, { kind: 'light-probe', session, mat: matIdentity() });
+      lightProbes.set(this, { session, format, probeSpace, handlers: O.create(null) });
     }
-    get probeSpace() { return this._probeSpace; }
+    get probeSpace() { const st = lightProbes.get(this); if (!st) throw new TypeErrorC('Illegal invocation'); return st.probeSpace; }
   }
-  handler(XRLightProbe, 'reflectionchange', (o) => o);
+  handler(XRLightProbe, 'reflectionchange', (o) => { const st = lightProbes.get(o); if (!st) throw new TypeErrorC('Illegal invocation'); return st; });
   idl(XRLightProbe, 'XRLightProbe');
 
+  const lightEstimates = new WeakMapC();
   class XRLightEstimate {
     constructor(t, sh, dir, intensity) {
       if (t !== token) throw illegal('XRLightEstimate');
-      this._sh = sh;
-      this._dir = dir;
-      this._intensity = intensity;
+      lightEstimates.set(this, { sh, dir, intensity });
     }
-    get sphericalHarmonicsCoefficients() { return this._sh; }
-    get primaryLightDirection() { return this._dir; }
-    get primaryLightIntensity() { return this._intensity; }
+    get sphericalHarmonicsCoefficients() { const st = lightEstimates.get(this); if (!st) throw new TypeErrorC('Illegal invocation'); return st.sh; }
+    get primaryLightDirection() { const st = lightEstimates.get(this); if (!st) throw new TypeErrorC('Illegal invocation'); return st.dir; }
+    get primaryLightIntensity() { const st = lightEstimates.get(this); if (!st) throw new TypeErrorC('Illegal invocation'); return st.intensity; }
   }
   idl(XRLightEstimate, 'XRLightEstimate');
 
@@ -1103,55 +1111,57 @@
   }
   idl(XRAnchor, 'XRAnchor');
 
+  const anchorSets = new WeakMapC();
   class XRAnchorSet {
-    constructor(t, set) { if (t !== token) throw illegal('XRAnchorSet'); this._set = new SetC(set); }
-    get size() { return this._set.size; }
-    has(v) { return this._set.has(v); }
-    keys() { return this._set.keys(); }
-    values() { return this._set.values(); }
-    entries() { return this._set.entries(); }
-    forEach(cb, thisArg) { this._set.forEach((v) => cb.call(thisArg, v, v, this)); }
-    [Symbol.iterator]() { return this._set[Symbol.iterator](); }
+    constructor(t, set) { if (t !== token) throw illegal('XRAnchorSet'); anchorSets.set(this, new SetC(set)); }
+    get size() { const s = anchorSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); return s.size; }
+    has(v) { const s = anchorSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); return s.has(v); }
+    keys() { const s = anchorSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); return s.keys(); }
+    values() { const s = anchorSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); return s.values(); }
+    entries() { const s = anchorSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); return s.entries(); }
+    forEach(cb, thisArg = undefined) { const s = anchorSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); s.forEach((v) => cb.call(thisArg, v, v, this)); }
   }
+  XRAnchorSet.prototype[Symbol.iterator] = XRAnchorSet.prototype.values;
   idl(XRAnchorSet, 'XRAnchorSet');
 
+  const planesMap = new WeakMapC();
   class XRPlane {
     constructor(t, session, info) {
       if (t !== token) throw illegal('XRPlane');
-      this._session = session;
+      const space = new XRSpace(token, { kind: 'plane', session, plane: this });
+      planesMap.set(this, { session, info, space });
       this._info = info;
-      this._space = new XRSpace(token, { kind: 'plane', session, plane: this });
     }
-    get planeSpace() { return this._space; }
-    get polygon() { return this._info.polygon; }
-    get orientation() { return this._info.orientation || null; }
-    get lastChangedTime() { return this._info.lastChangedTime || 0; }
-    get semanticLabel() { return this._info.semanticLabel || undefined; }
+    get planeSpace() { const st = planesMap.get(this); if (!st) throw new TypeErrorC('Illegal invocation'); return st.space; }
+    get polygon() { const st = planesMap.get(this); if (!st) throw new TypeErrorC('Illegal invocation'); return st.info.polygon; }
+    get orientation() { const st = planesMap.get(this); if (!st) throw new TypeErrorC('Illegal invocation'); return st.info.orientation || null; }
+    get lastChangedTime() { const st = planesMap.get(this); if (!st) throw new TypeErrorC('Illegal invocation'); return st.info.lastChangedTime || 0; }
+    get semanticLabel() { const st = planesMap.get(this); if (!st) throw new TypeErrorC('Illegal invocation'); return st.info.semanticLabel || undefined; }
   }
   idl(XRPlane, 'XRPlane');
 
+  const planeSets = new WeakMapC();
   class XRPlaneSet {
-    constructor(t, set) { if (t !== token) throw illegal('XRPlaneSet'); this._set = new SetC(set); }
-    get size() { return this._set.size; }
-    has(v) { return this._set.has(v); }
-    keys() { return this._set.keys(); }
-    values() { return this._set.values(); }
-    entries() { return this._set.entries(); }
-    forEach(cb, thisArg) { this._set.forEach((v) => cb.call(thisArg, v, v, this)); }
-    [Symbol.iterator]() { return this._set[Symbol.iterator](); }
+    constructor(t, set) { if (t !== token) throw illegal('XRPlaneSet'); planeSets.set(this, new SetC(set)); }
+    get size() { const s = planeSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); return s.size; }
+    has(v) { const s = planeSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); return s.has(v); }
+    keys() { const s = planeSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); return s.keys(); }
+    values() { const s = planeSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); return s.values(); }
+    entries() { const s = planeSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); return s.entries(); }
+    forEach(cb, thisArg = undefined) { const s = planeSets.get(this); if (!s) throw new TypeErrorC('Illegal invocation'); s.forEach((v) => cb.call(thisArg, v, v, this)); }
   }
+  XRPlaneSet.prototype[Symbol.iterator] = XRPlaneSet.prototype.values;
   idl(XRPlaneSet, 'XRPlaneSet');
 
+  const hitTestSourcesMap = new WeakMapC();
   class XRHitTestSource {
     constructor(t, session, space, offsetRay, entityTypes) {
       if (t !== token) throw illegal('XRHitTestSource');
-      this._session = session;
-      this._space = space;
-      this._offsetRay = offsetRay;
-      this._entityTypes = entityTypes;
-      this._canceled = false;
+      this._session = session; this._space = space; this._offsetRay = offsetRay; this._entityTypes = entityTypes; this._canceled = false;
+      hitTestSourcesMap.set(this, true);
     }
     cancel() {
+      if (!hitTestSourcesMap.has(this)) throw new TypeErrorC('Illegal invocation');
       if (this._canceled) throw dom('HitTestSource already canceled.', 'InvalidStateError');
       this._canceled = true;
       const ss = sessions.get(this._session);
@@ -1160,16 +1170,15 @@
   }
   idl(XRHitTestSource, 'XRHitTestSource');
 
+  const transHitSourcesMap = new WeakMapC();
   class XRTransientInputHitTestSource {
     constructor(t, session, profile, offsetRay, entityTypes) {
       if (t !== token) throw illegal('XRTransientInputHitTestSource');
-      this._session = session;
-      this._profile = profile;
-      this._offsetRay = offsetRay;
-      this._entityTypes = entityTypes;
-      this._canceled = false;
+      this._session = session; this._profile = profile; this._offsetRay = offsetRay; this._entityTypes = entityTypes; this._canceled = false;
+      transHitSourcesMap.set(this, true);
     }
     cancel() {
+      if (!transHitSourcesMap.has(this)) throw new TypeErrorC('Illegal invocation');
       if (this._canceled) throw dom('TransientInputHitTestSource already canceled.', 'InvalidStateError');
       this._canceled = true;
       const ss = sessions.get(this._session);
@@ -1178,13 +1187,15 @@
   }
   idl(XRTransientInputHitTestSource, 'XRTransientInputHitTestSource');
 
+  const hitResultsMap = new WeakMapC();
   class XRHitTestResult {
     constructor(t, frame, hitMat) {
       if (t !== token) throw illegal('XRHitTestResult');
-      this._frame = frame;
-      this._hitMat = hitMat;
+      this._frame = frame; this._hitMat = hitMat;
+      hitResultsMap.set(this, true);
     }
     getPose(baseSpace) {
+      if (!hitResultsMap.has(this)) throw new TypeErrorC('Illegal invocation');
       const f = xrFrames.get(this._frame);
       if (!f || !f.active) throw dom('XRFrame is not active.', 'InvalidStateError');
       const baseMat = resolveSpaceMatrix(f.session, baseSpace);
@@ -1193,6 +1204,7 @@
       return new XRPose(token, transformFromMat(rel), false);
     }
     createAnchor() {
+      if (!hitResultsMap.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       const f = xrFrames.get(this._frame);
       if (!f || !f.active) return PromiseC.reject(dom('XRFrame is not active.', 'InvalidStateError'));
       const ss = sessions.get(f.session);
@@ -1204,14 +1216,14 @@
   }
   idl(XRHitTestResult, 'XRHitTestResult');
 
+  const transHitResultsMap = new WeakMapC();
   class XRTransientInputHitTestResult {
     constructor(t, inputSource, results) {
       if (t !== token) throw illegal('XRTransientInputHitTestResult');
-      this._inputSource = inputSource;
-      this._results = O.freeze(results);
+      transHitResultsMap.set(this, { inputSource, results: O.freeze(results) });
     }
-    get inputSource() { return this._inputSource; }
-    get results() { return this._results; }
+    get inputSource() { const st = transHitResultsMap.get(this); if (!st) throw new TypeErrorC('Illegal invocation'); return st.inputSource; }
+    get results() { const st = transHitResultsMap.get(this); if (!st) throw new TypeErrorC('Illegal invocation'); return st.results; }
   }
   idl(XRTransientInputHitTestResult, 'XRTransientInputHitTestResult');
 
@@ -1229,8 +1241,9 @@
       const gl = glContexts.get(context);
       if (!gl) throw new TypeErrorC("Failed to construct 'XRWebGLBinding': invalid context.");
       if (ss.ended) throw dom("Failed to construct 'XRWebGLBinding': session has ended.", 'InvalidStateError');
+      if (ss.mode === 'inline') throw dom("Failed to construct 'XRWebGLBinding': inline sessions are not supported.", 'InvalidStateError');
       if (gl.lost) throw dom("Failed to construct 'XRWebGLBinding': WebGL context is lost.", 'InvalidStateError');
-      if (ss.mode !== 'inline' && !gl.attrs.xrCompatible) {
+      if (!gl.attrs.xrCompatible) {
         throw dom("Failed to construct 'XRWebGLBinding': WebGL context is not XR compatible.", 'InvalidStateError');
       }
       this._session = session;
@@ -1238,13 +1251,28 @@
     }
     get nativeProjectionScaleFactor() { return 1.0; }
     get usesDepthValues() { return true; }
+    _checkColorFormat(d) {
+      const gl = glContexts.get(this._context);
+      const WEBGL2_ONLY = [0x8058, 0x8C43, 0x8051, 0x8C41, 0x881A, 0x8814];
+      if (!gl.isV2 && d.colorFormat !== undefined && WEBGL2_ONLY.includes(d.colorFormat)) {
+        throw new TypeErrorC('colorFormat requires WebGL2.');
+      }
+      if (d.viewPixelWidth !== undefined && (+d.viewPixelWidth <= 0 || +d.viewPixelWidth > 4096)) throw new TypeErrorC('viewPixelWidth out of range.');
+      if (d.viewPixelHeight !== undefined && (+d.viewPixelHeight <= 0 || +d.viewPixelHeight > 4096)) throw new TypeErrorC('viewPixelHeight out of range.');
+    }
     createProjectionLayer(init = {}) {
       const ss = sessions.get(this._session);
       if (ss.ended) throw dom('Session has ended.', 'InvalidStateError');
-      return new XRProjectionLayer(token, init);
+      const d = O.assign({}, init || {});
+      this._checkColorFormat(d);
+      const sf = d.scaleFactor === undefined ? 1.0 : MathC.max(0.2, MathC.min(2.0, +d.scaleFactor));
+      d.textureWidth = MathC.round(512 * sf);
+      d.textureHeight = MathC.round(512 * sf);
+      return new XRProjectionLayer(token, d);
     }
     createQuadLayer(init = {}) {
       const d = init || {};
+      this._checkColorFormat(d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.width !== undefined && +d.width <= 0) throw new TypeErrorC('width must be positive.');
       if (d.height !== undefined && +d.height <= 0) throw new TypeErrorC('height must be positive.');
@@ -1254,6 +1282,7 @@
     }
     createCylinderLayer(init = {}) {
       const d = init || {};
+      this._checkColorFormat(d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.radius !== undefined && +d.radius <= 0) throw new TypeErrorC('radius must be positive.');
       if (d.centralAngle !== undefined && (+d.centralAngle <= 0 || +d.centralAngle > 2 * MathC.PI)) throw new TypeErrorC('centralAngle out of range.');
@@ -1264,6 +1293,7 @@
     }
     createEquirectLayer(init = {}) {
       const d = O.assign({}, init || {});
+      this._checkColorFormat(d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.radius !== undefined && +d.radius < 0) d.radius = 0;
       if (d.viewPixelWidth !== undefined && +d.viewPixelWidth <= 0) throw new TypeErrorC('viewPixelWidth must be positive.');
@@ -1272,9 +1302,13 @@
     }
     createCubeLayer(init = {}) {
       const d = init || {};
+      this._checkColorFormat(d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.viewPixelWidth !== undefined && +d.viewPixelWidth <= 0) throw new TypeErrorC('viewPixelWidth must be positive.');
       if (d.viewPixelHeight !== undefined && +d.viewPixelHeight <= 0) throw new TypeErrorC('viewPixelHeight must be positive.');
+      if (d.viewPixelWidth !== undefined && d.viewPixelHeight !== undefined && +d.viewPixelWidth !== +d.viewPixelHeight) {
+        throw new TypeErrorC('Cube layer viewPixelWidth and viewPixelHeight must be equal.');
+      }
       return new XRCubeLayer(token, d);
     }
     getSubImage(layer, frame, eye = 'none') {
@@ -1424,15 +1458,16 @@
       if (!dedup.length || MathC.abs(h.t - dedup[dedup.length - 1].t) > 1e-4) dedup.push(h);
     }
     return dedup.map((h) => {
-      // Y-up aligned to hit normal
+      // Y-up aligned to triangle face normal
       const ny = h.normal;
-      let up = [0, 1, 0];
-      if (MathC.abs(ny[1]) > 0.99) up = [0, 0, -1];
-      const rx = up[1]*ny[2] - up[2]*ny[1];
-      const ry = up[2]*ny[0] - up[0]*ny[2];
-      const rz = up[0]*ny[1] - up[1]*ny[0];
-      const rl = MathC.hypot(rx, ry, rz) || 1;
-      const x = [rx/rl, ry/rl, rz/rl];
+      let x;
+      if (MathC.abs(ny[1]) > 0.99) {
+        x = [1, 0, 0];
+      } else {
+        const rx = ny[2], ry = 0, rz = -ny[0]; // cross([0,1,0], ny)
+        const rl = MathC.hypot(rx, ry, rz) || 1;
+        x = [rx/rl, ry/rl, rz/rl];
+      }
       const z = [x[1]*ny[2]-x[2]*ny[1], x[2]*ny[0]-x[0]*ny[2], x[0]*ny[1]-x[1]*ny[0]];
       const m = new Float32ArrayC([
         x[0], x[1], x[2], 0,
@@ -1505,14 +1540,14 @@
         rawViews = baseViews.map((v) => {
           const pm = v.fieldOfView ? perspectiveFromFov(v.fieldOfView, near, far) : new Float32ArrayC(v.projectionMatrix);
           const off = v.viewOffset ? matFromFakeTransform(v.viewOffset) : matIdentity();
-          return { eye: v.eye || 'none', projectionMatrix: pm, viewOffset: off, isFirstPersonObserver: !!v.isFirstPersonObserver, depthData: v.depthData || null, cameraImageResolution: v.cameraImageResolution || null };
+          return { eye: v.eye || 'none', projectionMatrix: pm, viewOffset: off, isFirstPersonObserver: !!v.isFirstPersonObserver, depthData: v.depthData || null, resolution: v.cameraResolution || v.cameraImageResolution || v.resolution || null };
         });
       }
       const views = [];
       for (let i = 0; i < rawViews.length; i++) {
         const rv = rawViews[i];
         const vMat = matMul(relViewer, rv.viewOffset);
-        const cam = (ss.enabledFeatures.has('camera-access') && rv.cameraImageResolution) ? new XRCamera(token, rv.cameraImageResolution.width || 640, rv.cameraImageResolution.height || 480) : null;
+        const cam = (ss.enabledFeatures.has('camera-access') && ss.mode === 'immersive-ar' && rv.resolution) ? new XRCamera(token, rv.resolution.width || 640, rv.resolution.height || 480) : null;
         const viewObj = new XRView(token, {
           session: f.session, eye: rv.eye, projectionMatrix: rv.projectionMatrix,
           transform: transformFromMat(vMat), recommendedViewportScale: null, requestedScale: null,
@@ -1536,6 +1571,10 @@
       }
       const ss = sessions.get(f.session);
       if (ss.visibilityState === 'hidden') return null;
+      if (s1.kind === 'reference' && s2.kind === 'reference' && s1.refType === s2.refType) {
+        const rel = matMul(matInvRigid(s2.offset || matIdentity()), s1.offset || matIdentity());
+        return new XRPose(token, transformFromMat(rel), false);
+      }
       const m1 = resolveSpaceMatrix(f.session, space);
       const m2 = resolveSpaceMatrix(f.session, baseSpace);
       if (!m1 || !m2) return null;
@@ -1635,19 +1674,20 @@
       if (!f.active) throw dom('XRFrame is not active.', 'InvalidStateError');
       const ss = sessions.get(f.session);
       if (!ss.enabledFeatures.has('light-estimation')) throw dom('light-estimation not enabled.', 'NotSupportedError');
-      if (!(lightProbe instanceof XRLightProbe) || lightProbe._session !== f.session) throw dom('Invalid lightProbe.', 'InvalidStateError');
+      const lpSt = lightProbes.get(lightProbe);
+      if (!lpSt || lpSt.session !== f.session) throw dom('Invalid lightProbe.', 'InvalidStateError');
       const le = ss.device && ss.device.lightEstimate;
       if (!le) return null;
       const sh = new Float32ArrayC(le.sphericalHarmonicsCoefficients || new Float32ArrayC(27));
       const d = le.primaryLightDirection;
       const p = le.primaryLightIntensity;
-      const dx = Array.isArray(d) ? d[0] : (d ? d.x : 0);
-      const dy = Array.isArray(d) ? d[1] : (d ? d.y : 1);
-      const dz = Array.isArray(d) ? d[2] : (d ? d.z : 0);
-      const px = Array.isArray(p) ? p[0] : (p ? p.x : 1);
-      const py = Array.isArray(p) ? p[1] : (p ? p.y : 1);
-      const pz = Array.isArray(p) ? p[2] : (p ? p.z : 1);
-      return new XRLightEstimate(token, sh, new DOMPointReadOnlyC(dx || 0, dy || 0, dz || 0, 0), new DOMPointReadOnlyC(px || 0, py || 0, pz || 0, 1));
+      const dx = Array.isArray(d) ? d[0] : (d ? (d.x ?? 0) : 0);
+      const dy = Array.isArray(d) ? d[1] : (d ? (d.y ?? 1) : 1);
+      const dz = Array.isArray(d) ? d[2] : (d ? (d.z ?? 0) : 0);
+      const px = Array.isArray(p) ? p[0] : (p ? (p.x ?? p.r ?? 0) : 0);
+      const py = Array.isArray(p) ? p[1] : (p ? (p.y ?? p.g ?? 0) : 0);
+      const pz = Array.isArray(p) ? p[2] : (p ? (p.z ?? p.b ?? 0) : 0);
+      return new XRLightEstimate(token, sh, new DOMPointReadOnlyC(dx, dy, dz, 0), new DOMPointReadOnlyC(px, py, pz, 1));
     }
     getDepthInformation(view) {
       const f = xrFrames.get(this);
@@ -1763,6 +1803,7 @@
     get interactionMode() { return sessions.get(this).interactionMode; }
     get domOverlayState() { return sessions.get(this).domOverlayState; }
     get enabledFeatures() { return O.freeze(Array.from(sessions.get(this).enabledFeatures)); }
+    get maxRenderLayers() { return sessions.get(this).enabledFeatures.has('layers') ? 16 : 1; }
     get isSystemKeyboardSupported() { return false; }
     get preferredReflectionFormat() {
       const ss = sessions.get(this);
@@ -1805,10 +1846,10 @@
     }
     initiateRoomCapture() {
       const ss = sessions.get(this);
+      if (!ss) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       if (ss.ended) return PromiseC.reject(dom('Session has ended.', 'InvalidStateError'));
       if (!ss.enabledFeatures.has('plane-detection')) return PromiseC.reject(dom('plane-detection not enabled.', 'NotSupportedError'));
       if (ss.roomCaptureCalled) return PromiseC.reject(dom('initiateRoomCapture already called.', 'InvalidStateError'));
-      if (!(native.hasActivation() || simulatedActivation)) return PromiseC.reject(dom('initiateRoomCapture requires user activation.', 'SecurityError'));
       ss.roomCaptureCalled = true;
       return PromiseC.resolve();
     }
@@ -1839,7 +1880,10 @@
       if (d.baseLayer !== undefined) { base.baseLayer = d.baseLayer; base.layers = []; }
       if (d.layers !== undefined) {
         const list = Array.from(d.layers);
-        if (list.length > 16) throw dom('Too many layers in renderState.', 'InvalidStateError');
+        if (!ss.enabledFeatures.has('layers') && list.some((l) => !(l instanceof XRProjectionLayer))) {
+          throw dom('Non-projection layers require the layers feature.', 'NotSupportedError');
+        }
+        if (list.length > this.maxRenderLayers) throw dom('Too many layers in renderState.', 'NotSupportedError');
         base.layers = list;
         base.baseLayer = null;
       }
@@ -1889,6 +1933,7 @@
     }
     requestHitTestSource(options) {
       const ss = sessions.get(this);
+      if (!ss) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       if (ss.ended) return PromiseC.reject(dom('Session has ended.', 'InvalidStateError'));
       if (!ss.enabledFeatures.has('hit-test')) return PromiseC.reject(dom('hit-test not enabled.', 'NotSupportedError'));
       if (!options || !(options.space instanceof XRSpace)) return PromiseC.reject(new TypeErrorC('space is required.'));
@@ -1901,6 +1946,7 @@
     }
     requestHitTestSourceForTransientInput(options) {
       const ss = sessions.get(this);
+      if (!ss) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       if (ss.ended) return PromiseC.reject(dom('Session has ended.', 'InvalidStateError'));
       if (!ss.enabledFeatures.has('hit-test')) return PromiseC.reject(dom('hit-test not enabled.', 'NotSupportedError'));
       if (!options || !options.profile) return PromiseC.reject(new TypeErrorC('profile is required.'));
@@ -1911,6 +1957,7 @@
     }
     requestLightProbe(options = {}) {
       const ss = sessions.get(this);
+      if (!ss) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       if (ss.ended) return PromiseC.reject(dom('Session has ended.', 'InvalidStateError'));
       if (!ss.enabledFeatures.has('light-estimation')) return PromiseC.reject(dom('light-estimation not enabled.', 'NotSupportedError'));
       const fmt = (options && options.reflectionFormat) || 'srgba8';
@@ -1920,6 +1967,7 @@
     }
     end() {
       const ss = sessions.get(this);
+      if (!ss) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       if (ss.ended) return PromiseC.resolve();
       ss.ended = true;
       if (ss.frameTimer) { clearTimeout(ss.frameTimer); ss.frameTimer = null; }
@@ -1929,7 +1977,13 @@
       if (xrSystemState.activeImmersive === this) xrSystemState.activeImmersive = null;
       return new PromiseC((resolve) => {
         task(() => {
-          fire(this, new XRSessionEvent('end', { session: this }));
+          const prev = simulatedActivation;
+          simulatedActivation = true;
+          try {
+            fire(this, new XRSessionEvent('end', { session: this }));
+          } finally {
+            simulatedActivation = prev;
+          }
           resolve();
         });
       });
@@ -2313,7 +2367,7 @@
       if (m !== 'inline') enabled.add('local');
       for (const f of req) {
         if (f === 'viewer') continue;
-        if (m === 'inline' && (f === 'bounded-floor' || f === 'hit-test' || f === 'anchors' || f === 'depth-sensing' || f === 'dom-overlay' || f === 'plane-detection' || f === 'light-estimation')) {
+        if (m === 'inline' && (f === 'bounded-floor' || f === 'unbounded' || f === 'hit-test' || f === 'anchors' || f === 'depth-sensing' || f === 'dom-overlay' || f === 'plane-detection' || f === 'light-estimation')) {
           return PromiseC.reject(dom(`Feature '${f}' is not supported for inline sessions.`, 'NotSupportedError'));
         }
         if (!devFeats.has(f) && !(f === 'local' && m !== 'inline')) {
@@ -2324,7 +2378,7 @@
       for (const raw of opt) {
         if (typeof raw !== 'string' || !KNOWN_FEATURES.has(raw) || raw === 'viewer') continue;
         if (m === 'inline' && !activated) continue;
-        if (m === 'inline' && (raw === 'bounded-floor' || raw === 'hit-test' || raw === 'anchors' || raw === 'depth-sensing' || raw === 'dom-overlay' || raw === 'plane-detection' || raw === 'light-estimation')) continue;
+        if (m === 'inline' && (raw === 'bounded-floor' || raw === 'unbounded' || raw === 'hit-test' || raw === 'anchors' || raw === 'depth-sensing' || raw === 'dom-overlay' || raw === 'plane-detection' || raw === 'light-estimation')) continue;
         if (devFeats.has(raw) || (raw === 'local' && m !== 'inline')) enabled.add(raw);
       }
       // Depth sensing negotiation
@@ -2387,6 +2441,18 @@
       };
       const session = new XRSession(token, ss);
       if (m !== 'inline') xrSystemState.activeImmersive = session;
+      else if (typeof document !== 'undefined' && document && document.addEventListener) {
+        const onDocVis = () => {
+          if (ss.ended) { document.removeEventListener('visibilitychange', onDocVis); return; }
+          const nextVis = document.visibilityState === 'hidden' ? 'hidden' : 'visible';
+          if (ss.visibilityState !== nextVis) {
+            ss.visibilityState = nextVis;
+            fire(session, new XRSessionEvent('visibilitychange', { session }));
+            if (nextVis !== 'hidden') scheduleSessionFrame(session);
+          }
+        };
+        document.addEventListener('visibilitychange', onDocVis);
+      }
       // Attach any already-connected input sources
       if (dev) {
         for (const ctrl of dev.inputControllers) {
