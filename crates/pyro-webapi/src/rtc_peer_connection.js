@@ -1197,7 +1197,76 @@
       S.streams = uniqueStreams(streams);
       updateNegotiationNeeded(S.P);
     }
+    createEncodedStreams() {
+      const S = getSender(this, 'createEncodedStreams');
+      if (!S.P.config.encodedInsertableStreams) throw dom('encodedInsertableStreams not enabled.', 'InvalidStateError');
+      if (S.encStreams) throw dom('Encoded streams already created.', 'InvalidStateError');
+      const readable = new ReadableStream({
+        start(ctrl) { S.encReadableCtrl = ctrl; },
+      });
+      const writable = new WritableStream({
+        write(frame) {
+          const isV = S.kind === 'video';
+          const fi = encodedFrames.get(frame);
+          if (!fi || fi.kind !== S.kind) return PromiseC.reject(new TypeErrorC('Invalid encoded frame.'));
+          if (fi.written) return PromiseC.reject(dom('Frame already written.', 'OperationError'));
+          fi.written = true;
+          const copyBuf = fi.data.slice(0);
+          fi.data = new ArrayBuffer(0);
+          const Q = S.P.peer;
+          if (Q && !Q.closed) {
+            const pairs = matchRemoteReceivers(Q, S.t);
+            for (const { RT } of pairs) {
+              if (RT.receiver.encReadableCtrl) {
+                const meta = O.assign({}, fi.meta, { receiveTime: performance.now() });
+                const rf = isV ? new RTCEncodedVideoFrame(token, { type: fi.type, data: copyBuf.slice(0), meta })
+                  : new RTCEncodedAudioFrame(token, { data: copyBuf.slice(0), meta });
+                try { RT.receiver.encReadableCtrl.enqueue(rf); } catch (_) {}
+              }
+            }
+          }
+        },
+      });
+      S.encStreams = { readable, writable };
+      return S.encStreams;
+    }
   }
+  const encodedFrames = new WeakMap();
+  class RTCEncodedVideoFrame {
+    constructor(orig, opts = {}) {
+      if (orig === token) {
+        encodedFrames.set(this, { kind: 'video', type: opts.type || 'key', data: opts.data || new ArrayBuffer(0), meta: opts.meta || {}, written: false });
+        return;
+      }
+      const fi = encodedFrames.get(orig);
+      if (!fi || fi.kind !== 'video') throw new TypeErrorC("Failed to construct 'RTCEncodedVideoFrame': parameter 1 is not of type 'RTCEncodedVideoFrame'.");
+      const meta = O.assign({}, fi.meta, (opts && opts.metadata) || {});
+      encodedFrames.set(this, { kind: 'video', type: fi.type, data: fi.data.slice(0), meta, written: false });
+    }
+    get type() { const fi = encodedFrames.get(this); if (!fi) throw invocation('type', 'RTCEncodedVideoFrame'); return fi.type; }
+    get timestamp() { const fi = encodedFrames.get(this); if (!fi) throw invocation('timestamp', 'RTCEncodedVideoFrame'); return fi.meta.rtpTimestamp || 0; }
+    get data() { const fi = encodedFrames.get(this); if (!fi) throw invocation('data', 'RTCEncodedVideoFrame'); return fi.data; }
+    set data(v) { const fi = encodedFrames.get(this); if (!fi) throw invocation('data', 'RTCEncodedVideoFrame'); if (!(v instanceof ArrayBuffer)) throw new TypeErrorC('data must be an ArrayBuffer.'); fi.data = v; }
+    getMetadata() { const fi = encodedFrames.get(this); if (!fi) throw invocation('getMetadata', 'RTCEncodedVideoFrame'); return O.assign({}, fi.meta); }
+  }
+  idl(RTCEncodedVideoFrame, 'RTCEncodedVideoFrame');
+  class RTCEncodedAudioFrame {
+    constructor(orig, opts = {}) {
+      if (orig === token) {
+        encodedFrames.set(this, { kind: 'audio', data: opts.data || new ArrayBuffer(0), meta: opts.meta || {}, written: false });
+        return;
+      }
+      const fi = encodedFrames.get(orig);
+      if (!fi || fi.kind !== 'audio') throw new TypeErrorC("Failed to construct 'RTCEncodedAudioFrame': parameter 1 is not of type 'RTCEncodedAudioFrame'.");
+      const meta = O.assign({}, fi.meta, (opts && opts.metadata) || {});
+      encodedFrames.set(this, { kind: 'audio', data: fi.data.slice(0), meta, written: false });
+    }
+    get timestamp() { const fi = encodedFrames.get(this); if (!fi) throw invocation('timestamp', 'RTCEncodedAudioFrame'); return fi.meta.rtpTimestamp || 0; }
+    get data() { const fi = encodedFrames.get(this); if (!fi) throw invocation('data', 'RTCEncodedAudioFrame'); return fi.data; }
+    set data(v) { const fi = encodedFrames.get(this); if (!fi) throw invocation('data', 'RTCEncodedAudioFrame'); if (!(v instanceof ArrayBuffer)) throw new TypeErrorC('data must be an ArrayBuffer.'); fi.data = v; }
+    getMetadata() { const fi = encodedFrames.get(this); if (!fi) throw invocation('getMetadata', 'RTCEncodedAudioFrame'); return O.assign({}, fi.meta); }
+  }
+  idl(RTCEncodedAudioFrame, 'RTCEncodedAudioFrame');
   // The media module's own brand checks (instanceof can be fooled through Symbol.hasInstance).
   const isTrackObj = (v) => ms().isTrack(v);
   const isStreamObj = (v) => ms().isStream(v);
@@ -1264,6 +1333,15 @@
       pullFrame: kind === 'video' ? () => {
         const st = source.senderTrack;
         if (!st || st.readyState !== 'live') return null;
+        if (!st.enabled) {
+          const s = st.getSettings ? st.getSettings() : {};
+          const [tw, th] = scaledDims(s.width || 640, s.height || 480, source.senderEnc);
+          const c = new OffscreenCanvas(tw, th);
+          const ctx = c.getContext('2d');
+          ctx.fillStyle = '#000';
+          ctx.fillRect(0, 0, tw, th);
+          return createImageBitmap(c);
+        }
         const src = ms().trackSource(st);
         if (!src || !src.pullFrame) return null;
         const p = src.pullFrame(st.getSettings ? st.getSettings() : {});
@@ -1332,6 +1410,25 @@
     getSynchronizationSources() {
       const R = getReceiver(this, 'getSynchronizationSources');
       return R.syncSources ? R.syncSources.map((s) => O.assign({}, s)) : [];
+    }
+    createEncodedStreams() {
+      const R = getReceiver(this, 'createEncodedStreams');
+      if (!R.P.config.encodedInsertableStreams) throw dom('encodedInsertableStreams not enabled.', 'InvalidStateError');
+      if (R.encStreams) throw dom('Encoded streams already created.', 'InvalidStateError');
+      const readable = new ReadableStream({
+        start(ctrl) { R.encReadableCtrl = ctrl; },
+      });
+      const writable = new WritableStream({
+        write(frame) {
+          const fi = encodedFrames.get(frame);
+          if (!fi || fi.kind !== R.kind) return PromiseC.reject(new TypeErrorC('Invalid encoded frame.'));
+          if (fi.written) return PromiseC.reject(dom('Frame already written.', 'OperationError'));
+          fi.written = true;
+          fi.data = new ArrayBuffer(0);
+        },
+      });
+      R.encStreams = { readable, writable };
+      return R.encStreams;
     }
   }
   staticIdl(RTCRtpReceiver, ['getCapabilities']);
@@ -1741,8 +1838,9 @@
         if (c.closingPending && c.state === 'closing') finishDcClose(dcObj);
         return;
       }
+      const maxBatch = c.queue.length > 8 ? 32 : 1;
       const batch = [];
-      while (c.queue.length && batch.length < 32) {
+      while (c.queue.length && batch.length < maxBatch) {
         const item = c.queue[0];
         if (item.kind === 'blob' && !item.ready) {
           if (!item.reading) {
@@ -1769,24 +1867,28 @@
       if (!batch.length) return;
       const remoteObj = c.remote;
       const rc = remoteObj ? channels.get(remoteObj) : null;
-      for (const { item, low } of batch) {
+      for (const { low } of batch) {
         if (low && c.state === 'open') {
           fire(dcObj, new EventC('bufferedamountlow'));
         }
-        if (rc && rc.state === 'open') {
-          let payload;
-          if (item.kind === 'string') {
-            payload = item.text;
-          } else {
-            const ab = item.ab;
-            payload = rc.binaryType === 'blob' ? new Blob([ab]) : ab.slice(0);
-          }
-          rc.messagesReceived++;
-          rc.bytesReceived += item.size;
-          fire(remoteObj, new MessageEvent('message', { data: payload }));
-        }
       }
-      task(step);
+      task(() => {
+        for (const { item } of batch) {
+          if (rc && rc.state === 'open') {
+            let payload;
+            if (item.kind === 'string') {
+              payload = item.text;
+            } else {
+              const ab = item.ab;
+              payload = rc.binaryType === 'blob' ? new Blob([ab]) : ab.slice(0);
+            }
+            rc.messagesReceived++;
+            rc.bytesReceived += item.size;
+            fire(remoteObj, new MessageEvent('message', { data: payload }));
+          }
+        }
+        step();
+      });
     };
     task(step);
   };
@@ -1981,6 +2083,9 @@
     if (cfg.rtcpMuxPolicy !== undefined) out.rtcpMuxPolicy = toEnum(cfg.rtcpMuxPolicy, MUX_POLICIES, `${what}: Failed to read the 'rtcpMuxPolicy' property from 'RTCConfiguration'`);
     if (cfg.iceCandidatePoolSize !== undefined) out.iceCandidatePoolSize = toUnsigned(cfg.iceCandidatePoolSize, 8, `${what}: Failed to read the 'iceCandidatePoolSize' property from 'RTCConfiguration'`, true);
     if (cfg.alwaysNegotiateDataChannels !== undefined) out.alwaysNegotiateDataChannels = !!cfg.alwaysNegotiateDataChannels;
+    if (cfg.encodedInsertableStreams !== undefined || cfg.forceEncodedVideoInsertableStreams !== undefined || cfg.forceEncodedAudioInsertableStreams !== undefined) {
+      out.encodedInsertableStreams = !!(cfg.encodedInsertableStreams || cfg.forceEncodedVideoInsertableStreams || cfg.forceEncodedAudioInsertableStreams);
+    }
     if (cfg.certificates !== undefined) {
       out.certificates = toSeq(cfg.certificates, what).map((c) => {
         if (!isCertificate(c)) throw new TypeErrorC(`${what}: Failed to read the 'certificates' property from 'RTCConfiguration': Failed to convert value to 'RTCCertificate'.`);
@@ -2530,19 +2635,43 @@
             if (pair) {
               const RT = pair.RT;
               const ssrc = T.sender.ssrcs[i];
-              if (!RT.receiver.inStats) RT.receiver.inStats = { packets: 0, bytes: 0, frames: 0, keyFrames: 0, ssrc, audioEnergy: 0, samplesDuration: 0 };
+              if (!RT.receiver.inStats) RT.receiver.inStats = { packets: 0, bytes: 0, frames: 0, keyFrames: 0, ssrc, audioEnergy: 0, samplesDuration: 0, jbDelay: 0, jbEmitted: 0, seq: 0 };
               RT.receiver.inStats.packets += pkts;
               RT.receiver.inStats.bytes += bytes;
               RT.receiver.inStats.frames += frames;
+              const jbTarget = (RT.receiver.jitterBufferTarget !== null && RT.receiver.jitterBufferTarget !== undefined ? RT.receiver.jitterBufferTarget : 20) / 1000;
+              const emitted = T.kind === 'video' ? frames : 1920;
+              RT.receiver.inStats.jbEmitted = (RT.receiver.inStats.jbEmitted || 0) + emitted;
+              RT.receiver.inStats.jbDelay = (RT.receiver.inStats.jbDelay || 0) + emitted * jbTarget;
               if (T.kind === 'audio') {
                 RT.receiver.inStats.audioEnergy += 0.0005;
                 RT.receiver.inStats.samplesDuration += 0.04;
               }
               if (RT.receiver.inStats.keyFrames === 0 && T.kind === 'video') RT.receiver.inStats.keyFrames = 1;
               const clock = T.kind === 'video' ? 90000 : 48000;
-              const srcEntry = { timestamp: now, source: ssrc, rtpTimestamp: (MathC.floor(performance.now() * clock / 1000) >>> 0) };
+              const rtpTs = (MathC.floor(performance.now() * clock / 1000) >>> 0);
+              const srcEntry = { timestamp: now, source: ssrc, rtpTimestamp: rtpTs };
               if (T.kind === 'audio') srcEntry.audioLevel = 0.05;
               RT.receiver.syncSources = [srcEntry];
+              // Encoded transform / createEncodedStreams frame delivery
+              const pt = T.currentCodecs && T.currentCodecs.length ? T.currentCodecs[0].pt : (T.kind === 'video' ? 96 : 111);
+              const mime = T.currentCodecs && T.currentCodecs.length ? `${T.kind}/${T.currentCodecs[0].name}` : (T.kind === 'video' ? 'video/VP8' : 'audio/opus');
+              const isKey = st.frames <= 2;
+              const payload = new Uint8Array(64);
+              for (let k = 0; k < 64; k++) payload[k] = (k + st.packets) & 0xff;
+              const meta = T.kind === 'video'
+                ? { frameId: st.frames, dependencies: isKey ? [] : [MathC.max(0, st.frames - 1)], width: 640, height: 480, spatialIndex: 0, temporalIndex: 0, synchronizationSource: ssrc, payloadType: pt, contributingSources: [], rtpTimestamp: rtpTs, captureTime: performance.now(), mimeType: mime }
+                : { synchronizationSource: ssrc, payloadType: pt, contributingSources: [], sequenceNumber: (RT.receiver.inStats.seq = ((RT.receiver.inStats.seq || 0) + 1) & 0xffff), rtpTimestamp: rtpTs, captureTime: performance.now(), audioLevel: 0.05, mimeType: mime };
+              if (T.sender.encReadableCtrl) {
+                const sf = T.kind === 'video' ? new RTCEncodedVideoFrame(token, { type: isKey ? 'key' : 'delta', data: payload.buffer.slice(0), meta })
+                  : new RTCEncodedAudioFrame(token, { data: payload.buffer.slice(0), meta });
+                try { T.sender.encReadableCtrl.enqueue(sf); } catch (_) {}
+              } else if (RT.receiver.encReadableCtrl) {
+                const rMeta = O.assign({}, meta, { receiveTime: performance.now() });
+                const rf = T.kind === 'video' ? new RTCEncodedVideoFrame(token, { type: isKey ? 'key' : 'delta', data: payload.buffer.slice(0), meta: rMeta })
+                  : new RTCEncodedAudioFrame(token, { data: payload.buffer.slice(0), meta: rMeta });
+                try { RT.receiver.encReadableCtrl.enqueue(rf); } catch (_) {}
+              }
               const rtEntry = P.peer.transports.get(RT.mid) || P.peer.transports.values().next().value;
               if (rtEntry) { rtEntry.bytesReceived = (rtEntry.bytesReceived || 0) + bytes; rtEntry.packetsReceived = (rtEntry.packetsReceived || 0) + pkts; }
             }
@@ -3355,7 +3484,7 @@
               outObj.powerEfficientEncoder = false;
               outObj.encoderImplementation = 'libvpx';
             }
-            if (P.connected && (st.frames > 0 || tr.sender.track)) {
+            if (capturing && P.connected && (st.frames > 0 || tr.sender.track)) {
               const fc = MathC.max(1, st.frames);
               outObj.psnrMeasurements = fc;
               outObj.psnrSum = { y: 40.0 * fc, u: 42.0 * fc, v: 42.0 * fc };
@@ -3380,14 +3509,17 @@
         const st = tr.receiver.inStats;
         const inId = 'IT' + tr.mid;
         const remOutId = 'RO' + tr.mid;
+        const jbTarget = (tr.receiver.jitterBufferTarget !== null && tr.receiver.jitterBufferTarget !== undefined ? tr.receiver.jitterBufferTarget : 20) / 1000;
+        const jbEmitted = st.jbEmitted || MathC.max(1, st.packets);
+        const jbDelay = st.jbDelay || (jbEmitted * jbTarget);
         const inObj = {
           id: inId, timestamp: ts, type: 'inbound-rtp', ssrc: st.ssrc, kind: tr.kind, mediaType: tr.kind,
           mid: tr.mid, transportId: tid, trackIdentifier: tr.receiver.track.id, remoteId: remOutId,
           packetsReceived: st.packets, bytesReceived: st.bytes, packetsLost: 0, packetsDiscarded: 0,
           jitter: 0, nackCount: 0,
-          jitterBufferDelay: (tr.receiver.jitterBufferTarget || 20) / 1000,
-          jitterBufferEmittedCount: MathC.max(1, st.packets),
-          jitterBufferTargetDelay: (tr.receiver.jitterBufferTarget || 20) / 1000,
+          jitterBufferDelay: jbDelay,
+          jitterBufferEmittedCount: jbEmitted,
+          jitterBufferTargetDelay: jbDelay,
         };
         if (codecId) inObj.codecId = codecId;
         if (tr.kind === 'video') {
@@ -3687,9 +3819,12 @@
       }
       let T = null;
       if (selector) {
-        const hits = P.transceivers.filter((x) => x.sender.track === selector || x.receiver.track === selector);
-        if (!hits.length) return PromiseC.reject(dom('There is no sender or receiver for the track.', 'InvalidAccessError'));
-        T = hits[0];
+        let count = 0;
+        for (const x of P.transceivers) {
+          if (x.sender.track === selector) { count++; T = x; }
+          if (x.receiver.track === selector) { count++; T = x; }
+        }
+        if (count !== 1) return PromiseC.reject(dom(count === 0 ? 'There is no sender or receiver for the track.' : 'Multiple senders or receivers match the track.', 'InvalidAccessError'));
       }
       return queuedStats(() => gatherStats(P, T));
     }
@@ -3947,5 +4082,6 @@
     RTCPeerConnection, RTCSessionDescription, RTCIceCandidate, RTCRtpSender, RTCRtpReceiver, RTCRtpTransceiver, RTCDtlsTransport,
     RTCIceTransport, RTCSctpTransport, RTCDataChannel, RTCDataChannelEvent, RTCTrackEvent, RTCPeerConnectionIceEvent,
     RTCPeerConnectionIceErrorEvent, RTCError, RTCErrorEvent, RTCCertificate, RTCDTMFSender, RTCDTMFToneChangeEvent, MediaStreamEvent, RTCStatsReport,
+    RTCEncodedVideoFrame, RTCEncodedAudioFrame,
   };
 });
