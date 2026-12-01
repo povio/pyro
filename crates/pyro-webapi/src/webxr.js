@@ -735,7 +735,7 @@
           powerPreference: a.powerPreference || 'default',
           failIfMajorPerformanceCaveat: !!a.failIfMajorPerformanceCaveat,
           desynchronized: !!a.desynchronized,
-          xrCompatible: !!a.xrCompatible,
+          xrCompatible: !!a.xrCompatible && native.xrSpatialTrackingAllowed(),
         },
       });
     }
@@ -749,7 +749,13 @@
     isContextLost() { return glContexts.get(this).lost; }
     makeXRCompatible() {
       const st = glContexts.get(this);
+      if (!native.xrSpatialTrackingAllowed()) {
+        return PromiseC.reject(dom("XR spatial tracking is not allowed in this document.", 'SecurityError'));
+      }
       if (st.lost) return PromiseC.reject(dom('WebGL context is lost.', 'InvalidStateError'));
+      if (!xrSystemState.device || !xrSystemState.device.connected) {
+        return PromiseC.reject(dom('No XR device available.', 'InvalidStateError'));
+      }
       st.attrs.xrCompatible = true;
       return PromiseC.resolve();
     }
@@ -810,7 +816,11 @@
       return 0;
     }
     createFramebuffer() { return new WebGLFramebuffer(token); }
-    deleteFramebuffer() {}
+    deleteFramebuffer(fb) {
+      const st = glContexts.get(this);
+      if (fb && glFramebuffers.get(fb)?.opaque) { st.error = GL_CONSTS.INVALID_OPERATION; return; }
+      if (fb && st.boundFb === fb) st.boundFb = null;
+    }
     bindFramebuffer(target, fb) {
       const st = glContexts.get(this);
       st.boundFb = fb || null;
@@ -1276,7 +1286,15 @@
         }
       }
     }
-    getFramebufferAttachmentParameter() { return 0; }
+    getFramebufferAttachmentParameter(target, attachment, pname) {
+      const st = glContexts.get(this);
+      const fi = st.boundFb ? glFramebuffers.get(st.boundFb) : null;
+      if (fi?.opaque) {
+        if (!st.isV2) { st.error = GL_CONSTS.INVALID_OPERATION; return null; }
+        return 0;
+      }
+      return 0;
+    }
   }
   O.assign(WebGLRenderingContextBase.prototype, GL_CONSTS);
 
@@ -1386,8 +1404,11 @@
       return new XRViewport(token, vx, 0, vw, vh);
     }
     static getNativeFramebufferScaleFactor(session) {
-      if (!sessions.get(session)) throw new TypeErrorC("Failed to execute 'getNativeFramebufferScaleFactor': parameter 1 is not of type 'XRSession'.");
-      return sessions.get(session).ended ? 0.0 : 1.0;
+      const ss = sessions.get(session);
+      if (!ss) throw new TypeErrorC("Failed to execute 'getNativeFramebufferScaleFactor': parameter 1 is not of type 'XRSession'.");
+      if (ss.ended) return 0.0;
+      const scale = (ss.device && ss.device.defaultFramebufferScale_) || 0.5;
+      return 1.0 / scale;
     }
   }
   idl(XRWebGLLayer, 'XRWebGLLayer');
@@ -2047,13 +2068,14 @@
       const ss = sessions.get(f.session);
       const dev = ss.device;
       if (ss.visibilityState === 'hidden') return null;
-      if (dev && dev.viewerOrigin === null && sp.refType !== 'viewer') return null;
-      if (ss.mode !== 'inline' && (!dev || (dev.viewerOrigin === null && sp.refType !== 'viewer'))) return null;
+      const frameViewerOrigin = f.hasViewerOrigin ? f.viewerOrigin : (dev ? dev.viewerOrigin : null);
+      if (dev && frameViewerOrigin === null && sp.refType !== 'viewer') return null;
+      if (ss.mode !== 'inline' && (!dev || (frameViewerOrigin === null && sp.refType !== 'viewer'))) return null;
       let relViewer;
       if (sp.refType === 'viewer') {
         relViewer = matInvRigid(sp.offset || matIdentity());
       } else {
-        const viewerMat = (dev && dev.viewerOrigin) ? dev.viewerOrigin : matIdentity();
+        const viewerMat = frameViewerOrigin ? frameViewerOrigin : matIdentity();
         const refMat = resolveSpaceMatrix(f.session, referenceSpace);
         if (!refMat) return null;
         relViewer = matMul(matInvRigid(refMat), viewerMat);
@@ -2082,14 +2104,14 @@
         rawViews = baseViews.map((v) => {
           const pm = v.fieldOfView ? perspectiveFromFov(v.fieldOfView, near, far) : new Float32ArrayC(v.projectionMatrix);
           const off = v.viewOffset ? matFromFakeTransform(v.viewOffset) : matIdentity();
-          return { eye: v.eye || 'none', projectionMatrix: pm, viewOffset: off, isFirstPersonObserver: !!v.isFirstPersonObserver, depthData: v.depthData || null, resolution: v.cameraResolution || v.cameraImageResolution || v.resolution || null };
+          return { eye: v.eye || 'none', projectionMatrix: pm, viewOffset: off, isFirstPersonObserver: !!v.isFirstPersonObserver, depthData: v.depthData || null, cameraResolution: v.cameraImageInit || v.cameraResolution || v.cameraImageResolution || null };
         });
       }
       const views = [];
       for (let i = 0; i < rawViews.length; i++) {
         const rv = rawViews[i];
         const vMat = matMul(relViewer, rv.viewOffset);
-        const cam = (ss.enabledFeatures.has('camera-access') && ss.mode === 'immersive-ar' && rv.resolution) ? new XRCamera(token, rv.resolution.width || 640, rv.resolution.height || 480) : null;
+        const cam = (ss.enabledFeatures.has('camera-access') && ss.mode === 'immersive-ar' && rv.cameraResolution) ? new XRCamera(token, rv.cameraResolution.width || 640, rv.cameraResolution.height || 480) : null;
         const viewObj = new XRView(token, {
           session: f.session, eye: rv.eye, projectionMatrix: rv.projectionMatrix,
           transform: transformFromMat(vMat), recommendedViewportScale: null, requestedScale: null,
@@ -2308,6 +2330,8 @@
       const now = performance.now();
       const frame = new XRFrame(token, sessionObj, now, true);
       const f = xrFrames.get(frame);
+      f.hasViewerOrigin = true;
+      f.viewerOrigin = ss.device ? ss.device.viewerOrigin : null;
       f.active = true;
       ss.inAnimFrame = true;
       try {
@@ -2324,6 +2348,7 @@
           const vst = xrViews.get(v);
           if (vst) vst.frameActive = false;
         }
+        if (!ss.ended && ss.pendingRenderState) applyPendingRenderState(ss);
       }
       if (ss.rafCallbacks.size && !ss.ended) scheduleSessionFrame(sessionObj);
     }, 16);
@@ -2416,8 +2441,8 @@
         baseLayer: ss.renderState.baseLayer,
         layers: Array.from(ss.renderState.layers),
       };
-      if (d.depthNear !== undefined) base.depthNear = MathC.max(0.001, +d.depthNear);
-      if (d.depthFar !== undefined) base.depthFar = +d.depthFar;
+      if (d.depthNear !== undefined) base.depthNear = MathC.max(0.0, +d.depthNear);
+      if (d.depthFar !== undefined) base.depthFar = MathC.max(0.0, +d.depthFar);
       if (d.inlineVerticalFieldOfView !== undefined) base.inlineVerticalFieldOfView = MathC.max(0.01, MathC.min(MathC.PI - 0.01, +d.inlineVerticalFieldOfView));
       if (d.baseLayer !== undefined) { base.baseLayer = d.baseLayer; base.layers = []; }
       if (d.layers !== undefined) {
@@ -2515,6 +2540,10 @@
       if (ss.frameTimer) { clearTimeout(ss.frameTimer); ss.frameTimer = null; }
       ss.frameScheduled = false;
       ss.rafCallbacks.clear();
+      for (const src of ss.inputList) {
+        const ist = inputSourcesMap.get(src);
+        if (ist && ist.gamepad) ist.gamepad.connected = false;
+      }
       sessionsActive.delete(this);
       if (xrSystemState.activeImmersive === this) xrSystemState.activeImmersive = null;
       return new PromiseC((resolve) => {
@@ -2537,14 +2566,44 @@
   idl(XRSession, 'XRSession');
 
   // ---- FakeXRInputController & FakeXRDevice (WebXR Test API) ----------------------------------
+  const computeGamepadAxes = (ctrl) => {
+    const tp = ctrl.buttons.find((b) => b.buttonType === 'touchpad');
+    const ts = ctrl.buttons.find((b) => b.buttonType === 'thumbstick');
+    if (tp && ts) return [tp.xValue || 0, tp.yValue || 0, ts.xValue || 0, ts.yValue || 0];
+    if (tp) return [tp.xValue || 0, tp.yValue || 0];
+    if (ts) return [ts.xValue || 0, ts.yValue || 0];
+    return ctrl.axes.slice();
+  };
   const makeFakeGamepad = (ctrl) => {
     if (!ctrl.supportedButtons || !ctrl.supportedButtons.length) return null;
+    const primary = { pressed: !!ctrl.selecting, touched: !!ctrl.selecting, value: ctrl.selecting ? 1 : 0 };
     return {
       id: '', index: -1, connected: ctrl.connected, timestamp: performance.now(),
       mapping: 'xr-standard',
-      axes: ctrl.axes.slice(),
-      buttons: ctrl.buttons.map((b) => ({ pressed: !!b.pressed, touched: !!b.touched, value: +b.pressedValue || (b.pressed ? 1 : 0) })),
+      axes: computeGamepadAxes(ctrl),
+      buttons: [primary, ...ctrl.buttons.map((b) => ({ pressed: !!b.pressed, touched: !!b.touched, value: +b.pressedValue || (b.pressed ? 1 : 0) }))],
     };
+  };
+  const updateFakeGamepadInPlace = (gp, ctrl) => {
+    gp.connected = ctrl.connected;
+    gp.timestamp = performance.now();
+    if (gp.buttons.length > 0) {
+      gp.buttons[0].pressed = !!ctrl.selecting;
+      gp.buttons[0].touched = !!ctrl.selecting;
+      gp.buttons[0].value = ctrl.selecting ? 1 : 0;
+    }
+    for (let i = 0; i < ctrl.buttons.length; i++) {
+      const b = ctrl.buttons[i];
+      const gb = gp.buttons[i + 1];
+      if (gb) {
+        gb.pressed = !!b.pressed;
+        gb.touched = !!b.touched;
+        gb.value = +b.pressedValue || (b.pressed ? 1 : 0);
+      }
+    }
+    const ax = computeGamepadAxes(ctrl);
+    for (let i = 0; i < ax.length; i++) gp.axes[i] = ax[i];
+    gp.axes.length = ax.length;
   };
 
   class FakeXRInputController {
@@ -2557,8 +2616,15 @@
       this.emulatedPosition = !!init.emulatedPosition;
       this.profiles = O.freeze(Array.isArray(init.profiles) ? init.profiles.slice() : []);
       this.supportedButtons = Array.isArray(init.supportedButtons) ? init.supportedButtons.slice() : [];
-      this.buttons = this.supportedButtons.map((b) => ({ buttonType: b.buttonType, pressed: !!b.pressed, touched: !!b.touched, pressedValue: b.pressedValue || 0 }));
-      this.axes = [0, 0, 0, 0];
+      this.buttons = this.supportedButtons.map((b) => ({
+        buttonType: b.buttonType,
+        pressed: !!b.pressed,
+        touched: !!b.touched,
+        pressedValue: b.value !== undefined ? +b.value : (b.pressedValue || 0),
+        xValue: +b.xValue || 0,
+        yValue: +b.yValue || 0,
+      }));
+      this.axes = [];
       this.handJoints = null;
       this.connected = true;
       this.selecting = false;
@@ -2605,7 +2671,11 @@
         st.targetRayMode = this.targetRayMode;
         st.profiles = this.profiles.slice();
         st.gripSpace = this.gripOrigin ? (st.gripSpace || new XRSpace(token, { kind: 'input-grip', session: s, ctrl: this })) : null;
-        st.gamepad = makeFakeGamepad(this);
+        if (this.supportedButtons.length > 0 && st.gamepad) {
+          updateFakeGamepadInPlace(st.gamepad, this);
+        } else {
+          st.gamepad = makeFakeGamepad(this);
+        }
       }
     }
     _fireInputEvent(name) {
@@ -2636,6 +2706,8 @@
       if (!this.connected) return;
       this.connected = false;
       for (const [s, src] of Array.from(this.sourceBySession.entries())) {
+        const ist = inputSourcesMap.get(src);
+        if (ist && ist.gamepad) ist.gamepad.connected = false;
         const ss = sessions.get(s);
         if (!ss || ss.ended) continue;
         const idx = ss.inputList.indexOf(src);
@@ -2667,9 +2739,34 @@
       this.endSelection();
     }
     setSupportedButtons(btns) {
+      const hadGamepad = this.supportedButtons.length > 0;
       this.supportedButtons = Array.from(btns || []);
-      this.buttons = this.supportedButtons.map((b) => ({ buttonType: b.buttonType, pressed: !!b.pressed, touched: !!b.touched, pressedValue: b.pressedValue || 0 }));
-      this._syncSources();
+      this.buttons = this.supportedButtons.map((b) => ({
+        buttonType: b.buttonType,
+        pressed: !!b.pressed,
+        touched: !!b.touched,
+        pressedValue: b.value !== undefined ? +b.value : (b.pressedValue || 0),
+        xValue: +b.xValue || 0,
+        yValue: +b.yValue || 0,
+      }));
+      const hasGamepad = this.supportedButtons.length > 0;
+      if (hadGamepad !== hasGamepad) {
+        for (const [s, oldSrc] of Array.from(this.sourceBySession.entries())) {
+          const oldSt = inputSourcesMap.get(oldSrc);
+          if (oldSt && oldSt.gamepad) oldSt.gamepad.connected = false;
+          const ss = sessions.get(s);
+          if (!ss || ss.ended) continue;
+          const newSrc = this._makeSourceForSession(s);
+          const idx = ss.inputList.indexOf(oldSrc);
+          if (idx >= 0) ss.inputList[idx] = newSrc;
+          else ss.inputList.push(newSrc);
+          task(() => {
+            if (!ss.ended) fire(s, new XRInputSourcesChangeEvent('inputsourceschange', { session: s, added: [newSrc], removed: [oldSrc] }));
+          });
+        }
+      } else {
+        this._syncSources();
+      }
     }
     updateButtonState(btn) {
       const b = this.buttons.find((x) => x.buttonType === btn.buttonType);
@@ -2677,7 +2774,9 @@
         const wasPressed = b.pressed;
         b.pressed = !!btn.pressed;
         b.touched = !!btn.touched;
-        b.pressedValue = btn.pressedValue !== undefined ? +btn.pressedValue : (b.pressed ? 1 : 0);
+        b.pressedValue = btn.value !== undefined ? +btn.value : (btn.pressedValue !== undefined ? +btn.pressedValue : (b.pressed ? 1 : 0));
+        if (btn.xValue !== undefined) b.xValue = +btn.xValue;
+        if (btn.yValue !== undefined) b.yValue = +btn.yValue;
         if (btn.buttonType === 'grip') {
           if (!wasPressed && b.pressed) { this.squeezing = true; this._fireInputEvent('squeezestart'); }
           else if (wasPressed && !b.pressed) { this.squeezing = false; this._fireInputEvent('squeeze'); this._fireInputEvent('squeezeend'); }
@@ -2706,7 +2805,8 @@
       this.supportedFeatures = new SetC(Array.isArray(init.supportedFeatures) ? init.supportedFeatures : ['viewer', 'local']);
       this.views = Array.isArray(init.views) ? init.views.slice() : [];
       this.secondaryViews = Array.isArray(init.secondaryViews) ? init.secondaryViews.slice() : [];
-      this.viewerOrigin = init.viewerOrigin ? matFromFakeTransform(init.viewerOrigin) : (init.viewerOrigin === null ? null : matIdentity());
+      this.viewerOrigin = init.viewerOrigin ? matFromFakeTransform(init.viewerOrigin) : null;
+      this.defaultFramebufferScale_ = 0.5;
       this.emulatedPosition = false;
       this.floorOrigin = init.floorOrigin ? matFromFakeTransform(init.floorOrigin) : null;
       this.boundsGeometry = Array.isArray(init.boundsCoordinates)
@@ -2842,7 +2942,9 @@
     simulateDeviceConnection(init) {
       const dev = new FakeXRDevice(init || {});
       xrSystemState.device = dev;
-      task(() => fire(xrSingleton, new EventC('devicechange')));
+      if (native.xrSpatialTrackingAllowed()) {
+        task(() => fire(xrSingleton, new EventC('devicechange')));
+      }
       return PromiseC.resolve(dev);
     },
     disconnectAllDevices() {
@@ -2900,8 +3002,11 @@
           return PromiseC.reject(dom(`Required feature '${String(raw)}' is not supported.`, 'NotSupportedError'));
         }
       }
+      if (!native.xrSpatialTrackingAllowed() && (m !== 'inline' || req.some((f) => f !== 'viewer'))) {
+        return PromiseC.reject(dom("XR spatial tracking is not allowed in this document.", 'NotSupportedError'));
+      }
       const activated = native.hasActivation() || simulatedActivation;
-      const needsActivation = m !== 'inline' || req.some((f) => f !== 'viewer');
+      const needsActivation = m !== 'inline' || req.some((f) => f !== 'viewer') || opt.some((f) => f !== 'viewer');
       if (needsActivation && !activated) {
         return PromiseC.reject(dom("Failed to execute 'requestSession' on 'XRSystem': The requested session requires user activation.", 'SecurityError'));
       }
