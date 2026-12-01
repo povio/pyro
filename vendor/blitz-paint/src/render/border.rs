@@ -1289,7 +1289,7 @@ impl ElementCx<'_, '_> {
         }
         let position = self.context.dom.physical_unrounded_geometry(self.node.id).0;
         let (ax, ay) = (position.x as f64, position.y as f64);
-        let table_width = self.frame.border_box.width() / self.scale;
+        let table_width = self.node.final_layout().size.width as f64;
         // A rule is snapped to whole pixels of the page, as Chromium paints it: it starts at its centered
         // position, rounded, and is its width wide. `snap_x` and `snap_y` take where a rule `w` wide
         // starts on the grid's x and y axes and give where it starts once its physical start is

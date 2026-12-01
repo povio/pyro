@@ -3223,7 +3223,7 @@ impl BaseDocument {
     /// top, whole)`: `whole` for a cell the columns do not look into (see `collect_breaks`), as one
     /// in a row or row group that avoids breaks inside is. (A table's row groups and rows are no
     /// boxes: its layout children are its cells, `layout::table`.)
-    fn table_cell_cuts(&self, id: crate::NodeId, top: f32) -> Vec<(crate::NodeId, f32, bool, bool)> {
+    fn table_cell_cuts(&self, id: crate::NodeId, top: f32, container_vertical: bool) -> Vec<(crate::NodeId, f32, bool, bool)> {
         let mut out = Vec::new();
         let children = self.nodes[id].layout_children.borrow();
         let Some(children) = children.as_deref() else { return out };
@@ -3241,7 +3241,7 @@ impl BaseDocument {
             let whole = in_avoiding_part
                 || avoids_column_break_inside(&style)
                 || is_multicol_style(&style)
-                || style.writing_mode.is_vertical()
+                || style.writing_mode.is_vertical() != container_vertical
                 || child.element_data().is_none()
                 || held_whole(child, &style);
             out.push((child_id, top + child.unrounded_layout().location.y, whole, !whole && self.holds_monolithic_box(child_id)));
@@ -4609,7 +4609,15 @@ impl BaseDocument {
             .used_containment()
             .contains(style::values::specified::box_::Contain::LAYOUT);
 
-        let mut parts = if style.writing_mode.is_vertical() { Vec::new() } else { self.table_cell_cuts(child_id, child_top) };
+        let container_vertical = found
+            .container
+            .and_then(|c| self.nodes[c].primary_styles())
+            .is_some_and(|s| s.writing_mode.is_vertical());
+        let mut parts = if style.writing_mode.is_vertical() != container_vertical {
+            Vec::new()
+        } else {
+            self.table_cell_cuts(child_id, child_top, container_vertical)
+        };
         let band_of = |top: f32| bands.iter().position(|b| top >= b.0 - EPSILON && top < b.1 - EPSILON);
         let mut band_cells = vec![0usize; bands.len()];
         for &(_, cell_top, _, _) in &parts {

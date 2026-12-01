@@ -1280,7 +1280,7 @@ impl ElementCx<'_, '_> {
         // the right in `vertical-rl` (WPT css-tables `paint/col-paint-vrl-rtl`).
         let vertical = self.node.primary_styles().and_then(|style| {
             let wm = style.writing_mode;
-            wm.is_vertical().then(|| (!wm.is_vertical_lr(), self.frame.border_box.width() / self.scale))
+            wm.is_vertical().then(|| (!wm.is_vertical_lr(), self.node.final_layout().size.width as f64))
         });
         (!columns.is_empty() && !rows.is_empty()).then_some(TablePartRects { columns, rows, vertical })
     }
