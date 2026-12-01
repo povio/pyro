@@ -373,6 +373,16 @@ impl Dom {
         if self.events.map.is_empty() && self.events.pin_on_connect.is_empty() {
             return;
         }
+        // Fast path for a single leaf node (the common `createElement` + `appendChild` case):
+        // avoid `is_in_active_document` and cloning `connected_hook` unless this node actually
+        // has a listener or pin.
+        if self.n(root).first_child == NIL
+            && self.n(root).element().is_none_or(|e| e.shadow_root == NIL)
+            && !self.events.map.contains_key(&TargetKey::Node(root))
+            && !self.events.pin_on_connect.contains(&root)
+        {
+            return;
+        }
         // Only a node of an active document is kept at once: the safe point keeps no other
         // (`reconcile_pins`), and so would release no pin made here (a node connected in a
         // `createHTMLDocument` or DOMParser document).
