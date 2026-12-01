@@ -971,6 +971,7 @@ impl Browser {
             part: None,
             accept_signature: None,
             ch_width,
+            integrity: None,
         };
         let key = Shape::of(self, &request);
         let cancel = self.dispatch_image(page, &resource_loader, request, Box::new(move |browser, result| finish(browser, result, key)), false);
@@ -1621,6 +1622,7 @@ impl Browser {
             part: None,
             accept_signature: None,
             ch_width: None,
+            integrity: None,
         };
         if let Some(cancel) = self.fetch_document_resource(page, &resource_loader, request, Box::new(|_, _| {})) {
             cancel.disarm();
@@ -1748,6 +1750,7 @@ impl Browser {
             part: None,
             accept_signature: None,
             ch_width: None,
+            integrity: None,
         };
         *key.borrow_mut() = Some(crate::layout_key_of(&frame, &request, None));
         let cancel = self.fetch_document_resource(page, &resource_loader, request, Box::new(finish));

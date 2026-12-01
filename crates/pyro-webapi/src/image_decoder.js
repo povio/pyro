@@ -236,7 +236,8 @@
       // Read the member even though the installed codecs have one track.
       void d.preferAnimation;
       const transfers = native.chunkTransferList(d.transfer);
-      const type = checkedType(d.type);
+      if (d.type === undefined) throw new TypeError("Failed to construct 'ImageDecoder': Failed to read the 'type' property from 'ImageDecoderInit': Required member is undefined.");
+      const type = `${d.type}`;
       if ((width === undefined) !== (height === undefined)) throw new TypeError('Specify both desired dimensions.');
       const input = stream ? null : native.fixedByteView(data);
       if (stream) {

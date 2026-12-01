@@ -33450,7 +33450,7 @@ diff --git a/packages/blitz-dom/src/layout/multicol.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/multicol.rs
-@@ -0,0 +1,5466 @@
+@@ -0,0 +1,5490 @@
 +//! pyro: CSS Multi-column Layout (<https://drafts.csswg.org/css-multicol/>).
 +//!
 +//! A multi-column container lays its content out once, in a strip one column wide (its flow
@@ -37800,6 +37800,30 @@ new file mode 100644
 +                    avoid_after,
 +                    leaf,
 +                });
++            }
++        }
++
++        // Record row gaps from the grid's own row track positions so sparse grids and
++        // grids containing empty/sparse row-subgrids still suppress row gaps at breaks
++        // (CSS Grid 1 / CSSWG #11520).
++        if let Some(el) = self.nodes[grid_id].element_data()
++            && let taffy::DetailedLayoutInfo::Grid(info) = &el.detailed_layout_info
++        {
++            let mut prev_end: Option<f32> = None;
++            for (i, pos) in info.rows.positions.iter().enumerate() {
++                if info.rows.collapsed_tracks.iter().any(|r| r.contains(&i)) {
++                    continue;
++                }
++                if let Some(pe) = prev_end {
++                    let gap_start = top + pe;
++                    let gap_end = top + pos.start;
++                    if gap_end > gap_start + EPSILON
++                        && !items.iter().any(|it| it.top < gap_end - EPSILON && it.bottom > gap_start + EPSILON)
++                    {
++                        found.gaps.push((gap_start, gap_end));
++                    }
++                }
++                prev_end = Some(pos.end);
 +            }
 +        }
 +
@@ -79337,7 +79361,7 @@ diff --git a/packages/blitz-dom/src/view_transition.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/view_transition.rs
-@@ -0,0 +1,616 @@
+@@ -0,0 +1,618 @@
 +use crate::{BaseDocument, ElementData, NodeData, NodeId};
 +use markup5ever::{QualName, local_name, ns};
 +use style::context::CascadeInputs;
@@ -79613,19 +79637,21 @@ new file mode 100644
 +        let scale = self.viewport().scale_f64();
 +        let mut descriptors = vec![(ViewTransition, 0, String::new(), String::from("::view-transition"))];
 +        let mut generated = Vec::new();
++        let origin_scope = self.nodes.get(origin).and_then(|n| style::dom::TElement::containing_shadow(&n).map(|s| s.id));
 +        for part in participants {
 +            let classes = part
 +                .target
 +                .and_then(|id| self.nodes.get(id))
 +                .and_then(|node| {
-+                    node.primary_styles().map(|style| {
-+                        style
-+                            .get_view_transition_class()
-+                            .value
-+                            .iter()
-+                            .take(33)
-+                            .map(|item| item.0.clone())
-+                            .collect::<Vec<_>>()
++                    node.primary_styles().and_then(|style| {
++                        let vtc = style.get_view_transition_class();
++                        (vtc.scope.get_shadow_root_for_scoped(node).map(|sr| sr.id) == origin_scope).then(|| {
++                            vtc.value
++                                .iter()
++                                .take(33)
++                                .map(|item| item.0.clone())
++                                .collect::<Vec<_>>()
++                        })
 +                    })
 +                })
 +                .or_else(|| {

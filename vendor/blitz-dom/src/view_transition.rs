@@ -273,19 +273,21 @@ impl BaseDocument {
         let scale = self.viewport().scale_f64();
         let mut descriptors = vec![(ViewTransition, 0, String::new(), String::from("::view-transition"))];
         let mut generated = Vec::new();
+        let origin_scope = self.nodes.get(origin).and_then(|n| style::dom::TElement::containing_shadow(&n).map(|s| s.id));
         for part in participants {
             let classes = part
                 .target
                 .and_then(|id| self.nodes.get(id))
                 .and_then(|node| {
-                    node.primary_styles().map(|style| {
-                        style
-                            .get_view_transition_class()
-                            .value
-                            .iter()
-                            .take(33)
-                            .map(|item| item.0.clone())
-                            .collect::<Vec<_>>()
+                    node.primary_styles().and_then(|style| {
+                        let vtc = style.get_view_transition_class();
+                        (vtc.scope.get_shadow_root_for_scoped(node).map(|sr| sr.id) == origin_scope).then(|| {
+                            vtc.value
+                                .iter()
+                                .take(33)
+                                .map(|item| item.0.clone())
+                                .collect::<Vec<_>>()
+                        })
                     })
                 })
                 .or_else(|| {

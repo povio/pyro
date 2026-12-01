@@ -2060,6 +2060,7 @@ fn orb_begin(seen: &crate::orb::MediaSeen, req: &Request, head: &ResponseHead) -
                 Media::Initial
             }
         }
+        Destination::Fetch => Media::Fetch,
         _ => Media::No,
     };
     let (status, nosniff) = (head.status.as_u16(), is_nosniff(&head.headers));

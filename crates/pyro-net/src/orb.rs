@@ -60,6 +60,10 @@ pub const BLOCKED: &str = "net::ERR_BLOCKED_BY_ORB";
 pub enum Media {
     /// Not a media element's request.
     No,
+    /// A `fetch()` request (empty destination): may be relayed by a service worker to a media
+    /// element or stored in Cache Storage, so audio/video sniffing is allowed on 200/206 while
+    /// non-media responses still go through the ordinary checks.
+    Fetch,
     /// A media element's first request: the response must sniff as audio or video.
     Initial,
     /// A media element's later range request (the element already holds a response that
@@ -223,13 +227,13 @@ impl Gate {
             return Decision::Allow;
         }
         if sniffs_as_audio_video(bytes) {
-            return if self.media == Media::Initial && (self.status == 200 || self.status == 206) {
-                Decision::AllowMedia
+            return if (self.media == Media::Initial || self.media == Media::Fetch) && (self.status == 200 || self.status == 206) {
+                if self.media == Media::Initial { Decision::AllowMedia } else { Decision::Allow }
             } else {
                 Decision::Block
             };
         }
-        if self.media != Media::No {
+        if matches!(self.media, Media::Initial | Media::Subsequent) {
             return Decision::Block;
         }
         if sniffs_as_image(bytes) {

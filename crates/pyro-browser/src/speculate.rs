@@ -243,7 +243,9 @@ impl Requester {
             initiator: Some(initiator),
             module,
             part: None,
-            accept_signature: None, ch_width: None,
+            accept_signature: None,
+            ch_width: None,
+            integrity: None,
         }
     }
 }
