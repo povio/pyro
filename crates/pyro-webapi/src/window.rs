@@ -304,18 +304,9 @@ where
         crate::navigator_extras::member(s, w.page(), "crashReport")
     });
     def.global_getter("viewport", |s, w| crate::navigator_extras::member(s, w.page(), "viewport"));
-    for name in ["showOpenFilePicker", "showSaveFilePicker", "showDirectoryPicker"] {
-        def.promise_method(name, 0, |s, w, _a| {
-            let page = w.page();
-            if crate::storage::tuple_origin(s, page).is_none() {
-                return Err(JsError::dom("SecurityError", "File picker is unavailable in an opaque origin."));
-            }
-            if !page.has_transient_activation() {
-                return Err(JsError::dom("SecurityError", "Must be handling a user gesture to show a file picker."));
-            }
-            Err(JsError::dom("AbortError", "The user aborted a request."))
-        });
-    }
+    def.promise_method("showOpenFilePicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), true));
+    def.promise_method("showSaveFilePicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), true));
+    def.promise_method("showDirectoryPicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), false));
     // Geolocation interfaces: data properties once read. GeolocationPosition and GeolocationCoordinates are
     // [SecureContext]; the other two are exposed everywhere.
     macro_rules! geolocation_global {
@@ -1762,4 +1753,113 @@ pub(crate) fn resolved_undefined<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
     let promise = s.global().get_atom("Promise")?.as_object().ok_or_else(|| JsError::Type("Promise is not available".into()))?;
     let resolve = promise.get_atom("resolve")?.as_object().ok_or_else(|| JsError::Type("Promise.resolve is not available".into()))?;
     resolve.call(Some(promise), &[s.undefined()])
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn validate_picker_mime(mime: &str) -> JsResult<()> {
+    let mut parts = mime.split('/');
+    let (Some(ty), Some(sub), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(JsError::Type(format!("Invalid MIME type '{mime}'.").into()));
+    };
+    if ty.is_empty() || sub.is_empty() || !ty.bytes().all(is_http_token_byte) || !sub.bytes().all(is_http_token_byte) {
+        return Err(JsError::Type(format!("Invalid MIME type '{mime}'.").into()));
+    }
+    Ok(())
+}
+
+fn validate_picker_extension(ext: &str) -> JsResult<()> {
+    if !ext.starts_with('.') || ext.len() > 16 || ext.ends_with('.') {
+        return Err(JsError::Type(format!("Invalid file extension '{ext}'.").into()));
+    }
+    let rest = &ext.as_bytes()[1..];
+    if rest.is_empty() || !rest.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'_' | b'-')) {
+        return Err(JsError::Type(format!("Invalid file extension '{ext}'.").into()));
+    }
+    Ok(())
+}
+
+fn validate_file_picker_options<'s>(s: &Scope<'s>, opts: Value<'s>, has_types: bool) -> JsResult<()> {
+    if opts.is_nullish() {
+        return Ok(());
+    }
+    let Some(obj) = opts.as_object() else {
+        return Err(JsError::Type("File picker options must be an object.".into()));
+    };
+    let start_in = obj.get_atom("startIn")?;
+    if !start_in.is_undefined() {
+        if start_in.is_null() {
+            return Err(JsError::Type("Invalid startIn value: null.".into()));
+        }
+        if start_in.as_object().is_none() {
+            let dir = crate::util::dom_string(start_in)?;
+            if !matches!(dir.as_str(), "desktop" | "documents" | "downloads" | "music" | "pictures" | "videos") {
+                return Err(JsError::Type(format!("Invalid well-known directory '{dir}'.").into()));
+            }
+        }
+    }
+    let id = obj.get_atom("id")?;
+    if !id.is_undefined() {
+        let id = crate::util::dom_string(id)?;
+        if id.len() > 32 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return Err(JsError::Type("Invalid starting directory id.".into()));
+        }
+    }
+    if has_types {
+        let exclude = obj.get_atom("excludeAcceptAllOption")?.to_bool();
+        let types = obj.get_atom("types")?;
+        if types.is_undefined() {
+            if exclude {
+                return Err(JsError::Type("File picker requires at least one accepted type.".into()));
+            }
+            return Ok(());
+        }
+        let seq = s.sequence(types, "types")?;
+        let len = seq.get_atom("length")?.to_number()? as u32;
+        if exclude && len == 0 {
+            return Err(JsError::Type("File picker requires at least one accepted type.".into()));
+        }
+        let object_ctor = s.global().get_atom("Object")?.as_object().ok_or_else(|| JsError::Type("Object unavailable".into()))?;
+        let keys_fn = object_ctor.get_atom("keys")?.as_object().ok_or_else(|| JsError::Type("Object.keys unavailable".into()))?;
+        for i in 0..len {
+            let entry = seq.get_index(i)?.as_object().ok_or_else(|| JsError::Type("FilePickerAcceptType must be an object.".into()))?;
+            let accept = entry.get_atom("accept")?;
+            if accept.is_undefined() {
+                continue;
+            }
+            let accept_obj = accept.as_object().ok_or_else(|| JsError::Type("accept must be an object.".into()))?;
+            let keys = keys_fn.call(None, &[accept])?.as_object().ok_or_else(|| JsError::Type("Object.keys failed".into()))?;
+            let klen = keys.get_atom("length")?.to_number()? as u32;
+            for k in 0..klen {
+                let mime = crate::util::dom_string(keys.get_index(k)?)?;
+                validate_picker_mime(&mime)?;
+                let exts = accept_obj.get(&mime)?;
+                if exts.as_object().is_some() {
+                    let eseq = s.sequence(exts, "accept")?;
+                    let elen = eseq.get_atom("length")?.to_number()? as u32;
+                    for j in 0..elen {
+                        let ext = crate::util::dom_string(eseq.get_index(j)?)?;
+                        validate_picker_extension(&ext)?;
+                    }
+                } else {
+                    let ext = crate::util::dom_string(exts)?;
+                    validate_picker_extension(&ext)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn show_file_picker<'s>(s: &Scope<'s>, page: &Rc<PageDom>, opts: Value<'s>, has_types: bool) -> JsResult<Value<'s>> {
+    validate_file_picker_options(s, opts, has_types)?;
+    if crate::storage::tuple_origin(s, page).is_none() {
+        return Err(JsError::dom("SecurityError", "File picker is unavailable in an opaque origin."));
+    }
+    if !page.has_transient_activation() {
+        return Err(JsError::dom("SecurityError", "Must be handling a user gesture to show a file picker."));
+    }
+    Err(JsError::dom("AbortError", "The user aborted a request."))
 }
