@@ -4768,24 +4768,21 @@ fn dispatch_mouse_inner(
                     }
                     None => {
                         page.pointer_modality.set(false);
-                        let focused = page.dom.borrow().focused(page.document()).ok().flatten();
-                        if let Some(f) = focused {
-                            blur_element(page, f);
-                        }
-                        // HTML "sequential focus navigation starting point": a press on content
-                        // that cannot take focus moves it there, so Tab goes on from the clicked
-                        // node (after the blur, whose own starting point it replaces).
-                        page.sequential_start.set(Some(target));
-                        // The press still makes this document's frame the focused one (Chrome's
-                        // `FocusController::SetFocusedFrame` on mouse down): an iframe's owner becomes
-                        // the parent's activeElement and keys go to the frame (WPT css-overscroll-behavior
-                        // `overscroll-behavior-keyboard-scroll-child-frame`).
-                        // (Without scrolling the owner into view: a press reveals nothing.)
+                        // The press makes this document's frame the focused one (Chrome's
+                        // `FocusController::SetFocusedFrame` on mouse down): blur descendant
+                        // frames deepest-first via `request_focus` before clearing this
+                        // document's own `activeElement` in `focus_window_with_transition`
+                        // (so `focusout` in a nested iframe still sees the outer iframe as
+                        // `activeElement`: WPT focus/activeelement-after-nested-loses-focus).
                         if !page.is_disposed() {
                             if let Some(token) = request_focus(page, FocusTarget::Window, true) {
                                 focus_window_with_transition(page, &token);
                             }
                         }
+                        // HTML "sequential focus navigation starting point": a press on content
+                        // that cannot take focus moves it there, so Tab goes on from the clicked
+                        // node (after the blur, whose own starting point it replaces).
+                        page.sequential_start.set(Some(target));
                     }
                 }
             }
