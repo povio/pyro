@@ -145,6 +145,27 @@ impl ElementCx<'_, '_> {
                 .context
                 .column_range
                 .replace(unclipped.then_some((self.node.id, fragment.start, fragment.end, transform, range)));
+            if vertical.is_none() && !fragment.spanner && fragment.start.is_finite() {
+                let lead = (fragment.start + fragment.offset.y - fragment.top) as f64;
+                if lead > 0.5 / scale {
+                    let head = Rect::new(-UNBOUNDED, (start - lead) * scale, UNBOUNDED, start * scale);
+                    let shown = (screen * transform).transform_rect_bbox(head);
+                    if clip_rect.overlaps(shown) {
+                        let pushed = self.context.layer_manager.maybe_push_layer(
+                            scene,
+                            true,
+                            BlendMode::default(),
+                            1.0,
+                            transform,
+                            &head,
+                            None,
+                            None,
+                        );
+                        self.draw_broken_boxes_lead(scene, transform, self.node.id, Vec2::ZERO, fragment.start, lead as f32, 0);
+                        self.context.layer_manager.maybe_pop_layer(scene, pushed);
+                    }
+                }
+            }
             self.draw_children(scene, transform, if single || unclipped { clip_rect } else { column_clip });
             self.context.column_range.set(outer_range);
             if let Some((spanner, rest_range)) = last_row_rest {
@@ -216,6 +237,14 @@ impl ElementCx<'_, '_> {
             return;
         }
         let tree = self.context.dom.as_ref().tree();
+        let parent_is_item_container = tree[parent].primary_styles().is_some_and(|style| {
+            matches!(
+                style.clone_display().inside(),
+                style::values::specified::box_::DisplayInside::Flex
+                    | style::values::specified::box_::DisplayInside::Grid
+                    | style::values::specified::box_::DisplayInside::Table
+            )
+        });
         let children = tree[parent].layout_children.borrow();
         for &id in children.iter().flatten() {
             let node = &tree[id];
@@ -226,8 +255,15 @@ impl ElementCx<'_, '_> {
             let display = style.clone_display();
             let block = matches!(
                 display.inside(),
-                style::values::specified::box_::DisplayInside::Flow | style::values::specified::box_::DisplayInside::FlowRoot
-            ) && display.outside() == style::values::specified::box_::DisplayOutside::Block;
+                style::values::specified::box_::DisplayInside::Flow
+                    | style::values::specified::box_::DisplayInside::FlowRoot
+                    | style::values::specified::box_::DisplayInside::Flex
+                    | style::values::specified::box_::DisplayInside::Grid
+                    | style::values::specified::box_::DisplayInside::Table
+                    | style::values::specified::box_::DisplayInside::TableCell
+            ) && (display.outside() == style::values::specified::box_::DisplayOutside::Block
+                || display.inside() == style::values::specified::box_::DisplayInside::TableCell
+                || parent_is_item_container);
             let visible = |o: style::values::computed::Overflow| {
                 matches!(o, style::values::computed::Overflow::Visible | style::values::computed::Overflow::Clip)
             };
@@ -245,8 +281,7 @@ impl ElementCx<'_, '_> {
             // pyro: a box of `box-decoration-break: clone` that holds its content ends its fragment
             // with its own block-end border and padding, drawn by `draw_clone_fragment` (for the
             // container's own children) over that room: a background drawn here would cover them.
-            let cloned = depth == 0
-                && style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone
+            let cloned = style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone
                 && style.get_position().box_sizing != style::computed_values::box_sizing::T::BorderBox
                 && layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01
                 && layout.border.bottom + layout.padding.bottom > 0.0;
@@ -259,6 +294,78 @@ impl ElementCx<'_, '_> {
                 cx.draw_border(scene);
             }
             self.draw_broken_boxes(scene, transform, id, at_box, at, free, depth + 1);
+        }
+    }
+
+    /// pyro: paints non-cloned ancestor boxes that straddle `at` over the `lead` strip at the top
+    /// of a column shifted down by a nested `box-decoration-break: clone` box.
+    #[allow(clippy::too_many_arguments)]
+    fn draw_broken_boxes_lead(
+        &self,
+        scene: &mut impl PaintScene,
+        transform: Affine,
+        parent: blitz_dom::NodeId,
+        origin: Vec2,
+        at: f32,
+        lead: f32,
+        depth: usize,
+    ) {
+        if depth > 64 {
+            return;
+        }
+        let tree = self.context.dom.as_ref().tree();
+        let parent_is_item_container = tree[parent].primary_styles().is_some_and(|style| {
+            matches!(
+                style.clone_display().inside(),
+                style::values::specified::box_::DisplayInside::Flex
+                    | style::values::specified::box_::DisplayInside::Grid
+                    | style::values::specified::box_::DisplayInside::Table
+            )
+        });
+        let children = tree[parent].layout_children.borrow();
+        for &id in children.iter().flatten() {
+            let node = &tree[id];
+            let Some(style) = node.primary_styles() else { continue };
+            if node.is_out_of_flow() || node.element_data().is_none() {
+                continue;
+            }
+            let display = style.clone_display();
+            let block = matches!(
+                display.inside(),
+                style::values::specified::box_::DisplayInside::Flow
+                    | style::values::specified::box_::DisplayInside::FlowRoot
+                    | style::values::specified::box_::DisplayInside::Flex
+                    | style::values::specified::box_::DisplayInside::Grid
+                    | style::values::specified::box_::DisplayInside::Table
+                    | style::values::specified::box_::DisplayInside::TableCell
+            ) && (display.outside() == style::values::specified::box_::DisplayOutside::Block
+                || display.inside() == style::values::specified::box_::DisplayInside::TableCell
+                || parent_is_item_container);
+            let visible = |o: style::values::computed::Overflow| {
+                matches!(o, style::values::computed::Overflow::Visible | style::values::computed::Overflow::Clip)
+            };
+            let b = style.get_box();
+            if !block || !visible(b.overflow_x) || !visible(b.overflow_y) || node.column_fragments().is_some() {
+                continue;
+            }
+            let layout = *node.final_layout();
+            let top = origin.y as f32 + layout.location.y;
+            let bottom = top + layout.size.height;
+            if !(top < at - 0.01 && bottom > at + 0.01) {
+                continue;
+            }
+            let at_box = origin + Vec2::new(layout.location.x as f64, layout.location.y as f64);
+            let cloned = style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone;
+            if !cloned {
+                let mut taller = layout;
+                taller.size.height += lead;
+                let shifted = Vec2::new(at_box.x, at_box.y - lead as f64);
+                let box_transform = transform.pre_translate(shifted * self.scale);
+                let cx = self.context.element_cx(node, taller, box_transform, None);
+                cx.draw_background(scene);
+                cx.draw_border(scene);
+            }
+            self.draw_broken_boxes_lead(scene, transform, id, at_box, at, lead, depth + 1);
         }
     }
 
