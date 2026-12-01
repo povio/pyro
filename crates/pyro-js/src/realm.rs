@@ -685,13 +685,33 @@ impl RealmInner {
 
     pub(crate) fn prune_identity(&self, key: IdentityKey) {
         let mut map = self.identity.borrow_mut();
-        if let Some(weak) = map.get(&key).copied() {
+        Self::prune_identity_in(&mut map, self.engine.group(), key);
+    }
+
+    /// Prunes a batch of dead identity keys under a single `identity` borrow
+    /// and a single hash lookup per key (`Entry::Occupied`).
+    pub(crate) fn prune_identities(&self, keys: &[IdentityKey]) {
+        let mut map = self.identity.borrow_mut();
+        let group = self.engine.group();
+        for &key in keys {
+            Self::prune_identity_in(&mut map, group, key);
+        }
+    }
+
+    #[inline]
+    fn prune_identity_in(
+        map: &mut rustc_hash::FxHashMap<IdentityKey, sys::JSWeakRef>,
+        group: sys::JSContextGroupRef,
+        key: IdentityKey,
+    ) {
+        if let std::collections::hash_map::Entry::Occupied(entry) = map.entry(key) {
+            let weak = *entry.get();
             let (_, release, get) = sys::spi::get().weak().expect("weak caps checked");
             // SAFETY: weak handles are owned by this map.
             unsafe {
                 if get(weak).is_null() {
-                    release(self.engine.group(), weak);
-                    map.remove(&key);
+                    release(group, weak);
+                    entry.remove();
                 }
             }
         }
@@ -2269,6 +2289,12 @@ impl<'s> Scope<'s> {
                 return Ok(o);
             }
         }
+        self.wrap_fresh::<C>(data, key)
+    }
+
+    /// Creates a wrapper for a freshly created host object whose `key` is known
+    /// not to exist in this realm's identity map yet (skips `lookup_identity`).
+    pub fn wrap_fresh<C: JsClass>(&self, data: C::Data, key: Option<IdentityKey>) -> JsResult<Object<'s>> {
         let cached = self.realm.last_wrap.get();
         if cached.0 == TypeId::of::<C>() {
             let wp = if !cached.3.is_null() && cached.3 != NO_SHAPE {

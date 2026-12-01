@@ -2142,7 +2142,7 @@ impl<'a> PreparedPattern<'a> {
         }
     }
 
-    /// Zero-allocation streaming check against `dom.text_content(root)` (`Filter::has_text`).
+    /// Zero-allocation stackless streaming check against `dom.text_content(root)` (`Filter::has_text`).
     fn matches_text_content(&self, dom: &Dom, root: NodeId) -> bool {
         if !self.can_stream_ascii() {
             let text = text_of(dom, root);
@@ -2152,32 +2152,16 @@ impl<'a> PreparedPattern<'a> {
             return true;
         }
         let mut st = StreamTextState::new(self);
-        let mut stack = Vec::with_capacity(16);
-        // Push children in reverse so DFS visits text nodes in document order.
-        if let Ok(children) = dom.children(root) {
-            let base = stack.len();
-            stack.extend(children);
-            stack[base..].reverse();
-        }
-        while let Some(id) = stack.pop() {
-            match dom.node(id).map(|n| &n.kind) {
-                Ok(NodeKind::Text(t) | NodeKind::CData(t)) => {
-                    if st.feed(t) {
-                        return true;
-                    }
-                    if st.failed {
-                        return false;
-                    }
-                }
-                Ok(NodeKind::Element(_)) => {
-                    if let Ok(children) = dom.children(id) {
-                        let base = stack.len();
-                        stack.extend(children);
-                        stack[base..].reverse();
-                    }
-                }
-                _ => {}
+        if let Some(done) = dom.for_each_text_in(root, |t| {
+            if st.feed(t) {
+                std::ops::ControlFlow::Break(true)
+            } else if st.failed {
+                std::ops::ControlFlow::Break(false)
+            } else {
+                std::ops::ControlFlow::Continue(())
             }
+        }) {
+            return done;
         }
         st.finish()
     }
@@ -2295,6 +2279,14 @@ impl<'a> StreamTextState<'a> {
     }
 
     #[inline]
+    fn reset(&mut self) {
+        self.started = false;
+        self.pending_space = false;
+        self.matched = 0;
+        self.failed = false;
+    }
+
+    #[inline]
     fn feed(&mut self, chunk: &str) -> bool {
         if self.failed {
             return false;
@@ -2303,7 +2295,44 @@ impl<'a> StreamTextState<'a> {
             return true;
         }
         if chunk.is_ascii() {
-            for &b in chunk.as_bytes() {
+            let bytes = chunk.as_bytes();
+            let mut start_idx = 0usize;
+            // Fast first-byte skip for non-exact ASCII substring search when no
+            // prefix is currently matched: `normalized[0]` is guaranteed
+            // non-whitespace lowercase ASCII, so any chunk lacking that byte
+            // (case-insensitively) can be skipped without per-byte KMP/ws work.
+            if !self.pat.exact && self.matched == 0 {
+                let first = self.pat.normalized.as_bytes()[0];
+                let pos = if first.is_ascii_lowercase() {
+                    bytes.iter().position(|&b| (b | 0x20) == first)
+                } else {
+                    bytes.iter().position(|&b| b == first)
+                };
+                match pos {
+                    None => {
+                        if !bytes.is_empty() {
+                            if !self.started {
+                                if bytes.iter().any(|&b| !is_ascii_ws(b)) {
+                                    self.started = true;
+                                    self.pending_space = is_ascii_ws(bytes[bytes.len() - 1]);
+                                }
+                            } else {
+                                self.pending_space = is_ascii_ws(bytes[bytes.len() - 1]);
+                            }
+                        }
+                        return false;
+                    }
+                    Some(p) => {
+                        // Advance directly to the first matching byte; since
+                        // `first` is non-whitespace and `matched == 0`, any
+                        // preceding whitespace cannot match `normalized[0]`.
+                        self.pending_space = false;
+                        self.started = true;
+                        start_idx = p;
+                    }
+                }
+            }
+            for &b in &bytes[start_idx..] {
                 if is_ascii_ws(b) {
                     if self.started {
                         self.pending_space = true;
@@ -3934,11 +3963,75 @@ fn transparent_single_child(dom: &Dom, el: NodeId) -> Option<NodeId> {
     only
 }
 
+/// Whether `el` has any element child or an open shadow root.
+#[inline]
+fn has_element_child_or_shadow(dom: &Dom, el: NodeId) -> bool {
+    if open_shadow_root(dom, el).is_some() {
+        return true;
+    }
+    let Ok(mut c) = dom.first_child(el) else {
+        return false;
+    };
+    while let Some(id) = c {
+        if dom.element(id).is_ok() {
+            return true;
+        }
+        c = dom.next_sibling(id).ok().flatten();
+    }
+    false
+}
+
+/// Exact top-down descent for non-legacy `lax` ASCII substring search on a
+/// single element `subroot` already known to match `prepared`.
+fn by_text_topdown_exact(
+    dom: &Dom,
+    subroot: NodeId,
+    prepared: &PreparedPattern<'_>,
+    limit: Option<usize>,
+    out: &mut Vec<NodeId>,
+) {
+    let mut stack = Vec::with_capacity(32);
+    let mut matched_children = Vec::with_capacity(16);
+    stack.push(subroot);
+    while let Some(el) = stack.pop() {
+        matched_children.clear();
+        let mut any_child = false;
+        if let Ok(children) = dom.children(el) {
+            for c in children {
+                if dom.element(c).is_ok()
+                    && !matches!(local(dom, c), Some("script" | "noscript" | "style" | "head"))
+                    && prepared.matches_element_text(dom, c)
+                {
+                    any_child = true;
+                    matched_children.push(c);
+                }
+            }
+        }
+        if !any_child {
+            if let Some(sr) = open_shadow_root(dom, el) {
+                if prepared.matches_element_text(dom, sr) {
+                    any_child = true;
+                }
+            }
+        }
+        if !any_child {
+            out.push(el);
+            if limit.is_some_and(|lim| out.len() >= lim) {
+                return;
+            }
+        } else {
+            for &c in matched_children.iter().rev() {
+                stack.push(c);
+            }
+        }
+    }
+}
+
 /// Playwright's text engine over `root` (a candidate itself) and the
 /// elements inside it: an element matches when its text does and no child
 /// element's text does (the legacy `text="…"` engine also keeps strict
-/// matches whose children match too). Uses top-down DFS to prune skipped
-/// and non-matching subtrees directly without ancestor walks.
+/// matches whose children match too). Uses single-pass streaming DFS for ASCII
+/// substring search to avoid O(depth * N) repeated subtree scans.
 fn by_text_limited(
     dom: &Dom,
     root: NodeId,
@@ -3949,51 +4042,179 @@ fn by_text_limited(
     out: &mut Vec<NodeId>,
 ) {
     let prepared = PreparedPattern::new(want, exact);
-    // Zero-allocation streaming fast path for non-legacy `lax` (ASCII substring) text search:
-    // avoids building `TextCache` / `ElementText` Strings for every node in the document.
+    // Single-pass zero-allocation streaming fast path for non-legacy `lax` (ASCII substring)
+    // text search: scans the DOM tree ONCE in document order instead of calling
+    // `matches_element_text` on `<main>` and then again on every child subtree.
     if !exact && !legacy && prepared.can_stream_ascii() && !prepared.normalized.is_empty() {
         let mut start = root;
         while let Some(only) = transparent_single_child(dom, start) {
             start = only;
         }
-        if matches!(local(dom, start), Some("script" | "noscript" | "style" | "head")) {
+        if matches!(local(dom, start), Some("script" | "noscript" | "style" | "head")) || skipped_for_text(dom, start) {
             return;
         }
-        if !prepared.matches_element_text(dom, start) {
+        // Frame on the explicit DFS stack: `(element, next_child_to_visit, descendant_matched)`.
+        let mut anc: Vec<(NodeId, Option<NodeId>, bool)> = Vec::with_capacity(32);
+        let mut st = StreamTextState::new(&prepared);
+        // Depth in `anc` (1-based) where the current partial KMP match began (0 when `st.matched == 0`).
+        let mut match_start_depth: usize = 0;
+
+        // Check `start` itself if it is a leaf button `<input>`.
+        if local(dom, start) == Some("input")
+            && matches!(
+                dom.input_type(start),
+                Ok(pyro_dom::forms::InputType::Submit
+                    | pyro_dom::forms::InputType::Button
+                    | pyro_dom::forms::InputType::Reset)
+            )
+        {
+            let v = dom.value(start).unwrap_or_default();
+            if prepared.matches_str(&v) {
+                out.push(start);
+            }
             return;
         }
-        let mut stack = Vec::with_capacity(64);
-        let mut matched_children = Vec::with_capacity(16);
-        stack.push(start);
-        while let Some(el) = stack.pop() {
-            matched_children.clear();
-            let mut any_child = false;
-            if let Ok(children) = dom.children(el) {
-                for c in children {
-                    if dom.element(c).is_ok()
-                        && !matches!(local(dom, c), Some("script" | "noscript" | "style" | "head"))
-                        && prepared.matches_element_text(dom, c)
+        let has_shadows = dom.shadow_root_count() != 0;
+        if has_shadows && open_shadow_root(dom, start).is_some() {
+            if prepared.matches_element_text(dom, start) {
+                by_text_topdown_exact(dom, start, &prepared, limit, out);
+            }
+            return;
+        }
+        anc.push((start, dom.first_child(start).ok().flatten(), false));
+
+        while let Some((el, next_child, _)) = anc.last_mut() {
+            let cur_el = *el;
+            let Some(child) = *next_child else {
+                anc.pop();
+                if match_start_depth > anc.len() {
+                    match_start_depth = anc.len();
+                }
+                continue;
+            };
+            *next_child = dom.next_sibling(child).ok().flatten();
+
+            let matched = match dom.node(child).map(|n| &n.kind) {
+                Ok(NodeKind::Text(t) | NodeKind::CData(t)) => {
+                    let was_zero = st.matched == 0;
+                    let hit = st.feed(t);
+                    if !hit && was_zero && st.matched > 0 {
+                        match_start_depth = anc.len();
+                    } else if !hit && st.matched == 0 {
+                        match_start_depth = 0;
+                    }
+                    hit
+                }
+                Ok(NodeKind::Element(e)) => {
+                    let tag = &*e.name.local;
+                    if matches!(tag, "script" | "noscript" | "style" | "head") {
+                        continue;
+                    }
+                    if has_shadows && open_shadow_root(dom, child).is_some() {
+                        // Fall back to exact top-down on shadow hosts.
+                        if prepared.matches_element_text(dom, child) {
+                            by_text_topdown_exact(dom, child, &prepared, limit, out);
+                            for frame in anc.iter_mut() {
+                                frame.2 = true;
+                            }
+                            if limit.is_some_and(|lim| out.len() >= lim) {
+                                return;
+                            }
+                            st.reset();
+                            match_start_depth = 0;
+                        }
+                        continue;
+                    }
+                    if tag == "input"
+                        && matches!(
+                            dom.input_type(child),
+                            Ok(pyro_dom::forms::InputType::Submit
+                                | pyro_dom::forms::InputType::Button
+                                | pyro_dom::forms::InputType::Reset)
+                        )
                     {
-                        any_child = true;
-                        matched_children.push(c);
+                        let v = dom.value(child).unwrap_or_default();
+                        let was_zero = st.matched == 0;
+                        let hit = st.feed(&v);
+                        if hit {
+                            if was_zero {
+                                out.push(child);
+                                for frame in anc.iter_mut() {
+                                    frame.2 = true;
+                                }
+                                if limit.is_some_and(|lim| out.len() >= lim) {
+                                    return;
+                                }
+                                st.reset();
+                                match_start_depth = 0;
+                                continue;
+                            }
+                            true
+                        } else {
+                            if was_zero && st.matched > 0 {
+                                match_start_depth = anc.len();
+                            } else if st.matched == 0 {
+                                match_start_depth = 0;
+                            }
+                            false
+                        }
+                    } else {
+                        anc.push((child, dom.first_child(child).ok().flatten(), false));
+                        continue;
                     }
                 }
-            }
-            if !any_child {
-                if let Some(sr) = open_shadow_root(dom, el) {
-                    if prepared.matches_element_text(dom, sr) {
-                        any_child = true;
+                _ => continue,
+            };
+
+            if matched {
+                let depth = anc.len();
+                let target_depth = if match_start_depth == 0 || match_start_depth >= depth {
+                    depth
+                } else {
+                    match_start_depth
+                };
+                if target_depth == depth {
+                    // Match started and ended inside `cur_el`.
+                    if !has_element_child_or_shadow(dom, cur_el) {
+                        out.push(cur_el);
+                    } else {
+                        by_text_topdown_exact(dom, cur_el, &prepared, limit, out);
                     }
-                }
-            }
-            if !any_child {
-                out.push(el);
-                if limit.is_some_and(|lim| out.len() >= lim) {
-                    return;
-                }
-            } else {
-                for &c in matched_children.iter().rev() {
-                    stack.push(c);
+                    for frame in anc.iter_mut() {
+                        frame.2 = true;
+                    }
+                    if limit.is_some_and(|lim| out.len() >= lim) {
+                        return;
+                    }
+                    // Skip remaining children of `cur_el` and unwind it.
+                    anc.pop();
+                    st.reset();
+                    match_start_depth = 0;
+                } else {
+                    // Cross-element match spanning up to `anc[target_depth - 1]`.
+                    let (lca, _, already_emitted) = anc[target_depth - 1];
+                    if !already_emitted {
+                        by_text_topdown_exact(dom, lca, &prepared, limit, out);
+                        for frame in anc[..target_depth].iter_mut() {
+                            frame.2 = true;
+                        }
+                        if limit.is_some_and(|lim| out.len() >= lim) {
+                            return;
+                        }
+                        // Unwind out of `lca` so we don't revisit its subtree.
+                        anc.truncate(target_depth - 1);
+                    } else if prepared.matches_element_text(dom, cur_el) {
+                        by_text_topdown_exact(dom, cur_el, &prepared, limit, out);
+                        for frame in anc.iter_mut() {
+                            frame.2 = true;
+                        }
+                        if limit.is_some_and(|lim| out.len() >= lim) {
+                            return;
+                        }
+                        anc.pop();
+                    }
+                    st.reset();
+                    match_start_depth = 0;
                 }
             }
         }
@@ -4393,17 +4614,85 @@ impl Locator {
             found.retain(|n| keep.contains(n));
         }
         if let Some(f) = &self.filter {
-            let prepared = PreparedFilter::new(f);
-            let mut kept = Vec::with_capacity(found.len().min(effective_limit.unwrap_or(found.len())));
-            for n in found {
-                if prepared.keeps(page, selectors, n)? {
-                    kept.push(n);
-                    if effective_limit.is_some_and(|lim| kept.len() >= lim) {
-                        break;
+            // Invert `filter({ has })` when `has` has a selective semantic anchor
+            // (`test_id` or `role`) and no `has_text` pre-filter will already prune
+            // `found`: resolve `has` once at `base` via `SemanticIndex`, then test
+            // ancestry in O(log k) using `EulerWalk` intervals.
+            let inverted_has = if f.has_text.is_none() && f.has_not_text.is_none() && found.len() >= 16 {
+                f.has.as_deref().filter(|h| {
+                    h.within.is_none()
+                        && h.or.is_empty()
+                        && h.and.is_empty()
+                        && h.nth.is_none()
+                        && (h.test_id.is_some() || h.role.is_some())
+                })
+            } else {
+                None
+            };
+            if let Some(has_loc) = inverted_has {
+                let has_matches = has_loc.resolve_at_limited(page, selectors, base, None)?;
+                if has_matches.is_empty() {
+                    found.clear();
+                } else {
+                    let desc_enters: Option<Vec<(u32, u32)>> = {
+                        let dom = page.dom.borrow();
+                        let res = dom.euler_walk(base).ok().map(|euler| {
+                            let mut v: Vec<(u32, u32)> = has_matches
+                                .iter()
+                                .filter_map(|&m| euler.entry(m).map(|e| (e.enter, e.exit)))
+                                .collect();
+                            v.sort_unstable_by_key(|&(enter, _)| enter);
+                            v
+                        });
+                        res
+                    };
+                    if let Some(desc_enters) = desc_enters {
+                        let prepared = PreparedFilter::new(f);
+                        let mut kept = Vec::with_capacity(found.len().min(effective_limit.unwrap_or(found.len())));
+                        for n in found {
+                            let has_desc = {
+                                let dom = page.dom.borrow();
+                                let ok = dom.euler_walk(base).ok().and_then(|eu| eu.entry(n)).is_some_and(|e| {
+                                    let idx = desc_enters.partition_point(|&(enter, _)| enter <= e.enter);
+                                    desc_enters.get(idx).is_some_and(|&(_, exit)| exit <= e.exit)
+                                });
+                                ok
+                            };
+                            if has_desc && prepared.keeps_without_has(page, selectors, n)? {
+                                kept.push(n);
+                                if effective_limit.is_some_and(|lim| kept.len() >= lim) {
+                                    break;
+                                }
+                            }
+                        }
+                        found = kept;
+                    } else {
+                        let prepared = PreparedFilter::new(f);
+                        let mut kept = Vec::with_capacity(found.len().min(effective_limit.unwrap_or(found.len())));
+                        for n in found {
+                            if prepared.keeps(page, selectors, n)? {
+                                kept.push(n);
+                                if effective_limit.is_some_and(|lim| kept.len() >= lim) {
+                                    break;
+                                }
+                            }
+                        }
+                        found = kept;
                     }
                 }
+            } else {
+                let prepared = PreparedFilter::new(f);
+                let mut kept = Vec::with_capacity(found.len().min(effective_limit.unwrap_or(found.len())));
+                for n in found {
+                    if prepared.keeps(page, selectors, n)? {
+                        kept.push(n);
+                        if effective_limit.is_some_and(|lim| kept.len() >= lim) {
+                            break;
+                        }
+                    }
+                }
+                found = kept;
             }
-            found = kept;
         }
         if let Some(nth) = self.nth {
             let len = found.len() as i64;
@@ -4625,6 +4914,20 @@ impl<'a> PreparedFilter<'a> {
             has_text: filter.has_text.as_ref().map(|p| PreparedPattern::new(p, false)),
             has_not_text: filter.has_not_text.as_ref().map(|p| PreparedPattern::new(p, false)),
         }
+    }
+
+    fn keeps_without_has(&self, page: &PageDom, selectors: &RefCell<SelectorCache>, n: NodeId) -> CdpResult<bool> {
+        if let Some(want) = self.filter.visible {
+            if is_visible(page, n) != want {
+                return Ok(false);
+            }
+        }
+        if let Some(inner) = &self.filter.has_not {
+            if inner.exists_at(page, selectors, n)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     fn keeps(&self, page: &PageDom, selectors: &RefCell<SelectorCache>, n: NodeId) -> CdpResult<bool> {

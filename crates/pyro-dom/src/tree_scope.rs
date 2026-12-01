@@ -711,11 +711,32 @@ impl Dom {
     /// are final: `html_base_changed` is not called from in here.
     fn retag(&mut self, node: u32, flags: u32) -> Option<u32> {
         let entering = flags != 0;
+        let check_semantic = self.has_semantic_index.get();
+        // Fast path: a single ordinary element with at most one non-element
+        // (e.g. text) child, no id, no shadow root, and no semantic index.
+        if !check_semantic {
+            let n = self.n(node);
+            if let NodeKind::Element(e) = &n.kind {
+                let fc = n.first_child;
+                let single_leaf_or_text = fc == NIL
+                    || (self.n(fc).next == NIL && self.n(fc).first_child == NIL && !self.n(fc).is_element());
+                if single_leaf_or_text
+                    && e.shadow_root == NIL
+                    && e.id_atom().is_none_or(|a| a.is_empty())
+                    && !matches!(e.name.local, local_name!("base") | local_name!("style") | local_name!("label"))
+                {
+                    self.n_mut(node).set_tree_flags(flags);
+                    if fc != NIL {
+                        self.n_mut(fc).set_tree_flags(flags);
+                    }
+                    return None;
+                }
+            }
+        }
         let old = self.n(node).tree_flags();
         // Light nodes of a document tree (not of a shadow tree).
         let doc_tree = if entering { flags } else { old } == tree_flags::CONNECTED;
         let mut scope = NIL;
-        let check_semantic = self.has_semantic_index.get();
         // Lazily resolved once `scope` is known: `Some(testid_attr)` when the
         // scope has an active `SemanticIndex`.
         let mut semantic_testid_attr: Option<Option<LocalName>> = None;

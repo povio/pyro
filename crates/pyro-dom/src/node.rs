@@ -698,6 +698,19 @@ impl ElementData {
             self.refresh(&local);
         }
     }
+    /// Fast path of [`push_attr`] for appending a brand-new `class` attribute:
+    /// avoids `derives` + `LocalName::clone` + `refresh` re-scan of `attrs`.
+    #[inline]
+    pub(crate) fn push_class_attr(&mut self, value: &str) {
+        if self.attrs.capacity() < 2 && self.attrs.len() == self.attrs.capacity() {
+            self.attrs.reserve_exact(1);
+        }
+        self.attrs.push(Attr {
+            name: QualName::new(None, markup5ever::ns!(), local_name!("class")),
+            value: value.into(),
+        });
+        self.classes = parse_classes(value);
+    }
     pub(crate) fn remove_attr(&mut self, k: usize) -> Attr {
         let attr = self.attrs.remove(k);
         if derives(&attr.name) {

@@ -1194,6 +1194,39 @@ pub fn try_wrap_element_tracked<'s>(
     Ok(Ok(obj))
 }
 
+/// Fast path of [`wrap_element`] for newly created common HTML elements on
+/// realms without owned tracked wrappers (system JSC): skips `lookup_identity`.
+pub fn wrap_fresh_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<IdentityKey>) -> JsResult<Object<'s>> {
+    use ElClass::*;
+    match class {
+        Div => s.wrap_fresh::<HtmlDivElement>(d, k),
+        Span => s.wrap_fresh::<HtmlSpanElement>(d, k),
+        Paragraph => s.wrap_fresh::<HtmlParagraphElement>(d, k),
+        Generic => s.wrap_fresh::<HtmlElement>(d, k),
+        Li => s.wrap_fresh::<HtmlLiElement>(d, k),
+        Anchor => s.wrap_fresh::<HtmlAnchorElement>(d, k),
+        Button => s.wrap_fresh::<HtmlButtonElement>(d, k),
+        Input => s.wrap_fresh::<HtmlInputElement>(d, k),
+        Label => s.wrap_fresh::<HtmlLabelElement>(d, k),
+        Heading => s.wrap_fresh::<HtmlHeadingElement>(d, k),
+        UList => s.wrap_fresh::<HtmlUListElement>(d, k),
+        OList => s.wrap_fresh::<HtmlOListElement>(d, k),
+        TableRow => s.wrap_fresh::<HtmlTableRowElement>(d, k),
+        TableCell => s.wrap_fresh::<HtmlTableCellElement>(d, k),
+        Image => s.wrap_fresh::<HtmlImageElement>(d, k),
+        Form => s.wrap_fresh::<HtmlFormElement>(d, k),
+        Option => s.wrap_fresh::<HtmlOptionElement>(d, k),
+        Select => s.wrap_fresh::<HtmlSelectElement>(d, k),
+        TextArea => s.wrap_fresh::<HtmlTextAreaElement>(d, k),
+        Table => s.wrap_fresh::<HtmlTableElement>(d, k),
+        TableSection => s.wrap_fresh::<HtmlTableSectionElement>(d, k),
+        Br => s.wrap_fresh::<HtmlBrElement>(d, k),
+        Pre => s.wrap_fresh::<HtmlPreElement>(d, k),
+        Unknown => s.wrap_fresh::<HtmlUnknownElement>(d, k),
+        other => wrap_element(s, other, d, k),
+    }
+}
+
 
 /// The name of the interface of `class` (`HTMLButtonElement`, ...).
 pub fn interface_name(class: ElClass) -> &'static str {
