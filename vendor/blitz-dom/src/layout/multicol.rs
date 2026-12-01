@@ -899,7 +899,7 @@ impl Multicol {
             gap: style.get_position().column_gap.clone(),
             font_size: style.slow_clone_font_size().used_size().px(),
             fill: column.column_fill,
-            rtl: style.clone_direction() == style::computed_values::direction::T::Rtl,
+            rtl: stylo_taffy::WritingModeExt::direction(style.writing_mode) == taffy::Direction::Rtl,
             height: match column.column_height {
                 LengthPercentageOrAuto::LengthPercentage(height) => Some(height.0.px()),
                 LengthPercentageOrAuto::Auto => None,
@@ -1771,7 +1771,7 @@ impl LayoutPassState<'_> {
                 let left = sink.room().max(1);
                 // pyro: rows of an explicit `column-height` (`slotted`, below).
                 if let Some(rows) = slotted {
-                    let placed = rows.plan(run, row_top, count, left, matches!(multicol.fill, ColumnFill::Balance));
+                    let placed = rows.plan(run, row_top, count, left, part < spanners.len() || matches!(multicol.fill, ColumnFill::Balance));
                     let (top, _) = rows.content_start(row_top);
                     let last_height = placed.last().map_or(0.0, |piece| piece.3);
                     let mut index = 0;
@@ -3086,26 +3086,89 @@ impl BaseDocument {
     }
 
     /// pyro: the block ranges of grid `id`'s rows (its border box at strip position `top`), with its
-    /// in-flow items' boxes that reach past them (an item spanning rows) merged in. `None` for any
-    /// other box.
-    fn grid_row_bands(&self, id: crate::NodeId, top: f32) -> Option<Vec<(f32, f32)>> {
+    /// in-flow items' boxes that reach past them (an item spanning rows) merged in, plus whether each
+    /// merged band should be kept unbreakable (contains text/inline content, a monolithic box, or
+    /// `break-inside: avoid`). Subgrids in the row axis do not collapse the parent's row gaps.
+    fn grid_row_bands(&self, id: crate::NodeId, top: f32) -> Option<Vec<(f32, f32, bool)>> {
         let node = &self.nodes[id];
         let taffy::DetailedLayoutInfo::Grid(info) = &node.element_data()?.detailed_layout_info else {
             return None;
         };
         let mut ranges: Vec<(f32, f32)> =
             info.rows.positions.iter().map(|row| (top + row.start, top + row.end)).filter(|r| r.1 > r.0).collect();
-        let children = node.layout_children.borrow();
-        for &child_id in children.as_deref().unwrap_or(&[]) {
-            let child = &self.nodes[child_id];
-            if child.is_out_of_flow() || child.primary_styles().is_none() {
-                continue;
+        let mut unbreakable_items: Vec<(f32, f32)> = Vec::new();
+        let mut stack: Vec<(crate::NodeId, f32)> = vec![(id, top)];
+        while let Some((cur_id, cur_top)) = stack.pop() {
+            let children = self.nodes[cur_id].layout_children.borrow();
+            for &child_id in children.as_deref().unwrap_or(&[]) {
+                let child = &self.nodes[child_id];
+                if child.is_out_of_flow() {
+                    continue;
+                }
+                let Some(style) = child.primary_styles() else { continue };
+                let layout = child.unrounded_layout();
+                let child_top = cur_top + layout.location.y;
+                let child_bottom = child_top + layout.size.height;
+                let is_row_subgrid = child.element_data().is_some_and(|el| {
+                    matches!(&el.detailed_layout_info, taffy::DetailedLayoutInfo::Grid(sub) if sub.rows.subgrid)
+                });
+                if is_row_subgrid {
+                    stack.push((child_id, child_top));
+                    continue;
+                }
+                ranges.push((child_top, child_bottom));
+                let item_unbreakable = avoids_column_break_inside(&style)
+                    || held_whole(child, &style)
+                    || child.flags.is_inline_root()
+                    || self.holds_monolithic_box(child_id);
+                if item_unbreakable && child_bottom > child_top {
+                    unbreakable_items.push((child_top, child_bottom));
+                }
             }
-            let layout = child.unrounded_layout();
-            let child_top = top + layout.location.y;
-            ranges.push((child_top, child_top + layout.size.height));
         }
-        Some(merge(ranges))
+        let merged = merge(ranges);
+        Some(
+            merged
+                .into_iter()
+                .map(|(a, b)| {
+                    let keep_whole = unbreakable_items.iter().any(|&(ia, ib)| ib > a + EPSILON && ia < b - EPSILON);
+                    (a, b, keep_whole)
+                })
+                .collect(),
+        )
+    }
+
+    /// pyro: the block ranges of flex container `id`'s lines (its border box at strip position `top`)
+    /// for a horizontal wrapping flex container (gaps between lines can be suppressed at breaks).
+    fn flex_line_gaps(&self, id: crate::NodeId, top: f32) -> Option<Vec<(f32, f32)>> {
+        let node = &self.nodes[id];
+        let info = node.flex_lines()?;
+        let style = node.primary_styles()?;
+        if style.writing_mode.is_vertical() {
+            return None;
+        }
+        let flex_dir = style.get_position().flex_direction;
+        if !matches!(
+            flex_dir,
+            style::computed_values::flex_direction::T::Row | style::computed_values::flex_direction::T::RowReverse
+        ) {
+            return None;
+        }
+        let mut spans: Vec<(f32, f32)> = info
+            .lines
+            .iter()
+            .map(|line| (top + line.cross_start, top + line.cross_start + line.cross_size))
+            .filter(|&(a, b)| b > a)
+            .collect();
+        if spans.len() < 2 {
+            return None;
+        }
+        spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let gaps: Vec<(f32, f32)> = spans
+            .windows(2)
+            .filter_map(|pair| (pair[1].0 > pair[0].1 + EPSILON).then_some((pair[0].1, pair[1].0)))
+            .collect();
+        (!gaps.is_empty()).then_some(gaps)
     }
 
     /// pyro: the cells of table `id` (its border box at strip position `top`) as `(cell, border box
@@ -3697,13 +3760,31 @@ impl BaseDocument {
                 // pyro: a grid breaks between its rows as a table does (Chromium fragments grids; WPT
                 // css-grid `alignment/grid-item-mixed-baseline-004`), unless it avoids breaks inside
                 // (`break-inside: avoid`: kept whole below, as a column is grown to hold it; WPT
-                // css-multicol `balance-grid-001`).
-                for &band in &bands {
-                    found.strict.push(band);
-                    found.loose.push(band);
+                // css-multicol `balance-grid-001`). Row gaps between bands are added to `found.gaps`
+                // so a row gap split across or ending at a fragmentainer break is suppressed (css-gaps-1).
+                for &(a, b, keep_whole) in &bands {
+                    if keep_whole {
+                        found.strict.push((a, b));
+                        found.loose.push((a, b));
+                    }
                 }
-                found.strict.push((child_top, bands[0].1));
-                found.strict.push((bands[bands.len() - 1].0, child_bottom));
+                for pair in bands.windows(2) {
+                    if pair[1].0 > pair[0].1 + EPSILON {
+                        found.gaps.push((pair[0].1, pair[1].0));
+                    }
+                }
+                if bands[0].2 {
+                    found.strict.push((child_top, bands[0].1));
+                }
+                if bands[bands.len() - 1].2 {
+                    found.strict.push((bands[bands.len() - 1].0, child_bottom));
+                }
+            } else if let Some(gaps) = (!held_whole(child, &style) && !avoids_column_break_inside(&style))
+                .then(|| self.flex_line_gaps(child_id, child_top))
+                .flatten()
+            {
+                // pyro: suppress split row gaps between lines of a fragmented flex container (css-gaps-1).
+                found.gaps.extend(gaps);
             } else if let Some(bands) = (child.flags.is_table_root() && !avoids_column_break_inside(&style)).then(|| self.table_row_bands(child_id, child_top)).filter(|b| b.len() > 1) {
                 // pyro: a table breaks between its rows (Chromium fragments tables): each row,
                 // and its first and last rows with the table's edges, kept together.
