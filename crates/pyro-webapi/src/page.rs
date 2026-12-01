@@ -364,6 +364,8 @@ pub struct PageDom {
     pub(crate) popups: RefCell<Vec<(String, Rc<crate::popup::PopupState>)>>,
     /// The window's current target name (`window.name`) when updated by script.
     window_name: RefCell<String>,
+    /// Whether the clipboard changed while this document was unfocused (`clipboardchange` fires on focus).
+    pub(crate) pending_clipboard_change: Cell<bool>,
     /// Document Picture-in-Picture: this document is a Picture-in-Picture window's.
     document_pip: Cell<bool>,
     /// The top-level document this one shares user activation with: a Picture-in-Picture window's opener,
@@ -1395,6 +1397,7 @@ impl PageDom {
             blob_storage_access: Cell::new(false),
             popups: RefCell::new(Vec::new()),
             window_name: RefCell::new(String::new()),
+            pending_clipboard_change: Cell::new(false),
             document_pip: Cell::new(false),
             pip_peer: RefCell::new(std::rc::Weak::new()),
             outgoing_messages: std::cell::Cell::new(0),

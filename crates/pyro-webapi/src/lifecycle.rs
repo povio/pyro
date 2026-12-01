@@ -633,6 +633,9 @@ pub fn window_focus(page: &Rc<PageDom>, focused: bool) {
     let Some(w) = page.window_target() else { return };
     let ev = EventCore::trusted(page, EventInterface::FocusEvent, if focused { "focus" } else { "blur" }, false, false);
     fire(page, w, &ev);
+    if focused {
+        crate::navigator_extras::flush_pending_clipboard_change(page);
+    }
 }
 
 /// `hashchange` at the window.

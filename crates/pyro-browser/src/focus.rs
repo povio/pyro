@@ -76,6 +76,26 @@ impl FrameHost {
         self.focus.borrow().window_focused
     }
 
+    /// HTML `document.hasFocus()`: the top-level browsing context has system focus, and `key` is
+    /// the focused frame or an ancestor of it.
+    pub fn document_has_focus(&self, key: FrameKey, loader: &LoaderId) -> bool {
+        let state = self.focus.borrow();
+        if !state.window_focused || !self.matches(key, loader) {
+            return false;
+        }
+        let mut cur = state.target;
+        loop {
+            if cur == key {
+                return true;
+            }
+            let parent = self.parent_key(cur);
+            if parent == cur {
+                return false;
+            }
+            cur = parent;
+        }
+    }
+
     /// Updates this top-level window's focus state (e.g. when a popup opens or closes),
     /// dispatching `blur`/`focus` to the currently focused leaf frame without clearing
     /// `document.activeElement` so focus restores cleanly when the popup closes.

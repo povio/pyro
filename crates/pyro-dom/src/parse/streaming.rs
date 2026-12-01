@@ -164,6 +164,7 @@ impl StreamingFragmentParser {
     }
 
     pub fn write(&mut self, chunk: &str) -> DomResult<ParseStep> {
+        self.parser.tokenizer.sink.sink.dom.position.failed.set(false);
         self.check_anchor()?;
         if self.closing {
             return Err(DomError::new(DomErrorKind::InvalidState, "The stream is closing"));
@@ -188,11 +189,9 @@ impl StreamingFragmentParser {
     }
 
     pub fn resume(&mut self) -> DomResult<ParseStep> {
-        self.check_anchor()?;
         self.paused = false;
         loop {
             let step = self.parser.tokenizer.feed(&self.parser.input_buffer);
-            self.check_anchor()?;
             match step {
                 TokenizerResult::Script(script) if self.run_scripts => {
                     let live = &self.parser.tokenizer.sink.sink.dom;
@@ -214,7 +213,6 @@ impl StreamingFragmentParser {
                     if self.closing && !self.finished {
                         self.parser.tokenizer.end();
                         self.finished = true;
-                        self.check_anchor()?;
                     }
                     self.trim_pins();
                     return Ok(ParseStep::NeedInput);
@@ -227,7 +225,6 @@ impl StreamingFragmentParser {
     /// before EOF is processed. The caller settles close when this returns
     /// true, or after resume has made is_finished() true.
     pub fn close(&mut self) -> DomResult<bool> {
-        self.check_anchor()?;
         self.closing = true;
         if !self.paused && !self.finished {
             self.resume()?;
@@ -365,7 +362,7 @@ mod tests {
     }
 
     #[test]
-    fn script_pause_and_displaced_anchor_error_the_current_write_and_close() {
+    fn script_pause_and_displaced_anchor_drops_remaining_and_resolves_close() {
         let (dom, body, before) = fixture();
         let mut parser = StreamingFragmentParser::new(dom.clone(), body, body, Some(before), true).unwrap();
         let step = parser.write("<script></script><b>after</b>").unwrap();
@@ -374,8 +371,8 @@ mod tests {
         assert!(!parser.close().unwrap());
         assert_eq!(dom.borrow().inner_html(body).unwrap(), "<script></script><i></i>");
         dom.borrow_mut().remove_child(body, before).unwrap();
-        assert_eq!(parser.resume().unwrap_err().kind(), Some(DomErrorKind::HierarchyRequest));
-        assert_eq!(parser.close().unwrap_err().kind(), Some(DomErrorKind::HierarchyRequest));
+        assert_eq!(parser.resume().unwrap(), ParseStep::NeedInput);
+        assert!(parser.close().unwrap());
         assert_eq!(dom.borrow().inner_html(body).unwrap(), "<script></script>");
     }
 
@@ -430,7 +427,7 @@ mod tests {
     }
 
     #[test]
-    fn custom_constructor_in_adopted_document_aborts_current_write_on_displacement() {
+    fn custom_constructor_in_adopted_document_drops_on_displacement_and_resumes_on_reattach() {
         let (dom, body, anchor) = fixture();
         let mut p = StreamingFragmentParser::new(dom.clone(), body, body, Some(anchor), false).unwrap();
         let destination = dom.borrow_mut().create_document(crate::DocumentKind::Html, "about:blank");
@@ -441,17 +438,17 @@ mod tests {
         dom.borrow_mut().set_parser_custom_elements(destination, Some(hooks.clone()));
         assert_eq!(
             p.write("<div><x-move></x-move><template shadowrootmode=open><b></b></template></div><x-move></x-move>")
-                .unwrap_err()
-                .kind(),
-            Some(DomErrorKind::HierarchyRequest)
+                .unwrap(),
+            ParseStep::NeedInput
         );
         assert_eq!(hooks.count.get(), 1);
         assert_eq!(dom.borrow().inner_html(body).unwrap(), "<div></div>");
         let host = dom.borrow().first_child(body).unwrap().unwrap();
         assert_eq!(dom.borrow().shadow_root(host).unwrap(), None);
+        assert_eq!(p.write("rejected").unwrap_err().kind(), Some(DomErrorKind::HierarchyRequest));
         dom.borrow_mut().append_child(body, anchor).unwrap();
-        assert_eq!(p.write("more").unwrap_err().kind(), Some(DomErrorKind::HierarchyRequest));
-        assert_eq!(p.close().unwrap_err().kind(), Some(DomErrorKind::HierarchyRequest));
+        assert_eq!(p.write("<p>more</p>").unwrap(), ParseStep::NeedInput);
+        assert!(p.close().unwrap());
         dom.borrow_mut().set_parser_custom_elements(destination, None);
     }
 
