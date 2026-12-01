@@ -693,6 +693,8 @@ pub struct TransitionBox {
     pub transform: [f64; 6],
     pub ink: [f64; 4],
     pub rgba: Option<std::sync::Arc<Vec<u8>>>,
+    pub group_styles: String,
+    pub group_classes: Vec<String>,
 }
 
 #[derive(Clone, Debug)]

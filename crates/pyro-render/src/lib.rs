@@ -677,6 +677,8 @@ pub struct TransitionBox {
     pub transform: [f64; 6],
     pub ink: [f64; 4],
     pub image: Option<RgbaImage>,
+    pub group_styles: String,
+    pub group_classes: Vec<String>,
 }
 
 /// Stages 1 and 2: the display list, not rasterized yet.
@@ -1720,6 +1722,12 @@ impl Renderer {
                         m.doc.set_highlighted_replaced(highlighted_replaced);
                         let clip = live.clip.and_then(|k| m.node(k));
                         if !snap.transition_frames.is_empty() {
+                            for (&origin, styles) in &m.transition_old_styles {
+                                m.doc.set_transition_old_styles(origin, styles.clone());
+                            }
+                            for (&origin, classes) in &m.transition_old_classes {
+                                m.doc.set_transition_old_classes(origin, classes.clone());
+                            }
                             transition_frame::resolve_document(&snap.transition_frames, m.doc.snapshot_nonce(), |key| m.node(key), &mut transitions);
                         }
                         (&mut m.doc, &m.bridge, clip)
@@ -2282,9 +2290,13 @@ impl Renderer {
                     index
                 });
                 let group = &mut groups[index];
-                group.target = mirror.node(item.key);
                 let geometry = Some(Geometry { size: item.size, transform: item.transform });
-                if before { group.old = geometry; } else { group.new = geometry; }
+                if before {
+                    group.old = geometry;
+                } else {
+                    group.target = mirror.node(item.key);
+                    group.new = geometry;
+                }
             }
         }
         mirror.doc.create_transition_tree(origin, &groups)
@@ -2318,7 +2330,13 @@ impl Renderer {
     }
 
     pub fn clear_transition_boxes(&mut self, page: u64, root: u64) {
-        if let Some(mirror) = self.mirrors.get_mut(&page) { if let Some(origin) = mirror.node(root) { mirror.doc.clear_transition_tree(origin); } }
+        if let Some(mirror) = self.mirrors.get_mut(&page) {
+            if let Some(origin) = mirror.node(root) {
+                mirror.transition_old_styles.remove(&origin);
+                mirror.transition_old_classes.remove(&origin);
+                mirror.doc.clear_transition_tree(origin);
+            }
+        }
     }
 
     pub fn capture_transition_budgeted(&mut self, page: u64, root: u64, old: bool, remaining_pixels: u64, work: &mut u64, recordings: &mut usize) -> Option<Vec<TransitionBox>> {
@@ -2403,8 +2421,34 @@ impl Renderer {
                     transform = Affine::translate((-(border.left as f64) * scale, -(border.top as f64) * scale));
                 }
             } else {
-                let (x,y) = self.timeline_scroll.get(&page).map_or((scroll.x,scroll.y), |state|state.viewport);
-                transform = Affine::translate((-x * scale, -y * scale)) * transform;
+                let mut viewport_fixed = false;
+                let mut cur = Some(id);
+                while let Some(n) = cur.and_then(|nid| doc.get_node(nid)) {
+                    if let Some(s) = n.primary_styles() {
+                        if viewport_fixed {
+                            let b = s.get_box();
+                            let e = s.get_effects();
+                            let c = b.used_containment();
+                            if !b.transform.0.is_empty()
+                                || !e.filter.0.is_empty()
+                                || !e.backdrop_filter.0.is_empty()
+                                || !matches!(b.perspective, style::values::computed::Perspective::None)
+                                || c.contains(style::values::specified::box_::Contain::PAINT)
+                                || c.contains(style::values::specified::box_::Contain::LAYOUT)
+                            {
+                                viewport_fixed = false;
+                                break;
+                            }
+                        } else if s.clone_position() == style::values::computed::PositionProperty::Fixed {
+                            viewport_fixed = true;
+                        }
+                    }
+                    cur = n.parent;
+                }
+                if !viewport_fixed {
+                    let (x,y) = self.timeline_scroll.get(&page).map_or((scroll.x,scroll.y), |state|state.viewport);
+                    transform = Affine::translate((-x * scale, -y * scale)) * transform;
+                }
             }
             if !transform.is_finite() { return false; }
             let size = if Some(id) == document_root {
@@ -2414,12 +2458,11 @@ impl Renderer {
             } else {
                 (size.width as f64 * scale, size.height as f64 * scale)
             };
-            boxes.push(TransitionBox { key, name: name.to_owned(), size, transform: transform.as_coeffs(), ink: [0.0, 0.0, size.0, size.1], image: None });
-            ids.push(id);
-            inline_rects.push(inline_rect);
-            if old {
+            let (box_styles, box_classes) = if old {
                 let effective = if name == "match-element" { format!("-ua-vt-{key}") } else { name.to_owned() };
-                group_styles.push((effective.clone(), doc.group_style_declarations(id)));
+                let decls = doc.group_style_declarations(id);
+                group_styles.push((effective.clone(), decls.clone()));
+                let mut cls_strings = Vec::new();
                 if let Some(classes) = node.primary_styles().map(|s| {
                     s.get_view_transition_class()
                         .value
@@ -2429,10 +2472,17 @@ impl Renderer {
                         .collect::<Vec<_>>()
                 }) {
                     if !classes.is_empty() {
+                        cls_strings = classes.iter().map(|c| c.to_string()).collect();
                         group_classes.push((effective, classes));
                     }
                 }
-            }
+                (decls, cls_strings)
+            } else {
+                (String::new(), Vec::new())
+            };
+            boxes.push(TransitionBox { key, name: name.to_owned(), size, transform: transform.as_coeffs(), ink: [0.0, 0.0, size.0, size.1], image: None, group_styles: box_styles, group_classes: box_classes });
+            ids.push(id);
+            inline_rects.push(inline_rect);
             true
         });
         if !valid { return None; }
@@ -2480,6 +2530,8 @@ impl Renderer {
         if old {
             if let Some(mirror) = self.mirrors.get_mut(&page) {
                 if let Some(origin) = mirror.node(root) {
+                    mirror.transition_old_styles.insert(origin, group_styles.clone());
+                    mirror.transition_old_classes.insert(origin, group_classes.clone());
                     mirror.doc.set_transition_old_styles(origin, group_styles);
                     mirror.doc.set_transition_old_classes(origin, group_classes);
                 }
@@ -3669,9 +3721,40 @@ pub(crate) fn clamp_transition_ink(ink: Rect, phase: (f64, f64), transform: [f64
         to_viewport.inverse().transform_rect_bbox(Rect::new(-viewport_width, -viewport_height, 2.0 * viewport_width, 2.0 * viewport_height))
     });
     let part = |rect: Rect| { let part = local.intersect(rect); (part.width() > 0.0 && part.height() > 0.0).then_some(part) };
-    let chosen = near.and_then(part)
-        .or_else(|| part(Rect::new(0.0, 0.0, viewport_width, viewport_height)))
+    let mut chosen = near.and_then(part)
+        .or_else(|| {
+            // Completely outside `near`: capture a viewport's worth from the edge of `local`
+            // closest to the viewport (so an element offscreen above/left captures its bottom/right).
+            let target = near.unwrap_or(Rect::new(0.0, 0.0, viewport_width, viewport_height));
+            let (x0, x1) = if target.x0 >= local.x1 {
+                ((local.x1 - viewport_width).max(local.x0), local.x1)
+            } else {
+                (local.x0, (local.x0 + viewport_width).min(local.x1))
+            };
+            let (y0, y1) = if target.y0 >= local.y1 {
+                ((local.y1 - viewport_height).max(local.y0), local.y1)
+            } else {
+                (local.y0, (local.y0 + viewport_height).min(local.y1))
+            };
+            part(Rect::new(x0, y0, x1, y1))
+        })
         .unwrap_or(Rect::new(local.x0, local.y0, local.x0, local.y0));
+    // Ensure at least a viewport's worth of content along each axis when the element is larger
+    // than the intersection (e.g. a massive element just past the top/left edge of the viewport).
+    if chosen.width() < viewport_width && local.width() > chosen.width() {
+        if (chosen.x1 - local.x1).abs() < 1e-3 {
+            chosen.x0 = (local.x1 - viewport_width).max(local.x0);
+        } else {
+            chosen.x1 = (chosen.x0 + viewport_width).min(local.x1);
+        }
+    }
+    if chosen.height() < viewport_height && local.height() > chosen.height() {
+        if (chosen.y1 - local.y1).abs() < 1e-3 {
+            chosen.y0 = (local.y1 - viewport_height).max(local.y0);
+        } else {
+            chosen.y1 = (chosen.y0 + viewport_height).min(local.y1);
+        }
+    }
     // Whole pixels, so the image's size is what its ink's width and height say.
     Rect::new(chosen.x0.floor() + phase.0, chosen.y0.floor() + phase.1, chosen.x1.ceil() + phase.0, chosen.y1.ceil() + phase.1)
 }
@@ -4977,7 +5060,7 @@ mod settle_resolution_tests {
         let fetcher: Arc<dyn Fetcher> = Arc::new(NoFetch);
         let mut renderer = Renderer::new();
         renderer.sync_layout(&snap, &fetcher).unwrap();
-        let tile = TransitionBox { key, name: "t".into(), size: (50.0, 20.0), transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], ink: [0.0; 4], image: None };
+        let tile = TransitionBox { key, name: "t".into(), size: (50.0, 20.0), transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], ink: [0.0; 4], image: None, group_styles: String::new(), group_classes: Vec::new() };
         assert!(renderer.set_transition_boxes(1, key, &[tile.clone()], &[tile]).is_some());
         renderer.sync_layout(&snap, &fetcher).unwrap();
         let doc = &renderer.mirrors[&1].doc;
