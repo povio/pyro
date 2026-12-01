@@ -131,6 +131,7 @@ fn create<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<'s>> {
             let (format, data) = match frame.pixels {
                 PacketPixels::Rgba(bytes) => ("RGBA", bytes),
                 PacketPixels::I420LimitedBt709(bytes) => ("I420", bytes),
+                PacketPixels::YuvLimitedBt709 { format, data } => (format, data),
             };
             record.set_atom("data", crate::encoding::uint8_array(s, &data)?)?;
             record.set_atom("format", s.string(format))?;

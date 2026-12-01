@@ -107,7 +107,7 @@ mod audio_worklet;
 pub mod test_hooks {
     pub use crate::paint_worklet::force_graph_fallback_for_tests;
 }
-mod secure_context;
+pub mod secure_context;
 pub mod handlers;
 pub mod headers;
 pub mod highlights;

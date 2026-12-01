@@ -4389,6 +4389,17 @@ impl Browser {
         let (embedder_policy, embedder_reporting) = if secure { (embedder_policy, embedder_reporting) } else { Default::default() };
         page_dom.set_embedder_policy(embedder_policy);
         page_dom.set_embedder_reporting(embedder_reporting);
+        let cross_origin_isolated = secure
+            && embedder_policy != pyro_net::EmbedderPolicy::UnsafeNone
+            && self.page(page.page).is_some_and(|p| p.frames.coop_value() == CoopValue::SameOriginPlusCoep);
+        page_dom.set_cross_origin_isolated(cross_origin_isolated);
+        if cross_origin_isolated {
+            if let Some(realm) = self.doc(page).and_then(|p| p.main_frame.main_realm().cloned()) {
+                if let Ok(scope) = realm.scope() {
+                    let _ = pyro_webapi::secure_context::expose_shared_array_buffer(&scope);
+                }
+            }
+        }
         // Its Document-Isolation-Policy likewise (`isolation`, decided before the commit): the response's, or
         // the creator's for a local-scheme document. A policy keys the agent cluster with the origin.
         page_dom.set_document_isolation(isolation);

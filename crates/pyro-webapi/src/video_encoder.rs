@@ -2,7 +2,7 @@
 use std::cell::RefCell;
 
 use pyro_js::{ClassDef, JsClass, JsError, JsResult, Object, Persistent, Scope, Value};
-use pyro_media::video::encode::{EncoderConfig, PacketEncoder};
+use pyro_media::video::encode::{EncoderConfig, PacketEncoder, PixelLayout};
 
 use crate::lazy_module::{lazy_globals, LazyModule};
 use crate::window::WindowHost;
@@ -114,7 +114,7 @@ struct Picture {
     data: Vec<u8>,
 }
 
-fn picture(s: &Scope<'_>, frame_data: Object<'_>, w: usize, h: usize) -> JsResult<Picture> {
+fn picture(s: &Scope<'_>, frame_data: Object<'_>, w: usize, h: usize, layout: PixelLayout) -> JsResult<Picture> {
     let invalid = || JsError::dom("EncodingError", "Invalid source picture");
     let src = crate::encoding::buffer_source_bytes(s, frame_data.get_atom("data")?)?.ok_or_else(invalid)?;
     let number = |key| frame_data.get_atom(key)?.to_number();
@@ -123,7 +123,7 @@ fn picture(s: &Scope<'_>, frame_data: Object<'_>, w: usize, h: usize) -> JsResul
     let offset = number("offset")? as usize;
     let stride = number("stride")? as usize;
     let kind = frame_data.get_atom("kind")?.to_string()?;
-    let data = convert(&src, sw, sh, offset, stride, &kind, w, h).ok_or_else(invalid)?;
+    let data = convert_for_layout(&src, sw, sh, offset, stride, &kind, w, h, layout).ok_or_else(invalid)?;
     let duration = frame_data.get_atom("duration")?;
     Ok(Picture {
         timestamp: number("timestamp")? as i64,
@@ -152,6 +152,7 @@ fn scaled(pos: usize, input: usize, output: usize) -> usize {
     (2 * pos + 1) * input / (2 * output)
 }
 
+#[cfg(test)]
 fn convert(
     src: &[u8],
     sw: usize,
@@ -162,36 +163,87 @@ fn convert(
     w: usize,
     h: usize,
 ) -> Option<Vec<u8>> {
-    if sw == 0 || sh == 0 || w == 0 || h == 0 || w % 2 != 0 || h % 2 != 0 {
+    convert_for_layout(src, sw, sh, offset, stride, kind, w, h, PixelLayout::I420)
+}
+
+fn convert_for_layout(
+    src: &[u8],
+    sw: usize,
+    sh: usize,
+    offset: usize,
+    stride: usize,
+    kind: &str,
+    w: usize,
+    h: usize,
+    layout: PixelLayout,
+) -> Option<Vec<u8>> {
+    if sw == 0 || sh == 0 || w == 0 || h == 0 {
         return None;
     }
-    let area = w.checked_mul(h)?;
-    let len = area.checked_add(area / 2)?;
+    let (chroma_444, bit_depth) = match layout {
+        PixelLayout::I420 => (false, 8u32),
+        PixelLayout::I444 => (true, 8),
+        PixelLayout::I420P10 => (false, 10),
+        PixelLayout::I420P12 => (false, 12),
+        PixelLayout::I444P10 => (true, 10),
+        PixelLayout::I444P12 => (true, 12),
+    };
+    let cw = if chroma_444 { w } else { w.div_ceil(2) };
+    let ch = if chroma_444 { h } else { h.div_ceil(2) };
+    let bpp = if bit_depth > 8 { 2usize } else { 1usize };
+    let y_bytes = w.checked_mul(h)?.checked_mul(bpp)?;
+    let uv_bytes = cw.checked_mul(ch)?.checked_mul(bpp)?;
+    let len = y_bytes.checked_add(uv_bytes.checked_mul(2)?)?;
     let mut data = Vec::new();
     data.try_reserve_exact(len).ok()?;
     data.resize(len, 0);
+
+    let write_sample = |buf: &mut [u8], idx: usize, val: u16| {
+        if bpp == 1 {
+            buf[idx] = val as u8;
+        } else {
+            let [lo, hi] = val.to_le_bytes();
+            buf[idx * 2] = lo;
+            buf[idx * 2 + 1] = hi;
+        }
+    };
+
     if kind == "I420" {
-        let (mut input, mut output) = (0, 0);
-        for div in [1, 2, 2] {
-            let (iw, ih) = (sw.div_ceil(div), sh.div_ceil(div));
-            let (ow, oh) = (w / div, h / div);
-            let plane = src.get(input..input + iw * ih)?;
-            let dest = &mut data[output..output + ow * oh];
-            if iw == ow && ih == oh {
-                dest.copy_from_slice(plane);
+        let shift = bit_depth - 8;
+        let iw_y = sw;
+        let ih_y = sh;
+        let iw_uv = sw.div_ceil(2);
+        let ih_uv = sh.div_ceil(2);
+        let y_src = src.get(0..iw_y * ih_y)?;
+        let u_src = src.get(iw_y * ih_y..iw_y * ih_y + iw_uv * ih_uv)?;
+        let v_src = src.get(iw_y * ih_y + iw_uv * ih_uv..iw_y * ih_y + 2 * iw_uv * ih_uv)?;
+        let (y_dst, uv_dst) = data.split_at_mut(y_bytes);
+        let (u_dst, v_dst) = uv_dst.split_at_mut(uv_bytes);
+        if bpp == 1 && iw_y == w && ih_y == h {
+            y_dst.copy_from_slice(y_src);
+        } else {
+            for y in 0..h {
+                let row = &y_src[scaled(y, ih_y, h) * iw_y..];
+                for x in 0..w {
+                    write_sample(y_dst, y * w + x, u16::from(row[scaled(x, iw_y, w)]) << shift);
+                }
+            }
+        }
+        for (plane_src, plane_dst) in [(u_src, u_dst), (v_src, v_dst)] {
+            if bpp == 1 && iw_uv == cw && ih_uv == ch {
+                plane_dst.copy_from_slice(plane_src);
             } else {
-                for (y, row) in dest.chunks_exact_mut(ow).enumerate() {
-                    let line = &plane[scaled(y, ih, oh) * iw..];
-                    for (x, val) in row.iter_mut().enumerate() {
-                        *val = line[scaled(x, iw, ow)];
+                for y in 0..ch {
+                    let row = &plane_src[scaled(y, ih_uv, ch) * iw_uv..];
+                    for x in 0..cw {
+                        write_sample(plane_dst, y * cw + x, u16::from(row[scaled(x, iw_uv, cw)]) << shift);
                     }
                 }
             }
-            input += iw * ih;
-            output += ow * oh;
         }
         return Some(data);
     }
+
     let red = match kind {
         "RGBA" => 0,
         "BGRA" => 2,
@@ -200,25 +252,54 @@ fn convert(
     if stride < sw * 4 || offset.checked_add((sh - 1).checked_mul(stride)?)?.checked_add(sw * 4)? > src.len() {
         return None;
     }
-    for y in (0..h).step_by(2) {
-        for x in (0..w).step_by(2) {
-            let (mut cb, mut cr) = (0., 0.);
-            for dy in 0..2 {
-                let row = offset + scaled(y + dy, sh, h) * stride;
-                for dx in 0..2 {
-                    let at = row + scaled(x + dx, sw, w) * 4;
-                    let r = SRGB_TO_709[src[at + red] as usize];
-                    let g = SRGB_TO_709[src[at + 1] as usize];
-                    let b = SRGB_TO_709[src[at + 2 - red] as usize];
-                    let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                    data[(y + dy) * w + x + dx] = (16. + 219. * luma).round() as u8;
-                    cb += (b - luma) / (2. * (1. - 0.0722));
-                    cr += (r - luma) / (2. * (1. - 0.2126));
-                }
+    let scale = f64::from(1u32 << (bit_depth - 8));
+    let max_val = f64::from((1u32 << bit_depth) - 1);
+    let (y_dst, uv_dst) = data.split_at_mut(y_bytes);
+    let (u_dst, v_dst) = uv_dst.split_at_mut(uv_bytes);
+
+    if chroma_444 {
+        for y in 0..h {
+            let row = offset + scaled(y, sh, h) * stride;
+            for x in 0..w {
+                let at = row + scaled(x, sw, w) * 4;
+                let r = SRGB_TO_709[src[at + red] as usize];
+                let g = SRGB_TO_709[src[at + 1] as usize];
+                let b = SRGB_TO_709[src[at + 2 - red] as usize];
+                let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                let cb = (b - luma) / (2. * (1. - 0.0722));
+                let cr = (r - luma) / (2. * (1. - 0.2126));
+                let idx = y * w + x;
+                write_sample(y_dst, idx, ((16. + 219. * luma) * scale).round().clamp(0., max_val) as u16);
+                write_sample(u_dst, idx, ((128. + 224. * cb) * scale).round().clamp(0., max_val) as u16);
+                write_sample(v_dst, idx, ((128. + 224. * cr) * scale).round().clamp(0., max_val) as u16);
             }
-            let at = area + (y / 2) * (w / 2) + x / 2;
-            data[at] = (128. + 56. * cb).round() as u8;
-            data[at + area / 4] = (128. + 56. * cr).round() as u8;
+        }
+    } else {
+        for cy in 0..ch {
+            let y0 = cy * 2;
+            let y1 = (y0 + 1).min(h - 1);
+            for cx in 0..cw {
+                let x0 = cx * 2;
+                let x1 = (x0 + 1).min(w - 1);
+                let (mut cb, mut cr, mut count) = (0., 0., 0.);
+                for y in [y0, y1] {
+                    let row = offset + scaled(y, sh, h) * stride;
+                    for x in [x0, x1] {
+                        let at = row + scaled(x, sw, w) * 4;
+                        let r = SRGB_TO_709[src[at + red] as usize];
+                        let g = SRGB_TO_709[src[at + 1] as usize];
+                        let b = SRGB_TO_709[src[at + 2 - red] as usize];
+                        let luma = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+                        write_sample(y_dst, y * w + x, ((16. + 219. * luma) * scale).round().clamp(0., max_val) as u16);
+                        cb += (b - luma) / (2. * (1. - 0.0722));
+                        cr += (r - luma) / (2. * (1. - 0.2126));
+                        count += 1.;
+                    }
+                }
+                let idx = cy * cw + cx;
+                write_sample(u_dst, idx, ((128. + 224. * (cb / count)) * scale).round().clamp(0., max_val) as u16);
+                write_sample(v_dst, idx, ((128. + 224. * (cr / count)) * scale).round().clamp(0., max_val) as u16);
+            }
         }
     }
     Some(data)
@@ -256,6 +337,7 @@ fn decoder_config<'s>(s: &Scope<'s>, cfg: &Config, pic: &Picture, description: O
 fn create<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<'s>> {
     let cfg = config(value)?.ok_or_else(|| JsError::dom("NotSupportedError", "Unsupported VideoEncoderConfig"))?;
     let encoder = PacketEncoder::new(&cfg.codec).map_err(|e| JsError::dom("NotSupportedError", e))?;
+    let layout = encoder.input_layout();
     let active = RefCell::new(Some((encoder, true, None::<Vec<u8>>)));
     Ok(s.function("videoPacketEncoder", move |s, _, a| {
         let op = a.get(0).to_string()?;
@@ -269,14 +351,23 @@ fn create<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Value<'s>> {
             _ => return Err(JsError::Type("Unknown VideoEncoder operation".into())),
         }
         let descriptor = frame(s, "pixels", a.get(1))?.as_object().ok_or(JsError::ContextDestroyed)?;
-        let pic = picture(s, descriptor, cfg.codec.width as usize, cfg.codec.height as usize)?;
-        let key = a.get(2).as_object().ok_or(JsError::ContextDestroyed)?.get_atom("keyFrame")?.to_bool();
+        let pic = picture(s, descriptor, cfg.codec.width as usize, cfg.codec.height as usize, layout)?;
+        let opts = a.get(2).as_object().ok_or(JsError::ContextDestroyed)?;
+        let key = opts.get_atom("keyFrame")?.to_bool();
+        let quantizer = opts
+            .get_atom("vp9")?
+            .as_object()
+            .map(|vp9| vp9.get_atom("quantizer"))
+            .transpose()?
+            .filter(|v| !v.is_undefined() && !v.is_null())
+            .map(|v| v.to_number().map(|n| n.clamp(0.0, 255.0) as u16))
+            .transpose()?;
         let (packet, changed) = {
             let mut active = active.borrow_mut();
             let (encoder, first, description) =
                 active.as_mut().ok_or_else(|| JsError::dom("InvalidStateError", "Encoder closed"))?;
             let packet = encoder
-                .encode(pic.timestamp, pic.duration, key, &pic.data)
+                .encode_with_qp(pic.timestamp, pic.duration, key, quantizer, &pic.data)
                 .map_err(|e| JsError::dom("EncodingError", e))?;
             let changed = *first || packet.description.as_ref().is_some_and(|v| Some(v) != description.as_ref());
             if changed {

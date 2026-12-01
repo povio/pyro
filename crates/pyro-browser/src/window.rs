@@ -359,8 +359,7 @@ impl JsClass for Window {
         def.method_this("reportError", 1, |s, _w, this, a| {
             pyro_webapi::report_error::report_error(s, this, &a, "Window", true)
         });
-        // No COOP/COEP isolation here.
-        def.getter("crossOriginIsolated", |s, _w| Ok(s.boolean(false)));
+        def.getter("crossOriginIsolated", |s, w| Ok(s.boolean(w.target.page.is_cross_origin_isolated())));
         // WindowOrWorkerGlobalScope `crossOriginEmbedderPolicy`: the document's own enforced policy.
         def.getter("crossOriginEmbedderPolicy", |s, w| {
             Ok(s.string(pyro_webapi::coep_report::embedder_policy_value(w.target.page.embedder_policy())))
