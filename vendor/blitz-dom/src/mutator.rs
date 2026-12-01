@@ -2000,7 +2000,7 @@ impl<'doc> DocumentMutator<'doc> {
                     self.eager_op_queue.push(SpecialOp::LoadIframe(node_id))
                 }
                 "embed" => self.eager_op_queue.push(SpecialOp::LoadImage(node_id)),
-                "iframe" => self.eager_op_queue.push(SpecialOp::LoadIframe(node_id)),
+                "iframe" | "frame" => self.eager_op_queue.push(SpecialOp::LoadIframe(node_id)),
                 // pyro: an `<object>` loads the image its `data` names (`load_image`), and is a
                 // form-associated element like those below.
                 "object" => {

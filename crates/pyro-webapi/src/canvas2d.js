@@ -1680,7 +1680,12 @@
         const made = filters.get(value);
         if (made !== undefined) return [1, made];
         const primitives = filterPrimitives(value, true);
-        if (primitives) return [1, filterElement(primitives)];
+        if (primitives) {
+          // A lone isotropic gaussianBlur is equivalent to CSS blur() and shares its exact blur path.
+          const blur = /^<feGaussianBlur stdDeviation="([^ ]+) \1"\/>$/.exec(primitives);
+          if (blur) return [0, `blur(${blur[1]}px)`];
+          return [1, filterElement(primitives)];
+        }
         // (DOMString or CanvasFilter): any other object is its string.
       }
       return [0, StringC(value)];

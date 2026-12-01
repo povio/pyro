@@ -16,6 +16,7 @@ pub(crate) fn is_replaced_element(tag_name: &LocalName) -> bool {
         || *tag_name == local_name!("audio")
         || *tag_name == local_name!("embed")
         || *tag_name == local_name!("iframe")
+        || *tag_name == local_name!("frame")
 }
 
 /// Whether `element` is an `<input>` in the Image Button state: the one
@@ -794,4 +795,7 @@ pub(crate) fn is_inline_box_element(tag_name: &LocalName) -> bool {
         || *tag_name == local_name!("input")
         || *tag_name == local_name!("textarea")
         || *tag_name == local_name!("button")
+        || *tag_name == local_name!("select")
+        || *tag_name == local_name!("progress")
+        || *tag_name == local_name!("meter")
 }

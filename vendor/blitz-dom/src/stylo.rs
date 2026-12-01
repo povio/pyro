@@ -2518,6 +2518,99 @@ impl Node {
             }
         }
 
+        // pyro: HTML § 15.5.2 ("Frames and framesets"): map `<frameset cols/rows>` to CSS grid
+        // track definitions, clamping huge numbers safely in f64 and scaling percentages > 100%.
+        if *tag == local_name!("frameset") && elem.name.ns == ns!(html) {
+            enum Track {
+                Px(f64),
+                Percent(f64),
+                Relative(f64),
+            }
+            let parse_tracks = |val: &str| -> Option<String> {
+                let mut tracks = Vec::new();
+                for raw in val.split(',') {
+                    let s = raw.trim_matches(|c: char| c.is_ascii_whitespace());
+                    if s.is_empty() {
+                        tracks.push(Track::Relative(1.0));
+                        continue;
+                    }
+                    let num_end = s
+                        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '+' || c == '-'))
+                        .unwrap_or(s.len());
+                    let num = s[..num_end].parse::<f64>().ok().filter(|n| n.is_finite());
+                    let rest = s[num_end..].trim_matches(|c: char| c.is_ascii_whitespace());
+                    if rest.starts_with('*') {
+                        tracks.push(Track::Relative(num.unwrap_or(1.0).max(0.0)));
+                    } else if rest.starts_with('%') {
+                        tracks.push(Track::Percent(num.unwrap_or(0.0).max(0.0)));
+                    } else if let Some(px) = num {
+                        tracks.push(Track::Px(px.max(0.0)));
+                    } else {
+                        tracks.push(Track::Relative(1.0));
+                    }
+                }
+                if tracks.is_empty() {
+                    return None;
+                }
+                let pct_sum: f64 = tracks
+                    .iter()
+                    .map(|t| match t {
+                        Track::Percent(p) => *p,
+                        _ => 0.0,
+                    })
+                    .sum();
+                let mut out = String::new();
+                for (i, t) in tracks.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    match *t {
+                        Track::Percent(p) => {
+                            let eff = if pct_sum > 100.0 && pct_sum.is_finite() {
+                                (p / pct_sum) * 100.0
+                            } else if pct_sum.is_infinite() {
+                                if p.is_infinite() { 100.0 } else { 0.0 }
+                            } else {
+                                p
+                            };
+                            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{eff}%"));
+                        }
+                        Track::Px(px) => {
+                            let clamped = px.min(1e7);
+                            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{clamped}px"));
+                        }
+                        Track::Relative(r) => {
+                            if pct_sum >= 100.0 || r <= 0.0 {
+                                out.push_str("0px");
+                            } else {
+                                let clamped = r.min(1e6);
+                                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{clamped}fr"));
+                            }
+                        }
+                    }
+                }
+                Some(out)
+            };
+            let cols = elem
+                .attrs()
+                .iter()
+                .find(|a| a.name.ns == ns!() && a.name.local == local_name!("cols"))
+                .and_then(|a| parse_tracks(a.value.as_str()))
+                .unwrap_or_else(|| "1fr".to_string());
+            let rows = elem
+                .attrs()
+                .iter()
+                .find(|a| a.name.ns == ns!() && a.name.local == local_name!("rows"))
+                .and_then(|a| parse_tracks(a.value.as_str()))
+                .unwrap_or_else(|| "1fr".to_string());
+            for decl in parse_svg_presentation_attr("grid-template-columns", &cols) {
+                push_style(decl);
+            }
+            for decl in parse_svg_presentation_attr("grid-template-rows", &rows) {
+                push_style(decl);
+            }
+        }
+
         // https://html.spec.whatwg.org/multipage/#the-lang-and-xml:lang-attributes
         let accepts_lang =elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
         let mut lang = None;
