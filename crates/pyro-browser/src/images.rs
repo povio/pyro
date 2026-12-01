@@ -1586,6 +1586,7 @@ impl Browser {
                     cancel: None,
                     request_state: (0, None, None),
                     outcome: None,
+                    env_change: false,
                 },
             );
         }

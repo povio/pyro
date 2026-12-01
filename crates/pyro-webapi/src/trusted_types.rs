@@ -839,7 +839,15 @@ fn can_compile(s: &Scope<'_>, page: &Rc<PageDom>, kind: &str, code: &str, rest: 
     }
     // A violation is reported otherwise, located at the script that called eval or Function. Asked after Trusted
     // Types passed `code`: with them enforced, CSP3 `'trusted-types-eval'` lets a policy allow compilation.
-    let location = if crate::csp::has_policies(page) { crate::csp::SourceLocation::running(s) } else { None };
+    let mut location = if crate::csp::has_policies(page) { crate::csp::SourceLocation::running(s) } else { None };
+    // JSC's stack frame for direct `eval(...)` points at `(`, 4 columns past the start of `eval`.
+    if kind == "eval" {
+        if let Some(loc) = location.as_mut() {
+            if loc.column > 4 {
+                loc.column -= 4;
+            }
+        }
+    }
     Ok(crate::csp::eval_allowed_at_tt(page, code, location.as_ref(), tt_level(page) == 2))
 }
 

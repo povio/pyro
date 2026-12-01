@@ -76,9 +76,9 @@ impl Dom {
     /// (each once, in order) from the slots they were assigned to, its old nodes are unassigned,
     /// and the slots of the trees concerned are checked for `slotchange`.
     pub fn slot_assign(&mut self, slot: NodeId, nodes: &[NodeId]) -> DomResult<()> {
-        self.check(slot)?;
+        let slot_idx = self.check(slot)?;
         let mut touched = vec![slot];
-        self.slot_state.manual.remove(&slot);
+        let old_manual = self.slot_state.manual.remove(&slot).unwrap_or_default();
         let mut set: Vec<NodeId> = Vec::with_capacity(nodes.len());
         for &node in nodes {
             if set.contains(&node) {
@@ -92,6 +92,7 @@ impl Dom {
             }
             set.push(node);
         }
+        let manual_changed = old_manual != set;
         self.slot_state.manual.insert(slot, set);
         self.slot_state.manual.retain(|_, list| !list.is_empty());
         // DOM "assign slottables for a tree" for the roots of the slots concerned.
@@ -108,6 +109,13 @@ impl Dom {
         let mut changed = false;
         for root in roots {
             changed |= self.check_slots_in_root(root);
+        }
+        // When `slot.assign(...)` changes this slot's manually assigned node list (even if the
+        // newly assigned nodes belong to a different host), signal `slotchange` on this slot.
+        if manual_changed && self.in_shadow_tree(slot_idx) && !self.slot_state.signaled.contains(&slot_idx) {
+            self.slot_state.signaled.push(slot_idx);
+            self.touch_hook();
+            changed = true;
         }
         if changed {
             // The flat tree changed without a light-tree mutation. Cached
