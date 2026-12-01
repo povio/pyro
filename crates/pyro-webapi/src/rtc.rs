@@ -53,6 +53,7 @@ where
         "RTCStatsReport",
         "RTCEncodedVideoFrame",
         "RTCEncodedAudioFrame",
+        "RTCRtpScriptTransform",
     );
 }
 
@@ -160,6 +161,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.boolean(blocked))
     })?;
     native.set_atom("checkWebRtcAllowlist", allowlist.value())?;
+    let post_rtc_transform = s.function("postRtcTransform", |s, _, a| {
+        crate::worker::post_rtc_transform(s, a.get(0), a.get(1), a.get(2))?;
+        Ok(s.undefined())
+    })?;
+    native.set_atom("postRtcTransform", post_rtc_transform.value())?;
     Ok(native)
 }
 
