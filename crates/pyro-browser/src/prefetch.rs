@@ -517,6 +517,7 @@ impl Browser {
         });
         let request = FetchRequest {
             accept_signature: None,
+            integrity: None,
             csp,
             required_csp: None,
             required_connection_allowlist: None,

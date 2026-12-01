@@ -684,7 +684,7 @@ impl Browser {
                     };
                     let raw_integrity = attr("integrity");
                     let has_integrity_attr = raw_integrity.is_some();
-                    let integrity = raw_integrity.filter(|v| !pyro_webapi::sri::is_empty(v));
+                    let integrity = raw_integrity;
                     let referrer_policy = crate::loader::element_referrer_policy(&dom, node);
                     // A compression dictionary alone (not also a preload or prefetch).
                     let dictionary = dictionary && kind == ResourceKind::Prefetch && !prefetch;
@@ -778,6 +778,7 @@ impl Browser {
         }
         let finish_url = url.clone();
         let cors = module || crossorigin.is_some();
+        let req_integrity = integrity.clone();
         let finish = move |b: &mut Browser, result: Result<crate::Resource, String>| {
             let _hold = hold;
             let result = preload_outcome(b, page, result, integrity.as_deref(), cors, module_type);
@@ -820,6 +821,7 @@ impl Browser {
             module: module_type,
             part: None,
             accept_signature: None,
+            integrity: req_integrity,
         };
         // CSP for the preload's destination, with the link's nonce.
         let Some(finish) = self.element_csp_check(page, &mut request, node, Box::new(finish)) else { return };
@@ -1115,6 +1117,7 @@ impl Browser {
                 module: None,
                 part: None,
                 accept_signature: None,
+                integrity: link.integrity.clone(),
             };
             if let Some(list) = &eh_csp {
                 if let (Some(dest), Ok(parsed)) = (crate::loader::csp_dest(&request), url::Url::parse(&url)) {
@@ -1282,6 +1285,7 @@ fn dictionary_request(
         module: None,
         part: None,
         accept_signature: None,
+        integrity: None,
     }
 }
 
@@ -1452,6 +1456,7 @@ impl Browser {
             module: None,
             part: None,
             accept_signature: None,
+            integrity: None,
         };
         let finish = if let Some(nonce) = nonce.filter(|n| !n.is_empty()) {
             let Some(finish) = self.nonce_csp_check(page, &mut request, &nonce, finish) else { return };
@@ -1720,6 +1725,7 @@ impl Browser {
             module: None,
             part: None,
             accept_signature: None,
+            integrity: None,
         };
         // CSP: default-src or any fetch directive (`RequestDest::Prefetch`), with the link's
         // nonce.

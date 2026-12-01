@@ -204,6 +204,9 @@ pub struct FetchRequest {
     /// The `Accept-Signature` value of a request with Ed25519 integrity metadata (Signature-based
     /// SRI, `pyro_webapi::signature_sri::accept_signature_for`), which the network loader sends.
     pub accept_signature: Option<String>,
+    /// The request's raw `integrity` attribute / import-map integrity metadata (`Request.integrity`),
+    /// forwarded to `pyro_net::Request::integrity` (visible to service worker `FetchEvent.request`).
+    pub integrity: Option<String>,
     /// The CSP guard of a request its initiator checked (`pyro_webapi::csp`): the client
     /// checks each redirect against it. `None`: unchecked, or no policy.
     pub csp: Option<std::sync::Arc<pyro_net::csp::RequestCsp>>,
@@ -605,6 +608,9 @@ impl ResourceLoader for NetLoader {
         let mut req = pyro_net::Request::get(url, destination);
         req.parser_priority = request.parser_priority;
         req.csp = request.csp.clone();
+        if let Some(integrity) = &request.integrity {
+            req.integrity.clone_from(integrity);
+        }
         // Signature-based SRI: the request asks for a signature by the keys of its integrity metadata.
         if let Some(value) = request.accept_signature.as_deref().and_then(|v| v.parse().ok()) {
             req.headers.insert(http::header::HeaderName::from_static("accept-signature"), value);
@@ -3272,11 +3278,9 @@ impl ScriptFetch {
     fn of(info: &pyro_dom::script::ScriptInfo) -> ScriptFetch {
         ScriptFetch {
             parser_priority: false,
-            // (Metadata with an Ed25519 key counts too: Signature-based SRI.)
-            integrity: info
-                .integrity
-                .clone()
-                .filter(|v| !pyro_webapi::sri::is_empty(v) || !pyro_webapi::signature_sri::parse_keys(v).is_empty()),
+            // Keep the raw attribute string for `Request.integrity` (visible to service workers);
+            // `integrity_error` ignores values with no valid hash metadata.
+            integrity: info.integrity.clone(),
             has_integrity_attr: info.integrity.is_some(),
             crossorigin: info.crossorigin.clone(),
             module: None,
@@ -3558,6 +3562,7 @@ impl Browser {
             module: None,
             part: None,
             accept_signature: None,
+            integrity: None,
         };
         let pending_id = loader_id.clone();
         // A speculation-rules prefetch of this URL, made by the document that navigates, answers it
@@ -5519,6 +5524,7 @@ impl Browser {
             module,
             part: None,
             accept_signature: integrity.as_deref().and_then(pyro_webapi::signature_sri::accept_signature_for),
+            integrity: integrity.clone(),
         };
         let cancel = self.fetch_document_resource(
             page,
@@ -6133,6 +6139,7 @@ impl Browser {
                     module: None,
                     part: None,
                     accept_signature: None,
+            integrity: None,
                 };
                 loader.fetch(
                     self,

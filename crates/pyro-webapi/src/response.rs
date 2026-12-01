@@ -530,6 +530,7 @@ pub(crate) struct Snapshot {
     /// 206 response").
     pub inner_status: u16,
     pub inner_vary_all: bool,
+    pub timing_allow_failed: bool,
 }
 impl Snapshot {
     pub(crate) fn ok(&self) -> bool {
@@ -562,6 +563,7 @@ pub(crate) fn snapshot(s: &Scope<'_>, response: Value<'_>) -> Option<Snapshot> {
     Some(Snapshot {
         inner_status,
         inner_vary_all,
+        timing_allow_failed: d.head.timing.timing_allow_failed,
         kind: type_of(&d),
         url: url_of(&d).to_owned(),
         status: status_of(&d),
@@ -597,6 +599,10 @@ pub(crate) struct RespondInfo {
     /// The MIME type and charset the network decided for the internal response (a response with two
     /// `Content-Type` lines has one of them, not the two joined): what the navigation's document is.
     pub internal_mime: Option<(String, Option<String>)>,
+    /// Whether any hop of the network fetch that produced this response failed the
+    /// `Timing-Allow-Origin` check (Resource Timing: a redirect chain where an earlier hop lacked
+    /// TAO stays tainted even if the final hop carries `Timing-Allow-Origin: *`).
+    pub timing_allow_failed: bool,
 }
 
 /// "ok", "not-response", "error" (a network error) or "used" (its body was used): Service Worker
@@ -627,6 +633,7 @@ pub(crate) fn respond_info(s: &Scope<'_>, response: Value<'_>) -> Option<Respond
         opaque_with_bytes: d.origin == Origin::Network && d.head.kind == ResponseKind::Opaque && !d.body.no_bytes(),
         redirected: redirected_of(&d),
         internal_mime: d.native_headers.then(|| (d.head.mime.clone(), d.head.charset.clone())),
+        timing_allow_failed: d.head.timing.timing_allow_failed,
         internal_headers: d.native_headers.then(|| {
             d.head
                 .headers
@@ -770,6 +777,7 @@ pub(crate) fn stored<'s>(
     status_text: String,
     headers: Vec<(String, String)>,
     redirected: bool,
+    timing_allow_failed: bool,
     body: Option<Vec<Bytes>>,
 ) -> JsResult<Value<'s>> {
     let (origin, kind) = match kind {
@@ -795,7 +803,7 @@ pub(crate) fn stored<'s>(
         kind,
         remote_addr: None,
         protocol: pyro_net::http::Version::HTTP_11,
-        timing: Default::default(),
+        timing: pyro_net::NetTiming { timing_allow_failed, ..Default::default() },
     };
     // A filtered response hides its `Cross-Origin-Resource-Policy` from script, but the cache keeps it
     // for the embedder policy check of a later `match` (and of a `put` of the response again).

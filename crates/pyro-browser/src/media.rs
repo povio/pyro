@@ -97,6 +97,7 @@ impl Browser {
             module: None,
             part,
             accept_signature: None,
+            integrity: None,
         };
         resource_loader.fetch_cancellable(
             self,

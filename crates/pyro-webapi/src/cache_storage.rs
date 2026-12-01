@@ -250,6 +250,7 @@ struct Stored {
     status_text: String,
     headers: Vec<(String, String)>,
     redirected: bool,
+    timing_allow_failed: bool,
     /// In the pieces the network delivered it in, which whatever else keeps
     /// the response's bytes (the protocol's body store) shares.
     body: Option<Vec<Bytes>>,
@@ -362,6 +363,7 @@ fn begin_put<'s>(
                     status_text: snap.status_text,
                     headers: snap.headers,
                     redirected: snap.redirected,
+                    timing_allow_failed: snap.timing_allow_failed,
                     body,
                 };
                 finish(s, Ok(Entry { url, request_url, method, headers, is_reload_navigation, is_history_navigation, response: Arc::new(stored) }));
@@ -490,6 +492,7 @@ fn response<'s>(s: &Scope<'s>, request_url: &str, stored: &Stored) -> JsResult<V
         stored.status_text.clone(),
         stored.headers.clone(),
         stored.redirected,
+        stored.timing_allow_failed,
         stored.body.clone(),
     )
 }
@@ -871,6 +874,7 @@ mod tests {
                 status_text: "OK".into(),
                 headers: Vec::new(),
                 redirected: false,
+                timing_allow_failed: false,
                 body: Some(vec![Bytes::from_static(body)]),
             }),
         })
