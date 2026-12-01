@@ -2991,9 +2991,11 @@ impl Node {
             None => false,
         };
 
-        // `scrollable_overflow` is stored in device (scaled) pixels, whereas the
-        // coordinates here are in CSS pixels, so unscale it before comparing.
-        let overflow = *self.scrollable_overflow();
+        // `scrollable_overflow` and `hit_overflow` are stored in device (scaled) pixels, whereas
+        // the coordinates here are in CSS pixels, so unscale before comparing. Including
+        // `hit_overflow` ensures ink-overflowing children of `contain: layout` boxes (e.g.
+        // `::scroll-marker` children of a `height: auto` `::scroll-marker-group`) are hit-tested.
+        let overflow = self.scrollable_overflow().union(*self.hit_overflow());
 
         let matches_overflow = x >= (overflow.x0 / scale) as f32
             && x <= (overflow.x1 / scale) as f32

@@ -568,6 +568,12 @@ impl BlitzGeometry {
                     dom.set_selection_tracked(r.has_content_visibility_auto(self.page));
                     r.set_content_visibility_selection(self.page, selection);
                     r.set_interaction_states(self.page, hovered, focused, active, focus_visible, style_only);
+                    let target_states = r.scroll_target_states(self.page);
+                    dom.set_scroll_target_states(
+                        target_states
+                            .into_iter()
+                            .filter_map(|(key, bits)| Some((pyro_dom::geometry::node_of(dom, key)?, bits))),
+                    );
                 }
             }
         });

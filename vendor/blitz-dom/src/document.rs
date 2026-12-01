@@ -4051,8 +4051,10 @@ impl BaseDocument {
         x: f32,
         y: f32,
     ) -> (Option<HitResult>, Option<crate::node::ScrollbarRef>) {
-        // Hit testing walks `paint_children` and the stacking contexts.
+        // Hit testing walks `paint_children` and the stacking contexts, and checks `hit_overflow`
+        // (which includes ink overflow of `contain: layout` boxes such as `::scroll-marker-group`).
         self.ensure_paint_tree();
+        self.ensure_hit_overflow();
         if TDocument::as_node(&self.root_node())
             .first_element_child()
             .is_none()

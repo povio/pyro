@@ -1931,6 +1931,11 @@ fn assigned_slot<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
 
 fn element_matches<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
     let page = n.page();
+    let sel = a.get(0).to_string().unwrap_or_default();
+    if sel.contains("target-current") || sel.contains("target-before") || sel.contains("target-after") {
+        let dom = page.dom.borrow();
+        let _ = page.layout().synced_geometry_source(&dom);
+    }
     let r = with_selector(&a, 0, "Element.matches", page, |q| page.dom.borrow().element_matches(n.id, q))?;
     Ok(s.boolean(r.js()?))
 }
