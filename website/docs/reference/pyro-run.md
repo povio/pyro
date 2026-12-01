@@ -496,6 +496,7 @@ From the first `Pyro.run` on, the page records its requests. `requests` in a run
 | `ms` | Duration, or `null` while in flight |
 | `requestHeaders`, `responseHeaders` | Header objects (`responseHeaders` is `null` without a response). Values of `authorization`, `proxy-authorization`, `cookie`, `cookie2`, `set-cookie`, `set-cookie2`, `x-api-key`, `x-auth-token`, `x-csrf-token` and `x-xsrf-token` are `[REDACTED]`. |
 | `postData` | Request body: text, or base64 with `postDataBase64: true`. Bodies over 1 MiB are cut off and marked `postDataTruncated: true`. |
+| `urlTruncated` | `true` when `url` is the `data:` URL of a subresource (an image, a font) longer than 1,024 bytes: the first 1,024 bytes are reported. A document's URL is always whole. |
 
 ## Pyro.act, Pyro.expect, Pyro.query {#single-step}
 

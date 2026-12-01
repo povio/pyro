@@ -199,11 +199,32 @@ pub(crate) fn latin1_to_string(b: &[u8]) -> String {
 
 /// UTF-16 as UTF-8, unpaired surrogates as U+FFFD; the buffer is sized for
 /// the common case (one byte per unit) up front.
+///
+/// Text that is mostly ASCII (a page of markup with a few names in it: one `Č` makes the whole
+/// string 16-bit) is narrowed a block at a time; only the blocks holding something else are
+/// decoded unit by unit.
 pub(crate) fn utf16_to_string(u: &[u16]) -> String {
     let mut out = String::with_capacity(u.len());
-    out.extend(char::decode_utf16(u.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+    let mut rest = u;
+    while !rest.is_empty() {
+        let blocks = rest.chunks_exact(BLOCK).take_while(|block| block.iter().fold(0, |all, &unit| all | unit) < 0x80).count();
+        let (ascii, tail) = rest.split_at(blocks * BLOCK);
+        // SAFETY: every unit is below 0x80: ASCII, which is UTF-8.
+        unsafe { out.as_mut_vec() }.extend(ascii.iter().map(|&unit| unit as u8));
+        // The block that is not ASCII, and the low surrogate of a pair it ends in the middle of.
+        let mut end = tail.len().min(BLOCK);
+        if end < tail.len() && end > 0 && (0xD800..0xDC00).contains(&tail[end - 1]) {
+            end += 1;
+        }
+        let (other, tail) = tail.split_at(end);
+        out.extend(char::decode_utf16(other.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER)));
+        rest = tail;
+    }
     out
 }
+
+/// The units or bytes checked and converted together ([`utf16_to_string`], [`utf16_units`]).
+const BLOCK: usize = 32;
 
 /// The characters `s` stores (patched JSC), or `None` without the entry point.
 ///
@@ -229,7 +250,20 @@ unsafe fn stored_units<'a>(s: sys::JSStringRef) -> Option<crate::StringUnits<'a>
 pub(crate) fn utf16_units(s: &str) -> Vec<u16> {
     let len = utf16_len(s);
     let mut units = Vec::with_capacity(len);
-    units.extend(s.encode_utf16());
+    // ASCII blocks are widened as they are; a block holding something else is encoded
+    // character by character (as [`utf16_to_string`] decodes).
+    let mut rest = s;
+    while !rest.is_empty() {
+        let bytes = rest.as_bytes();
+        let blocks = bytes.chunks_exact(BLOCK).take_while(|block| block.iter().fold(0, |all, &b| all | b) < 0x80).count();
+        units.extend(bytes[..blocks * BLOCK].iter().map(|&b| u16::from(b)));
+        let mut end = (blocks * BLOCK + BLOCK).min(rest.len());
+        while !rest.is_char_boundary(end) {
+            end += 1;
+        }
+        units.extend(rest[blocks * BLOCK..end].encode_utf16());
+        rest = &rest[end..];
+    }
     debug_assert_eq!(units.len(), len);
     units
 }
@@ -357,6 +391,34 @@ mod tests {
             assert!(j.eq_str(s));
         }
         assert!(!JsString::new("ab").eq_str("abc"));
+    }
+
+    #[test]
+    fn utf16_conversions_of_mostly_ascii_text_match_the_standard_ones() {
+        let ascii = "<div class=\"card\">Name</div>".repeat(40);
+        // Every kind of character and a lone surrogate of each half, at every place in a block
+        // and across the blocks' edges.
+        for special in ["Č", "ž", "€", "🐸", "\u{7f}", "\u{80}"] {
+            for at in (0..70).chain([127, 128, 129, 500]) {
+                let text = format!("{}{special}{}{special}{special}", &ascii[..at], &ascii[at..]);
+                let units: Vec<u16> = text.encode_utf16().collect();
+                assert_eq!(utf16_units(&text), units, "{special} at {at}");
+                assert_eq!(utf16_to_string(&units), text, "{special} at {at}");
+            }
+        }
+        for lone in [0xD800u16, 0xDBFF, 0xDC00, 0xDFFF] {
+            for at in (0..70).chain([127, 128, 129]) {
+                let mut units: Vec<u16> = ascii.encode_utf16().collect();
+                units.insert(at, lone);
+                units.push(lone);
+                assert_eq!(utf16_to_string(&units), String::from_utf16_lossy(&units), "{lone:#x} at {at}");
+                // A pair split by a block's edge stays a pair.
+                units.insert(at + 1, 0xDC01);
+                assert_eq!(utf16_to_string(&units), String::from_utf16_lossy(&units), "{lone:#x} and a low at {at}");
+            }
+        }
+        assert_eq!(utf16_to_string(&[]), "");
+        assert!(utf16_units("").is_empty());
     }
 
     #[test]

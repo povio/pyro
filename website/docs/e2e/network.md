@@ -111,6 +111,7 @@ The run fails with the reason the step was still waiting:
 | `responseHeaders` | Once the response head arrived, else `null` |
 | `postData` | The request body as text; base64 with `postDataBase64: true` when it is not UTF-8 |
 | `postDataTruncated` | `true` when the body was longer than 1 MiB and was cut there |
+| `urlTruncated` | `true` when `url` is a `data:` URL of a subresource (an image, a font) longer than 1,024 bytes and was cut there; a document's URL is always whole |
 
 The values of `authorization`, `proxy-authorization`, `cookie`, `cookie2`, `set-cookie`, `set-cookie2`, `x-api-key`, `x-auth-token`, `x-csrf-token` and `x-xsrf-token` are replaced by `[REDACTED]` in the log and in error messages. `.headers({...})` still matches the real values.
 
