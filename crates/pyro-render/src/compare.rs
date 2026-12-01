@@ -1,8 +1,150 @@
 //! PNG/JPEG/YUV encoding, PNG decoding and pixel comparison.
 
 use std::cell::RefCell;
+use std::collections::VecDeque;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use crate::RgbaImage;
+
+type ErasedTask = Box<dyn FnOnce() + Send + 'static>;
+
+struct PoolJob {
+    task: ErasedTask,
+    remaining: Arc<AtomicUsize>,
+    done: Arc<(Mutex<()>, Condvar)>,
+    panicked: Arc<AtomicBool>,
+}
+
+struct SharedPool {
+    queue: Mutex<VecDeque<PoolJob>>,
+    wake: Condvar,
+}
+
+fn worker_pool() -> &'static Arc<SharedPool> {
+    static POOL: OnceLock<Arc<SharedPool>> = OnceLock::new();
+    POOL.get_or_init(|| {
+        let pool = Arc::new(SharedPool { queue: Mutex::new(VecDeque::new()), wake: Condvar::new() });
+        let workers = std::thread::available_parallelism().map_or(1, |n| n.get()).min(BANDS).saturating_sub(1);
+        for i in 0..workers {
+            let p = pool.clone();
+            let _ = std::thread::Builder::new().name(format!("pyro-pool-{i}")).spawn(move || loop {
+                let job = {
+                    let mut q = p.queue.lock().unwrap_or_else(|e| e.into_inner());
+                    loop {
+                        if let Some(job) = q.pop_front() {
+                            break job;
+                        }
+                        q = p.wake.wait(q).unwrap_or_else(|e| e.into_inner());
+                    }
+                };
+                run_pool_job(job);
+            });
+        }
+        pool
+    })
+}
+
+fn run_pool_job(job: PoolJob) {
+    if catch_unwind(AssertUnwindSafe(job.task)).is_err() {
+        job.panicked.store(true, Ordering::Release);
+    }
+    if job.remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let (lock, cv) = &*job.done;
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cv.notify_all();
+    }
+}
+
+/// Runs `tasks` in parallel on a persistent small worker pool (plus the calling
+/// thread), waiting for all tasks to finish before returning so borrowed
+/// references in `tasks` remain valid. Keeping worker threads alive preserves
+/// `thread_local! turbojpeg::Compressor` instances across frames.
+pub(crate) fn run_parallel<'a, F>(mut tasks: Vec<F>) -> bool
+where
+    F: FnOnce() + Send + 'a,
+{
+    let n = tasks.len();
+    if n == 0 {
+        return true;
+    }
+    if n == 1 {
+        let task = tasks.pop().unwrap();
+        return catch_unwind(AssertUnwindSafe(task)).is_ok();
+    }
+    let pool = worker_pool();
+    let remaining = Arc::new(AtomicUsize::new(n));
+    let done = Arc::new((Mutex::new(()), Condvar::new()));
+    let panicked = Arc::new(AtomicBool::new(false));
+
+    // Guard ensures we wait for all workers to finish touching `'a` borrows
+    // even if the calling thread unwinds.
+    struct WaitGuard {
+        remaining: Arc<AtomicUsize>,
+        done: Arc<(Mutex<()>, Condvar)>,
+    }
+    impl Drop for WaitGuard {
+        fn drop(&mut self) {
+            let (lock, cv) = &*self.done;
+            let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+            while self.remaining.load(Ordering::Acquire) > 0 {
+                g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+            }
+        }
+    }
+    let _guard = WaitGuard { remaining: remaining.clone(), done: done.clone() };
+
+    // Keep the first task for the calling thread; enqueue the rest for workers.
+    let first = tasks.remove(0);
+    {
+        let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+        for task in tasks {
+            let boxed: Box<dyn FnOnce() + Send + 'a> = Box::new(task);
+            // SAFETY: `_guard` blocks until `remaining == 0`, guaranteeing every
+            // worker finishes executing `boxed` before `'a` ends.
+            let erased: ErasedTask = unsafe { std::mem::transmute(boxed) };
+            q.push_back(PoolJob {
+                task: erased,
+                remaining: remaining.clone(),
+                done: done.clone(),
+                panicked: panicked.clone(),
+            });
+        }
+        pool.wake.notify_all();
+    }
+
+    // Run our own task on the calling thread.
+    if catch_unwind(AssertUnwindSafe(first)).is_err() {
+        panicked.store(true, Ordering::Release);
+    }
+    if remaining.fetch_sub(1, Ordering::AcqRel) == 1 {
+        let (lock, cv) = &*done;
+        let _g = lock.lock().unwrap_or_else(|e| e.into_inner());
+        cv.notify_all();
+    }
+
+    // Help drain any queued tasks so we never stall even on 1-core machines.
+    while remaining.load(Ordering::Acquire) > 0 {
+        let next = {
+            let mut q = pool.queue.lock().unwrap_or_else(|e| e.into_inner());
+            q.pop_front()
+        };
+        match next {
+            Some(job) => run_pool_job(job),
+            None => {
+                let (lock, cv) = &*done;
+                let mut g = lock.lock().unwrap_or_else(|e| e.into_inner());
+                while remaining.load(Ordering::Acquire) > 0 {
+                    g = cv.wait(g).unwrap_or_else(|e| e.into_inner());
+                }
+                break;
+            }
+        }
+    }
+    drop(_guard);
+    !panicked.load(Ordering::Acquire)
+}
 
 /// PNG at `Compression::Fast` with the `Sub` row filter: encoding is the
 /// largest cost of a classic screenshot after layout, and the `png` crate's
@@ -58,19 +200,20 @@ fn encode_jpeg_in(img: &RgbaImage, quality: u8, bands: usize) -> Result<Vec<u8>,
     if bands <= 1 || rows / 16 * width.div_ceil(16) > usize::from(u16::MAX) {
         return compress_jpeg(&img.data, width, height, quality);
     }
-    let parts = std::thread::scope(|s| {
-        let threads: Vec<_> = img
-            .data
-            .chunks(rows * width * 4)
-            .map(|band| s.spawn(move || compress_jpeg(band, width, band.len() / (width * 4), quality)))
-            .collect();
-        threads
-            .into_iter()
-            .map(|t| t.join().unwrap_or_else(|_| Err("the JPEG encoder panicked".into())))
-            .collect::<Vec<Result<Vec<u8>, String>>>()
-    })
-    .into_iter()
-    .collect::<Result<Vec<_>, String>>()?;
+    let chunks: Vec<&[u8]> = img.data.chunks(rows * width * 4).collect();
+    let mut results: Vec<Result<Vec<u8>, String>> =
+        (0..chunks.len()).map(|_| Err("the JPEG encoder panicked".into())).collect();
+    let tasks: Vec<_> = chunks
+        .into_iter()
+        .zip(results.iter_mut())
+        .map(|(band, slot)| {
+            move || {
+                *slot = compress_jpeg(band, width, band.len() / (width * 4), quality);
+            }
+        })
+        .collect();
+    run_parallel(tasks);
+    let parts = results.into_iter().collect::<Result<Vec<_>, String>>()?;
     splice(&parts, height as u16, (rows / 16 * width.div_ceil(16)) as u16)
 }
 
@@ -178,15 +321,17 @@ pub fn encode_yuv420p(img: &RgbaImage, width: u32, height: u32) -> Vec<u8> {
     let (ys, uv) = out.split_at_mut(w * h);
     let (us, vs) = uv.split_at_mut(cw * ch);
     let parts = ys.chunks_mut(2 * rows * w).zip(us.chunks_mut(rows * cw)).zip(vs.chunks_mut(rows * cw));
-    std::thread::scope(|s| {
+    if bands > 1 {
+        let tasks: Vec<_> = parts
+            .enumerate()
+            .map(|(k, ((y, u), v))| move || yuv420p_band(img, w, h, k * rows, y, u, v))
+            .collect();
+        run_parallel(tasks);
+    } else {
         for (k, ((y, u), v)) in parts.enumerate() {
-            if bands > 1 {
-                s.spawn(move || yuv420p_band(img, w, h, k * rows, y, u, v));
-            } else {
-                yuv420p_band(img, w, h, k * rows, y, u, v);
-            }
+            yuv420p_band(img, w, h, k * rows, y, u, v);
         }
-    });
+    }
     out
 }
 

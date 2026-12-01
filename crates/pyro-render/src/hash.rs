@@ -2,13 +2,25 @@
 //! match whose hash equals the baseline's skips raster and compare.
 
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 use anyrender::recording::{RenderCommand, Scene};
 use anyrender::Paint;
 use kurbo::{Affine, BezPath, PathEl};
-use peniko::Color;
+use peniko::{Color, GradientKind};
 use xxhash_rust::xxh3::{xxh3_64, Xxh3};
+
+/// Zero-allocation `fmt::Write` sink directly into an `Xxh3` hasher for
+/// complex/opaque types (e.g. SVG filter graphs) without allocating a `String`.
+struct Xxh3Writer<'a>(&'a mut Xxh3);
+
+impl std::fmt::Write for Xxh3Writer<'_> {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        self.0.update(s.as_bytes());
+        Ok(())
+    }
+}
 
 /// Hash of every command of `scene` and the image size. Glyph fonts and
 /// images are hashed by content, memoized per blob in `blob_hashes` (a blob's
@@ -32,7 +44,7 @@ pub fn scene_hash(scene: &Scene, width: u32, height: u32, blob_hashes: &mut Hash
                 affine(&mut h, &c.transform);
                 path(&mut h, &c.clip);
                 if c.filter.is_some() || c.backdrop_filter.is_some() {
-                    h.update(format!("{:?}{:?}", c.filter, c.backdrop_filter).as_bytes());
+                    let _ = write!(Xxh3Writer(&mut h), "{:?}{:?}", c.filter, c.backdrop_filter);
                 }
             }
             RenderCommand::PushClipLayer(c) => {
@@ -75,7 +87,15 @@ pub fn scene_hash(scene: &Scene, width: u32, height: u32, blob_hashes: &mut Hash
                 h.update(&c.embolden.y.to_bits().to_le_bytes());
                 match &c.style {
                     peniko::Style::Fill(f) => h.update(&[0, *f as u8]),
-                    s => h.update(format!("{s:?}").as_bytes()),
+                    peniko::Style::Stroke(s) => {
+                        h.update(&[1, s.join as u8, s.start_cap as u8, s.end_cap as u8]);
+                        for v in [s.width, s.miter_limit, s.dash_offset] {
+                            h.update(&v.to_bits().to_le_bytes());
+                        }
+                        for v in s.dash_pattern.iter() {
+                            h.update(&v.to_bits().to_le_bytes());
+                        }
+                    }
                 }
                 paint(&mut h, &c.brush, blob_hashes);
                 h.update(&c.brush_alpha.to_bits().to_le_bytes());
@@ -132,19 +152,50 @@ fn paint(h: &mut Xxh3, p: &Paint, blob_hashes: &mut HashMap<u64, u64>) {
             color(h, c);
         }
         Paint::Gradient(g) => {
-            h.update(&[1]);
-            h.update(format!("{g:?}").as_bytes());
+            h.update(&[1, g.extend as u8, g.interpolation_cs as u8, g.hue_direction as u8]);
+            match &g.kind {
+                GradientKind::Linear(l) => {
+                    h.update(&[0]);
+                    for v in [l.start.x, l.start.y, l.end.x, l.end.y] {
+                        h.update(&v.to_bits().to_le_bytes());
+                    }
+                }
+                GradientKind::Radial(r) => {
+                    h.update(&[1]);
+                    for v in [r.start_center.x, r.start_center.y, r.end_center.x, r.end_center.y] {
+                        h.update(&v.to_bits().to_le_bytes());
+                    }
+                    h.update(&r.start_radius.to_bits().to_le_bytes());
+                    h.update(&r.end_radius.to_bits().to_le_bytes());
+                }
+                GradientKind::Sweep(s) => {
+                    h.update(&[2]);
+                    for v in [s.center.x, s.center.y] {
+                        h.update(&v.to_bits().to_le_bytes());
+                    }
+                    h.update(&s.start_angle.to_bits().to_le_bytes());
+                    h.update(&s.end_angle.to_bits().to_le_bytes());
+                }
+            }
+            h.update(&(g.stops.0.len() as u32).to_le_bytes());
+            for stop in &g.stops.0 {
+                h.update(&stop.offset.to_bits().to_le_bytes());
+                for c in stop.color.components {
+                    h.update(&c.to_bits().to_le_bytes());
+                }
+                h.update(&[stop.color.cs as u8]);
+            }
         }
         Paint::Image(i) => {
-            h.update(&[2]);
+            h.update(&[2, i.sampler.x_extend as u8, i.sampler.y_extend as u8, i.sampler.quality as u8]);
+            h.update(&i.sampler.alpha.to_bits().to_le_bytes());
             let blob = &i.image.data;
             let ih = *blob_hashes.entry(blob.id()).or_insert_with(|| xxh3_64(blob.data()));
             h.update(&ih.to_le_bytes());
-            h.update(format!("{:?}", i.sampler).as_bytes());
         }
         Paint::Resource(r) => {
             h.update(&[3]);
-            h.update(format!("{r:?}").as_bytes());
+            let _ = write!(Xxh3Writer(h), "{r:?}");
         }
         // Opaque backend-specific paint: hash identity only.
         Paint::Custom(c) => {

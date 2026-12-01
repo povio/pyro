@@ -30,7 +30,7 @@ use std::time::Instant;
 use pyro_browser::{Browser, PageId, ResourceKind};
 use pyro_dom::NodeId;
 use pyro_render::worker::{Baseline, Captured, ImageFormat, Job, MatchOptions, MatchOutcome, RawFormat, RenderWorker};
-use pyro_render::{Area, Backend, Fetcher, Live, Snapshot, Timings, Tree, TreeKind, TreeNode};
+use pyro_render::{Area, Backend, DeltaOp, Fetcher, Live, Snapshot, Timings, Tree, TreeKind, TreeNode};
 use pyro_runtime::LoopHandle;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -109,11 +109,17 @@ struct MatchWait {
     snapshot_ms: f64,
 }
 
-/// The latest node list sent for a page, and the render stamp it was built at.
+/// The latest render state sent for a page, and the render stamp it was built at.
 struct LiveTree {
     stamp: (u64, u64, u64),
     tree: Arc<Tree>,
     sheets: HashMap<String, String>,
+    base_url: String,
+    document_url: Option<String>,
+    resource_scope: String,
+    facts: (bool, Option<String>, bool, bool),
+    invalidations: u64,
+    sheet_hashes: Vec<(NodeId, bool, u64)>,
 }
 
 /// Render state of one connection.
@@ -499,6 +505,80 @@ pub(super) fn convert(t: pyro_dom::snapshot::RenderTree) -> Tree {
     }
 }
 
+fn ops_may_replace_input(ops: &[DeltaOp]) -> bool {
+    let is_input = |kind: &TreeKind| {
+        matches!(kind, TreeKind::Element { name, .. } if &*name.local == "input")
+    };
+    ops.iter().any(|op| match op {
+        DeltaOp::Node { kind, .. } => is_input(kind),
+        DeltaOp::Children { nodes, .. } => nodes.iter().any(|n| is_input(&n.kind)),
+    })
+}
+
+fn convert_delta(d: pyro_dom::snapshot::RenderDelta) -> Vec<DeltaOp> {
+    use pyro_dom::snapshot::{DeltaOp as D, RenderNodeKind};
+    let kind = |k| match k {
+        RenderNodeKind::Element { name, attrs } => TreeKind::Element { name, attrs },
+        RenderNodeKind::Text(t) => TreeKind::Text(t),
+    };
+    d.ops
+        .into_iter()
+        .map(|op| match op {
+            D::Node { key, kind: k } => DeltaOp::Node { key, kind: kind(k) },
+            D::Children { parent, kids, nodes } => DeltaOp::Children {
+                parent,
+                kids,
+                nodes: nodes
+                    .into_iter()
+                    .map(|n| TreeNode { key: n.key, parent: n.parent, kind: kind(n.kind) })
+                    .collect(),
+            },
+        })
+        .collect()
+}
+
+fn sheet_hashes(dom: &pyro_dom::Dom, style: &pyro_dom::style::StyleEngine) -> Vec<(NodeId, bool, u64)> {
+    style
+        .sheet_owners()
+        .into_iter()
+        .map(|owner| {
+            let is_style = dom
+                .node(owner)
+                .ok()
+                .and_then(|n| n.element())
+                .is_some_and(|e| e.is_html() && &*e.name.local == "style");
+            (owner, is_style, style.sheet_revision(dom, owner).unwrap_or_default())
+        })
+        .collect()
+}
+
+fn changed_style_sheets(
+    dom: &pyro_dom::Dom,
+    style: &pyro_dom::style::StyleEngine,
+    last: &mut Vec<(NodeId, bool, u64)>,
+) -> Option<Vec<NodeId>> {
+    let now = sheet_hashes(dom, style);
+    let mut changed = Vec::new();
+    for &(owner, is_style, hash) in &now {
+        match last.iter().find(|s| s.0 == owner) {
+            Some(&(_, _, old)) if old == hash => {}
+            Some(_) if is_style => changed.push(owner),
+            Some(_) => return None,
+            None if is_style => {
+                if style.sheet_text(dom, owner).is_some() {
+                    changed.push(owner);
+                }
+            }
+            None => return None,
+        }
+    }
+    if last.iter().any(|s| !s.1 && !now.iter().any(|n| n.0 == s.0)) {
+        return None;
+    }
+    *last = now;
+    Some(changed)
+}
+
 fn ms(d: std::time::Duration) -> f64 {
     d.as_secs_f64() * 1e3
 }
@@ -577,19 +657,113 @@ impl EngineHost {
         let dom = frame.page_dom.clone().ok_or_else(|| CdpError::server("page has no document"))?;
         let stamp = dom.render_stamp();
         let base_url = dom.render_base_url(&frame.base_url);
-        let (s, live) = match self.renders.live.get(&pid) {
-            // Unchanged: the same `Arc`, which the render thread does not diff.
-            Some(l) if l.stamp == stamp => {
+        let document_url = (frame.url != base_url).then(|| frame.url.clone());
+        let resource_scope = format!(
+            "{}:{}",
+            frame.loader_id.0,
+            self.thread.browser.layout_bodies(pid).map_or(0, |bodies| bodies.policy_revision())
+        );
+        let (facts, invalidations) = {
+            let d = dom.dom.borrow();
+            let doc = dom.document();
+            let l = dom.layout();
+            (
+                (
+                    d.is_xml_document(doc),
+                    d.content_language(doc).map(str::to_owned),
+                    d.is_quirks_mode(doc),
+                    d.is_limited_quirks_mode(doc),
+                ),
+                l.style().invalidations(),
+            )
+        };
+        let (s, live, delta) = {
+            let same_doc = self.renders.live.get(&pid).is_some_and(|l| {
+                l.stamp.0 == stamp.0
+                    && l.base_url == base_url
+                    && l.document_url == document_url
+                    && l.resource_scope == resource_scope
+                    && l.facts == facts
+            });
+            if same_doc && self.renders.live[&pid].stamp == stamp {
+                // Unchanged: empty delta, zero diffing on the render thread.
+                let l = &self.renders.live[&pid];
                 let mut s = dom.render_view();
                 s.sheets = l.sheets.clone();
-                (s, l.tree.clone())
-            }
-            _ => {
-                let mut s = dom.render_snapshot_tree(&base_url, None);
-                let tree = Arc::new(convert(s.tree.take().unwrap_or_default()));
-                let sheets = s.sheets.clone();
-                self.renders.live.insert(pid, LiveTree { stamp, tree: tree.clone(), sheets });
-                (s, tree)
+                (s, l.tree.clone(), Some(Vec::new()))
+            } else {
+                let mut incremental = None;
+                if same_doc {
+                    let l = self.renders.live.get_mut(&pid).expect("live");
+                    let restyled = if l.stamp.2 == stamp.2 {
+                        Some(Vec::new())
+                    } else if l.invalidations == invalidations {
+                        let d = dom.dom.borrow();
+                        let layout = dom.layout();
+                        changed_style_sheets(&d, layout.style(), &mut l.sheet_hashes)
+                    } else {
+                        None
+                    };
+                    if let Some(restyled) = restyled {
+                        let ops = {
+                            let d = dom.dom.borrow();
+                            let layout = dom.layout();
+                            let style = layout.style();
+                            let style_text = |owner: NodeId| style.sheet_text(&d, owner).map(str::to_owned);
+                            let stylesheet_href = |link: NodeId| {
+                                let _ = style.sheet_text(&d, link)?;
+                                style.sheet_base_url(&d, link, &base_url)
+                            };
+                            let adopted = |scope: NodeId| style.adopted_sheets(scope);
+                            let opts = pyro_dom::snapshot::RenderHtml {
+                                style_text: &style_text,
+                                stylesheet_href: &stylesheet_href,
+                                mark: None,
+                                adopted: style.has_adopted().then_some(&adopted as _),
+                            };
+                            d.render_delta(dom.document(), l.stamp.1, &opts).map(|mut delta| {
+                                delta.ops.extend(restyled.iter().filter_map(|&owner| d.render_style_text(owner, &opts)));
+                                convert_delta(delta)
+                            })
+                        };
+                        if let Some(ops) = ops.filter(|ops| !ops_may_replace_input(ops)) {
+                            let mut s = dom.render_view();
+                            s.sheets = l.sheets.clone();
+                            l.stamp = stamp;
+                            l.invalidations = invalidations;
+                            l.tree = Arc::new(Tree::default());
+                            incremental = Some((s, l.tree.clone(), Some(ops)));
+                        }
+                    }
+                }
+                match incremental {
+                    Some(res) => res,
+                    None => {
+                        let mut s = dom.render_snapshot_tree(&base_url, None);
+                        let tree = Arc::new(convert(s.tree.take().unwrap_or_default()));
+                        let sheets = s.sheets.clone();
+                        let hashes = {
+                            let d = dom.dom.borrow();
+                            let layout = dom.layout();
+                            sheet_hashes(&d, layout.style())
+                        };
+                        self.renders.live.insert(
+                            pid,
+                            LiveTree {
+                                stamp,
+                                tree: tree.clone(),
+                                sheets,
+                                base_url: base_url.clone(),
+                                document_url: document_url.clone(),
+                                resource_scope: resource_scope.clone(),
+                                facts,
+                                invalidations,
+                                sheet_hashes: hashes,
+                            },
+                        );
+                        (s, tree, None)
+                    }
+                }
             }
         };
         let content_visibility = {
@@ -617,7 +791,7 @@ impl EngineHost {
             transition_frames,
             html: String::new(),
             frames,
-            document_url: (frame.url != base_url).then(|| frame.url.clone()),
+            document_url,
             base_url,
             sheets: s.sheets,
             width: s.width,
@@ -636,7 +810,7 @@ impl EngineHost {
             },
             scroll_x: s.scroll_x,
             scroll_y: s.scroll_y,
-            resource_scope: format!("{}:{}", frame.loader_id.0, self.thread.browser.layout_bodies(pid).map_or(0, |bodies| bodies.policy_revision())),
+            resource_scope,
             live: Some(Live {
                 page: pid.0 as u64,
                 tree: live,
@@ -685,6 +859,7 @@ impl EngineHost {
             selected_replaced: s.selected_replaced,
             caret: s.caret,
             url_target: s.url_target,
+            delta,
         })
     }
 
@@ -1260,6 +1435,11 @@ impl EngineHost {
             match f {
                 Finished::Fetched => fetched = true,
                 Finished::Capture(token, result) => {
+                    if let Err(e) = &result {
+                        if e.starts_with("renderer panicked:") {
+                            self.renders.live.clear();
+                        }
+                    }
                     let Some(wait) = self.renders.captures.remove(&token) else { continue };
                     let frame = match result {
                         Ok(c) => {
@@ -1276,6 +1456,11 @@ impl EngineHost {
                     self.out.push(frame);
                 }
                 Finished::Pdf(token, result) => {
+                    if let Err(e) = &result {
+                        if e.starts_with("renderer panicked:") {
+                            self.renders.live.clear();
+                        }
+                    }
                     let Some(wait) = self.renders.captures.remove(&token) else { continue };
                     let frame = match result {
                         Ok(o) => {
@@ -1288,13 +1473,25 @@ impl EngineHost {
                     self.out.push(frame);
                 }
                 Finished::Match(token, result) => {
+                    if let Err(e) = &result {
+                        if e.starts_with("renderer panicked:") {
+                            self.renders.live.clear();
+                        }
+                    }
                     let Some(wait) = self.renders.matches.remove(&token) else { continue };
                     let total = ms(wait.started.elapsed());
                     let outcome =
                         result.map_err(CdpError::server).and_then(|o| match_result(&wait.name, o, &wait, total));
                     *wait.settled.borrow_mut() = Some(outcome);
                 }
-                Finished::Frame(token, result) => self.screencast_rendered(token, result),
+                Finished::Frame(token, result) => {
+                    if let Err(e) = &result {
+                        if e.starts_with("renderer panicked:") {
+                            self.renders.live.clear();
+                        }
+                    }
+                    self.screencast_rendered(token, result);
+                }
                 Finished::Written(id, result) => self.screencast_written(id, result),
             }
         }

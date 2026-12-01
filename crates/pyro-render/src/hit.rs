@@ -116,9 +116,34 @@ struct Descent<'a> {
 /// ancestors (see the module docs). `shifted`: the keys of the elements
 /// pyro-dom shifts (scrolled containers, sticky boxes); `offset`: the shift
 /// of any element's box, consulted when `shifted` is not empty.
-/// The items of a flex or grid container `id`, in `children` (its DOM children), in order-modified document
-/// order (the stable sort by `order`): a no-op for any other box and while no child has an `order`.
-pub(crate) fn order_items(doc: &BaseDocument, id: NodeId, children: &mut [NodeId]) {
+#[derive(Default)]
+struct HitScratch {
+    transforms: FxHashMap<NodeId, (Affine, bool, bool)>,
+    no_cull: FxHashSet<NodeId>,
+    unions: FxHashMap<NodeId, Rect>,
+    inline_growth: FxHashMap<NodeId, (f64, f64)>,
+    rows: FxHashMap<NodeId, Rect>,
+    columns: FxHashSet<NodeId>,
+    path: Vec<Path>,
+}
+
+impl HitScratch {
+    fn clear(&mut self) {
+        self.transforms.clear();
+        self.no_cull.clear();
+        self.unions.clear();
+        self.inline_growth.clear();
+        self.rows.clear();
+        self.columns.clear();
+        self.path.clear();
+    }
+}
+
+thread_local! {
+    static HIT_SCRATCH: std::cell::RefCell<HitScratch> = std::cell::RefCell::new(HitScratch::default());
+}
+
+fn needs_item_order(doc: &BaseDocument, id: NodeId, children: &[NodeId]) -> bool {
     let ordered = doc.get_node(id).is_some_and(|n| {
         n.primary_styles().is_some_and(|s| {
             matches!(
@@ -127,7 +152,13 @@ pub(crate) fn order_items(doc: &BaseDocument, id: NodeId, children: &mut [NodeId
             )
         })
     });
-    if ordered && children.iter().any(|&c| doc.get_node(c).is_some_and(|n| n.order() != 0)) {
+    ordered && children.iter().any(|&c| doc.get_node(c).is_some_and(|n| n.order() != 0))
+}
+
+/// The items of a flex or grid container `id`, in `children` (its DOM children), in order-modified document
+/// order (the stable sort by `order`): a no-op for any other box and while no child has an `order`.
+pub(crate) fn order_items(doc: &BaseDocument, id: NodeId, children: &mut [NodeId]) {
+    if needs_item_order(doc, id, children) {
         children.sort_by_cached_key(|&c| doc.get_node(c).map_or(0, |n| n.order()));
     }
 }
@@ -141,6 +172,10 @@ pub(crate) fn candidates(
 ) -> Vec<HitVisit> {
     let doc = &m.doc;
     let scale = doc.viewport().scale_f64();
+    let mut scratch = HIT_SCRATCH
+        .try_with(|s| s.try_borrow_mut().map(|mut guard| std::mem::take(&mut *guard)).unwrap_or_default())
+        .unwrap_or_default();
+    scratch.clear();
     let mut d = Descent {
         g,
         doc,
@@ -149,14 +184,14 @@ pub(crate) fn candidates(
         offset,
         shifting: !shifted.is_empty(),
         scale,
-        transforms: FxHashMap::default(),
-        no_cull: FxHashSet::default(),
-        unions: FxHashMap::default(),
-        inline_growth: FxHashMap::default(),
-        rows: FxHashMap::default(),
+        transforms: scratch.transforms,
+        no_cull: scratch.no_cull,
+        unions: scratch.unions,
+        inline_growth: scratch.inline_growth,
+        rows: scratch.rows,
         multicol: doc.has_multicol(),
-        columns: FxHashSet::default(),
-        path: Vec::new(),
+        columns: scratch.columns,
+        path: scratch.path,
         out: Vec::new(),
         order: 0,
     };
@@ -173,6 +208,20 @@ pub(crate) fn candidates(
         d.visit(root.id);
     }
     let mut out = d.out;
+    let returned = HitScratch {
+        transforms: d.transforms,
+        no_cull: d.no_cull,
+        unions: d.unions,
+        inline_growth: d.inline_growth,
+        rows: d.rows,
+        columns: d.columns,
+        path: d.path,
+    };
+    let _ = HIT_SCRATCH.try_with(|s| {
+        if let Ok(mut guard) = s.try_borrow_mut() {
+            *guard = returned;
+        }
+    });
     out.sort_by_key(|v| v.order);
     out
 }
@@ -384,9 +433,10 @@ impl Descent<'_> {
         // block, an anonymous block claims them), which the descent, going
         // over DOM children, does not visit.
         self.open_hoisted(id, id);
-        let anonymous: Vec<NodeId> = node.anonymous_blocks.to_vec();
-        for a in anonymous {
-            self.open_hoisted(a, id);
+        if !node.anonymous_blocks.is_empty() {
+            for &a in &node.anonymous_blocks {
+                self.open_hoisted(a, id);
+            }
         }
         let descend = match cull {
             Some(r) => self.no_cull.contains(&id) || self.contains_any(&r, shift),
@@ -397,13 +447,23 @@ impl Descent<'_> {
                 self.enter_inline_roots(id);
                 self.enter_table(id);
             }
-            let mut children: Vec<NodeId> = self.doc.get_node(id).map(|n| n.children.to_vec()).unwrap_or_default();
-            // The items of a flex or grid container paint, so are hit, in order-modified document order
-            // (css-flexbox-1 § 5.4 "Z-Axis Ordering", css-grid-1 § 6.2): the visit order is the paint
-            // order the hit test breaks ties by (`order` above). WPT css-flexbox `hittest-overlapping-order`.
-            order_items(self.doc, id, &mut children);
-            for child in children {
-                blitz_dom::util::ensure_stack(|| self.visit(child));
+            if let Some(node) = self.doc.get_node(id) {
+                if !node.children.is_empty() {
+                    if needs_item_order(self.doc, id, &node.children) {
+                        let mut children: Vec<NodeId> = node.children.to_vec();
+                        // The items of a flex or grid container paint, so are hit, in order-modified document order
+                        // (css-flexbox-1 § 5.4 "Z-Axis Ordering", css-grid-1 § 6.2): the visit order is the paint
+                        // order the hit test breaks ties by (`order` above). WPT css-flexbox `hittest-overlapping-order`.
+                        children.sort_by_cached_key(|&c| self.doc.get_node(c).map_or(0, |n| n.order()));
+                        for child in children {
+                            blitz_dom::util::ensure_stack(|| self.visit(child));
+                        }
+                    } else {
+                        for &child in &node.children {
+                            blitz_dom::util::ensure_stack(|| self.visit(child));
+                        }
+                    }
+                }
             }
         }
         let p = self.path.pop().expect("the node's own path entry");
@@ -420,7 +480,12 @@ impl Descent<'_> {
     /// leave them out) are not culled.
     fn open_hoisted(&mut self, cb: NodeId, id: NodeId) {
         let Some(node) = self.doc.get_node(cb) else { return };
-        let hoisted: Vec<NodeId> = node.hoisted_children.borrow().to_vec();
+        let hoisted_ref = node.hoisted_children.borrow();
+        if hoisted_ref.is_empty() {
+            return;
+        }
+        let hoisted: Vec<NodeId> = hoisted_ref.to_vec();
+        drop(hoisted_ref);
         for h in hoisted {
             if self.doc.get_node(h).is_none() || !self.g.in_layout_tree(self.doc, h) {
                 continue;

@@ -168,14 +168,40 @@ fn instance(data: &FontData, coords: &[i16]) -> Option<Font> {
     Font::new_variable(font_bytes(data), data.index, &values)
 }
 
-/// Fonts and images converted for krilla, kept across documents.
+/// Maximum number of font faces retained in [`PdfCache`].
+const MAX_CACHED_FONTS: usize = 128;
+/// Maximum number of converted PDF images retained in [`PdfCache`].
+const MAX_CACHED_IMAGES: usize = 256;
+
+/// Fonts and images converted for krilla, kept across documents with LRU bounding.
 #[derive(Default)]
 pub struct PdfCache {
-    fonts: HashMap<(u64, u32), Option<FontEntry>>,
-    images: HashMap<u64, Option<krilla::image::Image>>,
+    tick: u64,
+    fonts: HashMap<(u64, u32), (u64, Option<FontEntry>)>,
+    images: HashMap<u64, (u64, Option<krilla::image::Image>)>,
 }
 
 impl PdfCache {
+    fn next_tick(&mut self) -> u64 {
+        self.tick = self.tick.wrapping_add(1);
+        self.tick
+    }
+
+    fn evict_lru<K: Eq + std::hash::Hash + Copy, V>(map: &mut HashMap<K, (u64, V)>, max: usize) {
+        if map.len() < max {
+            return;
+        }
+        let target = max / 2;
+        let mut by_age: Vec<(u64, K)> = map.iter().map(|(&k, (t, _))| (*t, k)).collect();
+        let drop_count = map.len().saturating_sub(target);
+        if drop_count > 0 && drop_count < by_age.len() {
+            by_age.select_nth_unstable_by_key(drop_count, |&(t, _)| t);
+            for &(_, k) in &by_age[..drop_count] {
+                map.remove(&k);
+            }
+        }
+    }
+
     /// The font of a run shaped at `coords` (a variable font's normalized
     /// coordinates; none or zeros are its default instance), and its face.
     ///
@@ -185,29 +211,35 @@ impl PdfCache {
     /// two instances that draw the same glyphs in the same order have the
     /// same name (readers tell fonts apart by object, not by name).
     fn font(&mut self, data: &FontData, coords: &[i16]) -> Option<(Font, &FontEntry)> {
-        let entry = self
-            .fonts
-            .entry((data.data.id(), data.index))
-            .or_insert_with(|| {
-                let font = Font::new(font_bytes(data), data.index)?;
-                let mut chars = Vec::new();
-                use skrifa::MetadataProvider;
-                if let Ok(f) = skrifa::FontRef::from_index(data.data.as_ref(), data.index) {
-                    // Mappings come in code point order.
-                    for (cp, gid) in f.charmap().mappings() {
-                        let (Some(c), glyph) = (char::from_u32(cp), gid.to_u32() as usize) else { continue };
-                        if glyph <= usize::from(u16::MAX) {
-                            if glyph >= chars.len() {
-                                chars.resize(glyph + 1, None);
-                            }
-                            chars[glyph].get_or_insert(c);
+        let key = (data.data.id(), data.index);
+        let now = self.next_tick();
+        if !self.fonts.contains_key(&key) {
+            Self::evict_lru(&mut self.fonts, MAX_CACHED_FONTS);
+        }
+        let slot = self.fonts.entry(key).or_insert_with(|| {
+            let font = match Font::new(font_bytes(data), data.index) {
+                Some(f) => f,
+                None => return (now, None),
+            };
+            let mut chars = Vec::new();
+            use skrifa::MetadataProvider;
+            if let Ok(f) = skrifa::FontRef::from_index(data.data.as_ref(), data.index) {
+                // Mappings come in code point order.
+                for (cp, gid) in f.charmap().mappings() {
+                    let (Some(c), glyph) = (char::from_u32(cp), gid.to_u32() as usize) else { continue };
+                    if glyph <= usize::from(u16::MAX) {
+                        if glyph >= chars.len() {
+                            chars.resize(glyph + 1, None);
                         }
+                        chars[glyph].get_or_insert(c);
                     }
                 }
-                let marker = data.data.as_ref() == blitz_dom::BULLET_FONT;
-                Some(FontEntry { font, instances: HashMap::new(), chars, marker })
-            })
-            .as_mut()?;
+            }
+            let marker = data.data.as_ref() == blitz_dom::BULLET_FONT;
+            (now, Some(FontEntry { font, instances: HashMap::new(), chars, marker }))
+        });
+        slot.0 = now;
+        let entry = slot.1.as_mut()?;
         let font = if coords.iter().all(|&c| c == 0) {
             entry.font.clone()
         } else if let Some(font) = entry.instances.get(coords) {
@@ -223,37 +255,41 @@ impl PdfCache {
 
     fn image(&mut self, brush: &ImageBrush) -> Option<krilla::image::Image> {
         let image = &brush.image;
-        self.images
-            .entry(image.data.id())
-            .or_insert_with(|| {
-                let (w, h) = (image.width, image.height);
-                // A JPEG a PDF reader shows as these pixels goes in as the file it is (a
-                // `/DCTDecode` stream): a tenth of the bytes, and nothing to deflate.
-                if let Some(jpeg) = pyro_raster::jpeg_source(image.data.id()) {
-                    let jpeg = krilla::image::Image::from_jpeg(krilla::Data::from(jpeg), false).ok();
-                    if let Some(jpeg) = jpeg.filter(|jpeg| jpeg.size() == (w, h)) {
-                        return Some(jpeg);
+        let key = image.data.id();
+        let now = self.next_tick();
+        if !self.images.contains_key(&key) {
+            Self::evict_lru(&mut self.images, MAX_CACHED_IMAGES);
+        }
+        let slot = self.images.entry(key).or_insert_with(|| {
+            let (w, h) = (image.width, image.height);
+            // A JPEG a PDF reader shows as these pixels goes in as the file it is (a
+            // `/DCTDecode` stream): a tenth of the bytes, and nothing to deflate.
+            if let Some(jpeg) = pyro_raster::jpeg_source(image.data.id()) {
+                let jpeg = krilla::image::Image::from_jpeg(krilla::Data::from(jpeg), false).ok();
+                if let Some(jpeg) = jpeg.filter(|jpeg| jpeg.size() == (w, h)) {
+                    return (now, Some(jpeg));
+                }
+            }
+            let src = image.data.data();
+            if w == 0 || h == 0 || src.len() < (w * h * 4) as usize {
+                return (now, None);
+            }
+            let mut rgba = src[..(w * h * 4) as usize].to_vec();
+            for px in rgba.chunks_exact_mut(4) {
+                if image.format == ImageFormat::Bgra8 {
+                    px.swap(0, 2);
+                }
+                if image.alpha_type == ImageAlphaType::AlphaPremultiplied && px[3] != 0 && px[3] != 255 {
+                    let a = px[3] as u32;
+                    for c in &mut px[..3] {
+                        *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
                     }
                 }
-                let src = image.data.data();
-                if w == 0 || h == 0 || src.len() < (w * h * 4) as usize {
-                    return None;
-                }
-                let mut rgba = src[..(w * h * 4) as usize].to_vec();
-                for px in rgba.chunks_exact_mut(4) {
-                    if image.format == ImageFormat::Bgra8 {
-                        px.swap(0, 2);
-                    }
-                    if image.alpha_type == ImageAlphaType::AlphaPremultiplied && px[3] != 0 && px[3] != 255 {
-                        let a = px[3] as u32;
-                        for c in &mut px[..3] {
-                            *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
-                        }
-                    }
-                }
-                Some(krilla::image::Image::from_rgba8(rgba, w, h))
-            })
-            .clone()
+            }
+            (now, Some(krilla::image::Image::from_rgba8(rgba, w, h)))
+        });
+        slot.0 = now;
+        slot.1.clone()
     }
 }
 
@@ -351,7 +387,10 @@ pub fn write(
     let dpr = PX_TO_PT / scale;
     let mut leaves: Leaves = Vec::new();
     let pages: Vec<Rect> = placed.iter().map(|&(page, _)| page).collect();
-    for (page, placement) in placed {
+    // For multi-page documents, spatially bucket commands into page Y-intervals
+    // in a single O(Commands) pass instead of replaying every command on every page.
+    let spatial = (placed.len() > 1).then(|| bucket_commands(scene, &pages, extras, &recorded, dpr));
+    for (page_idx, (page, placement)) in placed.iter().enumerate() {
         let placement = *placement;
         let (w, h) = match placement {
             Some(p) => (p.paper.0 as f32, p.paper.1 as f32),
@@ -380,7 +419,7 @@ pub fn write(
         if let Some(clip) = rect_path(shown) {
             s.push_clip_path(&clip, &FillRule::NonZero);
         }
-        Replay {
+        let mut replay = Replay {
             s: &mut s,
             page: *page,
             cache,
@@ -391,8 +430,11 @@ pub fn write(
             dpr,
             glyph_runs: 0,
             leaves: if tagged { Some(&mut leaves) } else { None },
+        };
+        match &spatial {
+            Some((buckets, glyph_run_idx)) => replay.run_indexed(scene, &buckets[page_idx], glyph_run_idx),
+            None => replay.run(scene),
         }
-        .run(scene);
         s.pop();
         s.pop();
         s.pop();
@@ -748,7 +790,348 @@ fn glyph_texts(
     (text, shown.iter().map(|&i| ranges[i].clone()).collect())
 }
 
+struct BucketLayer {
+    cmd_idx: usize,
+    clip: Rect,
+    pushed_pages: Vec<usize>,
+    pushed_set: Option<rustc_hash::FxHashSet<usize>>,
+}
+
+impl BucketLayer {
+    fn ensure_pushed(&mut self, page_idx: usize, bucket: &mut Vec<usize>) {
+        let already = match &mut self.pushed_set {
+            Some(set) => !set.insert(page_idx),
+            None => {
+                if self.pushed_pages.contains(&page_idx) {
+                    true
+                } else {
+                    if self.pushed_pages.len() >= 8 {
+                        let mut set: rustc_hash::FxHashSet<usize> = self.pushed_pages.iter().copied().collect();
+                        set.insert(page_idx);
+                        self.pushed_set = Some(set);
+                    }
+                    false
+                }
+            }
+        };
+        if !already {
+            self.pushed_pages.push(page_idx);
+            bucket.push(self.cmd_idx);
+        }
+    }
+}
+
+/// Spatially buckets `scene.commands` into per-page index lists in a single
+/// O(Commands) pass so multi-page PDF replay only touches commands whose
+/// bounding boxes intersect each page (plus their enclosing layer pushes/pops).
+fn bucket_commands(
+    scene: &Scene,
+    pages: &[Rect],
+    extras: Option<&Extras>,
+    recorded: &Recorded<'_>,
+    dpr: f64,
+) -> (Vec<Vec<usize>>, Vec<u32>) {
+    let cmds = &scene.commands;
+    let mut buckets: Vec<Vec<usize>> = (0..pages.len()).map(|_| Vec::new()).collect();
+    let mut glyph_run_idx: Vec<u32> = vec![0; cmds.len()];
+    let mut layers: Vec<BucketLayer> = Vec::new();
+    let mut glyph_runs: u32 = 0;
+
+    // Pages in standard PDF output are monotonically ordered in Y and non-overlapping.
+    let y_sorted = pages.windows(2).all(|w| w[0].y0 <= w[1].y0 && w[0].y1 <= w[1].y1);
+    let max_y = pages.iter().map(|p| p.y1).fold(f64::NEG_INFINITY, f64::max);
+    let min_y = pages.iter().map(|p| p.y0).fold(f64::INFINITY, f64::min);
+
+    let mut matching_pages = Vec::new();
+    let mut i = 0;
+    while i < cmds.len() {
+        let cmd_idx = i;
+        let cmd = &cmds[i];
+        i += 1;
+
+        let mut emit_for_bounds = |bounds: Rect, buckets: &mut [Vec<usize>], layers: &mut [BucketLayer]| {
+            let clipped = match layers.last() {
+                Some(top) => bounds.intersect(top.clip),
+                None => bounds,
+            };
+            if clipped.width() <= 0.0 || clipped.height() <= 0.0 {
+                return;
+            }
+            if clipped.y1 <= min_y || clipped.y0 >= max_y {
+                return;
+            }
+            matching_pages.clear();
+            if y_sorted {
+                // First page whose `y1 > clipped.y0`.
+                let start = pages.partition_point(|p| p.y1 <= clipped.y0);
+                for (p_idx, page) in pages.iter().enumerate().skip(start) {
+                    if page.y0 >= clipped.y1 {
+                        break;
+                    }
+                    if clipped.x1 > page.x0 && clipped.x0 < page.x1 {
+                        matching_pages.push(p_idx);
+                    }
+                }
+            } else {
+                for (p_idx, page) in pages.iter().enumerate() {
+                    if clipped.x1 > page.x0
+                        && clipped.x0 < page.x1
+                        && clipped.y1 > page.y0
+                        && clipped.y0 < page.y1
+                    {
+                        matching_pages.push(p_idx);
+                    }
+                }
+            }
+            for &p_idx in &matching_pages {
+                let bucket = &mut buckets[p_idx];
+                for layer in layers.iter_mut() {
+                    layer.ensure_pushed(p_idx, bucket);
+                }
+                bucket.push(cmd_idx);
+            }
+        };
+
+        // Inset box-shadow 4-command pattern.
+        if let (
+            RenderCommand::Fill(f),
+            Some(RenderCommand::PushLayer(l)),
+            Some(RenderCommand::BoxShadow(b)),
+            Some(RenderCommand::PopLayer),
+        ) = (cmd, cmds.get(i), cmds.get(i + 1), cmds.get(i + 2))
+        {
+            if l.blend.compose == peniko::Compose::DestOut {
+                i += 3;
+                let fb = f.transform.transform_rect_bbox(f.shape.bounding_box());
+                let bb = b.transform.transform_rect_bbox(b.rect);
+                emit_for_bounds(fb.union(bb), &mut buckets, &mut layers);
+                continue;
+            }
+        }
+
+        match cmd {
+            RenderCommand::PushClipLayer(c) => {
+                let local = c.transform.transform_rect_bbox(c.clip.bounding_box());
+                let clip = match layers.last() {
+                    Some(top) => top.clip.intersect(local),
+                    None => local,
+                };
+                layers.push(BucketLayer { cmd_idx, clip, pushed_pages: Vec::new(), pushed_set: None });
+            }
+            RenderCommand::PushLayer(c) if c.blend.compose == peniko::Compose::DestIn => {
+                let mut depth = 1;
+                while depth > 0 && i < cmds.len() {
+                    match &cmds[i] {
+                        RenderCommand::PushLayer(_) | RenderCommand::PushClipLayer(_) => depth += 1,
+                        RenderCommand::PopLayer => depth -= 1,
+                        RenderCommand::GlyphRun(_) => glyph_runs += 1,
+                        _ => {}
+                    }
+                    i += 1;
+                }
+            }
+            RenderCommand::PushLayer(c) => {
+                let local = c.transform.transform_rect_bbox(c.clip.bounding_box());
+                let clip = match layers.last() {
+                    Some(top) => top.clip.intersect(local),
+                    None => local,
+                };
+                layers.push(BucketLayer { cmd_idx, clip, pushed_pages: Vec::new(), pushed_set: None });
+            }
+            RenderCommand::PopLayer => {
+                if let Some(layer) = layers.pop() {
+                    for p_idx in layer.pushed_pages {
+                        buckets[p_idx].push(cmd_idx);
+                    }
+                }
+            }
+            RenderCommand::Fill(c) => {
+                let bounds = c.transform.transform_rect_bbox(c.shape.bounding_box());
+                emit_for_bounds(bounds, &mut buckets, &mut layers);
+            }
+            RenderCommand::Stroke(c) => {
+                let bounds = c.transform.transform_rect_bbox(c.shape.bounding_box().inflate(c.style.width, c.style.width));
+                emit_for_bounds(bounds, &mut buckets, &mut layers);
+            }
+            RenderCommand::GlyphRun(c) => {
+                glyph_run_idx[cmd_idx] = glyph_runs;
+                let source = recorded.run_of.get(glyph_runs as usize).copied().flatten();
+                glyph_runs += 1;
+                if c.glyphs.is_empty() {
+                    continue;
+                }
+                let bounds = match extras.and(source).and_then(|idx| recorded.runs.get(idx)) {
+                    Some(r) => r.bounds.inflate(-0.5, 0.5 - r.bounds.height() / 2.0),
+                    None => {
+                        let size = c.font_size as f64;
+                        let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+                        for g in &c.glyphs {
+                            x0 = x0.min(g.x as f64);
+                            y0 = y0.min(g.y as f64);
+                            x1 = x1.max(g.x as f64);
+                            y1 = y1.max(g.y as f64);
+                        }
+                        c.transform.transform_rect_bbox(Rect::new(x0 - size, y0 - size * 1.5, x1 + size * 2.0, y1 + size))
+                    }
+                };
+                emit_for_bounds(bounds, &mut buckets, &mut layers);
+            }
+            RenderCommand::BoxShadow(c) => {
+                let bounds = if shadows_enabled() {
+                    let sigma = c.std_dev / 2.0 * dpr;
+                    c.transform.transform_rect_bbox(c.rect.inflate(sigma * 3.0, sigma * 3.0))
+                } else {
+                    c.transform.transform_rect_bbox(c.rect.inflate(c.radius, c.radius))
+                };
+                emit_for_bounds(bounds, &mut buckets, &mut layers);
+            }
+        }
+    }
+    (buckets, glyph_run_idx)
+}
+
 impl Replay<'_, '_> {
+    fn run_indexed(&mut self, scene: &Scene, indices: &[usize], glyph_run_idx: &[u32]) {
+        let cmds = &scene.commands;
+        for &cmd_idx in indices {
+            let cmd = &cmds[cmd_idx];
+            let next_i = cmd_idx + 1;
+            if let (
+                RenderCommand::Fill(f),
+                Some(RenderCommand::PushLayer(l)),
+                Some(RenderCommand::BoxShadow(b)),
+                Some(RenderCommand::PopLayer),
+            ) = (cmd, cmds.get(next_i), cmds.get(next_i + 1), cmds.get(next_i + 2))
+            {
+                if l.blend.compose == peniko::Compose::DestOut {
+                    let mut path = f.shape.clone();
+                    path.apply_affine(f.transform);
+                    let mut hole = kurbo::RoundedRect::from_rect(b.rect, b.radius).to_path(0.1);
+                    hole.apply_affine(b.transform);
+                    path.extend(hole);
+                    if !self.visible(path.bounding_box()) {
+                        continue;
+                    }
+                    if b.std_dev > 0.5 {
+                        self.stats.box_shadows_skipped += 1;
+                    }
+                    self.stats.inset_shadows += 1;
+                    self.fill(&path, Affine::IDENTITY, Fill::EvenOdd, &f.brush, f.brush_transform);
+                    continue;
+                }
+            }
+            match cmd {
+                RenderCommand::PushClipLayer(c) => {
+                    let clip = self.clip_with(c.transform.transform_rect_bbox(c.clip.bounding_box()));
+                    self.layers.push(Pending {
+                        layer: Layer::Clip { path: to_path(&c.clip, c.transform), rule: rule(c.fill) },
+                        pushed: None,
+                        clip,
+                    })
+                }
+                RenderCommand::PushLayer(c) => {
+                    if c.filter.is_some() || c.backdrop_filter.is_some() {
+                        self.stats.filters_skipped += 1;
+                    }
+                    if c.blend.compose != peniko::Compose::SrcOver {
+                        self.stats.compose_skipped += 1;
+                    }
+                    let clip = self.clip_with(c.transform.transform_rect_bbox(c.clip.bounding_box()));
+                    self.layers.push(Pending {
+                        clip,
+                        layer: Layer::Group {
+                            path: to_path(&c.clip, c.transform),
+                            rule: rule(c.fill),
+                            alpha: c.alpha,
+                            blend: blend(c.blend.mix),
+                        },
+                        pushed: None,
+                    })
+                }
+                RenderCommand::PopLayer => {
+                    if let Some(Pending { pushed: Some(n), .. }) = self.layers.pop() {
+                        for _ in 0..n {
+                            self.s.pop();
+                        }
+                    }
+                }
+                RenderCommand::Fill(c) => {
+                    if !self.visible(c.transform.transform_rect_bbox(c.shape.bounding_box())) {
+                        continue;
+                    }
+                    if c.shape.area().abs() < 1e-3 || matches!(&c.brush, Paint::Solid(col) if col.components[3] == 0.0)
+                    {
+                        self.stats.degenerate_skipped += 1;
+                        continue;
+                    }
+                    self.stats.fills += 1;
+                    self.fill(&c.shape, c.transform, c.fill, &c.brush, c.brush_transform);
+                }
+                RenderCommand::Stroke(c) => {
+                    let bounds = c.shape.bounding_box().inflate(c.style.width, c.style.width);
+                    if !self.visible(c.transform.transform_rect_bbox(bounds)) {
+                        continue;
+                    }
+                    let Some(paint) = self.paint(&c.brush, c.brush_transform) else { continue };
+                    let Some(path) = to_path(&c.shape, Affine::IDENTITY) else { continue };
+                    self.stats.strokes += 1;
+                    self.flush();
+                    let stroke = KStroke { opacity: paint.1, ..stroke(&c.style, paint.0) };
+                    self.with_transform(c.transform, |s| {
+                        s.set_fill(None);
+                        s.set_stroke(Some(stroke));
+                        s.draw_path(&path);
+                        s.set_stroke(None);
+                    });
+                }
+                RenderCommand::GlyphRun(c) => {
+                    let source = self.recorded.run_of.get(glyph_run_idx[cmd_idx] as usize).copied().flatten();
+                    if c.glyphs.is_empty() {
+                        continue;
+                    }
+                    let size = c.font_size as f64;
+                    let (mut x0, mut y0, mut x1, mut y1) = (f64::MAX, f64::MAX, f64::MIN, f64::MIN);
+                    for g in &c.glyphs {
+                        x0 = x0.min(g.x as f64);
+                        y0 = y0.min(g.y as f64);
+                        x1 = x1.max(g.x as f64);
+                        y1 = y1.max(g.y as f64);
+                    }
+                    let bounds = Rect::new(x0 - size, y0 - size * 1.5, x1 + size * 2.0, y1 + size);
+                    let bounds = match self.extras.and(source).and_then(|i| self.recorded.runs.get(i)) {
+                        Some(r) => r.bounds.inflate(-0.5, 0.5 - r.bounds.height() / 2.0),
+                        None => c.transform.transform_rect_bbox(bounds),
+                    };
+                    if !self.visible(bounds) {
+                        continue;
+                    }
+                    self.glyph_run(c, source);
+                }
+                RenderCommand::BoxShadow(c) => {
+                    if shadows_enabled() {
+                        let sigma = c.std_dev / 2.0 * self.dpr;
+                        let reach = c.transform.transform_rect_bbox(c.rect.inflate(sigma * 3.0, sigma * 3.0));
+                        if !self.visible(reach) {
+                            continue;
+                        }
+                        if covered(&cmds[next_i..], reach.intersect(self.page)) {
+                            self.stats.box_shadows_covered += 1;
+                            continue;
+                        }
+                        self.box_shadow(c, sigma);
+                    } else if self.visible(c.transform.transform_rect_bbox(c.rect.inflate(c.radius, c.radius))) {
+                        self.stats.box_shadows_skipped += 1;
+                    }
+                }
+            }
+        }
+        while let Some(p) = self.layers.pop() {
+            for _ in 0..p.pushed.unwrap_or(0) {
+                self.s.pop();
+            }
+        }
+    }
+
     fn run(&mut self, scene: &Scene) {
         let cmds = &scene.commands;
         let mut i = 0;
