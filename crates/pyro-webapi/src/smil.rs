@@ -843,6 +843,10 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
                     && !v.starts_with("path(")
                 {
                     format!("path(\"{}\")", v.replace('\\', "\\\\").replace('"', "\\\""))
+                } else if is_smil_length_property(property)
+                    && number_unit(&v).is_some_and(|(_, u)| u.is_empty())
+                {
+                    format!("{}px", v.trim())
                 } else {
                     v
                 }
@@ -863,6 +867,28 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
                 None => match (attr("from"), attr("to"), attr("by")) {
                     (Some(from), Some(to), _) => {
                         vec![normalize_css_val(from.trim().to_owned()), normalize_css_val(to.trim().to_owned())]
+                    }
+                    // `to`-animation (SMIL 3): interpolates from the underlying value to `to`.
+                    (None, Some(to), None) if color_property => {
+                        let under = underlying_color_for(dom, target, property);
+                        vec![rgba_text(&under), to.trim().to_owned()]
+                    }
+                    (None, Some(to), None) => {
+                        let under = dom
+                            .get_attribute(target, property)
+                            .ok()
+                            .flatten()
+                            .map(|v| normalize_css_val(v.trim().to_owned()))
+                            .or_else(|| {
+                                if is_smil_length_property(property) {
+                                    Some("0px".to_owned())
+                                } else if matches!(property, "opacity" | "fill-opacity" | "stroke-opacity" | "stop-opacity" | "flood-opacity") {
+                                    Some("1".to_owned())
+                                } else {
+                                    None
+                                }
+                            })?;
+                        vec![under, normalize_css_val(to.trim().to_owned())]
                     }
                     // A color: `from` and `from` plus `by`, the channels added.
                     (Some(from), None, Some(by)) if color_property => {
@@ -1384,6 +1410,27 @@ fn is_smil_color_property(name: &str) -> bool {
     matches!(name, "fill" | "stroke" | "color" | "stop-color" | "flood-color" | "lighting-color")
 }
 
+/// SVG presentation properties that accept unitless user-unit lengths in SMIL attributes
+/// (which must carry `px` when emitted as CSS declarations in standards mode).
+fn is_smil_length_property(name: &str) -> bool {
+    matches!(
+        name,
+        "x" | "y"
+            | "width"
+            | "height"
+            | "rx"
+            | "ry"
+            | "cx"
+            | "cy"
+            | "r"
+            | "stroke-width"
+            | "stroke-dashoffset"
+            | "font-size"
+            | "letter-spacing"
+            | "word-spacing"
+    )
+}
+
 /// `text` as sRGB channels `[r, g, b, a]` (r, g, b 0..=255, a 0..=1); `None` for what is not a plain
 /// sRGB color (`currentcolor`, `oklch()`, a paint server).
 fn parse_rgba(text: &str) -> Option<[f64; 4]> {
@@ -1409,7 +1456,11 @@ fn add_rgba(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
 
 /// The color the animation of `a` adds to: the target's attribute, else the property's initial color.
 fn underlying_color(dom: &Dom, a: &Animate) -> [f64; 4] {
-    dom.get_attribute(a.target, &a.property).ok().flatten().and_then(parse_rgba).unwrap_or(match a.property.as_str() {
+    underlying_color_for(dom, a.target, &a.property)
+}
+
+fn underlying_color_for(dom: &Dom, target: NodeId, property: &str) -> [f64; 4] {
+    dom.get_attribute(target, property).ok().flatten().and_then(parse_rgba).unwrap_or(match property {
         "stroke" => [0.0, 0.0, 0.0, 0.0],
         _ => [0.0, 0.0, 0.0, 1.0],
     })
