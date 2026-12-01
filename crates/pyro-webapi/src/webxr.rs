@@ -35,6 +35,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("notifyActivation", notify_activation.value())?;
+    let xr_allowed = s.function("xrSpatialTrackingAllowed", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(s.boolean(crate::permissions_policy::check_feature(s, &page, "xr-spatial-tracking")))
+    })?;
+    native.set_atom("xrSpatialTrackingAllowed", xr_allowed.value())?;
     Ok(native)
 }
 
