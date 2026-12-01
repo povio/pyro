@@ -535,7 +535,7 @@ impl JsClass for Window {
             |s, w| {
                 pyro_webapi::note_window_access(&w.target.page, "length");
                 Ok(s.number(match (w.frames.upgrade(), w.frame) {
-                    (Some(host), Some(key)) if host.owns_realm(key, s.realm().id()) => host.child_keys(key).len() as f64,
+                    (Some(host), Some(key)) if host.owns_realm(key, s.realm().id()) => host.document_tree_child_keys(key).len() as f64,
                     _ => 0.0,
                 }))
             },
@@ -550,7 +550,7 @@ impl JsClass for Window {
         );
         def.indexed(|s, w, index| match (w.frames.upgrade(), w.frame) {
             (Some(host), Some(key)) => {
-                let child = host.child_keys(key).get(index as usize).copied();
+                let child = host.document_tree_child_keys(key).get(index as usize).copied();
                 if child.is_some() {
                     pyro_webapi::note_window_access(&w.target.page, "indexed");
                 }
@@ -1332,7 +1332,7 @@ pub(crate) fn refresh_frame_indices(
     let scope = realm.scope()?;
     let w = scope.global_data::<Window>().ok_or(JsError::ContextDestroyed)?;
     let Some(define) = w.frame_definer.borrow().clone() else { return Ok(()) };
-    let count = host.child_keys(key).len();
+    let count = host.document_tree_child_keys(key).len();
     let old = w.frame_index_count.replace(count);
     for i in count..old {
         scope.global().delete(&i.to_string())?;
@@ -1341,7 +1341,7 @@ pub(crate) fn refresh_frame_indices(
         let host = Rc::downgrade(host);
         let get = scope.function("get frame", move |s, _, _| {
             let Some(host) = host.upgrade() else { return Ok(s.undefined()) };
-            let Some(target) = host.child_keys(key).get(i).copied() else { return Ok(s.undefined()) };
+            let Some(target) = host.document_tree_child_keys(key).get(i).copied() else { return Ok(s.undefined()) };
             host.window_value(s, key, target)
         })?;
         define

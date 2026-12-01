@@ -65,6 +65,8 @@ pub enum EventInterface {
     ClipboardEvent,
     /// Gamepad API `GamepadEvent` (constructible only: this browser has no gamepads).
     GamepadEvent,
+    /// EditContext API `TextUpdateEvent`.
+    TextUpdateEvent,
 }
 
 /// One touch point (`Touch`): its target and viewport/screen position.
@@ -226,6 +228,8 @@ pub struct EventFields {
     /// `elapsedTime` (seconds) and `pseudoElement` of both.
     pub elapsed_time: f64,
     pub pseudo_element: String,
+    /// `TextUpdateEvent` payload (EditContext API).
+    pub text_update: Option<crate::edit_context::TextUpdateFields>,
     /// `ToggleEvent.oldState` / `.newState`.
     pub old_state: String,
     pub new_state: String,
@@ -521,6 +525,7 @@ pub fn wrap_event<'s>(s: &Scope<'s>, core: &EventData) -> JsResult<Object<'s>> {
         }
         EventInterface::ClipboardEvent => crate::editing_globals::wrap_clipboard_event(s, d, key),
         EventInterface::GamepadEvent => s.wrap::<GamepadEvent>(d, Some(key)),
+        EventInterface::TextUpdateEvent => s.wrap::<crate::edit_context::TextUpdateEvent>(d, Some(key)),
     }?;
     define_unforgeables(s, &core.page, wrapper)?;
     if !core.page.realms.borrow().contains_key(&s.realm_id()) {
@@ -2943,6 +2948,26 @@ fn fill_touch<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) 
     Ok(())
 }
 
+fn retarget_touches(e: &EventData, points: &[TouchPoint]) -> Vec<TouchPoint> {
+    let cur = e.state.borrow().current_target;
+    let Some(cur) = cur else { return points.to_vec() };
+    let dom = e.page.dom.borrow();
+    let viewer = match cur {
+        TargetKey::Node(_) => cur,
+        _ => dom.node_key(e.page.document()).unwrap_or(cur),
+    };
+    points
+        .iter()
+        .map(|p| {
+            let mut p = p.clone();
+            if let Some(t) = p.target {
+                p.target = Some(dom.retarget_live(t, viewer));
+            }
+            p
+        })
+        .collect()
+}
+
 pub struct TouchEvent;
 impl JsClass for TouchEvent {
     const NAME: &'static str = "TouchEvent";
@@ -2952,15 +2977,18 @@ impl JsClass for TouchEvent {
         def.constructor(1, |s, nt, a| construct::<TouchEvent>(s, nt, a, EventInterface::TouchEvent, fill_touch));
         def.getter("touches", |s, e| {
             let lists = e.fields.borrow().touch.clone().unwrap_or_default();
-            touch_list(s, &e.page, &lists.touches)
+            let points = retarget_touches(e, &lists.touches);
+            touch_list(s, &e.page, &points)
         });
         def.getter("targetTouches", |s, e| {
             let lists = e.fields.borrow().touch.clone().unwrap_or_default();
-            touch_list(s, &e.page, &lists.target_touches)
+            let points = retarget_touches(e, &lists.target_touches);
+            touch_list(s, &e.page, &points)
         });
         def.getter("changedTouches", |s, e| {
             let lists = e.fields.borrow().touch.clone().unwrap_or_default();
-            touch_list(s, &e.page, &lists.changed_touches)
+            let points = retarget_touches(e, &lists.changed_touches);
+            touch_list(s, &e.page, &points)
         });
         def.getter("ctrlKey", |s, e| Ok(s.boolean(e.fields.borrow().ctrl_key)));
         def.getter("shiftKey", |s, e| Ok(s.boolean(e.fields.borrow().shift_key)));

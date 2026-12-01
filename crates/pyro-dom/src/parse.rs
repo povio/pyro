@@ -164,6 +164,7 @@ impl html5ever::tree_builder::ElemName for ElemNameRef {
 }
 
 fn append_text(dom: &mut Dom, parent: u32, before: u32, text: &str) {
+    dom.append_script_text(parent, text);
     let prev = if before == NIL { dom.n(parent).last_child } else { dom.n(before).prev };
     if prev != NIL {
         if let NodeKind::Text(s) = &mut dom.n_mut(prev).kind {

@@ -379,6 +379,51 @@ pub fn resolve_inline_styles(page: &Rc<PageDom>) {
     }
 }
 
+/// Enforces the calling document's `style-src-attr` and `style-src-elem` CSP silently on inline
+/// styles parsed into a `DOMParser` document `doc` (no violation events or console warnings are emitted).
+pub fn enforce_domparser_inline_styles(page: &Rc<PageDom>, doc: NodeId) {
+    let Some(list) = policy_list(page) else { return };
+    let mut styled_attrs = Vec::new();
+    let mut style_elems = Vec::new();
+    {
+        let dom = page.dom.borrow();
+        let mut stack = vec![doc];
+        while let Some(node) = stack.pop() {
+            if let Ok(Some(text)) = dom.get_attribute(node, "style") {
+                styled_attrs.push((node, text.to_owned()));
+            }
+            if let Ok(e) = dom.element(node) {
+                if e.is_html() && &*e.name.local == "style" && pyro_dom::Dom::style_type_is_css(e.attr("type")) {
+                    let nonce = e.attr("nonce").unwrap_or("").to_owned();
+                    let text = dom.child_text_content(node).into_owned();
+                    style_elems.push((node, nonce, text));
+                }
+            }
+            if let Ok(children) = dom.children(node) {
+                for child in children {
+                    stack.push(child);
+                }
+            }
+        }
+    }
+    if styled_attrs.is_empty() && style_elems.is_empty() {
+        return;
+    }
+    let mut dom = page.dom.borrow_mut();
+    for (el, text) in styled_attrs {
+        let outcome = list.inline_check(InlineKind::StyleAttribute, "", &text);
+        if outcome.blocked {
+            dom.set_style_attribute_blocked(el, Some(text.as_str()));
+        }
+    }
+    for (el, nonce, text) in style_elems {
+        let outcome = list.inline_check(InlineKind::Style, &nonce, &text);
+        if outcome.blocked {
+            dom.set_style_element_blocked(el, true);
+        }
+    }
+}
+
 /// CSP3 §6.3.2 "Does a base-uri check pass": the first `<base href>` of `page`'s document, once per
 /// element and URL it resolves to. A violation is reported at the document (Chrome's
 /// `AllowBaseURI` names no element); a `<base>` the policies refuse is ignored (the document
@@ -413,7 +458,10 @@ pub fn resolve_base_uri(page: &Rc<PageDom>) {
 pub fn style_element_allowed(page: &Rc<PageDom>, el: NodeId) -> bool {
     let text = {
         let dom = page.dom.borrow();
-        if dom.csp_policies(page.document()).is_empty() || dom.node_document(el).ok() != Some(page.document()) {
+        if dom.node_document(el).ok() != Some(page.document()) {
+            return !dom.style_element_blocked(el);
+        }
+        if dom.csp_policies(page.document()).is_empty() {
             return true;
         }
         let Ok(e) = dom.element(el) else { return true };
@@ -499,8 +547,18 @@ pub fn eval_allowed(page: &Rc<PageDom>, source: &str) -> bool {
 /// [`eval_allowed`] with the violations located at `location` (the script that called `eval`
 /// or `Function`).
 pub fn eval_allowed_at(page: &Rc<PageDom>, source: &str, location: Option<&SourceLocation>) -> bool {
+    eval_allowed_at_tt(page, source, location, false)
+}
+
+/// [`eval_allowed_at`] with per-policy `'trusted-types-eval'` support when `trusted_types_enforced` is true.
+pub fn eval_allowed_at_tt(
+    page: &Rc<PageDom>,
+    source: &str,
+    location: Option<&SourceLocation>,
+    trusted_types_enforced: bool,
+) -> bool {
     let Some(list) = policy_list(page) else { return true };
-    let mut outcome = list.eval_check(source);
+    let mut outcome = list.eval_check_with_trusted_types(source, trusted_types_enforced);
     locate(&mut outcome.violations, location);
     report(page, outcome.violations, None);
     !outcome.blocked

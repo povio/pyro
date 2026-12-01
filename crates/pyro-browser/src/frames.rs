@@ -2116,6 +2116,24 @@ impl FrameHost {
             .map(|(id, _)| FrameKey { page: self.page, child: Some(*id) })
             .collect()
     }
+
+    /// HTML "document-tree child navigables": child frames whose container element
+    /// is in the parent's document tree (excluding iframes inside shadow trees).
+    pub fn document_tree_child_keys(&self, key: FrameKey) -> FrameKeys {
+        let all = self.child_keys(key);
+        if all.is_empty() {
+            return all;
+        }
+        let Some(page_dom) = self.frame(key).and_then(|f| f.page_dom) else { return all };
+        let dom = page_dom.dom.borrow();
+        let doc = page_dom.document();
+        all.into_iter()
+            .filter(|&child| {
+                let owner = self.frame(child).and_then(|f| f.owner);
+                owner.is_none_or(|el| dom.root_node(el, false).ok() == Some(doc))
+            })
+            .collect()
+    }
     pub fn realm(self: &Rc<Self>, key: FrameKey, world: Option<&str>) -> Result<Realm, JsError> {
         let frame = self.frame(key).ok_or(JsError::ContextDestroyed)?;
         if let Some(realm) = frame.realms.iter().find(|r| r.world.as_deref() == world) {
@@ -2443,7 +2461,7 @@ impl FrameHost {
     /// the target name `key`, as `foreign_window` gives it; `None` for none.
     /// The child window of `parent` whose target name is `name`, if there is one.
     fn named_child(&self, parent: FrameKey, name: &str) -> Option<FrameKey> {
-        self.child_keys(parent).into_iter().find(|c| self.frame(*c).is_some_and(|f| f.name == name))
+        self.document_tree_child_keys(parent).into_iter().find(|c| self.frame(*c).is_some_and(|f| f.name == name))
     }
 
     pub(crate) fn foreign_child<'s>(
@@ -2453,7 +2471,7 @@ impl FrameHost {
         key: &str,
         accessor: (&Rc<FrameHost>, FrameKey),
     ) -> pyro_js::JsResult<Option<pyro_js::Value<'s>>> {
-        let children = self.child_keys(parent);
+        let children = self.document_tree_child_keys(parent);
         let index = key.parse::<u32>().ok().filter(|i| i.to_string() == key);
         let child = match index {
             Some(i) => children.get(i as usize).copied(),
@@ -2856,7 +2874,7 @@ fn cross_window_indexed<'s>(
     index: u32,
 ) -> pyro_js::JsResult<Option<pyro_js::Value<'s>>> {
     let Some(host) = w.host.upgrade() else { return Ok(None) };
-    let child = host.child_keys(w.target).get(index as usize).copied();
+    let child = host.document_tree_child_keys(w.target).get(index as usize).copied();
     let Ok(source) = w.source_of(&host) else {
         return if w.holder.is_some() { Err(JsError::dom("SecurityError", "Blocked cross-origin frame access")) } else { Ok(None) };
     };
@@ -2918,7 +2936,7 @@ fn cross_window_named<'s>(s: &pyro_js::Scope<'s>, w: &CrossWindowData, name: &st
             ("window" | "self" | "frames", Some(source)) => host.window_value(s, source, w.target)?,
             ("parent", Some(source)) => host.window_value(s, source, host.parent_key(w.target))?,
             ("top", Some(source)) => host.window_value(s, source, host.page.into())?,
-            ("length", _) => s.number(host.child_keys(w.target).len() as f64),
+            ("length", _) => s.number(host.document_tree_child_keys(w.target).len() as f64),
             ("closed", _) => s.boolean(host.frame(w.target).is_none() || host.container_removed(w.target)),
             // A top-level window's opener, as a frame of its page (the popup's iframe reading
             // `parent.opener`) sees it; a frame's own window has none, and a window of another

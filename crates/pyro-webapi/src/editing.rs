@@ -628,6 +628,10 @@ pub(crate) fn placeholder_if_empty(dom: &mut Dom, block: NodeId) -> Option<Point
     for k in kids {
         let _ = dom.remove_child(block, k);
     }
+    // Inline editing hosts (e.g. `<span contenteditable>`) do not get a `<br>` placeholder when emptied.
+    if !is_block(dom, block) {
+        return Some((block, 0));
+    }
     let doc = dom.node_document(block).ok()?;
     let br = dom.create_element(doc, "br").ok()?;
     dom.append_child(block, br).ok()?;
@@ -670,12 +674,49 @@ fn delete_range_with_merging(
     let end_block = block_of(dom, end.0, host);
     if start.0 == end.0 && is_text(dom, start.0) {
         let _ = dom.replace_data(start.0, start.1, end.1 - start.1, "");
+        if placeholder && len(dom, start.0) == 0 {
+            if let Ok(Some(parent)) = dom.parent(start.0) {
+                if parent != host && parent != start_block && !is_block(dom, parent) {
+                    let _ = dom.remove_child(parent, start.0);
+                    let mut cur = parent;
+                    let mut fallback = (parent, 0u32);
+                    while cur != host && cur != start_block && !is_block(dom, cur) && dom.child_count(cur).ok() == Some(0) {
+                        let Ok(Some(gp)) = dom.parent(cur) else { break };
+                        let idx = dom.index_in_parent(cur).unwrap_or(0);
+                        let _ = dom.remove_child(gp, cur);
+                        fallback = (gp, idx);
+                        cur = gp;
+                    }
+                    if placeholder {
+                        if let Some(caret) = placeholder_if_empty(dom, start_block) {
+                            return caret;
+                        }
+                    }
+                    return fallback;
+                }
+            }
+        }
     } else {
         if is_text(dom, start.0) {
             let _ = dom.replace_data(start.0, start.1, u32::MAX, "");
         }
         if is_text(dom, end.0) {
             let _ = dom.replace_data(end.0, 0, end.1, "");
+        }
+        // Prune empty inline wrappers left behind when end.0 (e.g. a single space inside
+        // `<span style="white-space:pre;"> </span>`) was completely emptied by the delete.
+        if placeholder && is_text(dom, end.0) && len(dom, end.0) == 0 {
+            if let Ok(Some(parent)) = dom.parent(end.0) {
+                if parent != host && parent != start_block && parent != end_block && !is_block(dom, parent) {
+                    let _ = dom.remove_child(parent, end.0);
+                    let mut cur = parent;
+                    while cur != host && cur != start_block && cur != end_block && !is_block(dom, cur) && dom.child_count(cur).ok() == Some(0) {
+                        let Ok(Some(gp)) = dom.parent(cur) else { break };
+                        let _ = dom.remove_child(gp, cur);
+                        cur = gp;
+                    }
+                }
+            }
         }
         // Remove everything strictly between the two points.
         let between: Vec<NodeId> = dom
@@ -2372,10 +2413,14 @@ pub(crate) fn insert_pasted(
     text: &str,
     html: Option<&str>,
     transfer: Option<&crate::data_transfer::NativeTransfer>,
+    clipboard_seq: u64,
 ) {
     let (start, end) = host_range(page, host);
     let newline = crate::edit_commands::newlines_significant(page, start.0);
     edit_with(page, host, "insertFromPaste", None, transfer, |page| {
+        if crate::clipboard::clipboard_seq() != clipboard_seq {
+            return;
+        }
         let caret = {
             let mut dom = page.dom.borrow_mut();
             let caret = if start != end { delete_range(&mut dom, host, start, end, true) } else { start };

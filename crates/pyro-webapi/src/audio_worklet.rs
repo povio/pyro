@@ -168,6 +168,25 @@ fn evaluate<'s>(
                     &[ws.global().value(), ws.number(global.rate), ws.number(global.quantum), report.value()],
                 )?;
                 *global.host.borrow_mut() = Some(Persistent::new(&ws, host));
+                // WorkletGlobalScope inherits its owning document's CSP for string compilation (eval / Function).
+                // Worklets have no TrustedTypePolicyFactory, so enforced `require-trusted-types-for 'script'`
+                // unconditionally blocks string compilation.
+                let level = crate::trusted_types::eval_level(&page);
+                if level > 0 {
+                    let weak_page = Rc::downgrade(&page);
+                    let code_for_eval = ws.function("codeForEval", |ws, _, _| Ok(ws.null()))?;
+                    let can_compile = ws.function("canCompile", move |ws, _, a| {
+                        let Some(page) = weak_page.upgrade() else { return Ok(ws.boolean(false)) };
+                        let code = crate::util::dom_string(a.get(1))?;
+                        if crate::trusted_types::tt_level(&page) == 2 {
+                            return Ok(ws.boolean(false));
+                        }
+                        let location = crate::csp::SourceLocation::running(ws);
+                        Ok(ws.boolean(crate::csp::eval_allowed_at(&page, &code, location.as_ref())))
+                    })?;
+                    ws.set_compile_strings_hooks(code_for_eval, can_compile);
+                    ws.set_trusted_types_enforcement(level as i32);
+                }
             }
             *slot = Some(Rc::new(realm));
         }

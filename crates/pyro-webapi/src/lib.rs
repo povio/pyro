@@ -45,6 +45,7 @@ pub mod custom;
 pub mod data_transfer;
 pub mod dom_parser;
 mod edit_commands;
+mod edit_context;
 pub mod editing;
 mod editing_globals;
 mod encoded_chunks;
@@ -260,6 +261,7 @@ pub use xhr::XhrLimits;
 pub fn register(engine: &pyro_js::Engine) {
     engine.set_wrapper_property_hook(target::pin_wrapper_with_properties);
     engine.register::<target::EventTarget>();
+    edit_context::register(engine);
     trusted_types::register(engine);
     engine.register::<scheduler::WebScheduler>();
     storage_access::register(engine);

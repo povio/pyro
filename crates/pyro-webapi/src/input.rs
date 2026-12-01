@@ -493,6 +493,12 @@ fn node_focusable(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> b
         let select = dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "select");
         return !(select && !dom.has_attribute(el, "tabindex").unwrap_or(false) && is_base_listbox(layout, dom, el));
     }
+    if dom.is_connected(el).unwrap_or(false)
+        && !dom.is_disabled(el).unwrap_or(true)
+        && crate::edit_context::has_edit_context(el)
+    {
+        return true;
+    }
     dom.is_connected(el).unwrap_or(false)
         && !dom.is_disabled(el).unwrap_or(true)
         && option_base_listbox(layout, dom, el).is_some_and(|s| !dom.is_disabled(s).unwrap_or(true))
@@ -532,7 +538,7 @@ pub(crate) fn is_focusable_area(layout: &pyro_dom::layout::Layout, dom: &Dom, el
         return false;
     }
     if dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "area") {
-        return true;
+        return pyro_dom::image_map::area_has_image(dom, el);
     }
     let opts = pyro_dom::style::CheckVisibilityOptions { check_visibility: true, check_opacity: false };
     layout.check_visibility(dom, el, opts)
@@ -1879,6 +1885,21 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
             if k.text.is_empty() && !k.commands.is_empty() && !extends && space_scrolls(page, target) && keyboard_scroll(page, k) {
                 return;
             }
+            if crate::edit_context::has_edit_context(target)
+                && !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta)
+            {
+                match k.key.as_str() {
+                    "Backspace" => {
+                        crate::edit_context::handle_delete(page, target, true);
+                        return;
+                    }
+                    "Delete" => {
+                        crate::edit_context::handle_delete(page, target, false);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             if k.text.is_empty()
                 && !k.commands.is_empty()
                 && crate::edit_commands::run_commands(page, target, &k.commands)
@@ -1931,6 +1952,9 @@ fn press_char(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
     if k.modifiers.ctrl || k.modifiers.meta {
         return;
     }
+    if crate::edit_context::handle_text_input(page, target, &k.text) {
+        return;
+    }
     if let Some(host) = editing_host_of(page, target) {
         if (k.text == "\r" || k.text == "\n") && k.modifiers.shift {
             crate::editing::insert_line_break(page, host);
@@ -1952,6 +1976,11 @@ fn press_char(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
 
 /// The contenteditable host the focused element edits, if any.
 fn editing_host_of(page: &PageDom, target: NodeId) -> Option<NodeId> {
+    // A text control (`<input>` text/password/etc., `<textarea>`) handles typing as a text
+    // control even when it is also an editing host (`contenteditable`).
+    if crate::editing::is_text_entry_control(&page.dom.borrow(), target) {
+        return None;
+    }
     // In a designMode document typing goes where the selection is (the focus stays on the body
     // or the document): the editing host of the selection's start, when it is in the document.
     let design = {
@@ -2025,6 +2054,21 @@ fn default_key_action(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
     }
     // Word/line movement and deletion, clipboard and undo shortcuts,
     // Shift+Enter and line keys in editable content.
+    if crate::edit_context::has_edit_context(target) {
+        if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta) {
+            match k.key.as_str() {
+                "Backspace" => {
+                    crate::edit_context::handle_delete(page, target, true);
+                    return;
+                }
+                "Delete" => {
+                    crate::edit_context::handle_delete(page, target, false);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
     if crate::edit_commands::key_action(page, target, k) {
         return;
     }
@@ -3283,6 +3327,11 @@ pub fn insert_text(page: &Rc<PageDom>, text: &str) {
         return;
     }
     let target = page.dom.borrow().focused(page.document()).ok().flatten();
+    if let Some(t) = target {
+        if !text.is_empty() && crate::edit_context::handle_text_input(page, t, text) {
+            return;
+        }
+    }
     if let Some(host) = target.and_then(|t| editing_host_of(page, t)) {
         if text.is_empty() {
             if crate::editing::selection_range(page).is_some_and(|(s, e)| s != e) {
