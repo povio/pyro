@@ -1364,6 +1364,7 @@ impl FrameHost {
                 required_csp: None,
                 committing_required_csp: None,
                 committing_csp_sandbox: None,
+                committing_sandbox: None,
                 csp_sandbox: None,
                 enforce_required_csp: None,
                 in_order_scripts: Default::default(),
@@ -1550,8 +1551,11 @@ impl FrameHost {
         let owner = child.main_frame.owner;
         let nav = child.nav.clone();
         drop(children);
+        let mut queued_sandbox = None;
         if let Some(owner) = owner {
-            nav.snapshot_container_policy(crate::loader::element_referrer_policy(&self.dom.borrow(), owner));
+            let dom = self.dom.borrow();
+            nav.snapshot_container_policy(crate::loader::element_referrer_policy(&dom, owner));
+            queued_sandbox = Some(Sandbox::parse(dom.get_attribute(owner, "sandbox").ok().flatten()));
         }
         // A `document.open()` on the frame's document from now on stops the navigation the
         // attributes start (a javascript: src).
@@ -1577,7 +1581,7 @@ impl FrameHost {
                 doc.pending_frame_attributes -= 1;
                 doc.nav.attributes_run.set(doc.nav.attributes_run.get() + 1);
             }
-            b.process_iframe_attributes(key, &loader, stops, nav_seq, completely_loaded);
+            b.process_iframe_attributes(key, &loader, stops, nav_seq, completely_loaded, queued_sandbox);
             b.maybe_fire_load(parent);
         });
     }
@@ -3276,7 +3280,7 @@ impl Browser {
         );
         self.maybe_fire_load(key);
     }
-    pub(crate) fn process_iframe_attributes(&mut self, key: FrameKey, loader: &LoaderId, stops: u64, queued_nav_seq: Option<u64>, queued_completely_loaded: bool) {
+    pub(crate) fn process_iframe_attributes(&mut self, key: FrameKey, loader: &LoaderId, stops: u64, queued_nav_seq: Option<u64>, queued_completely_loaded: bool, queued_sandbox: Option<Sandbox>) {
         let Some(host) = self.page(key.page).map(|p| p.frames.clone()) else { return };
         // The cancel marker belongs to this queued processing: taken before any early return, so
         // a stale one cannot swallow a later lazy navigation of the frame.
@@ -3491,6 +3495,9 @@ impl Browser {
                     if let Some(nav) = host.nav(key) {
                         nav.keep_push_to_same_url();
                     }
+                }
+                if let Some(mut doc) = self.doc_mut(key) {
+                    doc.committing_sandbox = queued_sandbox;
                 }
                 self.navigate_frame_with_handling(
                     key,

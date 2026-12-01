@@ -722,6 +722,10 @@ pub struct DocumentState {
     /// so without `allow-same-origin` it is opaque and the initial about:blank Window is not
     /// reused.
     pub(crate) committing_csp_sandbox: Option<frames::Sandbox>,
+    /// Container `sandbox` attribute snapshotted when the committing iframe navigation began
+    /// (HTML "beginning navigation": mutating `iframe.sandbox` while a load is in flight does not
+    /// retroactively alter that load's sandboxing flags).
+    pub(crate) committing_sandbox: Option<frames::Sandbox>,
     /// The CSP `sandbox` flags of the active document's enforced policies (a `javascript:`
     /// result that replaces it keeps them).
     pub(crate) csp_sandbox: Option<frames::Sandbox>,
@@ -2150,6 +2154,7 @@ impl Browser {
                 required_csp: None,
                 committing_required_csp: None,
                 committing_csp_sandbox: None,
+                committing_sandbox: None,
                 csp_sandbox: None,
                 enforce_required_csp: None,
             },
@@ -3000,6 +3005,7 @@ impl Browser {
         // or run script (a navigation `unload` starts sets its own).
         let required_csp = self.doc_mut(page).and_then(|mut p| p.committing_required_csp.take());
         let csp_sandbox = self.doc_mut(page).and_then(|mut p| p.committing_csp_sandbox.take());
+        let queued_sandbox = self.doc_mut(page).and_then(|mut p| p.committing_sandbox.take());
         // `pageswap` at the document being replaced, then it (and its frames) unloads.
         let cross_redirect = self.cross_origin_redirect_next.take() == Some(page);
         let vt_blocked = self.view_transition_blocked_next.take() == Some(page) || cross_redirect;
@@ -3031,7 +3037,8 @@ impl Browser {
         // Attribute changes do not alter the active document's policy. Apply
         // the owner and ancestor restrictions when the next document commits.
         let mut sandbox = if let Some(owner) = self.doc(page).and_then(|d| d.main_frame.owner) {
-            let mut flags = frames::Sandbox::parse(host.dom.borrow().get_attribute(owner, "sandbox").ok().flatten());
+            let mut flags = queued_sandbox
+                .unwrap_or_else(|| frames::Sandbox::parse(host.dom.borrow().get_attribute(owner, "sandbox").ok().flatten()));
             if let Some(parent) = &inherited {
                 flags.opaque |= parent.sandbox.opaque;
                 flags.scripts_disabled |= parent.sandbox.scripts_disabled;

@@ -1306,6 +1306,7 @@ fn before_navigation(
     // created top-level traversable still gets the requested target name.
     let lookup_target = request.target.as_deref();
     let mut cross_origin_target = false;
+    let mut same_origin_domain_target = true;
     let nav = frames.upgrade().filter(|host| host.matches(page, loader)).and_then(|host| {
         let key = if own_frame {
             Some(page)
@@ -1316,6 +1317,7 @@ fn before_navigation(
             })
         };
         cross_origin_target = key.is_some_and(|key| !host.same_origin(page, key));
+        same_origin_domain_target = key.is_none_or(|key| host.same_origin_domain(page, key));
         key.and_then(|key| host.nav(key))
     });
     let get = request.method == "GET" && request.body.is_none();
@@ -1342,10 +1344,10 @@ fn before_navigation(
     }
     {
         // Navigation API: the document's `navigate` event may cancel
-        // or intercept the load. A cross-document navigation a
-        // cross-origin document starts fires none (HTML "navigate").
+        // or intercept the load. A cross-document navigation fires `navigate`
+        // only when the initiator is same origin-domain with the target (HTML "navigate").
         if let Some(nav) =
-            nav.as_ref().filter(|_| !request.url.starts_with("javascript:") && !cross_origin_target)
+            nav.as_ref().filter(|_| !request.url.starts_with("javascript:") && same_origin_domain_target)
         {
             // HTML "navigate" with history handling "auto": a navigation
             // to the document's own URL replaces its entry.
