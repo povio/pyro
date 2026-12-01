@@ -369,6 +369,9 @@ pub struct Request {
     pub keepalive: bool,
     /// True when a `Destination::Iframe` navigation was initiated by a `<frame>` element (`"frame"`).
     pub is_frame_element: bool,
+    /// True when a `Destination::Image` request has the `"imageset"` initiator (`<img srcset>` or
+    /// `<picture>`), which Mixed Content §4.1 treats as blockable rather than auto-upgradeable.
+    pub is_imageset: bool,
     /// True for a reload navigation (`Request.isReloadNavigation`).
     pub is_reload_navigation: bool,
     /// True for a history traversal navigation (`Request.isHistoryNavigation`).
@@ -536,6 +539,7 @@ impl Request {
             keepalive: false,
             initiator_origin: None,
             is_frame_element: false,
+            is_imageset: false,
             is_reload_navigation: false,
             is_history_navigation: false,
         }

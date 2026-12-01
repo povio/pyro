@@ -406,8 +406,12 @@ impl Browser {
                         with_policy(requester.request(url, kind, crossorigin, None), referrer_policy)
                     }
                     Prescanned::Image { .. } if url.starts_with("blob:") => None,
-                    Prescanned::Image { referrer_policy, .. } => {
-                        with_policy(requester.request(url, ResourceKind::Image, None, None), referrer_policy)
+                    Prescanned::Image { referrer_policy, imageset, .. } => {
+                        let mut request = requester.request(url, ResourceKind::Image, None, None);
+                        if imageset {
+                            request.initiator = Some(pyro_webapi::resource_timing::Initiator::Imageset);
+                        }
+                        with_policy(request, referrer_policy)
                     }
                     Prescanned::VideoPoster { .. } if url.starts_with("blob:") => None,
                     Prescanned::VideoPoster { .. } => {

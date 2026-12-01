@@ -46,6 +46,7 @@ pub enum Initiator {
     Link,
     Css,
     Img,
+    Imageset,
     Iframe,
     Frame,
     Input,
@@ -70,7 +71,7 @@ impl Initiator {
             Initiator::Script => "script",
             Initiator::Link => "link",
             Initiator::Css => "css",
-            Initiator::Img => "img",
+            Initiator::Img | Initiator::Imageset => "img",
             Initiator::Iframe => "iframe",
             Initiator::Frame => "frame",
             Initiator::Input => "input",
@@ -96,7 +97,16 @@ pub fn element_initiator(dom: &pyro_dom::Dom, node: pyro_dom::NodeId, fallback: 
     let Ok(el) = dom.element(node) else { return fallback };
     let svg = &*el.name.ns == "http://www.w3.org/2000/svg";
     match (&*el.name.local, svg) {
-        ("img", false) => Initiator::Img,
+        ("img", false) => {
+            let has_srcset = dom.get_attribute(node, "srcset").ok().flatten().is_some();
+            let in_picture = dom
+                .parent_element(node)
+                .ok()
+                .flatten()
+                .and_then(|p| dom.element(p).ok())
+                .is_some_and(|p| p.is_html() && &*p.name.local == "picture");
+            if has_srcset || in_picture { Initiator::Imageset } else { Initiator::Img }
+        }
         ("input", false) => Initiator::Input,
         ("image", true) => Initiator::Image,
         ("video", false) => Initiator::Video,
