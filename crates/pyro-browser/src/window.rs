@@ -1104,6 +1104,22 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     if !w.frame_key().is_some_and(|key| browser.stylesheets_block_scripts(key)) {
         pyro_webapi::lifecycle::flush_autofocus_candidates(&w.target.page);
     }
+    // Sync child frame viewports before Step 8 (resize steps) so iframe dimension changes are
+    // reflected in resize and Step 10 media query evaluations during this rendering update.
+    let mut frame_tree_extra = Vec::new();
+    if let (Some(host), Some(self_key)) = (w.frame_host(), w.frame_key()) {
+        let mut stack = vec![crate::FrameKey { page: self_key.page, child: None }];
+        while let Some(key) = stack.pop() {
+            if key != self_key {
+                frame_tree_extra.extend(host.page_dom(key));
+            }
+            stack.extend(host.child_keys(key));
+        }
+    }
+    w.target.page.sync_frame_viewport();
+    for frame in &frame_tree_extra {
+        frame.sync_frame_viewport();
+    }
     // The resize steps: child frames resized since the last update (an autofocus listener may
     // have resized one) fire `resize` before the animation frame callbacks.
     pyro_webapi::PageDom::run_pending_frame_resizes();
@@ -1114,10 +1130,16 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // Chromium's next frame after a scroll is not the one a paint scan happened to schedule
     // earlier, and a client that scrolls and clicks at once must not see the event first.)
     let rendering_only = std::mem::take(&mut w.animation.borrow_mut().rendering_only);
+    // HTML "update the rendering" Step 9: run scroll steps for every document in the frame tree
+    // before Step 10 evaluates media queries across documents.
     pyro_webapi::layout_api::run_frame_scroll_steps(&w.target.page, !rendering_only);
+    for frame in &frame_tree_extra {
+        pyro_webapi::layout_api::run_frame_scroll_steps(frame, !rendering_only);
+    }
     // HTML "update the rendering" Step 10: evaluate media queries and report changes,
     // after Step 9 scroll steps and before Step 11 animations.
     pyro_webapi::PageDom::run_pending_media_queries();
+    pyro_webapi::popover::check_select_picker_appearances(&w.target.page);
     // pyro: the frame determines `content-visibility: auto` relevance anew (CSS Contain 2 § 4.1).
     pyro_webapi::layout_api::content_visibility_frame(&w.target.page);
     // The style update of the frame before this one, when the document changed since and none

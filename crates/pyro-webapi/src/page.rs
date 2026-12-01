@@ -2165,6 +2165,12 @@ impl PageDom {
         muted.iter().any(|m| bare(m) == name)
     }
 
+    /// Exact URL match in `muted_scripts` (without stripping query strings): used when deciding
+    /// whether a classic script's base URL for `import()` is sanitized.
+    pub fn script_url_muted_exact(&self, url: &str) -> bool {
+        self.muted_scripts.borrow().contains(url)
+    }
+
     /// The document's `Document-Policy: js-profiling` is in effect (JS Self-Profiling: a `Profiler` may be
     /// constructed). It only lets the document ask: nothing is started for it until a `Profiler` is constructed.
     pub fn set_js_profiling(&self, allowed: bool) {

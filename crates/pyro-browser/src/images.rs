@@ -73,6 +73,9 @@ struct Image {
     /// Whether the finished request gave an image (`load`) or not (`error`): what a restart of
     /// the same request fires again without fetching (HTML's list of available images).
     outcome: Option<bool>,
+    /// Started by "react to environment changes" (HTML §4.8.4.3.5): a broken response aborts
+    /// without firing an `error` event.
+    env_change: bool,
 }
 
 /// pyro: the lazy images and iframes a capture started ([`Browser::approve_lazy_content`]).
@@ -436,6 +439,7 @@ impl Browser {
                                 .unwrap_or_else(|| bindings.referrer_policy());
                             let cors = image_cors(&dom, node);
                             bindings.available_html_image(u.as_str(), cors, policy, url::Url::parse(&base).ok()).is_some()
+                                || state.images.entries.iter().any(|(&id, e)| id != node && e.url == u.as_str() && e.outcome != Some(false))
                         });
                 !cached
             } else {
@@ -456,6 +460,10 @@ impl Browser {
     /// [`Browser::image_event`]; `restart`: a relevant mutation, which starts a new request (and
     /// fires `load` again) even when the URL is the one already loaded.
     pub(crate) fn image_event_with(&mut self, page: FrameKey, node: NodeId, restart: bool) {
+        self.image_event_inner(page, node, restart, false);
+    }
+
+    fn image_event_inner(&mut self, page: FrameKey, node: NodeId, restart: bool, env_change: bool) {
         let Some(state) = self.doc(page) else { return };
         let Some(bindings) = state.main_frame.page_dom.clone() else { return };
         let loader = state.main_frame.loader_id.clone();
@@ -468,6 +476,39 @@ impl Browser {
         // the picture is a relevant mutation: the DOM queues this event).
         // A lazy image's concrete width, for `sizes="auto"` (laid out, else its `width`
         // attribute, else the default object size's 300 px).
+        // HTML "update the image data": if the `<img>` moved into a `<picture>` after `decode()`
+        // was called (even in the same turn as `src`/`srcset` assignment), reject those pending
+        // `decode()` promises unless the image was already in the available-images cache.
+        if bindings.has_pending_decode(node) {
+            let (in_picture, cached) = {
+                let dom = bindings.dom.borrow();
+                let in_picture = dom
+                    .parent(node)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| dom.element(p).is_ok_and(|e| &*e.name.local == "picture"));
+                let srcset = dom.get_attribute(node, "srcset").ok().flatten().is_some_and(|s| !s.trim().is_empty());
+                let cached = !srcset
+                    && raw_src
+                        .as_deref()
+                        .filter(|v| !v.trim().is_empty())
+                        .and_then(|v| {
+                            let b = crate::loader::node_base_url(&dom, node).unwrap_or(base.clone());
+                            url::Url::parse(&b).ok()?.join(v.trim()).ok()
+                        })
+                        .is_some_and(|u| {
+                            let policy = crate::loader::element_referrer_policy(&dom, node)
+                                .unwrap_or_else(|| bindings.referrer_policy());
+                            let cors = image_cors(&dom, node);
+                            bindings.available_html_image(u.as_str(), cors, policy, url::Url::parse(&base).ok()).is_some()
+                                || state.images.entries.iter().any(|(&id, e)| id != node && e.url == u.as_str() && e.outcome != Some(false))
+                        });
+                (in_picture, cached)
+            };
+            if in_picture && !cached {
+                bindings.reject_picture_transition_decodes(node, in_picture);
+            }
+        }
         drop(state);
         let (lazy, hidden, rendered_width, attr_width, auto_css_width) = {
             let dom = bindings.dom.borrow();
@@ -513,6 +554,7 @@ impl Browser {
                 && rendered.is_some()
                 && attr.is_none()
                 && bindings.layout().style().computed_value(&dom, node, "width").is_none_or(|w| w == "auto")
+                && bindings.layout().style().computed_value(&dom, node, "aspect-ratio").is_none_or(|a| a == "auto")
                 && dom.natural_size(node).is_none();
             (lazy, hidden, rendered, attr, auto_css)
         };
@@ -705,6 +747,7 @@ impl Browser {
                             cancel: None,
                             request_state: request_state.clone(),
                             outcome: Some(true),
+                            env_change,
                         },
                     );
                     generation
@@ -785,6 +828,7 @@ impl Browser {
                     cancel: None,
                     request_state,
                     outcome: None,
+                    env_change,
                 },
             );
             generation
@@ -1048,13 +1092,17 @@ impl Browser {
         if let Some(r) = raster.filter(|_| cors || bindings.wants_image_bytes()) {
             bindings.set_image_bytes(node, r.body, clean);
         }
+        let mut suppress_error = false;
         if let Some(mut state) = self.doc_mut(page) {
             if let Some(image) = state.images.entries.get_mut(&node).filter(|i| i.generation == generation) {
                 image.outcome = Some(outcome.is_some());
+                suppress_error = image.env_change && outcome.is_none();
             }
         }
         // A later owner-thread task: no DOM/state borrow survives dispatch.
-        pyro_webapi::lifecycle::resource_loaded(bindings, node, outcome.is_some());
+        if !suppress_error {
+            pyro_webapi::lifecycle::resource_loaded(bindings, node, outcome.is_some());
+        }
         bindings.keep_loading_image(node, false);
         drop(hold);
 
@@ -1151,7 +1199,7 @@ impl Browser {
             nodes
         };
         for node in nodes {
-            self.image_event_with(page, node, false);
+            self.image_event_inner(page, node, false, true);
         }
     }
 
@@ -1520,6 +1568,7 @@ impl Browser {
                     cancel: None,
                     request_state: (cors, None, None),
                     outcome: None,
+                    env_change: false,
                 },
             );
             generation

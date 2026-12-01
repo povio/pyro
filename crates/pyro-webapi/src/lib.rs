@@ -148,7 +148,7 @@ pub mod performance;
 pub mod server_timing;
 mod pointer_capture;
 mod scrollbar_drag;
-mod popover;
+pub mod popover;
 mod interest;
 mod permission_element;
 mod popup;

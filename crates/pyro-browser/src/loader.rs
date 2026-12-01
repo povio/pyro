@@ -2803,6 +2803,14 @@ impl ModuleFetcher for PageModuleFetcher {
     }
 
     fn fetch(&self, realm: &Realm, url: String, request: ModuleRequest) {
+        if url.starts_with("https://opaque.invalid/") {
+            if let Ok(scope) = realm.scope() {
+                if let Err(e) = request.reject(&scope, &JsError::type_error("Failed to resolve module specifier.")) {
+                    scope.report_exception(&e);
+                }
+            }
+            return;
+        }
         let ty = request.module_type();
         if let Some(e) = pyro_webapi::module_script::disallowed(ty, true) {
             if let Ok(scope) = realm.scope() {
@@ -5552,7 +5560,12 @@ impl Browser {
                             Some(e) => Err(e),
                             // A module script is UTF-8 whatever its charset
                             // says (HTML "fetch a single module script").
-                            None if module.is_some() => Ok(pyro_webapi::module_script::utf8_decode(&r.body)),
+                            None if module.is_some() => {
+                                if let Some(mut doc) = b.doc_mut(page) {
+                                    doc.preloads.note_script_response(&request_url, &r.url);
+                                }
+                                Ok(pyro_webapi::module_script::utf8_decode(&r.body))
+                            }
                             None => {
                                 // HTML "fetch a classic script": a response that is not CORS-same-origin
                                 // makes the script's errors muted. The URL's latest fetch decides, so a
@@ -6444,6 +6457,17 @@ impl Browser {
         // A redirected script is the response URL's (its base URL, for the `import()`s in it).
         let redirected = self.doc(page).and_then(|p| p.preloads.script_response_url(url));
         let url = redirected.as_deref().unwrap_or(url);
+        // HTML "create a classic script": a cross-origin no-cors classic script has a sanitized
+        // (null) base URL for relative `import()`, while still muting uncaught errors.
+        let sanitized_url = bindings
+            .as_ref()
+            .filter(|dom| dom.script_url_muted_exact(url))
+            .map(|dom| {
+                let s = "https://opaque.invalid/pyro-sanitized".to_owned();
+                dom.set_script_errors_muted(&s, true);
+                s
+            });
+        let eval_url = sanitized_url.as_deref().unwrap_or(url);
         let outer = bindings.as_ref().and_then(|dom| dom.current_script());
         if let Some(dom) = &bindings {
             dom.set_executing_classic_script(element.node);
@@ -6459,7 +6483,7 @@ impl Browser {
                 None,
             )
         });
-        eval_and_report(&scope, text, url, i32::try_from(line).unwrap_or(i32::MAX));
+        eval_and_report(&scope, text, eval_url, i32::try_from(line).unwrap_or(i32::MAX));
         drop(span);
         if let Some(dom) = &bindings {
             dom.set_current_script(outer);
@@ -6708,6 +6732,12 @@ impl Browser {
         external: bool,
         after: Option<Rc<dyn Fn()>>,
     ) -> bool {
+        // A redirected external module script's base URL is its response URL (HTML "fetch a single
+        // module script"), so relative static/dynamic imports resolve against the redirect target.
+        let redirected = external
+            .then(|| self.doc(page).and_then(|p| p.preloads.script_response_url(url)))
+            .flatten();
+        let url = redirected.as_deref().unwrap_or(url);
         // The module script's `crossorigin` and `referrerpolicy` go to the modules it imports, by
         // its registry key (`url`: its URL, or an inline module script's identity).
         // Its element's nonce too (CSP), read from the element.
