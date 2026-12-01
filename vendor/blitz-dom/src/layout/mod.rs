@@ -2605,13 +2605,34 @@ impl LayoutPassState<'_> {
             let border = style
                 .border
                 .resolve_or_zero(parent_width, resolve_calc_value);
-            let static_position = taffy::Point {
-                x: padding.left + border.left,
-                y: caption_top + padding.top + border.top,
-            }
-            .map(|pos| AxisStaticPosition::from_edge(pos, AxisStaticEdge::Start));
+            let base_x = padding.left + border.left;
+            let base_y = caption_top + padding.top + border.top;
             let in_flow_count = context.cells.len();
-            for (idx, (child_id, position)) in context.oof_children.iter().enumerate() {
+            for (idx, (child_id, position, row_idx)) in context.oof_children.iter().enumerate() {
+                let row_y = if *row_idx > 0 {
+                    context
+                        .cells
+                        .iter()
+                        .filter(|c| c.row >= *row_idx)
+                        .map(|c| self.nodes[c.node_id].unrounded_layout().location.y)
+                        .reduce(f32::min)
+                        .or_else(|| {
+                            context
+                                .cells
+                                .iter()
+                                .filter(|c| c.row < *row_idx)
+                                .map(|c| {
+                                    let l = self.nodes[c.node_id].unrounded_layout();
+                                    l.location.y + l.size.height
+                                })
+                                .reduce(f32::max)
+                        })
+                        .unwrap_or(base_y)
+                } else {
+                    base_y
+                };
+                let static_position = taffy::Point { x: base_x, y: row_y }
+                    .map(|pos| AxisStaticPosition::from_edge(pos, AxisStaticEdge::Start));
                 output.oof_candidates.push(OofCandidate { containing_block: None,
                     node: taffy_node_id(*child_id),
                     order: (in_flow_count + idx) as u32,

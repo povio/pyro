@@ -247,7 +247,9 @@ impl ElementCx<'_, '_> {
         for &id in children.iter().flatten() {
             let node = &tree[id];
             let Some(style) = node.primary_styles() else { continue };
-            if node.is_out_of_flow() || node.element_data().is_none() {
+            if node.element_data().is_none()
+                || (node.is_out_of_flow() && (depth == 0 || node.containing_block() != Some(parent)))
+            {
                 continue;
             }
             let display = style.clone_display();
@@ -332,7 +334,9 @@ impl ElementCx<'_, '_> {
         for &id in children.iter().flatten() {
             let node = &tree[id];
             let Some(style) = node.primary_styles() else { continue };
-            if node.is_out_of_flow() || node.element_data().is_none() {
+            if node.element_data().is_none()
+                || (node.is_out_of_flow() && (depth == 0 || node.containing_block() != Some(parent)))
+            {
                 continue;
             }
             let display = style.clone_display();
