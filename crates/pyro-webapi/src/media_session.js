@@ -3,7 +3,7 @@
 // to raise actions from, as in headless Chrome: the session is its observable state (metadata,
 // playbackState, position state, action handlers, camera and microphone flags), validated as the spec
 // and Chrome do; no action handler is ever invoked by the user agent itself.
-(function () {
+(function (native) {
   'use strict';
   const token = Symbol('pyro');
   const O = Object;
@@ -143,6 +143,20 @@
       return PromiseC.reject(e);
     }
   };
+  const fetchArtwork = (metaObj) => {
+    if (!metaObj) return;
+    const m = metadata.get(metaObj);
+    if (!m || !m.artwork || m.artwork.length === 0) return;
+    const src = m.artwork[0].src;
+    if (!src) return;
+    // W3C Media Session §6.4: fetch selected artwork as an image request.
+    PromiseC.resolve(native.fetchImage(src, {
+      mode: 'no-cors',
+      redirect: 'follow',
+      referrerPolicy: 'strict-origin-when-cross-origin',
+      credentials: 'include',
+    })).catch(() => {});
+  };
   class MediaSession {
     constructor(t) {
       if (t !== token) throw illegal('MediaSession');
@@ -158,6 +172,7 @@
         throw new TypeErrorC("Failed to set the 'metadata' property on 'MediaSession': The provided value is not of type 'MediaMetadata'.");
       }
       s.metadata = v === undefined ? null : v;
+      fetchArtwork(s.metadata);
     }
     get playbackState() { return sessionOf(this, 'playbackState').playbackState; }
     set playbackState(v) {

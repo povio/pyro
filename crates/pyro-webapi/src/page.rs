@@ -362,6 +362,8 @@ pub struct PageDom {
     /// Named popups this document opened (`window.open(url, name)`): a
     /// later open with the same name reuses the popup while it is open.
     pub(crate) popups: RefCell<Vec<(String, Rc<crate::popup::PopupState>)>>,
+    /// The window's current target name (`window.name`) when updated by script.
+    window_name: RefCell<String>,
     /// Document Picture-in-Picture: this document is a Picture-in-Picture window's.
     document_pip: Cell<bool>,
     /// The top-level document this one shares user activation with: a Picture-in-Picture window's opener,
@@ -1390,6 +1392,7 @@ impl PageDom {
             storage_handles: RefCell::new(Vec::new()),
             blob_storage_access: Cell::new(false),
             popups: RefCell::new(Vec::new()),
+            window_name: RefCell::new(String::new()),
             document_pip: Cell::new(false),
             pip_peer: RefCell::new(std::rc::Weak::new()),
             outgoing_messages: std::cell::Cell::new(0),
@@ -3753,6 +3756,14 @@ impl PageDom {
     /// Whether this document is a Document Picture-in-Picture window's (`popup::open_document_pip`).
     pub fn is_document_pip(&self) -> bool {
         self.document_pip.get()
+    }
+    /// The window's current target name (`window.name`).
+    pub fn window_name(&self) -> String {
+        self.window_name.borrow().clone()
+    }
+    /// Records the window's current target name (`window.name = ...`).
+    pub fn set_window_name(&self, name: &str) {
+        *self.window_name.borrow_mut() = name.to_owned();
     }
     /// The opener of this Picture-in-Picture window's document.
     pub(crate) fn document_pip_opener(&self) -> Option<Rc<PageDom>> {

@@ -517,6 +517,7 @@
     return state === 'prompt' ? 'default' : state;
   };
   const notificationData = new WeakMap();
+  const notificationsByTag = new Map();
   const notificationError = (rest) => new TypeErrorC(`Failed to construct 'Notification': ${rest}`);
   const DIRECTIONS = ['auto', 'ltr', 'rtl'];
   // A realm without timers still gets the rest of this module.
@@ -615,7 +616,20 @@
       const granted = notificationPermission() === 'granted';
       queueTask(() => {
         if (d.closed) return;
-        if (granted) d.shown = true;
+        if (granted) {
+          if (d.tag !== '') {
+            const prev = notificationsByTag.get(d.tag);
+            if (prev && prev !== this) {
+              const pd = notificationData.get(prev);
+              if (pd && !pd.closed) {
+                pd.closed = true;
+                prev.dispatchEvent(new EventC('close'));
+              }
+            }
+            notificationsByTag.set(d.tag, this);
+          }
+          d.shown = true;
+        }
         this.dispatchEvent(new EventC(granted ? 'show' : 'error'));
       });
     }
@@ -634,6 +648,9 @@
       const d = notificationData.get(this);
       if (d === undefined || d.closed) return;
       d.closed = true;
+      if (d.tag !== '' && notificationsByTag.get(d.tag) === this) {
+        notificationsByTag.delete(d.tag);
+      }
       if (d.shown) queueTask(() => this.dispatchEvent(new EventC('close')));
     }
     get actions() {

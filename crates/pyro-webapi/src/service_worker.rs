@@ -2543,6 +2543,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("postMessage", f.value())?;
+    native.set_atom("fetchImage", crate::fetch::internal_fetch(s, pyro_net::csp::RequestDest::Image)?.value())?;
     let initial = s.object();
     let controller = client.as_ref().and_then(|c| c.controller.borrow().clone());
     initial.set_atom("controller", controller.map_or_else(|| s.null(), |v| s.string(&v.json())))?;

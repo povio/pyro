@@ -482,6 +482,11 @@
           }
         }
         d.notifications.push(n);
+        for (const url of [n.icon, n.image, n.badge]) {
+          if (url) {
+            PromiseC.resolve(native.fetchImage(url, { mode: 'no-cors', credentials: 'include' })).catch(() => {});
+          }
+        }
         return PromiseC.resolve(undefined);
       } catch (e) {
         return PromiseC.reject(e);

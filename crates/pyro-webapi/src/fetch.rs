@@ -1122,6 +1122,7 @@ fn fetch_call<'s>(
             Some(pyro_net::csp::RequestDest::AudioWorklet) => request.destination = Destination::AudioWorklet,
             Some(pyro_net::csp::RequestDest::PaintWorklet) => request.destination = Destination::PaintWorklet,
             Some(pyro_net::csp::RequestDest::Font) => request.destination = Destination::Font,
+            Some(pyro_net::csp::RequestDest::Image) => request.destination = Destination::Image,
             _ => {}
         }
         // Init conversion can execute script, including embedder teardown.
