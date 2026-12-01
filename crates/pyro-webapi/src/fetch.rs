@@ -448,7 +448,18 @@ pub(crate) fn validate_private_token<'s>(s: &Scope<'s>, value: Value<'s>) -> JsR
             }
         }
     }
-    let _ = s;
+    let page = crate::target::page_of(s)?;
+    let feature = if operation == "token-request" {
+        "private-state-token-issuance"
+    } else {
+        "private-state-token-redemption"
+    };
+    if !crate::permissions_policy::check_feature(s, &page, feature) {
+        return Err(JsError::dom(
+            "NotAllowedError",
+            format!("Access to the feature '{feature}' is disallowed by permissions policy."),
+        ));
+    }
     Ok(())
 }
 pub(crate) fn forbidden_header(name: &str) -> bool {
