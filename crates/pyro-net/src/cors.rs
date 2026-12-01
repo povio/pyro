@@ -167,7 +167,7 @@ pub fn cors_unsafe_header_names(headers: &HeaderMap) -> Vec<String> {
     let mut names: Vec<String> = headers
         .iter()
         .filter(|(n, v)| {
-            if is_sri_accept_signature(n.as_str(), v) {
+            if is_sri_accept_signature(n.as_str(), v) || n.as_str().eq_ignore_ascii_case("sec-purpose") {
                 return false;
             }
             let safe = is_cors_safelisted_header(n.as_str(), v);

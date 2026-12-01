@@ -1905,7 +1905,7 @@ fn update(page: &Rc<PageDom>, registration: &Rc<Registration>, script_url: pyro_
                     return;
                 }
                 match event {
-                    ResponseEvent::Redirect { .. } => {
+                    ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => {
                         state.done = true;
                         Err("redirected".to_owned())
                     }
@@ -2291,7 +2291,20 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
                 "Failed to register a ServiceWorker: Module service workers are not supported.",
             ));
         }
-        register(s, &page, id, &script, scope, module, a.get(4).to_string()?)?;
+        let update_via_cache = a.get(4).to_string()?;
+        if page.is_prerendering() {
+            let page_cb = page.clone();
+            let realm = s.realm().downgrade();
+            let _ = page.when_activated(Box::new(move || {
+                if let Some(realm) = realm.upgrade() {
+                    if let Ok(s) = realm.scope() {
+                        let _ = register(&s, &page_cb, id, &script, scope, module, update_via_cache);
+                    }
+                }
+            }));
+            return Ok(s.undefined());
+        }
+        register(s, &page, id, &script, scope, module, update_via_cache)?;
         Ok(s.undefined())
     })?;
     native.set_atom("register", f.value())?;
@@ -2361,9 +2374,20 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         let page = crate::target::page_of(s)?;
         not_fully_active(&page, "unregister a ServiceWorkerRegistration")?;
         let id = a.get(0).to_number()? as u64;
-        let registration = same_origin_registration(&page, a.get(1).to_number()? as u64);
+        let reg_id = a.get(1).to_number()? as u64;
+        let settle = Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) };
+        if page.is_prerendering() {
+            let page_cb = page.clone();
+            let _ = page.when_activated(Box::new(move || {
+                let registration = same_origin_registration(&page_cb, reg_id);
+                let done = registration.is_some_and(|r| unregister(&r));
+                settle.done(Ok(format!("{{\"value\":{done}}}")));
+            }));
+            return Ok(s.undefined());
+        }
+        let registration = same_origin_registration(&page, reg_id);
         let done = registration.is_some_and(|r| unregister(&r));
-        Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) }.done(Ok(format!("{{\"value\":{done}}}")));
+        settle.done(Ok(format!("{{\"value\":{done}}}")));
         Ok(s.undefined())
     })?;
     native.set_atom("unregister", f.value())?;
@@ -2372,7 +2396,30 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         not_fully_active(&page, "update a ServiceWorkerRegistration")?;
         let id = a.get(0).to_number()? as u64;
         let settle = Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) };
-        let registration = same_origin_registration(&page, a.get(1).to_number()? as u64);
+        let reg_id = a.get(1).to_number()? as u64;
+        if page.is_prerendering() {
+            let page_cb = page.clone();
+            let _ = page.when_activated(Box::new(move || {
+                let registration = same_origin_registration(&page_cb, reg_id);
+                let Some(registration) = registration.filter(|r| !r.uninstalling.get()) else {
+                    settle.done(reply_error(
+                        "InvalidStateError",
+                        "Failed to update a ServiceWorker: The registration is not active.",
+                    ));
+                    return;
+                };
+                match registration.newest() {
+                    Some(newest) if !registration.updating.get() => {
+                        if let Ok(url) = pyro_net::Url::parse(&newest.script_url) {
+                            update(&page_cb, &registration, url, settle);
+                        }
+                    }
+                    _ => settle.registration(&registration),
+                }
+            }));
+            return Ok(s.undefined());
+        }
+        let registration = same_origin_registration(&page, reg_id);
         let Some(registration) = registration.filter(|r| !r.uninstalling.get()) else {
             settle.done(reply_error(
                 "InvalidStateError",
@@ -2444,6 +2491,15 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         }
         version.queued.fetch_add(size, Ordering::AcqRel);
         let (source, origin_key, counter) = (client_json(&client), page.origin_key(), version.queued.clone());
+        if page.is_prerendering() {
+            let _ = page.when_activated(Box::new(move || {
+                version.run(move |s, _page| {
+                    counter.fetch_sub(size, Ordering::AcqRel);
+                    crate::service_worker_scope::message(s, &message, Some(&source), &origin_key);
+                });
+            }));
+            return Ok(s.undefined());
+        }
         version.run(move |s, _page| {
             counter.fetch_sub(size, Ordering::AcqRel);
             crate::service_worker_scope::message(s, &message, Some(&source), &origin_key);

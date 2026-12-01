@@ -1659,7 +1659,7 @@ fn fetch_script(
     let mut final_url: Option<pyro_net::Url> = None;
     loop {
         match rx.recv_timeout(CLOSING_POLL) {
-            Ok(ResponseEvent::Redirect { .. }) => {}
+            Ok(ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. }) => {}
             Ok(ResponseEvent::Response(head)) => {
                 mime = head.mime.clone();
                 final_url = Some(head.url.clone());

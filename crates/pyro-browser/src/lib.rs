@@ -409,6 +409,9 @@ pub enum PageEvent {
         referrer_policy: Option<pyro_net::ReferrerPolicy>,
         /// The serialized origin ("null" when opaque) of the document that called `window.open`.
         initiator_origin: String,
+        /// The `PageDom::id` of the document that requested the popup (for `target_hint: "_blank"`
+        /// prerender activation).
+        initiator_document: Option<u64>,
         /// The popup sandboxing flag set the new window takes (`Sandbox::to_bits`, 0: none), a
         /// window with no opener (`noopener`, no ticket) included.
         sandbox_bits: u32,
@@ -1063,6 +1066,11 @@ pub struct Browser {
     pub(crate) document_rules: speculation_document_rules::DocumentRulesState,
     /// The speculation-rules prerenders of this browser's documents (`prerender`).
     prerenders: prerender::PrerenderCache,
+    /// Pending HTTP 103 Early Hints preloads for in-flight document navigations, keyed by `(frame, loader_id)`.
+    early_hints: std::collections::HashMap<(frames::FrameKey, String), std::rc::Rc<std::cell::RefCell<preload::EarlyHintsBundle>>>,
+    /// Cross-origin child frames whose initial navigation was delayed by `prerender_gate` and
+    /// must still send `Sec-Purpose: prefetch;prerender` once released on activation.
+    delayed_prerender_frames: std::collections::HashSet<frames::FrameKey>,
     /// `(P, E)`: the page `P` a prerender was made as is the tab `E` now (`prerender.rs`): every
     /// lookup of `P` (the closures and tasks of its documents) finds `E`'s page.
     aliases: Vec<(PageId, PageId)>,
@@ -1457,6 +1465,8 @@ impl BrowserThread {
             blank_initiator: None,
             document_rules: Default::default(),
             prerenders: Default::default(),
+            early_hints: std::collections::HashMap::new(),
+            delayed_prerender_frames: std::collections::HashSet::new(),
             aliases: Vec::new(),
             pageswap_fired: None,
         };

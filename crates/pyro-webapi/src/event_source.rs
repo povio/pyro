@@ -230,7 +230,7 @@ fn start(
     let url = request.url.clone();
     let sink: pyro_net::ResponseSink = Box::new(move |event| {
         let report = match event {
-            ResponseEvent::Redirect { .. } => return,
+            ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => return,
             ResponseEvent::Response(head) => {
                 Report::Open(head.status.as_u16(), head.mime.clone(), head.url.origin().ascii_serialization())
             }

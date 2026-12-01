@@ -1660,18 +1660,31 @@ fn past_current_data(page: &Rc<PageDom>, node: NodeId, generation: u32) {
         if !fire(page, node, generation, "canplaythrough") {
             return;
         }
-        // HTML: autoplay once enough data is there.
+        // HTML: autoplay once enough data is there (deferred while prerendering).
         let autoplay =
             peek(page, node, |st| st.can_autoplay && st.paused) && attr(page, node, "autoplay") && may_play(page, node);
         if autoplay {
-            with(page, node, |st| {
-                st.paused = false;
-                st.show_poster = false;
-            });
-            update_pin(page, node);
-            sync_clock(page, node);
-            if fire(page, node, generation, "play") {
-                notify_playing(page, node, generation);
+            let start_autoplay = move |page: &Rc<PageDom>| {
+                if !peek(page, node, |st| st.can_autoplay && st.paused) || !attr(page, node, "autoplay") {
+                    return;
+                }
+                with(page, node, |st| {
+                    st.paused = false;
+                    st.show_poster = false;
+                });
+                update_pin(page, node);
+                sync_clock(page, node);
+                if fire(page, node, generation, "play") {
+                    notify_playing(page, node, generation);
+                }
+            };
+            if page.is_prerendering() {
+                let page_cb = page.clone();
+                if let Some(work) = page.when_activated(Box::new(move || start_autoplay(&page_cb))) {
+                    work();
+                }
+            } else {
+                start_autoplay(page);
             }
         }
     });

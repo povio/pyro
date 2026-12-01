@@ -122,6 +122,7 @@ fn finish(rx: &mpsc::Receiver<ResponseEvent>) -> (Option<u16>, Vec<u8>, Option<N
             ResponseEvent::Finished { .. } => break None,
             ResponseEvent::Failed(error) => break Some(error),
             ResponseEvent::Redirect { .. } => panic!("unexpected redirect"),
+            ResponseEvent::EarlyHints { .. } => {}
         }
     };
     assert!(matches!(rx.recv_timeout(Duration::from_secs(5)), Err(mpsc::RecvTimeoutError::Disconnected)));

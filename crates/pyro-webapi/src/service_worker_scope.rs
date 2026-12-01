@@ -509,7 +509,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
                 let finished = {
                     let mut buffer = sink_buffer.lock().unwrap_or_else(PoisonError::into_inner);
                     match event {
-                        ResponseEvent::Redirect { .. } => false,
+                        ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => false,
                         ResponseEvent::Response(head) => {
                             buffer.head = Some(head);
                             false
@@ -972,7 +972,13 @@ pub(crate) fn fetch(s: &Scope<'_>, mut job: FetchJob) {
         referrer_policy: request.referrer_policy.as_str().to_owned(),
         integrity: request.integrity.clone(),
         keepalive: request.keepalive,
-        destination: destination_name(request.destination),
+        is_reload_navigation: request.is_reload_navigation,
+        is_history_navigation: request.is_history_navigation,
+        destination: if request.destination == pyro_net::Destination::Iframe && request.is_frame_element {
+            "frame"
+        } else {
+            destination_name(request.destination)
+        },
         headers,
         body: request.body.clone(),
     };

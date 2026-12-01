@@ -5,7 +5,7 @@ use std::cell::{Ref, RefMut};
 use std::collections::BTreeMap;
 use std::ops::{Deref, DerefMut};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct FrameKey {
     pub page: PageId,
     pub child: Option<u64>,

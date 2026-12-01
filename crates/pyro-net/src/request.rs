@@ -360,6 +360,12 @@ pub struct Request {
     pub initiator_origin: Option<String>,
     /// The request's keepalive flag (`Request.keepalive`), for a service worker's `FetchEvent.request`.
     pub keepalive: bool,
+    /// True when a `Destination::Iframe` navigation was initiated by a `<frame>` element (`"frame"`).
+    pub is_frame_element: bool,
+    /// True for a reload navigation (`Request.isReloadNavigation`).
+    pub is_reload_navigation: bool,
+    /// True for a history traversal navigation (`Request.isHistoryNavigation`).
+    pub is_history_navigation: bool,
 }
 
 /// One `Set-Cookie` header a cross-site prefetch's response carried, with what storing it needs.
@@ -522,6 +528,9 @@ impl Request {
             integrity: String::new(),
             keepalive: false,
             initiator_origin: None,
+            is_frame_element: false,
+            is_reload_navigation: false,
+            is_history_navigation: false,
         }
     }
 }
@@ -652,6 +661,11 @@ pub enum ResponseEvent {
         from: Url,
         to: Url,
         status: StatusCode,
+        headers: HeaderMap,
+    },
+    /// An HTTP 103 Early Hints informational response arrived before the final response headers.
+    EarlyHints {
+        url: Url,
         headers: HeaderMap,
     },
     Response(ResponseHead),

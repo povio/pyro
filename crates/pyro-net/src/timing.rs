@@ -46,7 +46,9 @@ pub struct NetTiming {
     pub connection: Option<ConnectionTiming>,
     /// The request went out (`requestStart`).
     pub request_start: Option<Instant>,
-    /// The response head arrived (`responseStart`).
+    /// The first informational (1xx, e.g. 103 Early Hints) response arrived (`firstInterimResponseStart`).
+    pub first_interim_response_start: Option<Instant>,
+    /// The final response head arrived (`finalResponseHeadersStart` / `responseStart`).
     pub response_start: Option<Instant>,
     /// Some hop was cross-origin to the requesting origin and did not pass
     /// the Timing-Allow-Origin check: only the fetch's start and end may be
