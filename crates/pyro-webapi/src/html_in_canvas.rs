@@ -373,6 +373,9 @@ pub(crate) struct ElementImage {
     /// The element's border box in CSS px.
     pub width: f64,
     pub height: f64,
+    /// Raster origin in CSS px relative to the element's border-box top-left.
+    pub offset_x: f64,
+    pub offset_y: f64,
     /// The pixels (`None`: nothing to paint, an empty box).
     pub pixels: Option<(u32, u32, Vec<u8>)>,
     /// The paint may hold content the page must not read back (an image of unknown origin, a
@@ -417,8 +420,23 @@ pub(crate) fn element_image(page: &Rc<PageDom>, canvas: NodeId, element: NodeId)
     check_painted(page, &layout, &dom, canvas, element)?;
     // (The rect query syncs the renderer's document, which the painting below reads.)
     let rect = layout.bounding_client_rect(&dom, element);
+    let has_nested_canvas = dom
+        .descendants(element)
+        .is_ok_and(|mut nodes| nodes.any(|node| dom.element(node).is_ok_and(|e| e.is_html() && &*e.name.local == "canvas")));
     let key = pyro_dom::snapshot::render_key(element);
-    let painted = layout.synced_geometry_source(&dom).and_then(|source| source.element_image(key, 1.0));
+    let painted = layout.synced_geometry_source(&dom).and_then(|source| {
+        if has_nested_canvas {
+            let canvases: Vec<_> = page
+                .canvas_bitmaps()
+                .into_iter()
+                .map(|(node, w, h, rgba)| (pyro_dom::snapshot::render_key(node), w, h, rgba))
+                .collect();
+            if !canvases.is_empty() {
+                source.set_canvases(&canvases);
+            }
+        }
+        source.element_image(key, 1.0)
+    });
     let blend_mode = layout
         .style()
         .computed_value(&dom, element, "mix-blend-mode")
@@ -429,11 +447,13 @@ pub(crate) fn element_image(page: &Rc<PageDom>, canvas: NodeId, element: NodeId)
         Some(image) => ElementImage {
             width: image.width,
             height: image.height,
+            offset_x: image.offset_x,
+            offset_y: image.offset_y,
             pixels: Some((image.pixel_width, image.pixel_height, image.rgba)),
             taints: image.taints,
             blend_mode,
         },
-        None => ElementImage { width: rect.width, height: rect.height, pixels: None, taints: false, blend_mode },
+        None => ElementImage { width: rect.width, height: rect.height, offset_x: 0.0, offset_y: 0.0, pixels: None, taints: false, blend_mode },
     })
 }
 
@@ -504,6 +524,8 @@ pub struct ElementSnapshot {
     /// The element's size in CSS px as of the canvas's last paint.
     pub width: f64,
     pub height: f64,
+    pub offset_x: f64,
+    pub offset_y: f64,
     pub pixels: Option<(u32, u32, std::sync::Arc<Vec<u8>>)>,
     pub taints: bool,
     pub blend_mode: Option<String>,
@@ -606,6 +628,8 @@ pub(crate) fn capture<'s>(s: &Scope<'s>, page: &Rc<PageDom>, canvas: NodeId, ele
     let snapshot = ElementSnapshot {
         width,
         height,
+        offset_x: image.offset_x,
+        offset_y: image.offset_y,
         pixels: image.pixels.map(|(w, h, data)| (w, h, std::sync::Arc::new(data))),
         taints: image.taints,
         blend_mode: image.blend_mode,

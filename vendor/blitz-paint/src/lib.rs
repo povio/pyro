@@ -144,35 +144,40 @@ pub fn record_transition_boxes(
 }
 
 /// pyro: HTML-in-Canvas `drawElementImage`: the element `id` and its subtree alone (nothing under,
-/// around or above it, no canvas background), its own transform cancelled and its border box's top
-/// left at the origin, at `scale` device pixels per CSS px. Returns the scene with the border box's
-/// size in device pixels, and whether the paint may hold what a page must not read back
-/// ([`subtree_may_taint`]); `None` without such an element or with a transform that cannot be
-/// undone. It paints a child of a canvas with content=drawable, which is not painted in place
-/// (`render_element_clipped`), as the root of the paint.
-pub fn paint_element_subtree(doc: &mut BaseDocument, id: NodeId, scale: f64) -> Option<(Scene, kurbo::Size, bool)> {
+/// around or above it, no canvas background), its layout position cancelled so its border box's top
+/// left is at the origin while preserving its own CSS transform, at `scale` device pixels per CSS
+/// px. Returns the scene, the border box's size in device pixels, the union of the border box and
+/// ink bounds in device pixels, and whether the paint may hold what a page must not read back
+/// ([`subtree_may_taint`]); `None` without such an element. It paints a child of a canvas with
+/// content=drawable, which is not painted in place (`render_element_clipped`), as the root of the
+/// paint.
+pub fn paint_element_subtree(doc: &mut BaseDocument, id: NodeId, scale: f64) -> Option<(Scene, kurbo::Size, kurbo::Rect, bool)> {
     #[cfg(feature = "svg")]
     let _raster_scope = anyrender_svg::PageRasterScope::enter(&doc.raster_budget);
     doc.ensure_paint_tree();
-    let (width, height) = doc.viewport().window_size;
+    let (vp_w, vp_h) = doc.viewport().window_size;
+    let (size, loc) = {
+        let node = doc.get_node(id)?;
+        (node.final_layout().size, node.final_layout().location)
+    };
+    let width = ((size.width.max(0.0) as f64 * scale).ceil() as u32).max(vp_w);
+    let height = ((size.height.max(0.0) as f64 * scale).ceil() as u32).max(vp_h);
     let widgets = HashMap::new();
     let mut painter = BlitzDomPainter::new(doc, scale, width, height, 0.0, 0.0, &widgets);
     painter.privacy = Some(render::Privacy::default());
     // pyro: a visited link (around the element or in it) is painted as unvisited: what shows
     // whether it was visited is not read back (CSS Selectors 4 § 7.2, HTML-in-Canvas privacy).
     let _unvisited = blitz_dom::node::UnvisitedPaint::enter();
-    let node = doc.get_node(id)?;
-    let size = node.final_layout().size;
-    let parent = painter.node_transform(node, kurbo::Affine::IDENTITY).inverse();
-    if !parent.is_finite() {
-        return None;
-    }
+    let parent = kurbo::Affine::translate((-loc.x as f64 * scale, -loc.y as f64 * scale));
     painter.top_layer_root.set(Some(id));
     let mut scene = Scene::new();
     painter.render_element(&mut scene, id, parent, kurbo::Rect::new(-1e7, -1e7, 1e7, 1e7));
     let privacy = painter.privacy.take().unwrap_or_default();
     let taints = privacy.unclassified.get() || subtree_may_taint(&scene, &privacy.allowed.borrow());
-    Some((scene, kurbo::Size::new(size.width as f64 * scale, size.height as f64 * scale), taints))
+    let border_size = kurbo::Size::new(size.width as f64 * scale, size.height as f64 * scale);
+    let border = kurbo::Rect::from_origin_size(kurbo::Point::ZERO, border_size);
+    let ink = bounds::scene_bounds(&scene.commands).map_or(border, |b| border.union(b)).expand();
+    Some((scene, border_size, ink, taints))
 }
 
 /// pyro: HTML-in-Canvas privacy: whether the paint of `id`'s subtree (`scene`) may show content a

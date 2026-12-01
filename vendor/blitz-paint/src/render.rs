@@ -1837,8 +1837,14 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // screenshot. Past the frame the margin shows nothing.
         let viewport = if self.local_raster_depth.get() > 0 { viewport.inflate(8.0, 8.0) } else { viewport };
         // pyro (lane H2): in a plane's recording the element's stand-in transform is not where the
-        // plane is drawn: a group clipped to the viewport keeps all of the plane.
-        let viewport = if self.three_d.depth.get() > 0 { Rect::new(-1e7, -1e7, 1e7, 1e7) } else { viewport };
+        // plane is drawn: a group clipped to the viewport keeps all of the plane. Same for
+        // HTML-in-Canvas `paint_element_subtree` (`self.privacy.is_some()`), where ink overflow
+        // or CSS transforms may extend into negative x/y outside `(0, 0)..(width, height)`.
+        let viewport = if self.three_d.depth.get() > 0 || self.privacy.is_some() {
+            Rect::new(-1e7, -1e7, 1e7, 1e7)
+        } else {
+            viewport
+        };
         let blend_layer_pushed = self.layer_manager.maybe_push_layer(
             scene,
             isolate || blend != BlendMode::default(),

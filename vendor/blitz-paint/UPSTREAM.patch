@@ -4218,18 +4218,10 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
  /// The default color for text selection highlights
  const SELECTION_COLOR: Color = Color::from_rgb8(180, 213, 255);
  
-@@ -42,6 +64,175 @@
- /// Generally this will involve executing them to draw a rasterized image/texture. But in some cases it may choose to
- /// transform them to a vector format (e.g. SVG/PDF) or serialize them in raw form for later use.
- pub fn paint_scene(
-+    scene: &mut impl PaintScene,
-+    doc: &mut BaseDocument,
-+    scale: f64,
-+    width: u32,
-+    height: u32,
-+    x_offset: u32,
-+    y_offset: u32,
-+) {
+@@ -50,6 +72,217 @@
+     x_offset: u32,
+     y_offset: u32,
+ ) {
 +    // pyro: screenshots draw flat elements with a 3D transform as Chromium composites them
 +    // (`BlitzDomPainter::composite_3d`); printed output stays vector.
 +    paint_scene_inner(scene, doc, scale, width, height, x_offset, y_offset, true, true, true, Some(kurbo::Affine::IDENTITY))
@@ -4302,35 +4294,40 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
 +}
 +
 +/// pyro: HTML-in-Canvas `drawElementImage`: the element `id` and its subtree alone (nothing under,
-+/// around or above it, no canvas background), its own transform cancelled and its border box's top
-+/// left at the origin, at `scale` device pixels per CSS px. Returns the scene with the border box's
-+/// size in device pixels, and whether the paint may hold what a page must not read back
-+/// ([`subtree_may_taint`]); `None` without such an element or with a transform that cannot be
-+/// undone. It paints a child of a canvas with content=drawable, which is not painted in place
-+/// (`render_element_clipped`), as the root of the paint.
-+pub fn paint_element_subtree(doc: &mut BaseDocument, id: NodeId, scale: f64) -> Option<(Scene, kurbo::Size, bool)> {
++/// around or above it, no canvas background), its layout position cancelled so its border box's top
++/// left is at the origin while preserving its own CSS transform, at `scale` device pixels per CSS
++/// px. Returns the scene, the border box's size in device pixels, the union of the border box and
++/// ink bounds in device pixels, and whether the paint may hold what a page must not read back
++/// ([`subtree_may_taint`]); `None` without such an element. It paints a child of a canvas with
++/// content=drawable, which is not painted in place (`render_element_clipped`), as the root of the
++/// paint.
++pub fn paint_element_subtree(doc: &mut BaseDocument, id: NodeId, scale: f64) -> Option<(Scene, kurbo::Size, kurbo::Rect, bool)> {
 +    #[cfg(feature = "svg")]
 +    let _raster_scope = anyrender_svg::PageRasterScope::enter(&doc.raster_budget);
 +    doc.ensure_paint_tree();
-+    let (width, height) = doc.viewport().window_size;
++    let (vp_w, vp_h) = doc.viewport().window_size;
++    let (size, loc) = {
++        let node = doc.get_node(id)?;
++        (node.final_layout().size, node.final_layout().location)
++    };
++    let width = ((size.width.max(0.0) as f64 * scale).ceil() as u32).max(vp_w);
++    let height = ((size.height.max(0.0) as f64 * scale).ceil() as u32).max(vp_h);
 +    let widgets = HashMap::new();
 +    let mut painter = BlitzDomPainter::new(doc, scale, width, height, 0.0, 0.0, &widgets);
 +    painter.privacy = Some(render::Privacy::default());
 +    // pyro: a visited link (around the element or in it) is painted as unvisited: what shows
 +    // whether it was visited is not read back (CSS Selectors 4 § 7.2, HTML-in-Canvas privacy).
 +    let _unvisited = blitz_dom::node::UnvisitedPaint::enter();
-+    let node = doc.get_node(id)?;
-+    let size = node.final_layout().size;
-+    let parent = painter.node_transform(node, kurbo::Affine::IDENTITY).inverse();
-+    if !parent.is_finite() {
-+        return None;
-+    }
++    let parent = kurbo::Affine::translate((-loc.x as f64 * scale, -loc.y as f64 * scale));
 +    painter.top_layer_root.set(Some(id));
 +    let mut scene = Scene::new();
 +    painter.render_element(&mut scene, id, parent, kurbo::Rect::new(-1e7, -1e7, 1e7, 1e7));
 +    let privacy = painter.privacy.take().unwrap_or_default();
 +    let taints = privacy.unclassified.get() || subtree_may_taint(&scene, &privacy.allowed.borrow());
-+    Some((scene, kurbo::Size::new(size.width as f64 * scale, size.height as f64 * scale), taints))
++    let border_size = kurbo::Size::new(size.width as f64 * scale, size.height as f64 * scale);
++    let border = kurbo::Rect::from_origin_size(kurbo::Point::ZERO, border_size);
++    let ink = bounds::scene_bounds(&scene.commands).map_or(border, |b| border.union(b)).expand();
++    Some((scene, border_size, ink, taints))
 +}
 +
 +/// pyro: HTML-in-Canvas privacy: whether the paint of `id`'s subtree (`scene`) may show content a
@@ -4391,15 +4388,15 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
 +/// pixel its box is painted at (`fractional_text_x`).
 +#[allow(clippy::too_many_arguments)]
 +pub fn paint_scene_with(
-     scene: &mut impl PaintScene,
-     doc: &mut BaseDocument,
-     scale: f64,
-@@ -49,7 +240,44 @@
-     height: u32,
-     x_offset: u32,
-     y_offset: u32,
++    scene: &mut impl PaintScene,
++    doc: &mut BaseDocument,
++    scale: f64,
++    width: u32,
++    height: u32,
++    x_offset: u32,
++    y_offset: u32,
 +    backgrounds: bool,
- ) {
++) {
 +    paint_scene_inner(scene, doc, scale, width, height, x_offset, y_offset, backgrounds, true, false, None)
 +}
 +
@@ -4439,7 +4436,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
      // Run `.paint()` on every custom widget in the document (and all subdocuments) ahead of time.
      // This helps us avoid borrow-checker issues as we recurse down the tree (`.paint()` require `&mut self`).
      //
-@@ -59,7 +287,7 @@
+@@ -59,7 +292,7 @@
      #[cfg(feature = "custom-widget")]
      build_custom_widget_scenes(&mut custom_widget_scenes, doc, scene, scale);
  
@@ -4448,7 +4445,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
          doc,
          scale,
          width,
-@@ -68,6 +296,10 @@
+@@ -68,6 +301,10 @@
          y_offset as f64,
          &custom_widget_scenes,
      );
@@ -4459,7 +4456,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
      generator.paint_scene(scene);
  
      // println!(
-@@ -78,6 +310,134 @@
+@@ -78,6 +315,134 @@
      // );
  }
  
@@ -4594,7 +4591,7 @@ diff --git a/packages/blitz-paint/src/lib.rs b/packages/blitz-paint/src/lib.rs
  #[cfg(feature = "custom-widget")]
  fn build_custom_widget_scenes(
      custom_widget_scenes: &mut CustomWidgetSceneMap,
-@@ -142,3 +502,9 @@
+@@ -142,3 +507,9 @@
  
      Some(widget_scene)
  }
@@ -6342,7 +6339,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          // Only draw elements with a style
          let Some(styles) = node.primary_styles() else {
              return;
-@@ -429,19 +1417,52 @@
+@@ -429,18 +1417,51 @@
          if node.local_name() == "input" && node.attr(local_name!("type")) == Some("hidden") {
              return;
          }
@@ -6388,16 +6385,15 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        };
 +        // pyro (SECURITY): no SVG filter reaches a frame the embedder may not read.
 +        let filter_list = crate::filters::applicable_filters(self.dom, node.id, filter_list);
- 
++
 +        // pyro (lane H2): a plane of a 3D rendering context, or a plane drawn through a
 +        // perspective, is recorded and drawn sorted by depth (`render/three_d.rs`).
 +        if self.paint_plane(scene, node, parent_style_transform) {
 +            return;
 +        }
-+
+ 
          let should_clip = self.should_clip_node(node, &styles);
          let is_text_input = node
-             .element_data()
 @@ -460,7 +1481,8 @@
              size.height as f64 * self.scale,
          );
@@ -6539,7 +6535,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -            clip_rect
 +            source_rect
          };
- 
++
 +        // pyro: a flex or grid container painted in its painter's phases (`items_in_phases`): its box
 +        // with the block backgrounds, its items whole with the inline content, as inline blocks.
 +        if phase != FlowPhase::All && node.items_paint_in_ancestor_phases() {
@@ -6564,7 +6560,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            }
 +            return;
 +        }
-+
+ 
 +        // pyro: a scroll container painted in its painter's phases (`scroller_in_phases`): its own
 +        // box unclipped, its content clipped by its overflow clip and scrolled, its overlay
 +        // scrollbars over its inline content, its classic ones with its box.
@@ -6709,7 +6705,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          let css_clip_layer_pushed = self.layer_manager.maybe_push_layer(
              scene,
              css_clip_rect.is_some(),
-@@ -566,40 +1823,120 @@
+@@ -566,40 +1823,126 @@
          // Use the viewport in scene coordinates so outlines, shadows and overflowing
          // descendants are not clipped to the element's border box.
          let blend = convert_blend_mode(effects.mix_blend_mode);
@@ -6728,8 +6724,14 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        // screenshot. Past the frame the margin shows nothing.
 +        let viewport = if self.local_raster_depth.get() > 0 { viewport.inflate(8.0, 8.0) } else { viewport };
 +        // pyro (lane H2): in a plane's recording the element's stand-in transform is not where the
-+        // plane is drawn: a group clipped to the viewport keeps all of the plane.
-+        let viewport = if self.three_d.depth.get() > 0 { Rect::new(-1e7, -1e7, 1e7, 1e7) } else { viewport };
++        // plane is drawn: a group clipped to the viewport keeps all of the plane. Same for
++        // HTML-in-Canvas `paint_element_subtree` (`self.privacy.is_some()`), where ink overflow
++        // or CSS transforms may extend into negative x/y outside `(0, 0)..(width, height)`.
++        let viewport = if self.three_d.depth.get() > 0 || self.privacy.is_some() {
++            Rect::new(-1e7, -1e7, 1e7, 1e7)
++        } else {
++            viewport
++        };
          let blend_layer_pushed = self.layer_manager.maybe_push_layer(
              scene,
              isolate || blend != BlendMode::default(),
@@ -6746,27 +6748,36 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              None,
              None,
          );
-+        // pyro: a backdrop root none of the element's layers marks (`layers::backdrop_root`).
-+        let backdrop_root_pushed = self.layer_manager.maybe_push_layer(
-+            scene,
-+            self.backdrop_ancestors.contains(&node_id)
-+                && (crate::layers::backdrop_root(has_clip_path, cx.has_css_mask() || cx.has_mask_border(), &styles.get_box().will_change)
-+                    || self.dom.animates_backdrop_root(node_id)
-+                    || &**styles.get_view_transition_name().value.as_atom() != "none"
-+                    || node.flags.contains(blitz_dom::node::NodeFlags::IN_VIEW_TRANSITION)),
-+            BlendMode::default(),
-+            1.0,
-+            Affine::IDENTITY,
-+            &viewport,
-+            Some(crate::layers::backdrop_root_marker()),
-+            None,
-+        );
- 
+-
 -        let paints_own_box = !node.is_inline_with_only_block_children();
 -
 -        cx.draw_outline(scene);
 -        if paints_own_box {
 -            cx.draw_outset_box_shadow(scene);
+-        }
+-
+-        // clip-path clip ayer
+-        self.layer_manager.maybe_with_layer(
++        // pyro: a backdrop root none of the element's layers marks (`layers::backdrop_root`).
++        let backdrop_root_pushed = self.layer_manager.maybe_push_layer(
+             scene,
+-            has_clip_path,
++            self.backdrop_ancestors.contains(&node_id)
++                && (crate::layers::backdrop_root(has_clip_path, cx.has_css_mask() || cx.has_mask_border(), &styles.get_box().will_change)
++                    || self.dom.animates_backdrop_root(node_id)
++                    || &**styles.get_view_transition_name().value.as_atom() != "none"
++                    || node.flags.contains(blitz_dom::node::NodeFlags::IN_VIEW_TRANSITION)),
+             BlendMode::default(),
+             1.0,
+-            cx.transform,
+-            &clip_path_for_layer,
++            Affine::IDENTITY,
++            &viewport,
++            Some(crate::layers::backdrop_root_marker()),
+             None,
+-            None,
++        );
++
 +        // pyro: a flat element with a 3D transform and element children is rasterized in its own
 +        // plane and drawn through its transform (`layers::local_raster_marker`), as Chromium
 +        // composites it: edges its boxes share resolve in that plane, where its layout puts them
@@ -6803,10 +6814,8 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                None,
 +            );
 +            self.local_raster_depth.set(self.local_raster_depth.get() + 1);
-         }
- 
--        // clip-path clip ayer
--        self.layer_manager.maybe_with_layer(
++        }
++
 +        // pyro: a split inline's fragments are painted by its pieces' lines (`inline_box_fragments`).
 +        let paints_own_box = !node.is_inline_with_only_block_children()
 +            && !node.is_split_inline()
@@ -6836,21 +6845,15 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +
 +        // clip-path clip layer (it clips the shadow and the outline too, as in Chromium)
 +        clip_path::with_element_clip(
-             scene,
--            has_clip_path,
--            BlendMode::default(),
--            1.0,
++            scene,
 +            element_clip.as_ref(),
-             cx.transform,
--            &clip_path_for_layer,
--            None,
--            None,
++            cx.transform,
 +            self.scale,
 +            element_clip.as_ref().map_or(Rect::ZERO, |_| cx.visible_area()),
              |scene| {
                  // If the element has a CSS `mask`, then push an isolation layer for the
                  // masked content. The mask is applied when the layer is popped below.
-@@ -608,684 +1945,6508 @@
+@@ -608,684 +1951,6508 @@
                  // Save it so that the mask can be drawn untransformed by scroll offsets.
                  let unscrolled_transform = cx.transform;
  
@@ -7079,7 +7082,14 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -            NodeData::Document(_) => {}
 -            // NodeData::Doctype => {}
 -            NodeData::Comment { .. } => {} // NodeData::ProcessingInstruction { .. } => {}
--        }
++            if cx.context.backgrounds && !is_root && self.canvas_background != Some(node.id) {
++                if should_clip && handed.is_none() && wrapper_clip.is_none() && !is_text_input {
++                    shared_background = cx.background_inside_overflow(&own_clip);
++                }
++                if !shared_background { cx.draw_background(scene); }
++            }
++            cx.draw_inset_box_shadow(scene);
+         }
 -    }
 -
 -    fn element_cx(
@@ -7124,7 +7134,9 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -            list_item: element.list_item_data.as_deref(),
 -            devtools: self.dom.devtools(),
 -            custom_widget_scene,
--        }
++        if cx.context.backgrounds && !hidden {
++            cx.draw_table_row_backgrounds(scene);
+         }
 -    }
 -}
 -
@@ -7204,12 +7216,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -            ScrollbarColor::Auto => (None, None),
 -            ScrollbarColor::Colors { thumb, track } => {
 -                (Some(thumb.as_srgb_color()), Some(track.as_srgb_color()))
-+            if cx.context.backgrounds && !is_root && self.canvas_background != Some(node.id) {
-+                if should_clip && handed.is_none() && wrapper_clip.is_none() && !is_text_input {
-+                    shared_background = cx.background_inside_overflow(&own_clip);
-+                }
-+                if !shared_background { cx.draw_background(scene); }
-             }
+-            }
 -        };
 -
 -        let drag_target = self.context.scrollbar_drag_target;
@@ -7221,11 +7228,6 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -        let opacity = self.context.dom.scrollbar_opacity(node_id);
 -        if opacity == 0.0 {
 -            return;
-+            cx.draw_inset_box_shadow(scene);
-         }
-+        if cx.context.backgrounds && !hidden {
-+            cx.draw_table_row_backgrounds(scene);
-+        }
 +        // pyro: a collapsed table whose cells hold half of the borders around them draws the
 +        // borders over the cells' backgrounds, after its children (Chromium paints collapsed
 +        // borders after the cells' backgrounds); one with uniform gutters draws them here.
@@ -7236,7 +7238,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            blitz_dom::node::SpecialElementData::TableRoot(table) if table.collapsed_edges.is_some());
 +        if !borders_after_cells && !borders_in_phases && !hidden {
 +            cx.draw_table_borders(scene);
-+        }
+         }
 +        if paints_own_box {
 +            cx.draw_border(scene);
 +        }
@@ -14005,7 +14007,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      fn with_replaced_content_clip<S: PaintScene>(
          &self,
          scene: &mut S,
-@@ -1293,15 +8454,38 @@
+@@ -1293,15 +8460,38 @@
          paint_size: taffy::Size<f32>,
          x_offset: f32,
          y_offset: f32,
@@ -14045,7 +14047,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              BlendMode::default(),
              1.0,
              self.transform,
-@@ -1310,9 +8494,320 @@
+@@ -1310,9 +8500,320 @@
              None,
              paint,
          );
@@ -14366,7 +14368,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if let Some(image) = self.element.raster_image_data() {
              let width = self.frame.content_box.width() as u32;
              let height = self.frame.content_box.height() as u32;
-@@ -1329,9 +8824,22 @@
+@@ -1329,9 +8830,22 @@
                  width: width as f32,
                  height: height as f32,
              };
@@ -14392,7 +14394,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              };
              let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1347,10 +8855,28 @@
+@@ -1347,10 +8861,28 @@
  
              let x_scale = paint_size.width as f64 / object_size.width as f64;
              let y_scale = paint_size.height as f64 / object_size.height as f64;
@@ -14421,7 +14423,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
              self.with_replaced_content_clip(
                  scene,
-@@ -1358,13 +8884,68 @@
+@@ -1358,13 +8890,68 @@
                  paint_size,
                  x_offset.px(),
                  y_offset.px(),
@@ -14491,7 +14493,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      #[cfg(feature = "custom-widget")]
      fn draw_custom_widget(&self, scene: &mut impl PaintScene) {
          if let Some(widget_scene) = self.custom_widget_scene {
-@@ -1379,26 +8960,52 @@
+@@ -1379,26 +8966,52 @@
  
      fn draw_sub_document(&self, scene: &mut impl PaintScene) {
          if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
@@ -14555,7 +14557,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          }
      }
  
-@@ -1427,6 +9034,32 @@
+@@ -1427,6 +9040,32 @@
      }
  }
  
@@ -14588,7 +14590,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
      Insets {
          x0: input.left,
-@@ -1438,6 +9071,13 @@
+@@ -1438,6 +9077,13 @@
  
  /// Convert Stylo and Taffy types into Kurbo types
  fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
@@ -14602,7 +14604,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      // Resolve and rescale
      // We have to scale since document pixels are not same same as rendered pixels
      let width: f64 = layout.size.width as f64;
-@@ -1457,12 +9097,435 @@
+@@ -1457,12 +9103,435 @@
          }
      };
      let s_border = style.get_border();

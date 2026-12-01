@@ -735,6 +735,10 @@ pub struct ElementImage {
     /// Its border box in CSS px, as laid out (no transform).
     pub width: f64,
     pub height: f64,
+    /// Raster origin in CSS px relative to the element's border-box top-left (may be negative when
+    /// ink or transforms extend above/left of the border box).
+    pub offset_x: f64,
+    pub offset_y: f64,
     /// Straight-alpha RGBA pixels.
     pub pixel_width: u32,
     pub pixel_height: u32,
@@ -845,6 +849,9 @@ pub trait GeometrySource {
     fn element_image(&self, _key: u64, _scale: f64) -> Option<ElementImage> {
         None
     }
+    /// HTML-in-Canvas: syncs current `<canvas>` bitmaps into the renderer's live mirror before
+    /// `element_image` paints a subtree containing a nested `<canvas>`.
+    fn set_canvases(&self, _canvases: &[(u64, u32, u32, std::sync::Arc<Vec<u8>>)]) {}
     fn overflowing_text_hits(&self, _key: u64, _border: [f64; 4]) -> Vec<[f64; 4]> { Vec::new() }
     fn anchor_scroll_shift(&self, _key: u64, _scroll: &dyn Fn(Option<u64>) -> (f64, f64), _sticky: &dyn Fn(u64) -> (f64, f64)) -> (f64, f64) { (0.0, 0.0) }
     /// The engine's resolved value of one element's `property` as of the last sync (`None`: the engine
