@@ -18,7 +18,8 @@ docker build ${platform:+--platform "$platform"} -t "$image" "$root/scripts/linu
 
 cmd=("$@")
 if [[ ${#cmd[@]} -eq 0 ]]; then
-    cmd=(bash -c 'scripts/jsc/build.sh && cargo build --release -p pyro')
+    # fontconfig inside the browser, as CI links it (scripts/linux/static-fontconfig.sh).
+    cmd=(bash -c 'scripts/jsc/build.sh && eval "$(scripts/linux/static-fontconfig.sh /target/fontconfig-static)" && cargo build --release -p pyro')
 fi
 
 docker run --rm ${platform:+--platform "$platform"} \

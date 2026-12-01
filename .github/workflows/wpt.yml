@@ -151,7 +151,7 @@ jobs:
           } | tee -a "$GITHUB_OUTPUT"
           # The Linux x64 browser for testharness pages (jsc-linux.yml uses the same JSC cache key).
           linux_jsc_key="patched-jsc-static-linux-x64-$jsc_dir-$(sha256sum scripts/linux/setup.sh | cut -c1-8)"
-          linux_browser_key="wpt-browser-linux-x64-$(printf '%s\n' "$inputs" "${toolchain%% *}" "$linux_jsc_key" ubuntu-24.04 | sha256sum | cut -c1-16)"
+          linux_browser_key="wpt-browser-linux-x64-$(printf '%s\n' "$inputs" "${toolchain%% *}" "$linux_jsc_key" "$(sha256sum scripts/linux/static-fontconfig.sh | cut -c1-8)" ubuntu-24.04 | sha256sum | cut -c1-16)"
           # Once bench/wpt/baseline-linux.json is committed, the testharness gate runs on Linux only (see `wpt-linux`).
           linux_baseline=false
           if [ -f bench/wpt/baseline-linux.json ]; then linux_baseline=true; fi
@@ -775,6 +775,8 @@ jobs:
           CARGO_PROFILE_WPTITER_DEBUG: 'false'
         run: |
           export PYRO_JSC_DIR="$HOME/.cache/pyro/jsc/$JSC_DIR"
+          # As the released browser is linked (linux-build.yml): fontconfig inside it.
+          eval "$(scripts/linux/static-fontconfig.sh "$RUNNER_TEMP/fontconfig-static")"
           cargo +stable build --locked --profile wptiter --package pyro
           sccache --show-stats || true
       - name: Stage and check the browser
@@ -782,7 +784,7 @@ jobs:
           mkdir browser
           cp target/wptiter/pyro browser/
           scripts/release/bundle-icu-linux.sh browser
-          if ldd browser/pyro | grep -E 'not found|libJavaScriptCore'; then exit 1; fi
+          if ldd browser/pyro | grep -E 'not found|libJavaScriptCore|libfontconfig'; then exit 1; fi
           browser/pyro version | grep -q 'fork: true'
           browser/pyro eval -e 'console.log("ok")' | grep -Fx ok
           tar -czf browser-linux.tgz browser

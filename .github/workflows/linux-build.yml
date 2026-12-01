@@ -120,6 +120,8 @@ jobs:
           export PYRO_JSC_DIR="$HOME/.cache/pyro/jsc/$JSC_DIR"
           mkdir -p "$(dirname "$PYRO_JSC_DIR")"
           mv patched-jsc "$PYRO_JSC_DIR"
+          # fontconfig goes into the browser: no libfontconfig.so.1 where it runs.
+          eval "$(scripts/linux/static-fontconfig.sh "$RUNNER_TEMP/fontconfig-static")"
           # One core stays free for the runner process on machines with four or more.
           cores="$(nproc)"
           if (( cores >= 4 )); then cores=$((cores - 1)); fi
@@ -162,6 +164,17 @@ jobs:
           if ldd "$stage/pyro" | grep -F libJavaScriptCore; then exit 1; fi
           ldd "$stage/pyro" | grep -F "$PWD/$stage/lib/libicuuc.so"
           if ldd "$stage/pyro" | grep -E 'not found|/usr/lib/.*libicu'; then exit 1; fi
+          # fontconfig and what it needs are inside the browser too (scripts/linux/static-fontconfig.sh).
+          if ldd "$stage/pyro" "$stage/pyro-snapshot-compare" | grep -E 'libfontconfig|libfreetype|libexpat|libpng'; then exit 1; fi
+          # A machine with no fontconfig package and no fonts.conf runs it, and hears nothing from fontconfig.
+          docker run --rm -v "$PWD/$stage:/pyro:ro" ubuntu:24.04 bash -ec '
+            apt-get update >/dev/null
+            apt-get install -y --no-install-recommends libatomic1 fonts-dejavu-core >/dev/null
+            if dpkg -l | grep -E "^ii +(libfontconfig1|fontconfig-config)"; then exit 1; fi
+            /pyro/pyro eval -e "console.log(\"bare-smoke-ok\")" >/tmp/out 2>/tmp/err
+            cat /tmp/out /tmp/err
+            grep -Fx bare-smoke-ok /tmp/out
+            if grep -i fontconfig /tmp/err; then exit 1; fi'
           "$stage/pyro" version
           "$stage/pyro" version | grep -q 'fork: true'
           if [[ -n "$VERSION" ]]; then

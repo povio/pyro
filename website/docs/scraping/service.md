@@ -39,14 +39,14 @@ node_modules/@povio/pyro/native/
 
 The patched JavaScriptCore is linked into the `pyro` binary. On Linux, keep `pyro` and its `lib/` directory together; the binary loads the bundled ICU libraries from there. You can run it directly, without Node.js, or through `npx pyro`, which spawns the same binary and forwards signals to it.
 
-On Linux it needs glibc 2.39 or newer (for example Ubuntu 24.04) and these system libraries: `libstdc++6`, `libatomic1` (x64; harmless on arm64) and `libfontconfig1`, plus some fonts for screenshots and PDFs. It does not need a display server or a GPU. HTTPS uses built-in Mozilla root certificates, so no `ca-certificates` package is needed for the browser itself.
+On Linux it needs glibc 2.39 or newer (for example Ubuntu 24.04) and these system libraries: `libstdc++6` and `libatomic1` (x64; harmless on arm64), plus some fonts for screenshots and PDFs. Fontconfig is inside the binary. Versions up to 0.0.50-rc.17 load `libfontconfig.so.1` instead: install `libfontconfig1` for those. It does not need a display server or a GPU. HTTPS uses built-in Mozilla root certificates, so no `ca-certificates` package is needed for the browser itself.
 
 ## systemd (Ubuntu 24.04)
 
 Install the package into a fixed directory and create a system user:
 
 ```sh
-sudo apt-get install -y nodejs npm libatomic1 libfontconfig1 fonts-dejavu-core fonts-liberation
+sudo apt-get install -y nodejs npm libatomic1 fonts-dejavu-core fonts-liberation
 sudo mkdir -p /opt/pyro && cd /opt/pyro
 sudo npm install --omit=dev @povio/pyro@X.Y.Z
 sudo useradd --system --home-dir /nonexistent --shell /usr/sbin/nologin pyro
@@ -115,7 +115,7 @@ RUN cp -r "node_modules/@povio/pyro/native/linux-$(uname -m | sed 's/x86_64/x64/
 # Stage 2: Ubuntu 24.04 with the browser's libraries and some fonts.
 FROM ubuntu:24.04
 RUN apt-get update \
- && apt-get install -y --no-install-recommends libatomic1 libfontconfig1 fonts-dejavu-core fonts-liberation curl \
+ && apt-get install -y --no-install-recommends libatomic1 fonts-dejavu-core fonts-liberation curl \
  && rm -rf /var/lib/apt/lists/*
 COPY --from=fetch /pyro /opt/pyro
 RUN useradd --system --uid 10001 --home-dir /nonexistent --shell /usr/sbin/nologin pyro

@@ -169,12 +169,12 @@ jobs:
       - run: bunx pyro e2e e2e --concurrency 8 --junit junit.xml
 ```
 
-For containers, use a base image with glibc 2.39 or newer, such as `ubuntu:24.04` or `debian:trixie`. The Linux browser links `libfontconfig.so.1` and `libstdc++.so.6`, and on x64 also `libatomic.so.1` (from JavaScriptCore). Slim images may lack fontconfig and fonts; install them if text is missing from screenshots and PDFs:
+For containers, use a base image with glibc 2.39 or newer, such as `ubuntu:24.04` or `debian:trixie`. The Linux browser links `libstdc++.so.6`, and on x64 also `libatomic.so.1` (from JavaScriptCore); fontconfig is inside the binary. Slim images may lack fonts; install some if text is missing from screenshots and PDFs. Versions up to 0.0.50-rc.17 load `libfontconfig.so.1` instead: install `libfontconfig1` for those.
 
 ```dockerfile
 FROM ubuntu:24.04
 RUN apt-get update \
- && apt-get install -y --no-install-recommends ca-certificates libatomic1 libfontconfig1 fonts-dejavu-core \
+ && apt-get install -y --no-install-recommends ca-certificates libatomic1 fonts-dejavu-core \
  && rm -rf /var/lib/apt/lists/*
 ```
 

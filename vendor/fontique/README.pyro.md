@@ -59,6 +59,20 @@ embolden Impact (Core Text reports its only face as bold, though its `OS/2` weig
 Chromium does on other platforms. Covered by `static_weight_synthesis_is_for_a_bold_request_on_a_lighter_face`
 here and pyro-render's `a_missing_bold_face_is_synthesized`.
 
+## A configuration where the system has none
+
+`src/backend/fontconfig.rs` (`SystemFonts::new`, `builtin_config`) and `src/backend/fontconfig_builtin.conf` (new): on
+Linux, when neither `/etc/fonts/fonts.conf` nor one of `FONTCONFIG_FILE`, `FONTCONFIG_PATH`, `FONTCONFIG_SYSROOT`
+names a configuration, fontconfig is given the built-in file from memory (`FcConfigParseAndLoadFromMemory`) instead
+of `FcInitLoadConfig`, and that configuration is made the current one. Pyro's Linux browser links fontconfig
+statically (`scripts/linux/static-fontconfig.sh`), so it runs without the distribution's fontconfig packages, where
+`FcInitLoadConfig` prints "Fontconfig error: Cannot load default config file" and knows the font directories only.
+The built-in file has the font directories, `/etc/fonts/conf.d` (what font packages install), the generic families
+in the order of fontconfig's `60-latin.conf` and the metric-compatible stand-ins. Checked in `ubuntu:24.04` with
+`fonts-dejavu-core` and `fonts-liberation` only: the generic families' first choices and the match for `Arial`,
+`Times New Roman` and `Courier New` are those the distribution's `fontconfig-config` gives, and nothing is printed.
+`linux-build.yml` runs the built browser in such a container.
+
 ## Updating or dropping the patch
 
 Copy the published crate from `~/.cargo/registry/src/*/fontique-<version>` and re-apply `UPSTREAM.patch`
