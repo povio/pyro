@@ -166,7 +166,7 @@ fn record_live(doc: &mut BaseDocument, targets: &[Option<NodeId>], phases:&[(f64
             if !pyro_canvas::valid_size(width,height) {return None;}
             budget.pixels = (budget.pixels + reserved).checked_sub(u64::from(width)*u64::from(height))?;
             if !pyro_raster::capture::surface(width.into(), height.into(), 2) { return None; }
-            let mut renderer = anyrender_vello_cpu::VelloCpuImageRenderer::new(width,height);
+            let mut renderer = anyrender_vello_cpu::VelloCpuImageRenderer::with_threads(width, height, 0);
             renderer.set_text_aliasing_threshold(threshold);
             renderer.render_to_vec(|out| out.append_scene(scene,Affine::translate((-ink.x0,-ink.y0))), &mut data);
         }

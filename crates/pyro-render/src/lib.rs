@@ -301,6 +301,10 @@ pub struct Snapshot {
     pub caret: Option<(u64, u32)>,
     /// The element `:target` matches (its key).
     pub url_target: Option<u64>,
+    /// Optional incremental delta against the page's existing [`Live`] mirror.
+    /// When `Some`, [`Renderer::mirror`] applies these ops via `Mirror::apply_delta`
+    /// instead of diffing `live.tree`, avoiding full-tree serialization on mutations.
+    pub delta: Option<Vec<DeltaOp>>,
 }
 
 /// A highlight of a page ([`Snapshot::highlights`]): a custom highlight's name (`None`: the
@@ -794,7 +798,11 @@ static HTML_ONLY: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> = std::syn
 /// Chrome's `<input type=file>` box ("Choose File · No file chosen"): Blitz
 /// lays the control out with no content to size it by, so it would be
 /// zero-sized and never visible or clickable.
-const FILE_INPUT: &str = r#"input[type="file" i] { box-sizing: border-box; width: 253px; height: 21px; }"#;
+static FILE_INPUT: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> = std::sync::LazyLock::new(|| {
+    blitz_dom::UserAgentStylesheet::parse(
+        r#"input[type="file" i] { box-sizing: border-box; width: 253px; height: 21px; }"#,
+    )
+});
 
 static HYPHEN_DIGIT_BREAKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -931,6 +939,13 @@ pub struct Renderer {
     /// WPT reftests are judged with. Other drawing is antialiased either way,
     /// and PDFs are not rasterized. Defaults to [`text_antialiasing`].
     pub text_antialiasing: bool,
+    /// Scratch framebuffer reused across [`Renderer::raster`] calls to avoid
+    /// allocating and zero-filling 33 MB on every 4K frame.
+    scratch_rgba: Vec<u8>,
+    /// When true (`pyro-layout`), failed image/font fetches on mirrored documents
+    /// are deferred so arriving sub-resources can be delivered incrementally via
+    /// [`Renderer::retry_pending_resources`] without tearing down the document.
+    defer_failed_subresources: bool,
     pub subpixel_text_positioning: bool,
 }
 
@@ -958,7 +973,7 @@ fn svg_shape_alpha(tree: &anyrender_svg::usvg::Tree, width: u32, height: u32, pa
     let _scope = anyrender_svg::PageRasterScope::enter(page);
     let _rgba_charge = page.reserve(width as usize * height as usize * 4).ok()?;
     let scale = kurbo::Affine::scale_non_uniform(width as f64 / size.width() as f64, height as f64 / size.height() as f64);
-    let mut renderer = <VelloCpuImageRenderer as anyrender::ImageRenderer>::new(width, height);
+    let mut renderer = VelloCpuImageRenderer::with_threads(width, height, 0);
     let mut rgba = Vec::new();
     anyrender::ImageRenderer::render_to_vec(&mut renderer, |scene| anyrender_svg::render_svg_tree(scene, tree, scale), &mut rgba);
     Some(rgba.chunks_exact(4).map(|px| px[3]).collect())
@@ -1010,7 +1025,7 @@ fn svg_canvas_image(bytes: &[u8], page: &pyro_raster::PageRasters) -> Option<(Ve
         anyrender::PaintScene::fill(&mut scene, peniko::Fill::NonZero, kurbo::Affine::IDENTITY, color, None, &rect);
     }
     anyrender_svg::render_svg_tree(&mut scene, &svg.tree, viewport);
-    let mut renderer = <VelloCpuImageRenderer as anyrender::ImageRenderer>::new(w, h);
+    let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
     let mut rgba = Vec::new();
     let fit = kurbo::Affine::scale_non_uniform(f64::from(w) / f64::from(width), f64::from(h) / f64::from(height));
     anyrender::ImageRenderer::render_to_vec(&mut renderer, |p| p.append_scene(scene, fit), &mut rgba);
@@ -1032,10 +1047,153 @@ pub fn register_hooks() {
     pyro_canvas::set_filter_renderer(canvas_filter);
 }
 
+/// Parses a whitespace-separated list of standard CSS filter functions into an
+/// `anyrender::Filter` so `canvas_filter` can filter the RGBA pixmap directly
+/// without PNG-encoding into an SVG document and re-parsing with `usvg`.
+/// Returns `None` for `url(...)` references, unknown functions, or complex units
+/// so the caller falls back to the SVG filter path.
+fn parse_css_canvas_filter(value: &str) -> Option<anyrender::Filter> {
+    use anyrender::filters::FilterEffect;
+    let s = value.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let parse_amount = |arg: &str, default: f32, clamp_max: Option<f32>| -> Option<f32> {
+        let a = arg.trim();
+        let v = if a.is_empty() {
+            default
+        } else if let Some(p) = a.strip_suffix('%') {
+            p.trim().parse::<f32>().ok()? / 100.0
+        } else {
+            a.parse::<f32>().ok()?
+        };
+        if !v.is_finite() || v < 0.0 {
+            return None;
+        }
+        Some(match clamp_max {
+            Some(max) => v.min(max),
+            None => v,
+        })
+    };
+    let parse_px = |arg: &str| -> Option<f32> {
+        let a = arg.trim();
+        if a.is_empty() {
+            return Some(0.0);
+        }
+        let v = if let Some(px) = a.strip_suffix("px").or_else(|| a.strip_suffix("PX")) {
+            px.trim().parse::<f32>().ok()?
+        } else if a == "0" || a == "0.0" {
+            0.0
+        } else {
+            return None;
+        };
+        (v.is_finite() && v >= 0.0).then_some(v)
+    };
+    let parse_deg = |arg: &str| -> Option<f32> {
+        let a = arg.trim();
+        if a.is_empty() || a == "0" || a == "0.0" {
+            return Some(0.0);
+        }
+        let lower = a.to_ascii_lowercase();
+        let deg = if let Some(v) = lower.strip_suffix("deg") {
+            v.trim().parse::<f32>().ok()?
+        } else if let Some(v) = lower.strip_suffix("grad") {
+            v.trim().parse::<f32>().ok()? * 0.9
+        } else if let Some(v) = lower.strip_suffix("rad") {
+            v.trim().parse::<f32>().ok()?.to_degrees()
+        } else if let Some(v) = lower.strip_suffix("turn") {
+            v.trim().parse::<f32>().ok()? * 360.0
+        } else {
+            return None;
+        };
+        deg.is_finite().then_some(deg)
+    };
+
+    let mut effects = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let open = rest.find('(')?;
+        let name = rest[..open].trim();
+        let after_open = &rest[open + 1..];
+        let close = after_open.find(')')?;
+        let arg = &after_open[..close];
+        // Nested parens (e.g. rgb(...) inside drop-shadow) fall back to SVG.
+        if arg.contains('(') {
+            return None;
+        }
+        rest = &after_open[close + 1..];
+        let effect = if name.eq_ignore_ascii_case("blur") {
+            FilterEffect::blur(parse_px(arg)?)
+        } else if name.eq_ignore_ascii_case("brightness") {
+            FilterEffect::brightness(parse_amount(arg, 1.0, None)?)
+        } else if name.eq_ignore_ascii_case("contrast") {
+            FilterEffect::contrast(parse_amount(arg, 1.0, None)?)
+        } else if name.eq_ignore_ascii_case("grayscale") {
+            FilterEffect::grayscale(parse_amount(arg, 1.0, Some(1.0))?)
+        } else if name.eq_ignore_ascii_case("hue-rotate") {
+            FilterEffect::hue_rotate(parse_deg(arg)?)
+        } else if name.eq_ignore_ascii_case("invert") {
+            FilterEffect::invert(parse_amount(arg, 1.0, Some(1.0))?)
+        } else if name.eq_ignore_ascii_case("opacity") {
+            FilterEffect::opacity(parse_amount(arg, 1.0, Some(1.0))?)
+        } else if name.eq_ignore_ascii_case("saturate") {
+            FilterEffect::saturate(parse_amount(arg, 1.0, None)?)
+        } else if name.eq_ignore_ascii_case("sepia") {
+            FilterEffect::sepia(parse_amount(arg, 1.0, Some(1.0))?)
+        } else {
+            return None;
+        };
+        effects.push(effect);
+    }
+    if effects.is_empty() {
+        return None;
+    }
+    Some(anyrender::Filter::linear_list(effects.into_iter()))
+}
+
 fn canvas_filter(source: &pyro_canvas::Pixmap, filter: &pyro_canvas::CanvasFilter) -> Option<pyro_canvas::Pixmap> {
     let _scope = anyrender_svg::PageRasterScope::enter(&filter.page);
     let (w, h) = (u32::from(source.width()), u32::from(source.height()));
     let _scratch = filter.page.reserve(w as usize * h as usize * 12).ok()?;
+    // Fast path: standard CSS filter functions directly on the premultiplied RGBA pixmap,
+    // avoiding PNG encode -> SVG build -> usvg parse -> PNG decode.
+    if filter.defs.is_empty() {
+        if let Some(parsed) = parse_css_canvas_filter(&filter.value) {
+            let mut scene = Scene::new();
+            let rect = kurbo::Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
+            anyrender::PaintScene::push_layer(
+                &mut scene,
+                peniko::Fill::NonZero,
+                peniko::Mix::Normal,
+                1.0,
+                kurbo::Affine::IDENTITY,
+                &rect,
+                Some(Arc::new(parsed)),
+                None,
+            );
+            let brush = peniko::ImageBrush::new(peniko::ImageData {
+                data: peniko::Blob::new(Arc::new(source.data_as_u8_slice().to_vec())),
+                format: peniko::ImageFormat::Rgba8,
+                width: w,
+                height: h,
+                alpha_type: peniko::ImageAlphaType::AlphaPremultiplied,
+            });
+            anyrender::PaintScene::draw_image(&mut scene, brush.as_ref(), kurbo::Affine::IDENTITY);
+            anyrender::PaintScene::pop_layer(&mut scene);
+            let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
+            let mut rgba = Vec::new();
+            anyrender::ImageRenderer::render_to_vec(
+                &mut renderer,
+                |p| p.append_scene(scene, kurbo::Affine::IDENTITY),
+                &mut rgba,
+            );
+            return pyro_canvas::pixmap_from_premultiplied(rgba, w, h);
+        }
+    }
     let mut straight = source.data_as_u8_slice().to_vec();
     pyro_canvas::unpremultiply(&mut straight);
     let png = blitz_dom::util::SvgResource::new(pyro_canvas::codec::encode(&straight, w, h, pyro_canvas::Encoding::Png)?, false, &filter.page)?;
@@ -1051,7 +1209,7 @@ fn canvas_filter(source: &pyro_canvas::Pixmap, filter: &pyro_canvas::CanvasFilte
     let svg = blitz_dom::util::parse_svg_resources(source.as_bytes(), Some(&resources), &filter.page).ok()?;
     let mut scene = Scene::new();
     anyrender_svg::render_svg_tree(&mut scene, &svg.tree, kurbo::Affine::IDENTITY);
-    let mut renderer = <VelloCpuImageRenderer as anyrender::ImageRenderer>::new(w, h);
+    let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
     let mut rgba = Vec::new();
     anyrender::ImageRenderer::render_to_vec(&mut renderer, |p| p.append_scene(scene, kurbo::Affine::IDENTITY), &mut rgba);
     pyro_canvas::pixmap_from_premultiplied(rgba, w, h)
@@ -1086,6 +1244,8 @@ impl Renderer {
             first_layout_wait: Duration::from_secs(3),
             hyphen_digit_breaks: hyphen_digit_breaks(),
             text_antialiasing: text_antialiasing(),
+            scratch_rgba: Vec::new(),
+            defer_failed_subresources: false,
             subpixel_text_positioning: std::env::var_os("PYRO_SUBPIXEL_TEXT_POSITIONING").is_none_or(|mode| mode != "off"),
         }
     }
@@ -1094,6 +1254,28 @@ impl Renderer {
     /// test suite pins so baselines do not depend on the machine's fonts.
     pub fn register_font(&mut self, bytes: Vec<u8>) {
         self.font_ctx.collection.register_fonts(Blob::new(Arc::new(bytes)), None);
+    }
+
+    /// Enables incremental sub-resource retry on mirrored documents so arriving
+    /// images/fonts can be delivered via [`Renderer::retry_pending_resources`]
+    /// instead of rebuilding the entire document.
+    pub fn set_defer_failed_subresources(&mut self, defer: bool) {
+        self.defer_failed_subresources = defer;
+    }
+
+    /// Re-checks deferred image/font fetches for `page` against `fetcher`,
+    /// delivering any newly arrived resources directly into the existing
+    /// `BaseDocument`. Returns `true` if handled incrementally (no rebuild
+    /// needed), or `false` if the caller should fall back to `forget_document`.
+    pub fn retry_pending_resources(&mut self, page: u64, fetcher: &Arc<dyn Fetcher>) -> bool {
+        let Some(m) = self.mirrors.get_mut(&page) else {
+            return false;
+        };
+        if !m.bridge.retry_pending(fetcher) {
+            return false;
+        }
+        m.doc.handle_messages();
+        true
     }
 
     /// Drops the persistent document of `page` (closed, or gone) and what was told for it.
@@ -1460,7 +1642,7 @@ impl Renderer {
         // would stay at its first frame (a drawer sliding in stays off
         // screen). Layout queries, screenshots and PDFs take the end state.
         config.ua_stylesheets.push(NO_TRANSITIONS.clone());
-        config.ua_stylesheets.push(blitz_dom::UserAgentStylesheet::parse(FILE_INPUT));
+        config.ua_stylesheets.push(FILE_INPUT.clone());
         if !config.xml_document {
             config.ua_stylesheets.push(HTML_ONLY.clone());
         }
@@ -1493,7 +1675,11 @@ impl Renderer {
                     m.viewport = key;
                 }
                 m.doc.set_frame_table(snap.frames.clone());
-                match m.apply(&live.tree, &snap.sheets) {
+                let res = match &snap.delta {
+                    Some(ops) => m.apply_delta(ops),
+                    None => m.apply(&live.tree, &snap.sheets),
+                };
+                match res {
                     Ok(mutations) => return MirrorStats { rebuilt: None, mutations, pages: self.mirrors.len() as u32 },
                     Err(reason) => Some(reason),
                 }
@@ -1504,7 +1690,7 @@ impl Renderer {
         if let Some(scroll) = self.timeline_scroll.get_mut(&live.page) {
             scroll.applied = false;
         }
-        let bridge = net::Bridge::new(snap, fetcher.clone(), net::new_cache());
+        let bridge = net::Bridge::new_with_defer(snap, fetcher.clone(), net::new_cache(), self.defer_failed_subresources);
         let config = self.config(snap, bridge.provider());
         let mutations = live.tree.nodes.len() as u32;
         match mirror::Mirror::build(
@@ -1859,36 +2045,63 @@ impl Renderer {
             let color = Color::from_rgba8(r, g, b, a);
             scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &Rect::new(0.0, 0.0, w as f64, h as f64));
         }
-        let mut page = Scene::new();
         let extent_w = ((origin.0 * dpr) as u32).saturating_add((w as f64 * dpr / scale).ceil() as u32);
         let extent_h = ((origin.1 * dpr) as u32).saturating_add((h as f64 * dpr / scale).ceil() as u32);
         let transform = Affine::scale(scale / dpr) * Affine::translate((-origin.0 * dpr, -origin.1 * dpr));
-        // (Painting knows where the page lands in the image's pixels: see `paint_scene_for_device`.)
-        anyrender_svg::with_text_threshold(threshold, || {
-            blitz_paint::with_glyph_grid(transform, subpixel, || {
-                for transition in &mut transitions { transition.capture(doc, &mut timings.transition_live_recordings, threshold); }
-                for transition in &mut transitions { transition.install(doc); }
-                blitz_paint::paint_scene_for_device(&mut page, doc, dpr, extent_w, extent_h, 0, 0, transform);
+        if transform == Affine::IDENTITY {
+            // Paint directly into `scene` to avoid allocating and copying a second `Scene`
+            // on every `Area::Viewport` / `Area::FullPage` frame.
+            let bg_cmds = scene.commands.len();
+            anyrender_svg::with_text_threshold(threshold, || {
+                blitz_paint::with_glyph_grid(transform, subpixel, || {
+                    for transition in &mut transitions { transition.capture(doc, &mut timings.transition_live_recordings, threshold); }
+                    for transition in &mut transitions { transition.install(doc); }
+                    blitz_paint::paint_scene_for_device(&mut scene, doc, dpr, extent_w, extent_h, 0, 0, transform);
+                });
             });
-        });
-        for transition in &transitions { transition.clear(doc); }
-        doc.set_dom_selection(None);
-        doc.set_dom_highlights(Vec::new());
-        // pyro: a backdrop filter's output takes the place of its backdrop where the page painted
-        // nothing (anyrender_vello_cpu `draw_backdrop`, a source copy): the page goes in a layer
-        // over the canvas's base colour, which it cannot clear, as Chromium's base background lies
-        // under the page (WPT filter-effects `backdrop-filter-svg-displacement`). Only then: a
-        // layer over the whole frame costs every frame.
-        let backdrops = page.commands.iter().any(|command| {
-            matches!(command, anyrender::recording::RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
-        });
-        if backdrops {
-            let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
-            scene.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
-            scene.append_scene(page, transform);
-            scene.pop_layer();
+            for transition in &transitions { transition.clear(doc); }
+            doc.set_dom_selection(None);
+            doc.set_dom_highlights(Vec::new());
+            // pyro: a backdrop filter's output takes the place of its backdrop where the page painted
+            // nothing (anyrender_vello_cpu `draw_backdrop`, a source copy): the page goes in a layer
+            // over the canvas's base colour, which it cannot clear, as Chromium's base background lies
+            // under the page (WPT filter-effects `backdrop-filter-svg-displacement`). Only then: a
+            // layer over the whole frame costs every frame.
+            let backdrops = scene.commands[bg_cmds..].iter().any(|command| {
+                matches!(command, anyrender::recording::RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
+            });
+            if backdrops {
+                let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
+                let mut wrapper = Scene::new();
+                wrapper.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
+                let push = wrapper.commands.pop().expect("push layer");
+                scene.commands.insert(bg_cmds, push);
+                scene.pop_layer();
+            }
         } else {
-            scene.append_scene(page, transform);
+            let mut page = Scene::new();
+            // (Painting knows where the page lands in the image's pixels: see `paint_scene_for_device`.)
+            anyrender_svg::with_text_threshold(threshold, || {
+                blitz_paint::with_glyph_grid(transform, subpixel, || {
+                    for transition in &mut transitions { transition.capture(doc, &mut timings.transition_live_recordings, threshold); }
+                    for transition in &mut transitions { transition.install(doc); }
+                    blitz_paint::paint_scene_for_device(&mut page, doc, dpr, extent_w, extent_h, 0, 0, transform);
+                });
+            });
+            for transition in &transitions { transition.clear(doc); }
+            doc.set_dom_selection(None);
+            doc.set_dom_highlights(Vec::new());
+            let backdrops = page.commands.iter().any(|command| {
+                matches!(command, anyrender::recording::RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
+            });
+            if backdrops {
+                let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
+                scene.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
+                scene.append_scene(page, transform);
+                scene.pop_layer();
+            } else {
+                scene.append_scene(page, transform);
+            }
         }
         let hash = scene_hash(&scene, w, h, &mut self.blob_hashes);
         timings.scene = t.elapsed();
@@ -2289,7 +2502,7 @@ impl Renderer {
                 if !pyro_canvas::valid_size(width, height) { return None; }
                 remaining = remaining.checked_sub(u64::from(width) * u64::from(height))?;
                 if !pyro_raster::capture::surface(width.into(), height.into(), 2) { return None; }
-                let mut renderer = VelloCpuImageRenderer::new(width, height);
+                let mut renderer = VelloCpuImageRenderer::with_threads(width, height, 0);
                 renderer.set_text_aliasing_threshold(threshold);
                 let mut data = Vec::new();
                 renderer.render_to_vec(|out| out.append_scene(scene, Affine::translate((-ink.x0, -ink.y0))), &mut data);
@@ -3318,10 +3531,23 @@ impl Renderer {
         Some((self.raster(painted, Backend::Cpu).0, taints, (size.width / scale, size.height / scale)))
     }
 
+    /// Returns a previously rasterized RGBA buffer to this renderer so the next
+    /// [`Renderer::raster`] call reuses its allocation without zero-filling.
+    pub fn recycle_rgba(&mut self, buf: Vec<u8>) {
+        // Keep at most ~64 MiB cached so one-off huge captures don't pin RAM forever.
+        if buf.capacity() <= 64 * 1024 * 1024 {
+            self.scratch_rgba = buf;
+        }
+    }
+
     /// Stage 3.
     pub fn raster(&mut self, painted: Painted, backend: Backend) -> (RgbaImage, Timings) {
         let Painted { scene, opaque, width, height, mut timings, .. } = painted;
-        let mut data = vec![0u8; width as usize * height as usize * 4];
+        let len = width as usize * height as usize * 4;
+        let mut data = std::mem::take(&mut self.scratch_rgba);
+        if data.len() != len {
+            data.resize(len, 0);
+        }
         let t = Instant::now();
         match backend {
             #[cfg(feature = "gpu")]
@@ -3420,13 +3646,24 @@ fn charge_transition_tree(doc: &blitz_dom::BaseDocument, depth: u64, nodes_left:
     Some(())
 }
 
+const UNPREMUL_RECIP: [u64; 256] = {
+    let mut lut = [0u64; 256];
+    let mut a = 1usize;
+    while a < 256 {
+        lut[a] = ((255u64 << 24) + (a as u64 - 1)) / (a as u64);
+        a += 1;
+    }
+    lut
+};
+
 fn unpremultiply(data: &mut [u8]) {
     for p in data.chunks_exact_mut(4) {
-        let a = p[3] as u32;
+        let a = p[3] as usize;
         if a != 0 && a != 255 {
-            for c in &mut p[..3] {
-                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
-            }
+            let recip = UNPREMUL_RECIP[a];
+            p[0] = ((p[0] as u64 * recip + (1 << 23)) >> 24).min(255) as u8;
+            p[1] = ((p[1] as u64 * recip + (1 << 23)) >> 24).min(255) as u8;
+            p[2] = ((p[2] as u64 * recip + (1 << 23)) >> 24).min(255) as u8;
         }
     }
 }
@@ -5293,7 +5530,7 @@ impl blitz_dom::HtmlParserProvider for SvgImageParser {
     /// A frame's document (the render snapshot's `srcdoc`), with the page's own UA additions.
     fn parse_document(&self, html: &str, mut config: DocumentConfig) -> Box<dyn blitz_dom::Document> {
         config.ua_stylesheets.push(NO_TRANSITIONS.clone());
-        config.ua_stylesheets.push(blitz_dom::UserAgentStylesheet::parse(FILE_INPUT));
+        config.ua_stylesheets.push(FILE_INPUT.clone());
         // A frame is rebuilt from its HTML serialization (`xml_document` is false here) and
         // inherits its parent's sheets: an HTML parent's already hold HTML_ONLY.
         if !config.xml_document && !config.ua_stylesheets.contains(&HTML_ONLY) {
@@ -5337,6 +5574,34 @@ mod svg_shape_alpha_tests {
         );
         assert!(a[50 * 200 + 40] > 200, "left half, scaled to 200px wide");
         assert_eq!(a[50 * 200 + 150], 0, "masked out");
+    }
+
+    #[test]
+    fn unpremultiply_lut_exact_8bit_parity() {
+        for a in 0u32..=255 {
+            for c in 0u32..=255 {
+                let mut px = [c as u8, c as u8, c as u8, a as u8];
+                super::unpremultiply(&mut px);
+                let expected = if a == 0 || a == 255 {
+                    c as u8
+                } else {
+                    ((c * 255 + a / 2) / a).min(255) as u8
+                };
+                assert_eq!(px[0], expected, "mismatch for c={c}, a={a}");
+                assert_eq!(px[1], expected);
+                assert_eq!(px[2], expected);
+                assert_eq!(px[3], a as u8);
+            }
+        }
+    }
+
+    #[test]
+    fn parse_css_canvas_filter_cases() {
+        assert!(super::parse_css_canvas_filter("blur(4px) brightness(120%) contrast(0.8)").is_some());
+        assert!(super::parse_css_canvas_filter("grayscale(1) sepia(50%) saturate(2) invert(100%) opacity(0.5) hue-rotate(90deg)").is_some());
+        assert!(super::parse_css_canvas_filter("url(#my-filter)").is_none());
+        assert!(super::parse_css_canvas_filter("none").is_none());
+        assert!(super::parse_css_canvas_filter("drop-shadow(2px 2px 4px rgb(0, 0, 0))").is_none());
     }
 }
 
