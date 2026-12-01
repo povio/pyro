@@ -2214,12 +2214,13 @@ impl Renderer {
     }
 
     fn collect_transition_boxes(&self, page: u64, root: u64, mut accept: impl FnMut(blitz_dom::NodeId, u64, &str) -> bool) -> (bool, usize) {
-        use style::properties::generated::longhands::visibility::computed_value::T as Visibility;
+        use style::dom::TElement;
         use style::values::specified::box_::ContentVisibility;
         const MAX_NODES: usize = 16_384;
         const MAX_NAMES: usize = 256;
         let Some(mirror) = self.mirrors.get(&page) else { return (false, 0) };
         let Some(root) = mirror.node(root) else { return (false, 0) };
+        let root_scope = mirror.doc.get_node(root).and_then(|n| n.containing_shadow().map(|s| s.id));
         let mut pending = vec![root];
         let mut names = std::collections::HashSet::new();
         let mut collected: Vec<(blitz_dom::NodeId, u64, style::Atom)> = Vec::new();
@@ -2232,8 +2233,12 @@ impl Renderer {
             let display = style.clone_display();
             if display.is_none() { continue }
             if id != root && *style.get_view_transition_scope() == style::values::computed::ViewTransitionScope::All { continue }
-            let name = style.get_view_transition_name().value.as_atom();
-            if !display.is_contents() && style.get_inherited_box().visibility == Visibility::Visible && &**name != "none" {
+            let vtn = style.get_view_transition_name();
+            let name = vtn.value.as_atom();
+            // CSS View Transitions 1: `view-transition-name` is tree-scoped, and elements with
+            // `visibility: hidden` still have a layout box and participate in the transition.
+            let in_scope = vtn.scope.get_shadow_root_for_scoped(node).map(|s| s.id) == root_scope;
+            if !display.is_contents() && &**name != "none" && in_scope {
                 count += 1;
                 if count > MAX_NAMES || (&**name != "match-element" && !names.insert(name.clone())) {
                     return (false, visited);
@@ -2463,13 +2468,16 @@ impl Renderer {
                 let decls = doc.group_style_declarations(id);
                 group_styles.push((effective.clone(), decls.clone()));
                 let mut cls_strings = Vec::new();
-                if let Some(classes) = node.primary_styles().map(|s| {
-                    s.get_view_transition_class()
-                        .value
-                        .iter()
-                        .take(33)
-                        .map(|item| item.0.clone())
-                        .collect::<Vec<_>>()
+                let root_scope = scope.and_then(|sid| doc.get_node(sid)).and_then(|n| style::dom::TElement::containing_shadow(&n).map(|s| s.id));
+                if let Some(classes) = node.primary_styles().and_then(|s| {
+                    let vtc = s.get_view_transition_class();
+                    (vtc.scope.get_shadow_root_for_scoped(node).map(|sr| sr.id) == root_scope).then(|| {
+                        vtc.value
+                            .iter()
+                            .take(33)
+                            .map(|item| item.0.clone())
+                            .collect::<Vec<_>>()
+                    })
                 }) {
                     if !classes.is_empty() {
                         cls_strings = classes.iter().map(|c| c.to_string()).collect();
