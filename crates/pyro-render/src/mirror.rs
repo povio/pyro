@@ -115,6 +115,10 @@ pub(crate) struct Mirror {
     /// demand (`getComputedStyle`), kept until the embedder's next sync
     /// ([`crate::Renderer::clear_undisplayed`]).
     pub(crate) undisplayed: std::cell::RefCell<blitz_dom::UndisplayedCaches>,
+    /// Saved old-state view-transition group styles and classes by scope origin, preserved across
+    /// per-frame temporary transition-tree clears until the transition ends.
+    pub(crate) transition_old_styles: FxHashMap<NodeId, Vec<(String, String)>>,
+    pub(crate) transition_old_classes: FxHashMap<NodeId, Vec<(String, Vec<style::Atom>)>>,
 }
 
 /// A bitmap given to an element, and the poster image it replaced (videos).
@@ -257,6 +261,8 @@ impl Mirror {
             stuck: Vec::new(),
             canvases: Vec::new(),
             undisplayed: Default::default(),
+            transition_old_styles: Default::default(),
+            transition_old_classes: Default::default(),
         };
         mirror.debug_check_keys();
         Ok(mirror)

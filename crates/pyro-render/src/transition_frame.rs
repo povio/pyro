@@ -105,6 +105,23 @@ impl Resolved {
                     }
                 }
             }
+            let mut old_styles = Vec::new();
+            let mut old_classes = Vec::new();
+            for item in frame.old.iter() {
+                let effective = if item.name == "match-element" { format!("-ua-vt-{}", item.key) } else { item.name.clone() };
+                if !item.group_styles.is_empty() {
+                    old_styles.push((effective.clone(), item.group_styles.clone()));
+                }
+                if !item.group_classes.is_empty() {
+                    old_classes.push((effective, item.group_classes.iter().map(|c| style::Atom::from(c.as_str())).collect()));
+                }
+            }
+            if !old_styles.is_empty() {
+                doc.set_transition_old_styles(origin, old_styles);
+            }
+            if !old_classes.is_empty() {
+                doc.set_transition_old_classes(origin, old_classes);
+            }
             if doc.create_transition_tree(origin, &groups).is_none() { return; }
             let images = groups.iter().zip(rasters).flat_map(|(group,(old,new))| [group.old.map(|_|old),group.new.map(|_|new)].into_iter().flatten()).collect();
             self.installed = doc.set_transition_samples(origin, &frame.samples)
