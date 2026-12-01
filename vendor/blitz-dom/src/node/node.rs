@@ -3428,13 +3428,45 @@ impl Node {
     ///
     /// Returns `None` for nodes that have their own layout box.
     pub fn inline_fragment_boxes(&self) -> Option<impl Iterator<Item = taffy::Rect<f32>> + '_> {
-        use parley::PositionedLayoutItem;
-
         if !self.is_non_atomic_inline() {
             return None;
         }
-
         let inline_root = self.inline_root_ancestor()?;
+        self.inline_fragment_boxes_in(inline_root, false, None)
+    }
+
+    /// pyro: inline fragment border boxes for CSS Anchor Positioning (CSS Anchor 1 § 2.2), using
+    /// each glyph run's `span_box_area` rather than the line box's `line-height` extent and using
+    /// `root_physical_size` (since `final_layout` is not yet populated during layout).
+    pub(crate) fn inline_anchor_fragment_boxes(
+        &self,
+        root_physical_size: taffy::Size<f32>,
+    ) -> Option<impl Iterator<Item = taffy::Rect<f32>> + '_> {
+        if !self.is_non_atomic_inline() {
+            return None;
+        }
+        let inline_root = self.inline_root_ancestor()?;
+        self.inline_fragment_boxes_in(inline_root, true, Some(root_physical_size))
+    }
+
+    /// pyro: inline fragment boxes of `self` inside a specific `inline_root` (used for split
+    /// inlines whose head/tail fragments live in anonymous sibling inline roots).
+    pub(crate) fn inline_anchor_fragment_boxes_in<'a>(
+        &'a self,
+        inline_root: &'a Node,
+        root_physical_size: taffy::Size<f32>,
+    ) -> Option<impl Iterator<Item = taffy::Rect<f32>> + 'a> {
+        self.inline_fragment_boxes_in(inline_root, true, Some(root_physical_size))
+    }
+
+    fn inline_fragment_boxes_in<'a>(
+        &'a self,
+        inline_root: &'a Node,
+        use_span_box: bool,
+        root_physical_size: Option<taffy::Size<f32>>,
+    ) -> Option<impl Iterator<Item = taffy::Rect<f32>> + 'a> {
+        use parley::PositionedLayoutItem;
+
         let inline_layout = inline_root.element_data()?.inline_layout_data.as_ref()?;
         let layout = &inline_layout.layout;
         let scale = layout.scale();
@@ -3465,7 +3497,8 @@ impl Node {
         let line_left_is_bottom = vertical.is_some() && inline_root.layout_data().writing_mode.line_left_is_bottom();
         let inline_extent = line_left_is_bottom.then(|| {
             let layout = inline_root.final_layout();
-            layout.size.height - layout.padding.top - layout.padding.bottom - layout.border.top - layout.border.bottom
+            let h = root_physical_size.map_or(layout.size.height, |s| s.height);
+            h - layout.padding.top - layout.padding.bottom - layout.border.top - layout.border.bottom
         });
         let (origin_x, origin_y) = match vertical {
             None => (content_box_inset.left, content_box_inset.top + inline_layout.block_offset),
@@ -3473,10 +3506,11 @@ impl Node {
                 // Physical: `unrounded_layout` is in the writing mode of the box that placed the root.
                 let root_layout = inline_root.final_layout();
                 let inset = root_layout.padding + root_layout.border;
+                let root_w = root_physical_size.map_or(root_layout.size.width, |s| s.width);
                 let block_start = if block_lr {
                     inset.left + inline_layout.block_offset
                 } else {
-                    root_layout.size.width - inset.right - inline_layout.block_offset
+                    root_w - inset.right - inline_layout.block_offset
                 };
                 (block_start, inset.top)
             }
@@ -3517,8 +3551,11 @@ impl Node {
                         // typographic metrics would otherwise produce rects
                         // that clip the rendered glyphs. This matches the
                         // geometry used for text selection highlights.
-                        let y0 = line_metrics.block_min_coord;
-                        let y1 = line_metrics.block_max_coord;
+                        let (y0, y1) = if use_span_box {
+                            line.span_box_area(glyph_run.style_index())
+                        } else {
+                            (line_metrics.block_min_coord, line_metrics.block_max_coord)
+                        };
                         union(&mut line_rect, x0, y0, x1, y1);
                     }
                     PositionedLayoutItem::InlineBox(inline_box) => {

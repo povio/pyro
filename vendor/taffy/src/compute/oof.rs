@@ -587,6 +587,9 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
 
     // pyro: the scrollable containing block of a box with a valid default anchor in a scroll container
     let area_size = anchor_container.and_then(|container| tree.oof_scrollable_area(candidate.node, container, area_size)).unwrap_or(area_size);
+    // The containing block before a grid area or `position-area` cell replaces it bounds the
+    // default overflow limit (css-align-3 § auto-safety-position, css-position-3 § original-cb; Chrome)
+    let (original_size, original_offset) = (area_size, area_offset);
 
     // If the current node is a grid container then the box is positioned relative to the
     // grid area determined by its grid-placement properties (which falls back to the passed
@@ -615,9 +618,6 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
     };
     let anchor_area = anchor_container.and_then(|container| tree.oof_anchor_area(candidate.node, container, area_size, area_offset, trial));
     let anchor_center = anchor_container.map(|container| tree.oof_anchor_center(candidate.node, container));
-    // The containing block before a `position-area` cell replaces it bounds the default overflow
-    // limit (css-align-3 § auto-safety-position; Chrome)
-    let (original_size, original_offset) = (area_size, area_offset);
     let (area_size, area_offset) = anchor_area.map_or((area_size, area_offset), |(size, offset, _)| (size, offset));
     let overflow_limit = |original_offset: f32, original_size: f32, cell_offset: f32| {
         let start = original_offset - cell_offset;
