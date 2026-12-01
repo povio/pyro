@@ -24,6 +24,10 @@ pub(crate) struct BindingState {
     owner: RefCell<Weak<PageDom>>,
     observers: RefCell<FxHashMap<ObserverId, Weak<Observer>>>,
     pins: RefCell<FxHashMap<(RealmId, NodeId), Persistent>>,
+    /// Mirrors of `!observers.is_empty()` and `!pins.is_empty()` for
+    /// borrow-free checks on every native callback.
+    has_observers: Cell<bool>,
+    has_pins: Cell<bool>,
     pending_roots: RefCell<FxHashMap<ObserverId, Persistent>>,
     pending_drops: RefCell<Vec<ObserverId>>,
     helpers: RefCell<FxHashMap<RealmId, Persistent>>,
@@ -41,6 +45,10 @@ impl BindingState {
     pub(crate) fn touch(&self) {
         self.epoch.set(self.epoch.get().wrapping_add(1));
     }
+    #[inline]
+    fn has_observers_or_pins(&self) -> bool {
+        self.has_observers.get() || self.has_pins.get()
+    }
     pub(crate) fn pending_drops_is_empty(&self) -> bool {
         self.pending_drops.borrow().is_empty()
     }
@@ -56,7 +64,10 @@ pub struct Observer {
 impl Drop for Observer {
     fn drop(&mut self) {
         if let (Some(page), Some(id)) = (self.page.upgrade(), self.id.take()) {
-            page.mutations.observers.borrow_mut().remove(&id);
+            let mut observers = page.mutations.observers.borrow_mut();
+            observers.remove(&id);
+            page.mutations.has_observers.set(!observers.is_empty());
+            drop(observers);
             page.mutations.rooted.set(0);
             match page.dom.try_borrow_mut() {
                 Ok(mut dom) => dom.drop_observer(id),
@@ -115,6 +126,7 @@ impl JsClass for MutationObserver {
                 targets: RefCell::new(Vec::new()),
             });
             page.mutations.observers.borrow_mut().insert(id, Rc::downgrade(&observer));
+            page.mutations.has_observers.set(true);
             page.mutations.touch();
             let object = s.wrap_new::<Self>(observer, nt, Some(identity))?;
             s.set_hidden(object, CALLBACK, callback.value())?;
@@ -202,6 +214,7 @@ fn pin_connected(s: &Scope<'_>, page: &PageDom, node: NodeId) -> JsResult<()> {
             .borrow_mut()
             .entry((s.realm_id(), node))
             .or_insert_with(|| Persistent::new(s, object.value()));
+        page.mutations.has_pins.set(true);
         page.mutations.touch();
     }
     Ok(())
@@ -338,6 +351,7 @@ pub fn checkpoint(page: &Rc<PageDom>) {
             let old = page.mutations.pins.borrow_mut().remove(&key);
             drop(old);
         }
+        page.mutations.has_pins.set(!page.mutations.pins.borrow().is_empty());
     }
 }
 /// Whether some observed target's pin no longer matches whether it is in
@@ -565,9 +579,10 @@ fn hook_pending(page: &PageDom) -> bool {
 /// Whether a pass of the hook that runs after any mutation would look at the
 /// tree again: the render-blocking evaluation while the set can change, and
 /// the reconcile pass of `checkpoint` while observers or pins exist.
+#[inline]
 fn follows_version(page: &PageDom, dom: &pyro_dom::Dom, m: &BindingState) -> bool {
     page.render_blocking_follows_version(dom)
-        || (m.version.get() != Some(dom.version()) && (!m.observers.borrow().is_empty() || !m.pins.borrow().is_empty()))
+        || (m.has_observers_or_pins() && m.version.get() != Some(dom.version_raw()))
 }
 
 /// Whether a document of another window holds queued custom element reactions this window's hook
@@ -602,7 +617,7 @@ fn hook_pending_slow(page: &PageDom, dom: &pyro_dom::Dom, m: &BindingState) -> b
         || (!m.pending_roots.borrow().is_empty() && m.queued.get().is_none())
         // The reconcile pass of `checkpoint` only acts on observers or pins;
         // it is idempotent, so a version it skipped is reconciled later.
-        || (m.version.get() != Some(dom.version()) && (!m.observers.borrow().is_empty() || !m.pins.borrow().is_empty()))
+        || (m.has_observers_or_pins() && m.version.get() != Some(dom.version_raw()))
 }
 pub(crate) fn cancel_realm(page: &PageDom, realm: RealmId) {
     if page.mutations.queued.get().is_some_and(|(owner, _)| owner == realm) {
@@ -620,12 +635,14 @@ pub(crate) fn cancel_realm(page: &PageDom, realm: RealmId) {
         }
         observer.targets.borrow_mut().clear();
     }
+    page.mutations.has_observers.set(!page.mutations.observers.borrow().is_empty());
     page.mutations.rooted.set(0);
     let keys: Vec<_> = page.mutations.pins.borrow().keys().filter(|(r, _)| *r == realm).copied().collect();
     for key in keys {
         let old = page.mutations.pins.borrow_mut().remove(&key);
         drop(old);
     }
+    page.mutations.has_pins.set(!page.mutations.pins.borrow().is_empty());
     page.mutations.helpers.borrow_mut().remove(&realm);
 }
 pub(crate) fn dispose(page: &PageDom) {
@@ -635,6 +652,7 @@ pub(crate) fn dispose(page: &PageDom) {
     }
     drop(page.mutations.pending_roots.take());
     drop(page.mutations.pins.take());
+    page.mutations.has_pins.set(false);
 }
 pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<MutationObserver>();

@@ -374,8 +374,6 @@ impl Dom {
             return;
         }
         // Fast path for a single leaf node (the common `createElement` + `appendChild` case):
-        // avoid `is_in_active_document` and cloning `connected_hook` unless this node actually
-        // has a listener or pin.
         if self.n(root).first_child == NIL
             && self.n(root).element().is_none_or(|e| e.shadow_root == NIL)
             && !self.events.map.contains_key(&TargetKey::Node(root))
@@ -383,11 +381,9 @@ impl Dom {
         {
             return;
         }
-        // Only a node of an active document is kept at once: the safe point keeps no other
-        // (`reconcile_pins`), and so would release no pin made here (a node connected in a
-        // `createHTMLDocument` or DOMParser document).
-        let active = self.is_in_active_document(self.id_of(root));
-        let hook = self.events.connected_hook.clone().filter(|_| active);
+        // Resolve `active` and `connected_hook` lazily: most inserted subtrees
+        // (e.g. `<p>text</p>`) have no listeners or pins at all.
+        let mut hook_resolved: Option<Option<ListenerConnectedHook>> = None;
         let mut callbacks = Vec::new();
         let mut i = root;
         while i != NIL {
@@ -395,7 +391,11 @@ impl Dom {
             let pin = self.events.pin_on_connect.contains(&i);
             if listeners.is_some() || pin {
                 self.events.reconnected.push(i);
-                if let Some(hook) = &hook {
+                let hook = hook_resolved.get_or_insert_with(|| {
+                    let active = self.is_in_active_document(self.id_of(root));
+                    self.events.connected_hook.clone().filter(|_| active)
+                });
+                if let Some(hook) = hook {
                     callbacks.clear();
                     callbacks.extend(listeners.into_iter().flatten().map(|l| l.callback));
                     hook(self.id_of(i), pin, &callbacks);

@@ -1460,11 +1460,24 @@ pub(crate) fn new_payload<T: 'static>(
     key: Option<IdentityKey>,
     data: T,
 ) -> *mut Header {
-    let realm_ref = Rc::downgrade(realm);
     let info: *const ClassInfo = match engine.classes.borrow().classes.get(class as usize) {
         Some(i) => &**i,
         None => ptr::null(),
     };
+    new_payload_with_info(engine, class, info, kind, realm, key, data)
+}
+
+#[inline]
+pub(crate) fn new_payload_with_info<T: 'static>(
+    engine: &EngineInner,
+    class: ClassId,
+    info: *const ClassInfo,
+    kind: Kind,
+    realm: &Rc<crate::realm::RealmInner>,
+    key: Option<IdentityKey>,
+    data: T,
+) -> *mut Header {
+    let realm_ref = Rc::downgrade(realm);
     let b = Box::new(Boxed {
         header: Header {
             tag: PayloadTag::Wrapper,

@@ -2718,7 +2718,7 @@ impl PageDom {
         }
         let Some(layout) = self.try_layout() else { return false };
         let Ok(dom) = self.dom.try_borrow() else { return false };
-        let version = dom.version();
+        let version = dom.version_raw();
         if let Some((v, used)) = &*self.used_font_families.borrow() {
             if *v == version {
                 return loading.iter().any(|family| used.contains(family));
@@ -3435,7 +3435,7 @@ impl PageDom {
         // The DOM as this checkpoint saw it (the checkpoint's idle check
         // asks first, so asking does not consume a change).
         if let Ok(dom) = self.dom.try_borrow() {
-            self.after_task_stamp.set(Some((dom.version(), dom.removal_count())));
+            self.after_task_stamp.set(Some((dom.version_raw(), dom.removal_count())));
         }
         self.flush_iframe_events();
         self.update_render_blocking();
@@ -3493,7 +3493,7 @@ impl PageDom {
             return false;
         }
         let Ok(dom) = self.dom.try_borrow() else { return false };
-        if self.after_task_stamp.get() != Some((dom.version(), dom.removal_count())) {
+        if self.after_task_stamp.get() != Some((dom.version_raw(), dom.removal_count())) {
             return false;
         }
         !dom.has_iframe_events()

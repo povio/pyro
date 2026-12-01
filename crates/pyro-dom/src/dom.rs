@@ -220,6 +220,8 @@ pub struct Dom {
     /// False by default so non-semantic pages pay a single bool check on mutations.
     pub(crate) has_semantic_index: std::cell::Cell<bool>,
     free: Vec<u32>,
+    /// Recycled `Box<ElementData>` from freed element slots (capped at 1024).
+    free_elements: Vec<Box<ElementData>>,
     /// The generation a new slot starts at: above that of every slot the
     /// store gave back (`release_free_tail`), so a `NodeId` of a node that
     /// lived at the index before never names the node made there after.
@@ -446,6 +448,7 @@ impl Dom {
             euler_cache: std::cell::RefCell::new(None),
             has_semantic_index: std::cell::Cell::new(false),
             free: Vec::new(),
+            free_elements: Vec::new(),
             version: 0,
             tree_version: 0,
             style_text_revision: 0,
@@ -719,6 +722,15 @@ impl Dom {
             self.journal_mode.set(JournalMode::Active);
             self.journal_floor.set(self.version);
         }
+        self.version
+    }
+
+    /// The current DOM mutation version without activating the lazy change
+    /// journal. Use for stamp-equality checks that never call
+    /// [`Dom::changes_since`], [`Dom::render_delta`], or
+    /// [`Dom::only_detached_changes_since`].
+    #[inline]
+    pub fn version_raw(&self) -> u64 {
         self.version
     }
 
@@ -2021,6 +2033,12 @@ impl Dom {
     /// Creates an element without name validation (parser / internal use).
     pub fn create_element_raw(&mut self, doc: NodeId, name: QualName) -> DomResult<NodeId> {
         let owner = self.owner_for(doc)?;
+        let idx = self.create_element_in_owner(owner, name);
+        Ok(self.id_of(idx))
+    }
+
+    #[inline]
+    fn create_element_in_owner(&mut self, owner: u32, name: QualName) -> u32 {
         let is_template = name.ns == ns!(html) && name.local == local_name!("template");
         self.base_seen |= name.local == local_name!("base");
         match name.local {
@@ -2034,7 +2052,14 @@ impl Dom {
             _ => {}
         }
         self.selectedcontent_seen |= name.ns == ns!(html) && &*name.local == "selectedcontent";
-        let idx = self.alloc_raw(NodeKind::Element(Box::new(ElementData::new(name))), owner);
+        let data = match self.free_elements.pop() {
+            Some(mut recycled) => {
+                recycled.reset(name);
+                recycled
+            }
+            None => Box::new(ElementData::new(name)),
+        };
+        let idx = self.alloc_raw(NodeKind::Element(data), owner);
         if !self.registry_associations.is_empty() {
             self.set_registry_idx(idx, self.registry_idx(owner));
         }
@@ -2044,7 +2069,7 @@ impl Dom {
             self.n_mut(idx).element_mut().unwrap().template_contents = frag;
         }
         self.candidates.push(idx);
-        Ok(self.id_of(idx))
+        idx
     }
 
     /// `document.createElement(localName)`.
@@ -2065,7 +2090,8 @@ impl Dom {
             let ns = if &*self.doc_data(owner).content_type == "application/xhtml+xml" { ns!(html) } else { ns!() };
             (LocalName::from(local), ns)
         };
-        self.create_element_raw(doc, QualName::new(None, ns, local))
+        let idx = self.create_element_in_owner(owner, QualName::new(None, ns, local));
+        Ok(self.id_of(idx))
     }
 
     /// [`Dom::create_element`] for an interned name.
@@ -2080,7 +2106,33 @@ impl Dom {
             let ns = if &*self.doc_data(owner).content_type == "application/xhtml+xml" { ns!(html) } else { ns!() };
             (name.exact.clone(), ns)
         };
-        self.create_element_raw(doc, QualName::new(None, ns, local))
+        let idx = self.create_element_in_owner(owner, QualName::new(None, ns, local));
+        Ok(self.id_of(idx))
+    }
+
+    /// [`Dom::create_element_named`] that also adds one external reference
+    /// (for the JS wrapper being created right after) and returns whether the
+    /// element is in the HTML namespace, avoiding a second `Dom` borrow and
+    /// slot check.
+    pub fn create_element_named_held(&mut self, doc: NodeId, name: &ScriptName) -> DomResult<(NodeId, bool)> {
+        if !name.valid_element {
+            return Err(invalid_character());
+        }
+        let owner = self.owner_for(doc)?;
+        let (local, ns, is_html) = if self.doc_data(owner).kind == DocumentKind::Html {
+            (name.lower.clone(), ns!(html), true)
+        } else {
+            let is_xhtml = &*self.doc_data(owner).content_type == "application/xhtml+xml";
+            let ns = if is_xhtml { ns!(html) } else { ns!() };
+            (name.exact.clone(), ns, is_xhtml)
+        };
+        let idx = self.create_element_in_owner(owner, QualName::new(None, ns, local));
+        // Hold one external reference on the brand-new node (ext_refs: 0 -> 1).
+        self.n_mut(idx).ext_refs = 1;
+        if owner != NIL {
+            self.doc_data_mut(owner).held += 1;
+        }
+        Ok((self.id_of(idx), is_html))
     }
 
     /// `document.createElementNS(namespace, qualifiedName)`.
@@ -4207,6 +4259,43 @@ impl Dom {
         Ok(())
     }
 
+    /// Fast path for `Element.className = value`: skips irrelevant attribute
+    /// checks (`id`, `for`, `style`, `href`, `type`, `value`, SVG lists,
+    /// invokers, `drives_element_behaviour`) when adding a `class` attribute.
+    pub fn set_class_name(&mut self, id: NodeId, value: &str) -> DomResult<()> {
+        if self.has_semantic_index.get() {
+            return self.set_attribute_local(id, &local_name!("class"), value);
+        }
+        let (i, el) = self.el(id)?;
+        if let Some(k) = el.attrs.iter().position(|a| a.name.local == local_name!("class") && a.name.ns == ns!()) {
+            self.change_attr(i, k, value);
+            return Ok(());
+        }
+        let name = QualName::new(None, ns!(), local_name!("class"));
+        if self.has_style_snapshots.get() {
+            self.note_style_attr(i, &name, None);
+        }
+        let el = self.n_mut(i).element_mut().expect("element");
+        let observes = el.flags & crate::node::element_flags::OBSERVES_ATTRIBUTES != 0;
+        el.push_attr(Attr { name: QualName::new(None, ns!(), local_name!("class")), value: value.into() });
+        debug_assert!(el.derived_in_step());
+        self.resummarize(i);
+        self.bump_tree();
+        if self.journal_mode.get() == JournalMode::Active {
+            self.note(Change::Attr(i, local_name!("class").get_hash(), false));
+        }
+        if self.mutation.any_registration() {
+            self.queue_attribute(i, &name, None);
+        }
+        if observes {
+            self.attribute_changed(i, &name, None, Some(value));
+        }
+        if self.internals.faces != 0 {
+            self.faces_after_attr(&name);
+        }
+        Ok(())
+    }
+
     /// `setAttributeNS(namespace, qualifiedName, value)`.
     pub fn set_attribute_ns(&mut self, id: NodeId, ns: Option<&str>, qualified: &str, value: &str) -> DomResult<()> {
         let qn = validate_and_extract(ns, qualified, NameContext::Attribute)?;
@@ -4744,6 +4833,50 @@ impl Dom {
             NodeKind::Document(_) | NodeKind::Doctype(_) => Ok(()),
             NodeKind::Attr(_) => self.set_attr_node_value(id, value),
             k if k.char_data().is_some() => self.replace_data(id, 0, u32::MAX, value),
+            NodeKind::Element(e)
+                if !value.is_empty()
+                    && self.n(i).first_child == NIL
+                    && self.n(i).tree_flags() == 0
+                    && !self.mutation.any_registration()
+                    && self.shadow_root_count() == 0
+                    && self.internals.faces == 0
+                    && !matches!(
+                        e.name.local,
+                        local_name!("script")
+                            | local_name!("style")
+                            | local_name!("textarea")
+                            | local_name!("option")
+                            | local_name!("title")
+                    ) =>
+            {
+                // Fast path: detached empty ordinary element getting non-empty
+                // text (`const e = document.createElement('p'); e.textContent = ...`).
+                // No existing children to remove, not connected, no observers,
+                // no shadow roots, and not a text-sensitive element.
+                let owner = self.n(i).owner_doc;
+                let t = self.alloc_raw(NodeKind::Text(value.to_owned()), owner);
+                {
+                    let tn = self.n_mut(t);
+                    tn.parent = i;
+                    tn.prev = NIL;
+                    tn.next = NIL;
+                    let tw = &mut self.walk[t as usize];
+                    tw.parent = i;
+                    tw.next = NIL;
+                }
+                {
+                    let pn = self.n_mut(i);
+                    pn.first_child = t;
+                    pn.last_child = t;
+                    pn.add_child_count();
+                    self.walk[i as usize].first_child = t;
+                }
+                self.bump_tree();
+                if self.journal_mode.get() == JournalMode::Active {
+                    self.note(Change::Inserted(i, t));
+                }
+                Ok(())
+            }
             _ => {
                 // "String replace all": an element whose one text child holds this text already gets a
                 // new text node and the records for it, as in Chrome.
@@ -4756,6 +4889,16 @@ impl Dom {
                 self.replace_all(id, t)
             }
         }
+    }
+
+    /// `Node.prototype.textContent = value` (untrusted path: clears any
+    /// `[[ScriptText]]` if present, then runs [`Dom::set_text_content`]).
+    #[inline]
+    pub fn set_text_content_untrusted(&mut self, id: NodeId, value: &str) -> DomResult<()> {
+        if !self.script_texts.is_empty() {
+            self.set_script_text(id, "");
+        }
+        self.set_text_content(id, value)
     }
 
     pub fn char_data(&self, id: NodeId) -> DomResult<&str> {
@@ -5307,7 +5450,11 @@ impl Dom {
             self.creation_docs.remove(&i);
         }
         let slot = &mut self.slots[i as usize];
-        slot.node = None;
+        if let Some(Node { kind: NodeKind::Element(el), .. }) = slot.node.take() {
+            if self.free_elements.len() < 1024 {
+                self.free_elements.push(el);
+            }
+        }
         slot.gen = slot.gen.wrapping_add(1).max(1);
         self.free.push(i);
         self.live -= 1;

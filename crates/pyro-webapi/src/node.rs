@@ -137,6 +137,45 @@ pub fn wrap_created_node<'s>(s: &Scope<'s>, page: &Rc<PageDom>, doc: NodeId, id:
     make_node_wrapper(s, page, page_rc, id, ty, class, false)
 }
 
+/// Fast path of [`wrap_created_node`] for a newly created element whose
+/// external reference is already held (`Dom::create_element_named_held`) and
+/// whose `ElClass` is already known.
+fn wrap_fresh_element_held<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    id: NodeId,
+    class: crate::html::ElClass,
+) -> JsResult<Object<'s>> {
+    debug_assert_eq!(page_of(s).map(|p| p.id()).ok(), Some(page.id()));
+    let realm_id = s.realm_id();
+    let idx = id.index();
+    let owned = s.owned_wrappers() && page.wrapper_slot_free(realm_id, idx);
+    let data = NodeData {
+        target: EventTargetData::for_key(page.clone(), TargetKey::Node(idx)),
+        id,
+        wrapper: std::cell::Cell::new(0),
+        id_string: AtomString::default(),
+        class_string: AtomString::default(),
+    };
+    if owned {
+        match crate::html::try_wrap_element_tracked(s, class, data, false, |node, r| {
+            page.remember_wrapper(realm_id, idx, r);
+            node.wrapper.set(r.to_raw());
+        })? {
+            Ok(wrapper) => return Ok(wrapper),
+            Err(data) => {
+                let wrapper = crate::html::wrap_element(s, class, data, Some(pyro_js::IdentityKey::OWNED))?;
+                register_node_wrapper(s, page, id, wrapper, true, false);
+                return Ok(wrapper);
+            }
+        }
+    }
+    let k = Some(page.node_identity(id));
+    let wrapper = crate::html::wrap_element(s, class, data, k)?;
+    register_node_wrapper(s, page, id, wrapper, false, false);
+    Ok(wrapper)
+}
+
 /// The wrapper of `id` in `s`'s realm, which has none: `page` holds the
 /// node's new reference already.
 fn make_node_wrapper<'s>(
@@ -494,17 +533,30 @@ impl JsClass for Node {
                     dom.set_script_text(n.id, "");
                     dom.set_text_content(n.id, text).js()
                 };
+                // A string (the usual value) needs no nullish test first.
+                // Fast path: when `v` is a string, `n` is not an Attr, and no
+                // element is focused in the document (so `blur()` is a no-op),
+                // do the entire check + mutation in a single `dom.borrow_mut()`.
+                if v.is_string() {
+                    let page = n.page();
+                    let mut dom = page.dom.borrow_mut();
+                    let is_attr = dom.node(n.id).is_ok_and(|x| x.kind.node_type() == NodeType::Attribute);
+                    let has_focus = dom.focused(page.document()).ok().flatten().is_some();
+                    if !is_attr && !has_focus {
+                        return with_str(v, |text| dom.set_text_content_untrusted(n.id, text).js());
+                    }
+                    drop(dom);
+                    if is_attr {
+                        let text = dom_string(v)?;
+                        return collections::set_attr_value_checked(s, n, &text);
+                    }
+                    blur();
+                    return with_str(v, set);
+                }
                 // An Attr's textContent is its value: a Trusted Types sink as `Attr.value` is.
                 if is_attr_node(n) {
                     let text = if v.is_nullish() { String::new() } else { dom_string(v)? };
                     return collections::set_attr_value_checked(s, n, &text);
-                }
-                // (`HTMLScriptElement.textContent` is its own accessor, the Trusted Types sink: this
-                // one, reached as `Node.prototype.textContent`, sets the text untrusted.)
-                // A string (the usual value) needs no nullish test first.
-                if v.is_string() {
-                    blur();
-                    return with_str(v, set);
                 }
                 if v.is_nullish() {
                     blur();
@@ -568,8 +620,14 @@ impl JsClass for Node {
         def.method("appendChild", 1, |s, n, a| {
             a.require(1, "Node.appendChild")?;
             let c = node_arg(s, a.get(0), "appendChild")?;
-            blur_moved(n.page(), c);
-            n.page().dom.borrow_mut().append_child(n.id, c).js()?;
+            let page = n.page();
+            let mut dom = page.dom.borrow_mut();
+            if dom.focused(page.document()).ok().flatten().is_some() && dom.parent(c).ok().flatten().is_some() {
+                drop(dom);
+                crate::input::blur_before_removal(page, c, false);
+                dom = page.dom.borrow_mut();
+            }
+            dom.append_child(n.id, c).js()?;
             Ok(a.get(0))
         });
         def.method("insertBefore", 2, |s, n, a| {
@@ -736,7 +794,7 @@ fn define_parent_node<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
         let list =
             with_selector(&a, 0, "querySelectorAll", page, |q| page.dom.borrow().query_all_into(n.id, q, &mut found))
                 .and_then(|r| r.js())
-                .and_then(|()| collections::static_node_list(s, page, &found[..]));
+                .and_then(|()| collections::static_node_list_rc(s, page, &found[..]));
         found.clear();
         // A larger query's buffer is cut down, not kept whole for the
         // thread's life (and its forks).
@@ -1539,7 +1597,7 @@ impl JsClass for Element {
             },
             |_s, n, v| {
                 with_str(v, |class| {
-                    n.page().dom.borrow_mut().set_attribute_local(n.id, &markup5ever::local_name!("class"), class).js()
+                    n.page().dom.borrow_mut().set_class_name(n.id, class).js()
                 })
             },
         );
@@ -2428,8 +2486,25 @@ impl JsClass for Document {
         });
         def.method("createElement", 1, |s, n, a| {
             a.require(1, "Document.createElement")?;
-            let name = a.get(0);
-            let name = n.page().names.arg(s, &name)?;
+            let name_val = a.get(0);
+            // Fast path: 1-argument `createElement(literal)` on the active
+            // document with a cached non-custom element name. Avoids cloning
+            // `ScriptName`, 2 extra `Dom` borrows (custom-element check +
+            // `add_ref`/`class_for`), `page_of(s)` lookup, and `JSObjectGetPrivate`.
+            if a.len() == 1 && n.id == n.page().document() {
+                let page = n.page();
+                if let Some(res) = page.names.try_cached_element(&name_val, |name, el_class, has_hyphen| {
+                    if has_hyphen {
+                        return None;
+                    }
+                    Some((page.dom.borrow_mut().create_element_named_held(n.id, name), el_class))
+                }).flatten() {
+                    let (el, is_html) = res.0.js()?;
+                    let class = if is_html { res.1 } else { crate::html::ElClass::Other };
+                    return wrap_fresh_element_held(s, page, el, class).map(|o| o.value());
+                }
+            }
+            let name = n.page().names.arg(s, &name_val)?;
             let options = element_creation_options(s, a.get(1))?;
             if options.registry.is_some() {
                 // DOM validates the local name before flattening the options.

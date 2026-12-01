@@ -1151,6 +1151,49 @@ pub fn wrap_element<'s>(s: &Scope<'s>, class: ElClass, d: NodeData, k: Option<Id
     }
 }
 
+/// Fast path of [`wrap_element`] for owned tracked wrappers of common HTML
+/// elements: uses [`Scope::wrap_tracked_with`] to pass the new [`WrapperRef`]
+/// directly to `on_ref` without `JSObjectGetPrivate` or brand checks.
+/// Returns `Ok(Ok(obj))` on the fast path, or `Ok(Err(d))` if `class` should
+/// fall back to [`wrap_element`].
+pub fn try_wrap_element_tracked<'s>(
+    s: &Scope<'s>,
+    class: ElClass,
+    d: NodeData,
+    kept: bool,
+    on_ref: impl FnOnce(&NodeData, pyro_js::WrapperRef),
+) -> JsResult<Result<Object<'s>, NodeData>> {
+    use ElClass::*;
+    let obj = match class {
+        Div => s.wrap_tracked_with::<HtmlDivElement>(d, kept, on_ref)?,
+        Span => s.wrap_tracked_with::<HtmlSpanElement>(d, kept, on_ref)?,
+        Paragraph => s.wrap_tracked_with::<HtmlParagraphElement>(d, kept, on_ref)?,
+        Generic => s.wrap_tracked_with::<HtmlElement>(d, kept, on_ref)?,
+        Li => s.wrap_tracked_with::<HtmlLiElement>(d, kept, on_ref)?,
+        Anchor => s.wrap_tracked_with::<HtmlAnchorElement>(d, kept, on_ref)?,
+        Button => s.wrap_tracked_with::<HtmlButtonElement>(d, kept, on_ref)?,
+        Input => s.wrap_tracked_with::<HtmlInputElement>(d, kept, on_ref)?,
+        Label => s.wrap_tracked_with::<HtmlLabelElement>(d, kept, on_ref)?,
+        Heading => s.wrap_tracked_with::<HtmlHeadingElement>(d, kept, on_ref)?,
+        UList => s.wrap_tracked_with::<HtmlUListElement>(d, kept, on_ref)?,
+        OList => s.wrap_tracked_with::<HtmlOListElement>(d, kept, on_ref)?,
+        TableRow => s.wrap_tracked_with::<HtmlTableRowElement>(d, kept, on_ref)?,
+        TableCell => s.wrap_tracked_with::<HtmlTableCellElement>(d, kept, on_ref)?,
+        Image => s.wrap_tracked_with::<HtmlImageElement>(d, kept, on_ref)?,
+        Form => s.wrap_tracked_with::<HtmlFormElement>(d, kept, on_ref)?,
+        Option => s.wrap_tracked_with::<HtmlOptionElement>(d, kept, on_ref)?,
+        Select => s.wrap_tracked_with::<HtmlSelectElement>(d, kept, on_ref)?,
+        TextArea => s.wrap_tracked_with::<HtmlTextAreaElement>(d, kept, on_ref)?,
+        Table => s.wrap_tracked_with::<HtmlTableElement>(d, kept, on_ref)?,
+        TableSection => s.wrap_tracked_with::<HtmlTableSectionElement>(d, kept, on_ref)?,
+        Br => s.wrap_tracked_with::<HtmlBrElement>(d, kept, on_ref)?,
+        Pre => s.wrap_tracked_with::<HtmlPreElement>(d, kept, on_ref)?,
+        Unknown => s.wrap_tracked_with::<HtmlUnknownElement>(d, kept, on_ref)?,
+        _ => return Ok(Err(d)),
+    };
+    Ok(Ok(obj))
+}
+
 
 /// The name of the interface of `class` (`HTMLButtonElement`, ...).
 pub fn interface_name(class: ElClass) -> &'static str {
