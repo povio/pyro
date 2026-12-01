@@ -828,6 +828,8 @@ pub struct BaseDocument {
     pub(crate) url_target: Option<NodeId>,
     /// pyro: the replaced elements the selection holds (painted with its tint).
     pub(crate) selected_replaced: Vec<NodeId>,
+    /// pyro: custom highlights covering replaced elements (`<img>`, `<video>`, `<canvas>`), bottom first.
+    pub(crate) highlighted_replaced: Vec<(crate::HighlightName, Vec<NodeId>)>,
     /// pyro: the embedder's highlights (custom highlights and the target text), bottom first
     /// (`dom_highlights`).
     pub(crate) dom_highlights: Vec<(crate::HighlightName, Vec<crate::DomSelection>)>,
@@ -1199,6 +1201,7 @@ impl BaseDocument {
             dom_caret: None,
             url_target: None,
             selected_replaced: Vec::new(),
+            highlighted_replaced: Vec::new(),
             dom_highlights: Vec::new(),
             first_line_reparented: Default::default(),
             generated_counters: false,

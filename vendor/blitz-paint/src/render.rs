@@ -8292,16 +8292,30 @@ impl ElementCx<'_, '_> {
     /// painted over with its `::selection` background, an opaque one made translucent as Blink's
     /// `Color::BlendWithWhite` (WPT css-pseudo `active-selection-041`).
     fn draw_selection_tint(&self, scene: &mut impl PaintScene) {
-        if !self.context.dom.is_selected_replaced(self.node.id) || self.context.draw_text_context.borrow().runs.is_some() {
+        if self.context.draw_text_context.borrow().runs.is_some() {
             return;
         }
         let text = self.style.get_inherited_text().color.as_srgb_color();
+        let rect = self.frame.content_box;
+        let mut current_color = text;
+        for name in self.context.dom.highlighted_replaced_names(self.node.id) {
+            let (bg, layer_color) =
+                crate::highlight::named_highlight_colors(self.context.dom, self.node.id, name, current_color);
+            if bg.components[3] > 0.0 {
+                scene.fill(Fill::NonZero, self.transform, bg, None, &rect);
+            }
+            if let Some(c) = layer_color {
+                current_color = c;
+            }
+        }
+        if !self.context.dom.is_selected_replaced(self.node.id) {
+            return;
+        }
         let (background, _) = crate::highlight::control_selection_colors(self.context.dom, self.node.id, text);
         let tint = blend_with_white(background);
         if tint.components[3] <= 0.0 {
             return;
         }
-        let rect = self.frame.content_box;
         scene.fill(Fill::NonZero, self.transform, tint, None, &rect);
     }
 
@@ -8517,7 +8531,7 @@ impl ElementCx<'_, '_> {
             if self.context.privacy.is_some() && !Privacy::same_origin_frame(self.context.dom, &sub_doc, self.element) {
                 return;
             }
-            let scale = self.scale;
+            let scale = sub_doc.viewport().scale() as f64;
             let width = self.frame.content_box.width() as u32;
             let height = self.frame.content_box.height() as u32;
 

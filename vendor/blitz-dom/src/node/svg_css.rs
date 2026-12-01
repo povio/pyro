@@ -1030,6 +1030,45 @@ fn in_text(node: &Node) -> bool {
     false
 }
 
+/// pyro: applies CSS `text-transform` (uppercase, lowercase, capitalize) from `node`'s parent
+/// element to SVG text content.
+fn apply_svg_text_transform<'a>(node: &Node, text: &'a str) -> std::borrow::Cow<'a, str> {
+    use style::values::specified::text::TextTransformCase;
+    let Some(parent) = node.parent else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let Some(style) = node.tree()[parent].primary_styles() else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    match style.get_inherited_text().text_transform.case() {
+        TextTransformCase::None | TextTransformCase::MathAuto => std::borrow::Cow::Borrowed(text),
+        TextTransformCase::Uppercase => std::borrow::Cow::Owned(text.to_uppercase()),
+        TextTransformCase::Lowercase => std::borrow::Cow::Owned(text.to_lowercase()),
+        TextTransformCase::Capitalize => {
+            let mut out = String::with_capacity(text.len());
+            let mut start_of_word = true;
+            for ch in text.chars() {
+                if ch.is_alphanumeric() {
+                    if start_of_word {
+                        for up in ch.to_uppercase() {
+                            out.push(up);
+                        }
+                        start_of_word = false;
+                    } else {
+                        out.push(ch);
+                    }
+                } else {
+                    out.push(ch);
+                    if ch.is_whitespace() || ch.is_ascii_punctuation() {
+                        start_of_word = true;
+                    }
+                }
+            }
+            std::borrow::Cow::Owned(out)
+        }
+    }
+}
+
 impl<'a> Writer<'a> {
     fn finish(&mut self) -> String {
         let mut out = std::mem::take(&mut self.out);
@@ -1107,9 +1146,15 @@ impl<'a> Writer<'a> {
                     }
                     return;
                 }
+                // pyro: apply CSS `text-transform` to SVG `<text>` / `<tspan>` text (CSS Text 3).
+                let transformed: std::borrow::Cow<'_, str> = if in_text(node) {
+                    apply_svg_text_transform(node, data.content.as_str())
+                } else {
+                    std::borrow::Cow::Borrowed(data.content.as_str())
+                };
                 match selected.filter(|_| in_text(node) && self.shadow_copy.is_none()) {
                     Some(SelectedSvgText { from, to, attrs, .. }) => {
-                        let content = data.content.as_str();
+                        let content = transformed.as_ref();
                         let byte = |utf16: usize| utf16_to_byte(content, utf16);
                         let (from, to) = (byte(from), to.map_or(content.len(), byte));
                         encode_text_to_string(&content[..from], &mut self.out);
@@ -1119,7 +1164,7 @@ impl<'a> Writer<'a> {
                         let _ = encode_text_to_string(&content[to.max(from)..], &mut self.out);
                     }
                     None => {
-                        let _ = encode_text_to_string(data.content.as_str(), &mut self.out);
+                        let _ = encode_text_to_string(transformed.as_ref(), &mut self.out);
                     }
                 }
             }
@@ -1223,6 +1268,22 @@ impl<'a> Writer<'a> {
         let is_svg = data.name.ns == ns!(svg);
         let is_root = nesting == 0;
         let tag = data.name.local.as_ref();
+        // pyro: SVG 2 § 5.6: a `<use>` referencing a `<symbol>` with `display: none` renders
+        // nothing (usvg ignores `display="none"` on `<symbol>` when expanding `<use>`).
+        if is_svg && !is_root && tag == "use" {
+            let href = data.attr(local_name!("href")).or_else(|| {
+                data.attrs().iter().find(|a| &*a.name.local == "href").map(|a| a.value.as_str())
+            });
+            if let Some(fragment) = href.and_then(|h| h.trim().strip_prefix('#')) {
+                if let Some(target) = self.element_node(fragment) {
+                    if target.element_data().is_some_and(|e| e.name.ns == ns!(svg) && &*e.name.local == "symbol")
+                        && target.primary_styles().is_some_and(|s| s.clone_display().is_none())
+                    {
+                        return;
+                    }
+                }
+            }
+        }
         let author = match (&styles, &self.guard) {
             (Some(style), Some(guard)) if is_svg => author_longhands(style, guard),
             _ => Vec::new(),
@@ -1533,6 +1594,13 @@ impl<'a> Writer<'a> {
                 (false, false) => offset.signum() * 1.0e9,
             };
             rewrites.push(Rewrite { name: "startOffset", value: Some(num(scaled)), in_style: false });
+        }
+        if foreign_object {
+            // pyro: `<foreignObject visibility="hidden">` still paints `visibility: visible` HTML
+            // descendants (SVG 2 / CSS Display); keep the stand-in `<image>` visible to usvg so
+            // blitz-paint invokes HTML painting (which enforces inherited `visibility: hidden`).
+            rewrites.retain(|r| r.name != "visibility");
+            rewrites.push(Rewrite { name: "visibility", value: Some("visible".into()), in_style: false });
         }
         for attr in data.attrs() {
             let local: &str = attr.name.local.as_ref();

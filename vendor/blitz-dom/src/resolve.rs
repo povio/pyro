@@ -377,6 +377,26 @@ impl BaseDocument {
 
         let mut subdoc_is_animating = false;
         for &node_id in &self.sub_document_nodes {
+            // pyro: propagate the `<iframe>` element's used `color-scheme` (CSS Color Adjust 1 § 2.3)
+            // and effective `zoom` (CSS Viewport) to the embedded document's viewport.
+            let (iframe_zoom, iframe_color_scheme) = {
+                use blitz_traits::shell::ColorScheme;
+                use style::values::specified::color::ColorSchemeFlags;
+                let node = &self.nodes[node_id];
+                let zoom = node.primary_styles().map_or(1.0, |s| s.effective_zoom.value().max(f32::MIN_POSITIVE));
+                let scheme = node.primary_styles().map_or(self.viewport.color_scheme, |s| {
+                    let bits = s.get_inherited_ui().color_scheme.bits;
+                    let (dark, light) = (bits.contains(ColorSchemeFlags::DARK), bits.contains(ColorSchemeFlags::LIGHT));
+                    if dark != light {
+                        if dark { ColorScheme::Dark } else { ColorScheme::Light }
+                    } else if !dark && self.page_color_scheme_is_declared() {
+                        if self.page_color_scheme_is_dark() { ColorScheme::Dark } else { ColorScheme::Light }
+                    } else {
+                        self.viewport.color_scheme
+                    }
+                });
+                (zoom, scheme)
+            };
             let node = &mut self.nodes[node_id];
             // pyro: the frame's viewport is its content box (Blitz took the border box), and a
             // frame document from the render snapshot keeps its scroll position.
@@ -399,6 +419,7 @@ impl BaseDocument {
                 .reserved_attr(crate::FRAME_ATTRIBUTE)
                 .and_then(|value| frames.lookup(value));
             let frame_effects = entry.and_then(|frame| frame_animations.get(&frame.client).cloned());
+            let frame_highlights = entry.map(|frame| frame.highlights.clone()).unwrap_or_default();
             let frame_scroll = entry
                 .map(|frame| frame.scroll)
                 .filter(|&(x, y)| x.is_finite() && y.is_finite() && (x, y) != (0.0, 0.0));
@@ -413,14 +434,52 @@ impl BaseDocument {
                 // viewport_mut handles change detection. So we just unconditionally set the values;
                 let mut sub_viewport = sub_doc.viewport_mut();
                 sub_viewport.hidpi_scale = self.viewport.hidpi_scale;
-                sub_viewport.zoom = self.viewport.zoom;
-                sub_viewport.color_scheme = self.viewport.color_scheme;
+                sub_viewport.zoom = self.viewport.zoom * iframe_zoom;
+                sub_viewport.color_scheme = iframe_color_scheme;
                 sub_viewport.input = self.viewport.input;
 
                 let viewport_scale = self.viewport.scale();
                 sub_viewport.window_size =
                     ((size.width * viewport_scale) as u32, (size.height * viewport_scale) as u32);
                 drop(sub_viewport);
+
+                // pyro: resolve the frame's custom highlights by 0-based preorder text-node index.
+                if !frame_highlights.is_empty() {
+                    let mut text_nodes = Vec::new();
+                    let mut stack = vec![sub_doc.root_node().id];
+                    while let Some(id) = stack.pop() {
+                        if let Some(n) = sub_doc.get_node(id) {
+                            if n.is_text_node() {
+                                text_nodes.push(id);
+                            }
+                            for &c in n.children.iter().rev() {
+                                stack.push(c);
+                            }
+                        }
+                    }
+                    let resolved = frame_highlights
+                        .into_iter()
+                        .filter_map(|(name, ranges)| {
+                            let ranges: Vec<crate::DomSelection> = ranges
+                                .into_iter()
+                                .filter_map(|((s_idx, s_off), (e_idx, e_off))| {
+                                    Some(crate::DomSelection {
+                                        start: (*text_nodes.get(s_idx)?, s_off as usize),
+                                        end: (*text_nodes.get(e_idx)?, e_off as usize),
+                                    })
+                                })
+                                .collect();
+                            let name = match name {
+                                Some(n) => crate::HighlightName::Custom(n),
+                                None => crate::HighlightName::TargetText,
+                            };
+                            (!ranges.is_empty()).then_some((name, ranges))
+                        })
+                        .collect();
+                    sub_doc.set_dom_highlights(resolved);
+                } else {
+                    sub_doc.set_dom_highlights(Vec::new());
+                }
 
                 // pyro: its scroll position first (its scroll timelines read it), and its
                 // animations now.

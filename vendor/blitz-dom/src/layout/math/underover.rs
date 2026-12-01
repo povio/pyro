@@ -263,6 +263,29 @@ fn in_flow_children(doc: &BaseDocument, node_id: NodeId) -> Vec<NodeId> {
         .collect()
 }
 
+/// MathML Core § 3.2.4.2: whether `node_id` is a space-like element.
+fn is_space_like(doc: &BaseDocument, node_id: NodeId, depth: u32) -> bool {
+    if depth >= 32 {
+        return false;
+    }
+    let Some(e) = doc.nodes[node_id].element_data() else {
+        return false;
+    };
+    if e.name.ns != ns!(mathml) {
+        return false;
+    }
+    match &*e.name.local {
+        "mtext" | "mspace" => true,
+        "mrow" | "mstyle" | "mphantom" | "mpadded" | "math" => {
+            in_flow_children(doc, node_id).into_iter().all(|c| is_space_like(doc, c, depth + 1))
+        }
+        "maction" | "semantics" => {
+            in_flow_children(doc, node_id).first().is_none_or(|&c| is_space_like(doc, c, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 /// The `<mo>` that is the core of the embellished operator `node_id` (MathML Core § 3.2.4.3),
 /// if it is one.
 pub(crate) fn core_operator(doc: &BaseDocument, node_id: NodeId) -> Option<NodeId> {
@@ -282,10 +305,7 @@ pub(crate) fn core_operator(doc: &BaseDocument, node_id: NodeId) -> Option<NodeI
         } else if row_embellishes(name) {
             let mut core = None;
             for child in children {
-                let space_like = doc.nodes[child]
-                    .element_data()
-                    .is_some_and(|e| e.name.ns == ns!(mathml) && matches!(&*e.name.local, "mtext" | "mspace"));
-                if space_like {
+                if is_space_like(doc, child, 0) {
                     continue;
                 }
                 if core.is_some() {
@@ -301,6 +321,38 @@ pub(crate) fn core_operator(doc: &BaseDocument, node_id: NodeId) -> Option<NodeI
     None
 }
 
+/// MathML Core § 3.2.4.1: infer `<mo>`'s form (`prefix`, `postfix`, or `infix`) from its
+/// position among non-space-like in-flow siblings when no explicit `form` attribute is present.
+fn inferred_mo_form(doc: &BaseDocument, mo: NodeId) -> Form {
+    // Walk up through embellishing parents to find the outermost embellished operator.
+    let mut cur = mo;
+    for _ in 0..32 {
+        let Some(parent) = doc.nodes[cur].parent else { break };
+        if core_operator(doc, parent) == Some(mo) {
+            cur = parent;
+        } else {
+            break;
+        }
+    }
+    let Some(parent) = doc.nodes[cur].parent else {
+        return Form::Infix;
+    };
+    let siblings: Vec<NodeId> = in_flow_children(doc, parent)
+        .into_iter()
+        .filter(|&c| c == cur || !is_space_like(doc, c, 0))
+        .collect();
+    if siblings.len() <= 1 {
+        return Form::Infix;
+    }
+    if siblings.first() == Some(&cur) {
+        Form::Prefix
+    } else if siblings.last() == Some(&cur) {
+        Form::Postfix
+    } else {
+        Form::Infix
+    }
+}
+
 /// The properties of the operator that is the core of the embellished operator `node_id`.
 pub(crate) fn embellished_operator(doc: &BaseDocument, node_id: NodeId) -> Option<OperatorProperties> {
     let mo = core_operator(doc, node_id)?;
@@ -310,7 +362,8 @@ pub(crate) fn embellished_operator(doc: &BaseDocument, node_id: NodeId) -> Optio
     let form = match element.attr(LocalName::from("form")).map(str::to_ascii_lowercase).as_deref() {
         Some("prefix") => Form::Prefix,
         Some("postfix") => Form::Postfix,
-        _ => Form::Infix,
+        Some("infix") => Form::Infix,
+        _ => inferred_mo_form(doc, mo),
     };
     let entry = mathml_operator::entry(text.trim_matches(|c: char| c.is_ascii_whitespace()), form);
     let flag = |name: &str, default: bool| match element.attr(LocalName::from(name)).map(str::to_ascii_lowercase).as_deref() {
