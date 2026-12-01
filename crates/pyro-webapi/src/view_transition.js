@@ -72,9 +72,9 @@
   }
   function finish(st) {
     if (st.phase !== 'animating' || !st.animationDone) return;
+    if (st.waiting) return;
     if (st.runs) releaseRuns(st);
     if (st.admitted) { captureValid(st.root, false, true, st.scope); st.admitted = false; }
-    if (st.waiting) return;
     unmark(st);
     st.phase = 'done';
     if (active.get(st.scope) === st.self) active.delete(st.scope);
@@ -248,7 +248,7 @@
     if (!capture(st)) return;
     try { st.runs = transitionAnimations(st.root); } catch (_) { st.runs = null; }
     if (!st.runs) { skip(st, new DOMException('Cannot animate transition boxes', 'InvalidStateError'), true); return; }
-    if (!native.sample(st.root, st.runs.sample())) { skip(st, abortError('Cannot sample transition boxes'), true); return; }
+    if (!native.sample(st.root, st.runs.sample(), st.runs.scripted())) { skip(st, abortError('Cannot sample transition boxes'), true); return; }
     st.phase = 'animating';
     st.readySettled = true;
     st.ready.resolve();
@@ -263,17 +263,18 @@
       if (sizeChanged(st.root, st.scope)) { skip(st, new DOMException('The snapshot containing block size changed', 'InvalidStateError')); return; }
       if (entries === null || ++frames > 4096) { skip(st, abortError('Transition animation limit reached'), true); return; }
       st.runs.sync(entries);
-      if (!native.sample(st.root, st.runs.sample())) { skip(st, abortError('Cannot sample transition boxes'), true); return; }
+      if (!native.sample(st.root, st.runs.sample(), st.runs.scripted())) { skip(st, abortError('Cannot sample transition boxes'), true); return; }
       sendEvents(st, st.runs.events());
       // (A listener may have skipped the transition.)
       if (st.phase !== 'animating') return;
-      if (st.runs.active()) { st.idleFrames = 0; later(checkAnimations); return; }
+      if (st.runs.active()) { st.animationDone = false; st.idleFrames = 0; later(checkAnimations); return; }
       // The frame that sees the animations done keeps the pseudo-elements and the active
       // transition (script in that frame and its tasks still read them); the next frame cleans
       // up and resolves `finished`, ahead of that frame's animation frame callbacks (Chrome).
       if (!st.idleFrames++) { later(checkAnimations); return; }
       st.animationDone = true;
       finish(st);
+      if (st.phase === 'animating') later(checkAnimations);
     });
   }
 

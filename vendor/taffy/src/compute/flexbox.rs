@@ -1717,6 +1717,11 @@ fn determine_flex_base_size(
                     true => child.min_size.set_main(dir, Some(size)),
                     false => child.max_size.set_main(dir, Some(size)),
                 }
+            } else if minimum && keyword.is_stretch() {
+                // pyro: CSS Sizing 4 / CSSWG #11006: an indefinite `min-width`/`min-height: stretch`
+                // on a flex item resolves as 0 and does not invoke automatic minimum sizing
+                // (WPT css-sizing/stretch/indefinite-4).
+                child.min_size.set_main(dir, Some(0.0));
             }
         }
         let transferred_max_size = transfer_through_ratio(child.max_size, child.aspect_ratio, child.ratio_inset);

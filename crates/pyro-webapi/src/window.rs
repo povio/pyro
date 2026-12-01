@@ -292,6 +292,7 @@ where
     crate::media_stream::define_globals(def);
     crate::media_recorder::define_globals(def);
     crate::rtc::define_globals(def);
+    crate::webxr::define_globals(def);
     crate::media_session::define_globals(def);
     crate::remote_playback::define_globals(def);
     crate::font_access::define_globals(def);
@@ -378,29 +379,30 @@ where
     def.getter("innerWidth", |s, w| Ok(s.number(window_size(w.page()).0 as f64)));
     def.getter("innerHeight", |s, w| Ok(s.number(window_size(w.page()).1 as f64)));
     // The device: the window itself under mobile emulation, as in Chrome.
-    def.getter("outerWidth", |s, w| Ok(s.number(w.page().layout().device_viewport().width as f64)));
-    def.getter("outerHeight", |s, w| Ok(s.number(w.page().layout().device_viewport().height as f64)));
-    def.getter("devicePixelRatio", |s, w| Ok(s.number(w.page().layout().device_pixel_ratio())));
-    def.getter("scrollX", |s, w| {
+    // [Replaceable] CSSOM View attributes: setting shadows with an own data property.
+    def.accessor("outerWidth", |s, w| Ok(s.number(w.page().layout().device_viewport().width as f64)), |s, w, v| replace_window_attribute(s, w.page(), "outerWidth", v));
+    def.accessor("outerHeight", |s, w| Ok(s.number(w.page().layout().device_viewport().height as f64)), |s, w, v| replace_window_attribute(s, w.page(), "outerHeight", v));
+    def.accessor("devicePixelRatio", |s, w| Ok(s.number(w.page().layout().device_pixel_ratio())), |s, w, v| replace_window_attribute(s, w.page(), "devicePixelRatio", v));
+    def.accessor("scrollX", |s, w| {
         crate::animation_events::layout_flush(w.page(), w.page().document());
         Ok(s.number(w.page().layout.borrow().scroll_x() as f64))
-    });
-    def.getter("scrollY", |s, w| {
+    }, |s, w, v| replace_window_attribute(s, w.page(), "scrollX", v));
+    def.accessor("scrollY", |s, w| {
         crate::animation_events::layout_flush(w.page(), w.page().document());
         Ok(s.number(w.page().layout.borrow().scroll_y() as f64))
-    });
-    def.getter("pageXOffset", |s, w| {
+    }, |s, w, v| replace_window_attribute(s, w.page(), "scrollY", v));
+    def.accessor("pageXOffset", |s, w| {
         crate::animation_events::layout_flush(w.page(), w.page().document());
         Ok(s.number(w.page().layout.borrow().scroll_x() as f64))
-    });
-    def.getter("pageYOffset", |s, w| {
+    }, |s, w, v| replace_window_attribute(s, w.page(), "pageXOffset", v));
+    def.accessor("pageYOffset", |s, w| {
         crate::animation_events::layout_flush(w.page(), w.page().document());
         Ok(s.number(w.page().layout.borrow().scroll_y() as f64))
-    });
-    def.getter("screenX", |s, w| Ok(s.number(f64::from(w.page().screen_position().0))));
-    def.getter("screenY", |s, w| Ok(s.number(f64::from(w.page().screen_position().1))));
-    def.getter("screenLeft", |s, w| Ok(s.number(f64::from(w.page().screen_position().0))));
-    def.getter("screenTop", |s, w| Ok(s.number(f64::from(w.page().screen_position().1))));
+    }, |s, w, v| replace_window_attribute(s, w.page(), "pageYOffset", v));
+    def.accessor("screenX", |s, w| Ok(s.number(f64::from(w.page().screen_position().0))), |s, w, v| replace_window_attribute(s, w.page(), "screenX", v));
+    def.accessor("screenY", |s, w| Ok(s.number(f64::from(w.page().screen_position().1))), |s, w, v| replace_window_attribute(s, w.page(), "screenY", v));
+    def.accessor("screenLeft", |s, w| Ok(s.number(f64::from(w.page().screen_position().0))), |s, w, v| replace_window_attribute(s, w.page(), "screenLeft", v));
+    def.accessor("screenTop", |s, w| Ok(s.number(f64::from(w.page().screen_position().1))), |s, w, v| replace_window_attribute(s, w.page(), "screenTop", v));
     // The scroll methods return promises (Chrome's `Promise<ScrollResult>`): a bad argument
     // rejects.
     def.promise_method("scroll", 0, |s, w, a| window_scroll(s, w.page(), &a, "scroll", false));
@@ -502,6 +504,7 @@ where
         if let Some(hooks) = page.hooks() {
             hooks.stop_loading();
             crate::event_source::stop_document(&page);
+            crate::xhr::stop_document(&page);
             let doc = page.document();
             if page.ready_state(doc) != "complete" {
                 crate::lifecycle::set_ready_state(&page, doc, "complete");
@@ -737,6 +740,7 @@ impl JsClass for Navigator {
         // [SecureContext] (Device Memory API); removed from a non-secure window by `secure_context`.
         def.getter("deviceMemory", |s, _p| Ok(s.number(crate::network_information::device_memory())));
         def.getter("ml", |s, p| crate::webnn::ml(s, p));
+        def.getter("xr", |s, p| crate::webxr::xr(s, p));
         def.getter("userActivation", |s, p| crate::user_activation::user_activation(s, p));
         def.getter("webdriver", |s, _p| Ok(s.boolean(true)));
         def.getter("doNotTrack", |s, _p| Ok(s.null()));
@@ -749,6 +753,10 @@ impl JsClass for Navigator {
         def.getter("mimeTypes", |s, p| {
             let key = pyro_js::IdentityKey(p.id() | (1 << 57), 13);
             same_object(s, p, key, || s.wrap::<MimeTypeArray>((), Some(key)))
+        });
+        def.getter("scheduling", |s, p| {
+            let key = pyro_js::IdentityKey(p.id() | (1 << 57), 99);
+            same_object(s, p, key, || s.wrap::<Scheduling>((), Some(key)))
         });
         def.method("javaEnabled", 0, |s, _p, _a| Ok(s.boolean(false)));
         // A promise-returning operation: a foreign receiver rejects with the TypeError instead of throwing it.
@@ -1254,6 +1262,27 @@ pub fn external<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
 }
 
 /// `navigator.plugins`: always empty (no PDF viewer).
+pub struct Scheduling;
+impl JsClass for Scheduling {
+    const NAME: &'static str = "Scheduling";
+    type Parent = NoParent;
+    type Data = ();
+    fn define(def: &mut ClassDef<Self>) {
+        def.method("isInputPending", 0, |s, _d, a| {
+            let opt = a.get(0);
+            if !opt.is_nullish() {
+                let Some(obj) = opt.as_object() else {
+                    return Err(JsError::Type(
+                        "Failed to execute 'isInputPending' on 'Scheduling': parameter 1 is not of type 'IsInputPendingOptions'.".into(),
+                    ));
+                };
+                let _ = obj.get_atom("includeContinuous")?.to_bool();
+            }
+            Ok(s.boolean(false))
+        });
+    }
+}
+
 pub struct PluginArray;
 impl JsClass for PluginArray {
     const NAME: &'static str = "PluginArray";
@@ -1295,17 +1324,27 @@ impl JsClass for MimeTypeArray {
 struct BarProp;
 impl JsClass for BarProp {
     const NAME: &'static str = "BarProp";
-    type Data = std::rc::Weak<PageDom>;
+    type Data = std::cell::RefCell<std::rc::Weak<PageDom>>;
     type Parent = NoParent;
 
     fn define(def: &mut ClassDef<Self>) {
-        def.getter("visible", |s, page| Ok(s.boolean(page.upgrade().is_some_and(|p| p.bars_visible()))));
+        def.getter("visible", |s, page| {
+            Ok(s.boolean(page.borrow().upgrade().is_some_and(|p| p.bars_visible())))
+        });
     }
 }
 
 fn bar_prop<'s>(s: &Scope<'s>, page: &Rc<PageDom>, slot: u64) -> JsResult<Value<'s>> {
-    let key = pyro_js::IdentityKey(page.id() | (1 << 57), slot);
-    same_object(s, page, key, || s.wrap::<BarProp>(Rc::downgrade(page), Some(key)))
+    // HTML: BarProp objects are tied to the Window (same realm across initial about:blank reuse).
+    let key = pyro_js::IdentityKey(u64::from(s.realm().id().0) | (1 << 58), slot);
+    if let Some(existing) = s.lookup_identity(key) {
+        if let Some(cell) = s.unwrap::<BarProp>(existing.value()) {
+            *cell.borrow_mut() = Rc::downgrade(page);
+        }
+        return Ok(existing.value());
+    }
+    let obj = s.wrap::<BarProp>(std::cell::RefCell::new(Rc::downgrade(page)), Some(key))?;
+    Ok(obj.value())
 }
 
 pub(crate) fn register(engine: &pyro_js::Engine) {
@@ -1315,6 +1354,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<External>();
     engine.register::<MimeTypeArray>();
     engine.register::<crate::user_activation::UserActivation>();
+    engine.register::<Scheduling>();
     engine.register::<Screen>();
     engine.register::<VisualViewport>();
     engine.register::<ScreenOrientation>();

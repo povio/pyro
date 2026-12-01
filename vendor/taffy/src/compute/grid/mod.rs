@@ -812,8 +812,18 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             .max(padding_border_size.height),
     };
     // pyro: a table's height is a minimum (CSS 2.1 §17.5.3): rows taller than it (a `height`, or a
-    // height its flex or grid parent gave it) make the table taller.
+    // height its flex or grid parent gave it) make the table taller. Collapsed rows (`visibility:
+    // collapse`) shrink the table height by their pre-collapse size (CSS 2.1 §17.5.5).
     if table_rows {
+        let collapsed_row_height: f32 = rows
+            .iter()
+            .filter(|r| r.collapse_after_sizing)
+            .map(|r| r.collapsed_size)
+            .sum();
+        if collapsed_row_height > 0.0 {
+            container_border_box.height =
+                (container_border_box.height - collapsed_row_height).max(padding_border_size.height);
+        }
         container_border_box.height =
             container_border_box.height.max(initial_row_sum + content_box_inset.vertical_axis_sum());
     }
@@ -1040,6 +1050,19 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     }
     // pyro: as above, after rows sized again
     if table_rows {
+        if intrinsic_row_contribution_changed && !has_percentage_row {
+            let collapsed_row_height: f32 = rows
+                .iter()
+                .filter(|r| r.collapse_after_sizing)
+                .map(|r| r.collapsed_size)
+                .sum();
+            if collapsed_row_height > 0.0 {
+                container_border_box.height =
+                    (container_border_box.height - collapsed_row_height).max(padding_border_size.height);
+                container_content_box.height =
+                    f32_max(0.0, container_border_box.height - content_box_inset.vertical_axis_sum());
+            }
+        }
         let rows = rows.iter().map(|track| track.base_size).sum::<f32>() + content_box_inset.vertical_axis_sum();
         if container_border_box.height < rows {
             container_border_box.height = rows;

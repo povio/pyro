@@ -42,8 +42,10 @@ pub enum Prescanned {
     /// `type_` is the `type` attribute as written (a type the destination does not handle is not fetched).
     Preload { href: String, as_: Option<String>, type_: Option<String>, crossorigin: Option<String>, referrer_policy: Option<String> },
     /// An eager image: the source an `<img>` (its `src`, `srcset` or the
-    /// `<picture><source>` before it, at density 1) or a `<video poster>` requests.
+    /// `<picture><source>` before it, at density 1) requests.
     Image { src: String, referrer_policy: Option<String> },
+    /// A `<video poster>` image (Resource Timing initiator `"video"`).
+    VideoPoster { src: String },
     /// An SVG `<image href|xlink:href>`: requested as the element's own
     /// load-event fetch is (not as an `<img>`).
     SvgImage { href: String, crossorigin: Option<String> },
@@ -476,7 +478,7 @@ impl Prescan {
         } else if is("video") {
             // A poster image is requested at once, as an image (it has no `loading`).
             if let Some(poster) = attr(attrs, "poster").filter(|v| !v.trim().is_empty()) {
-                emit(Prescanned::Image { src: poster.to_owned(), referrer_policy: None });
+                emit(Prescanned::VideoPoster { src: poster.to_owned() });
             }
         } else if is("link") {
             self.link(attrs, emit);
@@ -1005,7 +1007,7 @@ mod tests {
                 img("/only.png"),
                 img("/c.png"),
                 img("/d.png"),
-                img("/poster.png"),
+                Prescanned::VideoPoster { src: "/poster.png".into() },
                 script("/x.js"),
                 script("/h.js"),
                 Prescanned::SvgImage { href: "/x.png".into(), crossorigin: Some(String::new()) },

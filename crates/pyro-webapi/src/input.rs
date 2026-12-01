@@ -1593,7 +1593,9 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
 /// its base URL) and its document's URL; `None` without any.
 fn hyperlink_pings(dom: &Dom, el: NodeId) -> Option<(Vec<pyro_net::Url>, Option<pyro_net::Url>)> {
     let e = dom.element(el).ok()?;
-    if !e.is_html() || !matches!(&*e.name.local, "a" | "area") {
+    let is_link = (e.is_html() && matches!(&*e.name.local, "a" | "area"))
+        || (e.name.ns == markup5ever::ns!(svg) && &*e.name.local == "a");
+    if !is_link {
         return None;
     }
     let urls: Vec<pyro_net::Url> = e

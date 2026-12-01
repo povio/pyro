@@ -151,12 +151,12 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: Mat
         _ => false,
     };
     if !valid {
-        return row::layout_row(ctx, children);
+        return row::layout_row_with_spacing(state, ctx, children);
     }
     let multiscripts = if kind == MathKind::Multiscripts {
         match parse_multiscripts(state, children) {
             Some(parsed) => Some(parsed),
-            None => return row::layout_row(ctx, children),
+            None => return row::layout_row_with_spacing(state, ctx, children),
         }
     } else {
         None
@@ -254,7 +254,14 @@ fn layout_multiscripts(params: &Parameters, children: &[ChildMetrics], structure
     placed.push((0, ChildPlacement { metrics: base, inline_offset: x, block_offset: ascent - base.ascent }));
     if let Some(at) = structure.prescripts_at {
         let marker = children[at];
-        placed.push((at, ChildPlacement { metrics: marker, inline_offset: x, block_offset: ascent - marker.ascent }));
+        placed.push((
+            at,
+            ChildPlacement {
+                metrics: marker,
+                inline_offset: x,
+                block_offset: ascent - marker.margin.top - marker.size.height / 2.0,
+            },
+        ));
     }
     // The postscripts after the base.
     let mut cursor = x + base.margin_box_width();

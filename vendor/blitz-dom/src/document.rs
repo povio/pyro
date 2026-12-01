@@ -796,6 +796,9 @@ pub struct BaseDocument {
     /// transition's old state, by transition root and participant name, for a group whose element is
     /// not in the new state (`view_transition::set_transition_old_styles`).
     pub(crate) transition_group_styles: Option<Box<style::FxHashMap<(NodeId, String), String>>>,
+    /// pyro: the `view-transition-class` list of the elements captured in a transition's old state,
+    /// by transition root and participant name, for an exit group whose element is not in the new state.
+    pub(crate) transition_group_classes: Option<Box<style::FxHashMap<(NodeId, String), Vec<style::Atom>>>>,
     pub transition_paint: Option<Box<crate::view_transition::PaintState>>,
     /// pyro: pre-rendered CSS Painting API (`paint()`) images, keyed by (node id, slot).
     pub paint_worklet_images: style::FxHashMap<(NodeId, PaintWorkletSlot), Arc<crate::node::RasterImageData>>,
@@ -1017,8 +1020,11 @@ impl BaseDocument {
         device.set_document_url(fragment_document.as_ref().unwrap_or(&base_url).inline_url_data().clone());
         // pyro: a quirks-mode document matches ID and class selectors ASCII case-insensitively
         // (HTML "case-sensitivity of selectors"; WPT css/selectors/invalidation
-        // `quirks-mode-stylesheet-dynamic-add-001`).
-        let stylist = Stylist::new(device, if nodes.quirks_mode { QuirksMode::Quirks } else { QuirksMode::NoQuirks });
+        // `quirks-mode-stylesheet-dynamic-add-001`). Sync the device's quirks_mode too so
+        // `StylesheetInvalidationSet::collect_invalidations_for` reads the right mode.
+        let quirks_mode = if nodes.quirks_mode { QuirksMode::Quirks } else { QuirksMode::NoQuirks };
+        device.media_data_mut().quirks_mode = quirks_mode;
+        let stylist = Stylist::new(device, quirks_mode);
         nodes.base_url = without_fragment(base_url.as_str()).to_owned();
         nodes.inline_url_data = Some(base_url.inline_url_data().clone());
 
@@ -1188,6 +1194,7 @@ impl BaseDocument {
             scroll_pseudo_owners: Default::default(),
             transition_trees: None,
             transition_group_styles: None,
+            transition_group_classes: None,
             transition_paint: None,
             paint_worklet_images: Default::default(),
             scroll_target_groups: Vec::new(),
@@ -4831,6 +4838,7 @@ impl BaseDocument {
         }
 
         let mut device = make_device(&self.viewport, self.layout_size, self.media_type.clone(), self.media_environment, self.font_ctx.clone());
+        device.media_data_mut().quirks_mode = self.sheet_quirks_mode();
         device.set_document_url(self.fragment_document.as_ref().unwrap_or(&self.url).inline_url_data().clone());
         device.set_page_color_scheme(self.page_color_scheme);
         device.set_viewport_unit_inset(self.viewport_unit_inset);

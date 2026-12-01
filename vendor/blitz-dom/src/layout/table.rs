@@ -2056,17 +2056,21 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
             }
         }
 
-        // When every column has a length width, a table wider than their sum
-        // widens them in proportion to their widths: a track flexing by its own
-        // width (`minmax(W, W fr)`) never goes below W and shares the free space
-        // in that proportion.
-        let lengths: Option<Vec<f32>> = column_sizes
+        // When there are no auto (`fr`) columns, excess table width is distributed
+        // to fixed-length columns in proportion to their widths (CSS Tables 3
+        // § "Distributing width to columns"; WPT `fixed-layout-excess-width-distribution-001`):
+        // a track flexing by its own width (`minmax(W, W fr)`) never goes below W and
+        // shares the free space in that proportion, while percentage columns keep their width.
+        let has_auto = column_sizes.iter().any(|c| c.max.into_raw().tag() == taffy::CompactLength::FR_TAG);
+        let has_positive_length = column_sizes
             .iter()
-            .map(|c| (c.max.into_raw().tag() == taffy::CompactLength::LENGTH_TAG).then(|| c.max.into_raw().value()))
-            .collect();
-        if let Some(lengths) = lengths.filter(|l| l.iter().any(|w| *w > 0.0)) {
-            for (column, width) in column_sizes.iter_mut().zip(lengths) {
-                *column = style_helpers::minmax(style_helpers::length(width), style_helpers::fr(width));
+            .any(|c| c.max.into_raw().tag() == taffy::CompactLength::LENGTH_TAG && c.max.into_raw().value() > 0.0);
+        if !has_auto && has_positive_length {
+            for column in column_sizes.iter_mut() {
+                if column.max.into_raw().tag() == taffy::CompactLength::LENGTH_TAG {
+                    let width = column.max.into_raw().value();
+                    *column = style_helpers::minmax(style_helpers::length(width), style_helpers::fr(width));
+                }
             }
         }
     } else {

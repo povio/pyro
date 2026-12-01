@@ -1677,7 +1677,9 @@ impl LayoutPassState<'_> {
                                 let mut output = output;
                                 let overflow = output.scrollable_overflow_rect;
                                 let mut rect = overflow.rect();
-                                rect.right = rect.right.max(pb.left + text_width + pb.right);
+                                let is_vertical = style.as_deref().is_some_and(|s| s.writing_mode.is_vertical());
+                                let (inline_start, inline_end) = if is_vertical { (pb.top, pb.bottom) } else { (pb.left, pb.right) };
+                                rect.right = rect.right.max(inline_start + text_width + inline_end);
                                 rect.bottom = rect.bottom.max(pb.top + text_height + pb.bottom);
                                 output.scrollable_overflow_rect =
                                     taffy::ScrollableOverflow::new(rect, overflow.is_reversed());
@@ -3952,6 +3954,13 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
         node.is_split_inline() || node.is_inline_with_only_block_children() || self.quirks_skips_for_percent_height(node)
     }
 
+    fn block_container_passes_stretch_height(&self, node_id: NodeId) -> bool {
+        // pyro: Quirks Mode §3.5 applies to percentage heights, not `stretch`
+        // (WPT css-flexbox `percentage-size-quirks-005`).
+        let node = self.node_from_id(node_id);
+        node.is_split_inline() || node.is_inline_with_only_block_children()
+    }
+
     fn block_container_restricts_percent_scrollers(&self, node_id: NodeId) -> bool {
         // pyro: a table cell's in a table of non-`auto` height (`LayoutPassState::restricted_cell`;
         // WPT css-tables `percentage-sizing-of-table-cell-007` against `-children-005`).
@@ -4474,16 +4483,23 @@ impl BaseDocument {
         }
         let Some(style) = node.primary_styles() else { return false };
         let box_style = style.get_box();
-        // A table cell's children keep their own basis (WPT css-tables
-        // `percentages-grandchildren-quirks-mode-001`).
-        let parent_is_cell = node
+        // A table cell's, flex item's, or grid item's children keep their own basis
+        // (WPT css-tables `percentages-grandchildren-quirks-mode-001`,
+        // css-flexbox `percentage-size-quirks-004`).
+        let parent_stops_quirk = node
             .layout_parent
             .get()
             .and_then(|parent| self.nodes[parent].primary_styles())
-            .is_some_and(|parent| parent.get_box().display.inside() == DisplayInside::TableCell);
+            .is_some_and(|parent| {
+                matches!(
+                    parent.get_box().display.inside(),
+                    DisplayInside::TableCell | DisplayInside::Flex | DisplayInside::Grid
+                )
+            });
         matches!(box_style.display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot)
+            && style.get_position().height.is_auto()
             && !box_style.position.is_absolutely_positioned()
-            && !parent_is_cell
+            && !parent_stops_quirk
     }
 }
 

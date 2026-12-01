@@ -1173,19 +1173,56 @@ impl IfPredicate<'_> {
         source: &custom_properties::VariableValue,
         cx: &mut substitution::SubstitutionReplacementContext,
         attr_tainted: &mut bool,
+        cyclic: &mut bool,
     ) -> KleeneValue {
         match self {
             Self::Style(feature) => {
                 if let Some(frame) = cx.function_frame.clone() {
                     return match feature {
                         StyleFeature::Plain(p) => {
-                            if frame.guarded(&p.name) { return KleeneValue::False; }
+                            if frame.guarded(&p.name) {
+                                *cyclic = true;
+                                return KleeneValue::False;
+                            }
                             let current = frame.query_value(&p.name, cx);
                             *attr_tainted |= current.as_ref().is_some_and(|(_, taint)| *taint);
                             let current = current.as_ref().map(|(v, _)| v.css.as_str());
                             match &p.value {
-                                StyleFeatureValue::Value(None) => current != frame.initial(&p.name).as_ref().map(|(v, _)| v.css.as_str()),
-                                StyleFeatureValue::Value(Some(v)) => current == Some(v.css.as_str()),
+                                StyleFeatureValue::Value(None) => {
+                                    // Boolean style(--x): true iff `--x` is not its initial value.
+                                    // For a local or parameter in the call stack, the guaranteed-invalid
+                                    // value (`None`) is initial; otherwise fall back to `@property`'s initial.
+                                    match frame.effective_syntax(&p.name) {
+                                        Some(_) => current.is_some(),
+                                        None => {
+                                            let reg = cx.stylist.get_custom_property_registration(&p.name);
+                                            let initial = reg.initial_value.as_ref().map(|v| v.css.as_str());
+                                            current != initial
+                                        },
+                                    }
+                                },
+                                StyleFeatureValue::Value(Some(v)) => {
+                                    let syntax = match frame.effective_syntax(&p.name) {
+                                        Some(s) => s,
+                                        None => {
+                                            let reg = cx.stylist.get_custom_property_registration(&p.name);
+                                            if reg.is_universal() { None } else { reg.syntax.as_ref() }
+                                        },
+                                    };
+                                    if let Some(syntax) = syntax.filter(|s| !s.is_universal()) {
+                                        let parser_cx = cx.parser_context(&v.url_data);
+                                        let computed_expected = crate::properties_and_values::value::SpecifiedValue::parse_with_context(
+                                            &parser_cx,
+                                            &mut Parser::new(&v.css),
+                                            syntax,
+                                        )
+                                        .ok()
+                                        .map(|sv| sv.to_computed_value(cx.computed_context).to_css_string());
+                                        current == computed_expected.as_deref()
+                                    } else {
+                                        current == Some(v.css.as_str())
+                                    }
+                                },
                                 StyleFeatureValue::Typed(v) => current == Some(v.as_ref().to_computed_value(cx.computed_context).to_css_string().as_str()),
                                 StyleFeatureValue::Keyword(CSSWideKeyword::Initial) => current == frame.initial(&p.name).as_ref().map(|(v, _)| v.css.as_str()),
                                 StyleFeatureValue::Keyword(CSSWideKeyword::Inherit | CSSWideKeyword::Unset) => {
@@ -1208,7 +1245,10 @@ impl IfPredicate<'_> {
                                     values.insert_var(reg, &name, value);
                                 } else { values.remove_var(reg, &name); }
                             });
-                            if guarded { KleeneValue::False } else {
+                            if guarded {
+                                *cyclic = true;
+                                KleeneValue::False
+                            } else {
                                 r.evaluate_with_properties(cx.computed_context, cx.attribute_tracker, &values.custom_properties, attr_tainted)
                             }
                         },

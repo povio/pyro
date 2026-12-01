@@ -413,10 +413,25 @@ impl PopupData {
     /// document shares with its creator), as postMessage's "/" compares them.
     fn same_origin(&self) -> bool {
         if let Some(page) = self.popup.page() {
-            // Same origin AND the same Document-Isolation-Policy: documents of one origin with different
-            // isolation are different agent clusters and never reach into each other (as the popup's own
-            // `window.opener` side decides it, `frames_same_origin`).
-            return page.origin_key() == self.page.origin_key() && page.document_isolation() == self.page.document_isolation();
+            // Same origin-domain AND the same Document-Isolation-Policy: documents of one origin
+            // with different isolation are different agent clusters and never reach into each other
+            // (matching `frames_same_origin_domain`).
+            if page.document_isolation() != self.page.document_isolation() {
+                return false;
+            }
+            let da = self.page.document_domain();
+            let db = page.document_domain();
+            return match (da, db) {
+                (Some(da), Some(db)) => {
+                    let sa = self.page.origin_key();
+                    let sb = page.origin_key();
+                    let sa = sa.split_once("://").map(|(s, _)| s);
+                    let sb = sb.split_once("://").map(|(s, _)| s);
+                    sa.is_some() && sa == sb && da == db
+                }
+                (None, None) => page.origin_key() == self.page.origin_key(),
+                _ => false,
+            };
         }
         // No document of its own (yet): only a tuple origin can be compared.
         let url = self.popup.url.borrow();

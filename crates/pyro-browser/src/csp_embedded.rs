@@ -1283,6 +1283,7 @@ mod tests {
             partial: None,
             nosniff: false,
             opaque: false,
+            cors_same_origin: false,
         }
     }
 

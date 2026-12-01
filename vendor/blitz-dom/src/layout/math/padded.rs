@@ -48,7 +48,7 @@ fn attribute(state: &LayoutPassState<'_>, node_id: NodeId, name: &str) -> Option
 
 /// Layout of a box `construct` built (see the module's documentation).
 pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, _kind: MathKind, ctx: &MathContext, children: &[ChildMetrics]) -> MathLayout {
-    let inner = row::layout_row(ctx, children);
+    let inner = row::layout_row_with_spacing(state, ctx, children);
     let get = |name: &str, signed: bool| length(attribute(state, node_id, name).as_deref(), ctx, signed);
     let width = get("width", false).unwrap_or(inner.content_width).max(0.0);
     let height = get("height", false).map_or(inner.ascent, |value| value.max(0.0));

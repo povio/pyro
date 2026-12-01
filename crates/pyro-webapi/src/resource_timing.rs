@@ -55,6 +55,8 @@ pub enum Initiator {
     Video,
     Audio,
     Track,
+    Ping,
+    Body,
     EarlyHints,
     Other,
 }
@@ -78,6 +80,8 @@ impl Initiator {
             Initiator::Video => "video",
             Initiator::Audio => "audio",
             Initiator::Track => "track",
+            Initiator::Ping => "ping",
+            Initiator::Body => "body",
             Initiator::EarlyHints => "early-hints",
             Initiator::Other => "other",
         }
@@ -661,6 +665,24 @@ fn timed_sink_with(
     Box::new(move |event| {
         match &event {
             ResponseEvent::Response(head) => {
+                // Resource Timing: iframes that trigger a download (Content-Disposition: attachment
+                // or unhandled application/octet-stream) must not report an entry
+                // (WPT resource-timing/iframe-with-download.html).
+                if matches!(initiator, Initiator::Iframe | Initiator::Frame) {
+                    let is_attachment = head
+                        .headers
+                        .get(pyro_net::http::header::CONTENT_DISPOSITION)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("attachment"));
+                    let is_octet = head
+                        .headers
+                        .get(pyro_net::http::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/octet-stream"));
+                    if is_attachment || is_octet {
+                        report = None;
+                    }
+                }
                 if let Some(report) = report.as_mut() {
                     let mut response = ReportedResponse::of(head);
                     if navigation_origin.as_ref().is_some_and(|origin| {

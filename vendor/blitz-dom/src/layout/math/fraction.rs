@@ -98,6 +98,9 @@ pub(crate) fn parse_line_thickness(value: &str, default: f32, font_size: f32, x_
     let mut split = if matches!(bytes.first(), Some(b'+' | b'-')) { 1 } else { 0 };
     split = digits_from(split);
     if bytes.get(split) == Some(&b'.') {
+        if !bytes.get(split + 1).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
         split = digits_from(split + 1);
     }
     if matches!(bytes.get(split), Some(b'e' | b'E')) {

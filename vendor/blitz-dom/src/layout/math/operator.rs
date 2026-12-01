@@ -299,7 +299,10 @@ fn compute(state: &LayoutPassState<'_>, natural: &ChildMetrics) -> Option<Stretc
     let x_height = font.x_height.unwrap_or(font_size * 0.5);
     let axis = font.constant(MathConstant::AxisHeight).unwrap_or(x_height / 2.0);
     let (extra_top, extra_bottom) = vertical_extras(state, id);
-    let unstretched = (natural.ascent - natural.margin.top - extra_top + natural.descent - natural.margin.bottom - extra_bottom).max(0.0);
+    let unstretched = extents(base)
+        .map(|(_, a, d)| a + d)
+        .filter(|&h| h > 0.0)
+        .unwrap_or_else(|| (natural.ascent - natural.margin.top - extra_top + natural.descent - natural.margin.bottom - extra_bottom).max(0.0));
     let display_min = if large { font.constant(MathConstant::DisplayOperatorMinHeight).unwrap_or(0.0) } else { 0.0 };
 
     // What to draw: (a variant's glyph) or (an assembly's parts), and its length along the axis.
@@ -422,8 +425,14 @@ pub(crate) fn stretch_children(state: &mut LayoutPassState<'_>, metrics: &mut [C
             metrics[index] = state.measure_math_child(id, Size::NONE);
         }
     }
-    let ascent = metrics.iter().fold(0.0f32, |ascent, child| ascent.max(child.ascent));
-    let descent = metrics.iter().fold(0.0f32, |descent, child| descent.max(child.descent));
+    let mut ascent = 0.0f32;
+    let mut descent = 0.0f32;
+    for (index, child) in metrics.iter().enumerate() {
+        if !stretchy.iter().any(|&(i, _)| i == index) {
+            ascent = ascent.max(child.ascent);
+            descent = descent.max(child.descent);
+        }
+    }
     for &(index, core) in &stretchy {
         let id = metrics[index].id;
         if core != id {

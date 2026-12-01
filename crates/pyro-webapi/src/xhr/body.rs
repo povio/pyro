@@ -35,16 +35,33 @@ impl Xhr {
             return Ok(s.string(""));
         }
         let Some(wire) = self.wire.borrow().clone() else { return Ok(s.string("")) };
+        let wire = wire.lock().unwrap();
+        let visible = self.visible_chunks.get();
         let mut cache = self.text.borrow_mut();
         let text = cache.get_or_insert_with(|| {
-            let (_, encoding) = self.response_mime();
-            let encoding = encoding.unwrap_or(encoding_rs::UTF_8);
+            let (mime, encoding) = self.response_mime();
+            let encoding = encoding
+                .or_else(|| {
+                    if self.response_type.borrow().is_empty()
+                        && pyro_dom::parse::is_xml_mime(&format!("{}/{}", mime.type_, mime.subtype))
+                    {
+                        let mut prefix = Vec::new();
+                        for chunk in &wire.chunks[..visible] {
+                            prefix.extend_from_slice(chunk);
+                            if prefix.len() >= 1024 {
+                                break;
+                            }
+                        }
+                        pyro_dom::xml::declared_encoding(&prefix)
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or(encoding_rs::UTF_8);
             Text { decoder: encoding.new_decoder(), chunks: 0, done: false, value: String::new() }
         });
-        let wire = wire.lock().unwrap();
         // Only decode the owner task's snapshot. I/O may append more bytes
         // or record a failure while JS is running, but cannot change this view.
-        let visible = self.visible_chunks.get();
         for chunk in &wire.chunks[text.chunks..visible] {
             text.value
                 .reserve(text.decoder.max_utf8_buffer_length(chunk.len()).unwrap_or(chunk.len().saturating_mul(3)));

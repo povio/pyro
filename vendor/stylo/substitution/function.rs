@@ -13,6 +13,7 @@ use crate::derives::*;
 use crate::properties::{CSSWideKeyword, PropertyIdRef};
 use crate::properties_and_values::{syntax::Descriptor, value::SpecifiedValue};
 use crate::stylesheets::FunctionRule;
+use crate::stylesheets::function_rule::FunctionStatement;
 use crate::values::computed::ToComputedValue;
 use cssparser::{Delimiter, Parser};
 use servo_arc::Arc;
@@ -40,6 +41,7 @@ enum Binding {
 
 pub(crate) struct Frame {
     pub(crate) rule: Arc<FunctionRule>,
+    result: Arc<VariableValue>,
     scope_skip: usize,
     parent: Option<Rc<Frame>>,
     seed: u64,
@@ -112,8 +114,7 @@ impl Frame {
         let previous = std::mem::replace(&mut cx.function_frame, self.parent.clone());
         let previous_units = std::mem::take(&mut cx.function_units);
         let value = super::var::VarFunction::resolve_custom_property(name, cx).map(|v| {
-            let source = self.rule.result.as_deref().expect("only invoked functions have results");
-            let (mut value, taint) = owned(v, source);
+            let (mut value, taint) = owned(v, &self.result);
             value.references.flags |= cx.function_units;
             (value, taint)
         });
@@ -130,9 +131,27 @@ impl Frame {
         self.locals.borrow().iter().any(|(n, val)| n == name && matches!(val, Binding::Resolving))
     }
 
+    /// Walks this frame and its parent frames to find the effective type syntax for `name`:
+    /// - `Some(Some(syntax))`: a parameter in the call stack declares `name` with `syntax`.
+    /// - `Some(None)`: an untyped local in the call stack shadows `name`.
+    /// - `None`: no frame in the call stack declares `name` (fall back to document `@property`).
+    pub(crate) fn effective_syntax(&self, name: &Name) -> Option<Option<&crate::properties_and_values::syntax::Descriptor>> {
+        let mut cur = Some(self);
+        while let Some(f) = cur {
+            if let Some(i) = f.parameter(name) {
+                return Some(Some(&f.rule.parameters[i].syntax));
+            }
+            if f.locals.borrow().iter().any(|(n, _)| n == name) {
+                return Some(None);
+            }
+            cur = f.parent.as_deref();
+        }
+        None
+    }
+
     pub(crate) fn query_value(&self, name: &Name, cx: &mut SubstitutionReplacementContext) -> Option<Value> {
         let v = super::var::VarFunction::resolve_custom_property(name, cx)?;
-        Some(owned(v, self.rule.result.as_ref()?))
+        Some(owned(v, &self.result))
     }
 
     fn local(self: &Rc<Self>, index: usize, name: &Name, cx: &mut SubstitutionReplacementContext) -> Option<Value> {
@@ -209,6 +228,41 @@ fn unvalued_named_argument(text: &str) -> bool {
     name.starts_with("--") && !name.contains(|c: char| c.is_whitespace() || c == ':')
 }
 
+fn collect_statements(
+    statements: &[FunctionStatement],
+    cx: &SubstitutionReplacementContext,
+    locals: &mut Vec<(Name, Arc<VariableValue>)>,
+    result: &mut Option<Arc<VariableValue>>,
+) {
+    for stmt in statements {
+        match stmt {
+            FunctionStatement::Local(name, val) => {
+                if let Some(existing) = locals.iter_mut().find(|(n, _)| n == name) {
+                    existing.1 = val.clone();
+                } else {
+                    locals.push((name.clone(), val.clone()));
+                }
+            }
+            FunctionStatement::Result(val) => *result = Some(val.clone()),
+            FunctionStatement::Supports(ok, nested) => {
+                if *ok {
+                    collect_statements(nested, cx, locals, result);
+                }
+            }
+            FunctionStatement::Media(media, nested) => {
+                if cx.computed_context.matches_function_media(cx.stylist, media) {
+                    collect_statements(nested, cx, locals, result);
+                }
+            }
+            FunctionStatement::Container(conditions, nested) => {
+                if conditions.iter().any(|c| cx.computed_context.matches_function_container(cx.stylist, c)) {
+                    collect_statements(nested, cx, locals, result);
+                }
+            }
+        }
+    }
+}
+
 impl FunctionCall {
     pub(super) fn parse(
         name: Atom,
@@ -247,7 +301,10 @@ impl FunctionCall {
         let parent = cx.function_frame.clone();
         let skip = parent.as_ref().map_or(0, |p| p.scope_skip);
         let (rule, scope_skip) = cx.computed_context.lookup_function(cx.stylist, &self.name, skip).ok_or(())?;
-        let result = rule.result.clone().ok_or(())?;
+        let mut resolved_locals = Vec::new();
+        let mut resolved_result = None;
+        collect_statements(&rule.statements, cx, &mut resolved_locals, &mut resolved_result);
+        let result = resolved_result.ok_or(())?;
         if self.arguments.len() > rule.parameters.len() { return Err(()); }
         let mut ancestors = parent.clone();
         let mut depth = 0;
@@ -273,6 +330,7 @@ impl FunctionCall {
             resolving: Default::default(),
             seed: hasher.finish(),
             rule,
+            result: result.clone(),
             scope_skip,
             parent,
         });
@@ -303,7 +361,7 @@ impl FunctionCall {
         frame
             .locals
             .borrow_mut()
-            .extend(frame.rule.locals.iter().map(|(n, v)| (n.clone(), Binding::Pending(v.clone()))));
+            .extend(resolved_locals.into_iter().map(|(n, v)| (n, Binding::Pending(v))));
         let v = frame.substitute(&result, cx).ok_or(())?;
         let (v, tainted) = frame.typed(None, v, Some(&frame.rule.returns), cx).ok_or(())?;
         cx.function_units |= v.references.flags & ReferenceFlags::NON_CUSTOM;

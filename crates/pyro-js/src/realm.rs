@@ -136,7 +136,13 @@ pub trait ModuleFetcher {
     /// graph is fetched with `credentials` ("omit", "same-origin" or "include"), outside the
     /// document's module map, and recorded in the worklet's module map `modules` as fetched by graph
     /// `graph`. `None`: this fetcher cannot make one.
-    fn for_worklet_graph(&self, _credentials: &str, _modules: WorkletModuleMap, _graph: u64) -> Option<Rc<dyn ModuleFetcher>> {
+    fn for_worklet_graph(
+        &self,
+        _credentials: &str,
+        _referrer_policy: Option<&str>,
+        _modules: WorkletModuleMap,
+        _graph: u64,
+    ) -> Option<Rc<dyn ModuleFetcher>> {
         None
     }
 }

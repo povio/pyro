@@ -2646,6 +2646,8 @@ struct PageModuleFetcher {
     /// For a worklet's module graph (`ModuleFetcher::for_worklet_graph`): the graph's credentials
     /// mode, with which every module is fetched, outside the document's module map (`preloads`).
     worklet_credentials: Option<pyro_net::Credentials>,
+    /// Referrer-Policy response header of the worklet's entry module script, if any.
+    worklet_referrer_policy: Option<pyro_net::ReferrerPolicy>,
     /// That worklet's module map, where each module this fetcher loads is recorded.
     worklet_modules: Option<(pyro_js::WorkletModuleMap, u64)>,
     /// Fetches in flight of JSON, CSS and text modules by URL and type, with
@@ -2747,17 +2749,25 @@ impl ModuleFetcher for PageModuleFetcher {
         self.fetches.in_flight.get() > 0
     }
 
-    fn for_worklet_graph(&self, credentials: &str, modules: pyro_js::WorkletModuleMap, graph: u64) -> Option<Rc<dyn ModuleFetcher>> {
+    fn for_worklet_graph(
+        &self,
+        credentials: &str,
+        referrer_policy: Option<&str>,
+        modules: pyro_js::WorkletModuleMap,
+        graph: u64,
+    ) -> Option<Rc<dyn ModuleFetcher>> {
         let credentials = match credentials {
             "omit" => pyro_net::Credentials::Omit,
             "include" => pyro_net::Credentials::Include,
             _ => pyro_net::Credentials::SameOrigin,
         };
+        let worklet_referrer_policy = referrer_policy.and_then(|v| pyro_net::ReferrerPolicy::from_header([v]));
         Some(Rc::new(PageModuleFetcher {
             page: self.page,
             sched: self.sched.clone(),
             fetches: Rc::default(),
             worklet_credentials: Some(credentials),
+            worklet_referrer_policy,
             worklet_modules: Some((modules, graph)),
             typed_in_flight: Rc::default(),
         }))
@@ -2805,6 +2815,7 @@ impl ModuleFetcher for PageModuleFetcher {
         let realm = realm.downgrade();
         let page = self.page;
         let worklet_credentials = self.worklet_credentials;
+        let worklet_referrer_policy = self.worklet_referrer_policy;
         // Recorded in the worklet's module map as being fetched from now on.
         let worklet_entry = self.worklet_modules.clone().map(|(modules, graph)| WorkletEntry::new(modules, &url, graph));
         module_trace!("requested {url} (referrer {referrer_key:?})");
@@ -2906,8 +2917,14 @@ impl ModuleFetcher for PageModuleFetcher {
                 ..ScriptFetch::default()
             };
             if let Some(credentials) = worklet_credentials {
-                // A worklet graph's module: its own credentials mode and module map.
-                let opts = ScriptFetch { module: Some(ty), credentials: Some(credentials), ..ScriptFetch::default() };
+                // A worklet graph's module: its own credentials mode, referrer, referrer policy, and module map.
+                let opts = ScriptFetch {
+                    module: Some(ty),
+                    credentials: Some(credentials),
+                    referrer: opts.referrer,
+                    referrer_policy: opts.referrer_policy.or(worklet_referrer_policy),
+                    ..ScriptFetch::default()
+                };
                 b.fetch_script(page, url, ResourceKind::ModuleScript, opts, complete);
             } else if ty != ModuleType::JavaScript || opts.credentials.is_some() {
                 let opts = ScriptFetch { module: Some(ty), ..opts };
@@ -3179,6 +3196,9 @@ fn node_base_str(dom: &pyro_dom::Dom, node: NodeId) -> Option<&str> {
 pub(crate) struct ScriptFetch {
     parser_priority: bool,
     pub integrity: Option<String>,
+    /// Whether the element explicitly specified an `integrity` attribute (even empty `""`),
+    /// which prevents import map `"integrity"` from overriding it.
+    pub has_integrity_attr: bool,
     pub crossorigin: Option<String>,
     /// The module type of a [`ResourceKind::ModuleScript`] fetch, whose
     /// response MIME type must match it (`None`: JavaScript).
@@ -3220,6 +3240,7 @@ impl ScriptFetch {
                 .integrity
                 .clone()
                 .filter(|v| !pyro_webapi::sri::is_empty(v) || !pyro_webapi::signature_sri::parse_keys(v).is_empty()),
+            has_integrity_attr: info.integrity.is_some(),
             crossorigin: info.crossorigin.clone(),
             module: None,
             referrer_policy: pyro_net::ReferrerPolicy::from_attribute(info.referrerpolicy.as_deref()),
@@ -3484,14 +3505,19 @@ impl Browser {
             // its URLs are not the parent's to read.
             initiator: (page.child.is_some() && opts.reason == crate::NavigationReason::InitialFrameNavigation).then(|| {
                 // The initiator type is the container's element name: "frame" for a <frame>.
+                // `<object>` and `<embed>` already reported their initial fetch in `images.rs`
+                // before promoting to a child navigable (WPT resource_subframe_self_navigation).
                 let frame = self.doc(page).and_then(|d| d.main_frame.owner).zip(self.page(page.page).map(|p| p.frames.clone()));
                 match frame {
-                    Some((owner, host)) if host.dom.borrow().element(owner).is_ok_and(|e| &*e.name.local == "frame") => {
-                        pyro_webapi::resource_timing::Initiator::Frame
+                    Some((owner, host)) if host.dom.borrow().element(owner).is_ok_and(|e| matches!(&*e.name.local, "object" | "embed")) => {
+                        None
                     }
-                    _ => pyro_webapi::resource_timing::Initiator::Iframe,
+                    Some((owner, host)) if host.dom.borrow().element(owner).is_ok_and(|e| &*e.name.local == "frame") => {
+                        Some(pyro_webapi::resource_timing::Initiator::Frame)
+                    }
+                    _ => Some(pyro_webapi::resource_timing::Initiator::Iframe),
                 }
-            }),
+            }).flatten(),
             module: None,
             part: None,
             accept_signature: None,
@@ -4691,7 +4717,7 @@ impl Browser {
         // head, body). A document made from a body at that URL (a `javascript:` URL's string
         // result replacing an about:blank document keeps its URL) must start empty: the parser
         // cannot add its html element to a document that has one, and the string's markup is lost.
-        if resource.url == "about:blank" {
+        if crate::matches_about_blank(&resource.url) {
             let mut dom = dom.borrow_mut();
             let children: Vec<NodeId> = dom.children(doc).map(|c| c.collect()).unwrap_or_default();
             for child in children {
@@ -5126,9 +5152,10 @@ impl Browser {
         if src_url.is_none() && !self.inline_script_allowed(page, &info, nonce.as_deref()) {
             return;
         }
-        if src_url.is_some() {
-            // A parser-blocking script is implicitly render-blocking.
-            self.block_rendering_on_script(page, node, ty == ScriptType::Classic && !info.async_ && !info.defer);
+        if src_url.is_some() || ty == ScriptType::Module {
+            // A parser-blocking script is implicitly render-blocking; inline module scripts with
+            // `blocking="render"` are explicitly render-blocking until their module graph executes.
+            self.block_rendering_on_script(page, node, src_url.is_some() && ty == ScriptType::Classic && !info.async_ && !info.defer);
         }
         match (ty, src_url) {
             (ScriptType::Classic, None) => {
@@ -5343,6 +5370,7 @@ impl Browser {
         let loader_id = self.doc(page).map(|p| p.main_frame.loader_id.0.clone());
         let ScriptFetch {
             integrity,
+            has_integrity_attr,
             crossorigin,
             module,
             referrer_policy,
@@ -5356,6 +5384,11 @@ impl Browser {
             csp_checked,
             integrity_policy_checked,
         } = opts;
+        let integrity = integrity.or_else(|| {
+            (kind == ResourceKind::ModuleScript && !has_integrity_attr)
+                .then(|| self.doc(page).and_then(|p| p.preloads.import_map_integrity(&url)))
+                .flatten()
+        });
         let referrer = referrer.or_else(|| self.doc(page).map(|p| p.main_frame.url.clone()));
         // A module response's `Referrer-Policy` is its imports' (by its request URL).
         let module_key = (kind == ResourceKind::ModuleScript).then(|| url.clone());
@@ -5936,6 +5969,7 @@ impl Browser {
                 }
             }
             (ScriptType::Module, None) => {
+                self.block_rendering_on_script(page, node, false);
                 let script_base = node_base_url(&element.dom.borrow(), node).unwrap_or(base);
                 let url = self.dynamic_inline_module_identity(page, &script_base);
                 self.execute_module(page, &at_start_line(&info.inline_text, info.start_line), &url, false, Some(element), false);
@@ -6408,7 +6442,11 @@ impl Browser {
     fn add_import_map(&mut self, page: FrameKey, info: &pyro_dom::script::ScriptInfo, base: &str) {
         let Some(realm) = self.main_realm(page) else { return };
         let Ok(scope) = realm.scope() else { return };
-        register_import_map(&scope, info, base);
+        if register_import_map(&scope, info, base) {
+            if let Some(mut doc) = self.doc_mut(page) {
+                doc.preloads.merge_import_map_integrity(&info.inline_text, base);
+            }
+        }
     }
 
     /// Runs a script the network parser reached with the parser lent to the
@@ -6987,12 +7025,21 @@ fn graph_loaded(
 
 /// Registers the import map of the script `info` in `scope`'s realm (HTML "register an import
 /// map"); its problems go to the console or `error` reporting.
-fn register_import_map(scope: &pyro_js::Scope<'_>, info: &pyro_dom::script::ScriptInfo, base: &str) {
+fn register_import_map(scope: &pyro_js::Scope<'_>, info: &pyro_dom::script::ScriptInfo, base: &str) -> bool {
     // (An import map with a `src` never gets here: `external_import_map_error` fires its `error`.)
     match scope.add_import_map(&info.inline_text, base) {
-        Ok(warnings) => warnings.iter().for_each(|w| scope.console_warn(&format!("Import map: {w}"))),
-        Err(JsError::Unsupported(what)) => scope.console_warn(&format!("Ignored <script type=\"importmap\">: {what}")),
-        Err(e) => scope.report_exception(&e),
+        Ok(warnings) => {
+            warnings.iter().for_each(|w| scope.console_warn(&format!("Import map: {w}")));
+            true
+        }
+        Err(JsError::Unsupported(what)) => {
+            scope.console_warn(&format!("Ignored <script type=\"importmap\">: {what}"));
+            false
+        }
+        Err(e) => {
+            scope.report_exception(&e);
+            false
+        }
     }
 }
 
@@ -7004,7 +7051,12 @@ fn register_import_map(scope: &pyro_js::Scope<'_>, info: &pyro_dom::script::Scri
 /// prepare saw stashed in the DOM) and their `ResourceKind::Script` resource
 /// event has `Browser::script_event` start them, so a script removed, moved
 /// or stripped of its `src` by the inserting script still runs as prepared.
-pub(crate) fn prepare_inserted_script(frame: &crate::Frame, node: NodeId, sched: &pyro_runtime::Scheduler<Browser>) {
+pub(crate) fn prepare_inserted_script(
+    frame: &crate::Frame,
+    frame_key: FrameKey,
+    node: NodeId,
+    sched: &pyro_runtime::Scheduler<Browser>,
+) {
     if frame.sandbox.scripts_disabled {
         return;
     }
@@ -7084,7 +7136,15 @@ pub(crate) fn prepare_inserted_script(frame: &crate::Frame, node: NodeId, sched:
                 return;
             }
             if let Ok(scope) = realm.scope() {
-                register_import_map(&scope, &info, &base);
+                if register_import_map(&scope, &info, &base) {
+                    let key = frame_key;
+                    let text = info.inline_text.clone();
+                    sched.post(TaskSource::Networking, move |b| {
+                        if let Some(mut doc) = b.doc_mut(key) {
+                            doc.preloads.merge_import_map_integrity(&text, &base);
+                        }
+                    });
+                }
             }
             return;
         }
@@ -7170,6 +7230,7 @@ pub(crate) fn install_module_fetcher(sched: pyro_runtime::Scheduler<Browser>, pa
         sched,
         fetches: Rc::default(),
         worklet_credentials: None,
+        worklet_referrer_policy: None,
         worklet_modules: None,
         typed_in_flight: Rc::default(),
     })));

@@ -170,11 +170,18 @@ fn set_selection_points(page: &Rc<PageDom>, anchor: Point, focus: Point, retaine
         None
     };
     let Ok(range) = crate::range::RangeOwner::new(page, start, end) else { return };
-    let origin =
+    let in_editing_host = {
+        let dom = page.dom.borrow();
+        editing_host(&dom, anchor.0).is_some() && editing_host(&dom, focus.0).is_some()
+    };
+    let origin = if in_editing_host {
+        None
+    } else {
         match (crate::collections::NodeHold::new(page, anchor.0), crate::collections::NodeHold::new(page, focus.0)) {
             (Ok(a), Ok(f)) => Some((a, f)),
             _ => None,
-        };
+        }
+    };
     let old = page.selection.replace(Some(DocSelection { range, backward, retained_backward, wrappers: Vec::new(), origin, composed, cross_tree }));
     drop(old);
     sync_selection_hint(page);

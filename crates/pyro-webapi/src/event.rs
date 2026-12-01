@@ -167,6 +167,7 @@ pub struct EventFields {
     pub delta_y: f64,
     pub delta_z: f64,
     pub delta_mode: u32,
+    pub momentum: bool,
     pub length_computable: bool,
     pub loaded: f64,
     pub total: f64,
@@ -898,6 +899,7 @@ fn fill_wheel<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) 
     f.delta_y = get_num(init, "deltaY", 0.0)?;
     f.delta_z = get_num(init, "deltaZ", 0.0)?;
     f.delta_mode = get_num(init, "deltaMode", 0.0)? as u32;
+    f.momentum = get_bool(init, "momentum")?;
     Ok(())
 }
 
@@ -1012,17 +1014,39 @@ fn fill_message<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>
         f.message_data = Some(Persistent::new(s, o.get_atom("data")?));
         let ports = o.get_atom("ports")?;
         if let Some(list) = ports.as_object() {
-            // sequence<MessagePort>: copied into a new array.
+            // sequence<MessagePort>: iterate via @@iterator (WebIDL sequence conversion).
+            let sym_iter = s
+                .global()
+                .get_atom("Symbol")?
+                .as_object()
+                .ok_or_else(|| JsError::Type("Failed to construct 'MessageEvent': The provided value cannot be converted to a sequence.".into()))?
+                .get_atom("iterator")?;
+            let iter_fn = list.get_key(sym_iter)?.as_object().ok_or_else(|| {
+                JsError::Type("Failed to construct 'MessageEvent': The provided value cannot be converted to a sequence.".into())
+            })?;
+            let iter = iter_fn.call(Some(list), &[])?.as_object().ok_or_else(|| {
+                JsError::Type("Failed to construct 'MessageEvent': The provided value cannot be converted to a sequence.".into())
+            })?;
+            let next_fn = iter.get_atom("next")?.as_object().ok_or_else(|| {
+                JsError::Type("Failed to construct 'MessageEvent': The provided value cannot be converted to a sequence.".into())
+            })?;
             let copy = s.array(&[])?;
-            let count = list.get_atom("length")?.to_number()? as u32;
-            for i in 0..count {
-                let port = list.get_index(i)?;
+            let mut idx = 0u32;
+            loop {
+                let step = next_fn.call(Some(iter), &[])?.as_object().ok_or_else(|| {
+                    JsError::Type("Iterator result is not an object".into())
+                })?;
+                if step.get_atom("done")?.to_bool() {
+                    break;
+                }
+                let port = step.get_atom("value")?;
                 if s.unwrap::<crate::message_channel::MessagePort>(port).is_none() {
                     return Err(JsError::Type(
                         "Failed to construct 'MessageEvent': Failed to read the 'ports' property from 'MessageEventInit': Failed to convert value to 'MessagePort'.".into(),
                     ));
                 }
-                copy.set_index(i, port)?;
+                copy.set_index(idx, port)?;
+                idx += 1;
             }
             f.message_ports = Some(Persistent::new(s, copy.value()));
         } else if !ports.is_undefined() {
@@ -1839,6 +1863,7 @@ impl JsClass for WheelEvent {
         def.getter("deltaY", |s, e| Ok(s.number(e.fields.borrow().delta_y)));
         def.getter("deltaZ", |s, e| Ok(s.number(e.fields.borrow().delta_z)));
         def.getter("deltaMode", |s, e| Ok(s.number(e.fields.borrow().delta_mode as f64)));
+        def.getter("momentum", |s, e| Ok(s.boolean(e.fields.borrow().momentum)));
     }
 }
 

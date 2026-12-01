@@ -109,10 +109,16 @@ fn mathml(node: &Node) -> Option<&ElementData> {
     node.data.downcast_element().filter(|e| e.name.ns == ns!(mathml))
 }
 
-/// The element children that take part in layout: all of them, but a `semantics` or `maction`
-/// renders only its first (the UA sheet hides the others).
+fn is_in_flow_element(c: &Node) -> bool {
+    matches!(c.data, NodeData::Element(_))
+        && !c.display_style().is_some_and(|d| d.is_none())
+        && !c.is_out_of_flow()
+}
+
+/// The element children that take part in layout: all in-flow element children,
+/// except a `semantics` or `maction` renders only its first in-flow element child.
 fn in_flow<'a>(node: &'a Node, elem: &ElementData) -> Vec<&'a Node> {
-    let mut elements = node.children.iter().map(|c| node.with(*c)).filter(|c| matches!(c.data, NodeData::Element(_)));
+    let mut elements = node.children.iter().map(|c| node.with(*c)).filter(|c| is_in_flow_element(c));
     if matches!(&*elem.name.local, "semantics" | "maction") {
         elements.next().into_iter().collect()
     } else {
@@ -121,18 +127,16 @@ fn in_flow<'a>(node: &'a Node, elem: &ElementData) -> Vec<&'a Node> {
 }
 
 fn kind(node: &Node, elem: &ElementData) -> Kind {
-    let count = || node.children.iter().filter(|c| matches!(node.with(**c).data, NodeData::Element(_))).count();
+    let count = || node.children.iter().filter(|c| is_in_flow_element(node.with(**c))).count();
     match &*elem.name.local {
         "mo" => Kind::Operator,
         "mtext" | "mspace" => Kind::Token { space_like: true },
         "mi" | "mn" | "ms" => Kind::Token { space_like: false },
         "math" | "msqrt" | "mtd" => Kind::Container,
         "semantics" | "maction" => Kind::Semantic,
-        "msub" | "msup" | "munder" | "mover" => if count() == 2 { Kind::Scripts } else { Kind::Row },
-        "msubsup" | "munderover" => if count() == 3 { Kind::Scripts } else { Kind::Row },
-        "mmultiscripts" => if count() >= 1 { Kind::Scripts } else { Kind::Row },
-        // A fraction is embellished through its numerator (MathML Core § 3.2.4.3).
-        "mfrac" => if count() == 2 { Kind::Scripts } else { Kind::Row },
+        "msub" | "msup" | "msubsup" | "munder" | "mover" | "munderover" | "mmultiscripts" | "mfrac" => {
+            if count() >= 1 { Kind::Scripts } else { Kind::Row }
+        }
         "mroot" => if count() == 2 { Kind::Other } else { Kind::Row },
         "mtable" | "mtr" | "mlabeledtr" | "annotation" | "annotation-xml" => Kind::Other,
         _ => Kind::Row,
@@ -260,6 +264,28 @@ pub(crate) fn spacing(node: &Node, elem: &ElementData) -> Option<Spacing> {
             .map_or(Side::Eighteenths(default), |v| Side::Explicit(v.to_string(), default))
     };
     Some(Spacing { start: side("lspace", found.lspace), end: side("rspace", found.rspace) })
+}
+
+/// Resolves the inline-start and inline-end operator spacing (CSS px) of `child_id` in its
+/// parent row (MathML Core § 3.2.4). Returns `(0.0, 0.0)` when `child_id` is not an embellished
+/// operator taking row spacing.
+pub(crate) fn row_spacing(doc: &crate::BaseDocument, child_id: NodeId) -> (f32, f32) {
+    let node = &doc.nodes[child_id];
+    let Some(elem) = node.element_data() else { return (0.0, 0.0) };
+    let Some(sp) = spacing(node, elem) else { return (0.0, 0.0) };
+    let core = core_operator(node, 0).unwrap_or(node);
+    let font_size = core.primary_styles().map(|s| s.slow_clone_font_size().used_size().px()).unwrap_or(16.0);
+    let x_height = font_size * 0.5;
+    let resolve = |side: Side| -> f32 {
+        match side {
+            Side::Eighteenths(n) => (n as f32 / 18.0) * font_size,
+            Side::Explicit(value, n) => {
+                let default = (n as f32 / 18.0) * font_size;
+                crate::layout::math::fraction::parse_line_thickness(&value, default, font_size, x_height).unwrap_or(default)
+            }
+        }
+    };
+    (resolve(sp.start), resolve(sp.end))
 }
 
 fn explicit_form(elem: &ElementData) -> Option<Form> {

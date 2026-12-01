@@ -1260,6 +1260,9 @@ impl DocumentMutator<'_> {
                         | "accent"
                         | "accentunder"
                         | "form"
+                        | "lspace"
+                        | "voffset"
+                        | "depth"
                         // An `<mtd>`'s span (`layout::table`).
                         | "columnspan"
                 ));

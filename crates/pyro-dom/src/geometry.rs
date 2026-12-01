@@ -722,6 +722,7 @@ pub struct TransitionFrame {
     pub old: std::sync::Arc<[TransitionBox]>,
     pub new: std::sync::Arc<[TransitionBox]>,
     pub samples: std::sync::Arc<[(usize, usize, f64)]>,
+    pub scripted: std::sync::Arc<[(String, String)]>,
     pub reservation: std::sync::Arc<dyn std::fmt::Debug + Send + Sync>,
     pub job: Option<std::sync::Arc<TransitionJob>>,
 }
@@ -789,6 +790,7 @@ pub struct PaintWorkletImage {
 /// The engine laying the document out (Blitz in `render` builds).
 pub trait GeometrySource {
     fn set_transition_samples(&self, _root: u64, _values: &[(usize,usize,f64)]) -> bool { true }
+    fn set_transition_scripted(&self, _root: u64, _values: &[(String, String)]) -> bool { true }
     fn transition_animation_styles(&self, _root: u64) -> Option<Vec<(usize,String, style::servo_arc::Arc<style::properties::ComputedValues>)>> { Some(Vec::new()) }
     fn set_transition_boxes(&self, _root: u64, _old: &[TransitionBox], _new: &[TransitionBox]) -> bool { true }
     /// The document's resolved `@view-transition` rule (css-view-transitions-2 "resolve the

@@ -589,6 +589,7 @@ impl JsClass for Window {
             let origin = w.target.page.origin_key();
             let keyed = origin.starts_with("opaque")
                 || w.target.page.has_opaque_origin()
+                || w.target.page.is_cross_origin_isolated()
                 || w.frames.upgrade().is_some_and(|host| host.origin_keyed(&origin));
             Ok(s.boolean(keyed))
         });

@@ -3556,6 +3556,9 @@ impl Io {
                     }
                 }
             }
+            if resp_headers.iter().any(|(_, v)| v.as_bytes().contains(&0)) {
+                return Err(NetError::Other("NUL byte in response header value".into()));
+            }
             let response_time = wall_time();
             if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS | Method::TRACE)
                 && (status.is_success() || status.is_redirection())

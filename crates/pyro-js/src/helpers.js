@@ -603,17 +603,18 @@
         for (let i = 0; i < brands.length; i++) if (brands[i] === C) return true;
         return false;
       };
-      for (let i = 0; i < targets.length; i++) {
-        const C = targets[i];
-        defineProperty(C, Symbol.hasInstance, {
-          value: { [Symbol.hasInstance](v) { return (v === global && branded(this)) || apply(hasInstance, this, [v]); } }[Symbol.hasInstance],
-          configurable: true,
-        });
-      }
       // A global that inherits from its interface prototype object (the window, with JSC patch
-      // 0041) finds `constructor` and the tag there. Otherwise it is no instance of it, so they
-      // are copied too: `window.constructor === Window`.
+      // 0041) finds `constructor` and the tag there, and `instanceof` works through its prototype
+      // chain without installing `Symbol.hasInstance` on platform interfaces (WebIDL forbids it).
+      // Otherwise it is no instance of it, so install the brand and copy `constructor` / tag.
       if (getPrototypeOf(global) !== protos[protos.length - 1]) {
+        for (let i = 0; i < targets.length; i++) {
+          const C = targets[i];
+          defineProperty(C, Symbol.hasInstance, {
+            value: { [Symbol.hasInstance](v) { return (v === global && branded(this)) || apply(hasInstance, this, [v]); } }[Symbol.hasInstance],
+            configurable: true,
+          });
+        }
         defineProperty(global, 'constructor', { value: ctors[ctors.length - 1], writable: true, enumerable: false, configurable: true });
         defineProperty(global, toStringTag, { value: name, writable: false, enumerable: false, configurable: true });
       }

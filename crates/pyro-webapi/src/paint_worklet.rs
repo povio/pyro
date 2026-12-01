@@ -131,7 +131,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let url = a.get(1).to_string()?;
         let credentials = a.get(2).to_string()?;
         let graph = a.get(3).to_number()? as u64;
-        evaluate(s, &page, &source, &url, &credentials, graph)
+        let referrer_policy = s.unwrap::<crate::response::Response>(a.get(4)).and_then(|r| r.raw_header("referrer-policy"));
+        evaluate(s, &page, &source, &url, &credentials, referrer_policy.as_deref(), graph)
     })?;
     native.set_atom("evaluate", evaluate.value())?;
     // moduleState(url) -> 'fetched' | 'fetching' | 'none': the URL in the worklet's module map.
@@ -182,6 +183,7 @@ fn evaluate<'s>(
     source: &str,
     url: &str,
     credentials: &str,
+    referrer_policy: Option<&str>,
     graph: u64,
 ) -> JsResult<Value<'s>> {
     let deferred = s.deferred()?;
@@ -239,7 +241,9 @@ fn evaluate<'s>(
     // "Fetch a worklet script graph" with the document's fetch client: every module of the graph is
     // fetched with the graph's credentials mode, in the worklet's own module map (not the document's).
     realm.set_module_fetcher(
-        s.realm().module_fetcher().and_then(|f| f.for_worklet_graph(credentials, page.paint_worklet_modules.clone(), graph)),
+        s.realm()
+            .module_fetcher()
+            .and_then(|f| f.for_worklet_graph(credentials, referrer_policy, page.paint_worklet_modules.clone(), graph)),
     );
     let ws = realm.scope()?;
     let settle = Settle::new(s, deferred);
@@ -382,12 +386,29 @@ impl Settle {
     }
 
     /// Settles it from a value of the worklet realm (`Persistent`), in the caller's realm.
+    /// Built-in errors (`SyntaxError`, `TypeError`, ...) are re-constructed in the caller's realm
+    /// so `err instanceof window.SyntaxError` holds for `worklet.addModule()` rejections.
     fn from_worklet(&self, value: Persistent, ok: bool) {
         let Some(d) = self.deferred.borrow_mut().take() else { return };
         let Some(realm) = self.caller.upgrade() else { return };
         let Ok(cs) = realm.scope() else { return };
+        if ok {
+            let _ = d.resolve(&cs, cs.undefined());
+            return;
+        }
         let v = value.get(&cs);
-        let _ = if ok { d.resolve(&cs, cs.undefined()) } else { d.reject(&cs, v) };
+        let mapped = v.as_object().and_then(|obj| {
+            let name = obj.get_atom("name").ok()?.as_string()?;
+            let msg = obj.get_atom("message").ok().and_then(|m| m.as_string()).unwrap_or_default();
+            match name.as_str() {
+                "SyntaxError" => Some(pyro_js::JsError::Syntax(msg.into()).to_value(&cs)),
+                "TypeError" => Some(pyro_js::JsError::Type(msg.into()).to_value(&cs)),
+                "RangeError" => Some(pyro_js::JsError::Range(msg.into()).to_value(&cs)),
+                "ReferenceError" => Some(pyro_js::JsError::Reference(msg.into()).to_value(&cs)),
+                _ => None,
+            }
+        });
+        let _ = d.reject(&cs, mapped.unwrap_or(v));
     }
 
     /// Settles it as `promise` (of the worklet realm `ws`) settles; when it fulfills, `next` may give

@@ -1672,7 +1672,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             self.backdrop_ancestors.contains(&node_id)
                 && (crate::layers::backdrop_root(has_clip_path, cx.has_css_mask() || cx.has_mask_border(), &styles.get_box().will_change)
                     || self.dom.animates_backdrop_root(node_id)
-                    || &**styles.get_view_transition_name().value.as_atom() != "none"),
+                    || &**styles.get_view_transition_name().value.as_atom() != "none"
+                    || node.flags.contains(blitz_dom::node::NodeFlags::IN_VIEW_TRANSITION)),
             BlendMode::default(),
             1.0,
             Affine::IDENTITY,
@@ -2073,13 +2074,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                     let (view_x, view_y) = view.map_or((0.0, 0.0), |(vx, vy, _, _)| (vx as f64 * self.scale, vy as f64 * self.scale));
                                     let tx = content_box.x0 + x_offset.px() as f64 - view_x * x_scale;
                                     let ty = content_box.y0 + y_offset.px() as f64 - view_y * y_scale;
-                                    let brush = peniko::ImageBrush::new(ImageData {
+                                    let mut brush = peniko::ImageBrush::new(ImageData {
                                         data: peniko::Blob::new(image.pixels.clone()),
                                         format: peniko::ImageFormat::Rgba8,
                                         width,
                                         height,
                                         alpha_type: peniko::ImageAlphaType::AlphaPremultiplied,
                                     });
+                                    brush.sampler.x_extend = peniko::Extend::Pad;
+                                    brush.sampler.y_extend = peniko::Extend::Pad;
                                     let draw_transform = cx.transform
                                         * Affine::translate((tx, ty))
                                         * Affine::scale_non_uniform(x_scale, y_scale)
@@ -2160,7 +2163,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 }
         }
         if !node.is_root_element() && let Some(root) = self.dom.transition_paint.as_deref().and_then(|state| state.roots.get(&node.id)) {
-            self.render_element(scene, *root, cx.transform, child_clip_rect);
+            let vt_transform = unscrolled_transform * Affine::translate((cx.frame.border_width.x0, cx.frame.border_width.y0));
+            self.render_element(scene, *root, vt_transform, child_clip_rect);
         }
         if wrapper_content_clip.is_some() {
             scene.pop_layer();
@@ -2678,12 +2682,48 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // in them.
         let mut layout = layout;
         if let Some((container, origin)) = self.column_inline_origin.get()
-            && node.layout_parent.get() == Some(container)
+            && !node.primary_styles().is_some_and(|s| s.get_box().position.is_absolutely_positioned())
         {
+            let tree = self.dom.as_ref().tree();
             let exact = node.unrounded_layout();
-            let left = f64::from(origin + exact.location.x) * scale;
-            let right = left + f64::from(exact.size.width) * scale;
-            layout.size.width = ((right.round() - left.round()) / scale) as f32;
+            let mut exact_x = exact.location.x;
+            let mut rounded_x = layout.location.x;
+            let mut cur = node.layout_parent.get();
+            let mut direct_child_width = None;
+            let mut prev = node.id;
+            for _ in 0..32 {
+                match cur {
+                    Some(p) if p == container => {
+                        direct_child_width = Some(tree[prev].unrounded_layout().size.width);
+                        break;
+                    }
+                    Some(p) => {
+                        let pnode = &tree[p];
+                        if self.dom.column_fragments(p).is_some()
+                            || pnode.primary_styles().is_some_and(|s| s.get_box().position.is_absolutely_positioned())
+                        {
+                            break;
+                        }
+                        exact_x += pnode.unrounded_layout().location.x;
+                        rounded_x += pnode.final_layout().location.x;
+                        prev = p;
+                        cur = pnode.layout_parent.get();
+                    }
+                    None => break,
+                }
+            }
+            if let Some(col_w) = direct_child_width {
+                // Direct children of the multicol container, and descendants whose right edge is
+                // flush with that column child's right edge, snap to the column's global device-px
+                // right edge so fractional column widths (e.g. 100px / 3) leave no 1px seam.
+                let flush_right = node.layout_parent.get() == Some(container)
+                    || ((exact_x + exact.size.width) - col_w).abs() < 0.5;
+                if flush_right {
+                    let right = f64::from(origin + exact_x + exact.size.width) * scale;
+                    let painted_left = (f64::from(origin) * scale).round() + f64::from(rounded_x) * scale;
+                    layout.size.width = ((right.round() - painted_left) / scale).max(0.0) as f32;
+                }
+            }
         }
         if let blitz_dom::node::SpecialElementData::TableRoot(table) = &element.special_data
             && table.border_collapse == style::computed_values::border_collapse::T::Collapse

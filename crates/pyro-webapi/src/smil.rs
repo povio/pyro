@@ -796,14 +796,34 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
         None
     } else {
         (|| -> Option<Css> {
+            let normalize_css_val = |v: String| -> String {
+                if property == "d"
+                    && !v.eq_ignore_ascii_case("none")
+                    && !v.eq_ignore_ascii_case("inherit")
+                    && !v.starts_with("path(")
+                {
+                    format!("path(\"{}\")", v.replace('\\', "\\\\").replace('"', "\\\""))
+                } else {
+                    v
+                }
+            };
             if kind == Kind::Set {
-                return Some(Css { values: vec![attr("to")?.trim().to_owned()], key_times: vec![0.0], key_splines: None, discrete: true, additive: false, colors: None });
+                return Some(Css {
+                    values: vec![normalize_css_val(attr("to")?.trim().to_owned())],
+                    key_times: vec![0.0],
+                    key_splines: None,
+                    discrete: true,
+                    additive: false,
+                    colors: None,
+                });
             }
             let mut additive = false;
             let values: Vec<String> = match attr("values") {
-                Some(list) => list.split(';').map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned).collect(),
+                Some(list) => list.split(';').map(str::trim).filter(|v| !v.is_empty()).map(|v| normalize_css_val(v.to_owned())).collect(),
                 None => match (attr("from"), attr("to"), attr("by")) {
-                    (Some(from), Some(to), _) => vec![from.trim().to_owned(), to.trim().to_owned()],
+                    (Some(from), Some(to), _) => {
+                        vec![normalize_css_val(from.trim().to_owned()), normalize_css_val(to.trim().to_owned())]
+                    }
                     // A color: `from` and `from` plus `by`, the channels added.
                     (Some(from), None, Some(by)) if color_property => {
                         let (f, b) = (parse_rgba(from)?, parse_rgba(by)?);
