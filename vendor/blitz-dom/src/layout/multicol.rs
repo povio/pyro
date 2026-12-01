@@ -2397,8 +2397,12 @@ impl LayoutPassState<'_> {
         }
         let columns = ColumnFragments { fragments, repeated, first_after_spanner, run_wrappers, wrapper_initial_consumption, continuation_ends, consumed_by_owner, nested: nested_ctx.or(nested_rows_ctx).or(nested_span_ctx), pushed, strip_end: breaks.end };
         if columns.fragments.len() > 1 && !vertical {
+            let has_split_inline_cb = self.has_positioned_split_inline_child(dom_id);
             for candidate in oof_candidates.as_mut_slice() {
-                if candidate.containing_block.is_some() {
+                if candidate.containing_block.is_some()
+                    || (has_split_inline_cb
+                        && self.split_inline_holding(dom_id, dom_node_id(candidate.node), candidate.position).is_some())
+                {
                     continue;
                 }
                 let area = candidate.static_position.y.area;
@@ -3902,7 +3906,7 @@ impl BaseDocument {
                 if avoids_column_break_inside(&style) {
                     found.strict.push((child_top, child_bottom));
                 }
-            } else if fragmentable(child, &style) {
+            } else if fragmentable(child, &style) && !self.is_rendered_legend(parent, child_id) {
                 if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON {
                     found.overflow_continuations.insert(child_id, child_top + layout.scrollable_overflow_rect.bottom());
                 }
@@ -4023,7 +4027,8 @@ impl BaseDocument {
         let Some(style) = child.primary_styles() else {
             return;
         };
-        if !fragmentable(child, &style) {
+        let is_frag = fragmentable(child, &style);
+        if !is_frag && found.fixed_columns {
             return;
         }
         // Walk from `cb` up to `container` to verify `cb` is inside `container` and compute its
@@ -4048,8 +4053,14 @@ impl BaseDocument {
         }
         let layout = child.unrounded_layout();
         let child_top = cb_top + layout.location.y;
-        found.bottom = found.bottom.max(child_top + layout.size.height);
-        crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, trims));
+        let child_bottom = child_top + layout.size.height;
+        found.bottom = found.bottom.max(child_bottom);
+        if is_frag {
+            crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, trims));
+        } else {
+            found.strict.push((child_top, child_bottom));
+            found.loose.push((child_top, child_bottom));
+        }
     }
 
     /// pyro: maximum positive `margin-top` of `id` and its leading in-flow non-BFC descendants

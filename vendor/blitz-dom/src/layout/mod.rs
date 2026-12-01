@@ -937,10 +937,13 @@ impl LayoutPassState<'_> {
         // lays out no absolutely positioned box itself: their containing block is the box its
         // fragments bound, which the tail after its box ends, so its parent lays them out once both
         // are laid out (`split_inline_containing_block`).
-        if self.nodes[dom_id].is_split_inline() && self.split_inline_contains_absolute(dom_id) {
-            if output.oof_candidates.iter().all(|candidate| {
-                candidate.containing_block.is_none() && candidate.position == taffy::Position::Absolute
-            }) {
+        if self.nodes[dom_id].is_split_inline() {
+            let claims = self.split_inline_claims(dom_id);
+            if (claims.absolute || claims.fixed)
+                && output.oof_candidates.iter().all(|candidate| {
+                    candidate.containing_block.is_none() && claims.for_position(candidate.position)
+                })
+            {
                 self.clear_hoisted_children(node_id);
                 return;
             }
@@ -948,10 +951,10 @@ impl LayoutPassState<'_> {
         if !output.oof_candidates.is_empty() && self.has_positioned_split_inline_child(dom_id) {
             for index in 0..output.oof_candidates.as_mut_slice().len() {
                 let candidate = output.oof_candidates.as_mut_slice()[index];
-                if candidate.containing_block.is_some() || candidate.position != taffy::Position::Absolute {
+                if candidate.containing_block.is_some() {
                     continue;
                 }
-                let Some(span) = self.split_inline_holding(dom_id, dom_node_id(candidate.node)) else { continue };
+                let Some(span) = self.split_inline_holding(dom_id, dom_node_id(candidate.node), candidate.position) else { continue };
                 if let Some(cb) = self.split_inline_containing_block(dom_id, span) {
                     output.oof_candidates.as_mut_slice()[index].containing_block = Some(cb);
                 }
