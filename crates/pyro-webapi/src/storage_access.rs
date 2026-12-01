@@ -295,10 +295,19 @@ fn grant(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
     if !crate::secure_context::secure(s, page) {
         return not_allowed("requestStorageAccess() is only allowed in secure contexts.");
     }
-    // A document that is not a third party has its cookies already, and one that was granted keeps them.
+    // A document that is not a third party has its cookies already, and one that was granted keeps them
+    // unless the `storage-access` permission has since been explicitly denied.
     // (A third party is asked even where nothing blocks its cookies, as Chrome does.)
-    if !third_party(page) || page.storage_access_granted() {
+    if !third_party(page) {
         return Ok(());
+    }
+    let same_site_as_top = own_site(page).is_some() && own_site(page) == page.cookie_partition_key();
+    if page.storage_access_granted() {
+        if same_site_as_top || permission(page) != PermissionSetting::Denied {
+            return Ok(());
+        }
+        page.set_storage_access_granted(false);
+        return not_allowed("The storage-access permission was denied.");
     }
     if page.storage_access_sandboxed() {
         return not_allowed("requestStorageAccess() is not allowed in a sandboxed iframe without allow-storage-access-by-user-activation.");
@@ -309,7 +318,6 @@ fn grant(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
     // Chrome grants a frame at the top-level site (below a cross-site one) without asking: cookies, and the
     // first-party storage of a handle too (Chrome 158 headless: an A-B-A frame's `requestStorageAccess({localStorage: true})`
     // resolves with no gesture or permission and its handle reads the first-party `localStorage`).
-    let same_site_as_top = own_site(page).is_some() && own_site(page) == page.cookie_partition_key();
     if !same_site_as_top {
         match permission(page) {
             PermissionSetting::Granted => {}
