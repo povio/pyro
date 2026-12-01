@@ -171,8 +171,7 @@ fn wrap_fresh_element_held<'s>(
         }
     }
     let k = Some(page.node_identity(id));
-    let wrapper = crate::html::wrap_element(s, class, data, k)?;
-    register_node_wrapper(s, page, id, wrapper, false, false);
+    let wrapper = crate::html::wrap_fresh_element(s, class, data, k)?;
     Ok(wrapper)
 }
 
@@ -543,7 +542,7 @@ impl JsClass for Node {
                     let is_attr = dom.node(n.id).is_ok_and(|x| x.kind.node_type() == NodeType::Attribute);
                     let has_focus = dom.focused(page.document()).ok().flatten().is_some();
                     if !is_attr && !has_focus {
-                        return with_str(v, |text| dom.set_text_content_untrusted(n.id, text).js());
+                        return v.with_known_str(|text| dom.set_text_content_untrusted(n.id, text).js());
                     }
                     drop(dom);
                     if is_attr {
@@ -641,8 +640,14 @@ impl JsClass for Node {
         def.method("removeChild", 1, |s, n, a| {
             a.require(1, "Node.removeChild")?;
             let c = node_arg(s, a.get(0), "removeChild")?;
-            blur_removed_child(n.page(), n.id, c);
-            n.page().dom.borrow_mut().remove_child(n.id, c).js()?;
+            let page = n.page();
+            let mut dom = page.dom.borrow_mut();
+            if dom.focused(page.document()).ok().flatten().is_some() && dom.parent(c).ok().flatten() == Some(n.id) {
+                drop(dom);
+                crate::input::blur_before_removal(page, c, false);
+                dom = page.dom.borrow_mut();
+            }
+            dom.remove_child(n.id, c).js()?;
             Ok(a.get(0))
         });
         def.method("replaceChild", 2, |s, n, a| {
@@ -814,8 +819,14 @@ const FOUND_KEPT: usize = 1 << 13;
 
 fn define_child_node<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
     def.method("remove", 0, |s, n, _a| {
-        crate::input::blur_before_removal(n.page(), n.id, false);
-        n.page().dom.borrow_mut().remove_node(n.id).js()?;
+        let page = n.page();
+        let mut dom = page.dom.borrow_mut();
+        if dom.focused(page.document()).ok().flatten().is_some() {
+            drop(dom);
+            crate::input::blur_before_removal(page, n.id, false);
+            dom = page.dom.borrow_mut();
+        }
+        dom.remove_node(n.id).js()?;
         Ok(s.undefined())
     });
     // before/after/replaceWith insert relative to the nearest sibling that is not

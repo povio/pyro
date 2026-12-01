@@ -93,6 +93,20 @@ impl ListenerStore {
         }
     }
 
+    /// Faster [`forget`] for a DOM node: only touches `windows` when `is_doc` is true.
+    #[inline]
+    pub(crate) fn forget_node(&mut self, i: u32, is_doc: bool) {
+        if !self.map.is_empty() {
+            self.erase(TargetKey::Node(i));
+        }
+        if is_doc && !self.windows.is_empty() {
+            self.windows.remove(&i);
+        }
+        if !self.pin_on_connect.is_empty() {
+            self.pin_on_connect.remove(&i);
+        }
+    }
+
     pub(crate) fn forget(&mut self, key: TargetKey) {
         // Called for every freed node (a closed document's whole tree), most
         // of which never had a listener: skip the lookups in empty tables.

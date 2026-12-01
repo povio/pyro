@@ -561,6 +561,14 @@ enum SingleFast {
     ClassOnly { sum_class: u32, class: Atom },
     /// Single selector, single compound, non-mixed-case tag + single class (e.g. `div.item`).
     TagAndClass { sum_name: u32, sum_class: u32, local: LocalName, class: Atom },
+    /// Single selector, two compounds joined by a descendant combinator (`A B`),
+    /// e.g. `.item[data-k="3"] span`: matched top-down without per-subject ancestor walks.
+    DescendantTwo {
+        subj_sum_name: u32,
+        subj_sum_classes: u32,
+        anc_sum_name: u32,
+        anc_sum_classes: u32,
+    },
     /// Any other single selector: subject summary hoisted into registers.
     SingleGeneral { sum_name: u32, sum_classes: u32 },
 }
@@ -712,6 +720,12 @@ pub(crate) fn compile<I: Source>(list: &SelectorList<I>) -> Option<FastList> {
                     },
                 }
             }
+            [subj, anc] if !subj.child => SingleFast::DescendantTwo {
+                subj_sum_name: subj.sum_name.unwrap_or(0),
+                subj_sum_classes: subj.sum_classes,
+                anc_sum_name: anc.sum_name.unwrap_or(0),
+                anc_sum_classes: anc.sum_classes,
+            },
             [subj, ..] => SingleFast::SingleGeneral {
                 sum_name: subj.sum_name.unwrap_or(0),
                 sum_classes: subj.sum_classes,
@@ -865,12 +879,13 @@ impl<'a> Cx<'a> {
         c.attrs.is_empty() || self.attrs(c, e)
     }
 
-    #[inline(never)]
+    #[inline]
     fn attrs(&self, c: &Compound, e: &ElementData) -> bool {
         c.attrs.iter().all(|t| attr_matches(t, e, || self.html_doc && e.is_html()))
     }
 }
 
+#[inline]
 fn attr_matches(t: &AttrTest, e: &ElementData, html: impl Fn() -> bool) -> bool {
     match t {
         AttrTest::Exists(n) => {
@@ -878,6 +893,15 @@ fn attr_matches(t: &AttrTest, e: &ElementData, html: impl Fn() -> bool) -> bool 
             e.attrs.iter().any(|a| a.name.local == *want && a.name.ns == ns!())
         }
         AttrTest::Value { name, op, value, case } => {
+            if matches!(op, AttrSelectorOperator::Equal)
+                && matches!(
+                    case,
+                    ParsedCaseSensitivity::CaseSensitive | ParsedCaseSensitivity::ExplicitCaseSensitive
+                )
+            {
+                let want = &**value;
+                return e.attrs.iter().any(|a| a.name.local == *name && a.name.ns == ns!() && &*a.value == want);
+            }
             let case = match case {
                 ParsedCaseSensitivity::CaseSensitive | ParsedCaseSensitivity::ExplicitCaseSensitive => {
                     CaseSensitivity::CaseSensitive
@@ -1053,6 +1077,81 @@ impl Dom {
                     }
                     return;
                 }
+                SingleFast::DescendantTwo { subj_sum_name, subj_sum_classes, anc_sum_name, anc_sum_classes } => {
+                    let subj_sum_name = *subj_sum_name;
+                    let subj_sum_classes = *subj_sum_classes;
+                    let anc_sum_name = *anc_sum_name;
+                    let anc_sum_classes = *anc_sum_classes;
+                    let subj = &list.selectors[0].compounds[0];
+                    let anc = &list.selectors[0].compounds[1];
+                    // Check once whether `start` or any element ancestor of `start` already satisfies `anc`.
+                    let mut anc_above = false;
+                    let mut p = start;
+                    while p != NIL {
+                        let pw = walk[p as usize];
+                        if pw.sum == 0 {
+                            break;
+                        }
+                        if (anc_sum_name == 0 || (pw.sum & crate::dom::SUM_NAME) == anc_sum_name)
+                            && (pw.sum & anc_sum_classes) == anc_sum_classes
+                        {
+                            if let NodeKind::Element(e) = &self.n(p).kind {
+                                if cx.compound(anc, e) {
+                                    anc_above = true;
+                                    break;
+                                }
+                            }
+                        }
+                        p = pw.parent;
+                    }
+                    if anc_above {
+                        while cur != NIL {
+                            let w = walk[cur as usize];
+                            if w.sum != 0
+                                && (subj_sum_name == 0 || (w.sum & crate::dom::SUM_NAME) == subj_sum_name)
+                                && (w.sum & subj_sum_classes) == subj_sum_classes
+                            {
+                                if let NodeKind::Element(e) = &self.n(cur).kind {
+                                    if cx.compound(subj, e) && !found(cur) {
+                                        return;
+                                    }
+                                }
+                            }
+                            cur = next_in_walk(walk, cur, w, start);
+                        }
+                        return;
+                    }
+                    // Top-down descendant tracking: `anc_root` is the outermost
+                    // matching `anc` element containing `cur` (NIL when outside).
+                    let mut anc_root = NIL;
+                    while cur != NIL {
+                        let w = walk[cur as usize];
+                        if anc_root == NIL {
+                            if w.first_child != NIL
+                                && w.sum != 0
+                                && (anc_sum_name == 0 || (w.sum & crate::dom::SUM_NAME) == anc_sum_name)
+                                && (w.sum & anc_sum_classes) == anc_sum_classes
+                            {
+                                if let NodeKind::Element(e) = &self.n(cur).kind {
+                                    if cx.compound(anc, e) {
+                                        anc_root = cur;
+                                    }
+                                }
+                            }
+                        } else if w.sum != 0
+                            && (subj_sum_name == 0 || (w.sum & crate::dom::SUM_NAME) == subj_sum_name)
+                            && (w.sum & subj_sum_classes) == subj_sum_classes
+                        {
+                            if let NodeKind::Element(e) = &self.n(cur).kind {
+                                if cx.compound(subj, e) && !found(cur) {
+                                    return;
+                                }
+                            }
+                        }
+                        cur = next_in_walk_track(walk, cur, w, start, &mut anc_root);
+                    }
+                    return;
+                }
                 SingleFast::SingleGeneral { sum_name, sum_classes } => {
                     let sum_name = *sum_name;
                     let sum_classes = *sum_classes;
@@ -1089,6 +1188,38 @@ impl Dom {
             }
             cur = next_in_walk(walk, cur, w, start);
         }
+    }
+}
+
+/// Pre-order successor of `cur` within `start`, clearing `anc_root` when ascending out of it.
+#[inline(always)]
+fn next_in_walk_track(
+    walk: &[crate::dom::Walk],
+    cur: u32,
+    w: crate::dom::Walk,
+    start: u32,
+    anc_root: &mut u32,
+) -> u32 {
+    if w.first_child != NIL {
+        return w.first_child;
+    }
+    let mut c = cur;
+    let mut cw = w;
+    loop {
+        if c == *anc_root {
+            *anc_root = NIL;
+        }
+        if c == start {
+            return NIL;
+        }
+        if cw.next != NIL {
+            return cw.next;
+        }
+        c = cw.parent;
+        if c == NIL {
+            return NIL;
+        }
+        cw = walk[c as usize];
     }
 }
 

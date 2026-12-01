@@ -4473,6 +4473,12 @@ impl PageDom {
         }
     }
 
+    /// Whether this page has any owned tracked node wrappers (`node_wrappers`).
+    #[inline]
+    pub(crate) fn has_owned_wrappers(&self) -> bool {
+        !self.node_wrappers.borrow().is_empty()
+    }
+
     /// Whether some wrapper in node `idx`'s slot is kept.
     pub(crate) fn node_kept(&self, idx: u32) -> bool {
         // SAFETY: live table entries.
