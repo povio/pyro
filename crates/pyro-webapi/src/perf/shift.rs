@@ -93,11 +93,16 @@ pub fn register(engine: &pyro_js::Engine) {
 }
 
 type Stamp = ((u64, u64, u32, u32), u64);
+/// Key for tracked items: `(node, 0)` for elements and text nodes, `(node, 1)` for `::before`,
+/// `(node, 2)` for `::after`.
+type ItemKey = (NodeId, u8);
 
-/// What is tracked of a node: it is an element that paints, or a text node.
+/// What is tracked of a node: it is an element that paints, a pseudo-element, or a text node.
 #[derive(Clone)]
 struct Item {
     node: NodeId,
+    /// `0` for elements/text nodes, `1` for `::before`, `2` for `::after`.
+    pseudo: u8,
     /// Border box (a text node's line box union) in client coordinates now.
     client: Rect,
     /// `client` plus the scroll offsets in effect: where it is in layout space (under a CSS
@@ -122,7 +127,7 @@ struct Item {
 struct State {
     page: Weak<PageDom>,
     stamp: Option<Stamp>,
-    prev: FxHashMap<NodeId, Item>,
+    prev: FxHashMap<ItemKey, Item>,
     viewport: (f64, f64),
     /// Tracked frames so far.
     frames: u32,
@@ -421,7 +426,7 @@ fn paints_own_box(layout: &Layout, dom: &Dom, el: NodeId) -> bool {
 /// read. A node's box is asked first: an element without an area (an empty inline, a hidden box)
 /// and a text without line boxes are skipped before any style is read, so a document of tens of
 /// thousands of boxes that paint nothing costs rectangle lookups, not a computed style each.
-fn collect(page: &Rc<PageDom>) -> (FxHashMap<NodeId, Item>, (f64, f64), (f64, f64), u64, usize) {
+fn collect(page: &Rc<PageDom>) -> (FxHashMap<ItemKey, Item>, (f64, f64), (f64, f64), u64, usize) {
     let dom = page.dom.borrow();
     let layout = page.layout();
     let window = (f64::from(layout.inner_width()), f64::from(layout.inner_height()));
@@ -431,7 +436,7 @@ fn collect(page: &Rc<PageDom>) -> (FxHashMap<NodeId, Item>, (f64, f64), (f64, f6
     let scroll = (f64::from(layout.scroll_x()), f64::from(layout.scroll_y()));
     let shown = CheckVisibilityOptions { check_visibility: true, check_opacity: true };
     let mut walk = Walk { dom: &dom, layout: &layout, view, envs: FxHashMap::default(), clips: FxHashMap::default(), reads: 0 };
-    let mut items: FxHashMap<NodeId, Item> = FxHashMap::default();
+    let mut items: FxHashMap<ItemKey, Item> = FxHashMap::default();
     let Ok(nodes) = dom.descendants(page.document()) else { return (items, window, viewport, 0, 0) };
     let mut seen = 0usize;
     for id in nodes {
@@ -442,6 +447,35 @@ fn collect(page: &Rc<PageDom>) -> (FxHashMap<NodeId, Item>, (f64, f64), (f64, f6
                 if &*el.name.ns != "http://www.w3.org/1999/xhtml" && &*el.name.local != "svg" && &*el.name.local != "image" {
                     // (SVG shapes paint through their `svg` root's box.)
                     continue;
+                }
+                for which in [1u8, 2u8] {
+                    if let Some(prect) = layout.pseudo_client_rect(&dom, id, which) {
+                        walk.reads += 1;
+                        let env = walk.env(id);
+                        if !env.transformed && layout.check_visibility(&dom, id, shown) {
+                            let (ax, ay) = if env.fixed { (0.0, 0.0) } else { layout.ancestor_scroll_offset(&dom, id) };
+                            let adjust = if env.fixed { (0.0, 0.0) } else { (scroll.0 + ax, scroll.1 + ay) };
+                            let pos = Rect { x: prect.x + adjust.0, y: prect.y + adjust.1, ..prect };
+                            let clip = walk.clip_inside(id);
+                            let rtl = layout.computed_style_value(&dom, id, "direction") == "rtl";
+                            items.insert(
+                                (id, which),
+                                Item {
+                                    node: id,
+                                    pseudo: which,
+                                    client: prect,
+                                    pos,
+                                    adjust,
+                                    clip,
+                                    rtl,
+                                    paint: prect,
+                                    owner: id,
+                                    fixed: env.fixed,
+                                    sticky: env.sticky,
+                                },
+                            );
+                        }
+                    }
                 }
                 let rect = layout.laid_out_client_rect(&dom, id);
                 if !(rect.width > 0.0 && rect.height > 0.0) {
@@ -504,16 +538,17 @@ fn collect(page: &Rc<PageDom>) -> (FxHashMap<NodeId, Item>, (f64, f64), (f64, f6
         let rtl = layout.computed_style_value(&dom, owner, "direction") == "rtl";
         // (A replaced element holds no children that paint; a text is its line boxes.)
         let paint = if replaced { rect } else { visual_rect(&mut walk, owner, rect) };
-        items.insert(id, Item { node: id, client: rect, pos, adjust, clip, rtl, paint, owner, fixed: env.fixed, sticky: env.sticky });
+        items.insert((id, 0), Item { node: id, pseudo: 0, client: rect, pos, adjust, clip, rtl, paint, owner, fixed: env.fixed, sticky: env.sticky });
     }
     (items, window, viewport, walk.reads, seen)
 }
 
 // ----- entries ----------------------------------------------------------------
 
-/// One attributed node of a shift.
+/// One attributed node of a shift (`node` is `None` for pseudo-elements).
 pub struct Source {
-    node: NodeRef,
+    page: Weak<PageDom>,
+    node: Option<NodeRef>,
     previous: Rect,
     current: Rect,
 }
@@ -584,7 +619,7 @@ fn rect_of<'s>(s: &Scope<'s>, d: &AttributionData, cell: &RefCell<Option<Persist
     if let Some(cached) = &*cell.borrow() {
         return Ok(cached.get(s));
     }
-    let Some(page) = d.source.node.page() else { return Ok(s.null()) };
+    let Some(page) = d.source.page.upgrade() else { return Ok(s.null()) };
     let value = crate::canvas::rect_value(s, &page, true, rect)?;
     *cell.borrow_mut() = Some(Persistent::new(s, value));
     Ok(value)
@@ -596,7 +631,10 @@ impl JsClass for LayoutShiftAttribution {
     type Parent = NoParent;
 
     fn define(def: &mut ClassDef<Self>) {
-        def.getter("node", |s, d| d.source.node.element(s));
+        def.getter("node", |s, d| match &d.source.node {
+            Some(node) => node.element(s),
+            None => Ok(s.null()),
+        });
         def.getter("previousRect", |s, d| rect_of(s, d, &d.previous, d.source.previous));
         def.getter("currentRect", |s, d| rect_of(s, d, &d.current, d.source.current));
     }
@@ -626,6 +664,7 @@ impl TimelineEntry for ShiftTimingEntry {
 /// A node that moved between two tracked frames.
 struct Moved {
     node: NodeId,
+    pseudo: u8,
     previous: Rect,
     current: Rect,
     old_visible: Option<Rect>,
@@ -701,7 +740,7 @@ fn vertical_inline_axis(page: &Rc<PageDom>, owner: NodeId) -> bool {
 
 /// The shift between two tracked frames, if any (see the module docs). `viewport` is the size the
 /// score is measured against.
-fn diff(page: &Rc<PageDom>, frame: &FrameInfo, previous: &FxHashMap<NodeId, Item>, items: &FxHashMap<NodeId, Item>, viewport: (f64, f64)) -> Option<ShiftEntry> {
+fn diff(page: &Rc<PageDom>, frame: &FrameInfo, previous: &FxHashMap<ItemKey, Item>, items: &FxHashMap<ItemKey, Item>, viewport: (f64, f64)) -> Option<ShiftEntry> {
     let mut moved: Vec<Moved> = Vec::new();
     for (id, new) in items {
         let Some(old) = previous.get(id) else { continue };
@@ -738,7 +777,7 @@ fn diff(page: &Rc<PageDom>, frame: &FrameInfo, previous: &FxHashMap<NodeId, Item
         if old_visible.is_none() && new_visible.is_none() {
             continue;
         }
-        moved.push(Moved { node: new.node, previous: before, current: new.client, old_visible, new_visible, distance: dx.abs().max(dy.abs()) });
+        moved.push(Moved { node: new.node, pseudo: new.pseudo, previous: before, current: new.client, old_visible, new_visible, distance: dx.abs().max(dy.abs()) });
     }
     let view_area = viewport.0 * viewport.1;
     if moved.is_empty() || view_area <= 0.0 {
@@ -770,10 +809,14 @@ fn diff(page: &Rc<PageDom>, frame: &FrameInfo, previous: &FxHashMap<NodeId, Item
         if area <= 0.0 || kept.iter().any(|k| encloses(k.previous, m.previous) && encloses(k.current, m.current)) {
             continue;
         }
-        if let Some(node) = NodeRef::new(page, m.node) {
-            kept.push(m);
-            sources.push(Rc::new(Source { node, previous: m.previous, current: m.current }));
-        }
+        let node = if m.pseudo == 0 {
+            let Some(n) = NodeRef::new(page, m.node) else { continue };
+            Some(n)
+        } else {
+            None
+        };
+        kept.push(m);
+        sources.push(Rc::new(Source { page: Rc::downgrade(page), node, previous: m.previous, current: m.current }));
     }
     let timeline = page.timeline();
     Some(ShiftEntry {

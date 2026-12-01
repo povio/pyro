@@ -65,10 +65,10 @@ use crate::worker_scope::{self, WorkerContext, WorkerLoop, WorkerStart};
 use pyro_dom::events::TargetKey;
 
 /// Live workers of one document.
-pub const MAX_WORKERS_PER_DOCUMENT: usize = 32;
+pub const MAX_WORKERS_PER_DOCUMENT: usize = 128;
 /// Live workers of one browser thread, that is one CDP connection (iframes
 /// have their own documents).
-pub const MAX_WORKERS_PER_THREAD: usize = 64;
+pub const MAX_WORKERS_PER_THREAD: usize = 256;
 /// Live workers started by workers, in the whole process: the per-document
 /// and per-thread limits alone would let each level start 16 more.
 pub const MAX_NESTED_WORKERS: usize = 64;
