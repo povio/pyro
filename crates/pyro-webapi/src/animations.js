@@ -898,9 +898,14 @@
     if (!(length > 0)) return [0, 100];
     const entryCrossEnd = start + size;
     const exitCrossStart = c0 + c1 - entryCrossEnd;
+    let scrollRange = [start, end];
+    if (st.subject !== null && (rs.rangeName === 'scroll' || re.rangeName === 'scroll')) {
+      const sc = timelineState(state[3], null, AXES.indexOf(st.axis), 0, 0, 0, 0, 0);
+      if (sc !== null) scrollRange = [sc[1], sc[2]];
+    }
     const named = {
       cover: [start, end], contain: [c0, c1], entry: [start, c0], exit: [c1, end],
-      'entry-crossing': [start, entryCrossEnd], 'exit-crossing': [exitCrossStart, end], scroll: [start, end],
+      'entry-crossing': [start, entryCrossEnd], 'exit-crossing': [exitCrossStart, end], scroll: scrollRange,
     };
     const at = (r, dflt) => {
       if (r === 'normal') return dflt;
@@ -944,7 +949,7 @@
       const state = stateOf(st);
       if (state === null) return null;
       const [offset, start, end] = state;
-      if (!(end > start)) return st.subject === null ? null : percent(offset >= end ? 100 : 0);
+      if (!(end > start)) return null;
       return percent((offset - start) / (end - start) * 100);
     }
     get duration() {
@@ -2406,7 +2411,7 @@
         settle(a.ready, object, false);
       } else if (a.startTime !== null) settle(a.ready, object, false); else { a.pending = null; schedulePending(a, 'play'); a.autoAlign = true; }
       track(a);
-      updateFinished(a, true, false);
+      updateFinished(a, false, false);
       return object;
     }
     // As the engine's timeline: started then, or held by
@@ -3057,8 +3062,13 @@
     } else if (progress !== null) {
       a.autoAlign = false;
       a.alignedStart = false;
-      if (a.startTime !== null) a.holdTime = null;
-      silentlySetCurrentTime(a, progress * endOf(a));
+      if (a.pending === 'pause') {
+        a.holdTime = progress * endOf(a);
+        a.startTime = null;
+      } else {
+        if (a.startTime !== null) a.holdTime = null;
+        silentlySetCurrentTime(a, progress * endOf(a));
+      }
     }
     track(a);
     updateFinished(a, false, false);
