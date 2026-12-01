@@ -399,6 +399,9 @@ struct Breaks {
     trims: Vec<(f32, f32, f32, f32)>,
     /// pyro: forced breaks (`break-before`/`break-after: column`, `page`, ...), sorted.
     forced: Vec<f32>,
+    /// pyro: forced breaks at the end of a table row (`break-after: column` on a row/group),
+    /// where a repeated footer is placed immediately after the row rather than at column bottom.
+    forced_row_ends: Vec<f32>,
     overflow_breaks: Vec<FlowContinuation>,
     overlapping_starts: Vec<FlowContinuation>,
     overflow_parents: Vec<FlowContinuation>,
@@ -2182,7 +2185,14 @@ impl LayoutPassState<'_> {
                     repeated.push(section(header, fragment.start + fragment.offset.y - (header.1 - header.0)));
                 }
                 if let Some(footer) = breaks.footer_repeated(fragment.end, own_height) {
-                    repeated.push(section(footer, fragment.top + own_height - (footer.1 - footer.0)));
+                    let footer_h = footer.1 - footer.0;
+                    let forced_row_end = breaks.forced_row_ends.iter().any(|&f| (f - fragment.end).abs() <= EPSILON);
+                    let footer_top = if forced_row_end && (fragment.end - fragment.start) < own_height - footer_h - EPSILON {
+                        fragment.top + (fragment.end - fragment.start)
+                    } else {
+                        fragment.top + own_height - footer_h
+                    };
+                    repeated.push(section(footer, footer_top));
                 }
             }
         }
@@ -3252,6 +3262,7 @@ impl BaseDocument {
             gaps: found.gaps,
             trims: found.trims,
             forced: found.forced,
+            forced_row_ends: found.forced_row_ends,
             overflow_breaks: found.overflow_breaks,
             overlapping_starts: found.overlapping_starts,
             overflow_parents: found.overflow_parents,
@@ -3280,7 +3291,6 @@ impl BaseDocument {
             let layout = child.unrounded_layout();
             let child_top = top + layout.location.y;
             let child_bottom = child_top + layout.size.height;
-            let prev_found_bottom = found.bottom;
             found.bottom = found.bottom.max(child_bottom);
             found.floats.push((child_top, child_bottom));
             if found.parallel && avoids_column_break_inside(&style) {
@@ -4760,6 +4770,7 @@ impl BaseDocument {
     ) {
         use style::values::computed::BreakBetween as B;
         let mut has_captions = false;
+        let mut prev_cap: Option<(f32, f32)> = None;
         let table_children = self.nodes[child_id].layout_children.borrow().clone();
         if let Some(table_children) = table_children {
             for cap_id in table_children {
@@ -4775,9 +4786,25 @@ impl BaseDocument {
                 let cap_layout = cap.unrounded_layout();
                 let cap_top = child_top + cap_layout.location.y;
                 let cap_bottom = cap_top + cap_layout.size.height;
+                if let Some((prev_bottom, prev_margin)) = prev_cap.filter(|&(b, _)| cap_top >= b) {
+                    let margin = prev_margin.max(cap_layout.margin.top).max(0.0);
+                    let gap_start = (cap_top - margin).max(prev_bottom);
+                    if cap_top > gap_start + EPSILON {
+                        found.gaps.push((gap_start, cap_top));
+                    }
+                }
+                prev_cap = Some((cap_bottom, cap_layout.margin.bottom));
                 found.bottom = found.bottom.max(cap_bottom);
-                Self::record_fragmentable_decorations(&cap_style, cap_layout, cap_top, cap_bottom, found);
-                crate::util::ensure_stack(|| self.collect_breaks(cap_id, cap_top, found, None, trims));
+                if fragmentable(cap, &cap_style) {
+                    Self::record_fragmentable_decorations(&cap_style, cap_layout, cap_top, cap_bottom, found);
+                    crate::util::ensure_stack(|| self.collect_breaks(cap_id, cap_top, found, None, trims));
+                } else {
+                    found.strict.push((cap_top, cap_bottom));
+                    found.loose.push((cap_top, cap_bottom));
+                    if held_whole(cap, &cap_style) {
+                        found.whole.push((cap_top, cap_bottom));
+                    }
+                }
             }
         }
         let bands = self.table_row_bands(child_id, child_top);
@@ -4892,6 +4919,7 @@ impl BaseDocument {
                     }
                 } else {
                     found.forced.push(bands[b].1);
+                    found.forced_row_ends.push(bands[b].1);
                 }
             }
             if b > 0 {
@@ -4970,6 +4998,7 @@ struct Found {
     /// pyro: see [`Breaks::forced`]; `forced_after` from `break-after` (dropped after the last child).
     forced: Vec<f32>,
     forced_after: Vec<f32>,
+    forced_row_ends: Vec<f32>,
     parallel_break_after: bool,
     overlapping_starts: Vec<FlowContinuation>,
     overflow_breaks: Vec<FlowContinuation>,
@@ -5460,6 +5489,7 @@ mod tests {
             gaps: Vec::new(),
             trims: Vec::new(),
             forced: Vec::new(),
+            forced_row_ends: Vec::new(),
             overflow_breaks: Vec::new(),
             overlapping_starts: Vec::new(),
             overflow_parents: Vec::new(),

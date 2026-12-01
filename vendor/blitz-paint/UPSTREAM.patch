@@ -25321,7 +25321,7 @@ diff --git a/packages/blitz-paint/src/render/multicol.rs b/packages/blitz-paint/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-paint/src/render/multicol.rs
-@@ -0,0 +1,496 @@
+@@ -0,0 +1,500 @@
 +//! pyro: multi-column containers (blitz-dom `layout/multicol.rs`).
 +//!
 +//! A multi-column container's content is laid out in one strip a column wide; each column shows
@@ -25571,7 +25571,9 @@ new file mode 100644
 +        for &id in children.iter().flatten() {
 +            let node = &tree[id];
 +            let Some(style) = node.primary_styles() else { continue };
-+            if node.is_out_of_flow() || node.element_data().is_none() {
++            if node.element_data().is_none()
++                || (node.is_out_of_flow() && (depth == 0 || node.containing_block() != Some(parent)))
++            {
 +                continue;
 +            }
 +            let display = style.clone_display();
@@ -25656,7 +25658,9 @@ new file mode 100644
 +        for &id in children.iter().flatten() {
 +            let node = &tree[id];
 +            let Some(style) = node.primary_styles() else { continue };
-+            if node.is_out_of_flow() || node.element_data().is_none() {
++            if node.element_data().is_none()
++                || (node.is_out_of_flow() && (depth == 0 || node.containing_block() != Some(parent)))
++            {
 +                continue;
 +            }
 +            let display = style.clone_display();
