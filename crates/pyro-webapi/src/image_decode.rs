@@ -130,6 +130,12 @@ impl PageDom {
         self.image_decodes.borrow().contains_key(&el)
     }
 
+    /// Rejects all pending `decode()` promises on `el` with `EncodingError` (e.g. when a relevant
+    /// mutation like inserting into `<picture>` restarts image selection while a request is pending).
+    pub fn reject_image_decodes(&self, el: NodeId) {
+        reject_all(self, el);
+    }
+
     /// Whether `el` has an image request in flight: its wrappers stay kept
     /// while it is not in the document.
     pub(crate) fn image_loading(&self, el: NodeId) -> bool {

@@ -922,7 +922,7 @@ impl Dom {
                 if a != NIL && self.activated_alone_flag(self.n(idx).owner_doc) {
                     return idx == a;
                 }
-                a != NIL && (self.user_action_chain_holds(idx, a) || self.labeled_by_active_label(idx, a))
+                a != NIL && (self.user_action_chain_holds_with(idx, a, true) || self.labeled_by_active_label(idx, a))
             }
             Target => self.is_url_target(idx),
             Checked => self.checkedness_idx(idx) || self.option_selected_idx(idx),
@@ -972,7 +972,7 @@ impl Dom {
             }
             Hover => {
                 let h = self.hovered_idx(self.n(idx).owner_doc);
-                h != NIL && self.user_action_chain_holds(idx, h)
+                h != NIL && self.user_action_chain_holds_with(idx, h, true)
             }
             Defined => e.is_defined(),
             Default => {
@@ -1062,7 +1062,14 @@ impl Dom {
     }
 
     pub(crate) fn user_action_chain_holds(&self, anc: u32, node: u32) -> bool {
-        if self.top_layer().is_empty() || anc == node {
+        self.user_action_chain_holds_with(anc, node, false)
+    }
+
+    fn user_action_chain_holds_with(&self, anc: u32, node: u32, stop_at_select_picker: bool) -> bool {
+        if anc == node {
+            return true;
+        }
+        if !stop_at_select_picker && self.top_layer().is_empty() {
             return self.shadow_including_inclusive_ancestor(anc, node);
         }
         let mut cur = node;
@@ -1074,6 +1081,26 @@ impl Dom {
                 return false;
             }
             let p = self.n(cur).parent;
+            if stop_at_select_picker
+                && p != NIL
+                && self.html_local(p).is_some_and(|l| &**l == "select")
+                && self.is_select_picker_open(self.id_of(p))
+            {
+                // Elements inside an open `::picker(select)` popover (any child other than the
+                // first element child `<button>` invoker) do not propagate `:hover`/`:active` out
+                // to the `<select>` or its ancestors.
+                let first_el = {
+                    let mut c = self.n(p).first_child;
+                    while c != NIL && !self.n(c).is_element() {
+                        c = self.n(c).next;
+                    }
+                    c
+                };
+                let is_invoker = cur == first_el && self.html_local(cur).is_some_and(|l| &**l == "button");
+                if !is_invoker {
+                    return false;
+                }
+            }
             cur = if p != NIL {
                 p
             } else {

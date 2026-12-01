@@ -9289,13 +9289,11 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-11-28 23:39:03
-@@ -184,8 +184,89 @@
-         self.style
-             .mutate_box()
++++ b/style_adjuster.rs	2026-12-01 16:05:31
+@@ -186,6 +186,87 @@
              .set_adjusted_display(new_display, false);
-+    }
-+
+     }
+ 
 +    /// pyro: `display: -webkit-box` in the servo engine, which has no legacy box layout. With
 +    /// `-webkit-box-orient: vertical` and a line clamp the box is a block container whose lines
 +    /// are clamped, as in Blink and Gecko (above); the style keeps that in
@@ -9359,8 +9357,8 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        if clamps {
 +            self.style.add_flags(ComputedValueFlags::WEBKIT_LINE_CLAMP_APPLIES);
 +        }
-     }
- 
++    }
++
 +    /// pyro: a child of a legacy horizontal `-webkit-box` (laid out as flex) flexes by
 +    /// `-webkit-box-flex`, growing and shrinking alike, and its `align-self` does nothing (the
 +    /// box's `-webkit-box-align` aligns it): Blink's `LayoutDeprecatedFlexibleBox`.
@@ -9407,7 +9405,26 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// Whether we should skip any item-based display property blockification on
      /// this element.
      fn skip_item_display_fixup<E>(&self, element: Option<E>) -> bool
-@@ -392,7 +493,8 @@
+@@ -231,8 +332,16 @@
+ 
+         blockify_if!(self.style.is_root_element);
+         if !self.skip_item_display_fixup(element) {
+-            let parent_display = *layout_parent_style.get_box().get_display();
+-            blockify_if!(parent_display.is_item_container());
++            let parent_box = layout_parent_style.get_box();
++            let parent_is_base_select = *parent_box.get_appearance() == crate::values::computed::Appearance::BaseSelect
++                && matches!(
++                    *parent_box.get__moz_default_appearance(),
++                    crate::values::computed::Appearance::Listbox | crate::values::computed::Appearance::Menulist
++                );
++            if !parent_is_base_select {
++                let parent_display = *parent_box.get_display();
++                blockify_if!(parent_display.is_item_container());
++            }
+         }
+ 
+         let is_item_or_root = blockify;
+@@ -392,7 +501,8 @@
          let parent_writing_mode = *layout_parent_style.get_inherited_box().get_writing_mode();
  
          if our_writing_mode != parent_writing_mode
@@ -9417,13 +9434,10 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          {
              // TODO(emilio): Figure out if we can just set the adjusted display
              // on Gecko too and unify this code path.
-@@ -403,7 +505,52 @@
-             } else {
-                 self.style.mutate_box().set_display(Display::InlineBlock);
-             }
-+        }
-+    }
-+
+@@ -406,6 +516,51 @@
+         }
+     }
+ 
 +    /// pyro: `text-combine-upright: all` on an inline box in a vertical (not sideways) line: its
 +    /// text is combined into one upright 1em square (CSS Writing Modes 4 § 9.1.1). Laid out as an
 +    /// inline-block of `horizontal-tb` writing (`adjust_for_writing_mode` below makes it one), 1em
@@ -9437,7 +9451,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        use crate::values::specified::text::TextWrapMode;
 +        if self.style.get_inherited_text().text_combine_upright != TextCombineUpright::All {
 +            return;
-         }
++        }
 +        let parent = layout_parent_style.writing_mode;
 +        if !parent.is_vertical() || parent.is_sideways() || self.style.get_box().get_display().without_ruby() != Display::Inline {
 +            return;
@@ -9467,10 +9481,12 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        self.style
 +            .mutate_font()
 +            .set_line_height(crate::values::computed::LineHeight::Length(NonNegative(Length::new(em.px()))));
-     }
- 
++    }
++
      /// CSS overflow-x and overflow-y require some fixup as well in some cases.
-@@ -419,9 +566,14 @@
+     /// https://drafts.csswg.org/css-overflow-3/#overflow-properties
+     /// "Computed value: as specified, except with `visible`/`clip` computing to
+@@ -419,9 +574,14 @@
          }
  
          if overflow_x.is_scrollable() != overflow_y.is_scrollable() {
@@ -9487,10 +9503,19 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
      }
  
-@@ -502,6 +654,31 @@
+@@ -493,6 +653,31 @@
+             return;
          }
-     }
  
++        let pos = self.style.mutate_position();
++        if let Some(width) = new_width {
++            pos.set_contain_intrinsic_width(width);
++        }
++        if let Some(height) = new_height {
++            pos.set_contain_intrinsic_height(height);
++        }
++    }
++
 +    /// pyro: the servo build's twin of the gecko adjustment above: `content-visibility: auto`
 +    /// gives `contain-intrinsic-width` and `-height` an `auto` (computed `auto 1000vmax`, not
 +    /// `1000vmax`), whose last remembered size a skipped box then takes (WPT css-sizing
@@ -9507,19 +9532,10 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        if new_width.is_none() && new_height.is_none() {
 +            return;
 +        }
-+        let pos = self.style.mutate_position();
-+        if let Some(width) = new_width {
-+            pos.set_contain_intrinsic_width(width);
-+        }
-+        if let Some(height) = new_height {
-+            pos.set_contain_intrinsic_height(height);
-+        }
-+    }
-+
-     /// Handles the relevant sections in:
-     ///
-     /// https://drafts.csswg.org/css-display/#unbox-html
-@@ -793,7 +970,9 @@
+         let pos = self.style.mutate_position();
+         if let Some(width) = new_width {
+             pos.set_contain_intrinsic_width(width);
+@@ -793,7 +978,9 @@
              a => a,
          };
  
@@ -9530,7 +9546,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              if *self.style.get_font().get_line_height() == LineHeight::normal() {
                  return;
              }
-@@ -821,6 +1000,200 @@
+@@ -821,6 +1008,200 @@
      /// for web-compat reasons.
      /// We intentionally don't check 'list-style-image' below since we want it to use
      /// the same font as its fallback ('list-style-type') in case it fails to load.
@@ -9731,10 +9747,13 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      #[cfg(feature = "gecko")]
      fn adjust_for_marker_pseudo(&mut self, author_or_user_specified_properties: &LonghandIdSet) {
          use crate::values::computed::counters::Content;
-@@ -1032,6 +1405,31 @@
-         }
-     }
- 
+@@ -1029,7 +1410,32 @@
+             pos.set_align_self(flipped);
+         } else {
+             pos.set_justify_self(flipped);
++        }
++    }
++
 +    /// pyro: `backface-visibility: hidden` on an element participating in a 3D rendering context
 +    /// (its layout parent `preserve-3d`) makes it the containing block of its absolutely and
 +    /// fixed positioned descendants, as in Chromium (WPT css-transforms
@@ -9756,14 +9775,12 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        let display = *box_style.get_display();
 +        if display.is_none() || display.is_contents() || display.is_inline_flow() {
 +            return;
-+        }
+         }
 +        self.style.mutate_box().will_change.bits |= WillChangeBits::FIXPOS_CB_NON_SVG;
-+    }
-+
+     }
+ 
      /// Adjusts the style to account for various fixups that don't fit naturally into the cascade.
-     #[allow(unused_variables)]
-     pub fn adjust<E>(
-@@ -1064,7 +1462,20 @@
+@@ -1064,7 +1470,20 @@
          //     "Should always have an element around for non-pseudo styles"
          // );
  
@@ -9784,7 +9801,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.adjust_for_prohibited_display_contents(element);
          #[cfg(feature = "gecko")]
          {
-@@ -1072,6 +1483,8 @@
+@@ -1072,6 +1491,8 @@
              self.adjust_for_text_control_editing_root();
          }
          self.adjust_for_top_layer();
@@ -9793,7 +9810,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.blockify_if_necessary(layout_parent_style, element);
          #[cfg(feature = "gecko")]
          self.adjust_for_webkit_line_clamp();
-@@ -1082,14 +1495,25 @@
+@@ -1082,14 +1503,25 @@
              self.adjust_for_contain();
              self.adjust_for_contain_intrinsic_size();
          }

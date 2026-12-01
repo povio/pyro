@@ -746,6 +746,9 @@ impl PageHooks for Hooks {
     ) -> pyro_js::JsResult<Option<pyro_js::Value<'s>>> {
         let Some(host) = self.frames.upgrade() else { return Ok(Some(scope.null())) };
         let Some(key) = host.owner(node) else { return Ok(Some(scope.null())) };
+        if host.container_removed(key) {
+            return Ok(Some(scope.null()));
+        }
         host.document_value(scope, self.page, key).map(Some)
     }
     fn sibling_realms(&self, scope: &pyro_js::Scope<'_>) -> Vec<pyro_js::Realm> {
@@ -823,6 +826,9 @@ impl PageHooks for Hooks {
             return None;
         }
         let key = host.owner(node)?;
+        if host.container_removed(key) {
+            return None;
+        }
         match host.window_value(scope, self.page, key) {
             Ok(v) => Some(v),
             Err(e) => {
@@ -1132,6 +1138,12 @@ impl Hooks {
                             prebuilt.frame.url = request.url.clone();
                         }
                         if let Some(dom) = &prebuilt.frame.page_dom {
+                            // `window.open(url)` starts the initial navigation synchronously before
+                            // returning the new WindowProxy, so listeners added after `open()` must
+                            // not observe `beforeunload` for that initial about:blank navigation.
+                            if !request.url.is_empty() && !request.url.eq_ignore_ascii_case("about:blank") {
+                                dom.mark_before_unload_fired(true);
+                            }
                             ticket.attach_page(dom);
                         }
                         ticket.set_prebuilt(Box::new(prebuilt));
@@ -1676,6 +1688,7 @@ fn permissions_policy_in(
             sandboxed: container.sandboxed,
             sandbox_src_origin: container.sandbox_src_origin.as_deref(),
             child_precursor: child_precursor.as_deref(),
+            opaque_src: container.opaque_src,
         },
         child_origin.as_deref(),
     )

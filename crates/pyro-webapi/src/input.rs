@@ -249,6 +249,11 @@ pub fn focus_element_with_options(page: &Rc<PageDom>, el: NodeId, prevent_scroll
             return;
         }
     };
+    let prevent_scroll = prevent_scroll || {
+        let dom = page.dom.borrow();
+        dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "option")
+            && dom.option_nearest_select(el).ok().flatten().is_some_and(|s| dom.is_select_picker_open(s))
+    };
     if let Some(token) = request_focus(page, FocusTarget::Element(el), prevent_scroll) {
         focus_element_with_transition(page, el, &token);
     }
@@ -1486,6 +1491,14 @@ fn keyboard_click(page: &Rc<PageDom>, el: NodeId) {
 }
 
 fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
+    let owner = page
+        .dom
+        .borrow()
+        .node_document(el)
+        .ok()
+        .and_then(|d| crate::custom::document_page(page, d))
+        .unwrap_or_else(|| page.clone());
+    let page = &owner;
     let (url, target, noopener, referrer_policy, pings) = {
         let dom = page.dom.borrow();
         // An `<area>` that is not connected is not followed (its activation behavior needs it
@@ -2523,7 +2536,7 @@ fn control_key_action(page: &Rc<PageDom>, el: NodeId, key: &str) -> bool {
 /// user) unless it is disabled, `input` and `change` fire when the selection changed, and the
 /// picker closes with the select focused.
 fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId) {
-    let (select, index) = {
+    let (select, option, index, multiple) = {
         let dom = page.dom.borrow();
         let mut cur = Some(target);
         let mut option = None;
@@ -2546,15 +2559,24 @@ fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId) {
         let Some(index) = dom.select_options(select).ok().and_then(|o| o.iter().position(|&x| x == option)) else {
             return;
         };
-        (select, index)
+        let multiple = dom.has_attribute(select, "multiple").unwrap_or(false);
+        (select, option, index, multiple)
     };
     let changed = {
         let mut dom = page.dom.borrow_mut();
-        let before = dom.selected_index(select).ok();
-        let _ = dom.set_selected_index(select, index as i32);
-        dom.selected_index(select).ok() != before
+        if multiple {
+            let selected = dom.option_selected(option).unwrap_or(false);
+            let _ = dom.set_option_selected(option, !selected);
+            true
+        } else {
+            let before = dom.selected_index(select).ok();
+            let _ = dom.set_selected_index(select, index as i32);
+            dom.selected_index(select).ok() != before
+        }
     };
-    crate::popover::hide_select_picker(page, select, true);
+    if !multiple {
+        crate::popover::hide_select_picker(page, select, true);
+    }
     if changed {
         fire_control_change(page, select);
     }
@@ -2564,8 +2586,8 @@ fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId) {
 /// `multiple` or a display size above 1), or inside one: as Chromium, the option becomes the only
 /// selected option (selectedness set by the user, so dirty) unless it is disabled or the select
 /// is; `input` and `change` fire when the selection changed.
-fn listbox_option_mousedown(page: &Rc<PageDom>, target: NodeId) {
-    let (select, index) = {
+fn listbox_option_mousedown(page: &Rc<PageDom>, target: NodeId, is_touch: bool) {
+    let (select, option, index, multiple) = {
         let dom = page.dom.borrow();
         let mut cur = Some(target);
         let mut option = None;
@@ -2583,8 +2605,14 @@ fn listbox_option_mousedown(page: &Rc<PageDom>, target: NodeId) {
         let Some(option) = option else { return };
         let Some(select) = dom.option_nearest_select(option).ok().flatten() else { return };
         let multiple = dom.has_attribute(select, "multiple").unwrap_or(false);
-        let size = dom.get_attribute(select, "size").ok().flatten().and_then(|s| s.trim().parse::<u32>().ok());
-        if !multiple && size.is_none_or(|s| s <= 1) {
+        let size = dom
+            .get_attribute(select, "size")
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&s| s > 0)
+            .unwrap_or(if multiple { 4 } else { 1 });
+        if size <= 1 {
             return;
         }
         if dom.is_disabled(select).unwrap_or(true) || dom.is_disabled(option).unwrap_or(true) {
@@ -2593,13 +2621,19 @@ fn listbox_option_mousedown(page: &Rc<PageDom>, target: NodeId) {
         let Some(index) = dom.select_options(select).ok().and_then(|o| o.iter().position(|&x| x == option)) else {
             return;
         };
-        (select, index)
+        (select, option, index, multiple)
     };
     let changed = {
         let mut dom = page.dom.borrow_mut();
-        let before = dom.selected_options(select).unwrap_or_default();
-        let _ = dom.set_selected_index(select, index as i32);
-        dom.selected_options(select).unwrap_or_default() != before
+        if is_touch && multiple {
+            let selected = dom.option_selected(option).unwrap_or(false);
+            let _ = dom.set_option_selected(option, !selected);
+            true
+        } else {
+            let before = dom.selected_options(select).unwrap_or_default();
+            let _ = dom.set_selected_index(select, index as i32);
+            dom.selected_options(select).unwrap_or_default() != before
+        }
     };
     if changed {
         fire_control_change(page, select);
@@ -2654,16 +2688,25 @@ fn select_picker_key(page: &Rc<PageDom>, target: NodeId, key: &str) -> bool {
     };
     match key {
         "Enter" | " " => {
+            let multiple = page.dom.borrow().has_attribute(select, "multiple").unwrap_or(false);
             let changed = {
                 let mut dom = page.dom.borrow_mut();
-                let before = dom.selected_index(select).ok();
-                let index = dom.select_options(select).ok().and_then(|o| o.iter().position(|&x| x == option));
-                if let Some(index) = index {
-                    let _ = dom.set_selected_index(select, index as i32);
+                if multiple {
+                    let selected = dom.option_selected(option).unwrap_or(false);
+                    let _ = dom.set_option_selected(option, !selected);
+                    true
+                } else {
+                    let before = dom.selected_index(select).ok();
+                    let index = dom.select_options(select).ok().and_then(|o| o.iter().position(|&x| x == option));
+                    if let Some(index) = index {
+                        let _ = dom.set_selected_index(select, index as i32);
+                    }
+                    dom.selected_index(select).ok() != before
                 }
-                dom.selected_index(select).ok() != before
             };
-            crate::popover::hide_select_picker(page, select, true);
+            if !multiple {
+                crate::popover::hide_select_picker(page, select, true);
+            }
             if changed {
                 fire_control_change(page, select);
             }
@@ -2808,12 +2851,13 @@ fn option_typeahead(page: &Rc<PageDom>, option: NodeId, text: &str) -> bool {
     let now = crate::event::page_now_ms(page);
     let search = {
         let mut state = page.option_typeahead.borrow_mut();
-        if now - state.1 > 1000.0 {
-            state.0.clear();
+        if state.0 != Some(select) || now - state.2 > 1000.0 {
+            state.0 = Some(select);
+            state.1.clear();
         }
-        state.0.push_str(&typed);
-        state.1 = now;
-        state.0.clone()
+        state.1.push_str(&typed);
+        state.2 = now;
+        state.1.clone()
     };
     // The same key typed again cycles through the options starting with it.
     let first = search.chars().next().unwrap_or(' ');
@@ -4686,7 +4730,7 @@ fn dispatch_mouse_inner(
             // option of a list box picks it.
             if pd && md && m.button == MouseButton::Left && !page.is_disposed() {
                 crate::popover::select_picker_mousedown(page, target);
-                listbox_option_mousedown(page, target);
+                listbox_option_mousedown(page, target, touch.is_some());
             }
             // Chromium on Linux and macOS opens the context menu on the
             // press, whether or not the page canceled it (Windows waits for
