@@ -1972,7 +1972,7 @@
       return j ? j.mat : null;
     }
     if (sp.kind === 'anchor') {
-      if (sp.anchor._deleted) return null;
+      if (sp.anchor._deleted || sp.anchor._paused) return null;
       return sp.anchor._mat;
     }
     if (sp.kind === 'plane') {
@@ -2240,9 +2240,15 @@
       const anchorMat = matMul(spMat, pose.matrix);
       const dev = ss.device;
       if (dev && dev.anchorCreationCallback) {
-        return PromiseC.resolve(dev.anchorCreationCallback(pose, space)).then((ok) => {
+        const anchor = new XRAnchor(token, f.session, anchorMat);
+        const anchorController = {
+          setAnchorOrigin(origin) { anchor._mat = matFromFakeTransform(origin); },
+          pauseTracking() { anchor._paused = true; },
+          resumeTracking() { anchor._paused = false; },
+          stopTracking() { anchor._deleted = true; ss.anchors.delete(anchor); },
+        };
+        return PromiseC.resolve(dev.anchorCreationCallback(pose, anchorController)).then((ok) => {
           if (ok === false) throw dom('Anchor creation rejected.', 'OperationError');
-          const anchor = new XRAnchor(token, f.session, anchorMat);
           ss.anchors.add(anchor);
           return anchor;
         });
@@ -2489,6 +2495,15 @@
       if (d.baseLayer !== undefined) { base.baseLayer = d.baseLayer; base.layers = []; }
       if (d.layers !== undefined) {
         const list = Array.from(d.layers);
+        if (new SetC(list).size !== list.length) {
+          throw new TypeErrorC('Duplicate layers in renderState.');
+        }
+        for (const l of list) {
+          const wl = webglLayers.get(l);
+          if (wl && wl.session !== this) {
+            throw new TypeErrorC('Layer does not belong to this session.');
+          }
+        }
         if (!ss.enabledFeatures.has('layers') && list.some((l) => !(l instanceof XRProjectionLayer))) {
           throw dom('Non-projection layers require the layers feature.', 'NotSupportedError');
         }
@@ -2677,14 +2692,14 @@
       if (init.selectionStarted) this.selecting = true;
       this._attachToActiveSessions();
       if (init.selectionClicked) {
-        this._fireInputEvent('selectstart');
-        this._fireInputEvent('select');
-        this._fireInputEvent('selectend');
+        this._fireClickSequence();
       }
     }
     _makeSourceForSession(sessionObj) {
       const targetRaySpace = new XRSpace(token, { kind: 'input-ray', session: sessionObj, ctrl: this });
-      const gripSpace = this.gripOrigin ? new XRSpace(token, { kind: 'input-grip', session: sessionObj, ctrl: this }) : null;
+      const gripSpace = (this.gripOrigin || this.targetRayMode === 'tracked-pointer')
+        ? new XRSpace(token, { kind: 'input-grip', session: sessionObj, ctrl: this })
+        : null;
       let hand = null;
       const ss = sessions.get(sessionObj);
       if (this.handJoints && ss && ss.enabledFeatures.has('hand-tracking')) {
@@ -2744,9 +2759,60 @@
         });
       }
     }
-    setHandedness(h) { this.handedness = h; this._syncSources(); }
-    setTargetRayMode(m) { this.targetRayMode = m; this._syncSources(); }
-    setProfiles(p) { this.profiles = O.freeze(Array.from(p)); this._syncSources(); }
+    _fireClickSequence() {
+      for (const [s, src] of this.sourceBySession) {
+        const ss = sessions.get(s);
+        if (!ss || ss.ended) continue;
+        task(() => {
+          if (ss.ended) return;
+          const dispatch = (name) => {
+            const frame = new XRFrame(token, s, performance.now(), false);
+            const f = xrFrames.get(frame);
+            f.active = true;
+            try {
+              fire(s, new XRInputSourceEvent(name, { frame, inputSource: src }));
+            } finally {
+              f.active = false;
+            }
+          };
+          dispatch('selectstart');
+          if (!ss.ended) dispatch('select');
+          dispatch('selectend');
+        });
+      }
+    }
+    _recreateSources() {
+      for (const [s, oldSrc] of Array.from(this.sourceBySession.entries())) {
+        const oldSt = inputSourcesMap.get(oldSrc);
+        if (oldSt && oldSt.gamepad) oldSt.gamepad.connected = false;
+        const ss = sessions.get(s);
+        if (!ss || ss.ended) continue;
+        const newSrc = this._makeSourceForSession(s);
+        const idx = ss.inputList.indexOf(oldSrc);
+        if (idx >= 0) ss.inputList[idx] = newSrc;
+        else ss.inputList.push(newSrc);
+        task(() => {
+          if (!ss.ended) fire(s, new XRInputSourcesChangeEvent('inputsourceschange', { session: s, added: [newSrc], removed: [oldSrc] }));
+        });
+      }
+    }
+    setHandedness(h) {
+      if (this.handedness === h) return;
+      this.handedness = h;
+      this._recreateSources();
+    }
+    setTargetRayMode(m) {
+      if (this.targetRayMode === m) return;
+      this.targetRayMode = m;
+      this._recreateSources();
+    }
+    setProfiles(p) {
+      const next = Array.from(p);
+      const same = next.length === this.profiles.length && next.every((v, i) => v === this.profiles[i]);
+      if (same) return;
+      this.profiles = O.freeze(next);
+      this._recreateSources();
+    }
     setGripOrigin(t, emulated = false) { this.gripOrigin = matFromFakeTransform(t); this.emulatedPosition = !!emulated; this._syncSources(); }
     clearGripOrigin() { this.gripOrigin = null; this._syncSources(); }
     setPointerOrigin(t, emulated = false) { this.pointerOrigin = t ? matFromFakeTransform(t) : null; this.emulatedPosition = !!emulated; }
@@ -2892,6 +2958,32 @@
     setViews(views, secondaryViews = []) {
       this.views = Array.from(views || []);
       this.secondaryViews = Array.from(secondaryViews || []);
+      for (const s of sessionsActive) {
+        const ss = sessions.get(s);
+        if (!ss || ss.ended || ss.device !== this) continue;
+        for (let idx = 0; idx < this.views.length; idx++) {
+          const v = this.views[idx];
+          if (v && v.visibilityMask) {
+            const vm = v.visibilityMask;
+            const eye = v.eye || 'none';
+            const verts = new Float32ArrayC(vm.vertices || []);
+            const inds = new Uint32Array(vm.indices || []);
+            const viewIndex = idx;
+            task(() => {
+              if (ss.ended) return;
+              const ev = new EventC('visibilitymaskchange');
+              O.defineProperties(ev, {
+                session: { value: s, enumerable: true },
+                eye: { value: eye, enumerable: true },
+                index: { value: viewIndex, enumerable: true },
+                vertices: { value: verts, enumerable: true },
+                indices: { value: inds, enumerable: true },
+              });
+              fire(s, ev);
+            });
+          }
+        }
+      }
     }
     setFloorOrigin(origin) { this.floorOrigin = matFromFakeTransform(origin); }
     clearFloorOrigin() { this.floorOrigin = null; }
