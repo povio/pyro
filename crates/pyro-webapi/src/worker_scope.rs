@@ -1536,6 +1536,15 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
     }
 
     fn fetch(&self, realm: &Realm, url: String, request: pyro_js::ModuleRequest) {
+        if url.starts_with("https://opaque.invalid/") {
+            if let Ok(s) = realm.scope() {
+                let e = JsError::Type("Failed to resolve module specifier.".into());
+                if let Err(e) = request.reject(&s, &e) {
+                    s.report_exception(&e);
+                }
+            }
+            return;
+        }
         // HTML HostLoadImportedModule: `import()` in a ServiceWorkerGlobalScope
         // fails with a TypeError, at once (no task, no microtask checkpoint).
         if self.service_graph.as_ref().is_some_and(|loading| !loading.get()) {
@@ -2054,7 +2063,8 @@ impl JsClass for WorkerGlobalScope {
                 let name = url.to_string();
                 if sw {
                     if let Some((text, muted)) = g.script_resource_map.borrow().get(&name).cloned() {
-                        scripts.push((text, name, muted));
+                        let eval_url = if muted { "https://opaque.invalid/pyro-sanitized".to_owned() } else { name.clone() };
+                        scripts.push((text, name, eval_url, muted));
                         continue;
                     }
                     if g.sw_installed.get() {
@@ -2100,6 +2110,7 @@ impl JsClass for WorkerGlobalScope {
                 // MIME type; text/html, text/plain, application/octet-stream ... fail.
                 // A response without a Content-Type is let through, as before.
                 let mut muted = false;
+                let mut eval_url = name.clone();
                 if let Some((mime, final_url)) = &response {
                     // A service worker's imports must have a JavaScript MIME type, an absent one fails too.
                     if (!mime.is_empty() || sw) && !pyro_net::is_javascript_mime(mime) {
@@ -2112,15 +2123,19 @@ impl JsClass for WorkerGlobalScope {
                     // (Only a response from another http(s) origin: a `data:` or `blob:` script is
                     // CORS-same-origin, its errors are the script's own; WPT importScripts/004, 006.)
                     muted = matches!(final_url.scheme(), "http" | "https") && !pyro_net::cors::same_origin(final_url, &g.url);
+                    // HTML "create a classic script": a cross-origin no-cors script's base URL is
+                    // null (sanitized so relative `import()` fails while absolute succeeds); a
+                    // same-origin script's base URL is its response URL (after redirects).
+                    eval_url = if muted { "https://opaque.invalid/pyro-sanitized".to_owned() } else { final_url.to_string() };
                 }
                 let text = script_text(&bytes);
                 if sw {
                     g.script_resource_map.borrow_mut().insert(name.clone(), (text.clone(), muted));
                 }
-                scripts.push((text, name, muted));
+                scripts.push((text, name, eval_url, muted));
             }
-            for (text, name, muted) in scripts {
-                match s.eval(&text, Some(&name), 1) {
+            for (text, name, eval_url, muted) in scripts {
+                match s.eval(&text, Some(&eval_url), 1) {
                     // HTML "run a classic script", rethrow errors: a muted script's
                     // error is a NetworkError, so nothing of it leaks (step 8.2).
                     Err(JsError::Terminated) => return Err(JsError::Terminated),

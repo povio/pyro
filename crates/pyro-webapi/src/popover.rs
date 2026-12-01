@@ -60,6 +60,9 @@ pub(crate) struct PopoverState {
     previously_focused: RefCell<FxHashMap<NodeId, NodeId>>,
     /// Popovers being shown or hidden ("popover showing or hiding").
     busy: RefCell<FxHashSet<NodeId>>,
+    /// Computed `(select appearance, ::picker(select) appearance)` at the moment each select's
+    /// picker opened; if either changes while open, the picker closes (HTML customizable select).
+    select_picker_appearances: RefCell<FxHashMap<NodeId, (String, String)>>,
     /// How many closing `beforetoggle` events are being fired by the hide steps right now: a
     /// popover cannot be shown from one (Chrome throws InvalidStateError from `showPopover()`,
     /// so a handler cannot reopen or open what the hide in progress is closing).
@@ -778,6 +781,40 @@ pub(crate) fn has_select_picker(page: &PageDom, select: NodeId) -> bool {
     page.layout().computed_style_value(&dom, select, "appearance") == "base-select"
 }
 
+fn select_picker_appearance_pair(page: &Rc<PageDom>, select: NodeId) -> (String, String) {
+    let dom = page.dom.borrow();
+    let layout = page.layout();
+    let select_app = layout.computed_style_value(&dom, select, "appearance");
+    let picker_app = layout.computed_pseudo_style_value(
+        &dom,
+        select,
+        &pyro_dom::stylo::PseudoElement::PickerSelect,
+        "appearance",
+    );
+    (select_app, picker_app)
+}
+
+/// Closes any open `<select>` picker whose `<select>` or `::picker(select)` computed `appearance`
+/// changed since the picker opened (HTML customizable select).
+pub fn check_select_picker_appearances(page: &Rc<PageDom>) {
+    let tracked: Vec<(NodeId, (String, String))> = page
+        .popover
+        .select_picker_appearances
+        .borrow()
+        .iter()
+        .map(|(&id, pair)| (id, pair.clone()))
+        .collect();
+    for (select, expected) in tracked {
+        if !page.dom.borrow().is_select_picker_open(select) {
+            page.popover.select_picker_appearances.borrow_mut().remove(&select);
+            continue;
+        }
+        if select_picker_appearance_pair(page, select) != expected {
+            hide_select_picker(page, select, false);
+        }
+    }
+}
+
 /// Opens a select's picker. The picker is an auto popover: auto popovers that do not hold the
 /// select close first, light dismiss, a close request, an auto popover or a dialog shown later
 /// close it. For a customizable (`appearance: base-select`) select, the selected option takes the
@@ -787,12 +824,20 @@ pub(crate) fn show_select_picker(page: &Rc<PageDom>, select: NodeId) {
         return;
     }
     let customizable = has_select_picker(page, select);
+    let before_appearance = select_picker_appearance_pair(page, select);
     let ancestor = topmost_popover_ancestor(&page.dom.borrow(), select, PopoverStack::Auto, None);
     hide_all_popovers_until(page, ancestor, false, true);
     let previous = focused(page);
     if page.dom.borrow_mut().set_select_picker_open(select, true).is_err() {
         return;
     }
+    // If matching `:open` changed the `<select>` or `::picker(select)` computed `appearance`,
+    // immediately close the picker (no oscillation; WPT `switch-picker-appearance.html`).
+    if select_picker_appearance_pair(page, select) != before_appearance {
+        let _ = page.dom.borrow_mut().set_select_picker_open(select, false);
+        return;
+    }
+    page.popover.select_picker_appearances.borrow_mut().insert(select, before_appearance);
     page.popover.watchers.establish(Watcher::Element(select));
     if let Some(prev) = previous {
         page.popover.previously_focused.borrow_mut().insert(select, prev);
@@ -848,6 +893,7 @@ pub(crate) fn hide_select_picker(page: &Rc<PageDom>, select: NodeId, focus_selec
         return;
     }
     let _ = page.dom.borrow_mut().set_select_picker_open(select, false);
+    page.popover.select_picker_appearances.borrow_mut().remove(&select);
     remove_watcher(page, select);
     page.popover.previously_focused.borrow_mut().remove(&select);
     let inside = focused(page).is_some_and(|f| f != select && page.dom.borrow().contains(select, f).unwrap_or(false));
