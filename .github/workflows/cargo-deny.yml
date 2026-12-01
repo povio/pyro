@@ -40,6 +40,9 @@ jobs:
       # deny.toml tolerates RUSTSEC-2026-0620 only because every build uses a stable toolchain: keep that true.
       - name: no nightly toolchain anywhere
         run: bash scripts/ci/check-stable-toolchain.sh
+      # Enforce Cargo.toml's no-V8 policy against the dependency graph and crate sources.
+      - name: no V8 in dependency graph
+        run: bash scripts/check-no-v8.sh
       # Fetches the RustSec advisory database itself. Warnings (duplicate versions) don't fail; errors do.
       - name: cargo deny check
         run: cargo deny --locked check --show-stats

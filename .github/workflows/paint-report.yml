@@ -57,7 +57,7 @@ jobs:
             packages/pyro
       - uses: oven-sh/setup-bun@v2
         with:
-          bun-version: '1.4.3'
+          bun-version: '1.4.4'
       - name: Install the report's dependencies
         working-directory: bench
         run: bun install --frozen-lockfile

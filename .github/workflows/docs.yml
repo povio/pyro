@@ -43,7 +43,7 @@ jobs:
       run:
         working-directory: website
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
       - name: Fetch the WPT results
         working-directory: .
         run: |
@@ -54,9 +54,11 @@ jobs:
             echo "::warning::no wpt-results branch; the status page is a placeholder"
           fi
       - uses: oven-sh/setup-bun@v2
-      - uses: actions/setup-node@v4
         with:
-          node-version: 22
+          bun-version: '1.4.4'
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
       - run: bun install --frozen-lockfile
       - run: bun run build
       - name: Deploy to Robodev
