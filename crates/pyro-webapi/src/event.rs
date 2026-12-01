@@ -140,6 +140,7 @@ pub struct EventFields {
     pub data: Option<String>,
     pub input_type: String,
     pub(crate) editing_range: Option<Box<(TargetKey, crate::range::StaticRangeData)>>,
+    pub(crate) target_ranges: Vec<Rc<crate::range::RangeOwner>>,
     pub pointer_id: i32,
     pub pointer_type: String,
     pub is_primary: bool,
@@ -924,6 +925,17 @@ fn fill_input<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) 
     };
     f.input_type = get_str(init, "inputType")?;
     f.is_composing = get_bool(init, "isComposing")?;
+    if let Some(list) = init.map(|o| o.get_atom("targetRanges")).transpose()?.filter(|v| !v.is_undefined()) {
+        let ranges = s.sequence(list, "targetRanges")?;
+        let len = ranges.get_atom("length")?.to_number()? as u32;
+        for i in 0..len {
+            let item = ranges.get_index(i)?;
+            let sr = s.unwrap::<crate::range::StaticRange>(item).ok_or_else(|| {
+                JsError::Type("Failed to construct 'InputEvent': targetRanges must hold StaticRanges.".into())
+            })?;
+            f.target_ranges.push(crate::range::RangeOwner::from_static(&sr)?);
+        }
+    }
     Ok(())
 }
 
@@ -1991,6 +2003,26 @@ impl JsClass for InputEvent {
                     let range = s.wrap::<crate::range::StaticRange>(data, None)?;
                     return Ok(s.array(&[range.value()])?.value());
                 }
+            }
+            if !fields.target_ranges.is_empty() {
+                let current_target = e.state.borrow().current_target;
+                let mut out = Vec::with_capacity(fields.target_ranges.len());
+                for owner in &fields.target_ranges {
+                    let (start, end) = (owner.live.start(), owner.live.end());
+                    if let Some(ct) = current_target {
+                        let dom = owner.page.dom.borrow();
+                        let visible = |node: pyro_dom::NodeId| {
+                            let key = TargetKey::Node(node.index());
+                            dom.retarget_live(key, ct) == key
+                        };
+                        if !visible(start.0) || !visible(end.0) {
+                            continue;
+                        }
+                    }
+                    let data = crate::range::StaticRangeData::from_points(&owner.page, start, end)?;
+                    out.push(s.wrap::<crate::range::StaticRange>(data, None)?.value());
+                }
+                return Ok(s.array(&out)?.value());
             }
             Ok(s.array(&[])?.value())
         });

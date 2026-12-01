@@ -974,6 +974,437 @@
   enumerate(EyeDropper);
   tag(EyeDropper, 'EyeDropper');
 
+  // Web Speech API (https://webaudio.github.io/web-speech-api/)
+  function speechHandler(proto, type, brand, iface) {
+    const map = new WeakMap();
+    const attr = 'on' + type;
+    const desc = O.getOwnPropertyDescriptor({
+      get [attr]() {
+        if (!brand.has(this)) throw illegalOp(attr, iface);
+        return map.get(this)?.value ?? null;
+      },
+      set [attr](v) {
+        if (!brand.has(this)) throw illegalOp(attr, iface);
+        const old = map.get(this);
+        if (typeof v !== 'function' && !(v !== null && typeof v === 'object')) {
+          if (old) {
+            this.removeEventListener(type, old.fn);
+            map.delete(this);
+          }
+        } else if (old) {
+          old.value = v;
+        } else {
+          const entry = {
+            value: v,
+            fn: (e) => (typeof entry.value === 'function' ? entry.value.call(this, e) : undefined),
+          };
+          map.set(this, entry);
+          this.addEventListener(type, entry.fn);
+        }
+      },
+    }, attr);
+    desc.enumerable = true;
+    desc.configurable = true;
+    defineProperty(proto, attr, desc);
+  }
+
+  const grammarData = new WeakMap();
+  class SpeechGrammar {
+    constructor() {
+      ownTag(this, 'SpeechGrammar');
+      grammarData.set(this, { src: '', weight: 1 });
+    }
+    get src() {
+      const d = grammarData.get(this);
+      if (!d) throw illegalOp('src', 'SpeechGrammar');
+      return d.src;
+    }
+    set src(v) {
+      const d = grammarData.get(this);
+      if (!d) throw illegalOp('src', 'SpeechGrammar');
+      d.src = String(v);
+    }
+    get weight() {
+      const d = grammarData.get(this);
+      if (!d) throw illegalOp('weight', 'SpeechGrammar');
+      return d.weight;
+    }
+    set weight(v) {
+      const d = grammarData.get(this);
+      if (!d) throw illegalOp('weight', 'SpeechGrammar');
+      d.weight = Number(v);
+    }
+  }
+  enumerate(SpeechGrammar);
+  tag(SpeechGrammar, 'SpeechGrammar');
+
+  const grammarListData = new WeakMap();
+  class SpeechGrammarList {
+    constructor() {
+      ownTag(this, 'SpeechGrammarList');
+      grammarListData.set(this, []);
+    }
+    get length() {
+      const list = grammarListData.get(this);
+      if (!list) throw illegalOp('length', 'SpeechGrammarList');
+      return list.length;
+    }
+    item(index) {
+      const list = grammarListData.get(this);
+      if (!list) throw illegalOp('item', 'SpeechGrammarList');
+      const i = index >>> 0;
+      return i < list.length ? list[i] : null;
+    }
+    addFromURI(src, weight = 1) {
+      const list = grammarListData.get(this);
+      if (!list) throw illegalOp('addFromURI', 'SpeechGrammarList');
+      const g = new SpeechGrammar();
+      g.src = String(src);
+      g.weight = weight === undefined ? 1 : Number(weight);
+      const idx = list.length;
+      list.push(g);
+      this[idx] = g;
+    }
+    addFromString(string, weight = 1) {
+      const list = grammarListData.get(this);
+      if (!list) throw illegalOp('addFromString', 'SpeechGrammarList');
+      const g = new SpeechGrammar();
+      g.src = 'data:application/xml,' + encodeURIComponent(String(string));
+      g.weight = weight === undefined ? 1 : Number(weight);
+      const idx = list.length;
+      list.push(g);
+      this[idx] = g;
+    }
+    [Symbol.iterator]() {
+      const list = grammarListData.get(this);
+      if (!list) throw illegalOp(Symbol.iterator, 'SpeechGrammarList');
+      return list[Symbol.iterator]();
+    }
+  }
+  enumerate(SpeechGrammarList);
+  tag(SpeechGrammarList, 'SpeechGrammarList');
+
+  const recoErrorData = new WeakMap();
+  class SpeechRecognitionErrorEvent extends EventC {
+    constructor(type, init = undefined) {
+      super(type, init);
+      ownTag(this, 'SpeechRecognitionErrorEvent');
+      const error = init != null && init.error !== undefined ? String(init.error) : '';
+      const message = init != null && init.message !== undefined ? String(init.message) : '';
+      recoErrorData.set(this, { error, message });
+    }
+    get error() {
+      const d = recoErrorData.get(this);
+      if (!d) throw illegalOp('error', 'SpeechRecognitionErrorEvent');
+      return d.error;
+    }
+    get message() {
+      const d = recoErrorData.get(this);
+      if (!d) throw illegalOp('message', 'SpeechRecognitionErrorEvent');
+      return d.message;
+    }
+  }
+  enumerate(SpeechRecognitionErrorEvent);
+  tag(SpeechRecognitionErrorEvent, 'SpeechRecognitionErrorEvent');
+
+  const recoData = new WeakMap();
+  class SpeechRecognition extends EventTargetC {
+    constructor() {
+      super();
+      ownTag(this, 'SpeechRecognition');
+      recoData.set(this, {
+        grammars: new SpeechGrammarList(),
+        lang: '',
+        continuous: false,
+        interimResults: false,
+        maxAlternatives: 1,
+        processLocally: false,
+        phrases: [],
+        started: false,
+      });
+    }
+    get grammars() {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('grammars', 'SpeechRecognition');
+      return d.grammars;
+    }
+    set grammars(v) {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('grammars', 'SpeechRecognition');
+      if (!grammarListData.has(v)) throw new TypeErrorC("Failed to set the 'grammars' property on 'SpeechRecognition': Failed to convert value to 'SpeechGrammarList'.");
+      d.grammars = v;
+    }
+    get lang() {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('lang', 'SpeechRecognition');
+      return d.lang;
+    }
+    set lang(v) {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('lang', 'SpeechRecognition');
+      d.lang = String(v);
+    }
+    get continuous() {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('continuous', 'SpeechRecognition');
+      return d.continuous;
+    }
+    set continuous(v) {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('continuous', 'SpeechRecognition');
+      d.continuous = Boolean(v);
+    }
+    get interimResults() {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('interimResults', 'SpeechRecognition');
+      return d.interimResults;
+    }
+    set interimResults(v) {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('interimResults', 'SpeechRecognition');
+      d.interimResults = Boolean(v);
+    }
+    get maxAlternatives() {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('maxAlternatives', 'SpeechRecognition');
+      return d.maxAlternatives;
+    }
+    set maxAlternatives(v) {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('maxAlternatives', 'SpeechRecognition');
+      d.maxAlternatives = v >>> 0;
+    }
+    get processLocally() {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('processLocally', 'SpeechRecognition');
+      return d.processLocally;
+    }
+    set processLocally(v) {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('processLocally', 'SpeechRecognition');
+      d.processLocally = Boolean(v);
+    }
+    get phrases() {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('phrases', 'SpeechRecognition');
+      return d.phrases;
+    }
+    set phrases(v) {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('phrases', 'SpeechRecognition');
+      d.phrases = Array.from(v);
+    }
+    start() {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('start', 'SpeechRecognition');
+      if (!native.active()) {
+        throw new DOMExceptionC("Failed to execute 'start' on 'SpeechRecognition': The document is not fully active.", 'InvalidStateError');
+      }
+      if (d.started) {
+        throw new DOMExceptionC("Failed to execute 'start' on 'SpeechRecognition': recognition has already started.", 'InvalidStateError');
+      }
+      d.started = true;
+      const self = this;
+      globalThis.setTimeout(() => {
+        if (!d.started) return;
+        self.dispatchEvent(new EventC('start'));
+        globalThis.setTimeout(() => {
+          if (!d.started) return;
+          self.dispatchEvent(new SpeechRecognitionErrorEvent('error', { error: 'audio-capture', message: '' }));
+        }, 0);
+      }, 0);
+    }
+    stop() {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('stop', 'SpeechRecognition');
+      if (!d.started) return;
+      d.started = false;
+      const self = this;
+      globalThis.setTimeout(() => {
+        self.dispatchEvent(new EventC('end'));
+      }, 0);
+    }
+    abort() {
+      const d = recoData.get(this);
+      if (!d) throw illegalOp('abort', 'SpeechRecognition');
+      if (!d.started) return;
+      d.started = false;
+      const self = this;
+      globalThis.setTimeout(() => {
+        self.dispatchEvent(new EventC('end'));
+      }, 0);
+    }
+  }
+  for (const ev of ['audiostart', 'soundstart', 'speechstart', 'speechend', 'soundend', 'audioend', 'result', 'nomatch', 'error', 'start', 'end']) {
+    speechHandler(SpeechRecognition.prototype, ev, recoData, 'SpeechRecognition');
+  }
+  enumerate(SpeechRecognition);
+  tag(SpeechRecognition, 'SpeechRecognition');
+
+  const utteranceData = new WeakMap();
+  class SpeechSynthesisUtterance extends EventTargetC {
+    constructor(text = undefined) {
+      super();
+      ownTag(this, 'SpeechSynthesisUtterance');
+      utteranceData.set(this, {
+        text: text === undefined ? '' : String(text),
+        lang: '',
+        voice: null,
+        volume: 1,
+        rate: 1,
+        pitch: 1,
+      });
+    }
+    get text() {
+      const d = utteranceData.get(this);
+      if (!d) throw illegalOp('text', 'SpeechSynthesisUtterance');
+      return d.text;
+    }
+    set text(v) {
+      const d = utteranceData.get(this);
+      if (!d) throw illegalOp('text', 'SpeechSynthesisUtterance');
+      d.text = String(v);
+    }
+    get lang() {
+      const d = utteranceData.get(this);
+      if (!d) throw illegalOp('lang', 'SpeechSynthesisUtterance');
+      return d.lang;
+    }
+    set lang(v) {
+      const d = utteranceData.get(this);
+      if (!d) throw illegalOp('lang', 'SpeechSynthesisUtterance');
+      d.lang = String(v);
+    }
+    get voice() {
+      const d = utteranceData.get(this);
+      if (!d) throw illegalOp('voice', 'SpeechSynthesisUtterance');
+      return d.voice;
+    }
+    set voice(v) {
+      const d = utteranceData.get(this);
+      if (!d) throw illegalOp('voice', 'SpeechSynthesisUtterance');
+      d.voice = v === null ? null : v;
+    }
+    get volume() {
+      const d = utteranceData.get(this);
+      if (!d) throw illegalOp('volume', 'SpeechSynthesisUtterance');
+      return d.volume;
+    }
+    set volume(v) {
+      const d = utteranceData.get(this);
+      if (!d) throw illegalOp('volume', 'SpeechSynthesisUtterance');
+      d.volume = Number(v);
+    }
+    get rate() {
+      const d = utteranceData.get(this);
+      if (!d) throw illegalOp('rate', 'SpeechSynthesisUtterance');
+      return d.rate;
+    }
+    set rate(v) {
+      const d = utteranceData.get(this);
+      if (!d) throw illegalOp('rate', 'SpeechSynthesisUtterance');
+      d.rate = Number(v);
+    }
+    get pitch() {
+      const d = utteranceData.get(this);
+      if (!d) throw illegalOp('pitch', 'SpeechSynthesisUtterance');
+      return d.pitch;
+    }
+    set pitch(v) {
+      const d = utteranceData.get(this);
+      if (!d) throw illegalOp('pitch', 'SpeechSynthesisUtterance');
+      d.pitch = Number(v);
+    }
+  }
+  for (const ev of ['start', 'end', 'error', 'pause', 'resume', 'mark', 'boundary']) {
+    speechHandler(SpeechSynthesisUtterance.prototype, ev, utteranceData, 'SpeechSynthesisUtterance');
+  }
+  enumerate(SpeechSynthesisUtterance);
+  tag(SpeechSynthesisUtterance, 'SpeechSynthesisUtterance');
+
+  const synthEventData = new WeakMap();
+  class SpeechSynthesisEvent extends EventC {
+    constructor(type, init) {
+      if (arguments.length < 2) {
+        throw new TypeErrorC(`Failed to construct 'SpeechSynthesisEvent': 2 arguments required, but only ${arguments.length} present.`);
+      }
+      if (init === null || init === undefined || typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'SpeechSynthesisEvent': parameter 2 is not of type 'SpeechSynthesisEventInit'.");
+      }
+      const utterance = init.utterance;
+      if (!utteranceData.has(utterance)) {
+        throw new TypeErrorC("Failed to construct 'SpeechSynthesisEvent': Failed to read the 'utterance' property from 'SpeechSynthesisEventInit': Required member is undefined or not a SpeechSynthesisUtterance.");
+      }
+      super(type, init);
+      ownTag(this, 'SpeechSynthesisEvent');
+      synthEventData.set(this, {
+        utterance,
+        charIndex: init.charIndex === undefined ? 0 : (init.charIndex >>> 0),
+        charLength: init.charLength === undefined ? 0 : (init.charLength >>> 0),
+        elapsedTime: init.elapsedTime === undefined ? 0 : Number(init.elapsedTime),
+        name: init.name === undefined ? '' : String(init.name),
+      });
+    }
+    get utterance() {
+      const d = synthEventData.get(this);
+      if (!d) throw illegalOp('utterance', 'SpeechSynthesisEvent');
+      return d.utterance;
+    }
+    get charIndex() {
+      const d = synthEventData.get(this);
+      if (!d) throw illegalOp('charIndex', 'SpeechSynthesisEvent');
+      return d.charIndex;
+    }
+    get charLength() {
+      const d = synthEventData.get(this);
+      if (!d) throw illegalOp('charLength', 'SpeechSynthesisEvent');
+      return d.charLength;
+    }
+    get elapsedTime() {
+      const d = synthEventData.get(this);
+      if (!d) throw illegalOp('elapsedTime', 'SpeechSynthesisEvent');
+      return d.elapsedTime;
+    }
+    get name() {
+      const d = synthEventData.get(this);
+      if (!d) throw illegalOp('name', 'SpeechSynthesisEvent');
+      return d.name;
+    }
+  }
+  enumerate(SpeechSynthesisEvent);
+  tag(SpeechSynthesisEvent, 'SpeechSynthesisEvent');
+
+  const SPEECH_SYNTH_ERRORS = new Set([
+    'canceled', 'interrupted', 'audio-busy', 'audio-hardware', 'network',
+    'synthesis-unavailable', 'synthesis-failed', 'language-unavailable',
+    'voice-unavailable', 'text-too-long', 'invalid-argument', 'not-allowed',
+  ]);
+  const synthErrorEventData = new WeakMap();
+  class SpeechSynthesisErrorEvent extends SpeechSynthesisEvent {
+    constructor(type, init) {
+      if (arguments.length < 2) {
+        throw new TypeErrorC(`Failed to construct 'SpeechSynthesisErrorEvent': 2 arguments required, but only ${arguments.length} present.`);
+      }
+      if (init === null || init === undefined || typeof init !== 'object') {
+        throw new TypeErrorC("Failed to construct 'SpeechSynthesisErrorEvent': parameter 2 is not of type 'SpeechSynthesisErrorEventInit'.");
+      }
+      const err = init.error;
+      if (err === undefined || !SPEECH_SYNTH_ERRORS.has(String(err))) {
+        throw new TypeErrorC(`Failed to construct 'SpeechSynthesisErrorEvent': Failed to read the 'error' property from 'SpeechSynthesisErrorEventInit': The provided value '${err}' is not a valid enum value of type SpeechSynthesisErrorCode.`);
+      }
+      super(type, init);
+      ownTag(this, 'SpeechSynthesisErrorEvent');
+      synthErrorEventData.set(this, String(err));
+    }
+    get error() {
+      const e = synthErrorEventData.get(this);
+      if (e === undefined) throw illegalOp('error', 'SpeechSynthesisErrorEvent');
+      return e;
+    }
+  }
+  enumerate(SpeechSynthesisErrorEvent);
+  tag(SpeechSynthesisErrorEvent, 'SpeechSynthesisErrorEvent');
+
   enumerate(Permissions);
   enumerate(PermissionStatus);
 
@@ -1011,5 +1442,12 @@
     Ink,
     DelegatedInkTrailPresenter,
     EyeDropper,
+    SpeechGrammar,
+    SpeechGrammarList,
+    SpeechRecognition,
+    SpeechRecognitionErrorEvent,
+    SpeechSynthesisUtterance,
+    SpeechSynthesisEvent,
+    SpeechSynthesisErrorEvent,
   };
 })

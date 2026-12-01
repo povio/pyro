@@ -253,8 +253,47 @@ where
         "PermissionStatus",
         "Ink",
         "DelegatedInkTrailPresenter",
-        "EyeDropper"
+        "EyeDropper",
+        "SpeechGrammar",
+        "SpeechGrammarList",
+        "SpeechRecognitionErrorEvent",
+        "SpeechSynthesisUtterance",
+        "SpeechSynthesisEvent",
+        "SpeechSynthesisErrorEvent"
     );
+    macro_rules! speech_alias {
+        ($alias:literal => $target:literal) => {
+            def.global_value_accessor(
+                $alias,
+                |s, w| {
+                    let value = crate::navigator_extras::member(s, w.page(), $target)?;
+                    crate::lazy_module::replace(s, w.page(), $alias, value)?;
+                    Ok(value)
+                },
+                |s, w, v| crate::lazy_module::replace(s, w.page(), $alias, v),
+            );
+        };
+    }
+    speech_alias!("webkitSpeechGrammar" => "SpeechGrammar");
+    speech_alias!("webkitSpeechGrammarList" => "SpeechGrammarList");
+    macro_rules! speech_recognition_global {
+        ($name:literal) => {
+            def.global_value_accessor(
+                $name,
+                |s, w| {
+                    if !w.page().is_fully_active() {
+                        return Ok(s.undefined());
+                    }
+                    let value = crate::navigator_extras::member(s, w.page(), "SpeechRecognition")?;
+                    crate::lazy_module::replace(s, w.page(), $name, value)?;
+                    Ok(value)
+                },
+                |s, w, v| crate::lazy_module::replace(s, w.page(), $name, v),
+            );
+        };
+    }
+    speech_recognition_global!("SpeechRecognition");
+    speech_recognition_global!("webkitSpeechRecognition");
     // Geolocation interfaces: data properties once read. GeolocationPosition and GeolocationCoordinates are
     // [SecureContext]; the other two are exposed everywhere.
     macro_rules! geolocation_global {
