@@ -91,9 +91,11 @@ pub(crate) fn element(page: &PageDom) -> Option<NodeId> {
         let mut left = Vec::new();
         stack.retain(|&el| {
             // An element removed since (its flag cleared by the DOM's removing steps), or no
-            // longer in this active document, has left fullscreen.
+            // longer in this document, has left fullscreen. (A disconnected browsing context's
+            // document keeps its fullscreenElement when its container was removed: WPT
+            // fullscreen/model/move-to-fullscreen-iframe.html.)
             let stays = dom.is_fullscreen(el)
-                && dom.is_in_active_document(el)
+                && dom.is_connected(el).unwrap_or(false)
                 && dom.node_document(el).is_ok_and(|d| d == doc);
             if !stays {
                 left.push(el);

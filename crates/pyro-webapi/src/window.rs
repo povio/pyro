@@ -1694,14 +1694,37 @@ fn find_text(page: &Rc<PageDom>, needle: &str, case_sensitive: bool, backwards: 
     }
     let doc = page.document();
     let texts: Vec<(pyro_dom::NodeId, Vec<u16>)> = {
+        fn collect_flat_texts(dom: &pyro_dom::Dom, node: pyro_dom::NodeId, out: &mut Vec<(pyro_dom::NodeId, Vec<u16>)>) {
+            if dom.node_type(node).ok() == Some(pyro_dom::NodeType::Text) {
+                if let Ok(Some(t)) = dom.text_content_ref(node) {
+                    out.push((node, t.encode_utf16().collect()));
+                }
+                return;
+            }
+            if let Ok(Some(sr)) = dom.shadow_root(node) {
+                collect_flat_texts(dom, sr, out);
+                return;
+            }
+            if dom.element(node).is_ok_and(|e| e.is_html() && *e.local_name() == markup5ever::local_name!("slot")) {
+                if let Ok(assigned) = dom.assigned_nodes(node, false) {
+                    if !assigned.is_empty() {
+                        for child in assigned {
+                            collect_flat_texts(dom, child, out);
+                        }
+                        return;
+                    }
+                }
+            }
+            if let Ok(children) = dom.children(node) {
+                for child in children {
+                    collect_flat_texts(dom, child, out);
+                }
+            }
+        }
         let dom = page.dom.borrow();
-        // Shadow trees are searched too (Chromium searches the flat tree: text in a shadow root is findable).
-        let Ok(nodes) = dom.shadow_including_nodes(doc) else { return false };
-        nodes
-            .into_iter()
-            .filter(|&n| dom.node_type(n).ok() == Some(pyro_dom::NodeType::Text))
-            .filter_map(|n| Some((n, dom.text_content_ref(n).ok()??.encode_utf16().collect())))
-            .collect()
+        let mut out = Vec::new();
+        collect_flat_texts(&dom, doc, &mut out);
+        out
     };
     let fold = |c: u16| if !case_sensitive && (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c };
     let needle: Vec<u16> = needle.encode_utf16().map(fold).collect();
