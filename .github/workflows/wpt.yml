@@ -217,7 +217,7 @@ jobs:
           cache-key: wpt-registry-macos-arm64
           save-cache: ${{ github.ref == 'refs/heads/main' || startsWith(github.head_ref, 'integration/') }}
       - name: Build the browser against the patched JavaScriptCore
-        timeout-minutes: 15
+        timeout-minutes: 20
         env:
           RUSTC_WRAPPER: sccache
         run: |
@@ -408,7 +408,7 @@ jobs:
       # The `build` job's wptiter profile, against the system framework.
       - name: Build the browser against the system JavaScriptCore
         if: steps.cache.outputs.cache-hit != 'true'
-        timeout-minutes: 15
+        timeout-minutes: 20
         env:
           RUSTC_WRAPPER: sccache
         run: cargo build --locked --profile wptiter --package pyro
