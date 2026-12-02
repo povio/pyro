@@ -744,7 +744,7 @@ pub fn substitute_references_if_needed_and_apply(
     stylist: &Stylist,
     context: &mut computed::Context,
     attribute_tracker: &mut AttributeTracker,
-) {
+) -> Option<crate::applicable_declarations::RevertKind> {
     debug_assert_ne!(kind, SubstitutionFunctionKind::Env);
     let is_var = matches!(kind, SubstitutionFunctionKind::Var);
     let registration = stylist.get_custom_property_registration(name);
@@ -755,7 +755,7 @@ pub fn substitute_references_if_needed_and_apply(
             .builder
             .substitution_functions
             .insert_var(registration, name, computed_value);
-        return;
+        return None;
     }
 
     let url_data = &value.url_data;
@@ -774,7 +774,7 @@ pub fn substitute_references_if_needed_and_apply(
         } else {
             context.builder.substitution_functions.remove_attr(name);
         }
-        return;
+        return None;
     };
 
     // If variable fallback results in a wide keyword, deal with it now.
@@ -829,7 +829,7 @@ pub fn substitute_references_if_needed_and_apply(
                     };
                 },
             }
-            return;
+            return kw.revert_kind();
         }
     }
 
@@ -844,7 +844,7 @@ pub fn substitute_references_if_needed_and_apply(
                 Ok(v) => v,
                 Err(()) => {
                     handle_invalid_at_computed_value_time(name, registration, context);
-                    return;
+                    return None;
                 },
             };
             value.viewport_dependent |= viewport_dependent;
@@ -868,6 +868,7 @@ pub fn substitute_references_if_needed_and_apply(
         },
         SubstitutionFunctionKind::Env | SubstitutionFunctionKind::If | SubstitutionFunctionKind::Inherit => unreachable!("Only var and attr populate the substitution map."),
     }
+    None
 }
 
 /// Computes `css` against the registration of a custom property.
