@@ -1236,6 +1236,11 @@ fn delete_content(
     if start == end && from.0 == to.0 && is_text(dom, from.0) {
         return remove_character(dom, host, start, from, to);
     }
+    if start == end && from.0 != to.0 && is_text(dom, from.0) && is_text(dom, to.0) && block_of(dom, from.0, host) == block_of(dom, to.0, host) {
+        let _ = dom.replace_data(to.0, 0, to.1, "");
+        let _ = dom.replace_data(from.0, from.1, len(dom, from.0) - from.1, "");
+        return from;
+    }
     if let Some(right_list) = adjacent_list_boundary(dom, host, from, to) {
         // Join the two list items across the paragraph boundary. Other
         // items keep their original list; remove an exhausted list shell.

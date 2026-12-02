@@ -787,6 +787,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                     let text = known.driven.then(|| timeline_text_of(style, &dom, el, pseudo, animation.index)).flatten();
                     if text != known.timeline_text {
                         known.timeline_text = text;
+                        changed = true;
                         scripted_changed = true;
                     }
                 }

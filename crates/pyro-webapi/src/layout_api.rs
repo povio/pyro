@@ -1414,6 +1414,9 @@ pub(crate) fn scroll_get<'s>(s: &Scope<'s>, n: &NodeData, top: bool) -> JsResult
     }
     let viewport = role == pyro_dom::layout::ScrollRole::Viewport;
     let layout = n.page().layout();
+    if !viewport && !layout.axis_scrolls(&n.page().dom.borrow(), n.id, if top { pyro_dom::layout::Axis::Height } else { pyro_dom::layout::Axis::Width }) {
+        return Ok(s.number(0.0));
+    }
     Ok(s.number(match (viewport, top) {
         (true, true) => layout.scroll_y() as f64,
         (true, false) => layout.scroll_x() as f64,
