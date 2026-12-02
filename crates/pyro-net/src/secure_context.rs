@@ -1,8 +1,123 @@
 //! Secure Contexts "potentially trustworthy" origins and URLs
 //! (<https://w3c.github.io/webappsec-secure-contexts/#potentially-trustworthy-origin>).
 
-use std::net::Ipv6Addr;
+use std::net::{Ipv4Addr, Ipv6Addr};
+use std::sync::OnceLock;
 use url::{Host, Origin, Url};
+
+/// Local Network Access IP address space (<https://wicg.github.io/local-network-access/#ip-address-space>).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum IpAddressSpace {
+    Loopback,
+    Local,
+    Public,
+}
+
+impl IpAddressSpace {
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "loopback" => Some(Self::Loopback),
+            "local" => Some(Self::Local),
+            "public" => Some(Self::Public),
+            _ => None,
+        }
+    }
+}
+
+fn address_space_overrides() -> &'static [(u16, IpAddressSpace)] {
+    static OVERRIDES: OnceLock<Vec<(u16, IpAddressSpace)>> = OnceLock::new();
+    OVERRIDES.get_or_init(|| {
+        if std::env::var_os("PYRO_TEST_APIS").is_none() {
+            return Vec::new();
+        }
+        let Ok(raw) = std::env::var("PYRO_IP_ADDRESS_SPACE_OVERRIDES") else {
+            return Vec::new();
+        };
+        raw.split(',')
+            .filter_map(|entry| {
+                let (port, space) = entry.trim().split_once('=')?;
+                Some((port.trim().parse::<u16>().ok()?, IpAddressSpace::parse(space.trim())?))
+            })
+            .collect()
+    })
+}
+
+fn has_loopback_host_resolver_override() -> bool {
+    static HAS: OnceLock<bool> = OnceLock::new();
+    *HAS.get_or_init(|| {
+        std::env::var_os("PYRO_TEST_APIS").is_some()
+            && std::env::var("PYRO_HOST_RESOLVER_RULES").is_ok_and(|v| v.contains("127.0.0.1"))
+    })
+}
+
+fn is_local_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip.is_private()
+        || ip.is_link_local()
+        || ip.is_unspecified()
+        || (a == 100 && (64..=127).contains(&b))
+}
+
+fn is_local_ipv6(ip: Ipv6Addr) -> bool {
+    if let Some(v4) = ip.to_ipv4_mapped() {
+        return v4.is_loopback() || is_local_ipv4(v4);
+    }
+    ip.is_unspecified()
+        || (ip.segments()[0] & 0xfe00) == 0xfc00
+        || (ip.segments()[0] & 0xffc0) == 0xfe80
+}
+
+/// Classifies `url` into its Local Network Access [`IpAddressSpace`].
+pub fn ip_address_space_of(url: &Url) -> IpAddressSpace {
+    if let Some(port) = url.port_or_known_default() {
+        if let Some((_, space)) = address_space_overrides().iter().find(|(p, _)| *p == port) {
+            return *space;
+        }
+    }
+    match url.host() {
+        Some(Host::Ipv4(ip)) => {
+            if ip.is_loopback() {
+                IpAddressSpace::Loopback
+            } else if is_local_ipv4(ip) {
+                IpAddressSpace::Local
+            } else {
+                IpAddressSpace::Public
+            }
+        }
+        Some(Host::Ipv6(ip)) => {
+            if ip == Ipv6Addr::LOCALHOST || ip.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback()) {
+                IpAddressSpace::Loopback
+            } else if is_local_ipv6(ip) {
+                IpAddressSpace::Local
+            } else {
+                IpAddressSpace::Public
+            }
+        }
+        Some(Host::Domain(name)) => {
+            let name = name.strip_suffix('.').unwrap_or(name);
+            if name.eq_ignore_ascii_case("localhost")
+                || (name.len() > ".localhost".len()
+                    && name[name.len() - ".localhost".len()..].eq_ignore_ascii_case(".localhost"))
+                || has_loopback_host_resolver_override()
+            {
+                IpAddressSpace::Loopback
+            } else {
+                IpAddressSpace::Public
+            }
+        }
+        None => IpAddressSpace::Public,
+    }
+}
+
+/// The permission name required for a request from `source` to `target` under Local Network Access,
+/// or `None` if no LNA permission is needed.
+pub fn required_lna_permission(source: IpAddressSpace, target: IpAddressSpace) -> Option<&'static str> {
+    match (source, target) {
+        (IpAddressSpace::Public, IpAddressSpace::Local) => Some("local-network"),
+        (IpAddressSpace::Public, IpAddressSpace::Loopback) => Some("loopback-network"),
+        _ => None,
+    }
+}
 
 /// Whether `origin` is potentially trustworthy: `https`/`wss`, a loopback
 /// host (127.0.0.0/8, `[::1]`) or a `localhost` name (`localhost` and

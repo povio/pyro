@@ -601,6 +601,18 @@ pub(crate) fn attach_blob(page: &PageDom, request: &mut Request) {
         request.blob = page.blob_url(request.url.as_str()).map(|(bytes, mime)| pyro_net::BlobBody { bytes, mime });
     }
 }
+/// Local Network Access permission check for a request from `page` to `target_url`.
+/// Returns `true` if no LNA permission is required or the required permission is granted.
+pub fn lna_allowed(page: &PageDom, target_url: &pyro_net::Url) -> bool {
+    let Some(source_url) = page.document_url_parsed() else { return true };
+    let source_space = pyro_net::ip_address_space_of(&source_url);
+    let target_space = pyro_net::ip_address_space_of(target_url);
+    let Some(perm) = pyro_net::required_lna_permission(source_space, target_space) else {
+        return true;
+    };
+    crate::navigator_extras::permission_state(page, perm) == crate::navigator_extras::PermissionSetting::Granted
+}
+
 /// What a fetch does beyond its `pyro_net::Request`.
 pub(crate) struct FetchExtras {
     integrity: Option<crate::integrity::Integrity>,
@@ -609,6 +621,8 @@ pub(crate) struct FetchExtras {
     signature_keys: Vec<crate::signature_sri::Key>,
     /// Keepalive: the reserved body bytes, held until the request ends.
     keepalive: Option<KeepaliveGuard>,
+    /// Local Network Access `targetAddressSpace` option, when specified in `RequestInit`.
+    target_address_space: Option<pyro_net::IpAddressSpace>,
 }
 
 /// `deferred`: for `fetchLater` (Fetch "queue a deferred fetch"), whose request may not have a
@@ -845,9 +859,26 @@ pub(crate) fn parse_request<'s>(
     } else {
         None
     };
+    let target_address_space = match option(s, init, "targetAddressSpace")? {
+        v if v.is_undefined() => None,
+        v => {
+            let raw = dom_string(v)?;
+            let Some(space) = pyro_net::IpAddressSpace::parse(&raw) else {
+                return Err(JsError::Type(
+                    format!("Failed to execute 'fetch': The provided value '{raw}' is not a valid enum value of type IPAddressSpace.").into(),
+                ));
+            };
+            Some(space)
+        }
+    };
     request.keepalive = keepalive.is_some();
     request.integrity.clone_from(&integrity);
-    let extras = FetchExtras { integrity: crate::integrity::Integrity::parse(&integrity), signature_keys, keepalive };
+    let extras = FetchExtras {
+        integrity: crate::integrity::Integrity::parse(&integrity),
+        signature_keys,
+        keepalive,
+        target_address_space,
+    };
     request.cache = match string_option(s, init, "cache", &default_string("cache", "default"))?.as_str() {
         "default" => pyro_net::CacheMode::Default,
         "no-store" => pyro_net::CacheMode::NoStore,
@@ -1146,6 +1177,15 @@ fn fetch_call<'s>(
         if page.is_disposed() {
             return Err(JsError::ContextDestroyed);
         }
+        // Local Network Access: validate explicit targetAddressSpace and check permission.
+        if let Some(expected) = extras.target_address_space {
+            if pyro_net::ip_address_space_of(&request.url) != expected {
+                return Err(JsError::Type("Failed to fetch".into()));
+            }
+        }
+        if !lna_allowed(&page, &request.url) {
+            return Err(JsError::Type("Failed to fetch".into()));
+        }
         // CSP `connect-src` (a request the engine makes through `fetch` for another destination
         // is checked as one: a worklet's module, `script-src-elem`; a FontFace's source,
         // `font-src`); blocked, a network error.
@@ -1173,6 +1213,12 @@ fn fetch_call<'s>(
         Err(error) => deferred.reject(s, error.to_value(s))?,
         Ok((page, mut request, signal, extras, limits, net, poster)) => {
             page.apply_request_defaults(&mut request);
+            if matches!(
+                extras.target_address_space,
+                Some(pyro_net::IpAddressSpace::Local | pyro_net::IpAddressSpace::Loopback)
+            ) {
+                request.defaults.insecure.prohibits_mixed = false;
+            }
             attach_blob(&page, &mut request);
             request.max_body = Some(limits.max_body_bytes);
             let id = net.next_request_id();

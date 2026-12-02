@@ -384,9 +384,10 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         // could not be established (`error`, then `close`), with no exception.
         let csp = pyro_net::csp::CspRequest::new(url.clone(), pyro_net::csp::RequestDest::WebSocket);
         let csp_blocked = crate::csp::check_request(&page, csp, None).is_err();
+        let lna_blocked = !crate::fetch::lna_allowed(&page, &url);
         let net = page.net.borrow().clone();
         match (net, poster) {
-            (Some(net), Some(poster)) if !insecure && !csp_blocked => {
+            (Some(net), Some(poster)) if !insecure && !csp_blocked && !lna_blocked => {
                 let mut defaults = Request::get(http_url, Destination::WebSocket);
                 page.apply_request_defaults(&mut defaults);
                 let request = WebSocketRequest {

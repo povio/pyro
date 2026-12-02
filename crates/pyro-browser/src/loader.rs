@@ -2220,6 +2220,15 @@ impl Browser {
 /// silently (its element, if any, reports for itself), and blocked when a policy blocks it.
 /// `None` when blocked: `done` then gets a network error in a later task.
 fn csp_precheck(browser: &mut Browser, mut request: FetchRequest, done: FetchDone) -> Option<(FetchRequest, FetchDone)> {
+    if request.kind == ResourceKind::Iframe {
+        if let (Some(document), Ok(url)) = (requesting_document(browser, &request), url::Url::parse(&request.url)) {
+            if !pyro_webapi::fetch::lna_allowed(&document, &url) {
+                let error = format!("net::ERR_BLOCKED_BY_LOCAL_NETWORK_ACCESS {}", request.url);
+                browser.scheduler().post(TaskSource::Networking, move |b| done(b, Err(error)));
+                return None;
+            }
+        }
+    }
     if request.csp.is_some() || request.initiator == Some(pyro_webapi::resource_timing::Initiator::EarlyHints) {
         return Some((request, done));
     }

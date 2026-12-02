@@ -44,10 +44,12 @@ fn query_names(permission: &str) -> Option<&'static [&'static str]> {
         "wakeLockScreen" => &["screen-wake-lock"],
         "wakeLockSystem" => &["system-wake-lock"],
         "windowManagement" => &["window-management"],
+        "localNetwork" => &["local-network"],
+        "loopbackNetwork" => &["loopback-network"],
+        "localNetworkAccess" => &["local-network-access", "local-network", "loopback-network"],
         "ar"
         | "automaticFullscreen"
         | "handTracking"
-        | "localNetworkAccess"
         | "protectedMediaIdentifier"
         | "smartCard"
         | "vr"
@@ -200,6 +202,9 @@ impl EngineHost {
                     "idle-detection",
                     "keyboard-lock",
                     "local-fonts",
+                    "local-network",
+                    "local-network-access",
+                    "loopback-network",
                     "magnetometer",
                     "microphone",
                     "midi",

@@ -53,6 +53,9 @@ pub use http;
 pub use proxy::ProxyConfig;
 pub use referrer::ReferrerPolicy;
 pub use request::*;
-pub use secure_context::{is_potentially_trustworthy_origin, is_potentially_trustworthy_url, should_upgrade_insecure};
+pub use secure_context::{
+    ip_address_space_of, is_potentially_trustworthy_origin, is_potentially_trustworthy_url, required_lna_permission,
+    should_upgrade_insecure, IpAddressSpace,
+};
 pub use static_files::{StaticFile, StaticFiles, StaticHit, StaticMemoryHit};
 pub use url::Url;
