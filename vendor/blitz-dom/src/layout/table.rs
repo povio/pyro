@@ -3881,8 +3881,11 @@ fn collect_table_cells(
             // pyro: `max-width` does not apply to a table cell (CSS 2.1 leaves it undefined;
             // Chromium ignores it): the cell spans its column, as wide as the column grew.
             style.max_size.width = style_helpers::auto();
-            // pyro: nor does `max-height` (Chromium; WPT css-tables `table-cell-overflow-explicit-height-002`).
+            // pyro: nor does `max-height` or `min-height` (CSS 2.1 §10.7 leaves them undefined on
+            // table cells; Chromium ignores both: WPT css-tables `table-cell-overflow-explicit-height-002`,
+            // css-flexbox `flex-align-baseline-table-001`, css-grid `grid-align-baseline-table-001`).
             style.max_size.height = style_helpers::auto();
+            style.min_size.height = style_helpers::auto();
             crate::resolve::phase_profile::table_cell_collected();
             let length_width = if is_fixed { None } else { length_width };
             let percent_lengths = percent_width
