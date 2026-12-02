@@ -672,6 +672,36 @@ struct Moved {
     distance: f64,
 }
 
+/// Captures an initial layout baseline when a `layout-shift` observer starts before the first
+/// tracked rendering frame so mutations made immediately after `observe()` still report a shift.
+pub(super) fn ensure_baseline(page: &Rc<PageDom>) {
+    if !ENABLED || page.is_hidden() {
+        return;
+    }
+    let has_prev = with_state(page, |s| !s.prev.is_empty());
+    if has_prev {
+        return;
+    }
+    let now_stamp = match (page.layout.try_borrow(), page.dom.try_borrow()) {
+        (Ok(layout), Ok(dom)) => layout.observation_stamp(&dom),
+        _ => return,
+    };
+    let (items, window, _viewport, reads, seen) = collect(page);
+    if items.is_empty() {
+        return;
+    }
+    with_state(page, |s| {
+        if s.prev.is_empty() {
+            s.walks += 1;
+            s.style_reads += reads;
+            s.nodes = seen;
+            s.stamp = Some(now_stamp);
+            s.viewport = window;
+            s.prev = items;
+        }
+    });
+}
+
 /// The end of a rendering update of `page`'s document; called when ENABLED.
 pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
     if page.is_hidden() {

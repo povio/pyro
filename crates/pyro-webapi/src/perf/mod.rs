@@ -467,6 +467,9 @@ pub(crate) fn note_unheard(page: &PageDom, event: &UnheardEvent<'_>) {
     if event::ENABLED {
         event::note_unheard(page, event);
     }
+    if softnav::ENABLED && event.ty == "keydown" {
+        softnav::note_unheard_keydown(page, event.time_stamp);
+    }
 }
 
 /// What [`dispatch_begin`] hands [`dispatch_end`].

@@ -132,9 +132,11 @@ struct Context {
     emitted: bool,
     /// The size of the largest interaction contentful paint so far.
     icp_largest: f64,
-    /// The elements an interaction contentful paint was made for: one per element and interaction (text
-    /// that grows later does not make another).
-    reported: Vec<NodeId>,
+    /// The elements an interaction contentful paint was made for: `(node, is_image)` so a
+    /// pseudo-element background image on the same element as text still reports its own ICP.
+    reported: Vec<(NodeId, bool)>,
+    /// True when the last scan had pending CSS/poster images still loading.
+    waiting_images: bool,
     /// The latest interaction contentful paint: what the soft navigation's
     /// `getLargestInteractionContentfulPaint()` returns (shared with its entry).
     largest: LargestIcp,
@@ -143,7 +145,7 @@ struct Context {
     settled: Option<(Stamp, usize)>,
 }
 
-type Stamp = ((u64, u64, u32, u32), u64);
+type Stamp = (((u64, u64, u32, u32), u64), u64);
 type LargestIcp = Rc<RefCell<Option<Rc<IcpEntry>>>>;
 
 struct State {
@@ -238,6 +240,7 @@ fn open(page: &PageDom, start: f64) -> DispatchToken {
             emitted: false,
             icp_largest: 0.0,
             reported: Vec::new(),
+            waiting_images: false,
             largest: Rc::default(),
             settled: None,
         });
@@ -252,6 +255,13 @@ fn open(page: &PageDom, start: f64) -> DispatchToken {
     page.timeline().set_soft_armed(true);
     pyro_runtime::set_ambient(id);
     DispatchToken { context: id, previous, in_task }
+}
+
+/// Opens a soft-navigation context for an unheard trusted `keydown` (such as typing into a
+/// `<textarea>` with no JS `keydown` listener) so its default-action DOM edits are attributed.
+pub(crate) fn note_unheard_keydown(page: &PageDom, start: f64) {
+    let _ = open(page, start);
+    request_rendering(page);
 }
 
 /// The listeners of the event ran; called when ENABLED. The interaction's Event Timing id is known now.
@@ -387,11 +397,12 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
         let mut new_icp: Option<Rc<IcpEntry>> = None;
         if !c.touched.is_empty() && c.frames < MAX_FRAMES {
             let roots = roots_of(page, &c.touched);
-            let stamp = page.layout().observation_stamp(&page.dom.borrow());
+            let stamp = (page.layout().observation_stamp(&page.dom.borrow()), page.css_image_gen());
             if !roots.is_empty() && c.settled != Some((stamp, c.touched.len())) {
                 c.frames += 1;
                 JUDGEMENTS.fetch_add(1, Ordering::Relaxed);
                 let scan = scan::painted_candidates_in(page, frame, &roots);
+                c.waiting_images = scan.waiting;
                 if scan.candidates.is_empty() {
                     // Nothing painted under them at this layout: judged again when the layout moves (a
                     // frame a task that changed something asks for, [`wants_frame`]), never by a frame
@@ -403,14 +414,19 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
                     let mut best: Option<(f64, &scan::Candidate)> = None;
                     for candidate in &scan.candidates {
                         let Some(size) = lcp::size_of(page, candidate, scan.viewport) else { continue };
-                        if size > c.icp_largest && !c.reported.contains(&candidate.node) && best.is_none_or(|(b, _)| size > b) {
+                        let is_img = !matches!(candidate.kind, scan::Kind::Text | scan::Kind::UaShadowText);
+                        if size > c.icp_largest
+                            && !c.reported.contains(&(candidate.node, is_img))
+                            && best.is_none_or(|(b, _)| size > b)
+                        {
                             best = Some((size, candidate));
                         }
                     }
                     if let Some((size, candidate)) = best {
                         if let Some(entry) = lcp::make_entry(page, frame, candidate, size) {
+                            let is_img = !matches!(candidate.kind, scan::Kind::Text | scan::Kind::UaShadowText);
                             c.icp_largest = size;
-                            c.reported.push(candidate.node);
+                            c.reported.push((candidate.node, is_img));
                             new_icp = Some(Rc::new(IcpEntry { id: NEXT_CONTEXT.fetch_add(1, Ordering::Relaxed), lcp: entry, start: c.start, interaction_id: c.interaction_id, navigation_id: c.navigation_id }));
                         }
                     }
@@ -475,14 +491,17 @@ pub fn wants_frame(page: &Rc<PageDom>) -> bool {
         return false;
     }
     let Ok(dom) = page.dom.try_borrow() else { return false };
-    let stamp = page.layout().observation_stamp(&dom);
+    let stamp = (page.layout().observation_stamp(&dom), page.css_image_gen());
     drop(dom);
     STATES.with(|states| {
         let states = states.borrow();
         let Some(state) = states.get(&page.id()) else { return false };
         !state.frame_pending
             && state.contexts.iter().any(|c| {
-                !c.touched.is_empty() && c.painted.is_none() && c.frames < MAX_FRAMES && c.settled != Some((stamp, c.touched.len()))
+                !c.touched.is_empty()
+                    && (c.painted.is_none() || c.waiting_images)
+                    && c.frames < MAX_FRAMES
+                    && c.settled != Some((stamp, c.touched.len()))
             })
     })
 }

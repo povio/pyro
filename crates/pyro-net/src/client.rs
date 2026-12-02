@@ -1016,6 +1016,15 @@ impl NetClient {
             jar.set_from_header_in(&c.url, &c.header, crate::cookies::Access::Http, now, c.partition.as_deref(), c.site);
         }
     }
+    /// Applies a prerendered top-level document's `Accept-CH` header to the global client hints
+    /// cache upon activation.
+    pub fn apply_accept_ch(&self, url: &Url, accept_ch: &str) {
+        let mut headers = HeaderMap::new();
+        if let Ok(val) = HeaderValue::from_str(accept_ch) {
+            headers.insert(http::header::HeaderName::from_static("accept-ch"), val);
+            self.inner.shared.client_hints.lock().unwrap().response(url, &headers, true, true);
+        }
+    }
     /// Whether something changes the requests this client sends or answers them itself: an
     /// interceptor (CDP `Fetch`, mocks), offline, a context-wide cache bypass, a user agent,
     /// language or extra headers override. A stored response (a speculation-rules prefetch's)
@@ -3657,11 +3666,12 @@ impl Io {
             }
             // Client Hints: a top-level document's `Accept-CH` (a redirect's too) replaces the origin's
             // set; `Clear-Site-Data` clears it from a navigation or a same-origin fetch, not a subframe's.
+            let is_prerender = req.headers.get("sec-purpose").is_some_and(|v| v.as_bytes() == b"prefetch;prerender");
             self.shared.client_hints.lock().unwrap().response(
                 &url,
                 &resp_headers,
-                // A cross-site prefetch's response persists nothing (it is no navigation the user made yet).
-                req.destination == Destination::Document && !req.cross_site_prefetch,
+                // A cross-site prefetch or prerender response persists nothing globally until activation.
+                req.destination == Destination::Document && !req.cross_site_prefetch && !is_prerender,
                 basic_tainting && req.destination != Destination::Iframe,
             );
             // Client Hints "Critical-CH" (a navigation's response, a redirect's included, with a safe method): hints it
@@ -3797,11 +3807,30 @@ impl Io {
                     if req.csp.as_ref().is_some_and(|csp| !csp.allows_redirect(&target)) {
                         return Err(NetError::Blocked(crate::csp::BLOCKED_BY_CSP.into()));
                     }
-                    // A speculation prefetch fails at a hop to another site than its initiator's or
-                    // the previous hop's, before that hop is requested (its credentials were decided
-                    // for the first URL only).
-                    if req.prefetch_redirect_stop.as_ref().is_some_and(|stop| stop.crosses_site(&url, &target)) {
-                        return Err(NetError::Blocked("net::ERR_UNSAFE_REDIRECT".into()));
+                    // Prerender redirects cannot leave the initiator origin; speculation prefetch
+                    // redirects may cross sites, updating `Sec-Speculation-Tags` and credentials
+                    // per hop against `initiator_site`.
+                    if let Some(stop) = req.prefetch_redirect_stop.as_ref() {
+                        if stop.initiator_origin.is_some() && stop.crosses_site(&url, &target) {
+                            return Err(NetError::Blocked("net::ERR_UNSAFE_REDIRECT".into()));
+                        }
+                        if stop.site_bound && stop.initiator_origin.is_none() {
+                            let same_site = stop.initiator_site.is_some()
+                                && crate::cookies::partition_key(&target) == stop.initiator_site;
+                            let tag_name = header::HeaderName::from_static("sec-speculation-tags");
+                            if same_site {
+                                if let Some(val) = stop
+                                    .speculation_tags
+                                    .as_deref()
+                                    .and_then(|t| header::HeaderValue::from_str(t).ok())
+                                {
+                                    req.headers.insert(tag_name, val);
+                                }
+                            } else {
+                                req.headers.remove(&tag_name);
+                                req.cross_site_prefetch = true;
+                            }
+                        }
                     }
                     // A prefetch's hop into a service worker's scope: its fetch event cannot see the
                     // hops, so the prefetch fails here (the navigation fetches normally later).

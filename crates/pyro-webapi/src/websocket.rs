@@ -386,6 +386,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let csp_blocked = crate::csp::check_request(&page, csp, None).is_err();
         let lna_blocked = !crate::fetch::lna_allowed(&page, &url);
         let net = page.net.borrow().clone();
+        page.add_bfcache_blocking_reason("websocket");
         match (net, poster) {
             (Some(net), Some(poster)) if !insecure && !csp_blocked && !lna_blocked => {
                 let mut defaults = Request::get(http_url, Destination::WebSocket);

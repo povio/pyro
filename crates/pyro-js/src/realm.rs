@@ -571,6 +571,11 @@ pub(crate) struct RealmInner {
     /// Inline module script identities and their base URLs
     /// ([`Scope::inline_module_identity`]).
     inline_module_bases: RefCell<HashMap<String, String>>,
+    /// Pairs of `(serialized_base_url, resolved_url)` recorded for non-top-level
+    /// module fetches so later import maps do not override already-resolved URLs
+    /// (HTML "merge existing and new import maps").
+    resolved_modules: RefCell<Vec<(String, String)>>,
+    has_import_map: Cell<bool>,
     embedder: RefCell<Option<Rc<dyn Any>>>,
     /// The realm's current event (`window.event`), set by the embedder
     /// around each listener call ([`Scope::set_current_event`]); null
@@ -1779,7 +1784,29 @@ impl<'s> Scope<'s> {
         if !merged {
             return Err(JsError::Type(format!("Invalid import map: {messages}").into()));
         }
+        self.realm.has_import_map.set(true);
         Ok(messages.lines().map(str::to_owned).collect())
+    }
+
+    /// Whether at least one import map has been registered in this realm.
+    pub fn has_import_map(&self) -> bool {
+        self.realm.has_import_map.get()
+    }
+
+    /// Records a `(serialized_base_url, resolved_url)` pair in this realm's
+    /// resolved-module set.
+    pub fn record_resolved_module(&self, base_url: String, resolved_url: String) {
+        let mut resolved = self.realm.resolved_modules.borrow_mut();
+        let entry = (base_url, resolved_url);
+        if !resolved.contains(&entry) {
+            resolved.push(entry);
+        }
+    }
+
+    /// Returns `(serialized_base_url, resolved_url)` pairs for modules resolved
+    /// in this realm so far.
+    pub fn resolved_modules(&self) -> Vec<(String, String)> {
+        self.realm.resolved_modules.borrow().clone()
     }
 
     /// Reports `message` as `console.warn` would, without running page code.
@@ -3404,6 +3431,8 @@ fn allocate(engine: &Rc<EngineInner>, options: RealmOptions) -> JsResult<Realm> 
         native_callback_hook_active: Cell::new(false),
         inline_modules: RefCell::new(HashMap::new()),
         inline_module_bases: RefCell::new(HashMap::new()),
+        resolved_modules: RefCell::new(Vec::new()),
+        has_import_map: Cell::new(false),
         embedder: RefCell::new(None),
         current_event: Cell::new(ptr::null()),
         named_properties: RefCell::new(None),
@@ -4533,6 +4562,17 @@ unsafe extern "C" fn module_fetch(
                 }
             }
             let fetcher = realm.module_fetcher.borrow().clone();
+            let base_url = request
+                .referrer_url()
+                .or_else(|| fetcher.as_ref().and_then(|f| f.document_base_url(&scope.realm())))
+                .unwrap_or_default();
+            if !base_url.is_empty() {
+                let mut resolved = realm.resolved_modules.borrow_mut();
+                let entry = (base_url, url.clone());
+                if !resolved.contains(&entry) {
+                    resolved.push(entry);
+                }
+            }
             match fetcher {
                 Some(f) => {
                     f.fetch(&scope.realm(), url, request);

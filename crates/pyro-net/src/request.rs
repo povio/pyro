@@ -443,6 +443,9 @@ pub struct PrefetchRedirectStop {
     /// fails instead, before that hop is sent (the navigation fetches normally later).
     pub site_bound: bool,
     pub initiator_site: Option<String>,
+    /// The original `Sec-Speculation-Tags` header value for a speculation prefetch, restored on
+    /// redirect hops that land back on `initiator_site` and stripped on cross-site hops.
+    pub speculation_tags: Option<String>,
     /// A prerender's: no redirect hop may leave this origin (serialized), a stricter bound than
     /// the site: its document runs with the user's credentials for the initiator's origin only.
     pub initiator_origin: Option<String>,

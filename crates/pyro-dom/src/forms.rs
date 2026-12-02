@@ -1768,6 +1768,9 @@ impl Dom {
                             c.selection = (end, end);
                             c.selection_set = true;
                         }
+                        if changed {
+                            self.note_touched(&[i]);
+                        }
                     }
                     ValueMode::Default | ValueMode::DefaultOn => self.set_attribute(id, "value", v)?,
                     ValueMode::Filename => {
@@ -1792,6 +1795,7 @@ impl Dom {
                 if changed {
                     c.selection = (end, end);
                     c.selection_set = true;
+                    self.note_touched(&[i]);
                 }
             }
             "select" => {
@@ -2151,6 +2155,7 @@ impl Dom {
         c.selection = (caret, caret);
         c.selection_direction = original.direction.map(|_| (false, c.selection));
         c.selection_set = true;
+        self.note_touched(&[i]);
         Ok(true)
     }
 
@@ -2196,6 +2201,7 @@ impl Dom {
         c.dirty_value = true;
         c.selection = (sel_start, sel_end.max(sel_start));
         c.selection_set = true;
+        self.note_touched(&[i]);
         Ok(())
     }
 

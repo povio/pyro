@@ -329,7 +329,62 @@ fn fire_for_document(page: &PageDom, window: pyro_dom::events::TargetKey, doc: N
 /// PageTransitionEvent that bubbles and is cancelable (`persisted` false:
 /// there is no back/forward cache).
 fn page_transition_event(page: &Rc<PageDom>, ty: &str) -> EventData {
-    EventCore::trusted(page, EventInterface::PageTransitionEvent, ty, true, true)
+    page_transition_event_persisted(page, ty, false)
+}
+
+fn page_transition_event_persisted(page: &Rc<PageDom>, ty: &str, persisted: bool) -> EventData {
+    let ev = EventCore::trusted(page, EventInterface::PageTransitionEvent, ty, true, true);
+    ev.fields.borrow_mut().persisted = persisted;
+    ev
+}
+
+/// HTML "unload" when entering BFCache: fires `pagehide` (`persisted: true`) and transitions
+/// visibility to `"hidden"` with `visibilitychange`, without firing `unload` or disposing.
+pub fn enter_bfcache(page: &Rc<PageDom>) {
+    if page.is_disposed() || page.scripting_disabled() {
+        page.set_hidden(true);
+        return;
+    }
+    let Some(window) = page.window_target() else {
+        page.set_hidden(true);
+        return;
+    };
+    let doc = page.document();
+    if page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(window)) {
+        fire_for_document(page, window, doc, &page_transition_event_persisted(page, "pagehide", true));
+    }
+    let was_hidden = page.is_hidden();
+    page.set_hidden(true);
+    let listens = page.dom.try_borrow().is_ok_and(|dom| {
+        dom.has_listeners(window) || dom.node_key(doc).is_some_and(|key| dom.has_listeners(key))
+    });
+    if !was_hidden && listens {
+        crate::input::fire_simple(page, doc, "visibilitychange", true, false);
+    }
+}
+
+/// HTML "reactivate" when restoring a document from BFCache: transitions visibility to `"visible"`
+/// with `visibilitychange` and fires `pageshow` (`persisted: true`) at the Window.
+pub fn restore_from_bfcache(page: &Rc<PageDom>) {
+    if page.is_disposed() {
+        return;
+    }
+    let was_hidden = page.is_hidden();
+    page.set_hidden(false);
+    if page.scripting_disabled() {
+        return;
+    }
+    let Some(window) = page.window_target() else { return };
+    let doc = page.document();
+    let listens = page.dom.try_borrow().is_ok_and(|dom| {
+        dom.has_listeners(window) || dom.node_key(doc).is_some_and(|key| dom.has_listeners(key))
+    });
+    if was_hidden && listens {
+        crate::input::fire_simple(page, doc, "visibilitychange", true, false);
+    }
+    if page.dom.try_borrow().is_ok_and(|dom| dom.has_listeners(window)) {
+        fire_for_document(page, window, doc, &page_transition_event_persisted(page, "pageshow", true));
+    }
 }
 
 /// HTML "prompt to unload" for a document about to be navigated away from:
@@ -673,7 +728,15 @@ pub fn resource_loaded(page: &Rc<PageDom>, el: NodeId, ok: bool) {
     if page.dom.borrow().node_type(el).is_ok_and(|ty| ty == pyro_dom::NodeType::ProcessingInstruction) {
         return;
     }
+    let prev = pyro_runtime::ambient();
+    let amb = if prev == 0 { page.node_ambient(el) } else { 0 };
+    if amb != 0 {
+        pyro_runtime::set_ambient(amb);
+    }
     crate::input::fire_simple(page, el, if ok { "load" } else { "error" }, false, false);
+    if amb != 0 {
+        pyro_runtime::set_ambient(prev);
+    }
 }
 
 /// Forgets per-realm state of a disposed realm (navigation, world removal):

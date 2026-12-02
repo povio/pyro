@@ -96,13 +96,13 @@ fn uuid_of(salt: u64, n: u64) -> String {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Entry {
+pub(crate) struct Entry {
     url: String,
     /// The serialized history state (`None` = null).
     state: Option<HistoryState>,
     /// Document sequence number: entries of the same document traverse
     /// without reloading.
-    doc: u64,
+    pub(crate) doc: u64,
     /// Unique within the page; identifies the entry to automation clients
     /// (CDP `NavigationEntry.id`).
     id: u64,
@@ -675,6 +675,66 @@ impl PageNav {
                 }
             }
         }
+    }
+
+    pub(crate) fn current_doc_seq(&self) -> u64 {
+        self.state.borrow().doc_seq
+    }
+
+    pub(crate) fn current_entry_key(&self) -> u64 {
+        let st = self.state.borrow();
+        st.entries.get(st.index).map(|e| e.key).unwrap_or(0)
+    }
+
+    pub(crate) fn take_traversal_from_entry(&self) -> Option<Entry> {
+        let (prev_index, _, _) = self.traversal_from.take()?;
+        self.state.borrow().entries.get(prev_index).cloned()
+    }
+
+    /// Takes the active document's Navigation API hooks and cached modules for parking in BFCache.
+    pub(crate) fn take_navigation_hooks_for_bfcache(
+        &self,
+    ) -> (
+        Vec<(pyro_js::RealmId, pyro_js::WeakRealm, Rc<pyro_js::Persistent>)>,
+        Vec<(pyro_js::RealmId, Rc<pyro_js::Persistent>)>,
+    ) {
+        (
+            std::mem::take(&mut *self.navigation_hooks.borrow_mut()),
+            std::mem::take(&mut *self.navigation_modules.borrow_mut()),
+        )
+    }
+
+    /// Updates session history and `navigation.activation` when restoring a document from BFCache.
+    pub(crate) fn restore_from_bfcache(
+        &self,
+        index: usize,
+        restored: &Entry,
+        leaving: Option<&Entry>,
+        hooks: Vec<(pyro_js::RealmId, pyro_js::WeakRealm, Rc<pyro_js::Persistent>)>,
+        modules: Vec<(pyro_js::RealmId, Rc<pyro_js::Persistent>)>,
+    ) {
+        {
+            let mut st = self.state.borrow_mut();
+            let same_origin_from = leaving.and_then(|f| {
+                let (Ok(a), Ok(b)) = (Url::parse(&f.url), Url::parse(&restored.url)) else { return None };
+                if a.origin().is_tuple() && a.origin() == b.origin() {
+                    Some((f.key, f.id, Some(f.url.clone()), f.nav_state.clone()))
+                } else {
+                    None
+                }
+            });
+            st.index = index;
+            st.doc_seq = restored.doc;
+            st.state_version += 1;
+            st.activation = Some(Activation {
+                ty: "traverse",
+                entry: (restored.key, restored.id, restored.url.clone()),
+                from: same_origin_from,
+            });
+        }
+        *self.navigation_hooks.borrow_mut() = hooks;
+        *self.navigation_modules.borrow_mut() = modules;
+        self.notify_navigation_hooks("bfcache-restore");
     }
 
     /// Drops Navigation API hooks and cached modules for realms other than `keep` (used when
@@ -1708,9 +1768,10 @@ impl PageNav {
         let frame_id = self.frame_id.clone();
         let joint = self.joint.clone();
         let initiator_origin = entry_realm_initiator_origin();
+        let source_doc = self.page_dom.borrow().upgrade().map(|d| d.id());
         self.sched.post(TaskSource::Navigation, move |b| {
             let step = entry.step;
-            if apply_traversal(b, page, &frame_id, index, entry, current_doc, joint.current.get(), initiator_origin) {
+            if apply_traversal(b, page, &frame_id, index, entry, current_doc, joint.current.get(), initiator_origin, source_doc) {
                 joint.current.set(step);
                 // A `history.go()` asked for before this applied loses (first wins).
                 joint.traversals.set(joint.traversals.get() + 1);
@@ -1803,10 +1864,11 @@ impl PageNav {
             }
             let prev = joint.current.replace(target);
             joint.traversals.set(joint.traversals.get() + 1);
+            let source_doc = self_nav.page_dom.borrow().upgrade().map(|d| d.id());
             let mut applied_any = false;
             for (nav, (index, entry, current_doc)) in changes {
                 let is_self = Rc::ptr_eq(&nav, &self_nav);
-                let ok = apply_traversal(b, nav.page, &nav.frame_id, index, entry, current_doc, prev, initiator_origin.clone());
+                let ok = apply_traversal(b, nav.page, &nav.frame_id, index, entry, current_doc, prev, initiator_origin.clone(), source_doc);
                 if !ok {
                     if !applied_any {
                         joint.current.set(prev);
@@ -1926,11 +1988,16 @@ impl PageNav {
             let prev = joint.current.replace(target);
             joint.traversals.set(joint.traversals.get() + 1);
             let top_id = b.page(source.0).map(|p| p.main_frame.id.clone());
+            let source_doc = b
+                .page(source.0)
+                .and_then(|p| p.frames.key(&source.1))
+                .and_then(|k| b.doc(k))
+                .and_then(|d| d.main_frame.page_dom.as_ref().map(|dom| dom.id()));
             let mut changes = changes;
             changes.sort_by_key(|(nav, _)| if top_id.as_ref() == Some(&nav.frame_id) { 0u8 } else { 1u8 });
             let mut applied_any = false;
             for (nav, (index, entry, current_doc)) in changes {
-                if !apply_traversal(b, nav.page, &nav.frame_id, index, entry, current_doc, prev, initiator_origin.clone()) && !applied_any {
+                if !apply_traversal(b, nav.page, &nav.frame_id, index, entry, current_doc, prev, initiator_origin.clone(), source_doc) && !applied_any {
                     joint.current.set(prev);
                     return;
                 }
@@ -2515,6 +2582,7 @@ fn apply_traversal(
     current_doc: u64,
     prev_step: u64,
     initiator_origin: Option<String>,
+    source_doc: Option<u64>,
 ) -> bool {
     let Some(page) = b.page(page).and_then(|p| p.frames.key(frame_id)) else { return false };
     let Some(nav) = b.doc(page).map(|p| p.nav.clone()) else { return false };
@@ -2618,6 +2686,9 @@ fn apply_traversal(
             nav.restore_scroll(&entry);
         }
     } else {
+        if page.child.is_none() && b.try_restore_bfcache(page.page, index, &entry) {
+            return true;
+        }
         let opts = NavigateOpts {
             post: None,
             url: entry.url.clone(),
@@ -2628,7 +2699,7 @@ fn apply_traversal(
             // Script-initiated history traversals carry the caller's origin for Fetch Metadata
             // (`Sec-Fetch-Site`), while browser-initiated traversals have `None`.
             initiator_origin,
-            initiator_document: None,
+            initiator_document: source_doc,
             initiator_csp: None,
             initiator_base_url: entry.facts.about_base_url.clone(),
         };

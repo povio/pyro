@@ -626,6 +626,10 @@ impl JsClass for Node {
                 crate::input::blur_before_removal(page, c, false);
                 dom = page.dom.borrow_mut();
             }
+            let amb = pyro_runtime::ambient();
+            if amb != 0 {
+                page.set_node_ambient(c, amb);
+            }
             dom.append_child(n.id, c).js()?;
             drop(dom);
             crate::css::drain_cleared_adopted_sheets(s, page);
@@ -636,6 +640,10 @@ impl JsClass for Node {
             a.require(2, "Node.insertBefore")?;
             let c = node_arg(s, a.get(0), "insertBefore")?;
             let r = opt_node_arg(s, a.get(1), "insertBefore")?;
+            let amb = pyro_runtime::ambient();
+            if amb != 0 {
+                n.page().set_node_ambient(c, amb);
+            }
             blur_moved(n.page(), c);
             n.page().dom.borrow_mut().insert_before(n.id, c, r).js()?;
             crate::css::drain_cleared_adopted_sheets(s, n.page());

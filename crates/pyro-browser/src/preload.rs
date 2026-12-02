@@ -72,6 +72,10 @@ pub(crate) struct Preloads {
     fetched_bytes: usize,
     /// HTML import map `"integrity"` entries (resolved URL -> integrity metadata string).
     import_map_integrity: HashMap<String, String>,
+    /// Consecutive parser-inserted `<script type="importmap">` entries buffered until the next
+    /// script executes so adjacent maps can be merged into one JSC registration with properly
+    /// sorted scopes.
+    pending_import_maps: Vec<(String, String)>,
 }
 
 /// A preload's response for the one request that takes it ([`Browser::fetch_preload`]).
@@ -489,6 +493,14 @@ impl Preloads {
 
     pub(crate) fn import_map_integrity(&self, url: &str) -> Option<String> {
         self.import_map_integrity.get(url).cloned()
+    }
+
+    pub(crate) fn push_pending_import_map(&mut self, source: String, base: String) {
+        self.pending_import_maps.push((source, base));
+    }
+
+    pub(crate) fn take_pending_import_maps(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending_import_maps)
     }
 
     pub(crate) fn has_module(&self, url: &str) -> bool {

@@ -179,6 +179,7 @@ struct Entry {
     /// URL without fragment (what a navigation it starts names it by).
     page: PageId,
     initiator_loader: String,
+    initiator_doc: Option<u64>,
     initiator: Url,
     /// The URL is of another site than the initiator: the request carried no cookies, so the
     /// response may only stand in for a navigation of a user who has none for it.
@@ -504,6 +505,7 @@ impl Browser {
             context,
             page: page.page,
             initiator_loader: frame.loader_id.0.clone(),
+            initiator_doc: frame.page_dom.as_ref().map(|d| d.id()),
             initiator,
             cross_site,
             via_worker,
@@ -732,9 +734,13 @@ impl Browser {
         let started = Instant::now();
         self.sweep_prefetches();
         // The navigation's referrer source is the initiator document's URL (a popup's is its
-        // opener's); a navigation without one has no initiator that could have prefetched.
-        let source = opts.referrer.clone()?;
-        let initiator = without_fragment(Url::parse(&source).ok()?);
+        // opener's); reloads and history traversals have no referrer and match by
+        // `initiator_document` (the document of the `Location` or `History` that started it).
+        let initiator = opts.referrer.as_deref().and_then(|s| Url::parse(s).ok()).map(without_fragment);
+        let initiator_doc = opts.initiator_document;
+        if initiator.is_none() && initiator_doc.is_none() {
+            return None;
+        }
         let target = without_fragment(Url::parse(&opts.url).ok()?);
         if !pyro_net::cookies::is_trustworthy(&target) {
             return None;
@@ -748,9 +754,14 @@ impl Browser {
         // initiator's URL is not.
         let creator = self.page(page.page).and_then(|p| p.popup_creator);
         let matching = |e: &Entry| {
+            let initiator_matches = match (&initiator, initiator_doc) {
+                (Some(url), _) => e.initiator == *url,
+                (None, Some(doc)) => e.initiator_doc == Some(doc),
+                (None, None) => false,
+            };
             e.context == context
                 && (e.page == page.page || creator == Some(e.page))
-                && e.initiator == initiator
+                && initiator_matches
                 && !e.state.claimed()
                 && e.nvs.equivalent(&e.url, &target)
                 && controlled == e.via_worker
@@ -837,6 +848,7 @@ mod tests {
                 requires: Vec::new(),
                 expects_no_vary_search: None,
                 target_hint: None,
+                form_submission: false,
             })
             .collect();
         let calls = std::cell::Cell::new(0usize);
