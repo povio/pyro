@@ -2703,7 +2703,39 @@ impl Layout {
         let Some(b) = self.layout_box(dom, el) else { return Rect::default() };
         let (kx, ky) = self.sticky_shift_lazy(dom, el);
         let (sx, sy) = if b.fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
-        Rect { x: b.rect.x - sx - dx + kx, y: b.rect.y - sy - dy + ky, width: b.rect.width, height: b.rect.height }
+        let tx = self.transition_metric_delta(dom, el, "left", 0);
+        let ty = self.transition_metric_delta(dom, el, "top", 2);
+        let tw = self.transition_metric_delta(dom, el, "width", 4);
+        let th = self.transition_metric_delta(dom, el, "height", 5);
+        let (dx_tr, dy_tr) = self.transition_transform_delta(dom, el);
+        Rect {
+            x: b.rect.x - sx - dx + kx + tx + dx_tr,
+            y: b.rect.y - sy - dy + ky + ty + dy_tr,
+            width: (b.rect.width + tw).max(0.0),
+            height: (b.rect.height + th).max(0.0),
+        }
+    }
+
+    /// Translation delta (`transitioned - base`, in CSS px) when `el` has a running CSS transition
+    /// on `transform` (the layout engine samples no transitions into the cascade).
+    fn transition_transform_delta(&self, dom: &Dom, el: NodeId) -> (f64, f64) {
+        let Some(crate::animation::TransitionValue::Style(sample)) = self.style.transition_value(el, "transform") else {
+            return (0.0, 0.0);
+        };
+        let Some(base) = self.style.stylo_style(dom, el) else { return (0.0, 0.0) };
+        let (w, h) = self.untransformed_size(dom, el);
+        let reference = euclid::default::Rect::new(
+            euclid::default::Point2D::new(style::values::computed::CSSPixelLength::new(0.0), style::values::computed::CSSPixelLength::new(0.0)),
+            euclid::default::Size2D::new(style::values::computed::CSSPixelLength::new(w as f32), style::values::computed::CSSPixelLength::new(h as f32)),
+        );
+        let Ok((base_m, _)) = base.get_box().transform.to_transform_3d_matrix_f64(Some(&reference)) else {
+            return (0.0, 0.0);
+        };
+        let Ok((sample_m, _)) = sample.get_box().transform.to_transform_3d_matrix_f64(Some(&reference)) else {
+            return (0.0, 0.0);
+        };
+        let zoom = f64::from(base.effective_zoom.value());
+        ((sample_m.m41 - base_m.m41) * zoom, (sample_m.m42 - base_m.m42) * zoom)
     }
 
     fn hit_test_client_rect(&self, dom: &Dom, result: &LayoutResult, el: NodeId, cache: &mut HitTestGeometry) -> Rect {
