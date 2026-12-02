@@ -157,7 +157,8 @@ pub(crate) fn build_overlay(
 
     // Render non-region cues with WebVTT § 6.1 positioning and auto-line stacking.
     let mut auto_bottom_line = 0i32;
-    for cue in &free_cues {
+    let mut cue_base_styles: Vec<String> = Vec::with_capacity(free_cues.len());
+    for (idx, cue) in free_cues.iter().enumerate() {
         let is_vertical = cue.vertical == "rl" || cue.vertical == "lr";
         let writing_mode = match cue.vertical.as_str() {
             "rl" => "vertical-rl",
@@ -207,14 +208,16 @@ pub(crate) fn build_overlay(
             _ => (position - box_size / 2.0).max(0.0),
         };
 
-        let mut style = format!(
+        let mut base_style = format!(
             "writing-mode:{writing_mode};text-align:{align_css};"
         );
         if is_vertical {
-            style.push_str(&format!("top:{inline_offset:.4}%;height:{box_size:.4}%;"));
+            base_style.push_str(&format!("top:{inline_offset:.4}%;height:{box_size:.4}%;"));
         } else {
-            style.push_str(&format!("left:{inline_offset:.4}%;width:{box_size:.4}%;"));
+            base_style.push_str(&format!("left:{inline_offset:.4}%;width:{box_size:.4}%;"));
         }
+        cue_base_styles.push(base_style.clone());
+        let mut style = base_style;
 
         // Line positioning (WebVTT § 6.1 step 10.9 & 10.12).
         if cue.snap_to_lines {
@@ -269,7 +272,7 @@ pub(crate) fn build_overlay(
 
         let inner = cue_text_to_html(&cue.text, payload.current_time);
         body.push_str(&format!(
-            "<div class=\"vtt-cue-box\" style=\"{style}\"><span class=\"vtt-cue\" data-vtt-root=\"1\">{inner}</span></div>"
+            "<div id=\"vtt-cue-{idx}\" class=\"vtt-cue-box\" style=\"{style}\"><span class=\"vtt-cue\" data-vtt-root=\"1\">{inner}</span></div>"
         ));
     }
 
@@ -303,8 +306,122 @@ pub(crate) fn build_overlay(
     };
     let mut doc = blitz_html::HtmlDocument::from_html(&html, config).into_inner();
     let _ = bridge.settle(&mut doc, std::time::Instant::now() + fetch_timeout, std::time::Duration::ZERO, false);
+    if free_cues.len() > 1 {
+        adjust_snap_to_lines_cues(&mut doc, &free_cues, &cue_base_styles, video_height as f32, font_size_px as f32);
+    }
     doc.ensure_paint_tree();
     Some(Box::new(doc))
+}
+
+/// WebVTT § 6.1 step 10.12: post-layout line stepping, overlap avoidance, and out-of-bounds
+/// suppression for `snap-to-lines` cues using each cue's actual laid-out line height and box size.
+fn adjust_snap_to_lines_cues(
+    doc: &mut BaseDocument,
+    free_cues: &[&Cue],
+    base_styles: &[String],
+    video_height: f32,
+    fallback_step: f32,
+) {
+    let mut placed: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(free_cues.len());
+    let mut updates: Vec<(blitz_dom::NodeId, String)> = Vec::new();
+
+    for (idx, cue) in free_cues.iter().enumerate() {
+        let Some(node_id) = doc.get_element_by_id(&format!("vtt-cue-{idx}")) else {
+            continue;
+        };
+        let Some(node) = doc.get_node(node_id) else {
+            continue;
+        };
+        let layout = *node.final_layout();
+        let x = layout.location.x;
+        let orig_y = layout.location.y;
+        let w = layout.size.width;
+        let h = layout.size.height;
+
+        let is_vertical = cue.vertical == "rl" || cue.vertical == "lr";
+        if is_vertical || !cue.snap_to_lines || h <= 0.0 {
+            placed.push((x, orig_y, w, h));
+            continue;
+        }
+
+        let first_line_h = node
+            .element_data()
+            .and_then(|e| e.inline_layout_data.as_ref())
+            .and_then(|il| il.layout.lines().next())
+            .map(|line| line.metrics().line_height)
+            .filter(|&lh| lh > 0.0)
+            .unwrap_or(if h > 0.0 { h } else { fallback_step });
+        let step = first_line_h.max(1.0);
+
+        let (init_y, step_dir) = match cue.line.as_f64() {
+            Some(n) if n >= 0.0 => ((n as f32) * step, step),
+            Some(n) => (video_height - h - ((-1.0 - n) as f32) * step, -step),
+            None => (video_height - h, -step),
+        };
+
+        let fits = |cy: f32| cy >= -0.5 && cy + h <= video_height + 0.5;
+        let overlaps = |cy: f32| {
+            placed.iter().any(|&(px, py, pw, ph)| {
+                x < px + pw - 0.5 && x + w > px + 0.5 && cy < py + ph - 0.5 && cy + h > py + 0.5
+            })
+        };
+
+        let mut chosen: Option<f32> = None;
+        let mut cy = init_y;
+        for _ in 0..256 {
+            if fits(cy) && !overlaps(cy) {
+                chosen = Some(cy);
+                break;
+            }
+            if (step_dir < 0.0 && cy < -0.5) || (step_dir > 0.0 && cy + h > video_height + 0.5) {
+                break;
+            }
+            cy += step_dir;
+        }
+        if chosen.is_none() {
+            let mut cy = init_y - step_dir;
+            for _ in 0..256 {
+                if (step_dir < 0.0 && cy + h > video_height + 0.5) || (step_dir > 0.0 && cy < -0.5) {
+                    break;
+                }
+                if fits(cy) && !overlaps(cy) {
+                    chosen = Some(cy);
+                    break;
+                }
+                cy -= step_dir;
+            }
+        }
+
+        match chosen {
+            Some(y) => {
+                placed.push((x, y, w, h));
+                if (y - orig_y).abs() > 0.5 {
+                    let mut style = base_styles[idx].clone();
+                    style.push_str(&format!("top:{y:.4}px;"));
+                    updates.push((node_id, style));
+                }
+            }
+            None if !placed.is_empty() => {
+                let mut style = base_styles[idx].clone();
+                style.push_str("display:none;");
+                updates.push((node_id, style));
+            }
+            None => {
+                placed.push((x, orig_y, w, h));
+            }
+        }
+    }
+
+    if !updates.is_empty() {
+        let style_attr = blitz_dom::QualName::new(None, blitz_dom::ns!(), blitz_dom::local_name!("style"));
+        {
+            let mut mutator = doc.mutate();
+            for (node_id, style) in updates {
+                mutator.set_attribute(node_id, style_attr.clone(), &style);
+            }
+        }
+        doc.resolve(0.0);
+    }
 }
 
 fn css_text_align(align: &str) -> &'static str {
