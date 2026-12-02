@@ -468,7 +468,11 @@ impl BaseDocument {
             // pyro: `<iframe scrolling=no>` (HTML § 15.5.14): its viewport shows no scrollbars.
             let no_scrollbars = node
                 .attr(markup5ever::LocalName::from("scrolling"))
-                .is_some_and(|value| value.eq_ignore_ascii_case("no") || value.eq_ignore_ascii_case("noscroll"));
+                .is_some_and(|value| {
+                    value.eq_ignore_ascii_case("no")
+                        || value.eq_ignore_ascii_case("noscroll")
+                        || value.eq_ignore_ascii_case("off")
+                });
             // pyro: the frame document's animations (by its client), sampled into it.
             let frame_animations = self.frame_animations.clone();
             // (Its client and scroll position from its frame table entry, `DocumentConfig::frames`.)

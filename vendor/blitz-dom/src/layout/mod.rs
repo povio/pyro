@@ -2060,16 +2060,14 @@ impl LayoutPassState<'_> {
                                 compressible_min_content.unwrap_or(width)
                             };
                             // pyro: as tall as its text's line, which is `normal`
-                            // for a line height of no more than the font size.
-                            let line_height = line
-                                .filter(|_| {
-                                    node.primary_styles().is_some_and(|s| {
-                                        !matches!(s.clone_line_height(), style::values::computed::font::LineHeight::Normal)
-                                            && construct::input_line_is_normal(&s)
-                                    })
-                                })
-                                .map(|line| line.line_height / scale)
-                                .or(resolved_line_height);
+                            // for a line height of no more than the font size (HTML rendering:
+                            // `line-height` smaller than `normal` behaves as `normal`, matching
+                            // `resolved_line_height` for `LineHeight::Normal`; WPT `input-line-height.html`).
+                            let line_height = if node.primary_styles().is_some_and(|s| construct::input_line_is_normal(&s)) {
+                                Some(font_size * 1.2)
+                            } else {
+                                resolved_line_height
+                            };
                             // pyro: a content-sized field is as tall as the taller of its own line
                             // and its shown placeholder's (a larger placeholder grows it, a smaller
                             // one does not: WPT html/rendering/widgets `field-sizing-input-text`).

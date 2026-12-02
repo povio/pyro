@@ -3092,6 +3092,15 @@ impl BaseDocument {
             return;
         };
         let failed = element.image_failed;
+        // pyro: an inline broken `<img>` with non-empty `alt` text and no explicit dimensions
+        // renders as an inline box of its alt text without the broken-image icon (HTML rendering
+        // § images; WPT `blocked-by-csp.html`). Blockified or sized broken images keep the icon.
+        let show_icon = failed
+            && (element.attr(local_name!("width")).is_some()
+                || element.attr(local_name!("height")).is_some()
+                || node.primary_styles().is_some_and(|s| {
+                    s.clone_display().outside() != style::values::specified::box_::DisplayOutside::Inline
+                }));
         let node = &mut self.nodes[node_id];
         if let Some(element) = node.element_data_mut() {
             element.image_broken = true;
@@ -3102,7 +3111,7 @@ impl BaseDocument {
             let mut mutator = self.mutate();
             // pyro: an image that failed to load shows Chromium's broken-image icon before its
             // alt text: a 16px square box blitz-paint draws it in (`draw_broken_image_icon`).
-            if failed {
+            if show_icon {
                 let style = crate::node::Attribute {
                     name: markup5ever::QualName::new(None, markup5ever::ns!(), local_name!("style")),
                     value: "display:inline-block;width:16px;height:16px;vertical-align:top".to_string(),
