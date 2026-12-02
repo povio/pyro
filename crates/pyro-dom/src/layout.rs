@@ -62,6 +62,8 @@ struct HitTestGeometry {
     has_fragments: bool,
     /// Boxes' fragments as the engine reports them (`None`: whole), by element.
     fragments: FxHashMap<NodeId, Option<Rc<[Rect]>>>,
+    /// When true, `pointer-events: none` elements are still hit (for visual occlusion checks).
+    ignore_pointer_events: bool,
 }
 
 /// pyro: one box of a list hit test (`Layout::hits_from_point`): its paint order key, its
@@ -2907,9 +2909,10 @@ impl Layout {
     /// Whether `el` has a `clip-path` other than `none` (the property, or an SVG `clip-path`
     /// attribute): a cheap test, no serialization, for a walk up many ancestors.
     pub fn has_clip_path(&self, dom: &Dom, el: NodeId) -> bool {
-        self.style
-            .stylo_style(dom, el)
-            .is_some_and(|c| !matches!(c.slow_clone_clip_path(), style::values::computed::basic_shape::ClipPath::None))
+        self.style.transition_value(el, "clip-path").is_some()
+            || self.style
+                .stylo_style(dom, el)
+                .is_some_and(|c| !matches!(c.slow_clone_clip_path(), style::values::computed::basic_shape::ClipPath::None))
             || dom.get_attribute(el, "clip-path").ok().flatten().is_some()
     }
 
@@ -4103,7 +4106,7 @@ impl Layout {
             let svg_viewport = !ignore_x && dom.element(el).is_ok_and(|e| {
                 e.name.ns == markup5ever::ns!(svg) && e.name.local == local_name!("svg")
             });
-            let self_hit = self.style.is_hit_testable(dom, el);
+            let self_hit = geometry.ignore_pointer_events || self.style.is_hit_testable(dom, el);
             if !self_hit && (!svg_viewport || self.computed(dom, el).inert) {
                 continue;
             }
@@ -4364,6 +4367,22 @@ impl Layout {
     pub fn element_from_point(&self, dom: &Dom, x: f64, y: f64) -> Option<NodeId> {
         let hit = self.element_from_point_impl(dom, x, y, false)?;
         Some(self.image_map_area(dom, hit, x, y).unwrap_or(hit))
+    }
+
+    /// Topmost painted element at viewport point (`x`, `y`), ignoring `pointer-events: none`
+    /// (for IntersectionObserver v2 visual occlusion checks).
+    pub fn element_from_point_for_occlusion(&self, dom: &Dom, x: f64, y: f64) -> Option<NodeId> {
+        let result = self.layout_result(dom);
+        let mut geometry = HitTestGeometry {
+            has_element_scroll: self.element_scroll.values().any(|&(x, y)| x != 0 || y != 0),
+            has_sticky: self.external.as_ref().is_some_and(|source| source.has_sticky()),
+            has_fragments: self.external.as_ref().is_some_and(|source| source.has_fragmented_boxes()),
+            ignore_pointer_events: true,
+            ..Default::default()
+        };
+        let mut boxes: Vec<NodeId> = result.boxes.keys().copied().collect();
+        boxes.sort_by_key(|el| result.boxes[el].order);
+        self.hit_select(dom, &result, boxes.into_iter(), x, y, false, &mut geometry, None)
     }
 
     /// pyro: [`Layout::element_from_point`] without image maps: the element whose box holds the

@@ -1575,12 +1575,25 @@ pub(crate) fn element_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -
     opt_node(s, page, hit)
 }
 
+/// If `(x, y)` hits fallback text inside a `display: contents` `<slot>` under `hit`, return that `<slot>`.
+fn hit_slot_fallback(page: &PageDom, hit: NodeId, x: f64, y: f64) -> Option<NodeId> {
+    let dom = page.dom.borrow();
+    let (node, _, _) = page.layout().caret_from_point(&dom, hit, x, y, &|_| true)?;
+    if dom.node_type(node).ok() != Some(pyro_dom::NodeType::Text) {
+        return None;
+    }
+    let parent = dom.parent_element(node).ok().flatten()?;
+    dom.element(parent)
+        .is_ok_and(|e| e.is_html() && &*e.name.local == "slot")
+        .then_some(parent)
+}
+
 /// `ShadowRoot.elementFromPoint`: the document's hit, retargeted against
 /// the shadow root (a host's for anything deeper, null outside its tree).
 pub(crate) fn shadow_element_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
     let (x, y) = point_args(&a, "ShadowRoot.elementFromPoint")?;
     let page = n.page();
-    let hit = hit_test(page, x, y);
+    let hit = hit_test(page, x, y).map(|h| hit_slot_fallback(page, h, x, y).unwrap_or(h));
     let retargeted = hit.and_then(|h| page.dom.borrow().retarget_node(h, n.id));
     opt_node(s, page, retargeted)
 }
@@ -1589,9 +1602,13 @@ pub(crate) fn shadow_elements_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Arg
     let (x, y) = point_args(&a, "ShadowRoot.elementsFromPoint")?;
     let page = n.page();
     let ids = page.layout().elements_from_point(&page.dom.borrow(), x, y);
+    let slot_hit = ids.first().and_then(|&h| hit_slot_fallback(page, h, x, y));
     let mut out: Vec<NodeId> = Vec::new();
     {
         let dom = page.dom.borrow();
+        if let Some(slot) = slot_hit.and_then(|h| dom.retarget_node(h, n.id)) {
+            out.push(slot);
+        }
         for id in ids {
             if let Some(r) = dom.retarget_node(id, n.id) {
                 if out.last() != Some(&r) {

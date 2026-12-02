@@ -2822,6 +2822,7 @@ fn define_text_selection<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
             // Blink's `TextControlElement::select()` then focuses the control (without restoring
             // a cached selection or scrolling to it): the selection shows, with the focus ring.
             let page = n.page();
+            page.last_selected_control.set(Some(n.id));
             let doc = page.document();
             if page.dom.borrow().focused(doc).ok().flatten() != Some(n.id) {
                 crate::input::focus_element_with_options(page, n.id, true);

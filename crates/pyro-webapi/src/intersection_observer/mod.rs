@@ -311,7 +311,7 @@ pub fn lazy_load_intersects(page: &PageDom, target: NodeId) -> bool {
     geometry::measure(page, &options::lazy_load(), page, target).intersecting
 }
 
-pub(crate) fn after_task(page: &PageDom) {
+pub fn after_task(page: &PageDom) {
     if page.is_disposed() {
         return;
     }
@@ -320,11 +320,16 @@ pub(crate) fn after_task(page: &PageDom) {
     // Geometry that depends on another document's layout (a target in a
     // frame, or this document shown in one: the implicit root is the
     // top-level viewport) is measured after every task.
+    let has_observers = page.intersections.observers.borrow().iter().filter_map(Weak::upgrade).any(|o| o.live.get());
+    if has_observers {
+        owner.update_animations();
+    }
+    let animating = has_observers && page.moving_animation_frame_interval().is_some();
     let across = !matches!(page.container(), crate::page::FrameContainer::Top)
         || page.intersections.observers.borrow().iter().filter_map(Weak::upgrade).any(|o| {
             o.targets.borrow().iter().any(|t| !std::ptr::eq(t.node.page.as_ptr(), page))
         });
-    if page.intersections.stamp.replace(Some(stamp)) != Some(stamp) || across {
+    if page.intersections.stamp.replace(Some(stamp)) != Some(stamp) || across || animating {
         let observers: Vec<_> = page.intersections.observers.borrow().iter().filter_map(Weak::upgrade).collect();
         for observer in observers {
             if !observer.live.get() {
@@ -379,6 +384,11 @@ pub(crate) fn after_task(page: &PageDom) {
             }
         }
         page.intersections.observers.borrow_mut().retain(|o| o.strong_count() > 0);
+        if animating {
+            if let Some(hooks) = page.hooks() {
+                hooks.request_animation_frame();
+            }
+        }
     }
     if !page.intersections.queued.get()
         && page

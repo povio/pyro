@@ -1736,6 +1736,36 @@ impl JsClass for MouseEvent {
             let k = e.fields.borrow().related_target;
             target_value(s, &e.page, k)
         });
+        def.getter("fromElement", |s, e| {
+            if e.iface == EventInterface::PointerEvent {
+                return Ok(s.null());
+            }
+            let ty = e.state.borrow().ty.clone();
+            let k = match ty.as_str() {
+                "mouseover" | "mouseenter" => e.fields.borrow().related_target,
+                "mouseout" | "mouseleave" => e.state.borrow().target,
+                _ => None,
+            };
+            match k {
+                Some(TargetKey::Node(id)) => target_value(s, &e.page, Some(TargetKey::Node(id))),
+                _ => Ok(s.null()),
+            }
+        });
+        def.getter("toElement", |s, e| {
+            if e.iface == EventInterface::PointerEvent {
+                return Ok(s.null());
+            }
+            let ty = e.state.borrow().ty.clone();
+            let k = match ty.as_str() {
+                "mouseover" | "mouseenter" => e.state.borrow().target,
+                "mouseout" | "mouseleave" => e.fields.borrow().related_target,
+                _ => None,
+            };
+            match k {
+                Some(TargetKey::Node(id)) => target_value(s, &e.page, Some(TargetKey::Node(id))),
+                _ => Ok(s.null()),
+            }
+        });
         def.pure_method("getModifierState", 1, |s, e, a| {
             let k = arg_string(&a, 0, "getModifierState")?;
             Ok(s.boolean(modifier_state(&e.fields.borrow(), &k)))
