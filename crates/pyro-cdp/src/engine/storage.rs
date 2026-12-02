@@ -106,6 +106,15 @@ impl NormalizedCookie {
 }
 
 impl EngineHost {
+    pub(super) fn set_cookies_json(&self, context: ContextKey, cookies: &[Value]) -> CdpResult<()> {
+        let context = self.contexts.get(&context).ok_or_else(|| CdpError::server("Browser context is gone"))?;
+        let net =
+            self.thread.browser.context_net(context.id).ok_or_else(|| CdpError::server("Browser context is gone"))?;
+        let parsed: Vec<CookieParam> = serde_json::from_value(Value::Array(cookies.to_vec()))
+            .map_err(|e| CdpError::invalid_params(format!("invalid cookie: {e}")))?;
+        set_cookies(net, parsed)
+    }
+
     pub(super) fn storage_command(&self, command: &Command<'_>, context: Option<ContextKey>) -> CdpResult<Value> {
         let context = context
             .and_then(|key| self.contexts.get(&key))

@@ -259,11 +259,11 @@ from the root of an upstream checkout at that commit) is the whole diff.
     `filterN`, and those take the notes of the uses with the same primitives and colours. A `<filter href>`
     template's primitives are read through the reference. What its filters make past its box is cut off by its
     viewport clip (below). Covered by `crates/pyro-render/tests/svg_filter_primitives.rs`.
-  - `src/layers.rs` (`blend_isolation`), `src/render.rs` (`render_element`): a stacking context that holds an element
+  - `src/layers.rs` (`blend_isolation`, `document_effects`), `src/render.rs` (`render_element`): a stacking context that holds an element
     with a `mix-blend-mode` (its nearest ancestor that is one, the root element's at the latest) is painted as an
     isolated group, as Chromium isolates one: the element blends with what the context painted, not with what lies
-    under it (the page under an absolutely positioned parent, the canvas under the root element's group). The
-    contexts are found in one pass over the nodes' styles when the painter is made. Covered by
+    under it (the page under an absolutely positioned parent, the canvas under the root element's group). `document_effects`
+    reads `blitz-dom`'s maintained `BaseDocument::effect_nodes()` set instead of scanning every node in the tree on each paint. Covered by
     `crates/pyro-render/tests/mix_blend_mode.rs`.
   - `src/text.rs` (`TextShadow`, `draw_shadow`, `stroke_text`, `flush_line_decorations`): `text-shadow`. Each glyph
     run draws its shadows, the last first, right before its glyphs (Chromium paints a text fragment's shadows right
@@ -1169,3 +1169,13 @@ text split by position, not by the box's edge. Covered by `crates/pyro-render/te
 `draw_math_fraction_bar` fills the bar an ordinary `<mfrac>`'s layout recorded (`ElementData::math_fraction_bar`,
 blitz-dom `layout/math.rs`) across the fraction's content box in its `color`, after its content image and before
 its children (Chromium's `MathMLPainter::PaintFractionBar`). Tests: `crates/pyro-render/tests/mathml_fraction.rs`.
+
+## Explicit clip-rect paint culling
+
+- `src/lib.rs` (`paint_scene_for_device_clipped`), `src/layers.rs` (`DocumentEffects::has_backdrop_filter`),
+  `src/render.rs` (`BlitzDomPainter::clip_rect`, `element_ink_outset`): accepts an explicit screen-space
+  `clip_rect` in device pixels so deep-Y `Area::Clip`, `Area::Element`, and dirty-rect partial paints cull
+  subtrees completely outside the target region instead of painting `0..origin_y + height`. Falls back to
+  the full `(0, 0, width, height)` rect when any element in the document uses `backdrop-filter`, never culls
+  the root element (preserving canvas background and hoisted fixed boxes), and checks `element_ink_outset`
+  (outset `box-shadow`, `outline`, `text-shadow`, `border-image-outset`) before culling.

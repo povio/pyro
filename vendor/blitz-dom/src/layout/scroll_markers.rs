@@ -561,6 +561,7 @@ impl BaseDocument {
         {
             return false;
         }
+        self.note_tracked_style(node_id, &style);
         let node = &mut self.nodes[node_id];
         node.record_out_of_flow(&style);
         let mut data = StyloElementData::default();

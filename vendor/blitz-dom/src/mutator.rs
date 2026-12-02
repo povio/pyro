@@ -1588,10 +1588,13 @@ impl DocumentMutator<'_> {
         // one (pyro-dom builds a new wrapper by moving children into it before inserting it).
         let under_display_none = self.is_under_display_none(parent_id);
         let mut moved_document_sheets = Vec::new();
-        for child_id in child_ids.iter().copied() {
+        for (offset, child_id) in child_ids.iter().copied().enumerate() {
             let child = &mut self.doc.nodes[child_id];
             let child_was_in_doc = child.flags.is_in_document();
             child.parent = Some(parent_id);
+            child
+                .child_index_hint
+                .store((index + offset) as u32, std::sync::atomic::Ordering::Relaxed);
             let child = &mut self.doc.nodes[child_id];
             // A moved or re-attached subtree keeps its styles, but everything above it changed.
             // pyro: a move within the same parent changed no ancestor (see

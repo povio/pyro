@@ -646,6 +646,7 @@ pub fn browser_profile(options: &ServeOptions) -> Result<BrowserProfile, String>
         profile.prepared.push(crate::target::PreparedProfile {
             url: url.clone(),
             init_scripts: Vec::new(),
+            cookies: Vec::new(),
             viewport: None,
             pool: 1,
             refill_after_close: options.prepare_refill_after_close,

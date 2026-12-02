@@ -46,9 +46,10 @@ const MAX_NAME: usize = 64;
 struct Slot {
     /// The value's bits: for a string, the address of its cell (0: empty slot).
     key: usize,
-    /// The resolved name and the root that keeps `key` this string's (see
-    /// the module docs); `None` for a candidate.
-    name: Option<(ScriptName, Persistent)>,
+    /// The resolved name, its HTML element class, whether its lowercased name
+    /// contains `'-'` (potential custom element), and the root that keeps `key`
+    /// this string's (see the module docs); `None` for a candidate.
+    name: Option<(ScriptName, crate::html::ElClass, bool, Persistent)>,
 }
 
 /// A page's names by JavaScript string identity.
@@ -87,7 +88,7 @@ impl NameTable {
             // Cells are 16 bytes apart at least.
             let slot = &mut slots[((key >> 4) ^ (key >> 12)) & (SLOTS - 1)];
             if slot.key == key {
-                if let Some((name, _)) = &slot.name {
+                if let Some((name, _, _, _)) = &slot.name {
                     return Ok(NameArg::Name(name.clone()));
                 }
                 true
@@ -99,7 +100,20 @@ impl NameTable {
             }
         };
         let Some(StringUnits::Latin1(bytes)) = v.string_units() else {
-            return crate::util::dom_string(*v).map(|t| NameArg::Text(Cow::Owned(t)));
+            let is_str = v.is_string();
+            let text = crate::util::dom_string(*v)?;
+            if seen && is_str && text.len() <= MAX_NAME && text.is_ascii() {
+                let name = ScriptName::new(&text);
+                let el_class = crate::html::html_class_for_local(&name.lower);
+                let has_hyphen = name.lower.as_bytes().contains(&b'-');
+                let mut slots = self.slots.borrow_mut();
+                let slot = &mut slots[((key >> 4) ^ (key >> 12)) & (SLOTS - 1)];
+                if slot.key == key {
+                    slot.name = Some((name.clone(), el_class, has_hyphen, Persistent::new(s, *v)));
+                }
+                return Ok(NameArg::Name(name));
+            }
+            return Ok(NameArg::Text(Cow::Owned(text)));
         };
         if !bytes.is_ascii() {
             return crate::util::dom_string(*v).map(|t| NameArg::Text(Cow::Owned(t)));
@@ -108,6 +122,8 @@ impl NameTable {
         let text = unsafe { std::str::from_utf8_unchecked(bytes) };
         if seen && bytes.len() <= MAX_NAME {
             let name = ScriptName::new(text);
+            let el_class = crate::html::html_class_for_local(&name.lower);
+            let has_hyphen = name.lower.as_bytes().contains(&b'-');
             // The slot is looked up again: nothing ran in between, but the
             // borrow is not held across the calls into the engine. The root
             // goes in with the name: from here on the address is this
@@ -115,11 +131,35 @@ impl NameTable {
             let mut slots = self.slots.borrow_mut();
             let slot = &mut slots[((key >> 4) ^ (key >> 12)) & (SLOTS - 1)];
             if slot.key == key {
-                slot.name = Some((name.clone(), Persistent::new(s, *v)));
+                slot.name = Some((name.clone(), el_class, has_hyphen, Persistent::new(s, *v)));
             }
             return Ok(NameArg::Name(name));
         }
         Ok(NameArg::Text(Cow::Borrowed(text)))
+    }
+
+    /// Borrow-only lookup for `Document.createElement(name)` when `v` is
+    /// already resolved in the table: passes `(&ScriptName, ElClass, has_hyphen)`
+    /// to `f` with no `ScriptName` clone. Returns `None` on a cache miss (caller
+    /// falls back to `arg`).
+    #[inline]
+    pub(crate) fn try_cached_element<R>(
+        &self,
+        v: &Value<'_>,
+        f: impl FnOnce(&ScriptName, crate::html::ElClass, bool) -> R,
+    ) -> Option<R> {
+        let slots = self.slots.borrow();
+        if slots.is_empty() {
+            return None;
+        }
+        let key = v.as_raw() as usize;
+        let slot = &slots[((key >> 4) ^ (key >> 12)) & (SLOTS - 1)];
+        if slot.key == key {
+            if let Some((name, el_class, has_hyphen, _)) = &slot.name {
+                return Some(f(name, *el_class, *has_hyphen));
+            }
+        }
+        None
     }
 
     /// Drops every entry and its root (the page is closing).

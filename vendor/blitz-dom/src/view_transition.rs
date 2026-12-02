@@ -429,6 +429,7 @@ impl BaseDocument {
                 self.nodes[id].layout_parent.set(Some(parent));
                 self.nodes[id].layout_child_of.set(Some(parent));
             }
+            self.note_tracked_style(id, &style);
             self.nodes[id].stylo_element_data_mut().ensure_init_mut().styles.primary = Some(style);
             self.nodes[id].update_layout_styles();
             nodes.push(BoxNode { id, pseudo, declarations, samples: Vec::new(), scripted: String::new(), public_pseudo, only_child });
@@ -654,6 +655,7 @@ impl BaseDocument {
                             }
                         }
                     }
+                    self.note_tracked_style(item.id, &style);
                     self.nodes[item.id].stylo_element_data_mut().ensure_init_mut().styles.primary = Some(style);
                     self.nodes[item.id].update_layout_styles();
                     self.nodes[item.id].clear_layout_cache();

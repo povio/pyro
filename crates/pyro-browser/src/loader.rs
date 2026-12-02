@@ -604,6 +604,12 @@ impl ResourceLoader for NetLoader {
             }
             _ => destination,
         };
+        if matches!(
+            request.kind,
+            ResourceKind::Stylesheet | ResourceKind::Image | ResourceKind::Font | ResourceKind::SvgImage
+        ) {
+            pyro_webapi::prewarm_fonts_async();
+        }
         let early_hints_fetch = request.initiator == Some(pyro_webapi::resource_timing::Initiator::EarlyHints);
         let timed = (!early_hints_fetch).then_some(request.initiator).flatten().zip(document.clone());
         let render_blocking = request.kind == ResourceKind::Stylesheet;

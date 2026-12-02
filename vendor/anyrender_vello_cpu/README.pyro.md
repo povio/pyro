@@ -226,6 +226,15 @@ Covered by the unit tests in `src/occlusion.rs`: each renders a scene both ways,
 compares every pixel. They need the `multithreading` feature, which pyro-render turns on, and are ignored without
 it.
 
+## Single-pass scene pre-scan & flattened path cache
+
+- `src/scene.rs` (`append_scene`): merges the two `scene.commands` pre-scans for blend modes and backdrop filters into
+  one short-circuiting pass.
+- `src/scene.rs` (`device_path_ref`, `FLAT_CACHE`): borrows straight-line clip paths without cloning, pre-allocates
+  flattened `BezPath` capacity from `flattened_segments`, and caches flattened small curved shapes (e.g. repeated
+  rounded rects) in a 256-entry thread-local cache keyed on the exact local path elements and linear transform bits,
+  re-applying translation via `Affine::translate`.
+
 Regenerate the patch from a pristine copy of the published crate:
 `git diff --no-index --no-prefix a b` with the published crate in `a` and this directory, without this file
 and the patch, in `b`; `git apply UPSTREAM.patch` in a pristine copy reproduces `src`.

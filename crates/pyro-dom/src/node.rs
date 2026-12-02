@@ -338,7 +338,8 @@ pub struct FragmentData {
 
 impl FragmentData {
     pub(crate) fn new(host: u32, shadow: Option<ShadowRootMode>, flags: u8) -> Self {
-        FragmentData { host, shadow, flags, reference_target: None, ids: None }
+        let ids = shadow.map(|_| Box::default());
+        FragmentData { host, shadow, flags, reference_target: None, ids }
     }
 }
 
@@ -417,6 +418,27 @@ pub(crate) struct InlineStyleBacking {
     pub typed: Option<crate::stylo::declarations::TypedStyleValues>,
 }
 
+/// Inline storage for parsed `class` attribute tokens: zero heap allocation
+/// for 0 or 1 class (the overwhelming majority of elements).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum ClassAtoms {
+    #[default]
+    Empty,
+    One(Atom),
+    Many(Box<[Atom]>),
+}
+
+impl ClassAtoms {
+    #[inline]
+    fn as_slice(&self) -> &[Atom] {
+        match self {
+            ClassAtoms::Empty => &[],
+            ClassAtoms::One(a) => std::slice::from_ref(a),
+            ClassAtoms::Many(b) => b,
+        }
+    }
+}
+
 #[derive(Debug)]
 pub struct ElementData {
     /// HTML tree builder learns the intended parent after allocating a token.
@@ -445,7 +467,7 @@ pub struct ElementData {
     id: Option<Atom>,
     /// The `class` attribute (no namespace) split on ASCII whitespace,
     /// parsed when written.
-    classes: Box<[Atom]>,
+    classes: ClassAtoms,
     pub(crate) template_contents: u32,
     pub(crate) shadow_root: u32,
     pub(crate) control: Option<Box<ControlState>>,
@@ -503,7 +525,7 @@ impl ElementData {
             semantic_style: None,
             checked_style_backing: false,
             id: None,
-            classes: Box::default(),
+            classes: ClassAtoms::Empty,
             template_contents: NIL,
             shadow_root: NIL,
             control: None,
@@ -512,6 +534,33 @@ impl ElementData {
             style_text_revision: 0,
             is_value: None,
         }
+    }
+
+    /// Resets a recycled `ElementData` for reuse with a new tag name,
+    /// keeping small `attrs` capacity to avoid per-element heap churn.
+    #[inline]
+    pub(crate) fn reset(&mut self, name: QualName) {
+        self.parser_needs_registry = false;
+        self.link_explicitly_enabled = false;
+        self.had_duplicate_attributes = false;
+        self.script_force_async = true;
+        self.script_start_line = 0;
+        self.name = name;
+        self.attrs.clear();
+        if self.attrs.capacity() > 4 {
+            self.attrs.shrink_to(4);
+        }
+        self.semantic_style = None;
+        self.checked_style_backing = false;
+        self.id = None;
+        self.classes = ClassAtoms::Empty;
+        self.template_contents = NIL;
+        self.shadow_root = NIL;
+        self.control = None;
+        self.parser_form = None;
+        self.flags = 0;
+        self.style_text_revision = 0;
+        self.is_value = None;
     }
     /// DOM defines both uncustomized elements and successfully upgraded elements.
     /// Only HTML elements are eligible for the undefined custom element state.
@@ -570,7 +619,7 @@ impl ElementData {
     /// The `class` attribute's tokens as atoms, in order (duplicates kept).
     #[inline]
     pub fn classes(&self) -> &[Atom] {
-        &self.classes
+        self.classes.as_slice()
     }
     /// The atom this element keeps for attribute `k`'s value, if any: its
     /// `id` atom when `k` is `id` (no namespace).
@@ -590,8 +639,8 @@ impl ElementData {
         let value = self.attr_local(&local_name!("class"))?;
         // The token is the value less ASCII whitespace: one as long is the
         // whole value (and the value's text need not be read).
-        let only = match &*self.classes {
-            [only] if only.len() == value.len() => Some(only),
+        let only = match &self.classes {
+            ClassAtoms::One(only) if only.len() == value.len() => Some(only),
             _ => None,
         };
         Some((value, only))
@@ -599,7 +648,7 @@ impl ElementData {
     /// Whether `class` contains the token `name` (case-sensitive).
     #[inline]
     pub fn has_class(&self, name: &Atom) -> bool {
-        self.classes.contains(name)
+        self.classes.as_slice().contains(name)
     }
 
     // ----- attribute writes (keep `id` and `classes` in step) ----------
@@ -649,6 +698,19 @@ impl ElementData {
             self.refresh(&local);
         }
     }
+    /// Fast path of [`push_attr`] for appending a brand-new `class` attribute:
+    /// avoids `derives` + `LocalName::clone` + `refresh` re-scan of `attrs`.
+    #[inline]
+    pub(crate) fn push_class_attr(&mut self, value: &str) {
+        if self.attrs.capacity() < 2 && self.attrs.len() == self.attrs.capacity() {
+            self.attrs.reserve_exact(1);
+        }
+        self.attrs.push(Attr {
+            name: QualName::new(None, markup5ever::ns!(), local_name!("class")),
+            value: value.into(),
+        });
+        self.classes = parse_classes(value);
+    }
     pub(crate) fn remove_attr(&mut self, k: usize) -> Attr {
         let attr = self.attrs.remove(k);
         if derives(&attr.name) {
@@ -681,13 +743,13 @@ impl ElementData {
     #[doc(hidden)]
     pub fn derived_in_step(&self) -> bool {
         let id = self.attr_local(&local_name!("id")).map(Atom::from);
-        let classes: Box<[Atom]> = self.attr_local(&local_name!("class")).map(parse_classes).unwrap_or_default();
+        let classes = self.attr_local(&local_name!("class")).map(parse_classes).unwrap_or_default();
         self.id == id && self.classes == classes
     }
 }
 
 /// An element's attributes with their parsed id and classes.
-pub(crate) struct AttrState(Vec<Attr>, Option<Atom>, Box<[Atom]>, Option<std::sync::Arc<InlineStyleBacking>>, bool);
+pub(crate) struct AttrState(Vec<Attr>, Option<Atom>, ClassAtoms, Option<std::sync::Arc<InlineStyleBacking>>, bool);
 
 /// Whether an attribute of this name feeds `ElementData::id` or `classes`.
 #[inline]
@@ -695,11 +757,25 @@ fn derives(name: &QualName) -> bool {
     name.ns == markup5ever::ns!() && (name.local == local_name!("id") || name.local == local_name!("class"))
 }
 
-fn parse_classes(value: &str) -> Box<[Atom]> {
-    // Sized once: boxing a collected `Vec` reallocates it to its length.
-    let mut classes = Vec::with_capacity(value.split_ascii_whitespace().count());
-    classes.extend(value.split_ascii_whitespace().map(Atom::from));
-    classes.into_boxed_slice()
+fn parse_classes(value: &str) -> ClassAtoms {
+    if value.is_empty() {
+        return ClassAtoms::Empty;
+    }
+    if !value.bytes().any(|b| b.is_ascii_whitespace()) {
+        return ClassAtoms::One(Atom::from(value));
+    }
+    let mut it = value.split_ascii_whitespace();
+    let Some(first) = it.next() else {
+        return ClassAtoms::Empty;
+    };
+    let Some(second) = it.next() else {
+        return ClassAtoms::One(Atom::from(first));
+    };
+    let mut classes = Vec::with_capacity(2 + it.clone().count());
+    classes.push(Atom::from(first));
+    classes.push(Atom::from(second));
+    classes.extend(it.map(Atom::from));
+    ClassAtoms::Many(classes.into_boxed_slice())
 }
 
 #[derive(Debug)]

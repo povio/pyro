@@ -605,3 +605,9 @@ pub fn node_from_value(scope: &Scope<'_>, value: Value<'_>) -> Option<(Rc<PageDo
     let n = scope.unwrap::<node::Node>(value)?;
     Some((n.page().clone(), n.id))
 }
+
+/// Starts the one-time system font scan on a background thread so it overlaps
+/// with the first stylesheet/image/font fetch without raising idle or DOM-only RSS.
+pub fn prewarm_fonts_async() {
+    pyro_canvas::fonts::prewarm_async();
+}

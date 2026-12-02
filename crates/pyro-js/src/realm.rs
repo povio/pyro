@@ -13,7 +13,7 @@ use crate::persistent::Persistent;
 use crate::string::JsString;
 use crate::value::{check, Args, Object, Value};
 use pyro_jsc_sys as sys;
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::os::raw::c_void;
@@ -513,6 +513,11 @@ pub(crate) struct RealmInner {
     /// the first wrapper, which every later one then starts with (null: not
     /// made yet; [`NO_SHAPE`]: none). Released by `dispose`.
     shapes: RefCell<Vec<sys::spi::JSWrapperShapeRef>>,
+    /// 1-entry inline cache for `Scope::wrap` / `Scope::wrap_tracked_with`:
+    /// `(TypeId, ClassId, *const ClassInfo, JSWrapperShapeRef, proto JSValueRef)`.
+    /// Works on both patched JSC (with shape) and system JSC (`NO_SHAPE` + proto).
+    /// Cleared on dispose.
+    last_wrap: Cell<(TypeId, ClassId, *const class::ClassInfo, sys::spi::JSWrapperShapeRef, sys::JSValueRef)>,
     /// The arrays `installInterfaces` returned, protected for the realm's
     /// life: prototypes, the constructor functions behind the interface
     /// proxies, and the interface objects as seen by script (the proxies).
@@ -547,7 +552,7 @@ pub(crate) struct RealmInner {
     function_proto: RefCell<Option<Persistent>>,
     /// Functions compiled by `call_function*`, keyed by source: CDP clients
     /// send the same (large) `functionDeclaration` on every call.
-    fn_cache: RefCell<HashMap<u64, (String, Persistent)>>,
+    fn_cache: RefCell<rustc_hash::FxHashMap<u64, (String, Persistent)>>,
     dom_exception: RefCell<Option<Persistent>>,
     module_loader: Cell<*mut c_void>,
     module_fetcher: RefCell<Option<Rc<dyn ModuleFetcher>>>,
@@ -686,13 +691,33 @@ impl RealmInner {
 
     pub(crate) fn prune_identity(&self, key: IdentityKey) {
         let mut map = self.identity.borrow_mut();
-        if let Some(weak) = map.get(&key).copied() {
+        Self::prune_identity_in(&mut map, self.engine.group(), key);
+    }
+
+    /// Prunes a batch of dead identity keys under a single `identity` borrow
+    /// and a single hash lookup per key (`Entry::Occupied`).
+    pub(crate) fn prune_identities(&self, keys: &[IdentityKey]) {
+        let mut map = self.identity.borrow_mut();
+        let group = self.engine.group();
+        for &key in keys {
+            Self::prune_identity_in(&mut map, group, key);
+        }
+    }
+
+    #[inline]
+    fn prune_identity_in(
+        map: &mut rustc_hash::FxHashMap<IdentityKey, sys::JSWeakRef>,
+        group: sys::JSContextGroupRef,
+        key: IdentityKey,
+    ) {
+        if let std::collections::hash_map::Entry::Occupied(entry) = map.entry(key) {
+            let weak = *entry.get();
             let (_, release, get) = sys::spi::get().weak().expect("weak caps checked");
             // SAFETY: weak handles are owned by this map.
             unsafe {
                 if get(weak).is_null() {
-                    release(self.engine.group(), weak);
-                    map.remove(&key);
+                    release(group, weak);
+                    entry.remove();
                 }
             }
         }
@@ -774,6 +799,7 @@ impl RealmInner {
         self.exception_reporter.set(None);
         drop(self.native_callback_pending.take());
         self.protos.borrow_mut().clear();
+        self.last_wrap.set((TypeId::of::<()>(), 0, ptr::null(), ptr::null_mut(), ptr::null()));
         let shapes = std::mem::take(&mut *self.shapes.borrow_mut());
         if let Some(release) = sys::spi::get().wrapper_shape_release {
             for shape in shapes.into_iter().filter(|&s| !s.is_null() && s != NO_SHAPE) {
@@ -2269,19 +2295,85 @@ impl<'s> Scope<'s> {
                 return Ok(o);
             }
         }
-        let id = self.class_id::<C>()?;
+        self.wrap_fresh::<C>(data, key)
+    }
+
+    /// Creates a wrapper for a freshly created host object whose `key` is known
+    /// not to exist in this realm's identity map yet (skips `lookup_identity`).
+    pub fn wrap_fresh<C: JsClass>(&self, data: C::Data, key: Option<IdentityKey>) -> JsResult<Object<'s>> {
+        let cached = self.realm.last_wrap.get();
+        if cached.0 == TypeId::of::<C>() {
+            let wp = if !cached.3.is_null() && cached.3 != NO_SHAPE {
+                WrapperProto::Shape(cached.3)
+            } else {
+                // SAFETY: kept alive by the realm's protected prototype list until dispose.
+                WrapperProto::Value(unsafe { Value::from_raw(self.ctx, cached.4) })
+            };
+            return self.make_wrapper_with_info::<C>(cached.1, cached.2, data, key, wp);
+        }
+        let (id, info) = self.class_id_and_info::<C>()?;
         // A shape is asked for once the class was populated in this realm.
         let shape = self.shape_entry(id);
         if !shape.is_null() && shape != NO_SHAPE {
-            return self.make_wrapper::<C>(id, data, key, WrapperProto::Shape(shape));
+            self.realm.last_wrap.set((TypeId::of::<C>(), id, info, shape, ptr::null()));
+            return self.make_wrapper_with_info::<C>(id, info, data, key, WrapperProto::Shape(shape));
         }
         populate_class(self, id)?;
         let proto = self.proto(id)?;
         let made = match shape.is_null().then(|| self.make_shape(id, proto)).flatten() {
-            Some(shape) => WrapperProto::Shape(shape),
-            None => WrapperProto::Value(proto),
+            Some(shape) => {
+                self.realm.last_wrap.set((TypeId::of::<C>(), id, info, shape, ptr::null()));
+                WrapperProto::Shape(shape)
+            }
+            None => {
+                self.realm.last_wrap.set((TypeId::of::<C>(), id, info, NO_SHAPE, proto.raw));
+                WrapperProto::Value(proto)
+            }
         };
-        self.make_wrapper::<C>(id, data, key, made)
+        self.make_wrapper_with_info::<C>(id, info, data, key, made)
+    }
+
+    /// Creates an owned tracked wrapper (as [`Scope::wrap`] with
+    /// [`IdentityKey::OWNED`] or [`IdentityKey::OWNED_KEPT`]) and invokes
+    /// `on_ref` with the newly allocated payload and its [`WrapperRef`] before
+    /// returning the wrapper. Avoids the extra `JSObjectGetPrivate` and brand
+    /// checks of `wrapper_ref` + `unwrap_rooted`.
+    pub fn wrap_tracked_with<C: JsClass>(
+        &self,
+        data: C::Data,
+        kept: bool,
+        on_ref: impl FnOnce(&C::Data, WrapperRef),
+    ) -> JsResult<Object<'s>> {
+        let cached = self.realm.last_wrap.get();
+        if cached.0 == TypeId::of::<C>() && !cached.3.is_null() && cached.3 != NO_SHAPE {
+            return self.make_tracked_wrapper_with_info::<C>(
+                cached.1,
+                cached.2,
+                data,
+                kept,
+                WrapperProto::Shape(cached.3),
+                on_ref,
+            );
+        }
+        let (id, info) = self.class_id_and_info::<C>()?;
+        let shape = self.shape_entry(id);
+        if !shape.is_null() && shape != NO_SHAPE {
+            self.realm.last_wrap.set((TypeId::of::<C>(), id, info, shape, ptr::null()));
+            return self.make_tracked_wrapper_with_info::<C>(id, info, data, kept, WrapperProto::Shape(shape), on_ref);
+        }
+        populate_class(self, id)?;
+        let proto = self.proto(id)?;
+        let made = match shape.is_null().then(|| self.make_shape(id, proto)).flatten() {
+            Some(shape) => {
+                self.realm.last_wrap.set((TypeId::of::<C>(), id, info, shape, ptr::null()));
+                WrapperProto::Shape(shape)
+            }
+            None => {
+                self.realm.last_wrap.set((TypeId::of::<C>(), id, info, NO_SHAPE, proto.raw));
+                WrapperProto::Value(proto)
+            }
+        };
+        self.make_tracked_wrapper_with_info::<C>(id, info, data, kept, made, on_ref)
     }
 
     /// Class `id`'s entry in this realm's wrapper shapes: null until one is
@@ -2403,49 +2495,81 @@ impl<'s> Scope<'s> {
         key: Option<IdentityKey>,
         proto: WrapperProto<'_>,
     ) -> JsResult<Object<'s>> {
+        let info: *const class::ClassInfo = match self.realm.engine.classes.borrow().classes.get(id as usize) {
+            Some(i) => &**i,
+            None => ptr::null(),
+        };
+        self.make_wrapper_with_info::<C>(id, info, data, key, proto)
+    }
+
+    fn make_tracked_wrapper_with_info<C: JsClass>(
+        &self,
+        id: ClassId,
+        info: *const class::ClassInfo,
+        data: C::Data,
+        kept: bool,
+        proto: WrapperProto<'_>,
+        on_ref: impl FnOnce(&C::Data, WrapperRef),
+    ) -> JsResult<Object<'s>> {
+        let spi = sys::spi::get();
+        let make = spi.object_make_tracked_wrapper.ok_or(JsError::Unsupported(&"JSObjectMakeTrackedWrapper"))?;
+        let (shape, proto) = match proto {
+            WrapperProto::Shape(shape) => (shape, ptr::null()),
+            WrapperProto::Value(proto) => (ptr::null_mut(), proto.raw),
+        };
+        let h = class::new_payload_with_info(&self.realm.engine, id, info, Kind::Instance, self.realm, None, data);
+        // SAFETY: h is the payload just made, of a registered class (`info`);
+        // its bytes live as long as it does, and it is freed only once JSC
+        // hands it back (`class::drain_tracked`).
+        let obj = unsafe {
+            let class = (*(*h).info).instance_class;
+            (*h).flags[Header::KEEP].store(u8::from(kept), std::sync::atomic::Ordering::Relaxed);
+            let flags = (*h).flags.as_ptr() as *mut u8;
+            let obj = make(self.ctx, shape, class, proto, h as *mut c_void, flags);
+            if obj.is_null() && !shape.is_null() {
+                match self.proto(id) {
+                    Ok(proto) => make(self.ctx, ptr::null_mut(), class, proto.raw, h as *mut c_void, flags),
+                    Err(_) => obj,
+                }
+            } else {
+                obj
+            }
+        };
+        if obj.is_null() {
+            // SAFETY: no object holds the payload.
+            unsafe { ((*h).drop_fn)(h) };
+            return Err(JsError::Unsupported(&"JSObjectMakeTrackedWrapper"));
+        }
+        // SAFETY: `h` is a live `Boxed<C::Data>` just created above.
+        unsafe {
+            (*h).object.set(obj);
+            on_ref(&(*(h as *mut class::Boxed<C::Data>)).data, WrapperRef(h as usize));
+        }
+        Ok(unsafe { Object::from_raw(self.ctx, obj) })
+    }
+
+    fn make_wrapper_with_info<C: JsClass>(
+        &self,
+        id: ClassId,
+        info: *const class::ClassInfo,
+        data: C::Data,
+        key: Option<IdentityKey>,
+        proto: WrapperProto<'_>,
+    ) -> JsResult<Object<'s>> {
         let owned = key.filter(|k| k.is_owned());
         let key = key.filter(|k| !k.is_owned());
         let spi = sys::spi::get();
         if let Some(mode) = owned {
-            // One call makes the object in a cell with no destructor and
-            // lists it with the collector, which reads the payload's two
-            // bytes from then on: no weak handle, no finalizer.
-            let make = spi.object_make_tracked_wrapper.ok_or(JsError::Unsupported(&"JSObjectMakeTrackedWrapper"))?;
-            let (shape, proto) = match proto {
-                WrapperProto::Shape(shape) => (shape, ptr::null()),
-                WrapperProto::Value(proto) => (ptr::null_mut(), proto.raw),
-            };
-            let h = class::new_payload(&self.realm.engine, id, Kind::Instance, self.realm, None, data);
-            // SAFETY: h is the payload just made, of a registered class
-            // (`info`); its bytes live as long as it does, and it is freed
-            // only once JSC hands it back (`class::drain_tracked`).
-            let obj = unsafe {
-                let class = (*(*h).info).instance_class;
-                (*h).flags[Header::KEEP]
-                    .store(u8::from(mode == IdentityKey::OWNED_KEPT), std::sync::atomic::Ordering::Relaxed);
-                let flags = (*h).flags.as_ptr() as *mut u8;
-                let obj = make(self.ctx, shape, class, proto, h as *mut c_void, flags);
-                if obj.is_null() && !shape.is_null() {
-                    // JSC refused the shape: another global object made it
-                    // (never so while a realm's scopes run in its context).
-                    match self.proto(id) {
-                        Ok(proto) => make(self.ctx, ptr::null_mut(), class, proto.raw, h as *mut c_void, flags),
-                        Err(_) => obj,
-                    }
-                } else {
-                    obj
-                }
-            };
-            if obj.is_null() {
-                // SAFETY: no object holds the payload.
-                unsafe { ((*h).drop_fn)(h) };
-                return Err(JsError::Unsupported(&"JSObjectMakeTrackedWrapper"));
-            }
-            // SAFETY: as above.
-            unsafe { (*h).object.set(obj) };
-            return Ok(unsafe { Object::from_raw(self.ctx, obj) });
+            return self.make_tracked_wrapper_with_info::<C>(
+                id,
+                info,
+                data,
+                mode == IdentityKey::OWNED_KEPT,
+                proto,
+                |_, _| {},
+            );
         }
-        let h = class::new_payload(&self.realm.engine, id, Kind::Instance, self.realm, key, data);
+        let h = class::new_payload_with_info(&self.realm.engine, id, info, Kind::Instance, self.realm, key, data);
         let obj = match proto {
             WrapperProto::Shape(shape) => {
                 // Object and prototype in one call (patched JSC).
@@ -2491,9 +2615,9 @@ impl<'s> Scope<'s> {
     /// # Safety
     /// `h` is a payload of class `id` that no object holds yet, and `proto`
     /// an object of this context.
-    unsafe fn make_object(&self, id: ClassId, h: *mut Header, proto: sys::JSValueRef) -> sys::JSObjectRef {
-        let class = self.realm.engine.classes.borrow().classes[id as usize].instance_class;
+    unsafe fn make_object(&self, _id: ClassId, h: *mut Header, proto: sys::JSValueRef) -> sys::JSObjectRef {
         unsafe {
+            let class = (*(*h).info).instance_class;
             let obj = sys::JSObjectMake(self.ctx, class, h as *mut c_void);
             sys::JSObjectSetPrototype(self.ctx, obj, proto);
             obj
@@ -2869,6 +2993,15 @@ impl<'s> Scope<'s> {
             .borrow()
             .id_of::<C>()
             .ok_or_else(|| JsError::Type(format!("class {} is not registered", C::NAME).into()))
+    }
+
+    fn class_id_and_info<C: JsClass>(&self) -> JsResult<(ClassId, *const class::ClassInfo)> {
+        let classes = self.realm.engine.classes.borrow();
+        let id = classes
+            .id_of::<C>()
+            .ok_or_else(|| JsError::Type(format!("class {} is not registered", C::NAME).into()))?;
+        let info = classes.classes.get(id as usize).map_or(ptr::null(), |i| &**i as *const _);
+        Ok((id, info))
     }
 
     fn proto(&self, id: ClassId) -> JsResult<Value<'s>> {
@@ -3249,6 +3382,7 @@ fn allocate(engine: &Rc<EngineInner>, options: RealmOptions) -> JsResult<Realm> 
         core: Rc::new(RealmCore::new()),
         protos: RefCell::new(Vec::new()),
         shapes: RefCell::new(Vec::new()),
+        last_wrap: Cell::new((TypeId::of::<()>(), 0, ptr::null(), ptr::null_mut(), ptr::null())),
         interfaces: RefCell::new(None),
         compile_hooks: RefCell::new(None),
         populated: RefCell::new(Vec::new()),
@@ -3260,7 +3394,7 @@ fn allocate(engine: &Rc<EngineInner>, options: RealmOptions) -> JsResult<Realm> 
         helper_cache: RefCell::new(rustc_hash::FxHashMap::default()),
         object_proto: RefCell::new(None),
         function_proto: RefCell::new(None),
-        fn_cache: RefCell::new(HashMap::new()),
+        fn_cache: RefCell::new(rustc_hash::FxHashMap::default()),
         dom_exception: RefCell::new(None),
         module_loader: Cell::new(ptr::null_mut()),
         module_fetcher: RefCell::new(None),
@@ -3619,6 +3753,23 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
                 &[global.value(), rooted_array(scope, &names)?.value(), rooted_array(scope, &getters)?.value(), rooted_array(scope, &setters)?.value()],
             )?;
         }
+    }
+    // Eagerly populate core DOM interfaces that were installed directly without
+    // a lazy `Proxy` wrapper (`SPEC_EAGER`) so their prototypes and static
+    // constants (`Node.ELEMENT_NODE`, `Element.prototype`, etc.) are ready
+    // before any script runs.
+    let eager_ids: Vec<ClassId> = realm
+        .engine
+        .classes
+        .borrow()
+        .classes
+        .iter()
+        .enumerate()
+        .filter(|(_, info)| class::is_eager_dom_interface(info.name))
+        .map(|(i, _)| i as ClassId)
+        .collect();
+    for id in eager_ids {
+        populate_class(scope, id)?;
     }
     Ok(())
 }

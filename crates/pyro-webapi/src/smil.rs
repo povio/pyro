@@ -1967,7 +1967,7 @@ pub(crate) fn after_task(page: &Rc<PageDom>) {
     let cache = &page.animation_events.smil;
     {
         let Ok(dom) = page.dom.try_borrow() else { return };
-        if !dom.smil_seen() || cache.pumped.get() == Some(dom.version()) {
+        if !dom.smil_seen() || cache.pumped.get() == Some(dom.version_raw()) {
             return;
         }
     }

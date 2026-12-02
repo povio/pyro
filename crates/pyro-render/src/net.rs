@@ -5,7 +5,7 @@
 //! thread, so decoding never runs on the browser thread.
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -146,7 +146,6 @@ type Delivery = (Box<dyn NetHandler>, String, Meta, Bytes, bool);
 
 /// The most threads responses are prepared on ([`Bridge::deliver`]): past these a page of photos
 /// gains little, and pages rendered side by side each take their own.
-const MAX_DECODE_THREADS: usize = 8;
 
 /// pyro: what a response says beyond its body: its URL after redirects, tainting and policy.
 #[derive(Clone, Debug)]
@@ -166,6 +165,18 @@ pub(crate) fn new_cache() -> Cache {
     Cache::default()
 }
 
+/// A sub-resource (image or font) that was not yet available in `pyro-layout`'s
+/// local cache when Blitz asked for it, held so it can be delivered into the
+/// existing `BaseDocument` when the browser finishes downloading it (avoiding
+/// a full `forget_document` teardown).
+struct PendingRetry {
+    url: String,
+    options: blitz_traits::net::FetchOptions,
+    key: String,
+    cacheable: bool,
+    handler: Box<dyn NetHandler>,
+}
+
 struct Provider {
     /// The page's loader and sheets of the latest snapshot: a mirrored
     /// document keeps its provider across renders.
@@ -183,6 +194,14 @@ struct Provider {
     tx: Sender<Delivery>,
     outstanding: Arc<AtomicUsize>,
     eager: bool,
+    /// When true (`pyro-layout`), failed image/font fetches are retained in
+    /// `pending_retries` instead of being permanently failed with empty bytes.
+    defer_failed: bool,
+    pending_retries: Arc<Mutex<Vec<PendingRetry>>>,
+    /// Set when a non-image, non-font fetch failed while `defer_failed` is true
+    /// (e.g. `@import` stylesheet or subdocument), signaling that an arrival
+    /// should fall back to rebuilding the document.
+    non_deferred_failure: Arc<AtomicBool>,
 }
 
 impl NetProvider for Provider {
@@ -266,6 +285,17 @@ impl NetProvider for Provider {
         if !counted {
             self.outstanding.fetch_sub(1, Ordering::AcqRel);
         }
+        let defer_this = self.defer_failed
+            && !inline
+            && matches!(
+                options.destination,
+                blitz_traits::net::Destination::Image | blitz_traits::net::Destination::Font
+            );
+        let pending_retries = self.pending_retries.clone();
+        let non_deferred_failure = self.non_deferred_failure.clone();
+        let defer_failed = self.defer_failed;
+        let outstanding = self.outstanding.clone();
+        let retry_options = options.clone();
         let done: Box<dyn FnOnce(Result<Fetched, String>) + Send> = Box::new(move |result| {
             let (bytes, meta) = match result {
                 Ok(Fetched { body, url: final_url, opaque, referrer_policy }) => {
@@ -279,8 +309,23 @@ impl NetProvider for Provider {
                     }
                     if late() { (Bytes::new(), meta) } else { (bytes, meta) }
                 }
-                // Empty bytes: Blitz's handlers treat it as a failed load.
-                Err(_) => (Bytes::new(), Meta::of(&url)),
+                // Empty bytes: Blitz's handlers treat it as a failed load, unless
+                // `defer_this` keeps the handler to deliver when the resource arrives.
+                Err(_) => {
+                    if defer_this {
+                        if let Ok(mut q) = pending_retries.lock() {
+                            q.push(PendingRetry { url, options: retry_options, key, cacheable, handler });
+                        }
+                        if counted {
+                            outstanding.fetch_sub(1, Ordering::AcqRel);
+                        }
+                        return;
+                    }
+                    if defer_failed {
+                        non_deferred_failure.store(true, Ordering::Release);
+                    }
+                    (Bytes::new(), Meta::of(&url))
+                }
             };
             let _ = tx.send((handler, url, meta, bytes, counted));
         });
@@ -318,14 +363,29 @@ pub(crate) struct Bridge {
 
 impl Bridge {
     pub(crate) fn new(snap: &Snapshot, fetcher: Arc<dyn Fetcher>, cache: Cache) -> Bridge {
-        Self::new_inner(snap, fetcher, cache, false)
+        Self::new_inner(snap, fetcher, cache, false, false)
     }
 
     pub(crate) fn new_eager(snap: &Snapshot, fetcher: Arc<dyn Fetcher>, cache: Cache) -> Bridge {
-        Self::new_inner(snap, fetcher, cache, true)
+        Self::new_inner(snap, fetcher, cache, true, false)
     }
 
-    fn new_inner(snap: &Snapshot, fetcher: Arc<dyn Fetcher>, cache: Cache, eager: bool) -> Bridge {
+    pub(crate) fn new_with_defer(
+        snap: &Snapshot,
+        fetcher: Arc<dyn Fetcher>,
+        cache: Cache,
+        defer_failed: bool,
+    ) -> Bridge {
+        Self::new_inner(snap, fetcher, cache, false, defer_failed)
+    }
+
+    fn new_inner(
+        snap: &Snapshot,
+        fetcher: Arc<dyn Fetcher>,
+        cache: Cache,
+        eager: bool,
+        defer_failed: bool,
+    ) -> Bridge {
         let (tx, rx) = channel();
         let outstanding = Arc::new(AtomicUsize::new(0));
         let provider = Arc::new(Provider {
@@ -337,8 +397,73 @@ impl Bridge {
             tx,
             outstanding: outstanding.clone(),
             eager,
+            defer_failed,
+            pending_retries: Arc::new(Mutex::new(Vec::new())),
+            non_deferred_failure: Arc::new(AtomicBool::new(false)),
         });
         Bridge { provider, rx, outstanding }
+    }
+
+    /// Re-checks deferred image/font handlers against `fetcher` and delivers any
+    /// newly arrived resources directly into the existing document. Returns `true`
+    /// if handled incrementally (no rebuild needed), or `false` if a non-deferred
+    /// resource (e.g. `@import` stylesheet) previously failed and requires a rebuild.
+    pub(crate) fn retry_pending(&self, fetcher: &Arc<dyn Fetcher>) -> bool {
+        if self.provider.non_deferred_failure.load(Ordering::Acquire) {
+            return false;
+        }
+        let pending = {
+            let Ok(mut q) = self.provider.pending_retries.lock() else { return false };
+            if q.is_empty() {
+                return true;
+            }
+            std::mem::take(&mut *q)
+        };
+        let mut arrived: Vec<Delivery> = Vec::new();
+        let mut still_pending: Vec<PendingRetry> = Vec::new();
+        for item in pending {
+            let slot: Arc<Mutex<Option<Result<Fetched, String>>>> = Arc::new(Mutex::new(None));
+            let slot_done = slot.clone();
+            fetcher.fetch_final(
+                item.url.clone(),
+                &item.options,
+                Box::new(move |res| {
+                    if let Ok(mut s) = slot_done.lock() {
+                        *s = Some(res);
+                    }
+                }),
+            );
+            let res = slot.lock().ok().and_then(|mut s| s.take());
+            match res {
+                Some(Ok(Fetched { body, url: final_url, opaque, referrer_policy })) => {
+                    let bytes = Bytes::from_owner(SharedBody(body));
+                    let meta = Meta { final_url, opaque, referrer_policy };
+                    if item.cacheable {
+                        if let Ok(mut c) = self.provider.cache.lock() {
+                            c.insert(item.key, (bytes.clone(), meta.clone()));
+                        }
+                    }
+                    let late = item
+                        .handler
+                        .block_period()
+                        .is_some_and(|period| fetcher.late(&item.url, &item.options, period) == Some(true));
+                    let bytes = if late { Bytes::new() } else { bytes };
+                    arrived.push((item.handler, item.url, meta, bytes, false));
+                }
+                _ => {
+                    still_pending.push(item);
+                }
+            }
+        }
+        if !still_pending.is_empty() {
+            if let Ok(mut q) = self.provider.pending_retries.lock() {
+                q.extend(still_pending);
+            }
+        }
+        if !arrived.is_empty() {
+            self.deliver(arrived);
+        }
+        true
     }
 
     /// Serves `snap`'s sheets and fetches through `fetcher` from now on (a
@@ -381,20 +506,10 @@ impl Bridge {
     /// there is more than one such job: 100 photos decode in the time of the slowest dozen.
     fn deliver(&self, mut arrived: Vec<Delivery>) {
         let jobs: Vec<_> = arrived.iter_mut().filter_map(|(handler, _, _, bytes, _)| handler.prepare(bytes)).collect();
-        let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(MAX_DECODE_THREADS).min(jobs.len());
-        if threads < 2 {
+        if jobs.len() <= 1 {
             jobs.into_iter().for_each(|job| job());
         } else {
-            let jobs = std::sync::Mutex::new(jobs.into_iter());
-            let next = || jobs.lock().unwrap_or_else(|err| err.into_inner()).next();
-            std::thread::scope(|scope| {
-                for _ in 1..threads {
-                    scope.spawn(|| while let Some(job) = next() { job() });
-                }
-                while let Some(job) = next() {
-                    job()
-                }
-            });
+            crate::compare::run_parallel(jobs);
         }
         for (handler, url, meta, bytes, counted) in arrived {
             handler.bytes_meta(url, meta.final_url, meta.opaque, meta.referrer_policy, bytes);

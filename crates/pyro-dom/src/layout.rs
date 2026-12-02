@@ -1308,6 +1308,49 @@ impl Layout {
         opts: CheckVisibilityOptions,
         content_visibility_auto: bool,
     ) -> bool {
+        // Fast path when there are no author stylesheets: if `el` and all of its
+        // flat-tree ancestors are plain visible HTML elements (no `style`,
+        // `hidden`, `popover`, `<slot>`, hidden-by-default tag, or closed
+        // `<details>`), `el` is guaranteed visible without booting Blitz/Stylo.
+        if self.style.has_no_author_sheets(dom)
+            && !content_visibility_auto
+            && self.owned(dom, el).is_some()
+            && dom.is_connected(el).unwrap_or(false)
+        {
+            let mut cur = Some(el);
+            let mut is_self = true;
+            let mut fast_visible = true;
+            while let Some(node) = cur {
+                let Ok(e) = dom.element(node) else {
+                    fast_visible = false;
+                    break;
+                };
+                if !e.is_html()
+                    || e.attr("style").is_some()
+                    || e.attr("hidden").is_some()
+                    || e.attr("popover").is_some()
+                {
+                    fast_visible = false;
+                    break;
+                }
+                let local = &*e.name.local;
+                if matches!(
+                    local,
+                    "head" | "style" | "script" | "noscript" | "template" | "title" | "meta" | "link" | "base"
+                        | "param" | "source" | "track" | "datalist" | "area" | "slot" | "dialog"
+                ) || (local == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")))
+                    || (!is_self && local == "details" && e.attr("open").is_none())
+                {
+                    fast_visible = false;
+                    break;
+                }
+                is_self = false;
+                cur = flat_parent_element(dom, node);
+            }
+            if fast_visible {
+                return true;
+            }
+        }
         if !self.check_visibility(dom, el, opts) || self.computed(dom, el).display_contents {
             return false;
         }
@@ -7103,8 +7146,18 @@ impl Layout {
 
     pub fn in_hidden_contents(&self, dom: &Dom, el: NodeId) -> bool {
         use style::values::specified::box_::ContentVisibility;
+        let no_sheets = self.style.has_no_author_sheets(dom);
         let mut cur = flat_parent_element(dom, el);
         while let Some(node) = cur {
+            if no_sheets {
+                let maybe_hidden = dom
+                    .element(node)
+                    .is_ok_and(|e| e.attr("style").is_some() || e.attr("hidden").is_some());
+                if !maybe_hidden {
+                    cur = flat_parent_element(dom, node);
+                    continue;
+                }
+            }
             if self
                 .style
                 .stylo_style(dom, node)
@@ -7274,15 +7327,30 @@ impl Layout {
         {
             self.push_scroll();
         }
-        let Some(style) = self.style.stylo_pseudo_style(dom, el, pseudo, false) else { return String::new() };
-        let name = resolved_property_name(name);
-        // The animation and transition properties of a `::before`/`::after`, from the page's own
-        // timing cascade (the engine's has them all `none`), as the element's are.
         let timing_pseudo = match pseudo {
             style::selector_parser::PseudoElement::Before => Some(crate::style::PseudoElement::Before),
             style::selector_parser::PseudoElement::After => Some(crate::style::PseudoElement::After),
             _ => None,
         };
+        // Fast path for `getComputedStyle(el, '::before' | '::after').content`
+        // (called by Playwright on every element during accessible-name walks):
+        // when no author stylesheets exist, or when Stylo recorded no generated
+        // `::before`/`::after` boxes in the document (and no pseudo transition
+        // targets `content`), `content` is always `"none"` without running a
+        // full Stylo pseudo-element cascade.
+        if let Some(p) = timing_pseudo {
+            if name.eq_ignore_ascii_case("content")
+                && (self.style.has_no_author_sheets(dom)
+                    || (!self.style.may_have_generated_before_after(dom)
+                        && self.style.pseudo_transition_value(el, p, "content").is_none()))
+            {
+                return "none".into();
+            }
+        }
+        let Some(style) = self.style.stylo_pseudo_style(dom, el, pseudo, false) else { return String::new() };
+        let name = resolved_property_name(name);
+        // The animation and transition properties of a `::before`/`::after`, from the page's own
+        // timing cascade (the engine's has them all `none`), as the element's are.
         if let Some(value) = timing_pseudo.and_then(|p| self.style.timing_value_for(dom, el, Some(p), &name)) {
             return value;
         }
@@ -7446,6 +7514,7 @@ impl Layout {
         match name {
             "display" if self.style.has_display_none(dom, el) => return "none".into(),
             "display" => return self.style.computed_display(dom, el).unwrap_or_default(),
+            "visibility" => return self.style.computed_visibility(dom, el).map(str::to_owned).unwrap_or_default(),
             "pointer-events" if self.style.has_pointer_events_none(dom, el) => return "none".into(),
             "text-transform" => {
                 return self.style.computed_value(dom, el, "text-transform")

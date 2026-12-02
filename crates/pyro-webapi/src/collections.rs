@@ -260,9 +260,13 @@ pub fn static_node_list<'s>(s: &Scope<'s>, page: &PageDom, ids: impl Into<Box<[N
     let page = page_rc(s).inspect(|p| {
         debug_assert_eq!(p.id(), page.id());
     })?;
+    static_node_list_rc(s, &page, ids)
+}
+
+pub fn static_node_list_rc<'s>(s: &Scope<'s>, page: &Rc<PageDom>, ids: impl Into<Box<[NodeId]>>) -> JsResult<Object<'s>> {
     let ids = ids.into();
     // Empty static lists need no page reference.
-    let holds = if ids.is_empty() { None } else { Some(NodeHolds::new(&page, ids)?) };
+    let holds = if ids.is_empty() { None } else { Some(NodeHolds::new(page, ids)?) };
     s.wrap::<NodeList>(
         NodeListData { source: NodeListSource::Static(holds), cache: RefCell::new((0, Vec::new())) },
         None,

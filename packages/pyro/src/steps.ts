@@ -25,6 +25,10 @@ export type LocatorSpec = {
   placeholder?: Pattern;
   /** Playwright's `aria-ref=e5`: the element an AI-mode `ariaSnapshot()` gave this ref. */
   ariaRef?: string;
+  /** Native `Runtime.RemoteObjectId` of an ElementHandle. */
+  objectId?: string;
+  /** Native `DOM.BackendNodeId` of an element. */
+  backendNodeId?: number;
   exact?: boolean;
   within?: LocatorSpec;
   filter?: {

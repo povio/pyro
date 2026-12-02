@@ -43,6 +43,10 @@ euclid = "0.22"
 name = "integration"
 path = "tests/integration.rs"
 
+[[bench]]
+name = "dom_index_bench"
+harness = false
+
 [lints]
 workspace = true
 

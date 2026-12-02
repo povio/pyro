@@ -52,7 +52,7 @@ use std::time::{Duration, Instant};
 use pyro_browser::{Browser, NavigateOpts, PageId};
 use pyro_dom::layout::Layout;
 use pyro_dom::select::SelectorCache;
-use pyro_dom::{Dom, NodeId, NodeKind};
+use pyro_dom::{Dom, NodeId, NodeKind, RoleId};
 use pyro_js::JsException;
 use pyro_runtime::{Scheduler, TaskSource};
 use pyro_webapi::input::{self, MouseButton, MouseInput, MouseKind};
@@ -121,6 +121,15 @@ pub(super) struct Locator {
     /// snapshot used the `f1` prefix).
     #[serde(skip_serializing_if = "Option::is_none")]
     aria_ref: Option<String>,
+    /// Native `Runtime.RemoteObjectId` of an element handle (avoids DOM marker mutations).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    object_id: Option<String>,
+    /// Native `DOM.BackendNodeId` of an element.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    backend_node_id: Option<i64>,
+    /// Pre-resolved `(doc, node_id)` for `object_id` / `backend_node_id`, bound on command entry.
+    #[serde(skip)]
+    resolved_node: Option<(Weak<PageDom>, NodeId)>,
     /// Whole-string, case-sensitive match for text, name, label and
     /// placeholder (after whitespace normalization); otherwise a
     /// case-insensitive substring. A `{"regex"}` pattern ignores it.
@@ -332,22 +341,44 @@ enum Assert {
     Value,
     Count,
     Checked,
-    /// A computed style property (`property`) equals `expected`.
+    /// A computed style property (`property`) equals `expected` (string or regex).
     Css,
     Attribute,
     Description,
     /// The element is the document's focused element.
     Focused,
-    /// The accessible name equals `expected` (whitespace-normalized).
+    /// The accessible name equals `expected` (whitespace-normalized string or regex).
     Name,
     /// The element is not disabled (`expected: false` for disabled).
     Enabled,
+    /// Exact `class` attribute match (string or regex).
+    Class,
+    /// Whitespace-separated class token containment.
+    ContainsClass,
+    /// Exact `id` attribute match (string or regex).
+    Id,
+    /// Computed ARIA role equals `expected`.
+    Role,
+    /// At least one element matches (`expected: false` for detached).
+    Attached,
+    /// Element is editable (`expected: false` for readonly).
+    Editable,
+    /// Form control has empty value, or element has whitespace-only textContent.
+    Empty,
+    /// Intersection ratio with viewport exceeds `expected` (default 0).
+    InViewport,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Read {
     Count,
     Text,
+    TextContent,
+    InnerText,
+    InnerHtml,
+    Attribute,
+    Checked,
+    Editable,
     Value,
     Visible,
     Box,
@@ -675,15 +706,19 @@ enum Step {
         assert: Assert,
         expected: Value,
         not: bool,
-        /// `css`: the property name.
+        /// `css` / `attribute`: the property or attribute name.
         property: Option<String>,
+        ignore_case: bool,
+        use_inner_text: bool,
     },
     Read {
         locator: Locator,
         read: Read,
         key: Option<String>,
-        /// `css`: the property name.
+        /// `css` / `attribute`: the property or attribute name.
         property: Option<String>,
+        /// Return an array over all matching elements without waiting.
+        all: bool,
         /// `aria` in AI mode: frame seqs by frame id (`QueryParams`).
         ai: Option<Box<std::collections::HashMap<String, u32>>>,
     },
@@ -1273,6 +1308,12 @@ struct DragSeq {
     native: Option<input::DragData>,
 }
 
+fn window_handles_issued(page: &PageDom) -> Option<u32> {
+    let realm = page.main_world_realm()?;
+    let scope = realm.scope().ok()?;
+    Some(scope.global_data::<pyro_browser::Window>()?.handles_issued())
+}
+
 #[derive(Default)]
 struct PointerStability {
     frame: Option<Rc<Cell<bool>>>,
@@ -1282,6 +1323,50 @@ struct PointerStability {
     /// How long the box must stay the same: [`STABLE_SPAN`] before the first
     /// move, nothing beyond two frames alike before the press after it.
     span: Duration,
+    /// `window_handles_issued` captured when requesting `frame`: if unchanged
+    /// when the frame completes with identical bounds, no active rAF loop ran.
+    handles_before_frame: Option<u32>,
+    /// Set when `Moved` is dispatched while `ready` is true: holds
+    /// `(dom.version(), layout.scroll_generation(), window_handles_issued)`
+    /// captured before `Moved` so `Pressed` can skip re-stabilizing when no
+    /// DOM/style change, scroll, timer/rAF, pending work, animation, or box
+    /// shift occurred.
+    verify_after_move: Option<(u64, u64, Option<u32>)>,
+}
+
+struct CachedTarget {
+    point: (f64, f64),
+    dom_version: u64,
+    scroll_gen: u64,
+    viewport: (u32, u32),
+}
+
+impl CachedTarget {
+    fn capture(page: &PageDom, point: (f64, f64)) -> Option<Self> {
+        if page.moving_animation_frame_interval().is_some() {
+            return None;
+        }
+        let dom_version = page.dom.borrow().version();
+        let layout = page.layout();
+        Some(Self {
+            point,
+            dom_version,
+            scroll_gen: layout.scroll_generation(),
+            viewport: (layout.inner_width(), layout.inner_height()),
+        })
+    }
+
+    fn matches(&self, page: &PageDom) -> bool {
+        if page.moving_animation_frame_interval().is_some() {
+            return false;
+        }
+        if page.dom.borrow().version() != self.dom_version {
+            return false;
+        }
+        let layout = page.layout();
+        layout.scroll_generation() == self.scroll_gen
+            && (layout.inner_width(), layout.inner_height()) == self.viewport
+    }
 }
 
 impl PointerStability {
@@ -1292,6 +1377,17 @@ impl PointerStability {
     /// hovered and clicked where it stops, not on its way.
     fn before_move() -> PointerStability {
         PointerStability { span: STABLE_SPAN, ..Default::default() }
+    }
+
+    /// Provably stationary element on a quiet page (no moving CSS animations,
+    /// no smooth scroll, no pending work, and no active rAF/timer loop): ready
+    /// to dispatch `Moved` immediately without waiting for extra frames.
+    fn already_stable(bounds: pyro_dom::layout::Rect) -> PointerStability {
+        PointerStability {
+            previous: Some((bounds, Instant::now())),
+            ready: true,
+            ..Default::default()
+        }
     }
 }
 
@@ -1312,6 +1408,7 @@ pub(super) struct Sequence {
     events: std::collections::VecDeque<Input>,
     drag: Option<DragSeq>,
     stability: Option<PointerStability>,
+    cached_target: Option<CachedTarget>,
     /// The ResizeObserver deliveries counted when the press first waited on
     /// resize work.
     resize_round: Option<u64>,
@@ -1333,13 +1430,14 @@ impl Sequence {
             events: events.into_iter().collect(),
             drag: None,
             stability: None,
+            cached_target: None,
             resize_round: None,
         }
     }
 
     /// Dispatches the next event. `Ok(None)`: more follow; `Ok(Some)`: the
     /// action's result. `Err`: why the step must be tried again.
-    fn advance(&mut self) -> Result<Option<Value>, String> {
+    fn advance(&mut self, page_quiet: bool, quiet_handles: &mut Option<(Weak<PageDom>, u32)>) -> Result<Option<Value>, String> {
         let page = self.page.clone();
         if page.is_disposed() {
             return Err("document is gone".into());
@@ -1366,14 +1464,21 @@ impl Sequence {
         if matches!(
             self.events.front(),
             Some(Input::Mouse { kind: MouseKind::Moved | MouseKind::Pressed, at: At::Element, .. })
-        ) && !self.stable_before_press()?
+        ) && !self.stable_before_press(page_quiet, quiet_handles)?
         {
             return Ok(None);
         }
         let Some(next) = self.events.pop_front() else { return Ok(Some(self.result())) };
         if matches!(next, Input::Mouse { kind: MouseKind::Moved, at: At::Element, .. }) {
             if let Some(stability) = &mut self.stability {
-                *stability = PointerStability::default();
+                if stability.ready {
+                    let ver = page.dom.borrow().version();
+                    let sg = page.layout().scroll_generation();
+                    let h = window_handles_issued(&page);
+                    stability.verify_after_move = Some((ver, sg, h));
+                } else {
+                    *stability = PointerStability::default();
+                }
             }
         }
         // The driver is the client driving the page: frames stay on the
@@ -1383,27 +1488,47 @@ impl Sequence {
             Input::Mouse { kind, button, buttons, count, at } => {
                 match at {
                     At::Element => {
-                        let connected = page.dom.borrow().is_connected(self.id).unwrap_or(false);
-                        if connected {
-                            let (x, y) = pointer_target(&page, self.id, self.opts).map_err(|retry| match retry {
-                                Attempt::Retry(reason) => reason,
-                                _ => "element moved".to_owned(),
-                            })?;
-                            self.m.x = x;
-                            self.m.y = y;
+                        if let Some(cached) = &self.cached_target {
+                            if cached.matches(&page) {
+                                self.m.x = cached.point.0;
+                                self.m.y = cached.point.1;
+                            } else {
+                                self.cached_target = None;
+                            }
+                        }
+                        if self.cached_target.is_none() {
+                            let connected = page.dom.borrow().is_connected(self.id).unwrap_or(false);
+                            if connected {
+                                let (x, y) = pointer_target(&page, self.id, self.opts).map_err(|retry| match retry {
+                                    Attempt::Retry(reason) => reason,
+                                    _ => "element moved".to_owned(),
+                                })?;
+                                self.m.x = x;
+                                self.m.y = y;
+                                self.cached_target = CachedTarget::capture(&page, (x, y));
+                            }
                         }
                     }
                     At::Here => {}
                     At::Release => {
-                        let connected = page.dom.borrow().is_connected(self.id).unwrap_or(false);
-                        // Hit testing lays the page out: no DOM borrow across it.
-                        let hit =
-                            if connected { pyro_webapi::layout_api::hit_test(&page, self.m.x, self.m.y) } else { None };
-                        let moved = connected && !hit.is_some_and(|hit| contains(&page.dom.borrow(), self.id, hit));
-                        if moved {
-                            if let Ok((x, y)) = pointer_target(&page, self.id, self.opts) {
-                                self.m.x = x;
-                                self.m.y = y;
+                        let unchanged = self
+                            .cached_target
+                            .as_ref()
+                            .is_some_and(|c| c.matches(&page) && c.point == (self.m.x, self.m.y));
+                        if !unchanged {
+                            let connected = page.dom.borrow().is_connected(self.id).unwrap_or(false);
+                            // Hit testing lays the page out: no DOM borrow across it.
+                            let hit = if connected {
+                                pyro_webapi::layout_api::hit_test(&page, self.m.x, self.m.y)
+                            } else {
+                                None
+                            };
+                            let moved = connected && !hit.is_some_and(|hit| contains(&page.dom.borrow(), self.id, hit));
+                            if moved {
+                                if let Ok((x, y)) = pointer_target(&page, self.id, self.opts) {
+                                    self.m.x = x;
+                                    self.m.y = y;
+                                }
                             }
                         }
                     }
@@ -1455,10 +1580,39 @@ impl Sequence {
         Ok(if self.events.is_empty() { Some(self.result()) } else { None })
     }
 
-    fn stable_before_press(&mut self) -> Result<bool, String> {
+    fn stable_before_press(
+        &mut self,
+        page_quiet: bool,
+        quiet_handles: &mut Option<(Weak<PageDom>, u32)>,
+    ) -> Result<bool, String> {
         let Some(stability) = &mut self.stability else { return Ok(true) };
-        if stability.ready || self.opts.force {
+        if self.opts.force {
             return Ok(true);
+        }
+        if stability.ready {
+            if let Some((ver, sg, h_before)) = stability.verify_after_move.take() {
+                let dom_unchanged = {
+                    let dom = self.page.dom.borrow();
+                    dom.version() == ver && dom.is_connected(self.id).unwrap_or(false)
+                };
+                let scroll_unchanged = self.page.layout().scroll_generation() == sg;
+                let handles_unchanged = h_before.is_some() && window_handles_issued(&self.page) == h_before;
+                let animating = self.page.moving_animation_frame_interval().is_some();
+                let scrolling = pyro_webapi::smooth_scroll::running(&self.page);
+                let same_bounds = dom_unchanged
+                    && scroll_unchanged
+                    && handles_unchanged
+                    && page_quiet
+                    && !animating
+                    && !scrolling
+                    && stability.previous.is_some_and(|(prev, _)| visible_box(&self.page, self.id) == Some(prev));
+                if same_bounds {
+                    return Ok(true);
+                }
+                *stability = PointerStability::default();
+            } else {
+                return Ok(true);
+            }
         }
         if let Some(frame) = &stability.frame {
             if !frame.get() {
@@ -1483,6 +1637,11 @@ impl Sequence {
             match stability.previous {
                 Some((previous, at)) if previous == bounds && now.duration_since(at) >= span => {
                     stability.ready = true;
+                    if let Some(h_before) = stability.handles_before_frame {
+                        if window_handles_issued(&self.page) == Some(h_before) {
+                            *quiet_handles = Some((Rc::downgrade(&self.page), h_before));
+                        }
+                    }
                     return Ok(true);
                 }
                 Some((previous, _)) if previous == bounds => {}
@@ -1490,6 +1649,7 @@ impl Sequence {
             }
         }
         let realm = self.page.main_world_realm().ok_or("page has no realm")?;
+        stability.handles_before_frame = window_handles_issued(&self.page);
         stability.frame = Some(pyro_browser::request_native_frame(&realm).map_err(|error| error.to_string())?);
         Ok(false)
     }
@@ -1774,6 +1934,8 @@ impl Waiter {
 pub(crate) struct Waiters {
     list: Vec<Waiter>,
     selectors: RefCell<SelectorCache>,
+    /// Last `(page, handles_issued)` proven free of active rAF loops by a completed stability frame.
+    quiet_handles: Option<(Weak<PageDom>, u32)>,
     /// A page's request log grew since the waiters were last serviced.
     pub(super) log_changed: bool,
 }
@@ -1906,13 +2068,357 @@ pub(super) fn normalize(s: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn text_matches(have: &str, want: &str, exact: bool) -> bool {
-    let have = normalize(have);
-    if exact {
-        have == normalize(want)
-    } else {
-        have.to_lowercase().contains(&normalize(want).to_lowercase())
+#[inline]
+fn is_ascii_ws(b: u8) -> bool {
+    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+}
+
+/// Precomputed pattern for zero-allocation streaming whitespace-normalized text matching.
+struct PreparedPattern<'a> {
+    regex: Option<&'a regress::Regex>,
+    /// Normalized `want` text (lowercased when `!exact && regex.is_none()`).
+    normalized: String,
+    exact: bool,
+    ascii: bool,
+    /// KMP failure table for ASCII substring matching (`normalized.len() <= 64`).
+    kmp: [u8; 64],
+}
+
+impl<'a> PreparedPattern<'a> {
+    fn new(pat: &'a Pattern, exact: bool) -> Self {
+        if let Some(re) = &pat.regex {
+            return Self {
+                regex: Some(re),
+                normalized: String::new(),
+                exact,
+                ascii: false,
+                kmp: [0; 64],
+            };
+        }
+        let norm = normalize(&pat.text);
+        let normalized = if exact { norm } else { norm.to_lowercase() };
+        let ascii = normalized.is_ascii();
+        let mut kmp = [0u8; 64];
+        if ascii && !exact && !normalized.is_empty() && normalized.len() <= 64 {
+            let nb = normalized.as_bytes();
+            let mut j = 0usize;
+            for i in 1..nb.len() {
+                while j > 0 && nb[i] != nb[j] {
+                    j = kmp[j - 1] as usize;
+                }
+                if nb[i] == nb[j] {
+                    j += 1;
+                }
+                kmp[i] = j as u8;
+            }
+        }
+        Self { regex: None, normalized, exact, ascii, kmp }
     }
+
+    #[inline]
+    fn can_stream_ascii(&self) -> bool {
+        self.regex.is_none() && self.ascii && (self.exact || self.normalized.len() <= 64)
+    }
+
+    #[inline]
+    fn matches_str(&self, have: &str) -> bool {
+        if let Some(re) = self.regex {
+            return re.find(&normalize(have)).is_some();
+        }
+        if self.can_stream_ascii() {
+            let mut st = StreamTextState::new(self);
+            if st.feed(have) {
+                return true;
+            }
+            return st.finish();
+        }
+        let h = normalize(have);
+        if self.exact {
+            h == self.normalized
+        } else if self.ascii {
+            contains_ascii_icase(&h, &self.normalized)
+        } else {
+            h.to_lowercase().contains(&self.normalized)
+        }
+    }
+
+    /// Zero-allocation stackless streaming check against `dom.text_content(root)` (`Filter::has_text`).
+    fn matches_text_content(&self, dom: &Dom, root: NodeId) -> bool {
+        if !self.can_stream_ascii() {
+            let text = text_of(dom, root);
+            return self.matches_str(&text);
+        }
+        if !self.exact && self.normalized.is_empty() {
+            return true;
+        }
+        let mut st = StreamTextState::new(self);
+        if let Some(done) = dom.for_each_text_in(root, |t| {
+            if st.feed(t) {
+                std::ops::ControlFlow::Break(true)
+            } else if st.failed {
+                std::ops::ControlFlow::Break(false)
+            } else {
+                std::ops::ControlFlow::Continue(())
+            }
+        }) {
+            return done;
+        }
+        st.finish()
+    }
+
+    /// Zero-allocation streaming check against Playwright's `ElementText` for `root`
+    /// (respecting `skipped_for_text`, input button values, and `open_shadow_root`).
+    fn matches_element_text(&self, dom: &Dom, root: NodeId) -> bool {
+        if dom.element(root).is_ok() && skipped_for_text(dom, root) {
+            return self.normalized.is_empty() && self.regex.is_none();
+        }
+        if !self.exact && self.normalized.is_empty() && self.regex.is_none() {
+            return true;
+        }
+        let mut st = StreamTextState::new(self);
+        let mut stack = Vec::with_capacity(16);
+        stack.push(root);
+        while let Some(id) = stack.pop() {
+            match dom.node(id).map(|n| &n.kind) {
+                Ok(NodeKind::Text(t) | NodeKind::CData(t)) => {
+                    if st.feed(t) {
+                        return true;
+                    }
+                    if st.failed {
+                        return false;
+                    }
+                    continue;
+                }
+                Ok(NodeKind::Element(_)) => {
+                    if skipped_for_text(dom, id) {
+                        continue;
+                    }
+                    if local(dom, id) == Some("input")
+                        && matches!(
+                            dom.input_type(id),
+                            Ok(pyro_dom::forms::InputType::Submit
+                                | pyro_dom::forms::InputType::Button
+                                | pyro_dom::forms::InputType::Reset)
+                        )
+                    {
+                        let v = dom.value(id).unwrap_or_default();
+                        if st.feed(&v) {
+                            return true;
+                        }
+                        if st.failed {
+                            return false;
+                        }
+                        continue;
+                    }
+                    if let Some(sr) = open_shadow_root(dom, id) {
+                        stack.push(sr);
+                    }
+                }
+                Ok(NodeKind::Fragment(_)) => {}
+                _ => continue,
+            }
+            if let Ok(children) = dom.children(id) {
+                let base = stack.len();
+                for c in children {
+                    match dom.node(c).map(|n| &n.kind) {
+                        Ok(NodeKind::Text(_) | NodeKind::CData(_) | NodeKind::Element(_)) => stack.push(c),
+                        _ => {}
+                    }
+                }
+                stack[base..].reverse();
+            }
+        }
+        st.finish()
+    }
+}
+
+/// Streaming whitespace-normalizing ASCII matcher (exact or KMP substring, zero allocations).
+struct StreamTextState<'a> {
+    pat: &'a PreparedPattern<'a>,
+    started: bool,
+    pending_space: bool,
+    matched: usize,
+    failed: bool,
+}
+
+impl<'a> StreamTextState<'a> {
+    #[inline]
+    fn new(pat: &'a PreparedPattern<'a>) -> Self {
+        Self { pat, started: false, pending_space: false, matched: 0, failed: false }
+    }
+
+    #[inline]
+    fn push_byte(&mut self, b: u8) -> bool {
+        let nb = self.pat.normalized.as_bytes();
+        if self.pat.exact {
+            if self.matched >= nb.len() || nb[self.matched] != b {
+                self.failed = true;
+                return false;
+            }
+            self.matched += 1;
+            false
+        } else {
+            if nb.is_empty() {
+                return true;
+            }
+            let lb = b.to_ascii_lowercase();
+            let mut j = self.matched;
+            while j > 0 && nb[j] != lb {
+                j = self.pat.kmp[j - 1] as usize;
+            }
+            if nb[j] == lb {
+                j += 1;
+                if j == nb.len() {
+                    self.matched = j;
+                    return true;
+                }
+            }
+            self.matched = j;
+            false
+        }
+    }
+
+    #[inline]
+    fn reset(&mut self) {
+        self.started = false;
+        self.pending_space = false;
+        self.matched = 0;
+        self.failed = false;
+    }
+
+    #[inline]
+    fn feed(&mut self, chunk: &str) -> bool {
+        if self.failed {
+            return false;
+        }
+        if !self.pat.exact && self.pat.normalized.is_empty() {
+            return true;
+        }
+        if chunk.is_ascii() {
+            let bytes = chunk.as_bytes();
+            let mut start_idx = 0usize;
+            // Fast first-byte skip for non-exact ASCII substring search when no
+            // prefix is currently matched: `normalized[0]` is guaranteed
+            // non-whitespace lowercase ASCII, so any chunk lacking that byte
+            // (case-insensitively) can be skipped without per-byte KMP/ws work.
+            if !self.pat.exact && self.matched == 0 {
+                let first = self.pat.normalized.as_bytes()[0];
+                let pos = if first.is_ascii_lowercase() {
+                    bytes.iter().position(|&b| (b | 0x20) == first)
+                } else {
+                    bytes.iter().position(|&b| b == first)
+                };
+                match pos {
+                    None => {
+                        if !bytes.is_empty() {
+                            if !self.started {
+                                if bytes.iter().any(|&b| !is_ascii_ws(b)) {
+                                    self.started = true;
+                                    self.pending_space = is_ascii_ws(bytes[bytes.len() - 1]);
+                                }
+                            } else {
+                                self.pending_space = is_ascii_ws(bytes[bytes.len() - 1]);
+                            }
+                        }
+                        return false;
+                    }
+                    Some(p) => {
+                        // Advance directly to the first matching byte; since
+                        // `first` is non-whitespace and `matched == 0`, any
+                        // preceding whitespace cannot match `normalized[0]`.
+                        self.pending_space = false;
+                        self.started = true;
+                        start_idx = p;
+                    }
+                }
+            }
+            for &b in &bytes[start_idx..] {
+                if is_ascii_ws(b) {
+                    if self.started {
+                        self.pending_space = true;
+                    }
+                } else {
+                    if self.pending_space {
+                        self.pending_space = false;
+                        if self.push_byte(b' ') {
+                            return true;
+                        }
+                        if self.failed {
+                            return false;
+                        }
+                    }
+                    self.started = true;
+                    if self.push_byte(b) {
+                        return true;
+                    }
+                    if self.failed {
+                        return false;
+                    }
+                }
+            }
+        } else {
+            for c in chunk.chars() {
+                if c.is_whitespace() {
+                    if self.started {
+                        self.pending_space = true;
+                    }
+                } else {
+                    if self.pending_space {
+                        self.pending_space = false;
+                        if self.push_byte(b' ') {
+                            return true;
+                        }
+                        if self.failed {
+                            return false;
+                        }
+                    }
+                    self.started = true;
+                    if c.is_ascii() {
+                        if self.push_byte(c as u8) {
+                            return true;
+                        }
+                        if self.failed {
+                            return false;
+                        }
+                    } else if self.pat.exact {
+                        // Exact ASCII needle cannot match a non-ASCII char.
+                        self.failed = true;
+                        return false;
+                    } else {
+                        // Handle rare non-ASCII chars whose `.to_lowercase()` yields ASCII
+                        // (e.g. U+0130 'İ' -> "i\u{0307}", U+212A 'K' -> 'k').
+                        for lc in c.to_lowercase() {
+                            if lc.is_ascii() {
+                                if self.push_byte(lc as u8) {
+                                    return true;
+                                }
+                            } else {
+                                self.matched = 0;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    #[inline]
+    fn finish(&self) -> bool {
+        if self.failed {
+            return false;
+        }
+        if self.pat.exact {
+            self.matched == self.pat.normalized.len()
+        } else {
+            self.pat.normalized.is_empty()
+        }
+    }
+}
+
+fn text_matches(have: &str, want: &str, exact: bool) -> bool {
+    let pat = Pattern { text: want.to_owned(), regex: None };
+    PreparedPattern::new(&pat, exact).matches_str(have)
 }
 
 /// A string to match (see `Locator::exact`), or `{"regex": "...", "flags": "i"}`
@@ -2279,35 +2785,48 @@ fn pw_focusable(dom: &Dom, id: NodeId) -> bool {
 /// way to the implicit role on a focusable element or one with a global
 /// `aria-*` attribute (`hasPresentationConflictResolution`).
 pub(super) fn role_of(dom: &Dom, id: NodeId) -> Option<String> {
-    let explicit = aria_attr(dom, id, "role").and_then(|r| r.split(' ').map(str::trim).find(|t| VALID_ROLES.contains(t)));
+    role_of_str(dom, id).map(str::to_owned)
+}
+
+/// Zero-allocation variant of [`role_of`].
+pub(super) fn role_of_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
+    let explicit = aria_attr(dom, id, "role")
+        .and_then(|r| r.split(' ').map(str::trim).find_map(|t| VALID_ROLES.iter().copied().find(|&v| v == t)));
     match explicit {
         Some(r @ ("none" | "presentation")) => {
-            let implicit = implicit_role(dom, id);
-            let conflict = implicit.as_deref().unwrap_or("");
+            let implicit = implicit_role_str(dom, id);
+            let conflict = implicit.unwrap_or("");
             if has_global_aria(dom, id, conflict) || pw_focusable(dom, id) {
                 implicit
             } else {
-                Some(r.into())
+                Some(r)
             }
         }
-        Some(r) => Some(r.into()),
+        Some(r) => Some(r),
         // HTML-AAM: an element with the `popover` attribute and no other role is a `group`.
-        None => implicit_role(dom, id).or_else(|| attr(dom, id, "popover").map(|_| "group".to_owned())),
+        None => implicit_role_str(dom, id).or_else(|| attr(dom, id, "popover").map(|_| "group")),
     }
 }
 
 /// Implicit ARIA role, by Playwright's `kImplicitRoleByTagName`.
 pub(super) fn implicit_role(dom: &Dom, id: NodeId) -> Option<String> {
-    let ty = || attr(dom, id, "type").unwrap_or("").to_ascii_lowercase();
+    implicit_role_str(dom, id).map(str::to_owned)
+}
+
+/// Zero-allocation variant of [`implicit_role`].
+pub(super) fn implicit_role_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
     // `<header>`/`<footer>` are landmarks only outside sectioning content.
     let in_sectioning = || {
         self_and_ancestors(dom, id).skip(1).any(|a| {
             (matches!(local(dom, a), Some("article" | "aside" | "main" | "nav" | "section"))
                 && attr(dom, a, "role").is_none())
-                || matches!(
-                    attr(dom, a, "role").map(|r| r.to_ascii_lowercase()).as_deref(),
-                    Some("article" | "complementary" | "main" | "navigation" | "region")
-                )
+                || attr(dom, a, "role").is_some_and(|r| {
+                    r.eq_ignore_ascii_case("article")
+                        || r.eq_ignore_ascii_case("complementary")
+                        || r.eq_ignore_ascii_case("main")
+                        || r.eq_ignore_ascii_case("navigation")
+                        || r.eq_ignore_ascii_case("region")
+                })
         })
     };
     let role = match local(dom, id)? {
@@ -2361,10 +2880,16 @@ pub(super) fn implicit_role(dom: &Dom, id: NodeId) -> Option<String> {
                 "img"
             }
         }
-        "input" => match ty().as_str() {
-            "search" if attr(dom, id, "list").is_some() => "combobox",
-            "search" => "searchbox",
-            "email" | "tel" | "text" | "url" | "" => {
+        "input" => {
+            let raw = attr(dom, id, "type").unwrap_or("");
+            if raw.eq_ignore_ascii_case("search") {
+                if attr(dom, id, "list").is_some() { "combobox" } else { "searchbox" }
+            } else if raw.is_empty()
+                || raw.eq_ignore_ascii_case("text")
+                || raw.eq_ignore_ascii_case("email")
+                || raw.eq_ignore_ascii_case("tel")
+                || raw.eq_ignore_ascii_case("url")
+            {
                 let doc = dom.root_node(id, true).unwrap_or(id);
                 let list = id_refs(dom, doc, id, "list").and_then(|l| l.first().copied());
                 if list.is_some_and(|l| local(dom, l) == Some("datalist")) {
@@ -2372,17 +2897,35 @@ pub(super) fn implicit_role(dom: &Dom, id: NodeId) -> Option<String> {
                 } else {
                     "textbox"
                 }
+            } else if raw.eq_ignore_ascii_case("hidden")
+                || raw.eq_ignore_ascii_case("color")
+                || raw.eq_ignore_ascii_case("date")
+                || raw.eq_ignore_ascii_case("datetime-local")
+                || raw.eq_ignore_ascii_case("month")
+                || raw.eq_ignore_ascii_case("time")
+                || raw.eq_ignore_ascii_case("week")
+            {
+                return None;
+            } else if raw.eq_ignore_ascii_case("button")
+                || raw.eq_ignore_ascii_case("submit")
+                || raw.eq_ignore_ascii_case("reset")
+                || raw.eq_ignore_ascii_case("image")
+                || raw.eq_ignore_ascii_case("file")
+            {
+                // Playwright: "All browsers report it as a button" (named "Choose File").
+                "button"
+            } else if raw.eq_ignore_ascii_case("checkbox") {
+                "checkbox"
+            } else if raw.eq_ignore_ascii_case("radio") {
+                "radio"
+            } else if raw.eq_ignore_ascii_case("range") {
+                "slider"
+            } else if raw.eq_ignore_ascii_case("number") {
+                "spinbutton"
+            } else {
+                "textbox"
             }
-            "hidden" => return None,
-            // Playwright: "All browsers report it as a button" (named "Choose File").
-            "button" | "submit" | "reset" | "image" | "file" => "button",
-            "checkbox" => "checkbox",
-            "radio" => "radio",
-            "range" => "slider",
-            "number" => "spinbutton",
-            "color" | "date" | "datetime-local" | "month" | "time" | "week" => return None,
-            _ => "textbox",
-        },
+        }
         "ins" => "insertion",
         "li" => "listitem",
         "main" => "main",
@@ -2414,8 +2957,10 @@ pub(super) fn implicit_role(dom: &Dom, id: NodeId) -> Option<String> {
         "tbody" | "tfoot" | "thead" => "rowgroup",
         "td" => {
             let table = self_and_ancestors(dom, id).find(|a| local(dom, *a) == Some("table"));
-            let table_role = table.and_then(|t| attr(dom, t, "role")).map(|r| r.to_ascii_lowercase());
-            if matches!(table_role.as_deref(), Some("grid" | "treegrid")) {
+            let is_grid = table
+                .and_then(|t| attr(dom, t, "role"))
+                .is_some_and(|r| r.eq_ignore_ascii_case("grid") || r.eq_ignore_ascii_case("treegrid"));
+            if is_grid {
                 "gridcell"
             } else {
                 "cell"
@@ -2439,7 +2984,7 @@ pub(super) fn implicit_role(dom: &Dom, id: NodeId) -> Option<String> {
         "tr" => "row",
         _ => return None,
     };
-    Some(role.into())
+    Some(role)
 }
 
 /// Playwright's `allowsNameFromContent`: roles always named from content,
@@ -2497,37 +3042,10 @@ fn allows_name_from_content(role: &str, descendant: bool) -> bool {
             ))
 }
 
-/// Labelable elements (HTML `labels`).
-fn labelable(dom: &Dom, id: NodeId) -> bool {
-    match local(dom, id) {
-        Some("input") => !attr(dom, id, "type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")),
-        Some("button" | "meter" | "output" | "progress" | "select" | "textarea") => true,
-        _ => false,
-    }
-}
-
-/// The `<label>`s of a form control: `label[for=id]` in document order and
-/// the nearest enclosing label without `for` whose labeled control it is (its
-/// first labelable descendant, HTML §4.10.4): a button after the checkbox a
-/// label wraps is not named by that label.
-pub(super) fn labels(dom: &Dom, doc: NodeId, id: NodeId) -> Vec<NodeId> {
-    let mut out = Vec::new();
-    if !labelable(dom, id) {
-        return out;
-    }
-    if let Some(own) = attr(dom, id, "id").filter(|v| !v.is_empty()) {
-        for label in elements(dom, doc) {
-            if local(dom, label) == Some("label") && attr(dom, label, "for") == Some(own) {
-                out.push(label);
-            }
-        }
-    }
-    if let Some(p) = self_and_ancestors(dom, id).skip(1).find(|p| local(dom, *p) == Some("label")) {
-        if attr(dom, p, "for").is_none() && !out.contains(&p) && dom.labeled_control(p).ok().flatten() == Some(id) {
-            out.push(p);
-        }
-    }
-    out
+/// The `<label>`s of a form control in tree order, delegating to `Dom::labels`
+/// (which uses `ScopeIndex::labels_for` in O(1)).
+pub(super) fn labels(dom: &Dom, _doc: NodeId, id: NodeId) -> Vec<NodeId> {
+    dom.labels(id).unwrap_or_default()
 }
 
 /// Text of the `<label>`s of a form control, for the `label` locator.
@@ -2650,13 +3168,44 @@ impl NameOpts {
     }
 }
 
+/// Fast non-cryptographic hasher for NodeId sets during locator queries.
+#[derive(Default)]
+struct FxHasher(u64);
+
+impl std::hash::Hasher for FxHasher {
+    #[inline]
+    fn write(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 = (self.0.rotate_left(5) ^ (b as u64)).wrapping_mul(0x517cc1b727220a95);
+        }
+    }
+    #[inline]
+    fn write_u64(&mut self, i: u64) {
+        self.0 = (self.0.rotate_left(5) ^ i).wrapping_mul(0x517cc1b727220a95);
+    }
+    #[inline]
+    fn write_u32(&mut self, i: u32) {
+        self.write_u64(i as u64);
+    }
+    #[inline]
+    fn write_usize(&mut self, i: usize) {
+        self.write_u64(i as u64);
+    }
+    #[inline]
+    fn finish(&self) -> u64 {
+        self.0
+    }
+}
+
+type FxHashSet<T> = HashSet<T, std::hash::BuildHasherDefault<FxHasher>>;
+
 /// Accessible name computation (accname 1.2 as Playwright's
 /// `getTextAlternativeInternal` implements it).
 struct Names<'a> {
     dom: &'a Dom,
     layout: &'a Layout,
     doc: NodeId,
-    visited: RefCell<HashSet<NodeId>>,
+    visited: RefCell<FxHashSet<NodeId>>,
     /// Whether any element may have a generated `::before` / `::after`
     /// (asked on first use, once per [`PseudoContent`] scope: `false` skips
     /// the per-element lookups).
@@ -2747,7 +3296,7 @@ impl Names<'_> {
                 }
             }
         }
-        let role = role_of(dom, id).unwrap_or_default();
+        let role = role_of_str(dom, id).unwrap_or("");
         let tag = local(dom, id).unwrap_or("");
         // 2C: an embedded control contributes its value (not the control
         // whose own label or reference this is).
@@ -2755,7 +3304,7 @@ impl Names<'_> {
             let own_label = opts.label.is_some_and(|l| labels(dom, self.doc, id).contains(&l));
             let own_ref = opts.labelledby.is_some_and(|r| labelledby.as_ref().is_some_and(|refs| refs.contains(&r)));
             if !own_label && !own_ref {
-                match role.as_str() {
+                match role {
                     "textbox" => {
                         self.visited.borrow_mut().insert(id);
                         return match tag {
@@ -2773,7 +3322,7 @@ impl Names<'_> {
                             s
                         } else {
                             let listbox = if role == "combobox" {
-                                self.aria_owned(id).into_iter().find(|l| role_of(dom, *l).as_deref() == Some("listbox"))
+                                self.aria_owned(id).into_iter().find(|l| role_of_str(dom, *l) == Some("listbox"))
                             } else {
                                 Some(id)
                             };
@@ -2783,7 +3332,7 @@ impl Names<'_> {
                                         .into_iter()
                                         .filter(|o| {
                                             attr(dom, *o, "aria-selected") == Some("true")
-                                                && role_of(dom, *o).as_deref() == Some("option")
+                                                && role_of_str(dom, *o) == Some("option")
                                         })
                                         .collect()
                                 })
@@ -2828,15 +3377,15 @@ impl Names<'_> {
         if matches!(tag, "input" | "textarea" | "select" | "button" | "output") {
             self.visited.borrow_mut().insert(id);
         }
-        if !matches!(role.as_str(), "presentation" | "none") {
+        if !matches!(role, "presentation" | "none") {
             if let Some(name) = self.native_alternative(id, tag, labelledby.is_some(), opts, child_opts) {
                 self.visited.borrow_mut().insert(id);
                 return name;
             }
         }
         // 2F, 2H: content.
-        let summary = tag == "summary" && !matches!(role.as_str(), "presentation" | "none");
-        if allows_name_from_content(&role, opts.target == Target::Descendant) || summary || opts.embedded() {
+        let summary = tag == "summary" && !matches!(role, "presentation" | "none");
+        if allows_name_from_content(role, opts.target == Target::Descendant) || summary || opts.embedded() {
             self.visited.borrow_mut().insert(id);
             // The targets of the host's `aria-actions` are its actions, not part of its name.
             if self.chrome {
@@ -2854,7 +3403,7 @@ impl Names<'_> {
         }
         // 2I: title.
         self.visited.borrow_mut().insert(id);
-        if !matches!(role.as_str(), "presentation" | "none") || tag == "iframe" {
+        if !matches!(role, "presentation" | "none") || tag == "iframe" {
             if let Some(title) = attr(dom, id, "title").filter(|t| !self.blank(t)) {
                 return title.to_owned();
             }
@@ -3122,6 +3671,73 @@ pub(super) fn ax_name_in(
     name_in(dom, layout, doc, id, pseudo_content, true)
 }
 
+fn name_prohibited(role: Option<&str>, chrome: bool) -> bool {
+    let chrome_names = chrome && matches!(role, Some("definition" | "term"));
+    !chrome_names
+        && matches!(
+            role,
+            Some(
+                "caption"
+                    | "code"
+                    | "definition"
+                    | "deletion"
+                    | "emphasis"
+                    | "generic"
+                    | "insertion"
+                    | "mark"
+                    | "paragraph"
+                    | "presentation"
+                    | "strong"
+                    | "subscript"
+                    | "suggestion"
+                    | "superscript"
+                    | "term"
+                    | "time"
+            )
+        )
+}
+
+impl Names<'_> {
+    /// Compute accessible name for `id`, reusing `self.visited` across calls
+    /// and fast-pathing simple leaf text elements without touching `visited`.
+    fn name_for(&self, id: NodeId, role: Option<&str>, known_visible: bool) -> String {
+        if name_prohibited(role, self.chrome) {
+            return String::new();
+        }
+        // Fast path for simple leaf text elements (e.g. `<button>Submit</button>`,
+        // `<a>Home</a>`, `<td>42</td>`, `<h1>Title</h1>`, `<li>Item</li>`) when
+        // already known visible and no generated `::before`/`::after` exist.
+        if known_visible && !self.chrome {
+            let dom = self.dom;
+            let role_s = role.unwrap_or("");
+            let tag = local(dom, id).unwrap_or("");
+            if allows_name_from_content(role_s, false)
+                && !matches!(tag, "input" | "textarea" | "select" | "output" | "fieldset" | "table" | "figure" | "img" | "area" | "svg" | "button")
+                && aria_attr(dom, id, "aria-labelledby").is_none()
+                && aria_attr(dom, id, "aria-label").is_none()
+                && dom.shadow_root(id).ok().flatten().is_none()
+                && !*self.pseudo_content.get_or_init(|| self.layout.style().may_have_generated_before_after(dom))
+            {
+                let mut children = dom.children(id).into_iter().flatten();
+                if let (Some(c), None) = (children.next(), children.next()) {
+                    if let Ok(NodeKind::Text(t)) = dom.node(c).map(|n| &n.kind) {
+                        if !t.trim().is_empty() {
+                            return normalize(t);
+                        }
+                    }
+                }
+            }
+        }
+        self.visited.borrow_mut().clear();
+        let name = self.alternative(id, NameOpts { target: Target::Own, ..NameOpts::default() });
+        if self.chrome {
+            name.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+        } else {
+            normalize(&name)
+        }
+    }
+}
+
 fn name_in(
     dom: &Dom,
     layout: &Layout,
@@ -3130,41 +3746,12 @@ fn name_in(
     pseudo_content: &PseudoContent,
     chrome: bool,
 ) -> String {
-    // Playwright's `getElementAccessibleName`: these roles prohibit naming. Chrome's tree (and
-    // Firefox's and Safari's: custom-elements/ElementInternals-role) still names `definition`
-    // and `term` from `aria-label`.
-    let chrome_names = chrome && matches!(role_of(dom, id).as_deref(), Some("definition" | "term"));
-    let prohibits = !chrome_names && matches!(
-        role_of(dom, id).as_deref(),
-        Some(
-            "caption"
-                | "code"
-                | "definition"
-                | "deletion"
-                | "emphasis"
-                | "generic"
-                | "insertion"
-                | "mark"
-                | "paragraph"
-                | "presentation"
-                | "strong"
-                | "subscript"
-                | "suggestion"
-                | "superscript"
-                | "term"
-                | "time"
-        )
-    );
-    if prohibits {
+    let role = role_of_str(dom, id);
+    if name_prohibited(role, chrome) {
         return String::new();
     }
-    let names = Names { dom, layout, doc, visited: RefCell::new(HashSet::new()), pseudo_content, chrome };
-    let name = names.alternative(id, NameOpts { target: Target::Own, ..NameOpts::default() });
-    if chrome {
-        name.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
-    } else {
-        normalize(&name)
-    }
+    let names = Names { dom, layout, doc, visited: RefCell::new(FxHashSet::default()), pseudo_content, chrome };
+    names.name_for(id, role, false)
 }
 
 /// Playwright's `shouldSkipForTextMatching`: script, noscript and style
@@ -3186,12 +3773,21 @@ struct ElementText {
     immediate: Vec<String>,
 }
 
+type FxHashMap<K, V> = HashMap<K, V, std::hash::BuildHasherDefault<FxHasher>>;
+
 #[derive(Default)]
-struct TextCache(HashMap<NodeId, Rc<ElementText>>);
+struct TextCache {
+    entries: FxHashMap<NodeId, Rc<ElementText>>,
+    need_immediate: bool,
+}
 
 impl TextCache {
+    fn new(need_immediate: bool) -> Self {
+        Self { entries: FxHashMap::default(), need_immediate }
+    }
+
     fn get(&mut self, dom: &Dom, id: NodeId) -> Rc<ElementText> {
-        if let Some(t) = self.0.get(&id) {
+        if let Some(t) = self.entries.get(&id) {
             return t.clone();
         }
         let mut value = ElementText::default();
@@ -3206,7 +3802,9 @@ impl TextCache {
                 );
             if input_button {
                 let v = dom.value(id).unwrap_or_default();
-                value.immediate = vec![v.clone()];
+                if self.need_immediate {
+                    value.immediate = vec![v.clone()];
+                }
                 value.full = v;
             } else {
                 let mut run = String::new();
@@ -3214,12 +3812,14 @@ impl TextCache {
                     match dom.node(c).map(|n| &n.kind) {
                         Ok(NodeKind::Text(t) | NodeKind::CData(t)) => {
                             value.full.push_str(t);
-                            run.push_str(t);
+                            if self.need_immediate {
+                                run.push_str(t);
+                            }
                         }
                         Ok(NodeKind::Comment(_)) => {}
                         Ok(kind) => {
                             let element = matches!(kind, NodeKind::Element(_));
-                            if !run.is_empty() {
+                            if self.need_immediate && !run.is_empty() {
                                 value.immediate.push(std::mem::take(&mut run));
                             }
                             if element {
@@ -3230,7 +3830,7 @@ impl TextCache {
                         Err(_) => {}
                     }
                 }
-                if !run.is_empty() {
+                if self.need_immediate && !run.is_empty() {
                     value.immediate.push(run);
                 }
                 if is_element {
@@ -3243,9 +3843,34 @@ impl TextCache {
             value.normalized = normalize(&value.full);
         }
         let value = Rc::new(value);
-        self.0.insert(id, value.clone());
+        self.entries.insert(id, value.clone());
         value
     }
+}
+
+/// Zero-allocation ASCII case-insensitive substring check (`needle` is already lowercase ASCII).
+#[inline]
+fn contains_ascii_icase(haystack: &str, needle: &str) -> bool {
+    let hb = haystack.as_bytes();
+    let nb = needle.as_bytes();
+    if nb.is_empty() {
+        return true;
+    }
+    if nb.len() > hb.len() {
+        return false;
+    }
+    let first = nb[0];
+    let end = hb.len() - nb.len();
+    let mut i = 0;
+    while i <= end {
+        if hb[i].to_ascii_lowercase() == first
+            && hb[i + 1..i + nb.len()].iter().zip(&nb[1..]).all(|(a, b)| a.to_ascii_lowercase() == *b)
+        {
+            return true;
+        }
+        i += 1;
+    }
+    false
 }
 
 fn open_shadow_root(dom: &Dom, host: NodeId) -> Option<NodeId> {
@@ -3285,6 +3910,9 @@ impl<'a> TextMatcher<'a> {
             return re.find(&t.normalized).is_some();
         }
         if !self.strict {
+            if self.normalized_want.is_ascii() {
+                return contains_ascii_icase(&t.normalized, &self.normalized_want);
+            }
             return t.normalized.to_lowercase().contains(&self.normalized_want);
         }
         if !self.legacy {
@@ -3322,26 +3950,466 @@ fn element_matches_text(dom: &Dom, cache: &mut TextCache, id: NodeId, m: &TextMa
     TextHit::OnlySelf
 }
 
+/// Pushes element children of `parent` onto `stack` in reverse document order
+/// so popping visits them in document pre-order without extra allocation.
+#[inline]
+fn push_element_children_rev(dom: &Dom, parent: NodeId, stack: &mut Vec<NodeId>) {
+    if let Ok(children) = dom.children(parent) {
+        let base = stack.len();
+        for c in children {
+            if dom.element(c).is_ok() {
+                stack.push(c);
+            }
+        }
+        stack[base..].reverse();
+    }
+}
+
+/// Returns the single non-skipped element child of `el` when `el` has no direct
+/// text/cdata children, no open shadow root, is not an input button, and has
+/// exactly one non-skipped element child. In that case `el`'s `ElementText` is
+/// identical to that child's, so `el` can never be an `OnlySelf` match in `lax` mode.
+#[inline]
+fn transparent_single_child(dom: &Dom, el: NodeId) -> Option<NodeId> {
+    if skipped_for_text(dom, el) || open_shadow_root(dom, el).is_some() {
+        return None;
+    }
+    if local(dom, el) == Some("input")
+        && matches!(
+            dom.input_type(el),
+            Ok(pyro_dom::forms::InputType::Submit
+                | pyro_dom::forms::InputType::Button
+                | pyro_dom::forms::InputType::Reset)
+        )
+    {
+        return None;
+    }
+    let mut only: Option<NodeId> = None;
+    for c in dom.children(el).into_iter().flatten() {
+        match dom.node(c).map(|n| &n.kind) {
+            Ok(NodeKind::Text(t) | NodeKind::CData(t)) => {
+                if !t.is_empty() {
+                    return None;
+                }
+            }
+            Ok(NodeKind::Element(_)) => {
+                if skipped_for_text(dom, c) {
+                    continue;
+                }
+                if only.is_some() {
+                    return None;
+                }
+                only = Some(c);
+            }
+            _ => {}
+        }
+    }
+    only
+}
+
+/// Whether `el` has any element child or an open shadow root.
+#[inline]
+fn has_element_child_or_shadow(dom: &Dom, el: NodeId) -> bool {
+    if open_shadow_root(dom, el).is_some() {
+        return true;
+    }
+    let Ok(mut c) = dom.first_child(el) else {
+        return false;
+    };
+    while let Some(id) = c {
+        if dom.element(id).is_ok() {
+            return true;
+        }
+        c = dom.next_sibling(id).ok().flatten();
+    }
+    false
+}
+
+/// Exact top-down descent for non-legacy `lax` ASCII substring search on a
+/// single element `subroot` already known to match `prepared`.
+fn by_text_topdown_exact(
+    dom: &Dom,
+    subroot: NodeId,
+    prepared: &PreparedPattern<'_>,
+    limit: Option<usize>,
+    out: &mut Vec<NodeId>,
+) {
+    let mut stack = Vec::with_capacity(32);
+    let mut matched_children = Vec::with_capacity(16);
+    stack.push(subroot);
+    while let Some(el) = stack.pop() {
+        matched_children.clear();
+        let mut any_child = false;
+        if let Ok(children) = dom.children(el) {
+            for c in children {
+                if dom.element(c).is_ok()
+                    && !matches!(local(dom, c), Some("script" | "noscript" | "style" | "head"))
+                    && prepared.matches_element_text(dom, c)
+                {
+                    any_child = true;
+                    matched_children.push(c);
+                }
+            }
+        }
+        if !any_child {
+            if let Some(sr) = open_shadow_root(dom, el) {
+                if prepared.matches_element_text(dom, sr) {
+                    any_child = true;
+                }
+            }
+        }
+        if !any_child {
+            out.push(el);
+            if limit.is_some_and(|lim| out.len() >= lim) {
+                return;
+            }
+        } else {
+            for &c in matched_children.iter().rev() {
+                stack.push(c);
+            }
+        }
+    }
+}
+
 /// Playwright's text engine over `root` (a candidate itself) and the
 /// elements inside it: an element matches when its text does and no child
 /// element's text does (the legacy `text="…"` engine also keeps strict
-/// matches whose children match too). Lax matching skips the subtrees of
-/// elements that do not match.
-fn by_text(dom: &Dom, root: NodeId, want: &Pattern, exact: bool, legacy: bool, out: &mut Vec<NodeId>) {
+/// matches whose children match too). Uses single-pass streaming DFS for ASCII
+/// substring search to avoid O(depth * N) repeated subtree scans.
+fn by_text_limited(
+    dom: &Dom,
+    root: NodeId,
+    want: &Pattern,
+    exact: bool,
+    legacy: bool,
+    limit: Option<usize>,
+    out: &mut Vec<NodeId>,
+) {
+    let prepared = PreparedPattern::new(want, exact);
+    // Single-pass zero-allocation streaming fast path for non-legacy `lax` (ASCII substring)
+    // text search: scans the DOM tree ONCE in document order instead of calling
+    // `matches_element_text` on `<main>` and then again on every child subtree.
+    if !exact && !legacy && prepared.can_stream_ascii() && !prepared.normalized.is_empty() {
+        let mut start = root;
+        while let Some(only) = transparent_single_child(dom, start) {
+            start = only;
+        }
+        if matches!(local(dom, start), Some("script" | "noscript" | "style" | "head")) || skipped_for_text(dom, start) {
+            return;
+        }
+        // Frame on the explicit DFS stack: `(element, next_child_to_visit, descendant_matched)`.
+        let mut anc: Vec<(NodeId, Option<NodeId>, bool)> = Vec::with_capacity(32);
+        let mut st = StreamTextState::new(&prepared);
+        // Depth in `anc` (1-based) where the current partial KMP match began (0 when `st.matched == 0`).
+        let mut match_start_depth: usize = 0;
+
+        // Check `start` itself if it is a leaf button `<input>`.
+        if local(dom, start) == Some("input")
+            && matches!(
+                dom.input_type(start),
+                Ok(pyro_dom::forms::InputType::Submit
+                    | pyro_dom::forms::InputType::Button
+                    | pyro_dom::forms::InputType::Reset)
+            )
+        {
+            let v = dom.value(start).unwrap_or_default();
+            if prepared.matches_str(&v) {
+                out.push(start);
+            }
+            return;
+        }
+        let has_shadows = dom.shadow_root_count() != 0;
+        if has_shadows && open_shadow_root(dom, start).is_some() {
+            if prepared.matches_element_text(dom, start) {
+                by_text_topdown_exact(dom, start, &prepared, limit, out);
+            }
+            return;
+        }
+        anc.push((start, dom.first_child(start).ok().flatten(), false));
+
+        while let Some((el, next_child, _)) = anc.last_mut() {
+            let cur_el = *el;
+            let Some(child) = *next_child else {
+                anc.pop();
+                if match_start_depth > anc.len() {
+                    match_start_depth = anc.len();
+                }
+                continue;
+            };
+            *next_child = dom.next_sibling(child).ok().flatten();
+
+            let matched = match dom.node(child).map(|n| &n.kind) {
+                Ok(NodeKind::Text(t) | NodeKind::CData(t)) => {
+                    let was_zero = st.matched == 0;
+                    let hit = st.feed(t);
+                    if !hit && was_zero && st.matched > 0 {
+                        match_start_depth = anc.len();
+                    } else if !hit && st.matched == 0 {
+                        match_start_depth = 0;
+                    }
+                    hit
+                }
+                Ok(NodeKind::Element(e)) => {
+                    let tag = &*e.name.local;
+                    if matches!(tag, "script" | "noscript" | "style" | "head") {
+                        continue;
+                    }
+                    if has_shadows && open_shadow_root(dom, child).is_some() {
+                        // Fall back to exact top-down on shadow hosts.
+                        if prepared.matches_element_text(dom, child) {
+                            by_text_topdown_exact(dom, child, &prepared, limit, out);
+                            for frame in anc.iter_mut() {
+                                frame.2 = true;
+                            }
+                            if limit.is_some_and(|lim| out.len() >= lim) {
+                                return;
+                            }
+                            st.reset();
+                            match_start_depth = 0;
+                        }
+                        continue;
+                    }
+                    if tag == "input"
+                        && matches!(
+                            dom.input_type(child),
+                            Ok(pyro_dom::forms::InputType::Submit
+                                | pyro_dom::forms::InputType::Button
+                                | pyro_dom::forms::InputType::Reset)
+                        )
+                    {
+                        let v = dom.value(child).unwrap_or_default();
+                        let was_zero = st.matched == 0;
+                        let hit = st.feed(&v);
+                        if hit {
+                            if was_zero {
+                                out.push(child);
+                                for frame in anc.iter_mut() {
+                                    frame.2 = true;
+                                }
+                                if limit.is_some_and(|lim| out.len() >= lim) {
+                                    return;
+                                }
+                                st.reset();
+                                match_start_depth = 0;
+                                continue;
+                            }
+                            true
+                        } else {
+                            if was_zero && st.matched > 0 {
+                                match_start_depth = anc.len();
+                            } else if st.matched == 0 {
+                                match_start_depth = 0;
+                            }
+                            false
+                        }
+                    } else {
+                        anc.push((child, dom.first_child(child).ok().flatten(), false));
+                        continue;
+                    }
+                }
+                _ => continue,
+            };
+
+            if matched {
+                let depth = anc.len();
+                let target_depth = if match_start_depth == 0 || match_start_depth >= depth {
+                    depth
+                } else {
+                    match_start_depth
+                };
+                if target_depth == depth {
+                    // Match started and ended inside `cur_el`.
+                    if !has_element_child_or_shadow(dom, cur_el) {
+                        out.push(cur_el);
+                    } else {
+                        by_text_topdown_exact(dom, cur_el, &prepared, limit, out);
+                    }
+                    for frame in anc.iter_mut() {
+                        frame.2 = true;
+                    }
+                    if limit.is_some_and(|lim| out.len() >= lim) {
+                        return;
+                    }
+                    // Skip remaining children of `cur_el` and unwind it.
+                    anc.pop();
+                    st.reset();
+                    match_start_depth = 0;
+                } else {
+                    // Cross-element match spanning up to `anc[target_depth - 1]`.
+                    let (lca, _, already_emitted) = anc[target_depth - 1];
+                    if !already_emitted {
+                        by_text_topdown_exact(dom, lca, &prepared, limit, out);
+                        for frame in anc[..target_depth].iter_mut() {
+                            frame.2 = true;
+                        }
+                        if limit.is_some_and(|lim| out.len() >= lim) {
+                            return;
+                        }
+                        // Unwind out of `lca` so we don't revisit its subtree.
+                        anc.truncate(target_depth - 1);
+                    } else if prepared.matches_element_text(dom, cur_el) {
+                        by_text_topdown_exact(dom, cur_el, &prepared, limit, out);
+                        for frame in anc.iter_mut() {
+                            frame.2 = true;
+                        }
+                        if limit.is_some_and(|lim| out.len() >= lim) {
+                            return;
+                        }
+                        anc.pop();
+                    }
+                    st.reset();
+                    match_start_depth = 0;
+                }
+            }
+        }
+        return;
+    }
+
     let m = TextMatcher::new(want, exact, legacy);
-    let mut cache = TextCache::default();
-    let mut last_miss: Option<NodeId> = None;
-    for el in std::iter::once(root).chain(elements(dom, root).filter(|n| *n != root)) {
-        if m.lax() && last_miss.is_some_and(|miss| contains(dom, miss, el)) {
+    let mut cache = TextCache::new(m.strict && legacy);
+    let lax = m.lax();
+    let mut stack = Vec::with_capacity(64);
+    stack.push(root);
+    while let Some(el) = stack.pop() {
+        if matches!(local(dom, el), Some("script" | "noscript" | "style" | "head")) {
             continue;
         }
-        match element_matches_text(dom, &mut cache, el, &m) {
-            TextHit::None => last_miss = Some(el),
-            TextHit::OnlySelf => out.push(el),
-            TextHit::SelfAndChildren if m.strict && legacy => out.push(el),
-            TextHit::SelfAndChildren => {}
+        let hit = element_matches_text(dom, &mut cache, el, &m);
+        match hit {
+            TextHit::None => {
+                if lax {
+                    continue;
+                }
+            }
+            TextHit::OnlySelf => {
+                out.push(el);
+                if limit.is_some_and(|lim| out.len() >= lim) {
+                    return;
+                }
+                if lax {
+                    continue;
+                }
+            }
+            TextHit::SelfAndChildren => {
+                if m.strict && legacy {
+                    out.push(el);
+                    if limit.is_some_and(|lim| out.len() >= lim) {
+                        return;
+                    }
+                }
+            }
+        }
+        push_element_children_rev(dom, el, &mut stack);
+    }
+}
+
+/// Memoized check for whether `el` or any ARIA ancestor is hidden from the
+/// accessibility tree (`style`/`script`/`noscript`/`template`, `display:none`,
+/// `aria-hidden="true"`, or non-slotted light DOM).
+fn aria_tree_hidden_memo(
+    dom: &Dom,
+    style: &pyro_dom::style::StyleEngine,
+    el: NodeId,
+    cache: &mut FxHashMap<NodeId, bool>,
+) -> bool {
+    if let Some(&h) = cache.get(&el) {
+        return h;
+    }
+    let mut chain = Vec::with_capacity(8);
+    let mut hidden = false;
+    for a in aria_ancestors(dom, el) {
+        if let Some(&cached) = cache.get(&a) {
+            hidden = cached;
+            break;
+        }
+        let self_hidden = matches!(local(dom, a), Some("style" | "script" | "noscript" | "template"))
+            || style.has_display_none(dom, a)
+            || aria_true(dom, a, "aria-hidden")
+            || non_slotted(dom, a);
+        chain.push(a);
+        if self_hidden {
+            hidden = true;
+            break;
         }
     }
+    for a in chain {
+        cache.insert(a, hidden);
+    }
+    hidden
+}
+
+/// Zero-allocation leaf text check for simple name-from-content elements (e.g.
+/// `<button>btn 1999</button>`, `<a>Home</a>`, `<td>42</td>`, `<h1>Title</h1>`).
+/// Returns `Some(matched)` when the element's accessible name is provably its
+/// single text child, or `None` to fall back to full `Names::name_for`.
+#[inline]
+fn try_match_leaf_accessible_name(
+    dom: &Dom,
+    style: &pyro_dom::style::StyleEngine,
+    pseudo_content: &PseudoContent,
+    el: NodeId,
+    role_s: &str,
+    want: &PreparedPattern<'_>,
+) -> Option<bool> {
+    if !allows_name_from_content(role_s, false) {
+        return None;
+    }
+    let tag = local(dom, el)?;
+    if matches!(tag, "input" | "textarea" | "select" | "output" | "fieldset" | "table" | "figure" | "img" | "area" | "svg") {
+        return None;
+    }
+    if tag == "button"
+        && (attr(dom, el, "id").is_some()
+            || self_and_ancestors(dom, el).skip(1).any(|a| local(dom, a) == Some("label")))
+    {
+        return None;
+    }
+    if aria_attr(dom, el, "aria-labelledby").is_some()
+        || aria_attr(dom, el, "aria-label").is_some()
+        || dom.shadow_root(el).ok().flatten().is_some()
+        || *pseudo_content.get_or_init(|| style.may_have_generated_before_after(dom))
+    {
+        return None;
+    }
+    let mut children = dom.children(el).into_iter().flatten();
+    if let (Some(c), None) = (children.next(), children.next()) {
+        if let Ok(NodeKind::Text(t)) = dom.node(c).map(|n| &n.kind) {
+            if !t.trim().is_empty() {
+                return Some(want.matches_str(t));
+            }
+        }
+    }
+    None
+}
+
+/// Sorts `nodes` into DFS document order using `EulerWalk` in O(k log k) when
+/// all nodes belong to `base`'s tree scope, falling back to `compare_document_position`
+/// for cross-shadow-root results.
+fn sort_nodes_document_order(dom: &Dom, doc: NodeId, base: NodeId, nodes: &mut [NodeId]) {
+    if nodes.len() <= 1 {
+        return;
+    }
+    let scope_root = dom.root_node(base, false).unwrap_or(doc);
+    if let Ok(walk) = dom.euler_walk(scope_root) {
+        if nodes.iter().all(|&n| walk.walk_order(n).is_some()) {
+            nodes.sort_unstable_by_key(|&n| walk.walk_order(n).unwrap_or(u32::MAX));
+            return;
+        }
+    }
+    nodes.sort_unstable_by(|&a, &b| {
+        if a == b {
+            std::cmp::Ordering::Equal
+        } else {
+            let pos = dom.compare_document_position(a, b).unwrap_or(0);
+            if pos & 4 != 0 {
+                std::cmp::Ordering::Less
+            } else if pos & 2 != 0 {
+                std::cmp::Ordering::Greater
+            } else {
+                std::cmp::Ordering::Equal
+            }
+        }
+    });
 }
 
 /// Drops nulls and `false` from a serialized locator, for messages.
@@ -3373,10 +4441,12 @@ impl Locator {
             self.label.is_some(),
             self.placeholder.is_some(),
             self.aria_ref.is_some(),
+            self.object_id.is_some(),
+            self.backend_node_id.is_some(),
         ];
         if kinds.iter().filter(|k| **k).count() != 1 {
             return Err(CdpError::invalid_params(
-                "locator needs exactly one of css, xpath, testId, text, role, label, placeholder, ariaRef, of",
+                "locator needs exactly one of css, xpath, testId, text, role, label, placeholder, ariaRef, objectId, backendNodeId, of",
             ));
         }
         if self.has_role_states() && self.role.is_none() {
@@ -3395,156 +4465,532 @@ impl Locator {
         Ok(())
     }
 
-    fn resolve(&self, page: &PageDom, selectors: &RefCell<SelectorCache>) -> CdpResult<Vec<NodeId>> {
-        self.resolve_at(page, selectors, page.document())
+    /// Plain CSS selector with no chaining, combinators, filters, or `nth`.
+    #[inline]
+    fn plain_css(&self) -> Option<&str> {
+        if self.within.is_none()
+            && self.of.is_none()
+            && self.or.is_empty()
+            && self.and.is_empty()
+            && self.filter.is_none()
+            && self.nth.is_none()
+        {
+            self.css.as_deref()
+        } else {
+            None
+        }
     }
 
-    /// Matches inside `base` (the document, or the element a `has` filter tests).
-    fn resolve_at(&self, page: &PageDom, selectors: &RefCell<SelectorCache>, base: NodeId) -> CdpResult<Vec<NodeId>> {
-        let roots = match &self.within {
-            Some(outer) => outer.resolve_at(page, selectors, base)?,
-            None => vec![base],
-        };
-        let mut found = Vec::new();
-        if let Some(of) = &self.of {
-            let mut seen = HashSet::new();
-            for root in roots {
-                found.extend(of.resolve_at(page, selectors, root)?.into_iter().filter(|n| seen.insert(*n)));
+    /// Whether this locator's inner anchor is selective enough to evaluate
+    /// bottom-up against `base` and verify `within` ancestry via `EulerWalk`
+    /// (or ancestor `dom.matches`) instead of scanning every `within` root.
+    fn prefer_bottom_up_within(&self, dom: &Dom, base: NodeId) -> bool {
+        if self.of.is_some() {
+            return false;
+        }
+        if self.test_id.as_ref().is_some_and(|p| p.regex.is_none()) {
+            return true;
+        }
+        if let Some(role) = &self.role {
+            if let Some(role_id) = RoleId::parse(&role.to_ascii_lowercase()) {
+                if self.name.is_some() {
+                    return true;
+                }
+                if dom.semantic_role_count(base, role_id).is_ok_and(|c| c <= 16) {
+                    return true;
+                }
             }
-        } else if let [root] = roots[..] {
-            found = self.matches_in(page, selectors, root)?;
-        } else {
-            let mut seen = HashSet::new();
-            for root in roots {
-                found.extend(self.matches_in(page, selectors, root)?.into_iter().filter(|n| seen.insert(*n)));
+        }
+        false
+    }
+
+    fn resolve(&self, page: &PageDom, selectors: &RefCell<SelectorCache>) -> CdpResult<Vec<NodeId>> {
+        self.resolve_at_limited(page, selectors, page.document(), None)
+    }
+
+    /// Strict-mode resolution with `limit = Some(2)` pushdown: short-circuits
+    /// once 2 matches are seen, and only re-resolves without limit on the rare
+    /// strict-mode violation error path to preserve exact match counts.
+    fn resolve_single(&self, page: &PageDom, selectors: &RefCell<SelectorCache>) -> CdpResult<Option<NodeId>> {
+        let found = self.resolve_at_limited(page, selectors, page.document(), Some(2))?;
+        if found.len() <= 1 {
+            return Ok(found.into_iter().next());
+        }
+        let all = self.resolve_at_limited(page, selectors, page.document(), None)?;
+        single(&all, &page.dom.borrow(), self)
+    }
+
+    /// Matches inside `base` (the document, or the element a `has` filter tests),
+    /// stopping early once `limit` matches are collected when semantics allow.
+    fn resolve_at_limited(
+        &self,
+        page: &PageDom,
+        selectors: &RefCell<SelectorCache>,
+        base: NodeId,
+        limit: Option<usize>,
+    ) -> CdpResult<Vec<NodeId>> {
+        let effective_limit = match self.nth {
+            Some(n) if n >= 0 => {
+                let nth_lim = (n as usize).saturating_add(1);
+                Some(limit.map_or(nth_lim, |l| l.min(nth_lim)))
+            }
+            Some(_) => None,
+            None => limit,
+        };
+        let can_push_limit = self.or.is_empty() && self.and.is_empty() && self.filter.is_none();
+        let inner_limit = if can_push_limit { effective_limit } else { None };
+
+        let mut found = Vec::new();
+        let mut handled_within = false;
+        if let Some(outer) = &self.within {
+            let invert = {
+                let dom = page.dom.borrow();
+                self.prefer_bottom_up_within(&dom, base)
+            };
+            if invert {
+                handled_within = true;
+                let cands = self.matches_in_limited(page, selectors, base, None)?;
+                if !cands.is_empty() {
+                    if let Some(outer_css) = outer.plain_css() {
+                        let sel = selectors
+                            .borrow_mut()
+                            .get(outer_css)
+                            .map_err(|_| CdpError::invalid_params("invalid css selector"))?;
+                        let dom = page.dom.borrow();
+                        for cand in cands {
+                            let mut cur = dom.parent_element(cand).ok().flatten();
+                            let mut ok = false;
+                            while let Some(anc) = cur {
+                                if anc == base {
+                                    break;
+                                }
+                                if dom.element_matches(anc, &sel).unwrap_or(false) {
+                                    ok = true;
+                                    break;
+                                }
+                                cur = dom.parent_element(anc).ok().flatten();
+                            }
+                            if ok {
+                                found.push(cand);
+                                if inner_limit.is_some_and(|lim| found.len() >= lim) {
+                                    break;
+                                }
+                            }
+                        }
+                    } else {
+                        let roots = outer.resolve_at_limited(page, selectors, base, None)?;
+                        if !roots.is_empty() {
+                            let dom = page.dom.borrow();
+                            let scope_root = dom.root_node(base, false).unwrap_or_else(|_| page.document());
+                            let walk = dom.euler_walk(scope_root).ok();
+                            for cand in cands {
+                                let ok = if let Some(ref w) = walk {
+                                    roots.iter().any(|&r| w.is_ancestor(r, cand))
+                                } else {
+                                    roots.iter().any(|&r| r != cand && contains(&dom, r, cand))
+                                };
+                                if ok {
+                                    found.push(cand);
+                                    if inner_limit.is_some_and(|lim| found.len() >= lim) {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !handled_within {
+            let roots = match &self.within {
+                Some(outer) => outer.resolve_at_limited(page, selectors, base, None)?,
+                None => vec![base],
+            };
+            if let Some(of) = &self.of {
+                let mut seen = FxHashSet::default();
+                for root in roots {
+                    let rem = inner_limit.map(|lim| lim.saturating_sub(found.len()));
+                    if rem == Some(0) {
+                        break;
+                    }
+                    found.extend(
+                        of.resolve_at_limited(page, selectors, root, rem)?
+                            .into_iter()
+                            .filter(|n| seen.insert(*n)),
+                    );
+                    if inner_limit.is_some_and(|lim| found.len() >= lim) {
+                        found.truncate(inner_limit.unwrap());
+                        break;
+                    }
+                }
+            } else if let [root] = roots[..] {
+                found = self.matches_in_limited(page, selectors, root, inner_limit)?;
+            } else {
+                let mut seen = FxHashSet::default();
+                for root in roots {
+                    let rem = inner_limit.map(|lim| lim.saturating_sub(found.len()));
+                    if rem == Some(0) {
+                        break;
+                    }
+                    found.extend(
+                        self.matches_in_limited(page, selectors, root, rem)?
+                            .into_iter()
+                            .filter(|n| seen.insert(*n)),
+                    );
+                    if inner_limit.is_some_and(|lim| found.len() >= lim) {
+                        found.truncate(inner_limit.unwrap());
+                        break;
+                    }
+                }
             }
         }
         if !self.or.is_empty() {
-            let mut all: HashSet<NodeId> = found.iter().copied().collect();
+            let mut all: FxHashSet<NodeId> = found.iter().copied().collect();
             for other in &self.or {
-                all.extend(other.resolve_at(page, selectors, base)?);
+                all.extend(other.resolve_at_limited(page, selectors, base, None)?);
             }
             let dom = page.dom.borrow();
-            found = dom.descendants(base).into_iter().flatten().filter(|n| all.contains(n)).collect();
+            found = all.into_iter().collect();
+            sort_nodes_document_order(&dom, page.document(), base, &mut found);
         }
         for other in &self.and {
-            let keep: HashSet<NodeId> = other.resolve_at(page, selectors, base)?.into_iter().collect();
+            let keep: FxHashSet<NodeId> = other.resolve_at_limited(page, selectors, base, None)?.into_iter().collect();
             found.retain(|n| keep.contains(n));
         }
         if let Some(f) = &self.filter {
-            let mut kept = Vec::with_capacity(found.len());
-            for n in found {
-                if f.keeps(page, selectors, n)? {
-                    kept.push(n);
+            // Invert `filter({ has })` when `has` has a selective semantic anchor
+            // (`test_id` or `role`) and no `has_text` pre-filter will already prune
+            // `found`: resolve `has` once at `base` via `SemanticIndex`, then test
+            // ancestry in O(log k) using `EulerWalk` intervals.
+            let inverted_has = if f.has_text.is_none() && f.has_not_text.is_none() && found.len() >= 16 {
+                f.has.as_deref().filter(|h| {
+                    h.within.is_none()
+                        && h.or.is_empty()
+                        && h.and.is_empty()
+                        && h.nth.is_none()
+                        && (h.test_id.is_some() || h.role.is_some())
+                })
+            } else {
+                None
+            };
+            if let Some(has_loc) = inverted_has {
+                let has_matches = has_loc.resolve_at_limited(page, selectors, base, None)?;
+                if has_matches.is_empty() {
+                    found.clear();
+                } else {
+                    let desc_enters: Option<Vec<(u32, u32)>> = {
+                        let dom = page.dom.borrow();
+                        let res = dom.euler_walk(base).ok().map(|euler| {
+                            let mut v: Vec<(u32, u32)> = has_matches
+                                .iter()
+                                .filter_map(|&m| euler.entry(m).map(|e| (e.enter, e.exit)))
+                                .collect();
+                            v.sort_unstable_by_key(|&(enter, _)| enter);
+                            v
+                        });
+                        res
+                    };
+                    if let Some(desc_enters) = desc_enters {
+                        let prepared = PreparedFilter::new(f);
+                        let mut kept = Vec::with_capacity(found.len().min(effective_limit.unwrap_or(found.len())));
+                        for n in found {
+                            let has_desc = {
+                                let dom = page.dom.borrow();
+                                let ok = dom.euler_walk(base).ok().and_then(|eu| eu.entry(n)).is_some_and(|e| {
+                                    let idx = desc_enters.partition_point(|&(enter, _)| enter <= e.enter);
+                                    desc_enters.get(idx).is_some_and(|&(_, exit)| exit <= e.exit)
+                                });
+                                ok
+                            };
+                            if has_desc && prepared.keeps_without_has(page, selectors, n)? {
+                                kept.push(n);
+                                if effective_limit.is_some_and(|lim| kept.len() >= lim) {
+                                    break;
+                                }
+                            }
+                        }
+                        found = kept;
+                    } else {
+                        let prepared = PreparedFilter::new(f);
+                        let mut kept = Vec::with_capacity(found.len().min(effective_limit.unwrap_or(found.len())));
+                        for n in found {
+                            if prepared.keeps(page, selectors, n)? {
+                                kept.push(n);
+                                if effective_limit.is_some_and(|lim| kept.len() >= lim) {
+                                    break;
+                                }
+                            }
+                        }
+                        found = kept;
+                    }
                 }
+            } else {
+                let prepared = PreparedFilter::new(f);
+                let mut kept = Vec::with_capacity(found.len().min(effective_limit.unwrap_or(found.len())));
+                for n in found {
+                    if prepared.keeps(page, selectors, n)? {
+                        kept.push(n);
+                        if effective_limit.is_some_and(|lim| kept.len() >= lim) {
+                            break;
+                        }
+                    }
+                }
+                found = kept;
             }
-            found = kept;
         }
         if let Some(nth) = self.nth {
             let len = found.len() as i64;
             let i = if nth < 0 { len + nth } else { nth };
             return Ok(if (0..len).contains(&i) { vec![found[i as usize]] } else { Vec::new() });
         }
+        if let Some(lim) = effective_limit {
+            if found.len() > lim {
+                found.truncate(lim);
+            }
+        }
         Ok(found)
     }
 
-    /// Matches strictly inside `root` (the document, or a `within` match).
-    fn matches_in(&self, page: &PageDom, selectors: &RefCell<SelectorCache>, root: NodeId) -> CdpResult<Vec<NodeId>> {
+    /// Matches strictly inside `root` (the document, or a `within` match),
+    /// stopping early once `limit` matches are collected.
+    fn matches_in_limited(
+        &self,
+        page: &PageDom,
+        selectors: &RefCell<SelectorCache>,
+        root: NodeId,
+        limit: Option<usize>,
+    ) -> CdpResult<Vec<NodeId>> {
+        if limit == Some(0) {
+            return Ok(Vec::new());
+        }
         let dom = page.dom.borrow();
         let doc = page.document();
         let inside = |n: &NodeId| *n != root;
         let mut found = Vec::new();
         if let Some(css) = &self.css {
             let sel = selectors.borrow_mut().get(css).map_err(|_| CdpError::invalid_params("invalid css selector"))?;
-            found = dom.query_all(root, &sel).map_err(|e| CdpError::server(format!("{e:?}")))?;
+            if limit == Some(1) {
+                if let Some(first) = dom.query_first(root, &sel).map_err(|e| CdpError::server(format!("{e:?}")))? {
+                    found.push(first);
+                }
+            } else {
+                found = dom.query_all(root, &sel).map_err(|e| CdpError::server(format!("{e:?}")))?;
+                if let Some(lim) = limit {
+                    if found.len() > lim {
+                        found.truncate(lim);
+                    }
+                }
+            }
         } else if let Some(xpath) = &self.xpath {
             let value = pyro_dom::xpath::evaluate(&dom, xpath, pyro_dom::xpath::XPathNode::Node(root))
                 .map_err(|e| CdpError::invalid_params(format!("invalid xpath: {e:?}")))?;
             let pyro_dom::xpath::XPathValue::NodeSet(nodes) = value else {
                 return Err(CdpError::invalid_params("xpath must select nodes"));
             };
-            found = nodes
-                .into_iter()
-                .filter_map(|n| match n {
-                    pyro_dom::xpath::XPathNode::Node(id) if dom.element(id).is_ok() => Some(id),
-                    _ => None,
-                })
-                .collect();
+            for n in nodes {
+                if let pyro_dom::xpath::XPathNode::Node(id) = n {
+                    if dom.element(id).is_ok() {
+                        found.push(id);
+                        if limit.is_some_and(|lim| found.len() >= lim) {
+                            break;
+                        }
+                    }
+                }
+            }
         } else if let Some(id) = &self.test_id {
             let name = self.test_id_attribute.as_deref().unwrap_or("data-testid");
-            found = elements(&dom, root)
-                .filter(inside)
-                .filter(|n| attr(&dom, *n, name).is_some_and(|v| id.matches_exact_raw(v)))
-                .collect();
+            if id.regex.is_none() {
+                found = dom.nodes_with_testid_attr(root, name, &id.text).unwrap_or_default();
+                if let Some(lim) = limit {
+                    if found.len() > lim {
+                        found.truncate(lim);
+                    }
+                }
+            } else {
+                for n in dom.all_testid_nodes(root, name).unwrap_or_default() {
+                    if attr(&dom, n, name).is_some_and(|v| id.matches_exact_raw(v)) {
+                        found.push(n);
+                        if limit.is_some_and(|lim| found.len() >= lim) {
+                            break;
+                        }
+                    }
+                }
+            }
         } else if let Some(text) = &self.text {
             // As Playwright's text engine, the scope element itself is a
             // candidate: `css('td').text('Domestic', exact)` matches the cell.
             if root == doc {
                 if let Ok(Some(html)) = dom.document_element(doc) {
-                    by_text(&dom, html, text, self.exact, self.legacy_text, &mut found);
+                    by_text_limited(&dom, html, text, self.exact, self.legacy_text, limit, &mut found);
                 }
             } else if dom.element(root).is_ok() {
-                by_text(&dom, root, text, self.exact, self.legacy_text, &mut found);
+                by_text_limited(&dom, root, text, self.exact, self.legacy_text, limit, &mut found);
             }
         } else if let Some(role) = &self.role {
             let role = role.to_ascii_lowercase();
+            let Some(role_id) = RoleId::parse(&role) else {
+                return Ok(found);
+            };
+            let candidates = dom.nodes_with_role(root, role_id).unwrap_or_default();
+            if candidates.is_empty() {
+                return Ok(found);
+            }
             let layout = page.layout();
+            let style = layout.style();
             let pseudo_content = PseudoContent::new();
-            found = elements(&dom, root)
-                .filter(inside)
-                .filter(|n| role_of(&dom, *n).as_deref() == Some(role.as_str()))
-                .filter(|n| self.include_hidden || !hidden_for_aria(&dom, &layout, *n, true))
-                .filter(|n| self.role_states_hold(&dom, *n))
-                .filter(|n| match &self.name {
-                    Some(want) => {
-                        want.matches(&accessible_name_in(&dom, &layout, doc, *n, &pseudo_content), self.exact)
+            let names = Names {
+                dom: &dom,
+                layout: &layout,
+                doc,
+                visited: RefCell::new(FxHashSet::default()),
+                pseudo_content: &pseudo_content,
+                chrome: false,
+            };
+            let prepared_name = self.name.as_ref().map(|w| PreparedPattern::new(w, self.exact));
+            let mut hidden_memo: FxHashMap<NodeId, bool> = FxHashMap::default();
+            for el in candidates {
+                if role_of_str(&dom, el) != Some(role.as_str()) {
+                    continue;
+                }
+                if !self.role_states_hold(&dom, el) {
+                    continue;
+                }
+                // Check leaf accessible name BEFORE expensive hidden/visibility checks:
+                // rejects 99.9% of non-matching elements (e.g. 2,000-row tables) in ~5 ns each.
+                let mut name_checked = false;
+                if let Some(ref want) = prepared_name {
+                    if let Some(matched) =
+                        try_match_leaf_accessible_name(&dom, style, &pseudo_content, el, role.as_str(), want)
+                    {
+                        if !matched {
+                            continue;
+                        }
+                        name_checked = true;
                     }
-                    None => true,
-                })
-                .collect();
+                }
+                if !self.include_hidden {
+                    if aria_tree_hidden_memo(&dom, style, el, &mut hidden_memo) {
+                        continue;
+                    }
+                    let is_select_option = local(&dom, el) == Some("option")
+                        && self_and_ancestors(&dom, el).skip(1).any(|a| local(&dom, a) == Some("select"));
+                    if !is_select_option
+                        && ((local(&dom, el) == Some("optgroup") && closed_select(&dom, el))
+                            || !layout.is_visible(&dom, el)
+                            || style.has_visibility_hidden_inherited(&dom, el))
+                    {
+                        continue;
+                    }
+                }
+                if !name_checked {
+                    if let Some(ref want) = prepared_name {
+                        let got = names.name_for(el, Some(role.as_str()), !self.include_hidden);
+                        if !want.matches_str(&got) {
+                            continue;
+                        }
+                    }
+                }
+                found.push(el);
+                if limit.is_some_and(|lim| found.len() >= lim) {
+                    break;
+                }
+            }
         } else if let Some(want) = &self.label {
+            let prepared = PreparedPattern::new(want, self.exact);
             for n in elements(&dom, root).filter(inside) {
                 let control = matches!(local(&dom, n), Some("input" | "textarea" | "select" | "button"));
-                let labelled = attr(&dom, n, "aria-label").is_some_and(|l| want.matches(l, self.exact))
-                    || (control && label_text(&dom, doc, n).is_some_and(|l| want.matches(&l, self.exact)));
+                let labelled = attr(&dom, n, "aria-label").is_some_and(|l| prepared.matches_str(l))
+                    || (control && label_text(&dom, doc, n).is_some_and(|l| prepared.matches_str(&l)));
                 if labelled {
                     found.push(n);
+                    if limit.is_some_and(|lim| found.len() >= lim) {
+                        break;
+                    }
                 }
             }
         } else if let Some(want) = &self.placeholder {
-            found = elements(&dom, root)
-                .filter(inside)
-                .filter(|n| matches!(local(&dom, *n), Some("input" | "textarea")))
-                .filter(|n| attr(&dom, *n, "placeholder").is_some_and(|p| want.matches(p, self.exact)))
-                .collect();
+            let prepared = PreparedPattern::new(want, self.exact);
+            for n in elements(&dom, root).filter(inside) {
+                if matches!(local(&dom, n), Some("input" | "textarea"))
+                    && attr(&dom, n, "placeholder").is_some_and(|p| prepared.matches_str(p))
+                {
+                    found.push(n);
+                    if limit.is_some_and(|lim| found.len() >= lim) {
+                        break;
+                    }
+                }
+            }
         } else if let Some(r) = &self.aria_ref {
             // As Playwright's `aria-ref` engine: the scope is not searched,
             // the ref names the element.
             drop(dom);
             found = super::aria_snapshot::ref_node(page, r).into_iter().collect();
+        } else if self.object_id.is_some() || self.backend_node_id.is_some() {
+            if let Some((weak_doc, id)) = &self.resolved_node {
+                if weak_doc.upgrade().is_some_and(|d| std::ptr::eq(&*d as *const PageDom, page as *const PageDom))
+                    && dom.element(*id).is_ok()
+                    && dom.is_connected(*id).unwrap_or(false)
+                {
+                    found.push(*id);
+                }
+            }
         }
         Ok(found)
     }
+
+    /// Short-circuiting existence check for `Filter::has` / `Filter::has_not`:
+    /// stops on the first matching element instead of collecting all matches.
+    fn exists_at(&self, page: &PageDom, selectors: &RefCell<SelectorCache>, base: NodeId) -> CdpResult<bool> {
+        Ok(!self.resolve_at_limited(page, selectors, base, Some(1))?.is_empty())
+    }
 }
 
-impl Filter {
+struct PreparedFilter<'a> {
+    filter: &'a Filter,
+    has_text: Option<PreparedPattern<'a>>,
+    has_not_text: Option<PreparedPattern<'a>>,
+}
+
+impl<'a> PreparedFilter<'a> {
+    fn new(filter: &'a Filter) -> Self {
+        Self {
+            filter,
+            has_text: filter.has_text.as_ref().map(|p| PreparedPattern::new(p, false)),
+            has_not_text: filter.has_not_text.as_ref().map(|p| PreparedPattern::new(p, false)),
+        }
+    }
+
+    fn keeps_without_has(&self, page: &PageDom, selectors: &RefCell<SelectorCache>, n: NodeId) -> CdpResult<bool> {
+        if let Some(want) = self.filter.visible {
+            if is_visible(page, n) != want {
+                return Ok(false);
+            }
+        }
+        if let Some(inner) = &self.filter.has_not {
+            if inner.exists_at(page, selectors, n)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
     fn keeps(&self, page: &PageDom, selectors: &RefCell<SelectorCache>, n: NodeId) -> CdpResult<bool> {
-        if let Some(want) = self.visible {
+        if let Some(want) = self.filter.visible {
             if is_visible(page, n) != want {
                 return Ok(false);
             }
         }
         if self.has_text.is_some() || self.has_not_text.is_some() {
-            let text = text_of(&page.dom.borrow(), n);
-            if self.has_text.as_ref().is_some_and(|t| !t.matches(&text, false))
-                || self.has_not_text.as_ref().is_some_and(|t| t.matches(&text, false))
+            let dom = page.dom.borrow();
+            if self.has_text.as_ref().is_some_and(|p| !p.matches_text_content(&dom, n))
+                || self.has_not_text.as_ref().is_some_and(|p| p.matches_text_content(&dom, n))
             {
                 return Ok(false);
             }
         }
-        for (inner, want) in [(&self.has, true), (&self.has_not, false)] {
+        for (inner, want) in [(&self.filter.has, true), (&self.filter.has_not, false)] {
             if let Some(inner) = inner {
-                if inner.resolve_at(page, selectors, n)?.is_empty() == want {
+                if inner.exists_at(page, selectors, n)? != want {
                     return Ok(false);
                 }
             }
@@ -3611,6 +5057,24 @@ fn disabled(dom: &Dom, id: NodeId) -> bool {
     dom.is_disabled(id).unwrap_or(false) || attr(dom, id, "aria-disabled") == Some("true")
 }
 
+fn is_content_editable(dom: &Dom, id: NodeId) -> bool {
+    for a in self_and_ancestors(dom, id) {
+        if let Some(v) = attr(dom, a, "contenteditable") {
+            return !v.eq_ignore_ascii_case("false");
+        }
+    }
+    false
+}
+
+fn is_editable(dom: &Dom, id: NodeId) -> bool {
+    if disabled(dom, id) || attr(dom, id, "readonly").is_some() || attr(dom, id, "aria-readonly") == Some("true") {
+        return false;
+    }
+    matches!(local(dom, id), Some("input" | "textarea" | "select"))
+        || is_content_editable(dom, id)
+        || matches!(attr(dom, id, "role"), Some("textbox" | "searchbox" | "combobox" | "spinbutton"))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Checked {
     Yes,
@@ -3641,9 +5105,9 @@ fn checked_state(dom: &Dom, id: NodeId, allow_mixed: bool) -> Option<Checked> {
     if native {
         return Some(if dom.checked(id).unwrap_or(false) { Checked::Yes } else { Checked::No });
     }
-    let role = role_of(dom, id)?;
+    let role = role_of_str(dom, id)?;
     if !matches!(
-        role.as_str(),
+        role,
         "checkbox" | "menuitemcheckbox" | "option" | "radio" | "switch" | "menuitemradio" | "treeitem"
     ) {
         return None;
@@ -3683,7 +5147,15 @@ fn is_visible(page: &PageDom, id: NodeId) -> bool {
     super::aria_snapshot::box_visible(&page.dom.borrow(), &layout, id)
 }
 
-fn act(page: &Rc<PageDom>, id: NodeId, action: Action, value: &str, opts: PointerOpts) -> Attempt {
+fn act(
+    page: &Rc<PageDom>,
+    id: NodeId,
+    action: Action,
+    value: &str,
+    opts: PointerOpts,
+    page_quiet: bool,
+    quiet_handles: &mut Option<(Weak<PageDom>, u32)>,
+) -> Attempt {
     {
         let dom = page.dom.borrow();
         if dom.root_node(id, true).ok() != Some(page.document()) {
@@ -3691,14 +5163,26 @@ fn act(page: &Rc<PageDom>, id: NodeId, action: Action, value: &str, opts: Pointe
         }
     }
     // Not visible to Playwright: no area, or `visibility: hidden` (a forced
-    // action only needs the box to aim at).
-    if visible_box(page, id).is_none() || (!opts.force && !is_visible(page, id)) {
-        let rect = page.layout().client_rect(&page.dom.borrow(), id);
-        let detail = match rect {
-            Some(r) => format!(" (box {:.1},{:.1} {:.1}x{:.1})", r.x, r.y, r.width, r.height),
-            None => " (not rendered)".into(),
-        };
-        return Attempt::Retry(format!("element is not visible{detail}"));
+    // action only needs the box to aim at). Single layout query fuses
+    // `visible_box` + `is_visible` + error-detail rect.
+    let visible_err = {
+        let dom = page.dom.borrow();
+        let layout = page.layout();
+        let rect = layout.client_rect(&dom, id);
+        let has_area = rect.is_some_and(|r| r.width > 0.0 && r.height > 0.0);
+        let ok = has_area && (opts.force || super::aria_snapshot::box_visible_with_rect(&dom, &layout, id, rect));
+        if ok {
+            None
+        } else {
+            let detail = match rect {
+                Some(r) => format!(" (box {:.1},{:.1} {:.1}x{:.1})", r.x, r.y, r.width, r.height),
+                None => " (not rendered)".into(),
+            };
+            Some(format!("element is not visible{detail}"))
+        }
+    };
+    if let Some(reason) = visible_err {
+        return Attempt::Retry(reason);
     }
     if action.needs_enabled() && !opts.force && disabled(&page.dom.borrow(), id) {
         return Attempt::Retry("element is disabled".into());
@@ -3711,9 +5195,9 @@ fn act(page: &Rc<PageDom>, id: NodeId, action: Action, value: &str, opts: Pointe
             if (checked == Checked::Yes) == (action == Action::Check) {
                 return Attempt::Done(json!({}));
             }
-            click(page, check_pointer_target(page, id, opts), opts)
+            click(page, check_pointer_target(page, id, opts), opts, page_quiet, quiet_handles)
         }
-        Action::Click => click(page, id, opts),
+        Action::Click => click(page, id, opts, page_quiet, quiet_handles),
         Action::Press => {
             // Checked when the step was read (`ActParams::step`).
             let Ok(keys) = super::keyboard::chord(value, opts.modifiers) else {
@@ -3735,9 +5219,9 @@ fn act(page: &Rc<PageDom>, id: NodeId, action: Action, value: &str, opts: Pointe
             input::script_blur(page, id);
             Attempt::Done(json!({}))
         }
-        Action::Hover => pointer(page, id, Pointer::Hover, opts),
-        Action::DblClick => pointer(page, id, Pointer::DblClick, opts),
-        Action::Wheel => pointer(page, id, Pointer::Wheel, opts),
+        Action::Hover => pointer(page, id, Pointer::Hover, opts, page_quiet, quiet_handles),
+        Action::DblClick => pointer(page, id, Pointer::DblClick, opts, page_quiet, quiet_handles),
+        Action::Wheel => pointer(page, id, Pointer::Wheel, opts, page_quiet, quiet_handles),
         Action::Upload | Action::DropFiles | Action::Drag => unreachable!("handled by the host"),
         Action::Type => {
             if input::key_target(page) != Some(id) {
@@ -3833,8 +5317,14 @@ enum Pointer {
 
 /// Scrolls the element into view, checks that its center receives pointer
 /// events, then dispatches move, press and release there.
-fn click(page: &Rc<PageDom>, id: NodeId, opts: PointerOpts) -> Attempt {
-    pointer(page, id, Pointer::Click, opts)
+fn click(
+    page: &Rc<PageDom>,
+    id: NodeId,
+    opts: PointerOpts,
+    page_quiet: bool,
+    quiet_handles: &mut Option<(Weak<PageDom>, u32)>,
+) -> Attempt {
+    pointer(page, id, Pointer::Click, opts, page_quiet, quiet_handles)
 }
 
 /// The `buttons` bit of a button while it is held.
@@ -3938,7 +5428,14 @@ fn pointer_events(what: Pointer, button: MouseButton) -> Vec<(MouseKind, MouseBu
     events
 }
 
-fn pointer(page: &Rc<PageDom>, id: NodeId, what: Pointer, opts: PointerOpts) -> Attempt {
+fn pointer(
+    page: &Rc<PageDom>,
+    id: NodeId,
+    what: Pointer,
+    opts: PointerOpts,
+    page_quiet: bool,
+    quiet_handles: &mut Option<(Weak<PageDom>, u32)>,
+) -> Attempt {
     let (x, y) = match pointer_target(page, id, opts) {
         Ok(p) => p,
         Err(retry) => return retry,
@@ -3965,16 +5462,49 @@ fn pointer(page: &Rc<PageDom>, id: NodeId, what: Pointer, opts: PointerOpts) -> 
         Input::Mouse { kind, button, buttons, count, at }
     });
     let mut sequence = Sequence::new(page, id, opts, m, events);
+    sequence.cached_target = CachedTarget::capture(page, (x, y));
     if matches!(what, Pointer::Click | Pointer::DblClick | Pointer::Hover) {
-        sequence.stability = Some(PointerStability::before_move());
+        let provably_stationary = if opts.force {
+            false
+        } else if page_quiet
+            && page.moving_animation_frame_interval().is_none()
+            && !pyro_webapi::smooth_scroll::running(page)
+            && !page.owed_resize_observer_work()
+        {
+            match window_handles_issued(page) {
+                // Initial handle counters (next_handle=1, next_frame_handle=1):
+                // script has never scheduled a timer or requestAnimationFrame.
+                Some(2) => true,
+                Some(h) => quiet_handles
+                    .as_ref()
+                    .is_some_and(|(w, qh)| *qh == h && w.upgrade().is_some_and(|p| Rc::ptr_eq(&p, page))),
+                None => false,
+            }
+        } else {
+            false
+        };
+        if provably_stationary {
+            if let Some(rect) = visible_box(page, id) {
+                sequence.stability = Some(PointerStability::already_stable(rect));
+            } else {
+                sequence.stability = Some(PointerStability::before_move());
+            }
+        } else {
+            sequence.stability = Some(PointerStability::before_move());
+        }
     }
-    start(sequence)
+    start_with(sequence, page_quiet, quiet_handles)
 }
 
 /// Dispatches a sequence's first event now; the rest follow one per
 /// event-loop turn.
-fn start(mut seq: Sequence) -> Attempt {
-    match seq.advance() {
+fn start(seq: Sequence) -> Attempt {
+    let mut ignored = None;
+    start_with(seq, false, &mut ignored)
+}
+
+fn start_with(mut seq: Sequence, page_quiet: bool, quiet_handles: &mut Option<(Weak<PageDom>, u32)>) -> Attempt {
+    match seq.advance(page_quiet, quiet_handles) {
         Ok(Some(value)) => Attempt::Done(value),
         Ok(None) => Attempt::Continue(Box::new(seq)),
         Err(reason) => Attempt::Retry(reason),
@@ -4138,19 +5668,38 @@ fn expect(
     expected: &Value,
     not: bool,
     property: Option<&str>,
+    ignore_case: bool,
+    use_inner_text: bool,
 ) -> CdpResult<Attempt> {
     let dom = page.dom.borrow();
     let (holds, actual) = match assert {
-        Assert::Css | Assert::Attribute | Assert::Description | Assert::Focused | Assert::Name | Assert::Enabled => {
+        Assert::Css
+        | Assert::Attribute
+        | Assert::Description
+        | Assert::Focused
+        | Assert::Name
+        | Assert::Enabled
+        | Assert::Class
+        | Assert::ContainsClass
+        | Assert::Id
+        | Assert::Role
+        | Assert::Editable
+        | Assert::Empty
+        | Assert::InViewport => {
             let Some(el) = single(found, &dom, locator)? else {
                 return Ok(Attempt::Retry(format!("{} matched no element", locator.describe())));
             };
             match assert {
                 Assert::Css => {
                     let property = property.ok_or_else(|| CdpError::invalid_params("css needs a property"))?;
-                    let want = expected.as_str().ok_or_else(|| CdpError::invalid_params("css needs a string"))?;
                     let have = page.layout().computed_style_value(&dom, el, &css_property(property));
-                    (have == want, json!(have))
+                    let ok = match expected {
+                        Value::String(want) => {
+                            if ignore_case { have.eq_ignore_ascii_case(want) } else { have == *want }
+                        }
+                        _ => check_regex(expected, "css")?.matches_raw(&have),
+                    };
+                    (ok, json!(have))
                 }
                 Assert::Attribute | Assert::Description => {
                     let have = if assert == Assert::Attribute {
@@ -4175,16 +5724,30 @@ fn expect(
                     };
                     let holds = if expected.is_null() {
                         have.is_none()
+                    } else if assert == Assert::Attribute && expected.as_bool() == Some(true) {
+                        have.is_some()
                     } else {
-                        let pattern: Pattern = serde_json::from_value(expected.clone())
-                            .map_err(|e| CdpError::invalid_params(e.to_string()))?;
-                        have.as_deref().is_some_and(|value| {
-                            if assert == Assert::Attribute {
-                                expected.as_str().map_or_else(|| pattern.matches_raw(value), |want| value == want)
-                            } else {
-                                pattern.matches(value, true)
+                        match expected {
+                            Value::String(want) => have.as_deref().is_some_and(|value| {
+                                if assert == Assert::Attribute {
+                                    if ignore_case { value.eq_ignore_ascii_case(want) } else { value == want }
+                                } else {
+                                    let (a, b) = (normalize(value), normalize(want));
+                                    if ignore_case { a.to_lowercase() == b.to_lowercase() } else { a == b }
+                                }
+                            }),
+                            _ => {
+                                let pattern: Pattern = serde_json::from_value(expected.clone())
+                                    .map_err(|e| CdpError::invalid_params(e.to_string()))?;
+                                have.as_deref().is_some_and(|value| {
+                                    if assert == Assert::Attribute {
+                                        pattern.matches_raw(value)
+                                    } else {
+                                        pattern.matches(value, true)
+                                    }
+                                })
                             }
-                        })
+                        }
                     };
                     (holds, json!(have))
                 }
@@ -4196,12 +5759,81 @@ fn expect(
                     let enabled = !disabled(&dom, el);
                     (enabled == expected.as_bool().unwrap_or(true), json!(enabled))
                 }
+                Assert::Editable => {
+                    let editable = is_editable(&dom, el);
+                    (editable == expected.as_bool().unwrap_or(true), json!(editable))
+                }
+                Assert::Empty => {
+                    let empty = match local(&dom, el) {
+                        Some("input" | "textarea") => dom.value(el).unwrap_or_default().is_empty(),
+                        _ => dom.text_content(el).ok().flatten().unwrap_or_default().trim().is_empty(),
+                    };
+                    (empty == expected.as_bool().unwrap_or(true), json!(empty))
+                }
+                Assert::Class => {
+                    let have = attr(&dom, el, "class").unwrap_or("");
+                    let ok = match expected {
+                        Value::String(want) => {
+                            if ignore_case { have.eq_ignore_ascii_case(want) } else { have == want }
+                        }
+                        _ => check_regex(expected, "class")?.matches_raw(have),
+                    };
+                    (ok, json!(have))
+                }
+                Assert::ContainsClass => {
+                    let have = attr(&dom, el, "class").unwrap_or("");
+                    let want = expected.as_str().ok_or_else(|| CdpError::invalid_params("containsClass needs a string"))?;
+                    let tokens: Vec<&str> = have.split_whitespace().collect();
+                    let ok = want.split_whitespace().all(|c| tokens.contains(&c));
+                    (ok, json!(have))
+                }
+                Assert::Id => {
+                    let have = attr(&dom, el, "id").unwrap_or("");
+                    let ok = match expected {
+                        Value::String(want) => {
+                            if ignore_case { have.eq_ignore_ascii_case(want) } else { have == want }
+                        }
+                        _ => check_regex(expected, "id")?.matches_raw(have),
+                    };
+                    (ok, json!(have))
+                }
+                Assert::Role => {
+                    let have = role_of_str(&dom, el).unwrap_or("");
+                    let want = expected.as_str().ok_or_else(|| CdpError::invalid_params("role needs a string"))?;
+                    (have.eq_ignore_ascii_case(want), json!(have))
+                }
+                Assert::InViewport => {
+                    let min_ratio = expected.as_f64().unwrap_or(0.0);
+                    let layout = page.layout();
+                    let ratio = layout.client_rect(&dom, el).map_or(0.0, |r| {
+                        let area = r.width * r.height;
+                        if area <= 0.0 {
+                            return 0.0;
+                        }
+                        let vw = layout.inner_width() as f64;
+                        let vh = layout.inner_height() as f64;
+                        let w = ((r.x + r.width).min(vw) - r.x.max(0.0)).max(0.0);
+                        let h = ((r.y + r.height).min(vh) - r.y.max(0.0)).max(0.0);
+                        (w * h) / area
+                    });
+                    (ratio > 0.0 && ratio > min_ratio - 1e-9, json!(ratio))
+                }
                 _ => {
-                    let want = expected.as_str().ok_or_else(|| CdpError::invalid_params("name needs a string"))?;
                     let have = accessible_name(&dom, &page.layout(), page.document(), el);
-                    (have == normalize(want), json!(have))
+                    let ok = match expected {
+                        Value::String(want) => {
+                            let w = normalize(want);
+                            if ignore_case { have.to_lowercase() == w.to_lowercase() } else { have == w }
+                        }
+                        _ => check_regex(expected, "name")?.matches(&have, false),
+                    };
+                    (ok, json!(have))
                 }
             }
+        }
+        Assert::Attached => {
+            let attached = !found.is_empty();
+            (attached == expected.as_bool().unwrap_or(true), json!(attached))
         }
         Assert::Count => {
             let want = expected.as_u64().ok_or_else(|| CdpError::invalid_params("count needs a number"))?;
@@ -4237,16 +5869,34 @@ fn expect(
                 Assert::Value => {
                     let have = dom.value(el).unwrap_or_default();
                     let ok = match expected {
-                        Value::String(want) => have == *want,
+                        Value::String(want) => {
+                            if ignore_case { have.to_lowercase() == want.to_lowercase() } else { have == *want }
+                        }
                         _ => check_regex(expected, "value")?.matches_raw(&have),
                     };
                     (ok, json!(have))
                 }
                 _ => {
-                    let have = normalize(&text_of(&dom, el));
+                    let raw = if use_inner_text {
+                        dom.inner_text(page.layout().style(), el)
+                            .unwrap_or_else(|_| dom.text_content(el).ok().flatten().unwrap_or_default())
+                    } else {
+                        text_of(&dom, el)
+                    };
+                    let have = normalize(&raw);
                     let ok = match expected {
-                        Value::String(want) if assert == Assert::Text => have == normalize(want),
-                        Value::String(want) => have.contains(&normalize(want)),
+                        Value::String(want) if assert == Assert::Text => {
+                            let w = normalize(want);
+                            if ignore_case { have.to_lowercase() == w.to_lowercase() } else { have == w }
+                        }
+                        Value::String(want) => {
+                            let w = normalize(want);
+                            if ignore_case {
+                                have.to_lowercase().contains(&w.to_lowercase())
+                            } else {
+                                have.contains(&w)
+                            }
+                        }
                         _ => check_regex(expected, "text")?.matches(&have, false),
                     };
                     (ok, json!(have))
@@ -4469,8 +6119,12 @@ struct ExpectParams {
     expected: Value,
     #[serde(default)]
     not: bool,
-    /// `css`: the property name (`background-color`).
+    /// `css` / `attribute`: the property or attribute name (`background-color`).
     property: Option<String>,
+    #[serde(default)]
+    ignore_case: bool,
+    #[serde(default)]
+    use_inner_text: bool,
     timeout: Option<u64>,
 }
 
@@ -4482,8 +6136,11 @@ struct QueryParams {
     /// Key of the value in the run's `reads`.
     #[serde(rename = "as")]
     key: Option<String>,
-    /// `css`: the property name.
+    /// `css` / `attribute`: the property or attribute name.
     property: Option<String>,
+    /// Read from every matching element into an array (no waiting).
+    #[serde(default)]
+    all: bool,
     /// `aria`: `"ai"` for Playwright's AI snapshot (`"default"` otherwise).
     mode: Option<String>,
     /// `aria` in AI mode: each frame's Playwright `seq` by frame id; refs
@@ -4961,9 +6618,17 @@ impl ExpectParams {
             "focused" => Assert::Focused,
             "name" => Assert::Name,
             "enabled" => Assert::Enabled,
+            "class" => Assert::Class,
+            "containsClass" => Assert::ContainsClass,
+            "id" => Assert::Id,
+            "role" => Assert::Role,
+            "attached" => Assert::Attached,
+            "editable" => Assert::Editable,
+            "empty" => Assert::Empty,
+            "inViewport" => Assert::InViewport,
             _ => {
                 return Err(CdpError::invalid_params(
-                    "assert must be visible, hidden, text, containsText, value, count, checked, css, focused, name or enabled",
+                    "assert must be visible, hidden, text, containsText, value, count, checked, css, attribute, description, focused, name, enabled, class, containsClass, id, role, attached, editable, empty or inViewport",
                 ));
             }
         };
@@ -4977,6 +6642,8 @@ impl ExpectParams {
                 expected: self.expected,
                 not: self.not,
                 property: self.property,
+                ignore_case: self.ignore_case,
+                use_inner_text: self.use_inner_text,
             },
             self.timeout,
         ))
@@ -4989,6 +6656,17 @@ impl QueryParams {
         Ok(match self.read.as_str() {
             "count" => Read::Count,
             "text" => Read::Text,
+            "textContent" => Read::TextContent,
+            "innerText" => Read::InnerText,
+            "innerHTML" | "innerHtml" => Read::InnerHtml,
+            "attribute" => {
+                if self.property.is_none() {
+                    return Err(CdpError::invalid_params("attribute needs a property"));
+                }
+                Read::Attribute
+            }
+            "checked" => Read::Checked,
+            "editable" => Read::Editable,
             "value" => Read::Value,
             "visible" => Read::Visible,
             "box" => Read::Box,
@@ -5004,7 +6682,7 @@ impl QueryParams {
             "aria" => Read::Aria,
             _ => {
                 return Err(CdpError::invalid_params(
-                    "read must be count, text, value, visible, box, css, name, focused, enabled or aria",
+                    "read must be count, text, textContent, innerText, innerHTML, attribute, checked, editable, value, visible, box, css, name, focused, enabled or aria",
                 ));
             }
         })
@@ -5074,7 +6752,10 @@ impl StepParams {
                     Some("ai") if read == Read::Aria => Some(Box::new(p.frame_seqs.unwrap_or_default())),
                     Some(_) => return Err(CdpError::invalid_params("mode must be default, or ai for an aria read")),
                 };
-                Ok((Step::Read { locator: p.locator, read, key: p.key, property: p.property, ai }, p.timeout))
+                Ok((
+                    Step::Read { locator: p.locator, read, key: p.key, property: p.property, all: p.all, ai },
+                    p.timeout,
+                ))
             }
         }
     }
@@ -5115,6 +6796,21 @@ fn read_value(page: &PageDom, el: NodeId, read: Read, property: Option<&str>) ->
             Err(e) => json!({ "error": e }),
         },
         Read::Text => json!(normalize(&text_of(&page.dom.borrow(), el))),
+        Read::TextContent => json!(page.dom.borrow().text_content(el).ok().flatten()),
+        Read::InnerText => {
+            let dom = page.dom.borrow();
+            let text = dom
+                .inner_text(page.layout().style(), el)
+                .unwrap_or_else(|_| dom.text_content(el).ok().flatten().unwrap_or_default());
+            json!(text)
+        }
+        Read::InnerHtml => json!(page.dom.borrow().inner_html(el).unwrap_or_default()),
+        Read::Attribute => match property {
+            Some(p) => json!(attr(&page.dom.borrow(), el, p)),
+            None => Value::Null,
+        },
+        Read::Checked => checked_state(&page.dom.borrow(), el, true).map_or(Value::Null, Checked::to_json),
+        Read::Editable => json!(is_editable(&page.dom.borrow(), el)),
         Read::Value => json!(page.dom.borrow().value(el).unwrap_or_default()),
         Read::Visible => json!(is_visible(page, el)),
         Read::Box => match visible_box(page, el) {
@@ -5162,8 +6858,7 @@ impl EngineHost {
             Ok(p) => p,
             Err(retry) => return Ok(Err(retry)),
         };
-        let found = frame_locator.resolve(&parent, &self.waiters.selectors)?;
-        let Some(owner) = single(&found, &parent.dom.borrow(), frame_locator)? else {
+        let Some(owner) = frame_locator.resolve_single(&parent, &self.waiters.selectors)? else {
             return Ok(Err(Attempt::Retry(format!("{} matched no frame", frame_locator.describe()))));
         };
         {
@@ -5198,7 +6893,7 @@ impl EngineHost {
             let attempt = self.read_aria_ai(pid, &page, locator, seqs)?;
             return Ok((attempt, page));
         }
-        let attempt = self.attempt_in(&page, step)?;
+        let attempt = self.attempt_in(pid, &page, step)?;
         Ok((attempt, page))
     }
 
@@ -5223,8 +6918,7 @@ impl EngineHost {
         locator: &Locator,
         seqs: &std::collections::HashMap<String, u32>,
     ) -> CdpResult<Attempt> {
-        let found = locator.resolve(page, &self.waiters.selectors)?;
-        let Some(el) = single(&found, &page.dom.borrow(), locator)? else {
+        let Some(el) = locator.resolve_single(page, &self.waiters.selectors)? else {
             return Ok(Attempt::Retry(format!("{} matched no element", locator.describe())));
         };
         let docs = self.page_documents(pid);
@@ -5248,7 +6942,7 @@ impl EngineHost {
         Ok(Attempt::Done(tree))
     }
 
-    fn attempt_in(&mut self, page: &Rc<PageDom>, step: &Step) -> CdpResult<Attempt> {
+    fn attempt_in(&mut self, pid: PageId, page: &Rc<PageDom>, step: &Step) -> CdpResult<Attempt> {
         let no_match = |locator: &Locator| Attempt::Retry(format!("{} matched no element", locator.describe()));
         match step {
             Step::Goto { .. }
@@ -5276,15 +6970,13 @@ impl EngineHost {
                 unreachable!("not a locator step")
             }
             Step::Act { locator, action, value, to, files, pointer, .. } => {
-                let found = locator.resolve(page, &self.waiters.selectors)?;
-                let Some(el) = single(&found, &page.dom.borrow(), locator)? else { return Ok(no_match(locator)) };
+                let Some(el) = locator.resolve_single(page, &self.waiters.selectors)? else { return Ok(no_match(locator)) };
                 let result = match action {
                     Action::Upload => upload(page, el, files),
                     Action::DropFiles => drop_files(page, el, files),
                     Action::Drag => {
                         let to = to.as_ref().ok_or_else(|| CdpError::invalid_params("drag needs `to`"))?;
-                        let targets = to.resolve(page, &self.waiters.selectors)?;
-                        let Some(target) = single(&targets, &page.dom.borrow(), to)? else {
+                        let Some(target) = to.resolve_single(page, &self.waiters.selectors)? else {
                             return Ok(Attempt::Retry(format!("{} matched no drop target", to.describe())));
                         };
                         if visible_box(page, el).is_none() {
@@ -5292,23 +6984,58 @@ impl EngineHost {
                         }
                         drag(page, el, target)
                     }
-                    _ => act(page, el, *action, value, *pointer),
+                    _ => {
+                        let page_quiet = self.thread.browser.page_work(pid).is_none_or(|w| w.quiet());
+                        act(page, el, *action, value, *pointer, page_quiet, &mut self.waiters.quiet_handles)
+                    }
                 };
                 if matches!(result, Attempt::Done(_) | Attempt::Continue(_)) {
                     self.thread.browser.checkpoint();
                 }
                 Ok(result)
             }
-            Step::Check { locator, assert, expected, not, property } => {
-                let found = locator.resolve(page, &self.waiters.selectors)?;
-                expect(page, &found, locator, *assert, expected, *not, property.as_deref())
+            Step::Check { locator, assert, expected, not, property, ignore_case, use_inner_text } => {
+                let found = match assert {
+                    Assert::Count => locator.resolve(page, &self.waiters.selectors)?,
+                    Assert::Attached => {
+                        locator.resolve_at_limited(page, &self.waiters.selectors, page.document(), Some(1))?
+                    }
+                    _ => {
+                        let limited =
+                            locator.resolve_at_limited(page, &self.waiters.selectors, page.document(), Some(2))?;
+                        if limited.len() >= 2 {
+                            locator.resolve(page, &self.waiters.selectors)?
+                        } else {
+                            limited
+                        }
+                    }
+                };
+                expect(
+                    page,
+                    &found,
+                    locator,
+                    *assert,
+                    expected,
+                    *not,
+                    property.as_deref(),
+                    *ignore_case,
+                    *use_inner_text,
+                )
             }
-            Step::Read { locator, read, property, .. } => {
-                let found = locator.resolve(page, &self.waiters.selectors)?;
+            Step::Read { locator, read, property, all, .. } => {
                 if *read == Read::Count {
+                    let found = locator.resolve(page, &self.waiters.selectors)?;
                     return Ok(Attempt::Done(json!(found.len())));
                 }
-                let Some(el) = single(&found, &page.dom.borrow(), locator)? else { return Ok(no_match(locator)) };
+                if *all {
+                    let found = locator.resolve(page, &self.waiters.selectors)?;
+                    let values: Vec<Value> =
+                        found.iter().map(|&el| read_value(page, el, *read, property.as_deref())).collect();
+                    return Ok(Attempt::Done(json!(values)));
+                }
+                let Some(el) = locator.resolve_single(page, &self.waiters.selectors)? else {
+                    return Ok(no_match(locator));
+                };
                 Ok(Attempt::Done(read_value(page, el, *read, property.as_deref())))
             }
         }
@@ -5319,8 +7046,83 @@ impl EngineHost {
         Err(CdpError::server("matchScreenshot: pyro was built without the render feature"))
     }
 
+    /// Binds any `objectId` / `backendNodeId` locator references against the
+    /// session's handle table or DOM node registry on command entry.
+    fn bind_locator(&mut self, cmd: &PageCommand<'_, '_>, loc: &mut Locator) -> CdpResult<()> {
+        if let Some(object_id) = &loc.object_id {
+            let handles = self
+                .sessions
+                .get(cmd.session_id)
+                .ok_or_else(|| CdpError::server("session is gone"))?
+                .handles
+                .clone();
+            let (context, object) = {
+                let table = handles.borrow();
+                let (context, object) = table.get(object_id)?;
+                (context, object.clone())
+            };
+            let realm = self.target_realm(cmd.page, Some(context))?;
+            let scope = realm.scope().map_err(super::remote::js_to_cdp)?;
+            let data = scope
+                .unwrap::<pyro_webapi::node::Node>(object.get(&scope))
+                .ok_or_else(|| CdpError::server("Object is not a DOM node"))?;
+            let doc = data.page().clone();
+            loc.resolved_node = Some((Rc::downgrade(&doc), data.id));
+        } else if loc.backend_node_id.is_some() {
+            return Err(CdpError::unsupported("backendNodeId in locator (use objectId)"));
+        }
+        if let Some(w) = loc.within.as_deref_mut() {
+            self.bind_locator(cmd, w)?;
+        }
+        if let Some(o) = loc.of.as_deref_mut() {
+            self.bind_locator(cmd, o)?;
+        }
+        if let Some(f) = loc.frame.as_deref_mut() {
+            self.bind_locator(cmd, f)?;
+        }
+        for l in &mut loc.or {
+            self.bind_locator(cmd, l)?;
+        }
+        for l in &mut loc.and {
+            self.bind_locator(cmd, l)?;
+        }
+        if let Some(f) = &mut loc.filter {
+            if let Some(h) = &mut f.has {
+                self.bind_locator(cmd, h)?;
+            }
+            if let Some(h) = &mut f.has_not {
+                self.bind_locator(cmd, h)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn bind_step(&mut self, cmd: &PageCommand<'_, '_>, step: &mut Step) -> CdpResult<()> {
+        match step {
+            Step::Act { locator, to, .. } => {
+                self.bind_locator(cmd, locator)?;
+                if let Some(to) = to {
+                    self.bind_locator(cmd, to)?;
+                }
+            }
+            Step::Check { locator, .. } | Step::Read { locator, .. } => self.bind_locator(cmd, locator)?,
+            Step::Eval { call: Some(c), .. } => {
+                if let Some(loc) = &mut c.locator {
+                    self.bind_locator(cmd, loc)?;
+                }
+            }
+            Step::MatchScreenshot(shot) => {
+                if let Some(loc) = &mut shot.locator {
+                    self.bind_locator(cmd, loc)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+
     pub(super) fn driver_domain(&mut self, action: &str, cmd: &PageCommand<'_, '_>) -> CdpResult<Option<Value>> {
-        let (steps, single) = match action {
+        let (mut steps, single) = match action {
             "act" => {
                 let (step, timeout) = cmd.command.params::<ActParams>()?.step(false)?;
                 (vec![(step, timeout_of(timeout, None))], true)
@@ -5365,6 +7167,9 @@ impl EngineHost {
             }
             _ => return Err(CdpError::unsupported(&cmd.command.method)),
         };
+        for (step, _) in &mut steps {
+            self.bind_step(cmd, step)?;
+        }
         if !single {
             // Requests the net thread announced before the run are not its own.
             self.flush_network();
@@ -5566,7 +7371,8 @@ impl EngineHost {
                             reason.into()
                         })
                     } else {
-                        seq.advance()
+                        let page_quiet = self.thread.browser.page_work(pid).is_none_or(|w| w.quiet());
+                        seq.advance(page_quiet, &mut self.waiters.quiet_handles)
                     };
                     self.thread.browser.checkpoint();
                     match advanced {
@@ -5836,10 +7642,7 @@ impl EngineHost {
                                 None => None,
                                 Some(locator) => {
                                     let page = self.main_document(w.job.page).map_err(|e| w.job.fail(e))?;
-                                    let found =
-                                        locator.resolve(&page, &self.waiters.selectors).map_err(|e| w.job.fail(e))?;
-                                    let one = single(&found, &page.dom.borrow(), locator);
-                                    match one {
+                                    match locator.resolve_single(&page, &self.waiters.selectors) {
                                         Ok(Some(id)) => Some(id),
                                         Ok(None) => {
                                             let reason = format!("{} matches no element", locator.describe());
@@ -5926,7 +7729,11 @@ impl EngineHost {
                     match attempt {
                         Attempt::Done(value) => self.finish_step(&mut w, &step, value, before, turn),
                         Attempt::Continue(seq) => {
-                            w.phase = Phase::Act { seq: Some(seq), before, hop: None, at: self.turn_end(pid) };
+                            let (hop, at) = match seq.stability_frame() {
+                                Some(frame) => (Some(frame), now),
+                                None => (None, self.turn_end(pid)),
+                            };
+                            w.phase = Phase::Act { seq: Some(seq), before, hop, at };
                             return Ok(Drive::Park(Box::new(w)));
                         }
                         Attempt::RetrySoon(reason) => {
@@ -6248,12 +8055,6 @@ impl EngineHost {
         let value = {
             let scope = realm.scope().map_err(super::remote::js_to_cdp)?;
             let threw = |scope: &pyro_js::Scope<'_>, e: pyro_js::JsError| self.script_error(scope, e);
-            let f = scope
-                .compile_exempt(|| scope.eval(&format!("({src}\n)"), Some("pyro-run"), 1))
-                .map_err(|e| threw(&scope, e))?;
-            let Some(f) = f.as_object().filter(|f| f.is_function()) else {
-                return Err(CdpError::invalid_params("eval: the expression is not a function"));
-            };
             let mut args = pyro_js::RootedVec::new();
             if call.locator.is_some() {
                 if call.all {
@@ -6273,7 +8074,14 @@ impl EngineHost {
                 None => scope.undefined(),
             };
             args.push(&scope, arg);
-            let v = scope.compile_exempt(|| f.call_rooted(None, &args)).map_err(|e| threw(&scope, e))?;
+            // Uses pyro-js's per-realm compiled function cache (`realm.fn_cache`),
+            // which respects `is_lingering()` and cleans up on realm teardown.
+            let v = scope.compile_exempt(|| scope.call_function_rooted(src, None, &args)).map_err(|e| match &e {
+                pyro_js::JsError::Type(m) if m == "Given expression does not evaluate to a function" => {
+                    CdpError::invalid_params("eval: the expression is not a function")
+                }
+                _ => threw(&scope, e),
+            })?;
             if super::runtime::is_thenable(v) {
                 let settled: Settlement = Rc::new(RefCell::new(None));
                 let (ok, err) = (settled.clone(), settled.clone());
@@ -6418,8 +8226,9 @@ impl EngineHost {
     }
 
     fn driver_query(&mut self, cmd: &PageCommand<'_, '_>) -> CdpResult<Value> {
-        let p: QueryParams = cmd.command.params()?;
+        let mut p: QueryParams = cmd.command.params()?;
         let read = p.read()?;
+        self.bind_locator(cmd, &mut p.locator)?;
         let page = self.main_document(cmd.page)?;
         match p.mode.as_deref() {
             None | Some("default") => {}
@@ -6432,11 +8241,19 @@ impl EngineHost {
             }
             Some(_) => return Err(CdpError::invalid_params("mode must be default, or ai for an aria read")),
         }
-        let found = p.locator.resolve(&page, &self.waiters.selectors)?;
         if read == Read::Count {
+            let found = p.locator.resolve(&page, &self.waiters.selectors)?;
             return Ok(json!({ "value": found.len() }));
         }
-        let el = single(&found, &page.dom.borrow(), &p.locator)?
+        if p.all {
+            let found = p.locator.resolve(&page, &self.waiters.selectors)?;
+            let values: Vec<Value> =
+                found.iter().map(|&el| read_value(&page, el, read, p.property.as_deref())).collect();
+            return Ok(json!({ "value": values }));
+        }
+        let el = p
+            .locator
+            .resolve_single(&page, &self.waiters.selectors)?
             .ok_or_else(|| CdpError::server(format!("{} matched no element", p.locator.describe())))?;
         Ok(json!({ "value": read_value(&page, el, read, p.property.as_deref()) }))
     }

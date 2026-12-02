@@ -51,6 +51,8 @@ pub enum RenderBlocker {
 pub(crate) struct RenderBlocking {
     /// The render-blocking element set; every node holds a DOM reference.
     set: RefCell<Vec<(NodeId, RenderBlocker)>>,
+    /// Mirror of `!set.is_empty()` for borrow-free checks on every native callback.
+    set_nonempty: Cell<bool>,
     /// The document no longer allows adding render-blocking elements (it
     /// has a body, or stopped loading). Never reopens.
     closed: Cell<bool>,
@@ -111,6 +113,7 @@ impl PageDom {
             return false;
         }
         set.push((el, kind));
+        self.render_blocking.set_nonempty.set(true);
         self.mutations.touch();
         true
     }
@@ -120,7 +123,11 @@ impl PageDom {
         let found = {
             let mut set = self.render_blocking.set.borrow_mut();
             let at = set.iter().position(|(n, _)| *n == el);
-            at.map(|i| set.remove(i)).is_some()
+            let removed = at.map(|i| set.remove(i)).is_some();
+            if removed {
+                self.render_blocking.set_nonempty.set(!set.is_empty());
+            }
+            removed
         };
         if found {
             self.release_render_blocking_ref(el);
@@ -155,18 +162,19 @@ impl PageDom {
     /// hook, which runs after every DOM call from script).
     pub(crate) fn render_blocking_pending(&self, dom: &Dom) -> bool {
         let rb = &self.render_blocking;
-        if rb.closed.get() && rb.set.borrow().is_empty() {
+        if rb.closed.get() && !rb.set_nonempty.get() {
             return !rb.waiters.borrow().is_empty();
         }
-        rb.dirty.get() || rb.version.get() != Some(dom.version())
+        rb.dirty.get() || rb.version.get() != Some(dom.version_raw())
     }
 
     /// Whether the evaluation would look at the tree again (it was
     /// mutated since): the part of [`PageDom::render_blocking_pending`]
     /// that follows `Dom::version` rather than the mutation bindings' epoch.
+    #[inline]
     pub(crate) fn render_blocking_follows_version(&self, dom: &Dom) -> bool {
         let rb = &self.render_blocking;
-        !(rb.closed.get() && rb.set.borrow().is_empty()) && rb.version.get() != Some(dom.version())
+        !(rb.closed.get() && !rb.set_nonempty.get()) && rb.version.get() != Some(dom.version_raw())
     }
 
     /// Whether the document is render-blocked now (after re-evaluating the
@@ -228,9 +236,9 @@ impl PageDom {
             }
         }
         let _reset = Reset(&rb.evaluating);
-        if !(rb.closed.get() && rb.set.borrow().is_empty()) {
+        if !(rb.closed.get() && !rb.set_nonempty.get()) {
             let Ok(mut dom) = self.dom.try_borrow_mut() else { return };
-            let version = dom.version();
+            let version = dom.version_raw();
             if rb.dirty.replace(false) || rb.version.get() != Some(version) {
                 rb.version.set(Some(version));
                 self.evaluate_render_blocking(&mut dom);
@@ -299,6 +307,7 @@ impl PageDom {
         for node in released {
             dom.release(node);
         }
+        rb.set_nonempty.set(!set.is_empty());
     }
 
     /// HTML "process internal resource link": whether the expect link
@@ -354,6 +363,7 @@ impl PageDom {
     pub(crate) fn clear_render_blocking(&self, closed: bool) {
         let rb = &self.render_blocking;
         let mut nodes: Vec<NodeId> = rb.set.borrow_mut().drain(..).map(|(n, _)| n).collect();
+        rb.set_nonempty.set(false);
         nodes.extend(rb.parser_position.take());
         drop(std::mem::take(&mut *rb.waiters.borrow_mut()));
         rb.closed.set(closed);

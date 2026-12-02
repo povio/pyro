@@ -144,6 +144,7 @@ fn compare(worker: &RenderWorker, request: Request) -> Result<serde_json::Value,
         url_target: None,
         image_time_ms: 0.0,
         video_cues: Vec::new(),
+        delta: None,
     };
     let errors = Arc::new(Mutex::new(Vec::new()));
     let fetcher = Arc::new(Assets { root: request.asset_root, origin: request.asset_origin, errors: errors.clone() });

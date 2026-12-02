@@ -264,7 +264,7 @@ pub(crate) fn shape_text<'a, B: Brush>(
         char_style_indices,
         items,
         font_selector,
-        &mut layout.data.shaped_text,
+        layout.data.shaped_text_mut(),
     );
 
     let box_levels = inline_box_levels(text, analysis, inline_boxes);

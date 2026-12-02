@@ -113,7 +113,23 @@ pub(crate) struct AccessorSpec {
 #[derive(Clone, Copy)]
 pub(crate) struct MemberCall {
     pub invoke: InvokeFn,
+    /// Optional header-based same-realm fast invoke: skips a second
+    /// `JSObjectGetPrivate(this)` when the caller already validated `this`'s
+    /// wrapper header in the current realm.
+    pub invoke_h: Option<MethodHFn>,
     pub f: *const (),
+}
+
+impl MemberCall {
+    #[inline]
+    pub(crate) const fn new(invoke: InvokeFn, f: *const ()) -> Self {
+        Self { invoke, invoke_h: None, f }
+    }
+
+    #[inline]
+    pub(crate) const fn with_h(invoke: InvokeFn, invoke_h: MethodHFn, f: *const ()) -> Self {
+        Self { invoke, invoke_h: Some(invoke_h), f }
+    }
 }
 
 /// Calls `f` (a member callback, cast back to its real fn-pointer type) for
@@ -220,7 +236,7 @@ impl OwnGetter {
     /// Reserves the custom accessor of `name` on wrappers of `C` (and of the
     /// classes that inherit from it). `g` must run no script.
     pub fn new<C: JsClass>(name: &'static str, result: GetterResult, g: GetterFn<C>) -> Self {
-        let get = MemberCall { invoke: getter_invoke::<C>, f: g as *const () };
+        let get = MemberCall::with_h(getter_invoke::<C>, getter_invoke_args_h::<C>, g as *const ());
         let slot = crate::accessors::slot_for(
             TypeId::of::<C>(),
             name,
@@ -391,7 +407,7 @@ impl<C: JsClass> ClassDef<C> {
         self.methods.push(MethodSpec {
             name,
             length,
-            call: MemberCall { invoke: method_invoke::<C>, f: f as *const () },
+            call: MemberCall::with_h(method_invoke::<C>, method_invoke_h::<C>, f as *const ()),
             pure: None,
         });
         self
@@ -406,7 +422,7 @@ impl<C: JsClass> ClassDef<C> {
         self.methods.push(MethodSpec {
             name,
             length,
-            call: MemberCall { invoke: promise_method_invoke::<C>, f: f as *const () },
+            call: MemberCall::new(promise_method_invoke::<C>, f as *const ()),
             pure: None,
         });
         self
@@ -420,14 +436,14 @@ impl<C: JsClass> ClassDef<C> {
         self.methods.push(MethodSpec {
             name,
             length,
-            call: MemberCall { invoke: method_invoke::<C>, f: f as *const () },
+            call: MemberCall::with_h(method_invoke::<C>, method_invoke_h::<C>, f as *const ()),
             pure: Some(method_invoke_h::<C>),
         });
         self
     }
 
     pub fn global_getter(&mut self, name: &'static str, getter: GetterFn<C>) -> &mut Self {
-        self.global_accessors.push((name, MemberCall { invoke: getter_invoke::<C>, f: getter as *const () }, None));
+        self.global_accessors.push((name, MemberCall::with_h(getter_invoke::<C>, getter_invoke_args_h::<C>, getter as *const ()), None));
         self
     }
 
@@ -436,15 +452,15 @@ impl<C: JsClass> ClassDef<C> {
     pub fn global_accessor(&mut self, name: &'static str, getter: GetterFn<C>, setter: SetterFn<C>) -> &mut Self {
         self.global_accessors.push((
             name,
-            MemberCall { invoke: getter_invoke::<C>, f: getter as *const () },
-            Some(MemberCall { invoke: setter_invoke::<C>, f: setter as *const () }),
+            MemberCall::with_h(getter_invoke::<C>, getter_invoke_args_h::<C>, getter as *const ()),
+            Some(MemberCall::with_h(setter_invoke::<C>, setter_invoke_args_h::<C>, setter as *const ())),
         ));
         self
     }
 
     /// Adds a read-only attribute.
     pub fn getter(&mut self, name: &'static str, g: GetterFn<C>) -> &mut Self {
-        let get = MemberCall { invoke: getter_invoke::<C>, f: g as *const () };
+        let get = MemberCall::with_h(getter_invoke::<C>, getter_invoke_args_h::<C>, g as *const ());
         self.accessors.push(AccessorSpec {
             name,
             get,
@@ -476,7 +492,7 @@ impl<C: JsClass> ClassDef<C> {
     /// [`ClassDef::pure_getter`] with what the getter returns, which lets the
     /// JIT type what follows the read (see [`GetterResult`]).
     pub fn pure_getter_typed(&mut self, name: &'static str, result: GetterResult, g: GetterFn<C>) -> &mut Self {
-        let get = MemberCall { invoke: getter_invoke::<C>, f: g as *const () };
+        let get = MemberCall::with_h(getter_invoke::<C>, getter_invoke_args_h::<C>, g as *const ());
         self.accessors.push(AccessorSpec {
             name,
             get,
@@ -503,7 +519,7 @@ impl<C: JsClass> ClassDef<C> {
         self.methods.push(MethodSpec {
             name,
             length,
-            call: MemberCall { invoke: method_this_invoke::<C>, f: f as *const () },
+            call: MemberCall::with_h(method_this_invoke::<C>, method_this_invoke_h::<C>, f as *const ()),
             pure: None,
         });
         self
@@ -514,7 +530,7 @@ impl<C: JsClass> ClassDef<C> {
         self.methods.push(MethodSpec {
             name,
             length,
-            call: MemberCall { invoke: method_this_invoke::<C>, f: f as *const () },
+            call: MemberCall::with_h(method_this_invoke::<C>, method_this_invoke_h::<C>, f as *const ()),
             pure: Some(method_this_invoke_h::<C>),
         });
         self
@@ -522,7 +538,7 @@ impl<C: JsClass> ClassDef<C> {
 
     /// [`ClassDef::getter`] with the receiver (see [`ClassDef::method_this`]).
     pub fn getter_this(&mut self, name: &'static str, g: GetterThisFn<C>) -> &mut Self {
-        let get = MemberCall { invoke: getter_this_invoke::<C>, f: g as *const () };
+        let get = MemberCall::new(getter_this_invoke::<C>, g as *const ());
         self.accessors.push(AccessorSpec {
             name,
             get,
@@ -551,7 +567,7 @@ impl<C: JsClass> ClassDef<C> {
         result: GetterResult,
         g: GetterThisFn<C>,
     ) -> &mut Self {
-        let get = MemberCall { invoke: getter_this_invoke::<C>, f: g as *const () };
+        let get = MemberCall::new(getter_this_invoke::<C>, g as *const ());
         self.accessors.push(AccessorSpec {
             name,
             get,
@@ -570,8 +586,8 @@ impl<C: JsClass> ClassDef<C> {
 
     /// Adds a read-write attribute.
     pub fn accessor(&mut self, name: &'static str, g: GetterFn<C>, s: SetterFn<C>) -> &mut Self {
-        let get = MemberCall { invoke: getter_invoke::<C>, f: g as *const () };
-        let set = MemberCall { invoke: setter_invoke::<C>, f: s as *const () };
+        let get = MemberCall::with_h(getter_invoke::<C>, getter_invoke_args_h::<C>, g as *const ());
+        let set = MemberCall::with_h(setter_invoke::<C>, setter_invoke_args_h::<C>, s as *const ());
         self.accessors.push(AccessorSpec {
             name,
             get,
@@ -591,8 +607,8 @@ impl<C: JsClass> ClassDef<C> {
     /// Adds a `[LegacyLenientThis]` read-write attribute: an incompatible `this` returns
     /// `undefined` on get and is ignored on set instead of throwing `TypeError`.
     pub fn lenient_accessor(&mut self, name: &'static str, g: GetterFn<C>, s: SetterFn<C>) -> &mut Self {
-        let get = MemberCall { invoke: lenient_getter_invoke::<C>, f: g as *const () };
-        let set = MemberCall { invoke: lenient_setter_invoke::<C>, f: s as *const () };
+        let get = MemberCall { invoke: lenient_getter_invoke::<C>, invoke_h: None, f: g as *const () };
+        let set = MemberCall { invoke: lenient_setter_invoke::<C>, invoke_h: None, f: s as *const () };
         self.accessors.push(AccessorSpec {
             name,
             get,
@@ -617,8 +633,8 @@ impl<C: JsClass> ClassDef<C> {
     /// calls the getter on the descriptor) then sees the value, not a
     /// TypeError.
     pub fn global_value_accessor(&mut self, name: &'static str, g: GetterFn<C>, s: SetterFn<C>) -> &mut Self {
-        let get = MemberCall { invoke: global_value_getter_invoke::<C>, f: g as *const () };
-        let set = MemberCall { invoke: global_value_setter_invoke::<C>, f: s as *const () };
+        let get = MemberCall::new(global_value_getter_invoke::<C>, g as *const ());
+        let set = MemberCall::new(global_value_setter_invoke::<C>, s as *const ());
         self.accessors.push(AccessorSpec {
             name,
             get,
@@ -645,8 +661,8 @@ impl<C: JsClass> ClassDef<C> {
         g: GetterFn<C>,
         s: SetterFn<C>,
     ) -> &mut Self {
-        let get = MemberCall { invoke: getter_invoke::<C>, f: g as *const () };
-        let set = MemberCall { invoke: setter_invoke::<C>, f: s as *const () };
+        let get = MemberCall::with_h(getter_invoke::<C>, getter_invoke_args_h::<C>, g as *const ());
+        let set = MemberCall::with_h(setter_invoke::<C>, setter_invoke_args_h::<C>, s as *const ());
         self.accessors.push(AccessorSpec {
             name,
             get,
@@ -680,9 +696,9 @@ impl<C: JsClass> ClassDef<C> {
     /// non-object result is a TypeError) and performs `[[Set]]` of `target`
     /// on the result (https://webidl.spec.whatwg.org/#PutForwards).
     pub fn put_forwards(&mut self, name: &'static str, g: GetterFn<C>, target: &'static str) -> &mut Self {
-        let get = MemberCall { invoke: getter_invoke::<C>, f: g as *const () };
+        let get = MemberCall::with_h(getter_invoke::<C>, getter_invoke_args_h::<C>, g as *const ());
         let forwards = PutForwards::interned(name, target);
-        let set = MemberCall { invoke: put_forwards_invoke::<C>, f: forwards as *const PutForwards as *const () };
+        let set = MemberCall::new(put_forwards_invoke::<C>, forwards as *const PutForwards as *const ());
         self.accessors.push(AccessorSpec {
             name,
             get,
@@ -707,7 +723,7 @@ impl<C: JsClass> ClassDef<C> {
         self.legacy_factories.push(MethodSpec {
             name,
             length,
-            call: MemberCall { invoke: ctor_invoke, f: f as *const () },
+            call: MemberCall::new(ctor_invoke, f as *const ()),
             pure: None,
         });
         self
@@ -782,7 +798,7 @@ impl<C: JsClass> ClassDef<C> {
         self.statics.push(MethodSpec {
             name,
             length,
-            call: MemberCall { invoke: static_invoke, f: f as *const () },
+            call: MemberCall::new(static_invoke, f as *const ()),
             pure: None,
         });
         self
@@ -793,7 +809,7 @@ impl<C: JsClass> ClassDef<C> {
     /// typically via [`Scope::wrap_new`]. Without this, `new X()` throws
     /// "Illegal constructor".
     pub fn constructor(&mut self, length: u32, f: CtorFn) -> &mut Self {
-        self.constructor = Some(MemberCall { invoke: ctor_invoke, f: f as *const () });
+        self.constructor = Some(MemberCall::new(ctor_invoke, f as *const ()));
         self.ctor_length = length;
         self
     }
@@ -1150,11 +1166,46 @@ pub(crate) struct ClassRegistry {
 }
 
 /// `installInterfaces` flags of a class: an exposed one (a property of the
-/// global); a callback interface (not a constructor, no `prototype`).
+/// global); a callback interface (not a constructor, no `prototype`); an
+/// eager core DOM interface installed directly without a lazy `Proxy` wrapper
+/// so `Node.ELEMENT_NODE` and `x instanceof Element` hit JSC inline caches.
 pub(crate) const SPEC_EXPOSED: i32 = 1;
 pub(crate) const SPEC_CALLBACK: i32 = 2;
+pub(crate) const SPEC_EAGER: i32 = 4;
 /// Entries of `ClassRegistry::spec_data` per class.
 pub(crate) const SPEC_STRIDE: usize = 3;
+
+/// Core DOM interfaces queried in tight JS loops (`Node.ELEMENT_NODE`,
+/// `node instanceof Element`, etc.) where a permanent `Proxy` wrapper prevents
+/// JSC inline caching and adds `ProxyObject::performGet` overhead per access.
+pub(crate) fn is_eager_dom_interface(name: &str) -> bool {
+    matches!(
+        name,
+        "EventTarget"
+            | "Node"
+            | "CharacterData"
+            | "Text"
+            | "Comment"
+            | "Document"
+            | "DocumentFragment"
+            | "ShadowRoot"
+            | "Element"
+            | "HTMLElement"
+            | "SVGElement"
+            | "HTMLInputElement"
+            | "HTMLButtonElement"
+            | "HTMLSelectElement"
+            | "HTMLTextAreaElement"
+            | "HTMLLabelElement"
+            | "HTMLFormElement"
+            | "HTMLOptionElement"
+            | "HTMLSlotElement"
+            | "HTMLStyleElement"
+            | "HTMLScriptElement"
+            | "HTMLAnchorElement"
+            | "HTMLIFrameElement"
+    )
+}
 
 impl ClassRegistry {
     pub fn new() -> ClassRegistry {
@@ -1183,7 +1234,9 @@ impl ClassRegistry {
             self.spec_names.push('\n');
         }
         self.spec_names.push_str(name);
-        let flags = if exposed { SPEC_EXPOSED } else { 0 } | if callback { SPEC_CALLBACK } else { 0 };
+        let flags = if exposed { SPEC_EXPOSED } else { 0 }
+            | if callback { SPEC_CALLBACK } else { 0 }
+            | if is_eager_dom_interface(name) { SPEC_EAGER } else { 0 };
         self.spec_data.extend([parent.map_or(-1, |p| p as i32), ctor_length as i32, flags]);
         debug_assert_eq!(self.spec_data.len(), (self.classes.len() + 1) * SPEC_STRIDE);
     }
@@ -1483,11 +1536,24 @@ pub(crate) fn new_payload<T: 'static>(
     key: Option<IdentityKey>,
     data: T,
 ) -> *mut Header {
-    let realm_ref = Rc::downgrade(realm);
     let info: *const ClassInfo = match engine.classes.borrow().classes.get(class as usize) {
         Some(i) => &**i,
         None => ptr::null(),
     };
+    new_payload_with_info(engine, class, info, kind, realm, key, data)
+}
+
+#[inline]
+pub(crate) fn new_payload_with_info<T: 'static>(
+    engine: &EngineInner,
+    class: ClassId,
+    info: *const ClassInfo,
+    kind: Kind,
+    realm: &Rc<crate::realm::RealmInner>,
+    key: Option<IdentityKey>,
+    data: T,
+) -> *mut Header {
+    let realm_ref = Rc::downgrade(realm);
     let b = Box::new(Boxed {
         header: Header {
             tag: PayloadTag::Wrapper,
@@ -1550,19 +1616,36 @@ pub(crate) fn drain_finalized(engine: &EngineInner) -> usize {
             return total;
         }
         total += batch.len();
+        // Batch identity pruning per realm so a GC sweep of thousands of
+        // wrappers borrows `realm.identity` once instead of once per wrapper.
+        let mut cur_realm: Option<Rc<crate::realm::RealmInner>> = None;
+        let mut cur_keys: Vec<IdentityKey> = Vec::new();
         for &h in &batch {
             let h = h as *mut Header;
             // SAFETY: each pointer was enqueued exactly once by finalize_wrapper
             // and its JS object is dead, so we are the sole owner.
             unsafe {
                 if let Some(key) = (*h).key {
-                    // The payload's own realm, while it is live (a disposed
-                    // realm has released its identity map already).
-                    if let Some(realm) = (*h).realm_ref.upgrade().filter(|r| !r.ctx.get().is_null()) {
-                        realm.prune_identity(key);
+                    let same = cur_realm
+                        .as_ref()
+                        .is_some_and(|r| std::ptr::eq(Rc::as_ptr(r), (*h).realm_ref.as_ptr()));
+                    if same {
+                        cur_keys.push(key);
+                    } else {
+                        if let Some(r) = cur_realm.take() {
+                            r.prune_identities(&cur_keys);
+                            cur_keys.clear();
+                        }
+                        if let Some(realm) = (*h).realm_ref.upgrade().filter(|r| !r.ctx.get().is_null()) {
+                            cur_realm = Some(realm);
+                            cur_keys.push(key);
+                        }
                     }
                 }
             }
+        }
+        if let Some(r) = cur_realm.take() {
+            r.prune_identities(&cur_keys);
         }
         for h in batch {
             let h = h as *mut Header;
@@ -2036,14 +2119,34 @@ pub(crate) unsafe extern "C" fn member_call(
     exc: *mut sys::JSValueRef,
 ) -> sys::JSValueRef {
     unsafe {
-        // No realm in the payload here (see `MemberPayload::realm`): the
-        // receiver's realm is the usual one, checked against `ctx`.
-        guard_in(ctx, wrapper_realm(this), exc, ptr::null(), |scope| {
-            let payload = sys::JSObjectGetPrivate(function) as *const MemberPayload;
+        let payload = sys::JSObjectGetPrivate(function) as *const MemberPayload;
+        if let Some(invoke_h) = payload.as_ref().and_then(|p| p.pure) {
+            if let Some(v) = pure_member_call(&*payload, invoke_h, ctx, this, argc, argv, exc) {
+                return v;
+            }
+        }
+        // Read `this`'s header once for both the candidate realm and same-realm
+        // fast invoke, avoiding a second `JSObjectGetPrivate(this)` inside
+        // `method_invoke` / `setter_invoke` / `getter_invoke`.
+        let this_h = if !this.is_null() {
+            let h = sys::JSObjectGetPrivate(this) as *mut Header;
+            if !h.is_null() && (*h).tag == PayloadTag::Wrapper { h } else { ptr::null_mut() }
+        } else {
+            ptr::null_mut()
+        };
+        let candidate = (!this_h.is_null()).then(|| &(*this_h).realm_ref);
+        guard_in(ctx, candidate, exc, ptr::null(), |scope| {
             if payload.is_null() {
                 return Err(JsError::Type("Illegal invocation".into()));
             }
             let call = (*payload).call;
+            if !this_h.is_null() && crate::realm::is_scope_realm(&(*this_h).realm_ref, scope) {
+                if let Some(invoke_h) = call.invoke_h {
+                    if let Some(res) = invoke_h(scope, this_h, this, Args::from_raw(ctx, argc, argv), call.f) {
+                        return res;
+                    }
+                }
+            }
             (call.invoke)(scope, this, Args::from_raw(ctx, argc, argv), call.f)
         })
     }
@@ -2176,6 +2279,32 @@ unsafe fn getter_invoke_h<C: JsClass>(
     // SAFETY: stored by `ClassDef::pure_getter_typed` from this fn-pointer type.
     let f: GetterFn<C> = unsafe { std::mem::transmute(f) };
     f(scope, data).map(|v| v.raw)
+}
+
+unsafe fn getter_invoke_args_h<C: JsClass>(
+    scope: &Scope<'_>,
+    h: *mut Header,
+    _this: sys::JSObjectRef,
+    _args: Args<'_>,
+    f: *const (),
+) -> Option<JsResult<sys::JSValueRef>> {
+    let data = unsafe { data_of_header::<C>(h) }?;
+    // SAFETY: stored by `ClassDef::getter` / `accessor` from this fn-pointer type.
+    let f: GetterFn<C> = unsafe { std::mem::transmute(f) };
+    Some(f(scope, data).map(|v| v.raw))
+}
+
+unsafe fn setter_invoke_args_h<C: JsClass>(
+    scope: &Scope<'_>,
+    h: *mut Header,
+    _this: sys::JSObjectRef,
+    args: Args<'_>,
+    f: *const (),
+) -> Option<JsResult<sys::JSValueRef>> {
+    let data = unsafe { data_of_header::<C>(h) }?;
+    // SAFETY: stored by `ClassDef::accessor` / `pure_accessor_typed` from this fn-pointer type.
+    let f: SetterFn<C> = unsafe { std::mem::transmute(f) };
+    Some(f(scope, data, args.get(0)).map(|()| unsafe { sys::JSValueMakeUndefined(scope.ctx) }))
 }
 
 /// The object a receiver-aware member gets: the receiver itself, or the

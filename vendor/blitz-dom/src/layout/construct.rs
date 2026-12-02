@@ -1730,6 +1730,7 @@ pub(crate) fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                 pe_content(doc, node_id, idx, pe_style)
             };
 
+            doc.note_tracked_style(new_node_id, pe_style);
             doc.nodes[new_node_id].record_out_of_flow(pe_style);
             let mut element_data = StyloElementData::default();
             element_data.styles.primary = Some(pe_style.clone());

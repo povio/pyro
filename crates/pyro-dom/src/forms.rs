@@ -1218,7 +1218,7 @@ impl Dom {
     /// is state of the option. Covers an option and every option of the
     /// select's list of options inside `node` (an optgroup, a wrapper div).
     pub(crate) fn options_before_remove(&mut self, node: u32) {
-        if self.options_batch_removal {
+        if !self.select_seen || self.options_batch_removal {
             return;
         }
         // 0: nothing, 1: an option, 2: an element that can hold options.

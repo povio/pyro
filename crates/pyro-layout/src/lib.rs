@@ -546,6 +546,7 @@ impl BlitzGeometry {
             url_target: dom.url_target_element(style.document()).map(pyro_dom::snapshot::render_key),
             image_time_ms: 0.0,
             video_cues: Vec::new(),
+            delta: None,
         };
         if let Some(t) = t {
             SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
@@ -712,7 +713,13 @@ impl BlitzGeometry {
         let fetcher = self.fetcher.borrow().clone();
         let timings = RENDERER.with(|r| {
             let mut r = r.try_borrow_mut().ok()?;
-            guarded(r.get_or_insert_with(Renderer::new), self.page, |r| r.sync_layout(&snap, &fetcher).ok())
+            guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
+                if style_only {
+                    r.sync_style(&snap, &fetcher).ok()
+                } else {
+                    r.sync_layout(&snap, &fetcher).ok()
+                }
+            })
         });
         if let Some(t) = timings {
             self.retain_referenced_images();
@@ -723,6 +730,12 @@ impl BlitzGeometry {
             }
         }
     }
+}
+
+fn new_layout_renderer() -> Renderer {
+    let mut r = Renderer::new();
+    r.set_defer_failed_subresources(true);
+    r
 }
 
 /// Runs a sync of `page`'s persistent document; a panic drops that document (it may be half
@@ -792,20 +805,39 @@ impl BlitzGeometry {
             self.scroll_layout_stale.set(false);
         }
         let resources = self.arrivals();
-        let rebuild = self.resources.replace(resources) != resources;
-        if rebuild {
-            // Build the document again: Blitz does not retry a resource
-            // that failed, and the new one is in the fetcher's cache now.
-            RENDERER.with(|r| {
-                if let Ok(mut r) = r.try_borrow_mut() {
-                    if let Some(r) = r.as_mut() {
-                        // (The page lives on: its scroll offsets stay for the new document.)
-                        r.forget_document(self.page);
+        let prev_resources = self.resources.replace(resources);
+        let mut rebuild = false;
+        if prev_resources != resources {
+            // `u64::MAX` signals that the sub-resource loader itself changed
+            // (navigation/swap), which requires a fresh document. For normal
+            // image/font arrivals, deliver them incrementally into the existing
+            // `BaseDocument` instead of tearing down Stylo/Parley/Taffy state.
+            let handled = if prev_resources != u64::MAX {
+                let fetcher = self.fetcher.borrow().clone();
+                RENDERER.with(|r| {
+                    r.try_borrow_mut()
+                        .ok()
+                        .and_then(|mut r| r.as_mut().map(|r| r.retry_pending_resources(self.page, &fetcher)))
+                        .unwrap_or(false)
+                })
+            } else {
+                false
+            };
+            if handled {
+                self.undisplayed.borrow_mut().clear();
+            } else {
+                rebuild = true;
+                RENDERER.with(|r| {
+                    if let Ok(mut r) = r.try_borrow_mut() {
+                        if let Some(r) = r.as_mut() {
+                            // (The page lives on: its scroll offsets stay for the new document.)
+                            r.forget_document(self.page);
+                        }
                     }
-                }
-            });
-            self.synced.set(None);
-            self.undisplayed.borrow_mut().clear();
+                });
+                self.synced.set(None);
+                self.undisplayed.borrow_mut().clear();
+            }
         }
         // Told before every sync, so the first restyle after the engine
         // learns to track (and the first sync, which creates the document)
@@ -823,7 +855,7 @@ impl BlitzGeometry {
             // The document's first sync makes the renderer (`sync_document`).
             RENDERER.with(|r| {
                 if let Ok(mut r) = r.try_borrow_mut() {
-                    r.get_or_insert_with(Renderer::new).set_animations(self.page, frame);
+                    r.get_or_insert_with(new_layout_renderer).set_animations(self.page, frame);
                 }
             });
         }
@@ -994,7 +1026,7 @@ impl GeometrySource for BlitzGeometry {
     fn set_scroll(&self, elements: Vec<(u64, (f64, f64))>, viewport: (f64, f64)) {
         RENDERER.with(|r| {
             if let Ok(mut r) = r.try_borrow_mut() {
-                let r = r.get_or_insert_with(Renderer::new);
+                let r = r.get_or_insert_with(new_layout_renderer);
                 if r.set_timeline_scroll(self.page, elements, viewport) || r.uses_scroll_markers(self.page) {
                     self.scroll_stale.set(true);
                 }
@@ -1016,7 +1048,7 @@ impl GeometrySource for BlitzGeometry {
     fn set_scroll_directions(&self, directions: Vec<(u64, (i8, i8))>) {
         RENDERER.with(|r| {
             if let Ok(mut r) = r.try_borrow_mut() {
-                let r = r.get_or_insert_with(Renderer::new);
+                let r = r.get_or_insert_with(new_layout_renderer);
                 if r.set_scroll_directions(self.page, directions) {
                     self.scroll_stale.set(true);
                 }
@@ -1027,7 +1059,7 @@ impl GeometrySource for BlitzGeometry {
     fn set_snapped(&self, snapped: Vec<(u64, (bool, bool))>) {
         RENDERER.with(|r| {
             if let Ok(mut r) = r.try_borrow_mut() {
-                let r = r.get_or_insert_with(Renderer::new);
+                let r = r.get_or_insert_with(new_layout_renderer);
                 if r.set_snapped(self.page, snapped) {
                     self.scroll_stale.set(true);
                 }
@@ -1038,7 +1070,7 @@ impl GeometrySource for BlitzGeometry {
     fn set_scroll_targets(&self, targets: Vec<(u64, u64)>) {
         RENDERER.with(|r| {
             if let Ok(mut r) = r.try_borrow_mut() {
-                let r = r.get_or_insert_with(Renderer::new);
+                let r = r.get_or_insert_with(new_layout_renderer);
                 if r.set_scroll_targets(self.page, targets) {
                     self.scroll_stale.set(true);
                 }
@@ -1049,7 +1081,7 @@ impl GeometrySource for BlitzGeometry {
     fn set_stuck(&self, stuck: Vec<(u64, u8)>) {
         RENDERER.with(|r| {
             if let Ok(mut r) = r.try_borrow_mut() {
-                let r = r.get_or_insert_with(Renderer::new);
+                let r = r.get_or_insert_with(new_layout_renderer);
                 if r.set_stuck(self.page, stuck) {
                     self.scroll_stale.set(true);
                 }

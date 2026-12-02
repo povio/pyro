@@ -60,6 +60,7 @@ impl SlotCall {
         // before publishing `invoke`.
         Some(MemberCall {
             invoke: unsafe { std::mem::transmute::<usize, crate::class::InvokeFn>(invoke) },
+            invoke_h: None,
             f: self.f.load(Ordering::Relaxed) as *const (),
         })
     }

@@ -164,8 +164,16 @@ export class ElementHandle<T = Node> extends JSHandle<T> {
     return `JSHandle@${this._remote.description ?? 'node'}`;
   }
 
-  /** Runs `fn` with a locator for this element (it carries a marker attribute meanwhile). */
+  /** Runs `fn` with a native locator for this element (zero DOM mutations). */
   private async marked<T>(fn: (loc: Locator) => Promise<T>): Promise<T> {
+    if (this._remote.objectId) {
+      return fn(
+        this._page._locatorFor(
+          { objectId: this._remote.objectId, ...(this._frame ? { frame: this._frame } : {}) },
+          `elementHandle`,
+        ),
+      );
+    }
     const id = `h${++marks}`;
     const connected = await this._eval((el: Element, mark: string) => {
       if (!el.isConnected || el.nodeType !== 1) return false;

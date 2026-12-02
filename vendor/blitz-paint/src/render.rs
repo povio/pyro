@@ -174,6 +174,12 @@ pub struct BlitzDomPainter<'dom, 'a> {
     pub(crate) blend_isolated: HashSet<NodeId>,
     /// pyro: the ancestors of elements with a `backdrop-filter` (`layers::DocumentEffects`).
     pub(crate) backdrop_ancestors: HashSet<NodeId>,
+    /// pyro: whether any element in the document has a `backdrop-filter`.
+    pub(crate) has_backdrop_filter: bool,
+    /// pyro: optional visible clip rectangle in screen device pixels (relative to
+    /// `(initial_x, initial_y)`), used to cull off-screen subtrees in deep-Y clip, element,
+    /// and dirty-rect captures.
+    pub(crate) clip_rect: Option<Rect>,
     /// Reusable scratch allocations shared by all text layouts painted for this document.
     pub(crate) draw_text_context: RefCell<DrawTextContext>,
     /// Cached selection ranges for O(1) lookup: node_id -> (start_offset, end_offset)
@@ -359,7 +365,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let effects = if extras {
             crate::layers::document_effects(dom)
         } else {
-            crate::layers::DocumentEffects { blend_isolated: HashSet::new(), backdrop_ancestors: HashSet::new() }
+            crate::layers::DocumentEffects {
+                blend_isolated: HashSet::new(),
+                backdrop_ancestors: HashSet::new(),
+                has_backdrop_filter: false,
+            }
         };
         let root_element_id = dom.try_root_element().map(|el| el.id);
         let canvas_background = canvas_background_source(dom);
@@ -389,6 +399,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             layer_manager,
             blend_isolated: effects.blend_isolated,
             backdrop_ancestors: effects.backdrop_ancestors,
+            has_backdrop_filter: effects.has_backdrop_filter,
+            clip_rect: None,
             draw_text_context: RefCell::new(DrawTextContext::default()),
             selection_ranges,
             highlight_layers,
@@ -472,7 +484,14 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // The root clip rectangle is the viewport (in screen coordinates, with the
         // initial offset already subtracted). Elements outside of this are culled, and
         // scrollports narrow this rectangle further for their descendants.
-        let viewport_clip_rect = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
+        // pyro: when an explicit sub-rect clip is given (e.g. deep-Y clip, element capture,
+        // or dirty-rect partial paint) and no backdrop-filter can sample outside it, cull
+        // directly against that sub-rect.
+        let full_rect = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
+        let viewport_clip_rect = match self.clip_rect {
+            Some(clip) if !self.has_backdrop_filter => clip.intersect(full_rect),
+            _ => full_rect,
+        };
 
         // pyro: classic scrollbars: the document is cut to the viewport's scrollport, the
         // viewport less its scrollbar gutters; the canvas background goes under the gutters.
@@ -1570,7 +1589,15 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // are thick (`text-decoration-thickness: 4em`).
         // pyro: nor is one culled whose positioned inline boxes it leaves to their paint-tree entries
         // (`inline_pass_entries`): a relative or sticky offset can move them into view.
-        if outside(screen_bbox)
+        if Some(node_id) != self.root_element_id
+            && outside(screen_bbox)
+            && !( {
+                let (ox, oy) = element_ink_outset(&styles, self.scale);
+                (ox > 0.0 || oy > 0.0)
+                    && (!ox.is_finite()
+                        || !oy.is_finite()
+                        || !outside(screen_transform.transform_rect_bbox(overflow.union(border_box).inflate(ox, oy))))
+            } )
             && !(node.flags.is_inline_root() && {
                 let reach = crate::text::decoration_ink_reach(&styles) * self.scale;
                 reach > 0.0 && !outside(screen_bbox.inflate(reach, reach))
@@ -9621,4 +9648,45 @@ fn static_top_in_container(tree: &blitz_dom::NodeTree, container: NodeId, id: No
         at = tree[parent].layout_parent.get();
     }
     at.map(|_| top)
+}
+
+/// pyro: how far an element's own ink (outset `box-shadow`, `outline`, `text-shadow`,
+/// `border-image-outset`) can extend past its border/overflow box in local device pixels.
+/// Checked only when the element's `screen_bbox` is already outside `clip_rect`.
+fn element_ink_outset(style: &ComputedValues, scale: f64) -> (f64, f64) {
+    let mut ox = 0.0f64;
+    let mut oy = 0.0f64;
+    let shadows = &style.get_effects().box_shadow.0;
+    if !shadows.is_empty() {
+        for s in shadows.iter() {
+            if s.inset {
+                continue;
+            }
+            let extra = s.spread.px().max(0.0) as f64 + s.base.blur.px().max(0.0) as f64 * 2.0;
+            ox = ox.max((s.base.horizontal.px().abs() as f64 + extra) * scale);
+            oy = oy.max((s.base.vertical.px().abs() as f64 + extra) * scale);
+        }
+    }
+    if has_visible_outline(style) {
+        let o = style.get_outline();
+        let w = o.outline_width.0.to_f64_px();
+        let reach = (w + o.outline_offset.px(w).max(0.0) + 1.0) * scale;
+        ox = ox.max(reach);
+        oy = oy.max(reach);
+    }
+    let text_shadows = &style.get_inherited_text().text_shadow.0;
+    if !text_shadows.is_empty() {
+        for s in text_shadows.iter() {
+            let blur = s.blur.px().max(0.0) as f64 * 2.0;
+            ox = ox.max((s.horizontal.px().abs() as f64 + blur) * scale);
+            oy = oy.max((s.vertical.px().abs() as f64 + blur) * scale);
+        }
+    }
+    if !matches!(
+        style.get_border().border_image_source,
+        style::values::generics::image::GenericImage::None
+    ) {
+        return (f64::INFINITY, f64::INFINITY);
+    }
+    (ox, oy)
 }

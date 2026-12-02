@@ -171,11 +171,82 @@ impl TableTreeWrapper<'_, '_> {
         if widths.cells.len() != ctx.cells.len() {
             *widths = CellWidths { inner, cells: vec![None; ctx.cells.len()], ..CellWidths::default() };
         }
+        let scale = self.doc.doc.viewport.scale();
+        let is_horizontal_table = {
+            #[cfg(feature = "writing-mode")]
+            {
+                !self.doc.layout_wm.is_vertical()
+            }
+            #[cfg(not(feature = "writing-mode"))]
+            {
+                true
+            }
+        };
         widths.update(&ctx, n, |idx| {
             // pyro: a length `max-width` caps a cell's intrinsic widths (Chrome; WPT css-tables
             // `td-max-width-auto-layout`), its own `min-width` floors them (`TableCell::max_width`).
-            let cap = |width: f32| ctx.cells[idx].max_width.map_or(width, |max| width.min(max));
-            let floor = cell_own_min_width(&ctx.cells[idx].style, None).unwrap_or(0.0);
+            let cell = &ctx.cells[idx];
+            let cap = |width: f32| cell.max_width.map_or(width, |max| width.min(max));
+            let floor = cell_own_min_width(&cell.style, None).unwrap_or(0.0);
+            // pyro: fast path for simple horizontal inline-root cells whose `content_widths(0.0)`
+            // was already pre-computed in parallel during `resolve_deferred_tasks` (`last_break_nowrap`
+            // guarantees no in-flow/float inline boxes, zero text-indent, horizontal writing mode,
+            // no text-fit/first-line/initial-letter). Avoids 2 full Taffy `compute_child_layout`
+            // dispatches per cell (3,600 calls on a 300x6 table).
+            if is_horizontal_table
+                && cell.min_width.is_none()
+                && !cell.percent_lengths
+                && cell.style.size.width.is_auto()
+                && cell.style.min_size.width.is_auto()
+                && cell.style.max_size.width.is_auto()
+                && cell.style.aspect_ratio.is_none()
+                && !cell.style.overflow.x.is_scroll_container()
+                && !cell.style.overflow.y.is_scroll_container()
+                && self.doc.view_transition_size(crate::taffy_node_id(cell.node_id)).is_none()
+            {
+                let node = &self.doc.nodes[cell.node_id];
+                if node.flags.is_inline_root()
+                    && !node.flags.contains(crate::node::NodeFlags::IS_INITIAL_LETTER_BOX)
+                    && !node.writing_mode().is_vertical()
+                    && node.primary_styles().is_some_and(|s| {
+                        let contain = s.get_box().contain;
+                        let inherited_text = s.get_inherited_text();
+                        let text_indent = &inherited_text.text_indent;
+                        !contain.contains(style::values::computed::Contain::INLINE_SIZE)
+                            && !contain.contains(style::values::computed::Contain::BLOCK_SIZE)
+                            && stylo_taffy::convert::calc_size_auto(s.get_width()).is_none()
+                            && matches!(s.get_width(), style::values::computed::Size::Auto)
+                            && matches!(s.get_min_width(), style::values::computed::Size::Auto)
+                            && !text_indent.hanging
+                            && !text_indent.each_line
+                            && text_indent.length.to_length().is_some_and(|l| l.px() == 0.0)
+                            && inherited_text.hanging_punctuation.is_empty()
+                            && crate::stylo_to_parley::text_fit(&s).is_none()
+                    })
+                {
+                    let pbw = {
+                        use taffy::CoreStyle as _;
+                        let ls = node.layout_style();
+                        let pb = ls.padding().resolve_or_zero(Some(0.0), resolve_calc_value)
+                            + ls.border().resolve_or_zero(Some(0.0), resolve_calc_value);
+                        pb.left + pb.right
+                    };
+                    if let Some(el) = self.doc.nodes[cell.node_id].element_data_mut()
+                        && let Some(il) = el.inline_layout_data.as_mut()
+                        && il.last_break_nowrap.is_some()
+                        && !il.first_line_layout
+                        && il.first_letter.is_none()
+                        && il.layout.inline_boxes().all(|b| b.kind.is_span_edge())
+                    {
+                        let cw = il.content_widths(0.0);
+                        let ceil_lu = |v: f32| ((v / scale * 64.0 - 0.01).ceil() / 64.0);
+                        let lo_raw = (ceil_lu(cw.min) + pbw).max(pbw);
+                        let hi_raw = (ceil_lu(cw.max) + pbw).max(pbw);
+                        let lo = cap(lo_raw).max(floor);
+                        return (lo, cap(hi_raw).max(lo));
+                    }
+                }
+            }
             let lo = cap(measure(self, idx, taffy::AvailableSpace::MinContent)).max(floor);
             (lo, cap(measure(self, idx, taffy::AvailableSpace::MaxContent)).max(lo))
         });
@@ -1928,13 +1999,34 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
     }
     // pyro: a rowspan stops at the end of its row group (the HTML table model;
     // Chromium's effective rowspan), rather than adding implicit rows past it.
-    for cell in cells.iter_mut() {
-        let start = cell.row as usize;
-        let Some(group) = rows.get(start).map(|row| row.group) else { continue };
-        let group_rows = rows[start..].iter().take_while(|row| row.group == group).count() as u16;
-        if let taffy::GridPlacement::Span(span) = cell.style.grid_row.end {
-            if span > group_rows {
-                cell.style.grid_row.end = style_helpers::span(group_rows.max(1));
+    // Fast path: only cells with `Span(span > 1)` can ever exceed their row group,
+    // and we compute `group_rows_remaining` in O(rows) instead of O(cells * rows).
+    let has_multi_rowspan = cells.iter().any(|cell| {
+        matches!(cell.style.grid_row.end, taffy::GridPlacement::Span(span) if span > 1)
+    });
+    if has_multi_rowspan && !rows.is_empty() {
+        let mut group_rows_remaining = vec![0u16; rows.len()];
+        let mut run = 0u16;
+        let mut prev_group = rows[rows.len() - 1].group;
+        for i in (0..rows.len()).rev() {
+            if rows[i].group == prev_group {
+                run = run.saturating_add(1);
+            } else {
+                prev_group = rows[i].group;
+                run = 1;
+            }
+            group_rows_remaining[i] = run;
+        }
+        for cell in cells.iter_mut() {
+            if let taffy::GridPlacement::Span(span) = cell.style.grid_row.end {
+                if span > 1 {
+                    let Some(&group_rows) = group_rows_remaining.get(cell.row as usize) else {
+                        continue;
+                    };
+                    if span > group_rows {
+                        cell.style.grid_row.end = style_helpers::span(group_rows.max(1));
+                    }
+                }
             }
         }
     }
@@ -2228,8 +2320,9 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
         style.border = collapsed_table_border(edges);
         // (The cells' areas the edges were resolved over.)
         let areas = early_areas.unwrap_or_else(|| cell_areas(&cells, edges.rows, edges.columns));
+        let mut cell_style_cache = rustc_hash::FxHashMap::default();
         for (cell, area) in cells.iter_mut().zip(areas) {
-            apply_collapsed_borders(doc, cell, area, edges);
+            apply_collapsed_borders(doc, cell, area, edges, &mut cell_style_cache);
         }
     } else {
         for cell in cells.iter() {
@@ -2410,11 +2503,12 @@ fn apply_collapsed_borders(
     cell: &mut TableCell,
     (r0, c0, r1, c1): (usize, usize, usize, usize),
     edges: &CollapsedEdges,
+    cell_style_cache: &mut rustc_hash::FxHashMap<(usize, Option<[u32; 4]>), Option<ServoArc<style::properties::ComputedValues>>>,
 ) -> bool {
     if r0 >= r1 || c0 >= c1 {
         // pyro: a cell outside the grid's columns has no collapsed borders, as in a
         // fresh build (not those it had where it was before).
-        doc.nodes[cell.node_id].set_collapsed_border(None);
+        doc.nodes[cell.node_id].set_collapsed_border_cached(None, cell_style_cache);
         return false;
     }
     // (On the row-start, column-end, row-end and column-start sides of the area.)
@@ -2449,7 +2543,7 @@ fn apply_collapsed_borders(
     cell.style.border = border;
     cell.min_height = min_height;
     cell.min_width = min_width;
-    doc.nodes[cell.node_id].set_collapsed_border(Some(edges.physical_sides(grid)));
+    doc.nodes[cell.node_id].set_collapsed_border_cached(Some(edges.physical_sides(grid)), cell_style_cache);
     changed
 }
 
@@ -3088,7 +3182,8 @@ fn update_rows(doc: &mut BaseDocument, table: NodeId, ctx: &mut TableContext) ->
                 let area = cell_area(cell, ncols);
                 // (Those collected again are compared with what they were below.)
                 let collected = spans.iter().any(|span| span.contains(&(cell.row as usize)));
-                if apply_collapsed_borders(doc, cell, area, edges) && !collected {
+                let mut cell_style_cache = rustc_hash::FxHashMap::default();
+                if apply_collapsed_borders(doc, cell, area, edges, &mut cell_style_cache) && !collected {
                     doc.nodes[cell.node_id].clear_layout_cache();
                     changed_cells.push(ca + at);
                 }
@@ -4148,6 +4243,33 @@ impl TableTreeWrapper<'_, '_> {
             output.size.width = content.max(min_width).max(own_min.unwrap_or(0.0));
             output.size.height = output.size.height.max(cell.min_height.unwrap_or(0.0));
             return output;
+        }
+        // pyro: during vertical `ComputeSize` (row track sizing), an inline-root cell
+        // in horizontal writing mode with a definite width and no in-flow inline boxes
+        // never depends on whether `available_space.height` is `MinContent` or `MaxContent`.
+        // Normalizing `MaxContent` -> `MinContent` lets Taffy's node layout cache satisfy
+        // `max_content_contribution` directly from the `min_content_contribution` entry.
+        let mut inputs = inputs;
+        if inputs.run_mode == taffy::RunMode::ComputeSize
+            && inputs.axis == taffy::RequestedAxis::Vertical
+            && inputs.known_dimensions.width.is_some()
+            && inputs.known_dimensions.height.is_none()
+            && inputs.available_space.height == taffy::AvailableSpace::MaxContent
+        {
+            let node = &self.doc.nodes[cell.node_id];
+            if node.flags.is_inline_root()
+                && !node.writing_mode().is_vertical()
+                && node
+                    .element_data()
+                    .and_then(|el| el.inline_layout_data.as_ref())
+                    .is_some_and(|il| {
+                        il.layout
+                            .inline_boxes()
+                            .all(|b| b.kind != parley::InlineBoxKind::InFlow)
+                    })
+            {
+                inputs.available_space.height = taffy::AvailableSpace::MinContent;
+            }
         }
         let mut output = self.doc.compute_child_layout(node_id, inputs);
         output.size.height = output.size.height.max(cell.min_height.unwrap_or(0.0));

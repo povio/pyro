@@ -79,7 +79,6 @@ fn blitz_dom_privacy_paint() -> bool {
 }
 use web_time::Instant;
 
-#[cfg(feature = "parallel-construct")]
 use thread_local::ThreadLocal;
 
 /// A user-agent stylesheet, parsed with a read-only lock so that it can be shared between documents.
@@ -516,9 +515,10 @@ pub struct BaseDocument {
     // Parley contexts
     /// A Parley font context
     pub(crate) font_ctx: Arc<Mutex<parley::FontContext>>,
-    #[cfg(feature = "parallel-construct")]
-    /// Thread-and-document-local copies to the font context
+    /// Thread-and-document-local copies of the font context (used by parallel inline construction)
     pub(crate) thread_font_contexts: ThreadLocal<RefCell<Box<FontContext>>>,
+    /// Thread-and-document-local Parley layout contexts (used by parallel inline construction)
+    pub(crate) thread_layout_contexts: ThreadLocal<RefCell<Box<parley::LayoutContext<TextBrush>>>>,
     /// A Parley layout context
     pub(crate) layout_ctx: parley::LayoutContext<TextBrush>,
     /// pyro: the `font-family` names `@font-face` rules registered each font file under, by blob
@@ -664,6 +664,17 @@ pub struct BaseDocument {
     /// style (`BaseDocument::has_sticky`). Entries whose node is gone or no
     /// longer sticky are dropped after each traversal.
     pub(crate) sticky_nodes: HashSet<NodeId>,
+    /// pyro: nodes whose primary style has a non-empty `backdrop-filter` or a
+    /// `mix-blend-mode != normal`. Maintained during style traversal and synthetic
+    /// pseudo-element styling so `blitz-paint`'s `document_effects` is O(1) when empty
+    /// instead of scanning every node in the tree.
+    pub(crate) effect_nodes: HashSet<NodeId>,
+    /// pyro: nodes whose primary style has `ComputedValueFlags::USES_CONTAINER_UNITS`,
+    /// making `has_queried_container_units` O(1) instead of scanning every node.
+    pub(crate) container_unit_nodes: HashSet<NodeId>,
+    /// pyro: whether a restyle since the last layout produced damage reaching layout
+    /// (`layout::damage::reaches_layout`), making `has_layout_damage` O(1) on layout damage.
+    pub(crate) has_layout_damage: bool,
     /// pyro: the elements whose primary style the style traversals
     /// replaced since [`BaseDocument::take_style_changes`], with the style
     /// before and after (a transition's before-change and after-change
@@ -1104,8 +1115,8 @@ impl BaseDocument {
             font_ctx,
             font_face_families: HashMap::new(),
             square_fonts: HashMap::new(),
-            #[cfg(feature = "parallel-construct")]
             thread_font_contexts: ThreadLocal::new(),
+            thread_layout_contexts: ThreadLocal::new(),
             layout_ctx: {
                 let mut layout_ctx = parley::LayoutContext::new();
                 layout_ctx.set_line_break_override(config.line_break_override);
@@ -1151,6 +1162,9 @@ impl BaseDocument {
             run_in_targets: std::collections::HashMap::new(),
             oof_hoisted: HashSet::new(),
             sticky_nodes: HashSet::new(),
+            effect_nodes: HashSet::new(),
+            container_unit_nodes: HashSet::new(),
+            has_layout_damage: false,
             style_changes: Vec::new(),
             scroll_group_moves: Vec::new(),
             timeline_scroll: Default::default(),
@@ -2922,6 +2936,17 @@ impl BaseDocument {
 
     /// pyro: drops the used `anchor()`/`anchor-size()` px recorded for `node`
     /// ([`Self::record_anchor_used`]): the next ones it records start no transition from them.
+    /// pyro: upgrade a style-only document's empty `FontContext` to the
+    /// renderer's full system `FontContext` before its first layout/paint.
+    pub fn replace_font_ctx(&mut self, mut font_ctx: FontContext) {
+        font_ctx.source_cache.make_shared();
+        if let Ok(mut guard) = self.font_ctx.lock() {
+            *guard = font_ctx;
+        }
+        self.thread_font_contexts.clear();
+        self.thread_layout_contexts.clear();
+    }
+
     pub(crate) fn forget_anchor_used(&self, node: NodeId) {
         if self.anchor_used.borrow_mut().remove(&node).is_some() {
             self.anchor_used_changed.borrow_mut().remove(&node);
@@ -2998,6 +3023,24 @@ impl BaseDocument {
             .iter()
             .copied()
             .filter(|id| self.nodes.get(*id).is_some_and(crate::stylo::is_sticky))
+    }
+
+    /// pyro: the nodes whose primary style has a non-empty `backdrop-filter` or
+    /// `mix-blend-mode != normal`.
+    pub fn effect_nodes(&self) -> &HashSet<NodeId> {
+        &self.effect_nodes
+    }
+
+    /// pyro: records `id` in `effect_nodes` / `container_unit_nodes` when a synthetic or
+    /// pseudo-element node receives a primary style outside `RecalcStyle`.
+    #[inline]
+    pub(crate) fn note_tracked_style(&mut self, id: NodeId, style: &style::properties::ComputedValues) {
+        if crate::stylo::has_document_effects(style) {
+            self.effect_nodes.insert(id);
+        }
+        if crate::stylo::uses_container_units(style) {
+            self.container_unit_nodes.insert(id);
+        }
     }
 
     /// pyro: whether a `resolve` could change anything: a resource arrived (it is
@@ -3310,19 +3353,11 @@ impl BaseDocument {
                     }
                 }
 
-                #[cfg(feature = "parallel-construct")]
-                {
-                    rayon::broadcast(|_ctx| {
-                        let mut font_ctx = self
-                            .thread_font_contexts
-                            .get_or(|| RefCell::new(Box::new(global_font_ctx.clone())))
-                            .borrow_mut();
-                        font_ctx
-                            .collection
-                            .register_fonts(font.clone(), Some(info_override));
-                    });
-                }
                 drop(global_font_ctx);
+                // pyro: drop per-thread Parley font/layout clones so parallel inline construction
+                // picks up the newly registered font without waking rayon threads here.
+                self.thread_font_contexts.clear();
+                self.thread_layout_contexts.clear();
 
                 // Reshaping updates text advances. Font-relative values in computed
                 // styles (including pseudo-elements) also need the new metrics.

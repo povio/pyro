@@ -167,16 +167,45 @@ impl Dom {
         self.enqueue_custom_reactions(root, CustomReaction::Adopted { old, new });
     }
 
-    /// DOM "handle attribute changes", the custom element part: an
+    pub(crate) fn contains_css_url_icase(s: &str) -> bool {
+    let b = s.as_bytes();
+    if b.len() < 4 {
+        return false;
+    }
+    for i in 0..=b.len() - 4 {
+        if b[i].eq_ignore_ascii_case(&b'u')
+            && b[i + 1].eq_ignore_ascii_case(&b'r')
+            && b[i + 2].eq_ignore_ascii_case(&b'l')
+            && b[i + 3] == b'('
+        {
+            return true;
+        }
+        if i + 10 <= b.len()
+            && b[i].eq_ignore_ascii_case(&b'i')
+            && b[i..i + 10].eq_ignore_ascii_case(b"image-set(")
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// DOM "handle attribute changes", the custom element part: an
     /// `attributeChangedCallback` reaction when `i`'s definition observes
     /// `name`. Inlined so the common case is one flag test.
     #[inline]
     pub(crate) fn attribute_changed(&mut self, i: u32, name: &QualName, old: Option<&str>, new: Option<&str>) {
-        if !self.inline_transitions_seen
+        if (!self.inline_transitions_seen || !self.inline_url_seen)
             && name.local == markup5ever::local_name!("style")
-            && new.is_some_and(|v| v.contains("transition"))
         {
-            self.inline_transitions_seen = true;
+            if let Some(v) = new {
+                if !self.inline_transitions_seen && v.contains("transition") {
+                    self.inline_transitions_seen = true;
+                }
+                if !self.inline_url_seen && Self::contains_css_url_icase(v) {
+                    self.inline_url_seen = true;
+                }
+            }
         }
         if name.ns == markup5ever::ns!() && &*name.local == "popover" {
             self.popover_attribute_changed(i, old, new);

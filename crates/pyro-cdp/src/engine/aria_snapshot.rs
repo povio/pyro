@@ -23,7 +23,7 @@ use pyro_dom::{Dom, NodeId, NodeKind};
 use pyro_webapi::PageDom;
 use serde_json::{json, Map, Value};
 
-use super::driver::{accessible_name, attr, hidden_for_aria, js_number, local, natively_disabled, role_of};
+use super::driver::{accessible_name, attr, hidden_for_aria, js_number, local, natively_disabled, role_of_str};
 
 /// Most nodes one snapshot holds; past it the read fails instead of
 /// building an unbounded reply.
@@ -355,18 +355,19 @@ impl<'a, 'p> Walk<'a, 'p> {
             return Some(n);
         }
         // AI mode's `includeGenericRole`: no role is `generic`.
-        let role = match role_of(dom, id) {
+        let r = match role_of_str(dom, id) {
             Some(r) => r,
-            None if self.ai.is_some() => "generic".into(),
+            None if self.ai.is_some() => "generic",
             None => return None,
         };
-        if matches!(role.as_str(), "presentation" | "none") {
+        if matches!(r, "presentation" | "none") {
             return None;
         }
-        let r = role.as_str();
-        let display = self.layout.computed_style_value(dom, id, "display");
         // Playwright's `computeBox` calls only `display: inline` inline.
-        if r == "generic" && display == "inline" && only_text_child(dom, id) {
+        if r == "generic"
+            && only_text_child(dom, id)
+            && self.layout.computed_style_value(dom, id, "display") == "inline"
+        {
             return None;
         }
         let name = squash(&accessible_name(dom, self.layout, self.doc, id));
@@ -484,7 +485,7 @@ impl<'a, 'p> Walk<'a, 'p> {
 /// `collapse`) with an area; a `display: contents` element through its
 /// children (an element child visible, or a text child with a box).
 pub(super) fn box_visible(dom: &Dom, layout: &Layout, id: NodeId) -> bool {
-    if layout.computed_style_value(dom, id, "display") == "contents" {
+    if layout.style().computed(dom, id).is_some_and(|c| c.display_contents) {
         return dom.children(id).into_iter().flatten().any(|c| match dom.node(c).map(|n| &n.kind) {
             Ok(NodeKind::Element(_)) => box_visible(dom, layout, c),
             Ok(NodeKind::Text(t)) => {
@@ -498,6 +499,22 @@ pub(super) fn box_visible(dom: &Dom, layout: &Layout, id: NodeId) -> bool {
     layout.is_visible(dom, id)
         && !layout.style().has_visibility_hidden_inherited(dom, id)
         && layout.client_rect(dom, id).is_some_and(|r| r.width > 0.0 && r.height > 0.0)
+}
+
+/// Like [`box_visible`], reusing an already-computed `client_rect` to avoid a
+/// redundant layout query.
+pub(super) fn box_visible_with_rect(
+    dom: &Dom,
+    layout: &Layout,
+    id: NodeId,
+    rect: Option<pyro_dom::layout::Rect>,
+) -> bool {
+    if layout.style().computed(dom, id).is_some_and(|c| c.display_contents) {
+        return box_visible(dom, layout, id);
+    }
+    layout.is_visible(dom, id)
+        && !layout.style().has_visibility_hidden_inherited(dom, id)
+        && rect.is_some_and(|r| r.width > 0.0 && r.height > 0.0)
 }
 
 fn only_text_child(dom: &Dom, id: NodeId) -> bool {
@@ -527,13 +544,16 @@ fn aria_disabled(dom: &Dom, id: NodeId, ancestor: bool) -> bool {
     let mut cur = Some(id);
     let mut is_ancestor = ancestor;
     while let Some(n) = cur {
-        if !is_ancestor && !role_of(dom, n).is_some_and(|r| DISABLED_ROLES.contains(&r.as_str())) {
+        if !is_ancestor && !role_of_str(dom, n).is_some_and(|r| DISABLED_ROLES.contains(&r)) {
             return false;
         }
-        match attr(dom, n, "aria-disabled").map(|v| v.to_ascii_lowercase()).as_deref() {
-            Some("true") => return true,
-            Some("false") => return false,
-            _ => {}
+        if let Some(v) = attr(dom, n, "aria-disabled") {
+            if v.eq_ignore_ascii_case("true") {
+                return true;
+            }
+            if v.eq_ignore_ascii_case("false") {
+                return false;
+            }
         }
         is_ancestor = true;
         cur = dom.parent_element(n).ok().flatten();

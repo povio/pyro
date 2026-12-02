@@ -84,6 +84,21 @@ struct Entry {
     name: Option<QualName>,
     parent: Option<u64>,
     children: Vec<u64>,
+    /// Whether this element currently has any engine-reserved / state attributes
+    /// stored outside `el.attrs.inner` (so diffing must consult `el.attrs.wire`).
+    has_reserved: bool,
+}
+
+/// Reusable scratch buffers kept on [`Mirror`] across `apply` diffs so
+/// incremental diffs do not allocate fresh hash maps and sets every frame.
+#[derive(Default)]
+struct DiffScratch {
+    index: FxHashMap<u64, usize>,
+    kids: FxHashMap<u64, Vec<u64>>,
+    removed: FxHashSet<u64>,
+    replace: FxHashSet<u64>,
+    created: FxHashSet<u64>,
+    content_dirty: Vec<bool>,
 }
 
 pub(crate) struct Mirror {
@@ -119,6 +134,11 @@ pub(crate) struct Mirror {
     /// per-frame temporary transition-tree clears until the transition ends.
     pub(crate) transition_old_styles: FxHashMap<NodeId, Vec<(String, String)>>,
     pub(crate) transition_old_classes: FxHashMap<NodeId, Vec<(String, Vec<style::Atom>)>>,
+    /// Scratch buffers reused across [`Mirror::apply`] calls.
+    scratch: DiffScratch,
+    /// `true` once the mirror's `BaseDocument` has been given the full system
+    /// `FontContext` (deferred when built for `style_only` queries).
+    pub(crate) has_system_fonts: bool,
 }
 
 /// A bitmap given to an element, and the poster image it replaced (videos).
@@ -183,9 +203,32 @@ fn name_of(kind: &TreeKind) -> Option<QualName> {
     }
 }
 
-/// Keys of the children of each node, and of the top level.
-fn children_of(tree: &Tree) -> (FxHashMap<u64, Vec<u64>>, Vec<u64>) {
-    let mut kids: FxHashMap<u64, Vec<u64>> = FxHashMap::with_capacity_and_hasher(tree.nodes.len(), Default::default());
+fn is_reserved_attr(nonce: &str, name: &QualName) -> bool {
+    if blitz_dom::engine_field(nonce, name).is_some() {
+        return true;
+    }
+    if nonce.is_empty() {
+        &*name.ns == blitz_dom::PYRO_STATE_NS
+    } else {
+        name.ns
+            .strip_prefix(blitz_dom::PYRO_STATE_NS)
+            .and_then(|rest| rest.strip_prefix(':'))
+            == Some(nonce)
+    }
+}
+
+fn kind_has_reserved(nonce: &str, kind: &TreeKind) -> bool {
+    match kind {
+        TreeKind::Element { attrs, .. } => attrs.iter().any(|(a, _)| is_reserved_attr(nonce, a)),
+        TreeKind::Text(_) => false,
+    }
+}
+
+/// Keys of the children of each node, and of the top level, reusing `kids`.
+fn children_of_into(tree: &Tree, kids: &mut FxHashMap<u64, Vec<u64>>) -> Vec<u64> {
+    for v in kids.values_mut() {
+        v.clear();
+    }
     let mut top = Vec::new();
     for n in &tree.nodes {
         if n.parent == TOP {
@@ -194,6 +237,13 @@ fn children_of(tree: &Tree) -> (FxHashMap<u64, Vec<u64>>, Vec<u64>) {
             kids.entry(tree.nodes[n.parent as usize].key).or_default().push(n.key);
         }
     }
+    top
+}
+
+/// Keys of the children of each node, and of the top level.
+fn children_of(tree: &Tree) -> (FxHashMap<u64, Vec<u64>>, Vec<u64>) {
+    let mut kids: FxHashMap<u64, Vec<u64>> = FxHashMap::with_capacity_and_hasher(tree.nodes.len(), Default::default());
+    let top = children_of_into(tree, &mut kids);
     (kids, top)
 }
 
@@ -221,6 +271,7 @@ impl Mirror {
         let mut nodes: FxHashMap<u64, Entry> =
             FxHashMap::with_capacity_and_hasher(tree.nodes.len(), Default::default());
         let mut keys = Vec::new();
+        let nonce = doc.snapshot_nonce().to_owned();
         {
             let mut m = doc.mutate();
             let mut ids = Vec::with_capacity(tree.nodes.len());
@@ -237,6 +288,7 @@ impl Mirror {
                     name: name_of(&n.kind),
                     parent: parent_key,
                     children: kids.get(&n.key).cloned().unwrap_or_default(),
+                    has_reserved: kind_has_reserved(&nonce, &n.kind),
                 };
                 if nodes.insert(n.key, entry).is_some() {
                     return Err(Rebuild::Malformed);
@@ -263,6 +315,8 @@ impl Mirror {
             undisplayed: Default::default(),
             transition_old_styles: Default::default(),
             transition_old_classes: Default::default(),
+            scratch: DiffScratch::default(),
+            has_system_fonts: true,
         };
         mirror.debug_check_keys();
         Ok(mirror)
@@ -518,36 +572,47 @@ impl Mirror {
             return Ok(0);
         }
         let new = &tree.nodes;
-        let mut index: FxHashMap<u64, usize> = FxHashMap::with_capacity_and_hasher(new.len(), Default::default());
+        let Mirror { doc, nodes, keys, top: old_top, scratch, .. } = self;
+        let nonce = doc.snapshot_nonce().to_owned();
+
+        scratch.index.clear();
+        scratch.index.reserve(new.len().saturating_sub(scratch.index.capacity()));
         for (i, n) in new.iter().enumerate() {
-            if index.insert(n.key, i).is_some() {
+            if scratch.index.insert(n.key, i).is_some() {
                 return Err(Rebuild::Malformed);
             }
         }
-        let (kids, top) = children_of(tree);
+        let top = children_of_into(tree, &mut scratch.kids);
 
         // Gone, or now a node of another kind under the same key.
-        let mut removed: FxHashSet<u64> = self
-            .nodes
-            .iter()
-            .filter(|(key, e)| match index.get(*key) {
+        scratch.removed.clear();
+        for (key, e) in nodes.iter() {
+            let gone = match scratch.index.get(key) {
                 None => true,
                 Some(&i) => e.name != name_of(&new[i].kind),
-            })
-            .map(|(k, _)| *k)
-            .collect();
+            };
+            if gone {
+                scratch.removed.insert(*key);
+            }
+        }
         // Elements blitz-dom sets up once, when it builds their box, are
         // replaced when they change: a `<textarea>` (its editor takes the
         // text) and an `<input>` whose type changed. Their children are kept
         // and moved into the new element.
         let empty = Vec::new();
-        let mut replace = FxHashSet::default();
+        scratch.replace.clear();
+        scratch.content_dirty.clear();
+        scratch.content_dirty.resize(new.len(), false);
         for (i, n) in new.iter().enumerate() {
-            let dirty = match self.nodes.get(&n.key) {
-                None => true,
-                Some(e) => differs(&self.doc, e.id, &n.kind) || e.children != *kids.get(&n.key).unwrap_or(&empty),
+            let (content_dirty, children_dirty) = match nodes.get(&n.key) {
+                None => (true, true),
+                Some(e) => {
+                    let cd = differs(doc, e.id, &n.kind, e.has_reserved);
+                    scratch.content_dirty[i] = cd;
+                    (cd, e.children != *scratch.kids.get(&n.key).unwrap_or(&empty))
+                }
             };
-            if !dirty {
+            if !(content_dirty || children_dirty) {
                 continue;
             }
             let mut j = i as u32;
@@ -566,7 +631,7 @@ impl Mirror {
                 if name.local == blitz_dom::local_name!("input") {
                     let is_type = |a: &QualName| a.local == blitz_dom::local_name!("type");
                     let now = attrs.iter().find(|(a, _)| is_type(a)).map(|(_, v)| v.to_ascii_lowercase());
-                    let before = self.nodes.get(&n.key).and_then(|e| self.doc.get_node(e.id)).and_then(|node| {
+                    let before = nodes.get(&n.key).and_then(|e| doc.get_node(e.id)).and_then(|node| {
                         let el = node.element_data()?;
                         el.attrs.iter().find(|a| is_type(&a.name)).map(|a| a.value.to_ascii_lowercase())
                     });
@@ -575,30 +640,30 @@ impl Mirror {
                     }
                 }
             }
-            if let Some(key) = outer.filter(|k| self.nodes.contains_key(k)) {
-                replace.insert(key);
+            if let Some(key) = outer.filter(|k| nodes.contains_key(k)) {
+                scratch.replace.insert(key);
             }
         }
-        removed.extend(replace);
-        let created = new.iter().filter(|n| !self.nodes.contains_key(&n.key) || removed.contains(&n.key)).count();
-        if (removed.len() + created) * 2 > new.len().max(self.nodes.len()) {
+        scratch.removed.extend(scratch.replace.iter().copied());
+        let created_count =
+            new.iter().filter(|n| !nodes.contains_key(&n.key) || scratch.removed.contains(&n.key)).count();
+        if (scratch.removed.len() + created_count) * 2 > new.len().max(nodes.len()) {
             return Err(Rebuild::Changes);
         }
 
         let mut mutations = 0u32;
-        let Mirror { doc, nodes, keys, top: old_top, .. } = self;
         let mut m = doc.mutate();
 
         // 1. Drop removed subtrees, keeping the nodes in them that survive
         // (moved elsewhere): they are detached first and placed below.
-        for key in &removed {
-            let parent_removed = nodes[key].parent.is_some_and(|p| removed.contains(&p));
+        for key in &scratch.removed {
+            let parent_removed = nodes[key].parent.is_some_and(|p| scratch.removed.contains(&p));
             if parent_removed {
                 continue;
             }
             let mut stack: Vec<u64> = nodes[key].children.clone();
             while let Some(k) = stack.pop() {
-                if removed.contains(&k) {
+                if scratch.removed.contains(&k) {
                     stack.extend(nodes[&k].children.iter().copied());
                 } else if let Some(e) = nodes.get(&k) {
                     m.remove_node(e.id);
@@ -607,24 +672,33 @@ impl Mirror {
             m.remove_and_drop_node(nodes[key].id);
             mutations += 1;
         }
-        for key in &removed {
+        for key in &scratch.removed {
             if let Some(e) = nodes.remove(key) {
                 set_key(keys, e.id, None);
             }
         }
 
         // 2. Create new nodes (detached; placed below), update changed ones.
-        let mut created = FxHashSet::default();
-        for n in new {
-            match nodes.get(&n.key) {
+        scratch.created.clear();
+        for (i, n) in new.iter().enumerate() {
+            match nodes.get_mut(&n.key) {
                 None => {
-                    created.insert(n.key);
+                    scratch.created.insert(n.key);
                     let id = create(&mut m, &n.kind);
-                    nodes.insert(n.key, Entry { id, name: name_of(&n.kind), parent: None, children: Vec::new() });
+                    let has_reserved = kind_has_reserved(&nonce, &n.kind);
+                    nodes.insert(
+                        n.key,
+                        Entry { id, name: name_of(&n.kind), parent: None, children: Vec::new(), has_reserved },
+                    );
                     set_key(keys, id, Some(n.key));
                     mutations += 1;
                 }
-                Some(e) => mutations += update(&mut m, e.id, &n.kind) as u32,
+                Some(e) => {
+                    if scratch.content_dirty[i] {
+                        update_known_dirty(&mut m, e.id, &n.kind, &mut e.has_reserved);
+                        mutations += 1;
+                    }
+                }
             }
         }
 
@@ -632,13 +706,13 @@ impl Mirror {
         // top-down, as a parser would).
         let root = m.doc.root_node().id;
         // A replaced node keeps its key: its parent's key list looks the same.
-        let renewed = |want: &[u64]| want.iter().any(|k| created.contains(k));
+        let renewed = |want: &[u64]| want.iter().any(|k| scratch.created.contains(k));
         if *old_top != top || renewed(&top) {
             mutations += reorder(&mut m, root, &top, nodes);
             *old_top = top.clone();
         }
         for n in new {
-            let want = kids.get(&n.key).unwrap_or(&empty);
+            let want = scratch.kids.get(&n.key).unwrap_or(&empty);
             let e = &nodes[&n.key];
             if e.children != *want || renewed(want) {
                 let id = e.id;
@@ -690,6 +764,9 @@ impl Mirror {
     /// from a list and not placed elsewhere are removed. `Err`: the delta
     /// does not fit this document (the caller sends the whole tree).
     pub(crate) fn apply_delta(&mut self, ops: &[DeltaOp]) -> Result<u32, Rebuild> {
+        if ops.is_empty() {
+            return Ok(0);
+        }
         // Check first: nothing is applied from a delta that does not fit.
         // Nodes the ops before (and the current one) create.
         let mut created: FxHashSet<u64> = FxHashSet::default();
@@ -729,28 +806,37 @@ impl Mirror {
             }
         }
         let mut mutations = 0u32;
+        let nonce = self.doc.snapshot_nonce().to_owned();
         let Mirror { doc, nodes, keys, top, .. } = self;
         let mut m = doc.mutate();
         let mut dropped: Vec<(u64, Option<u64>)> = Vec::new();
         for op in ops {
             match op {
                 DeltaOp::Node { key, kind } => {
-                    mutations += update(&mut m, nodes[key].id, kind) as u32;
+                    let e = nodes.get_mut(key).expect("entry");
+                    mutations += update(&mut m, e.id, kind, &mut e.has_reserved) as u32;
                 }
                 DeltaOp::Children { parent, kids, nodes: sub } => {
                     // The inserted subtrees: new nodes created, moved ones updated.
                     for n in sub {
-                        match nodes.get(&n.key) {
+                        match nodes.get_mut(&n.key) {
                             None => {
                                 let id = create(&mut m, &n.kind);
+                                let has_reserved = kind_has_reserved(&nonce, &n.kind);
                                 nodes.insert(
                                     n.key,
-                                    Entry { id, name: name_of(&n.kind), parent: None, children: Vec::new() },
+                                    Entry {
+                                        id,
+                                        name: name_of(&n.kind),
+                                        parent: None,
+                                        children: Vec::new(),
+                                        has_reserved,
+                                    },
                                 );
                                 set_key(keys, id, Some(n.key));
                                 mutations += 1;
                             }
-                            Some(e) => mutations += update(&mut m, e.id, &n.kind) as u32,
+                            Some(e) => mutations += update(&mut m, e.id, &n.kind, &mut e.has_reserved) as u32,
                         }
                     }
                     let mut kids_of: FxHashMap<u64, Vec<u64>> = FxHashMap::default();
@@ -832,25 +918,30 @@ impl Mirror {
     /// blitz-dom sets up an `<input>` once, when it builds its box: a new
     /// `type` replaces the element (the whole-tree path does that).
     fn needs_replacing(&self, id: NodeId, kind: &TreeKind) -> bool {
-        let TreeKind::Element { name, attrs } = kind else { return false };
-        if name.local != blitz_dom::local_name!("input") {
-            return false;
-        }
-        let is_type = |a: &QualName| a.local == blitz_dom::local_name!("type");
-        let now = attrs.iter().find(|(a, _)| is_type(a)).map(|(_, v)| v.to_ascii_lowercase());
-        let before = self.doc.get_node(id).and_then(|node| {
-            let el = node.element_data()?;
-            el.attrs.iter().find(|a| is_type(&a.name)).map(|a| a.value.to_ascii_lowercase())
-        });
-        // pyro: within the plain text field states (no type, text, search, tel, url, email) the
-        // element keeps the same text input data, so a switch updates in place. Danex's search box
-        // toggles text/search as it is used, and each switch rebuilt the whole document.
-        let text_field = |t: &Option<String>| matches!(t.as_deref(), None | Some("text" | "search" | "tel" | "url" | "email"));
-        if text_field(&now) && text_field(&before) {
-            return false;
-        }
-        now != before
+        needs_replacing_doc(&self.doc, id, kind)
     }
+}
+
+fn needs_replacing_doc(doc: &BaseDocument, id: NodeId, kind: &TreeKind) -> bool {
+    let TreeKind::Element { name, attrs } = kind else { return false };
+    if name.local != blitz_dom::local_name!("input") {
+        return false;
+    }
+    let is_type = |a: &QualName| a.local == blitz_dom::local_name!("type");
+    let now = attrs.iter().find(|(a, _)| is_type(a)).map(|(_, v)| v.to_ascii_lowercase());
+    let before = doc.get_node(id).and_then(|node| {
+        let el = node.element_data()?;
+        el.attrs.iter().find(|a| is_type(&a.name)).map(|a| a.value.to_ascii_lowercase())
+    });
+    // pyro: within the plain text field states (no type, text, search, tel, url, email) the
+    // element keeps the same text input data, so a switch updates in place. Danex's search box
+    // toggles text/search as it is used, and each switch rebuilt the whole document.
+    let text_field =
+        |t: &Option<String>| matches!(t.as_deref(), None | Some("text" | "search" | "tel" | "url" | "email"));
+    if text_field(&now) && text_field(&before) {
+        return false;
+    }
+    now != before
 }
 
 /// The keys of `old` that are not in `new`, in `old`'s order. Keys are
@@ -894,16 +985,28 @@ fn set_key(keys: &mut Vec<(NodeId, u64)>, id: NodeId, key: Option<u64>) {
 /// Whether Blitz node `id` differs from `kind`: its text, or its attributes
 /// (one not wanted, or a wanted name and value missing), as [`update`]
 /// brings them over. A node of the other kind differs.
-fn differs(doc: &BaseDocument, id: NodeId, kind: &TreeKind) -> bool {
+fn differs(doc: &BaseDocument, id: NodeId, kind: &TreeKind, has_reserved: bool) -> bool {
     let Some(node) = doc.get_node(id) else { return true };
     match kind {
         TreeKind::Text(t) => node.text_data().is_none_or(|text| text.content != *t),
         TreeKind::Element { attrs, .. } => match node.element_data() {
             None => true,
             Some(el) => {
+                let nonce = doc.snapshot_nonce();
+                if !has_reserved && !attrs.iter().any(|(n, _)| is_reserved_attr(nonce, n)) {
+                    let have = el.attrs.as_slice();
+                    // Fast path: identical length and order (99%+ of unchanged elements).
+                    if have.len() == attrs.len()
+                        && have.iter().zip(attrs).all(|(a, (n, v))| a.name == *n && a.value == *v)
+                    {
+                        return false;
+                    }
+                    return have.iter().any(|a| !attrs.iter().any(|(n, _)| *n == a.name))
+                        || attrs.iter().any(|(n, v)| !have.iter().any(|a| a.name == *n && a.value == *v));
+                }
                 // pyro: as the tree carries them: the engine's under their nonce names
                 // (`Attributes::wire`), which the element keeps apart from its own.
-                let have = el.attrs.wire(doc.snapshot_nonce());
+                let have = el.attrs.wire(nonce);
                 have.iter().any(|(a, _)| !attrs.iter().any(|(n, _)| n == a))
                     || attrs.iter().any(|(n, v)| !have.iter().any(|(a, w)| a == n && w == v))
             }
@@ -913,43 +1016,87 @@ fn differs(doc: &BaseDocument, id: NodeId, kind: &TreeKind) -> bool {
 
 /// Brings an existing node to `kind` (same element name or both text),
 /// comparing against what Blitz holds now. Returns whether it changed it.
-fn update(m: &mut DocumentMutator<'_>, id: NodeId, kind: &TreeKind) -> bool {
-    if !differs(m.doc, id, kind) {
+fn update(m: &mut DocumentMutator<'_>, id: NodeId, kind: &TreeKind, has_reserved: &mut bool) -> bool {
+    if !differs(m.doc, id, kind, *has_reserved) {
         return false;
     }
+    update_known_dirty(m, id, kind, has_reserved);
+    true
+}
+
+/// Applies `kind` to an existing node that [`differs`] already determined has
+/// changed, without running `differs` a second time.
+fn update_known_dirty(m: &mut DocumentMutator<'_>, id: NodeId, kind: &TreeKind, has_reserved: &mut bool) {
     note_sprite(kind);
     match kind {
         TreeKind::Text(t) => m.set_node_text(id, t),
         TreeKind::Element { name: tag, attrs } => {
-            let el = m.doc.get_node(id).and_then(|n| n.element_data());
             let nonce = m.doc.snapshot_nonce().to_owned();
-            let current: Vec<(QualName, String)> = el.map(|e| e.attrs.wire(&nonce)).unwrap_or_default();
+            let incoming_reserved = attrs.iter().any(|(n, _)| is_reserved_attr(&nonce, n));
+            let el = m.doc.get_node(id).and_then(|n| n.element_data());
             let has_checkbox = el.is_some_and(|e| e.checkbox_input_checked().is_some());
-            for (name, _) in &current {
-                if !attrs.iter().any(|(n, _)| n == name) {
-                    m.clear_attribute(id, name.clone());
+            if !*has_reserved && !incoming_reserved {
+                // Zero-clone diff against `el.attrs.as_slice()`: only collect the
+                // attribute names to clear and indices of `attrs` to set.
+                let (to_clear, to_set): (Vec<QualName>, Vec<usize>) = match el {
+                    Some(e) => {
+                        let have = e.attrs.as_slice();
+                        let clear = have
+                            .iter()
+                            .filter(|a| !attrs.iter().any(|(n, _)| *n == a.name))
+                            .map(|a| a.name.clone())
+                            .collect();
+                        let set = attrs
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, (n, v))| !have.iter().any(|a| a.name == *n && a.value == *v))
+                            .map(|(i, _)| i)
+                            .collect();
+                        (clear, set)
+                    }
+                    None => (Vec::new(), (0..attrs.len()).collect()),
+                };
+                for name in to_clear {
+                    m.clear_attribute(id, name);
                 }
-            }
-            for (name, value) in attrs {
-                if !current.iter().any(|(n, v)| n == name && v == value) {
+                for i in to_set {
+                    let (name, value) = &attrs[i];
                     if has_checkbox
                         && tag.local == blitz_dom::local_name!("input")
                         && name.local == blitz_dom::local_name!("checked")
                     {
-                        // blitz-dom checks a built box only for a value that
-                        // parses as a bool, while a parsed `checked=""` checks
-                        // it. Before the box is built the attribute is what it
-                        // reads, and a bool there would make blitz-dom push a
-                        // second, HTML-namespaced `checked` that the next sync
-                        // would take away again.
                         m.set_attribute(id, name.clone(), "true");
                     }
                     m.set_attribute(id, name.clone(), value);
                 }
+            } else {
+                let current: Vec<(QualName, String)> = el.map(|e| e.attrs.wire(&nonce)).unwrap_or_default();
+                for (name, _) in &current {
+                    if !attrs.iter().any(|(n, _)| n == name) {
+                        m.clear_attribute(id, name.clone());
+                    }
+                }
+                for (name, value) in attrs {
+                    if !current.iter().any(|(n, v)| n == name && v == value) {
+                        if has_checkbox
+                            && tag.local == blitz_dom::local_name!("input")
+                            && name.local == blitz_dom::local_name!("checked")
+                        {
+                            // blitz-dom checks a built box only for a value that
+                            // parses as a bool, while a parsed `checked=""` checks
+                            // it. Before the box is built the attribute is what it
+                            // reads, and a bool there would make blitz-dom push a
+                            // second, HTML-namespaced `checked` that the next sync
+                            // would take away again.
+                            m.set_attribute(id, name.clone(), "true");
+                        }
+                        m.set_attribute(id, name.clone(), value);
+                    }
+                }
+                *has_reserved = incoming_reserved;
             }
         }
     }
-    true
 }
 
 /// Makes `want` the children of `parent`, moving as few nodes as it can
@@ -1070,7 +1217,7 @@ mod reorder_tests {
             let mut nodes: FxHashMap<u64, Entry> = FxHashMap::default();
             let mut entry = |m: &mut DocumentMutator<'_>, key: u64| {
                 let id = m.create_element(blitz_dom::qual_name!("span"), vec![]);
-                nodes.insert(key, Entry { id, name: None, parent: None, children: Vec::new() });
+                nodes.insert(key, Entry { id, name: None, parent: None, children: Vec::new(), has_reserved: false });
                 id
             };
             // Children 0..5 and 9 (dropped); 7 is new.
@@ -1106,7 +1253,7 @@ mod reorder_tests {
         let mut entry = |m: &mut DocumentMutator<'_>, key: u64, tag: &str| {
             let name = QualName::new(None, blitz_dom::ns!(html), tag.into());
             let id = m.create_element(name, vec![]);
-            nodes.insert(key, Entry { id, name: None, parent: None, children: Vec::new() });
+            nodes.insert(key, Entry { id, name: None, parent: None, children: Vec::new(), has_reserved: false });
             id
         };
         let parent = entry(&mut m, 0, "div");
