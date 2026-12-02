@@ -1142,8 +1142,20 @@ impl LayoutPassState<'_> {
                 output
             }
             ChildLayout::Block => compute_block_layout(self, node_id, inputs, block_ctx),
-            ChildLayout::FlowRoot => compute_block_layout(self, node_id, inputs, None),
-            ChildLayout::Inline => self.inline_layout(node_id, inputs, block_ctx),
+            ChildLayout::FlowRoot => {
+                if self.is_permission_element(dom_node_id(node_id)) {
+                    self.permission_element_layout(node_id, inputs, false)
+                } else {
+                    compute_block_layout(self, node_id, inputs, None)
+                }
+            }
+            ChildLayout::Inline => {
+                if self.is_permission_element(dom_node_id(node_id)) {
+                    self.permission_element_layout(node_id, inputs, true)
+                } else {
+                    self.inline_layout(node_id, inputs, block_ctx)
+                }
+            }
             ChildLayout::Flex => self.flexbox_layout(node_id, inputs),
             ChildLayout::Grid => self.grid_layout(node_id, inputs),
             ChildLayout::Table => self.compute_table_root_layout(node_id, inputs),
@@ -1185,6 +1197,107 @@ impl LayoutPassState<'_> {
         };
         output.oof_candidates = inner.oof_candidates;
         output.oof_positioning_area = inner.oof_positioning_area;
+    }
+
+    #[inline]
+    fn is_permission_element(&self, dom_id: crate::NodeId) -> bool {
+        self.nodes.get(dom_id).and_then(|n| n.element_data()).is_some_and(|e| {
+            e.name.ns == markup5ever::ns!(html)
+                && matches!(&*e.name.local, "geolocation" | "install" | "usermedia" | "camera" | "microphone")
+        })
+    }
+
+    /// pyro: WICG PEPC permission element width bounds: `min-width >= fit-content`, and
+    /// `max-width <= 3 * fit-content` unless all four borders are visible (`>= 1px`), opaque
+    /// (`alpha == 1`), and have contrast ratio `>= 3.0` against the background color.
+    #[inline(never)]
+    fn permission_element_layout(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::tree::LayoutInput,
+        inline: bool,
+    ) -> taffy::tree::LayoutOutput {
+        let run = |this: &mut Self, inp: taffy::tree::LayoutInput| {
+            if inline {
+                this.inline_layout(node_id, inp, None)
+            } else {
+                compute_block_layout(this, node_id, inp, None)
+            }
+        };
+        let out = run(self, inputs);
+        let dom_id = dom_node_id(node_id);
+        let (border_x, padding_x, unbounded) = {
+            let Some(style) = self.nodes[dom_id].primary_styles() else { return out };
+            use style::color::ColorSpace;
+            use style::values::computed::{BorderStyle, Color};
+            let b = style.get_border();
+            let p = style.get_padding();
+            let current = style.clone_color();
+            let bw = |w: f32, s: BorderStyle| if matches!(s, BorderStyle::None | BorderStyle::Hidden) { 0.0 } else { w };
+            let bl = bw(b.border_left_width.0.to_f32_px(), b.border_left_style);
+            let br = bw(b.border_right_width.0.to_f32_px(), b.border_right_style);
+            let bt = bw(b.border_top_width.0.to_f32_px(), b.border_top_style);
+            let bb = bw(b.border_bottom_width.0.to_f32_px(), b.border_bottom_style);
+            let pl = p.padding_left.0.to_length().map_or(0.0, |l| l.px());
+            let pr = p.padding_right.0.to_length().map_or(0.0, |l| l.px());
+            let to_srgb = |c: &Color| c.resolve_to_absolute(&current).to_color_space(ColorSpace::Srgb);
+            let bg = to_srgb(&style.get_background().background_color);
+            let bg_rgb = [
+                bg.components.0 * bg.alpha + (1.0 - bg.alpha),
+                bg.components.1 * bg.alpha + (1.0 - bg.alpha),
+                bg.components.2 * bg.alpha + (1.0 - bg.alpha),
+            ];
+            let lum = |rgb: [f32; 3]| {
+                let lin = |c: f32| {
+                    let c = c.clamp(0.0, 1.0);
+                    if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+                };
+                0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+            };
+            let bg_lum = lum(bg_rgb);
+            let contrast_ok = |w: f32, c: &Color| {
+                if w < 1.0 {
+                    return false;
+                }
+                let s = to_srgb(c);
+                if s.alpha < 0.999 {
+                    return false;
+                }
+                let l = lum([s.components.0, s.components.1, s.components.2]);
+                let (hi, lo) = if l > bg_lum { (l, bg_lum) } else { (bg_lum, l) };
+                (hi + 0.05) / (lo + 0.05) >= 3.0
+            };
+            let unbounded = contrast_ok(bt, &b.border_top_color)
+                && contrast_ok(br, &b.border_right_color)
+                && contrast_ok(bb, &b.border_bottom_color)
+                && contrast_ok(bl, &b.border_left_color);
+            (bl + br, pl + pr, unbounded)
+        };
+        let measure_inputs = taffy::LayoutInput {
+            run_mode: taffy::RunMode::ComputeSize,
+            sizing_mode: taffy::SizingMode::ContentSize,
+            axis: taffy::RequestedAxis::Horizontal,
+            known_dimensions: taffy::Size::NONE,
+            known_dimensions_are_definite: taffy::Size { width: false, height: false },
+            parent_size: inputs.parent_size,
+            available_space: taffy::Size {
+                width: taffy::AvailableSpace::MaxContent,
+                height: inputs.available_space.height,
+            },
+            vertical_margins_are_collapsible: taffy::Line::FALSE,
+        };
+        let fit_border_w = run(self, measure_inputs).size.width;
+        let fit_content_w = (fit_border_w - border_x - padding_x).max(0.0);
+        let min_border_w = fit_content_w + padding_x + border_x;
+        let max_border_w = if unbounded { f32::INFINITY } else { 3.0 * fit_content_w + padding_x + border_x };
+        let clamped_w = out.size.width.clamp(min_border_w, max_border_w);
+        if (clamped_w - out.size.width).abs() <= 0.01 {
+            return out;
+        }
+        let mut clamped_inputs = inputs;
+        clamped_inputs.known_dimensions.width = Some(clamped_w);
+        clamped_inputs.known_dimensions_are_definite.width = true;
+        run(self, clamped_inputs)
     }
 
     // pyro: the algorithms other than block layout, not inlined into

@@ -2962,7 +2962,16 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         frame.border_radii,
                     )
                 }
-                _ => create_css_rect(&style, &layout, scale),
+                _ => {
+                    if matches!(
+                        node.local_name().as_ref(),
+                        "geolocation" | "install" | "usermedia" | "camera" | "microphone"
+                    ) {
+                        create_permission_css_rect(&style, &layout, scale)
+                    } else {
+                        create_css_rect(&style, &layout, scale)
+                    }
+                }
             },
         };
 
@@ -9077,13 +9086,29 @@ fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
 
 /// Convert Stylo and Taffy types into Kurbo types
 fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
-    create_css_rect_with_corners(style, layout, scale, [true; 4])
+    create_css_rect_inner(style, layout, scale, [true; 4], false)
+}
+
+/// pyro: [`create_css_rect`] for a permission element (WICG PEPC): clamps non-identical corner
+/// radii to at most `25% / 50%` of the border box before overlap scaling.
+fn create_permission_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
+    create_css_rect_inner(style, layout, scale, [true; 4], true)
 }
 
 /// pyro: [`create_css_rect`] with only the corners `keep` marks (top left, top right, bottom
 /// right, bottom left) rounded: the others are left out before overlapping radii are scaled down,
 /// as Blink's `CalcRadiiFor` does for the open sides of an inline box's fragment.
 fn create_css_rect_with_corners(style: &ComputedValues, layout: &Layout, scale: f64, keep: [bool; 4]) -> CssBox {
+    create_css_rect_inner(style, layout, scale, keep, false)
+}
+
+fn create_css_rect_inner(
+    style: &ComputedValues,
+    layout: &Layout,
+    scale: f64,
+    keep: [bool; 4],
+    clamp_permission_radii: bool,
+) -> CssBox {
     // Resolve and rescale
     // We have to scale since document pixels are not same same as rendered pixels
     let width: f64 = layout.size.width as f64;
@@ -9152,7 +9177,17 @@ fn create_css_rect_with_corners(style: &ComputedValues, layout: &Layout, scale: 
             radius
         }
     };
-    let kept = |keep: bool, radius: Vec2| if keep { native(radius) } else { Vec2::ZERO };
+    let kept = |keep: bool, radius: Vec2| {
+        if !keep {
+            return Vec2::ZERO;
+        }
+        let mut r = native(radius);
+        if clamp_permission_radii && (r.x - r.y).abs() > 1e-3 {
+            r.x = r.x.min(0.25 * width * scale);
+            r.y = r.y.min(0.50 * height * scale);
+        }
+        r
+    };
     let border_radii = NonUniformRoundedRectRadii {
         top_left: kept(keep[0], shaped(&s_border.border_top_left_radius, s_border.corner_top_left_shape.k)),
         top_right: kept(keep[1], shaped(&s_border.border_top_right_radius, s_border.corner_top_right_shape.k)),

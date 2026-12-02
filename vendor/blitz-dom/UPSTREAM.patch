@@ -1106,7 +1106,7 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
  rtc {
      unicode-bidi: isolate;
  }
-@@ -1128,37 +1661,200 @@
+@@ -1128,37 +1661,201 @@
  }
  
  /* Popover UA style, https://html.spec.whatwg.org/#flow-content-3 */
@@ -1216,7 +1216,8 @@ diff --git a/packages/blitz-dom/assets/default.css b/packages/blitz-dom/assets/d
 +   (`adjust_for_permission_element`). WPT html/semantics/permission-element. */
 +geolocation, install, usermedia, camera, microphone {
 +    display: inline-block;
-+    box-sizing: border-box;
++    box-sizing: content-box;
++    align-content: center;
 +    margin: 0;
 +    padding: 0.5em 1em;
 +    border: 1px solid rgb(118, 118, 118);
@@ -30213,7 +30214,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      /// The style of a node being laid out *by* the node whose algorithm is currently running,
      /// expressed in that node's writing mode (see `layout::writing_mode`).
      #[inline]
-@@ -217,13 +1120,322 @@
+@@ -217,13 +1120,435 @@
          }
      }
  
@@ -30239,8 +30240,20 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                output
 +            }
 +            ChildLayout::Block => compute_block_layout(self, node_id, inputs, block_ctx),
-+            ChildLayout::FlowRoot => compute_block_layout(self, node_id, inputs, None),
-+            ChildLayout::Inline => self.inline_layout(node_id, inputs, block_ctx),
++            ChildLayout::FlowRoot => {
++                if self.is_permission_element(dom_node_id(node_id)) {
++                    self.permission_element_layout(node_id, inputs, false)
++                } else {
++                    compute_block_layout(self, node_id, inputs, None)
++                }
++            }
++            ChildLayout::Inline => {
++                if self.is_permission_element(dom_node_id(node_id)) {
++                    self.permission_element_layout(node_id, inputs, true)
++                } else {
++                    self.inline_layout(node_id, inputs, block_ctx)
++                }
++            }
 +            ChildLayout::Flex => self.flexbox_layout(node_id, inputs),
 +            ChildLayout::Grid => self.grid_layout(node_id, inputs),
 +            ChildLayout::Table => self.compute_table_root_layout(node_id, inputs),
@@ -30282,6 +30295,107 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +        };
 +        output.oof_candidates = inner.oof_candidates;
 +        output.oof_positioning_area = inner.oof_positioning_area;
++    }
++
++    #[inline]
++    fn is_permission_element(&self, dom_id: crate::NodeId) -> bool {
++        self.nodes.get(dom_id).and_then(|n| n.element_data()).is_some_and(|e| {
++            e.name.ns == markup5ever::ns!(html)
++                && matches!(&*e.name.local, "geolocation" | "install" | "usermedia" | "camera" | "microphone")
++        })
++    }
++
++    /// pyro: WICG PEPC permission element width bounds: `min-width >= fit-content`, and
++    /// `max-width <= 3 * fit-content` unless all four borders are visible (`>= 1px`), opaque
++    /// (`alpha == 1`), and have contrast ratio `>= 3.0` against the background color.
++    #[inline(never)]
++    fn permission_element_layout(
++        &mut self,
++        node_id: NodeId,
++        inputs: taffy::tree::LayoutInput,
++        inline: bool,
++    ) -> taffy::tree::LayoutOutput {
++        let run = |this: &mut Self, inp: taffy::tree::LayoutInput| {
++            if inline {
++                this.inline_layout(node_id, inp, None)
++            } else {
++                compute_block_layout(this, node_id, inp, None)
++            }
++        };
++        let out = run(self, inputs);
++        let dom_id = dom_node_id(node_id);
++        let (border_x, padding_x, unbounded) = {
++            let Some(style) = self.nodes[dom_id].primary_styles() else { return out };
++            use style::color::ColorSpace;
++            use style::values::computed::{BorderStyle, Color};
++            let b = style.get_border();
++            let p = style.get_padding();
++            let current = style.clone_color();
++            let bw = |w: f32, s: BorderStyle| if matches!(s, BorderStyle::None | BorderStyle::Hidden) { 0.0 } else { w };
++            let bl = bw(b.border_left_width.0.to_f32_px(), b.border_left_style);
++            let br = bw(b.border_right_width.0.to_f32_px(), b.border_right_style);
++            let bt = bw(b.border_top_width.0.to_f32_px(), b.border_top_style);
++            let bb = bw(b.border_bottom_width.0.to_f32_px(), b.border_bottom_style);
++            let pl = p.padding_left.0.to_length().map_or(0.0, |l| l.px());
++            let pr = p.padding_right.0.to_length().map_or(0.0, |l| l.px());
++            let to_srgb = |c: &Color| c.resolve_to_absolute(&current).to_color_space(ColorSpace::Srgb);
++            let bg = to_srgb(&style.get_background().background_color);
++            let bg_rgb = [
++                bg.components.0 * bg.alpha + (1.0 - bg.alpha),
++                bg.components.1 * bg.alpha + (1.0 - bg.alpha),
++                bg.components.2 * bg.alpha + (1.0 - bg.alpha),
++            ];
++            let lum = |rgb: [f32; 3]| {
++                let lin = |c: f32| {
++                    let c = c.clamp(0.0, 1.0);
++                    if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
++                };
++                0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
++            };
++            let bg_lum = lum(bg_rgb);
++            let contrast_ok = |w: f32, c: &Color| {
++                if w < 1.0 {
++                    return false;
++                }
++                let s = to_srgb(c);
++                if s.alpha < 0.999 {
++                    return false;
++                }
++                let l = lum([s.components.0, s.components.1, s.components.2]);
++                let (hi, lo) = if l > bg_lum { (l, bg_lum) } else { (bg_lum, l) };
++                (hi + 0.05) / (lo + 0.05) >= 3.0
++            };
++            let unbounded = contrast_ok(bt, &b.border_top_color)
++                && contrast_ok(br, &b.border_right_color)
++                && contrast_ok(bb, &b.border_bottom_color)
++                && contrast_ok(bl, &b.border_left_color);
++            (bl + br, pl + pr, unbounded)
++        };
++        let measure_inputs = taffy::LayoutInput {
++            run_mode: taffy::RunMode::ComputeSize,
++            sizing_mode: taffy::SizingMode::ContentSize,
++            axis: taffy::RequestedAxis::Horizontal,
++            known_dimensions: taffy::Size::NONE,
++            known_dimensions_are_definite: taffy::Size { width: false, height: false },
++            parent_size: inputs.parent_size,
++            available_space: taffy::Size {
++                width: taffy::AvailableSpace::MaxContent,
++                height: inputs.available_space.height,
++            },
++            vertical_margins_are_collapsible: taffy::Line::FALSE,
++        };
++        let fit_border_w = run(self, measure_inputs).size.width;
++        let fit_content_w = (fit_border_w - border_x - padding_x).max(0.0);
++        let min_border_w = fit_content_w + padding_x + border_x;
++        let max_border_w = if unbounded { f32::INFINITY } else { 3.0 * fit_content_w + padding_x + border_x };
++        let clamped_w = out.size.width.clamp(min_border_w, max_border_w);
++        if (clamped_w - out.size.width).abs() <= 0.01 {
++            return out;
++        }
++        let mut clamped_inputs = inputs;
++        clamped_inputs.known_dimensions.width = Some(clamped_w);
++        clamped_inputs.known_dimensions_are_definite.width = true;
++        run(self, clamped_inputs)
 +    }
 +
 +    // pyro: the algorithms other than block layout, not inlined into
@@ -30536,7 +30650,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          let node = &mut self.nodes[dom_node_id(node_id)];
  
          let font_styles = node.primary_styles().map(|style| {
-@@ -239,8 +1451,60 @@
+@@ -239,8 +1564,60 @@
              (font_size, line_height)
          });
          let font_size = font_styles.map(|s| s.0);
@@ -30597,7 +30711,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          match &mut node.data {
              NodeData::Text(data) => {
                  // With the new "inline context" architecture all text nodes should be wrapped in an "inline layout context"
-@@ -255,7 +1519,7 @@
+@@ -255,7 +1632,7 @@
                  #[cfg(not(feature = "tracing"))]
                  let _ = data;
  
@@ -30606,7 +30720,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                  // unreachable!();
  
                  // compute_leaf_layout(inputs, &node.style, |known_dimensions, available_space| {
-@@ -278,24 +1542,76 @@
+@@ -278,24 +1655,76 @@
              NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
                  // TODO: deduplicate with single-line text input
                  if *element_data.name.local == *"textarea" {
@@ -30694,7 +30808,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                          },
                      );
                      if inputs.run_mode == RunMode::PerformLayout {
-@@ -308,87 +1624,393 @@
+@@ -308,87 +1737,393 @@
                                      .border()
                                      .resolve_or_zero(inputs.parent_size.width, resolve_calc_value)
                          };
@@ -30767,11 +30881,37 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                                    taffy::ScrollableOverflow::new(rect, overflow.is_reversed());
 +                                return ChildLayout::Done(output);
 +                            }
-+                        }
-+                    }
+                         }
+                     }
+-                    return output;
 +                    return ChildLayout::Done(output);
-+                }
-+
+                 }
+ 
+-                if *element_data.name.local == *"input" {
+-                    match element_data.attr(local_name!("type")) {
+-                        // if the input type is hidden, hide it
+-                        Some("hidden") => {
+-                            return taffy::LayoutOutput::HIDDEN;
+-                        }
+-                        Some("checkbox") => {
+-                            return compute_leaf_layout(
+-                                inputs,
+-                                &node.layout_style(),
+-                                resolve_calc_value,
+-                                |_known_size, _available_space| {
+-                                    let size = node.layout_style().size();
+-                                    let width = size.width.resolve_or_zero(
+-                                        inputs.parent_size.width,
+-                                        resolve_calc_value,
+-                                    );
+-                                    let height = size.height.resolve_or_zero(
+-                                        inputs.parent_size.height,
+-                                        resolve_calc_value,
+-                                    );
+-                                    let min_size = width.min(height);
+-                                    taffy::Size {
+-                                        width: min_size,
+-                                        height: min_size,
 +                // pyro: a drop-down select is an atomic box: its
 +                // longest option's label (about half an em per character)
 +                // plus the arrow, and, as Chromium's menu list, a line of
@@ -30822,7 +30962,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                                    (Some(remembered), _) => Some(remembered),
 +                                    (None, ContainIntrinsicSize::Length(length) | ContainIntrinsicSize::AutoLength(length)) => {
 +                                        Some(length.0.px())
-+                                    }
+                                     }
+-                                },
+-                            );
 +                                    (None, _) => None,
 +                                }
 +                            };
@@ -30832,7 +30974,12 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                            if let Some(height) = axis(&position.contain_intrinsic_height, false) {
 +                                content.height = height;
 +                            }
-+                        }
+                         }
+-                        None | Some("text" | "password" | "email" | "tel" | "url" | "search") => {
+-                            return compute_leaf_layout(
+-                                inputs,
+-                                &node.layout_style(),
+-                                resolve_calc_value,
 +                    }
 +                    let mut output =
 +                        compute_leaf_layout(inputs, &style, resolve_calc_value, |_known_size, _available_space| content);
@@ -30855,9 +31002,8 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                                ..inputs
 +                            };
 +                            output = compute_leaf_layout(wider, &style, resolve_calc_value, |_known_size, _available_space| content);
-                         }
-                     }
--                    return output;
++                        }
++                    }
 +                    // pyro: layout containment leaves it no baseline (css-contain-2 § 3.2; WPT
 +                    // css-contain `contain-layout-suppress-baseline-002`).
 +                    if let Some(line) = select_line.filter(|_| !style.contain().suppresses_baseline()) {
@@ -30874,18 +31020,14 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                        self.lay_out_select_picker(dom_node_id(node_id), inputs, &mut output);
 +                    }
 +                    return ChildLayout::Done(output);
-                 }
- 
-                 if *element_data.name.local == *"input" {
--                    match element_data.attr(local_name!("type")) {
++                }
++
++                if *element_data.name.local == *"input" {
 +                    match construct::input_type_keyword(element_data.attr(local_name!("type"))) {
-                         // if the input type is hidden, hide it
-                         Some("hidden") => {
--                            return taffy::LayoutOutput::HIDDEN;
++                        // if the input type is hidden, hide it
++                        Some("hidden") => {
 +                            return ChildLayout::Done(taffy::LayoutOutput::HIDDEN);
-                         }
--                        Some("checkbox") => {
--                            return compute_leaf_layout(
++                        }
 +                        // pyro: a checkbox or radio is 13x13 by nature (Blink's theme size), not by
 +                        // the UA sheet's `width`/`height`: a flex parent stretches it and a percentage
 +                        // sizes it (WPT css-flexbox `stretch-flex-item-checkbox-input`). The 13x13 is the
@@ -30951,28 +31093,11 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                                height: (h - padding.vertical_axis_sum() - border.vertical_axis_sum()).max(0.0),
 +                            };
 +                            let mut out = compute_leaf_layout(
-                                 inputs,
--                                &node.layout_style(),
++                                inputs,
 +                                &style,
-                                 resolve_calc_value,
--                                |_known_size, _available_space| {
--                                    let size = node.layout_style().size();
--                                    let width = size.width.resolve_or_zero(
--                                        inputs.parent_size.width,
--                                        resolve_calc_value,
--                                    );
--                                    let height = size.height.resolve_or_zero(
--                                        inputs.parent_size.height,
--                                        resolve_calc_value,
--                                    );
--                                    let min_size = width.min(height);
--                                    taffy::Size {
--                                        width: min_size,
--                                        height: min_size,
--                                    }
--                                },
++                                resolve_calc_value,
 +                                |_known_size, _available_space| natural,
-                             );
++                            );
 +                            // (Also over a known width: the leaf layout clamps one by `max-width`, and inline
 +                            // layout hands an atomic inline with a keyword minimum its bounded width as one.
 +                            // Not over one an aspect ratio gave: block layout resolves the keyword against
@@ -30982,9 +31107,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                                out.size.width = out.size.width.max(min);
 +                            }
 +                            return ChildLayout::Done(out);
-                         }
--                        None | Some("text" | "password" | "email" | "tel" | "url" | "search") => {
--                            return compute_leaf_layout(
++                        }
 +                        // pyro: a number field too (it was laid out as an empty box; WPT css-pseudo
 +                        // `placeholder-input-number`); `size` does not apply to it.
 +                        kind @ (None
@@ -31070,10 +31193,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                                _ => line_height,
 +                            };
 +                            let mut output = compute_leaf_layout(
-                                 inputs,
--                                &node.layout_style(),
++                                inputs,
 +                                &style,
-                                 resolve_calc_value,
++                                resolve_calc_value,
                                  |_known_size, _available_space| taffy::Size {
 -                                    width: match inputs.available_space.width {
 -                                        AvailableSpace::Definite(limit) => limit.min(300.0),
@@ -31131,7 +31253,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                      };
  
                      // Get the element's intrinsic dimensions and default object size
-@@ -407,39 +2029,100 @@
+@@ -407,39 +2142,100 @@
                              }
                              #[cfg(feature = "svg")]
                              ImageData::Svg(svg) => {
@@ -31253,7 +31375,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                              // A canvas's content attributes determine its intrinsic size,
                              // overriding the widget-reported one; the widget-reported size
                              // in turn overrides the tag's fallback.
-@@ -472,6 +2155,124 @@
+@@ -472,6 +2268,124 @@
                          _ => unreachable!(),
                      };
  
@@ -31378,7 +31500,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                      #[cfg(feature = "writing-mode")]
                      let (intrinsic_sizes, default_object_size) =
                          if node.writing_mode().is_vertical() {
-@@ -488,126 +2289,801 @@
+@@ -488,124 +2402,799 @@
                              (intrinsic_sizes, default_object_size)
                          };
  
@@ -31585,16 +31707,20 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                          }
 -                        compute_flexbox_layout(self, node_id, inputs)
 +                        ChildLayout::Flex
-+                    }
+                     }
+-                    Display::Grid => compute_grid_layout(self, node_id, inputs),
+-                    Display::None => taffy::LayoutOutput::HIDDEN,
 +                    Display::Grid => ChildLayout::Grid,
 +                    Display::None => ChildLayout::Done(taffy::LayoutOutput::HIDDEN),
-+                }
-+            }
+                 }
+             }
+-            NodeData::Document(_) => compute_block_layout(self, node_id, inputs, None),
 +            NodeData::Document(_) => ChildLayout::FlowRoot,
-+
+ 
+-            _ => taffy::LayoutOutput::HIDDEN,
 +            _ => ChildLayout::Done(taffy::LayoutOutput::HIDDEN),
-+        }
-+    }
+         }
+     }
 +
 +    /// A table root's layout (see [`Self::dispatch_child_layout`]).
 +    #[inline(never)]
@@ -31720,9 +31846,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                    taffy::BoxSizing::ContentBox => {
 +                        own + style.padding.resolve_or_zero(parent.width, resolve_calc_value).vertical_axis_sum()
 +                            + style.border.resolve_or_zero(parent.width, resolve_calc_value).vertical_axis_sum()
-                     }
--                    Display::Grid => compute_grid_layout(self, node_id, inputs),
--                    Display::None => taffy::LayoutOutput::HIDDEN,
++                    }
 +                })
 +            };
 +            // An inflexible item of a column flex container has its definite flex basis as its height: the
@@ -31761,12 +31885,10 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                    };
 +                    table_wrapper.style = table_wrapper.auto_column_widths(&inner);
 +                    output = table_wrapper.layout_grid(node_id, inner);
-                 }
-             }
--            NodeData::Document(_) => compute_block_layout(self, node_id, inputs, None),
++                }
++            }
 +        }
- 
--            _ => taffy::LayoutOutput::HIDDEN,
++
 +        // Absolutely positioned children take no part in the table grid. Their
 +        // static position is the top-left of the table's content box.
 +        let context = table_wrapper.ctx;
@@ -31821,7 +31943,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                    static_position,
 +                });
 +            }
-         }
++        }
 +
 +        // pyro: an absolutely positioned box whose containing block is a positioned row or row
 +        // group of this table (they have no boxes of their own) is laid out here, against the
@@ -31854,9 +31976,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +        );
 +
 +        output
-     }
- }
- 
++    }
++}
++
 +impl LayoutPassState<'_> {
 +    /// pyro: lays out the open picker of a customizable select (`construct::is_open_base_select`),
 +    /// whose own box is the leaf `output`: its options, groups and separators (its layout
@@ -32260,12 +32382,10 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +    MathFraction,
 +    /// pyro: a MathML box of the class `ElementData::math_kind` (`layout::math`).
 +    MathBox,
-+}
-+
+ }
+ 
  impl TraversePartialTree for LayoutPassState<'_> {
-     type ChildIter<'a>
-         = RefCellChildIter<'a>
-@@ -667,7 +3143,21 @@
+@@ -667,7 +3256,21 @@
      }
  
      fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
@@ -32288,7 +32408,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn resolve_calc_value(&self, calc_ptr: *const (), parent_size: f32) -> f32 {
-@@ -675,11 +3165,32 @@
+@@ -675,40 +3278,499 @@
      }
  
      #[inline(always)]
@@ -32321,11 +32441,17 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
              tree.compute_child_layout_internal(node_id, inputs, None)
          })
-@@ -693,22 +3204,460 @@
-         Self: 'a;
- 
-     fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_> {
--        self.child_layout_style(self.node_from_id(node_id))
+     }
+-}
++}
++
++impl LayoutContainingBlock for LayoutPassState<'_> {
++    type OofItemStyle<'a>
++        = TaffyStyloStyle<ComputedStyleRef<'a>>
++    where
++        Self: 'a;
++
++    fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_> {
 +        // pyro: the box is laid out: it records the anchors it resolves anew (`touch_cv_anchor_uses`).
 +        if self.uses_anchor_queries(node_id) {
 +            self.touch_cv_anchor_uses(dom_node_id(node_id));
@@ -32652,7 +32778,12 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +        }
 +        wm.logical_rect(insets)
 +    }
-+
+ 
+-impl LayoutContainingBlock for LayoutPassState<'_> {
+-    type OofItemStyle<'a>
+-        = TaffyStyloStyle<ComputedStyleRef<'a>>
+-    where
+-        Self: 'a;
 +    fn oof_anchor_area(&self, node: NodeId, container: NodeId, size: taffy::Size<f32>, offset: taffy::Point<f32>, trial: bool) -> Option<(taffy::Size<f32>, taffy::Point<f32>, taffy::Point<taffy::AlignSelf>)> {
 +        use style::values::specified::position::PositionAreaTrack;
 +        let node = self.node_from_id(node);
@@ -32724,7 +32855,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +        } else { alignment };
 +        Some((wm.logical_size(taffy::Size { width: right-left, height: bottom-top }), wm.logical_point(taffy::Point { x:if reverse {mirror-right-dx} else {left+dx}, y:top+dy }), alignment))
 +    }
-+
+ 
+-    fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_> {
+-        self.child_layout_style(self.node_from_id(node_id))
 +    fn clear_anchor_geometry_dependencies(&mut self, node_id: NodeId) {
 +        self.doc.clear_anchor_transform_sources(dom_node_id(node_id));
      }
@@ -32785,7 +32918,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn add_hoisted_children(&mut self, node_id: NodeId, hoisted: &[NodeId]) {
-@@ -718,9 +3667,24 @@
+@@ -718,9 +3780,24 @@
              .borrow_mut()
              .extend(hoisted.iter().copied().map(dom_node_id));
          for &hoisted_id in hoisted {
@@ -32810,7 +32943,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          }
      }
  
-@@ -732,6 +3696,148 @@
+@@ -732,6 +3809,148 @@
      }
  }
  
@@ -32959,7 +33092,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  impl taffy::CacheTree for LayoutPassState<'_> {
      #[inline]
      fn cache_get(
-@@ -739,10 +3845,12 @@
+@@ -739,10 +3958,12 @@
          node_id: NodeId,
          inputs: &taffy::LayoutInput,
      ) -> Option<taffy::LayoutOutput> {
@@ -32976,7 +33109,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      #[inline]
-@@ -752,9 +3860,11 @@
+@@ -752,9 +3973,11 @@
          inputs: &taffy::LayoutInput,
          layout_output: taffy::LayoutOutput,
      ) {
@@ -32991,7 +33124,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      #[inline]
-@@ -782,16 +3892,272 @@
+@@ -782,16 +4005,272 @@
          self.child_layout_style(self.node_from_id(child_node_id))
      }
  
@@ -33268,7 +33401,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  }
  
-@@ -806,6 +4172,28 @@
+@@ -806,6 +4285,28 @@
      where
          Self: 'a;
  
@@ -33297,7 +33430,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      fn get_flexbox_container_style(&self, node_id: NodeId) -> Self::FlexboxContainerStyle<'_> {
          self.get_core_container_style(node_id)
      }
-@@ -844,6 +4232,102 @@
+@@ -844,6 +4345,102 @@
              element.detailed_layout_info = DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
          }
      }
@@ -33400,7 +33533,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  impl RoundTree for LayoutPassState<'_> {
-@@ -852,7 +4336,19 @@
+@@ -852,7 +4449,19 @@
      }
  
      fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
@@ -33421,7 +33554,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn is_out_of_flow(&self, node_id: NodeId) -> bool {
-@@ -868,6 +4364,30 @@
+@@ -868,6 +4477,30 @@
      fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
          taffy_node_id(self.node_from_id(node_id).hoisted_children.borrow()[index])
      }
@@ -33452,7 +33585,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  pub(crate) struct TaffyDebugTree<'doc>(pub(crate) &'doc BaseDocument);
-@@ -972,3 +4492,247 @@
+@@ -972,3 +4605,247 @@
          })
      }
  }
