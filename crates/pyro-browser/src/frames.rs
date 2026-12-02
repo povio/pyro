@@ -2279,7 +2279,9 @@ impl FrameHost {
         // relations: what it reaches through `parent`, `top` or `frames` would be reached as the document the
         // frame shows now, which can be of another origin.
         let name = self.world_of(source, s.realm().id())?;
-        if self.same_origin_domain(source, target) {
+        let domain_modified = self.page_dom(source).and_then(|p| p.document_domain()).is_some()
+            || self.page_dom(target).and_then(|p| p.document_domain()).is_some();
+        if self.same_origin_domain(source, target) && (!domain_modified || name.is_some()) {
             let realm = self.realm(target, name.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());

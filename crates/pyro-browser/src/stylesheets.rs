@@ -50,6 +50,8 @@ struct StyleImports {
     /// Blocks the parser's scripts while pending (HTML "contributes a
     /// script-blocking style sheet").
     script_blocking: bool,
+    /// Blocks rendering (for ResourceTiming `renderBlockingStatus`).
+    render_blocking: bool,
     /// Dropping one stops its request.
     cancels: Vec<Option<ResourceCancellation>>,
     /// The sheet is a `<link rel=stylesheet>`'s: any import that fails or is not CSS, however
@@ -70,6 +72,9 @@ pub(crate) struct Stylesheets {
     /// `load` / `error` events of `<style>` elements queued and not fired
     /// yet: like the imports, they delay the document's load event.
     style_events: usize,
+    /// Stylesheet URLs already fetched in this document (dedup ResourceTiming
+    /// entries like Blink's per-document stylesheet memory cache).
+    fetched_urls: HashSet<String>,
 }
 
 impl Stylesheets {
@@ -83,6 +88,9 @@ impl Stylesheets {
     /// `<style>` events queued and not fired yet.
     pub(crate) fn style_events_queued(&self) -> bool {
         self.style_events != 0
+    }
+    pub(crate) fn has_fetched(&self, url: &str) -> bool {
+        self.fetched_urls.contains(url)
     }
     fn remove(&mut self, node: NodeId) {
         if let Some(sheet) = self.entries.remove(&node) {
@@ -249,7 +257,7 @@ impl Browser {
         // HTML "block rendering": a stylesheet the parser inserted blocks
         // implicitly, any other one through `blocking=render`; both only
         // when their media matches. `finish_stylesheet` unblocks.
-        let blocker = {
+        let (blocker, render_blocking) = {
             let dom = bindings.dom.borrow();
             let attr = |name| dom.get_attribute(node, name).ok().flatten();
             let media = owner_media(&dom, node);
@@ -257,13 +265,17 @@ impl Browser {
             let parser_inserted = owner_parser_inserted(&bindings, node);
             let explicit =
                 attr("blocking").is_some_and(|v| v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("render")));
-            if !(media.is_empty() || pyro_dom::media::matches(media, &bindings.viewport())) {
+            let b = if !(media.is_empty() || pyro_dom::media::matches(media, &bindings.viewport())) {
                 None
             } else if parser_inserted {
                 Some(pyro_webapi::RenderBlocker::Implicit)
             } else {
                 explicit.then_some(pyro_webapi::RenderBlocker::Explicit)
-            }
+            };
+            let not_alternate = !attr("rel")
+                .is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("alternate")));
+            let rb = b.is_some() && is_in_head(&dom, node) && not_alternate;
+            (b, rb)
         };
         if let Some(blocker) = blocker {
             bindings.block_rendering(node, blocker);
@@ -295,6 +307,7 @@ impl Browser {
             return;
         };
         let frame = self.doc(page).expect("page").main_frame.clone();
+        let first_sheet = self.doc_mut(page).map_or(true, |mut d| d.stylesheets.fetched_urls.insert(url.clone()));
         let mut request = FetchRequest {
             csp: None,
             required_csp: None,
@@ -302,6 +315,7 @@ impl Browser {
             initiator_origin: None,
             purpose: None,
             parser_priority: blocker.is_some(),
+            render_blocking,
             credentials: None,
             post: None,
             url,
@@ -312,7 +326,7 @@ impl Browser {
             frame_id: Some(frame.id.0.clone()),
             loader_id: Some(frame.loader_id.0.clone()),
             crossorigin,
-            initiator: Some(pyro_webapi::resource_timing::Initiator::Link),
+            initiator: first_sheet.then_some(pyro_webapi::resource_timing::Initiator::Link),
             module: None,
             part: None,
             accept_signature: None,
@@ -396,10 +410,23 @@ impl Browser {
             // HTML: the `@import`s are the sheet's critical subresources, so a parser-inserted
             // link of matching media keeps blocking the parser's scripts until they are loaded
             // (WPT the-script-element/execution-timing/106-import.html, 150-import.html).
-            let script_blocking = parser_inserted && {
+            let (script_blocking, render_blocking) = {
                 let dom = bindings.dom.borrow();
                 let media = owner_media(&dom, node);
-                media.is_empty() || pyro_dom::media::matches(&media, &bindings.viewport())
+                let media_matches = media.is_empty() || pyro_dom::media::matches(&media, &bindings.viewport());
+                let explicit = dom
+                    .get_attribute(node, "blocking")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|v| v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("render")));
+                let not_alternate = !dom
+                    .get_attribute(node, "rel")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|r| r.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("alternate")));
+                let sb = parser_inserted && media_matches;
+                let rb = (parser_inserted || explicit) && media_matches && not_alternate && is_in_head(&dom, node);
+                (sb, rb)
             };
             let generation = {
                 let Some(mut doc) = self.doc_mut(page) else { return };
@@ -415,6 +442,7 @@ impl Browser {
                         started: 0,
                         failed: false,
                         script_blocking,
+                        render_blocking,
                         cancels: Vec::new(),
                         link: true,
                     },
@@ -563,6 +591,7 @@ impl Browser {
             return false;
         }
         let hold = Rc::new(ResourceNode { dom: bindings.dom.clone(), node });
+        let render_blocking = blocker.is_some();
         let generation = {
             let Some(mut doc) = self.doc_mut(page) else { return false };
             let sheets = &mut doc.stylesheets;
@@ -577,6 +606,7 @@ impl Browser {
                     started: 0,
                     failed: false,
                     script_blocking,
+                    render_blocking,
                     cancels: Vec::new(),
                     link: false,
                 },
@@ -680,6 +710,11 @@ impl Browser {
         // sheet's requests).
         let referrer = referrer.to_owned();
 
+        let (import_render_blocking, first_import) = self.doc_mut(page).map_or((false, true), |mut d| {
+            let rb = d.stylesheets.style_imports.get(&node).is_some_and(|entry| entry.render_blocking);
+            let first = d.stylesheets.fetched_urls.insert(url.clone());
+            (rb, first)
+        });
         let request = FetchRequest {
             csp: None,
             required_csp: None,
@@ -687,6 +722,7 @@ impl Browser {
             initiator_origin: None,
             purpose: None,
             parser_priority: self.stylesheets_block_scripts(page),
+            render_blocking: import_render_blocking,
             credentials: None,
             post: None,
             url,
@@ -708,7 +744,7 @@ impl Browser {
                 let same_origin = pyro_net::Url::parse(&referrer)
                     .and_then(|r| pyro_net::Url::parse(&frame.url).map(|d| r.origin() == d.origin()))
                     .unwrap_or(true);
-                same_origin.then_some(pyro_webapi::resource_timing::Initiator::Css)
+                (same_origin && first_import).then_some(pyro_webapi::resource_timing::Initiator::Css)
             },
             module: None,
             part: None,
@@ -867,6 +903,20 @@ fn stylesheet_mime_ok(r: &Resource, quirks: bool, document_url: &str) -> bool {
     }
     let origin = |u: &str| url::Url::parse(u).ok().map(|u| u.origin());
     !r.opaque && quirks && origin(&r.url).is_some_and(|o| Some(o) == origin(document_url))
+}
+
+/// Whether `node` is a descendant of an HTML `<head>` element (and not `<body>`).
+pub(crate) fn is_in_head(dom: &pyro_dom::Dom, mut node: NodeId) -> bool {
+    while let Ok(Some(parent)) = dom.parent(node) {
+        if dom.element(parent).is_ok_and(|e| e.is_html() && &*e.name.local == "head") {
+            return true;
+        }
+        if dom.element(parent).is_ok_and(|e| e.is_html() && &*e.name.local == "body") {
+            return false;
+        }
+        node = parent;
+    }
+    false
 }
 
 /// pyro: `imports` with their URLs resolved against `base` (those that do not resolve dropped).

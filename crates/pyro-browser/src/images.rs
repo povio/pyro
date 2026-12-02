@@ -238,31 +238,48 @@ impl Browser {
             let of_element = self.doc(frame).is_some_and(|state| {
                 let Some(page) = state.main_frame.page_dom.clone() else { return false };
                 let dom = page.dom.borrow();
-                let found = state.images.entries.iter().any(|(node, i)| i.url == request.url && dom.is_alive(*node) && dom.is_connected(*node) == Ok(true));
-                found
+                state.images.entries.iter().any(|(node, i)| i.url == request.url && dom.is_alive(*node) && dom.is_connected(*node) == Ok(true))
             });
             if of_element {
                 request.initiator = None;
             } else {
-                // `<body background="...">` is fetched through the layout engine's CSS background
-                // image path, but Resource Timing requires its initiatorType to be "body".
-                let of_body_bg = self.doc(frame).is_some_and(|state| {
-                    let Some(page) = state.main_frame.page_dom.clone() else { return false };
+                // `<body background="...">` and `<video poster="...">` are fetched through the
+                // layout engine's image path, but Resource Timing requires initiatorType "body" / "video".
+                let override_init = self.doc(frame).and_then(|state| {
+                    let page = state.main_frame.page_dom.clone()?;
                     let dom = page.dom.borrow();
-                    let Ok(Some(body)) = dom.body(page.document()) else { return false };
-                    let Ok(Some(bg)) = dom.get_attribute(body, "background") else { return false };
-                    let bg = bg.trim();
-                    if bg.is_empty() { return false; }
-                    let base = crate::loader::node_base_url(&dom, body)
-                        .and_then(|b| url::Url::parse(&b).ok());
-                    let resolved = base
-                        .as_ref()
-                        .and_then(|b| b.join(bg).ok())
-                        .or_else(|| url::Url::parse(bg).ok());
-                    resolved.is_some_and(|u| u.as_str() == request.url)
+                    if let Ok(Some(body)) = dom.body(page.document()) {
+                        if let Ok(Some(bg)) = dom.get_attribute(body, "background") {
+                            let bg = bg.trim();
+                            if !bg.is_empty() {
+                                let base = crate::loader::node_base_url(&dom, body).and_then(|b| url::Url::parse(&b).ok());
+                                let resolved = base.as_ref().and_then(|b| b.join(bg).ok()).or_else(|| url::Url::parse(bg).ok());
+                                if resolved.is_some_and(|u| u.as_str() == request.url) {
+                                    return Some(pyro_webapi::resource_timing::Initiator::Body);
+                                }
+                            }
+                        }
+                    }
+                    if let Ok(nodes) = dom.descendants(page.document()) {
+                        for n in nodes {
+                            if dom.element(n).is_ok_and(|e| &*e.name.local == "video") {
+                                if let Ok(Some(poster)) = dom.get_attribute(n, "poster") {
+                                    let poster = poster.trim();
+                                    if !poster.is_empty() {
+                                        let base = crate::loader::node_base_url(&dom, n).and_then(|b| url::Url::parse(&b).ok());
+                                        let resolved = base.as_ref().and_then(|b| b.join(poster).ok()).or_else(|| url::Url::parse(poster).ok());
+                                        if resolved.is_some_and(|u| u.as_str() == request.url) {
+                                            return Some(pyro_webapi::resource_timing::Initiator::Video);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    None
                 });
-                if of_body_bg {
-                    request.initiator = Some(pyro_webapi::resource_timing::Initiator::Body);
+                if let Some(init) = override_init {
+                    request.initiator = Some(init);
                 }
             }
         }
@@ -1014,6 +1031,7 @@ impl Browser {
             initiator_origin: None,
             purpose: None,
             parser_priority: false,
+            render_blocking: false,
             credentials: None,
             post: None,
             url,
@@ -1682,6 +1700,7 @@ impl Browser {
             initiator_origin: None,
             purpose: None,
             parser_priority: false,
+            render_blocking: false,
             credentials: None,
             post: None,
             url,
@@ -1802,6 +1821,7 @@ impl Browser {
             initiator_origin: None,
             purpose: None,
             parser_priority: false,
+            render_blocking: false,
             credentials: None,
             post: None,
             url,

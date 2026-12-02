@@ -43,6 +43,9 @@ use crate::{Browser, FetchRequest, ResourceKind};
 #[derive(Default)]
 pub(crate) struct Preloads {
     entries: HashMap<NodeId, String>,
+    /// URLs already preloaded in this document (dedup duplicate `<link rel=preload>`
+    /// ResourceTiming entries when e.g. `head.innerHTML += ...` re-parses `<head>`).
+    seen_urls: std::collections::HashSet<String>,
     /// Module sources fetched (or being fetched) by preload or import: URL → source.
     modules: HashMap<String, ModuleEntry>,
     /// The fetch options of scripts for the modules they import (HTML "descendant script fetch
@@ -804,6 +807,7 @@ impl Browser {
             self.scheduler().post(TaskSource::Networking, move |b| finish(b, Err("no resource loader".into())));
             return;
         };
+        let first_preload = self.doc_mut(page).map_or(true, |mut d| d.preloads.seen_urls.insert(url.clone()));
         let mut request = FetchRequest {
             csp: None,
             required_csp: None,
@@ -811,6 +815,7 @@ impl Browser {
             initiator_origin: None,
             purpose: None,
             parser_priority: false,
+            render_blocking: false,
             credentials: None,
             post: None,
             url,
@@ -821,7 +826,7 @@ impl Browser {
             frame_id: Some(frame.id.0.clone()),
             loader_id: Some(frame.loader_id.0.clone()),
             crossorigin,
-            initiator: Some(if module_type.is_some() {
+            initiator: first_preload.then_some(if module_type.is_some() {
                 pyro_webapi::resource_timing::Initiator::Other
             } else {
                 pyro_webapi::resource_timing::Initiator::Link
@@ -1112,6 +1117,7 @@ impl Browser {
                 required_connection_allowlist: None,
                 initiator_origin: Some(origin_str.clone()),
                 parser_priority: false,
+                render_blocking: false,
                 credentials: None,
                 post: None,
                 url: url.clone(),
@@ -1281,6 +1287,7 @@ fn dictionary_request(
         initiator_origin: None,
         purpose: None,
         parser_priority: false,
+        render_blocking: false,
         credentials: None,
         post: None,
         url,
@@ -1453,6 +1460,7 @@ impl Browser {
             required_connection_allowlist: None,
             initiator_origin: None,
             parser_priority: false,
+            render_blocking: false,
             credentials: None,
             post: None,
             url,
@@ -1723,6 +1731,7 @@ impl Browser {
             purpose: None,
             // Low priority: never ahead of the parser's requests.
             parser_priority: false,
+            render_blocking: false,
             credentials: None,
             post: None,
             url,

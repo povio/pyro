@@ -175,6 +175,8 @@ impl std::hash::Hash for PrefetchedHead {
 #[derive(Debug, Clone)]
 pub struct FetchRequest {
     pub parser_priority: bool,
+    /// Whether this resource is render-blocking for Resource Timing `renderBlockingStatus`.
+    pub render_blocking: bool,
     /// Body and content type of a form POST (`None`: GET).
     pub post: Option<(Vec<u8>, String)>,
     pub url: String,
@@ -616,7 +618,7 @@ impl ResourceLoader for NetLoader {
         }
         let early_hints_fetch = request.initiator == Some(pyro_webapi::resource_timing::Initiator::EarlyHints);
         let timed = (!early_hints_fetch).then_some(request.initiator).flatten().zip(document.clone());
-        let render_blocking = request.kind == ResourceKind::Stylesheet;
+        let render_blocking = request.render_blocking;
         let priority = request.loader_id.as_ref().filter(|_| request.parser_priority || request.kind == ResourceKind::Image)
             .map(|document| (document.clone(), request.parser_priority));
         let mut req = pyro_net::Request::get(url, destination);
@@ -1020,6 +1022,8 @@ impl ResourceLoader for NetLoader {
         let mut total: Option<u64> = None;
         let mut checked = pyro_webapi::BodyPart::FIRST_CHECK;
         let mut cut = false;
+        let cut_bytes = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0));
+        let cut_bytes_in = cut_bytes.clone();
         let mut streaming = false;
         // Not the client itself: pyro-net owns the sink until the request ends,
         // and the client stops when its last handle goes.
@@ -1375,6 +1379,7 @@ impl ResourceLoader for NetLoader {
                 let Some(h) = head.take() else { return };
                 body.truncate(keep);
                 cut = true;
+                cut_bytes_in.store(keep.max(1) as u64, std::sync::atomic::Ordering::Relaxed);
                 let whole = total == Some(body.len() as u64);
                 let resource = Resource {
                     url: h.url.to_string(),
@@ -1460,6 +1465,23 @@ impl ResourceLoader for NetLoader {
                     let _ = timing_url.set_scheme("https");
                 }
                 let mut timed_s = pyro_webapi::resource_timing::timed_sink(page, *initiator, &timing_url, render_blocking, sink);
+                if request.part.is_some() {
+                    let cut_bytes = cut_bytes.clone();
+                    timed_s = Box::new(move |event| {
+                        let event = match event {
+                            pyro_net::ResponseEvent::Failed(pyro_net::NetError::Aborted) => {
+                                let n = cut_bytes.load(std::sync::atomic::Ordering::Relaxed);
+                                if n > 0 {
+                                    pyro_net::ResponseEvent::Finished { encoded_len: n, decoded_len: n }
+                                } else {
+                                    pyro_net::ResponseEvent::Failed(pyro_net::NetError::Aborted)
+                                }
+                            }
+                            other => other,
+                        };
+                        timed_s(event)
+                    });
+                }
                 if request.kind == ResourceKind::Iframe {
                     if let Some(required) = request.required_csp.clone() {
                         let parent_origin = request.initiator_origin.clone().unwrap_or_else(|| "null".to_owned());
@@ -3648,6 +3670,7 @@ impl Browser {
                 }),
             }),
             parser_priority: false,
+            render_blocking: false,
             credentials: None,
             post: opts.post.clone().or_else(|| self.take_popup_post(page, &opts.url)),
             url: opts.url.clone(),
@@ -4168,7 +4191,7 @@ impl Browser {
     /// gets the error (`FrameNavigateFailed` with `error_page`), then the
     /// document commits and loads. In a child frame (a CSP block) the frame
     /// then loads like any other, firing its container's `load`.
-    fn commit_error_document(
+    pub(crate) fn commit_error_document(
         &mut self,
         page: FrameKey,
         opts: NavigateOpts,
@@ -5452,7 +5475,7 @@ impl Browser {
             };
             let options = self.script_fetch_options(page, &opts);
             self.note_script_fetch_options(page, &url, options);
-            let shared_opts = ScriptFetch { csp_checked: guard, ..ScriptFetch::default() };
+            let shared_opts = ScriptFetch { csp_checked: guard, element: opts.element, ..ScriptFetch::default() };
             self.fetch_imported_module(page, url, shared_opts, Box::new(done));
         } else {
             self.fetch_script(page, url, kind, opts, done);
@@ -5647,6 +5670,22 @@ impl Browser {
         }
         let initiator = Some(pyro_webapi::resource_timing::Initiator::Script);
         let request_url = url.clone();
+        let render_blocking = element.zip(page_dom.as_ref()).is_some_and(|(node, bindings)| {
+            let dom = bindings.dom.borrow();
+            if !crate::stylesheets::is_in_head(&dom, node) {
+                return false;
+            }
+            let explicit = dom
+                .get_attribute(node, "blocking")
+                .ok()
+                .flatten()
+                .is_some_and(|v| v.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("render")));
+            let implicit = parser_inserted
+                && kind == ResourceKind::Script
+                && !dom.has_attribute(node, "async").unwrap_or(false)
+                && !dom.has_attribute(node, "defer").unwrap_or(false);
+            explicit || implicit
+        });
         let req = FetchRequest {
             csp: csp_guard.clone(),
             required_csp: None,
@@ -5654,6 +5693,7 @@ impl Browser {
             initiator_origin: None,
             purpose: None,
             parser_priority,
+            render_blocking,
             post: None,
             url,
             kind,
@@ -6278,6 +6318,7 @@ impl Browser {
                     initiator_origin: None,
                     purpose: None,
                     parser_priority: false,
+                    render_blocking: false,
                     credentials: None,
                     post: None,
                     url: url.clone(),
@@ -6394,6 +6435,12 @@ impl Browser {
     /// "complete" in `window.stop()`, as in Chromium.
     fn abort_document_load(&mut self, page: FrameKey) {
         let Some(mut state) = self.doc_mut(page) else { return };
+        let had_parser = state.load.as_ref().is_some_and(|l| l.parser.is_some());
+        if had_parser {
+            if let Some(dom) = state.main_frame.page_dom.as_ref() {
+                dom.set_parser_aborted(true);
+            }
+        }
         let mut removed_stream = None;
         if let Some(load) = &mut state.load {
             load.parser = None;
@@ -6595,6 +6642,26 @@ impl Browser {
         if let Some(parent) = parent_key {
             if let Some(owner) = frame.owner {
                 if let Some(dom) = host.frame(parent).and_then(|f| f.page_dom) {
+                    if !dom.flush_nav_fallback_timing(&frame.url) {
+                        let attr_url = {
+                            let d = dom.dom.borrow();
+                            let raw = d
+                                .get_attribute(owner, "src")
+                                .ok()
+                                .flatten()
+                                .or_else(|| d.get_attribute(owner, "data").ok().flatten());
+                            raw.and_then(|v| {
+                                node_base_url(&d, owner)
+                                    .and_then(|b| url::Url::parse(&b).ok())
+                                    .and_then(|b| b.join(v.trim()).ok())
+                                    .or_else(|| url::Url::parse(v.trim()).ok())
+                                    .map(|u| u.to_string())
+                            })
+                        };
+                        if let Some(u) = attr_url {
+                            dom.flush_nav_fallback_timing(&u);
+                        }
+                    }
                     let fire = || pyro_webapi::lifecycle::resource_loaded(&dom, owner, true);
                     match &frame.page_dom {
                         Some(child) => child.run_iframe_load(fire),

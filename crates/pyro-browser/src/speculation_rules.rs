@@ -867,6 +867,7 @@ impl Browser {
                 initiator_origin: None,
                 purpose: None,
                 parser_priority: false,
+                render_blocking: false,
                 credentials: None,
                 post: None,
                 url: url.to_string(),

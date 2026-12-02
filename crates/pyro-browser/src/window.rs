@@ -255,14 +255,44 @@ impl pyro_webapi::WindowHost for WindowData {
 /// The realm's Location object, with its [LegacyUnforgeable] own members
 /// once made ([`init_location_unforgeables`]).
 fn location_object<'s>(s: &Scope<'s>, w: &WindowData) -> JsResult<Object<'s>> {
+    const PROXY_SLOT: &str = "pyroLocationProxy";
     let key = IdentityKey(KEY_LOCATION, 0);
     if let Some(o) = s.lookup_identity(key) {
+        if let Some(proxy) = s.get_hidden(o, PROXY_SLOT)?.and_then(|v| v.as_object()) {
+            return Ok(proxy);
+        }
         return Ok(o);
     }
     let location = s.wrap::<Location>(w.nav.clone(), Some(key))?;
     let install = s.kept_value(LOCATION_INSTALL);
     if let Some(install) = install.and_then(|v| v.as_object()) {
-        install.call(None, &[location.value()])?;
+        let target_frame = w.frame;
+        let frames = w.frames.clone();
+        let check_origin = s.function("", move |s, _, _| {
+            let (Some(target), Some(host)) = (target_frame, frames.upgrade()) else {
+                return Ok(s.boolean(true));
+            };
+            let Some((inc_host, inc_key)) = crate::frames::incumbent_window() else {
+                return Ok(s.boolean(true));
+            };
+            if Rc::ptr_eq(&inc_host, &host) && inc_key == target {
+                return Ok(s.boolean(true));
+            }
+            let allowed = Rc::ptr_eq(&inc_host, &host) && host.same_origin_domain(inc_key, target);
+            Ok(s.boolean(allowed))
+        })?;
+        let deny = s.function("", |_s, _, a| {
+            let name = a.get(0).to_string().unwrap_or_default();
+            Err(JsError::dom(
+                "SecurityError",
+                format!("Blocked a frame from accessing property \"{name}\" of a cross-origin Location."),
+            ))
+        })?;
+        let res = install.call(None, &[location.value(), check_origin.value(), deny.value()])?;
+        if let Some(proxy) = res.as_object() {
+            s.set_hidden(location, PROXY_SLOT, proxy.value())?;
+            return Ok(proxy);
+        }
     }
     Ok(location)
 }
@@ -828,7 +858,21 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
             Err(e) => Err(e),
             Ok(None) => Ok(()),
             Ok(Some(f)) if run_level > TIMER_NESTING_LIMIT => call_nested_timer(&scope, w, f, &vals),
-            Ok(Some(f)) => f.call(None, &vals).map(|_| ()),
+            Ok(Some(f)) => {
+                // WebIDL "invoke a callback function": enter the callback's realm so
+                // `entry_realm()` reflects the callback's settings object.
+                if let Some(cb_realm) = scope.object_realm(f).filter(|r| !r.is_disposed() && r.id() != realm.id()) {
+                    if let Ok(cb_scope) = cb_realm.scope() {
+                        let cb_f = cb_scope.rehome_object(f);
+                        let cb_vals: Vec<Value<'_>> = vals.iter().map(|v| cb_scope.rehome(*v)).collect();
+                        cb_f.call(None, &cb_vals).map(|_| ())
+                    } else {
+                        f.call(None, &vals).map(|_| ())
+                    }
+                } else {
+                    f.call(None, &vals).map(|_| ())
+                }
+            }
         };
         drop(span);
         w.timer_nesting.set(outer);

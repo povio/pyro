@@ -251,6 +251,8 @@ pub enum ImageLayerKind {
     ListStyle,
     /// pyro: a `shape-outside` image, a list of one.
     Shape,
+    /// pyro: `cursor: url(...)` images.
+    Cursor,
 }
 
 impl ImageLayerKind {
@@ -261,6 +263,7 @@ impl ImageLayerKind {
             Self::BorderImage => ImageType::BorderImage(idx),
             Self::ListStyle => ImageType::ListStyle(idx),
             Self::Shape => ImageType::Shape(idx),
+            Self::Cursor => ImageType::Cursor(idx),
         }
     }
 }
@@ -276,6 +279,8 @@ pub enum ImageType {
     ListStyle(usize),
     /// pyro: `shape-outside`.
     Shape(usize),
+    /// pyro: `cursor: url(...)`.
+    Cursor(usize),
     /// pyro: an SVG document an element's `clip-path` or `filter` references an element of
     /// (`ElementData::reference_images`).
     Reference(usize),

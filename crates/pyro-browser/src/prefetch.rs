@@ -526,6 +526,7 @@ impl Browser {
             initiator_origin: Some(frame.origin.clone()),
             purpose: Some(Purpose::Prefetch { cross_site, initiator_site: pyro_net::cookies::partition_key(&document_url), tags, cookies, head }),
             parser_priority: false,
+            render_blocking: false,
             credentials: None,
             post: None,
             url: url.to_string(),

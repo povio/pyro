@@ -5913,11 +5913,12 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, this: Object<'s>, a
     crate::custom::check_dynamic_markup(page, n.id)?;
     check_same_origin_for_open(page)?;
     let document = this.value();
-    // From a script the active parser is running: no-op.
+    // From a script the active parser is running, or after an active parser was aborted: no-op.
     if n.id == page.document()
-        && ((page.script_parser_active.get() && page.script_parser_doc.get() == Some(n.id))
-            || writes_to_network_parser(page, n.id))
-        && page.script_nesting.get() > 0
+        && (page.is_parser_aborted()
+            || (((page.script_parser_active.get() && page.script_parser_doc.get() == Some(n.id))
+                || writes_to_network_parser(page, n.id))
+                && page.script_nesting.get() > 0))
     {
         return Ok(document);
     }

@@ -2490,6 +2490,7 @@ impl BaseDocument {
                 .chain(element.reference_images.iter())
                 .chain(element.list_style_images.iter())
                 .chain(element.shape_images.iter())
+                .chain(element.cursor_images.iter())
                 .flatten()
             {
                 out.push((slot.url.as_str().to_owned(), slot.options.clone()));
@@ -2509,6 +2510,7 @@ impl BaseDocument {
                 .chain(element.reference_images.iter())
                 .chain(element.list_style_images.iter())
                 .chain(element.shape_images.iter())
+                .chain(element.cursor_images.iter())
                 .flatten()
             {
                 urls.insert(slot.url.as_str().to_owned());
@@ -3243,6 +3245,7 @@ impl BaseDocument {
                             ImageType::Mask(idx) => el.mask_images.get_mut(idx),
                             ImageType::BorderImage(idx) => el.border_images.get_mut(idx),
                             ImageType::Reference(idx) => el.reference_images.get_mut(idx),
+                            ImageType::Cursor(idx) => el.cursor_images.get_mut(idx),
                             ImageType::Image | ImageType::Shape(_) => None,
                         };
                         if let Some(Some(image)) = slot {
@@ -3548,13 +3551,15 @@ impl BaseDocument {
                 ImageType::Background(idx)
                 | ImageType::Mask(idx)
                 | ImageType::BorderImage(idx)
-                | ImageType::ListStyle(idx) => {
+                | ImageType::ListStyle(idx)
+                | ImageType::Cursor(idx) => {
                     let layer_image = node.element_data_mut().and_then(|el| {
                         let images = match image_type {
                             ImageType::Background(_) => &mut el.background_images,
                             ImageType::Mask(_) => &mut el.mask_images,
                             ImageType::BorderImage(_) => &mut el.border_images,
                             ImageType::ListStyle(_) => &mut el.list_style_images,
+                            ImageType::Cursor(_) => &mut el.cursor_images,
                             ImageType::Image | ImageType::Reference(_) | ImageType::Shape(_) => unreachable!(),
                         };
                         images.get_mut(idx)

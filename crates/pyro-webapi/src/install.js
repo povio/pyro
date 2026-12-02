@@ -9,7 +9,11 @@
   const getOwnPropertyDescriptor = Object.getOwnPropertyDescriptor, defineProperty = Object.defineProperty;
   const create = Object.create, setPrototypeOf = Object.setPrototypeOf, getPrototypeOf = Object.getPrototypeOf;
   const freeze = Object.freeze, ownKeys = Reflect.ownKeys, apply = Reflect.apply, reflectConstruct = Reflect.construct;
+  const reflectGet = Reflect.get, reflectSet = Reflect.set, reflectHas = Reflect.has;
+  const reflectDelete = Reflect.deleteProperty, reflectDefine = Reflect.defineProperty, reflectGOPD = Reflect.getOwnPropertyDescriptor;
+  const Proxy_ = Proxy, WeakMap_ = WeakMap, wmGet = WeakMap.prototype.get, wmSet = WeakMap.prototype.set;
   const symbolIterator = Symbol.iterator, toStringTag = Symbol.toStringTag, symbolUnscopables = Symbol.unscopables;
+  const symbolHasInstance = Symbol.hasInstance, symbolIsConcatSpreadable = Symbol.isConcatSpreadable;
   const symbolToPrimitive = Symbol.toPrimitive, objectValueOf = Object.prototype.valueOf;
   const TypeError_ = TypeError, RangeError_ = RangeError, String_ = String, isFinite_ = Number.isFinite;
   const Uint8Array_ = Uint8Array, arraySort = Array.prototype.sort, arrayPush = Array.prototype.push;
@@ -429,8 +433,87 @@
       append(members, symbolToPrimitive);
       append(members, { __proto__: null, value: undefined, writable: false, enumerable: false, configurable: false });
     };
-    const install = (location) => {
-      for (let i = 0; i < members.length; i += 2) defineProperty(location, members[i], members[i + 1]);
+    const install = (location, checkOrigin, deny) => {
+      if (typeof checkOrigin !== 'function') {
+        for (let i = 0; i < members.length; i += 2) defineProperty(location, members[i], members[i + 1]);
+        return location;
+      }
+      let proxy;
+      const rebind = (fn) => (typeof fn === 'function'
+        ? new Proxy_(fn, { __proto__: null, apply: (f, thisArg, args) => apply(f, thisArg === proxy ? location : thisArg, args) })
+        : fn);
+      for (let i = 0; i < members.length; i += 2) {
+        const orig = members[i + 1];
+        const desc = { __proto__: null, enumerable: orig.enumerable, configurable: orig.configurable };
+        if ('value' in orig) {
+          desc.value = rebind(orig.value);
+          desc.writable = orig.writable;
+        } else {
+          desc.get = rebind(orig.get);
+          desc.set = rebind(orig.set);
+        }
+        defineProperty(location, members[i], desc);
+      }
+      const isCrossUndef = (k) => k === 'then' || k === toStringTag || k === symbolHasInstance || k === symbolIsConcatSpreadable;
+      const crossReplace = (url) => { const fn = reflectGet(location, 'replace', location); apply(fn, location, [url]); };
+      const crossSetHref = (v) => { reflectSet(location, 'href', v, location); };
+      const crossDescribe = (k) => {
+        if (k === 'replace') return reflectGOPD(location, 'replace');
+        if (k === 'href') return { __proto__: null, get: undefined, set: crossSetHref, enumerable: false, configurable: true };
+        if (isCrossUndef(k)) return { __proto__: null, value: undefined, writable: false, enumerable: false, configurable: true };
+        return deny(k);
+      };
+      proxy = new Proxy_(location, {
+        __proto__: null,
+        get(t, k) {
+          if (!checkOrigin()) {
+            const d = crossDescribe(k);
+            if ('value' in d) return d.value;
+            return deny(k);
+          }
+          return reflectGet(t, k, t);
+        },
+        set(t, k, v) {
+          if (!checkOrigin()) {
+            if (k === 'href') { crossSetHref(v); return true; }
+            return deny(k);
+          }
+          return reflectSet(t, k, v, k === '__proto__' ? proxy : t);
+        },
+        has(t, k) {
+          if (!checkOrigin()) { crossDescribe(k); return true; }
+          return reflectHas(t, k);
+        },
+        deleteProperty(t, k) {
+          if (!checkOrigin()) return deny(k);
+          return reflectDelete(t, k);
+        },
+        defineProperty(t, k, d) {
+          if (!checkOrigin()) return deny(k);
+          return reflectDefine(t, k, d);
+        },
+        getOwnPropertyDescriptor(t, k) {
+          if (!checkOrigin()) return crossDescribe(k);
+          return reflectGOPD(t, k);
+        },
+        ownKeys(t) {
+          if (!checkOrigin()) return ['href', 'replace', 'then', toStringTag, symbolHasInstance, symbolIsConcatSpreadable];
+          return ownKeys(t);
+        },
+        getPrototypeOf(t) {
+          return checkOrigin() ? getPrototypeOf(t) : null;
+        },
+        setPrototypeOf(t, v) {
+          return v === (checkOrigin() ? getPrototypeOf(t) : null);
+        },
+        isExtensible() {
+          return true;
+        },
+        preventExtensions() {
+          return false;
+        },
+      });
+      return proxy;
     };
     return [hook, install];
   };
