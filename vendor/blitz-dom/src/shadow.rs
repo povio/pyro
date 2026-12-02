@@ -223,16 +223,40 @@ impl BaseDocument {
     /// the shadow root, not on to the host, the anchor of a `:has()` on the featureless host. A
     /// change in a shadow tree whose sheets have `:has()` rules restyles the host and its subtree.
     pub(crate) fn invalidate_host_relative_selectors(&self, node: &Node) {
-        let Some(host) = node.containing_shadow_host_id() else { return };
-        let Some(host) = self.nodes.get(host) else { return };
-        if !host.shadow_cascade_data().is_some_and(|data| data.relative_invalidation_map_attributes().used) {
-            return;
+        if let Some(host) = node.containing_shadow_host_id().and_then(|id| self.nodes.get(id)) {
+            if host.shadow_cascade_data().is_some_and(|data| data.relative_invalidation_map_attributes().used) {
+                if let Some(mut data) = style::dom::TElement::mutate_data(&host) {
+                    data.hint.insert(RestyleHint::restyle_subtree());
+                }
+                host.set_dirty_descendants();
+                host.mark_ancestors_dirty();
+            }
         }
-        if let Some(mut data) = style::dom::TElement::mutate_data(&host) {
-            data.hint.insert(RestyleHint::restyle_subtree());
+        // pyro: `:has(:is(:host(...) ...))` and `:has(:is(:host-context(...) ...))` inside a
+        // shadow root depend on attributes/state of the shadow host and its ancestors.
+        for (&host_id, root) in &self.nodes.shadow_roots {
+            if !root.styles.data.relative_invalidation_map_attributes().used {
+                continue;
+            }
+            let mut cur = Some(host_id);
+            let mut is_ancestor = false;
+            while let Some(id) = cur {
+                if id == node.id {
+                    is_ancestor = true;
+                    break;
+                }
+                cur = self.nodes.get(id).and_then(|n| n.parent);
+            }
+            if is_ancestor {
+                if let Some(host) = self.nodes.get(host_id) {
+                    if let Some(mut data) = style::dom::TElement::mutate_data(&host) {
+                        data.hint.insert(RestyleHint::restyle_subtree());
+                    }
+                    host.set_dirty_descendants();
+                    host.mark_ancestors_dirty();
+                }
+            }
         }
-        host.set_dirty_descendants();
-        host.mark_ancestors_dirty();
     }
 
     /// pyro: `:has-slotted(<selector>)` matches a slot by its assigned elements (`stylo.rs`), whose

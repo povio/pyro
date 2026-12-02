@@ -3186,6 +3186,157 @@ fn range_release(page: &Rc<PageDom>) {
     }
 }
 
+/// Active interactive CSS `resize` handle drag.
+#[derive(Clone, Copy)]
+pub(crate) struct ResizeDrag {
+    el: NodeId,
+    start_x: f64,
+    start_y: f64,
+    start_w: f64,
+    start_h: f64,
+    can_h: bool,
+    can_v: bool,
+    rtl: bool,
+    inv: [f64; 4],
+    inset_w: f64,
+    inset_h: f64,
+}
+
+fn parse_css_matrix_2d(transform: &str) -> [f64; 4] {
+    let s = transform.trim();
+    if let Some(inner) = s.strip_prefix("matrix(").and_then(|s| s.strip_suffix(')')) {
+        let nums: Vec<f64> = inner.split(',').filter_map(|p| p.trim().parse::<f64>().ok()).collect();
+        if nums.len() == 6 {
+            return [nums[0], nums[1], nums[2], nums[3]];
+        }
+    }
+    [1.0, 0.0, 0.0, 1.0]
+}
+
+fn invert_2x2(m: [f64; 4]) -> Option<[f64; 4]> {
+    let [a, b, c, d] = m;
+    let det = a * d - b * c;
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    Some([d / det, -b / det, -c / det, a / det])
+}
+
+fn resize_drag_press(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
+    let dom = page.dom.borrow();
+    if !dom.is_connected(target).unwrap_or(false) {
+        return;
+    }
+    let layout = page.layout.borrow();
+    let cs = |prop: &str| layout.computed_style_value(&dom, target, prop);
+    let resize = cs("resize");
+    let wm = cs("writing-mode");
+    let vertical_wm = wm.starts_with("vertical") || wm.starts_with("sideways");
+    let (can_h, can_v) = match resize.as_str() {
+        "both" => (true, true),
+        "horizontal" => (true, false),
+        "vertical" => (false, true),
+        "block" => if vertical_wm { (true, false) } else { (false, true) },
+        "inline" => if vertical_wm { (false, true) } else { (true, false) },
+        _ => return,
+    };
+    let is_textarea = local(&dom, target).as_deref() == Some("textarea");
+    if !is_textarea {
+        let ox = cs("overflow-x");
+        let oy = cs("overflow-y");
+        if ox == "visible" && oy == "visible" {
+            return;
+        }
+    }
+    let r = layout.bounding_client_rect(&dom, target);
+    let w = layout.offset_width(&dom, target);
+    let h = layout.offset_height(&dom, target);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let mat = parse_css_matrix_2d(&cs("transform"));
+    let Some(inv) = invert_2x2(mat) else { return };
+    let [a, mb, c, d] = mat;
+    let min_x = 0.0_f64.min(a * w).min(c * h).min(a * w + c * h);
+    let min_y = 0.0_f64.min(mb * w).min(d * h).min(mb * w + d * h);
+    let origin_x = r.x - min_x;
+    let origin_y = r.y - min_y;
+    let vx = m.x - origin_x;
+    let vy = m.y - origin_y;
+    let lx = inv[0] * vx + inv[2] * vy;
+    let ly = inv[1] * vx + inv[3] * vy;
+    let rtl = cs("direction") == "rtl";
+    const HANDLE: f64 = 16.0;
+    let in_x = if rtl { lx >= -1.0 && lx <= HANDLE } else { lx >= w - HANDLE && lx <= w + 1.0 };
+    let in_y = ly >= h - HANDLE && ly <= h + 1.0;
+    if !in_x || !in_y {
+        return;
+    }
+    let border_box = cs("box-sizing") == "border-box";
+    let px = |prop: &str| cs(prop).trim_end_matches("px").parse::<f64>().unwrap_or(0.0);
+    let (inset_w, inset_h) = if border_box {
+        (0.0, 0.0)
+    } else {
+        (
+            px("border-left-width") + px("border-right-width") + px("padding-left") + px("padding-right"),
+            px("border-top-width") + px("border-bottom-width") + px("padding-top") + px("padding-bottom"),
+        )
+    };
+    *page.resize_drag.borrow_mut() = Some(ResizeDrag {
+        el: target,
+        start_x: m.x,
+        start_y: m.y,
+        start_w: w,
+        start_h: h,
+        can_h,
+        can_v,
+        rtl,
+        inv,
+        inset_w,
+        inset_h,
+    });
+}
+
+fn set_inline_style_prop(page: &Rc<PageDom>, el: NodeId, prop: &str, value: &str) {
+    let mut dom = page.dom.borrow_mut();
+    let existing = dom.get_attribute(el, "style").ok().flatten().unwrap_or("").to_owned();
+    let mut decls: Vec<String> = existing
+        .split(';')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .filter(|d| {
+            d.split_once(':')
+                .is_none_or(|(k, _)| !k.trim().eq_ignore_ascii_case(prop))
+        })
+        .map(ToOwned::to_owned)
+        .collect();
+    decls.push(format!("{prop}: {value}"));
+    let _ = dom.set_attribute(el, "style", &decls.join("; "));
+}
+
+fn resize_drag_move(page: &Rc<PageDom>, m: &MouseInput) -> bool {
+    let Some(drag) = *page.resize_drag.borrow() else { return false };
+    if !page.dom.borrow().is_connected(drag.el).unwrap_or(false) {
+        page.resize_drag.borrow_mut().take();
+        return false;
+    }
+    let dvx = m.x - drag.start_x;
+    let dvy = m.y - drag.start_y;
+    let dlx = drag.inv[0] * dvx + drag.inv[2] * dvy;
+    let dly = drag.inv[1] * dvx + drag.inv[3] * dvy;
+    let dw = if drag.rtl { -dlx } else { dlx };
+    let dh = dly;
+    if drag.can_h {
+        let new_w = (drag.start_w + dw - drag.inset_w).max(0.0);
+        set_inline_style_prop(page, drag.el, "width", &format!("{new_w}px"));
+    }
+    if drag.can_v {
+        let new_h = (drag.start_h + dh - drag.inset_h).max(0.0);
+        set_inline_style_prop(page, drag.el, "height", &format!("{new_h}px"));
+    }
+    true
+}
+
 /// A range slider key: one step for an arrow, a tenth of the range (at
 /// least a step) for PageUp/PageDown, the ends for Home/End.
 fn range_key(dom: &mut Dom, el: NodeId, key: &str) -> pyro_dom::DomResult<()> {
@@ -4758,8 +4909,10 @@ fn dispatch_mouse_inner(
                 fire_mouse(page, tkey, EventInterface::MouseEvent, "mousemove", m, true, pseudo);
             }
             if m.buttons & 1 != 0 && locked.is_none() {
-                text_select_move(page, target, m);
-                range_drag_move(page, m);
+                if !resize_drag_move(page, m) {
+                    text_select_move(page, target, m);
+                    range_drag_move(page, m);
+                }
             }
             if intercept_drags && locked.is_none() {
                 return Ok(start_drag(page, target, m));
@@ -5000,6 +5153,7 @@ fn dispatch_mouse_inner(
             if place_caret {
                 range_press(page, target, m);
                 number_spin_press(page, target, m);
+                resize_drag_press(page, target, m);
             }
             page.text_drag.set(None);
             if place_caret && source.is_none() {
@@ -5030,6 +5184,7 @@ fn dispatch_mouse_inner(
             note_buttons(page, m);
             if m.button == MouseButton::Left {
                 range_release(page);
+                page.resize_drag.borrow_mut().take();
             }
             // A press on selected document text that did not become a drag is a click in it: the
             // selection collapses to the caret there (it waited, for the drag, at the press).

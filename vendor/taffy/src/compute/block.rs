@@ -850,8 +850,7 @@ fn compute_inner(
     let min_height_is_content = height_follows_ratio
         && style.min_size().height.is_auto()
         && style.own_height_keywords().0.is_auto()
-        && !style.overflow().y.is_scroll_container()
-        && !style.overflow().x.is_scroll_container();
+        && !style.overflow().y.is_scroll_container();
 
     // css-sizing-4: a definite size in one axis transfers through `aspect-ratio`
     // to make the other definite. Deriving it from `known_dimensions` self-gates
@@ -1215,7 +1214,20 @@ fn compute_inner(
     let container_outer_height = if inputs.sizing_mode == SizingMode::InherentSize {
         let (min_keyword, max_keyword) = height_keywords;
         let height = if max_keyword { container_outer_height.min(intrinsic_outer_height) } else { container_outer_height };
-        if min_keyword { height.max(intrinsic_outer_height) } else { height }
+        if min_keyword {
+            let min_h = match calc_size_min_height {
+                Some(function) => {
+                    let inset = box_sizing_adjustment.height;
+                    function.apply((intrinsic_outer_height - inset).max(0.0), parent_size.height, |val, size, percent| {
+                        tree.resolve_size_calculation(val, size, percent)
+                    }) + inset
+                }
+                None => intrinsic_outer_height,
+            };
+            height.max(min_h)
+        } else {
+            height
+        }
     } else {
         container_outer_height
     }
@@ -1554,8 +1566,7 @@ fn generate_item_list(
                 && child_style.min_size().width.is_auto()
                 && child_style.min_size_keyword().width.is_auto()
                 && !child_style.is_compressible_replaced()
-                && !overflow.x.is_scroll_container()
-                && !overflow.y.is_scroll_container();
+                && !overflow.x.is_scroll_container();
 
             let is_block = child_style.is_block();
             let is_table = child_style.is_table();
@@ -1627,7 +1638,6 @@ fn generate_item_list(
                         && !child_style.breaks_lines_in_block_axis()
                         && child_style.min_size().height.is_auto()
                         && child_style.min_size_keyword().height.is_auto()
-                        && !overflow.x.is_scroll_container()
                         && !overflow.y.is_scroll_container()
                 })
                 .map(|ratio| (ratio, box_sizing_adjustment + aspect_ratio_inset(&child_style, pb_sum))),

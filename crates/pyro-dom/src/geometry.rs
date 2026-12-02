@@ -1147,6 +1147,11 @@ pub trait GeometrySource {
     fn scroll_button_owner_at(&self, _x: f64, _y: f64) -> Option<u64> {
         None
     }
+    /// pyro: the key of the nearest DOM element owning an outside `::marker` at document point
+    /// `(x, y)`.
+    fn list_marker_owner_at(&self, _x: f64, _y: f64) -> Option<u64> {
+        None
+    }
     /// pyro: whether an element was ever styled with a `scroll-snap-type`, as of the last sync
     /// (no snapping to look for otherwise).
     fn uses_scroll_snap(&self) -> bool {

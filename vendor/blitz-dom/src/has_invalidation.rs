@@ -297,10 +297,11 @@ fn anchor_invalidated(element: &Node, result: &InvalidationResult) {
 }
 
 impl BaseDocument {
-    /// pyro: whether the document's sheets have any `:has()` (a flag test per
-    /// origin).
+    /// pyro: whether the document's or any shadow root's sheets have any `:has()` (a flag test per
+    /// origin / shadow root).
     pub(crate) fn relative_selectors_used(&self) -> bool {
         self.stylist.iter_origins().any(|(data, _)| data.relative_invalidation_map_attributes().used)
+            || self.nodes.shadow_roots.values().any(|root| root.styles.data.relative_invalidation_map_attributes().used)
     }
 
     /// Whether some `:has()` argument depends on any of the `state` bits: a
