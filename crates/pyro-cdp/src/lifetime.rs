@@ -12,14 +12,24 @@
 //! SIGTERM, SIGINT and SIGHUP (`serve --fork`): the server removes its
 //! template's socket files before it dies of the signal.
 
+#[cfg(unix)]
+pub type Pid = libc::pid_t;
+#[cfg(not(unix))]
+pub type Pid = u32;
+
+#[cfg(unix)]
 use std::io::Read;
+#[cfg(unix)]
 use std::os::fd::{FromRawFd, OwnedFd};
+#[cfg(unix)]
 use std::sync::atomic::{AtomicI32, Ordering};
+#[cfg(unix)]
 use std::time::Duration;
 
 /// Runs `cleanup` and exits once process `pid` has exited (now, if it
 /// already has). A thread of its own waits.
-pub fn exit_with(pid: libc::pid_t, cleanup: fn()) -> std::io::Result<()> {
+#[cfg(unix)]
+pub fn exit_with(pid: Pid, cleanup: fn()) -> std::io::Result<()> {
     std::thread::Builder::new().name("pyro-parent-watch".into()).spawn(move || {
         wait_for_exit(pid);
         cleanup();
@@ -30,9 +40,43 @@ pub fn exit_with(pid: libc::pid_t, cleanup: fn()) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Runs `cleanup` and exits once process `pid` has exited (now, if it
+/// already has). A thread of its own waits on the Windows process handle.
+#[cfg(windows)]
+pub fn exit_with(pid: Pid, cleanup: fn()) -> std::io::Result<()> {
+    const SYNCHRONIZE: u32 = 0x0010_0000;
+    const INFINITE: u32 = 0xFFFF_FFFF;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn OpenProcess(desired_access: u32, inherit_handle: i32, process_id: u32) -> *mut std::ffi::c_void;
+        fn WaitForSingleObject(handle: *mut std::ffi::c_void, milliseconds: u32) -> u32;
+        fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    }
+    std::thread::Builder::new().name("pyro-parent-watch".into()).spawn(move || {
+        // SAFETY: standard Win32 handle lifecycle for SYNCHRONIZE wait on `pid`.
+        unsafe {
+            let handle = OpenProcess(SYNCHRONIZE, 0, pid);
+            if !handle.is_null() {
+                WaitForSingleObject(handle, INFINITE);
+                CloseHandle(handle);
+            }
+        }
+        cleanup();
+        std::process::exit(0);
+    })?;
+    Ok(())
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn exit_with(_pid: Pid, _cleanup: fn()) -> std::io::Result<()> {
+    Ok(())
+}
+
 /// Write end of the self-pipe the signal handler writes the signal to.
+#[cfg(unix)]
 static SIGNAL_PIPE: AtomicI32 = AtomicI32::new(-1);
 
+#[cfg(unix)]
 extern "C" fn on_signal(signal: libc::c_int) {
     let fd = SIGNAL_PIPE.load(Ordering::Relaxed);
     let byte = signal as u8;
@@ -42,6 +86,7 @@ extern "C" fn on_signal(signal: libc::c_int) {
 
 /// On SIGTERM, SIGINT or SIGHUP, runs `cleanup` (on a thread of its own,
 /// not in the handler), then dies of the signal as it would have.
+#[cfg(unix)]
 pub fn cleanup_on_signals(cleanup: fn()) -> std::io::Result<()> {
     let mut fds = [0; 2];
     // SAFETY: pipe(2) fills both descriptors, which are then owned here.
@@ -91,8 +136,14 @@ pub fn cleanup_on_signals(cleanup: fn()) -> std::io::Result<()> {
     Ok(())
 }
 
+#[cfg(unix)]
 fn errno() -> Option<i32> {
     std::io::Error::last_os_error().raw_os_error()
+}
+
+#[cfg(not(unix))]
+pub fn cleanup_on_signals(_cleanup: fn()) -> std::io::Result<()> {
+    Ok(())
 }
 
 /// Returns once process `pid` has exited.
@@ -160,13 +211,14 @@ fn wait_for_exit(pid: libc::pid_t) {
     unsafe { libc::close(fd) };
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "macos", target_os = "linux"))))]
 fn wait_for_exit(pid: libc::pid_t) {
     poll_for_exit(pid)
 }
 
 /// The fallback: checks twice a second (our parent counts as gone once we
 /// were reparented).
+#[cfg(unix)]
 fn poll_for_exit(pid: libc::pid_t) {
     // SAFETY: getppid and kill(pid, 0) have no preconditions.
     let parent = unsafe { libc::getppid() } == pid;

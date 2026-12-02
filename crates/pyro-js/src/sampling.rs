@@ -80,10 +80,31 @@ pub fn monotonic_seconds() -> f64 {
 }
 
 /// The clock of the sampler's timestamps (`CLOCK_MONOTONIC`), in seconds.
-#[cfg(not(target_os = "macos"))]
+#[cfg(all(unix, not(target_os = "macos")))]
 pub fn monotonic_seconds() -> f64 {
     let mut ts = libc::timespec { tv_sec: 0, tv_nsec: 0 };
     // SAFETY: `ts` is a valid out-parameter.
     unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &mut ts) };
     ts.tv_sec as f64 + ts.tv_nsec as f64 / 1.0e9
+}
+
+/// The clock of the sampler's timestamps (`QueryPerformanceCounter`, matching WTF `MonotonicTime::now()`), in seconds.
+#[cfg(windows)]
+pub fn monotonic_seconds() -> f64 {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn QueryPerformanceFrequency(frequency: *mut i64) -> i32;
+        fn QueryPerformanceCounter(counter: *mut i64) -> i32;
+    }
+    static FREQ: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    let freq = *FREQ.get_or_init(|| {
+        let mut f = 0i64;
+        // SAFETY: `f` is a valid out-parameter.
+        unsafe { QueryPerformanceFrequency(&mut f) };
+        (f.max(1)) as f64
+    });
+    let mut counter = 0i64;
+    // SAFETY: `counter` is a valid out-parameter.
+    unsafe { QueryPerformanceCounter(&mut counter) };
+    counter as f64 / freq
 }

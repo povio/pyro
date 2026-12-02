@@ -15,11 +15,139 @@
 //! Off unless a directory is given ([`BytecodeCache::open`],
 //! [`set_default`]): see [`store`] for why the directory must be private.
 
+#[cfg(unix)]
 pub(crate) mod store;
+
+#[cfg(not(unix))]
+#[allow(dead_code)]
+pub(crate) mod store {
+    use std::io;
+    use std::marker::PhantomData;
+    use std::path::{Path, PathBuf};
+    use std::sync::Arc;
+
+    pub(crate) const FORMAT: u32 = 3;
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum SourceKind {
+        Classic = 0,
+        Module = 1,
+    }
+
+    pub fn url_host(_url: &str) -> String {
+        String::new()
+    }
+
+    #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+    pub struct Key([u8; 16]);
+
+    impl Key {
+        pub fn new(_kind: SourceKind, _host: &str, _parts: &[&str]) -> Self {
+            Self([0; 16])
+        }
+    }
+
+    #[derive(Clone, Copy, Debug)]
+    pub enum SourceText<'a> {
+        Latin1(&'a [u8]),
+        Utf16(&'a [u16]),
+    }
+
+    pub struct EntryParts<'a> {
+        pub source: SourceText<'a>,
+        pub source_hash: u32,
+        pub bytecode: &'a [u8],
+        pub record: &'a [u8],
+    }
+
+    pub struct Entry;
+
+    impl Entry {
+        pub fn source(&self) -> SourceText<'_> {
+            SourceText::Latin1(&[])
+        }
+        pub fn source_hash(&self) -> u32 {
+            0
+        }
+        pub fn bytecode_len(&self) -> usize {
+            0
+        }
+        pub fn bytecode_file(&self) -> Option<std::fs::File> {
+            None
+        }
+        pub fn record(&self) -> &[u8] {
+            &[]
+        }
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Rejected {
+        NotPrivate,
+        Truncated,
+        Format,
+        Version,
+        Key,
+        Layout,
+        Checksum,
+        Io,
+    }
+
+    pub enum Lookup {
+        Hit(Arc<Entry>),
+        Miss,
+        OtherText,
+        Rejected(Rejected),
+    }
+
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct StoreStats {
+        pub hits: u64,
+        pub mapped_hits: u64,
+        pub misses: u64,
+        pub rejected: u64,
+        pub written: u64,
+        pub write_errors: u64,
+    }
+
+    pub struct Store {
+        dir: PathBuf,
+    }
+
+    pub struct Pending<'a>(PhantomData<&'a Store>);
+
+    impl Pending<'_> {
+        pub fn finish(self, _parts: EntryParts<'_>) -> io::Result<()> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "bytecode cache is not supported on Windows"))
+        }
+    }
+
+    impl Store {
+        pub fn open(_dir: &Path, _version: u64) -> io::Result<Self> {
+            Err(io::Error::new(io::ErrorKind::Unsupported, "bytecode cache is not supported on Windows"))
+        }
+        pub fn dir(&self) -> &Path {
+            &self.dir
+        }
+        pub fn stats(&self) -> StoreStats {
+            StoreStats::default()
+        }
+        pub fn lookup(&self, _kind: SourceKind, _key: Key, _parts: &[&str]) -> Lookup {
+            Lookup::Miss
+        }
+        pub fn start_write(&self, _kind: SourceKind, _key: Key) -> io::Result<Option<Pending<'_>>> {
+            Ok(None)
+        }
+    }
+
+    pub(crate) fn private_dir(_dir: &Path) -> io::Result<()> {
+        Err(io::Error::new(io::ErrorKind::Unsupported, "bytecode cache is not supported on Windows"))
+    }
+}
 
 use std::collections::{HashSet, VecDeque};
 use std::ffi::CString;
 use std::io;
+#[cfg(unix)]
 use std::os::fd::AsRawFd;
 use std::path::{Path, PathBuf};
 use std::ptr;
@@ -134,7 +262,7 @@ fn fnv(hash: &mut u64, bytes: &[u8]) {
 impl BytecodeCache {
     /// Whether this JavaScriptCore can read and write a cache.
     pub fn supported() -> bool {
-        sys::spi::get().bytecode_cache().is_some()
+        cfg!(unix) && sys::spi::get().bytecode_cache().is_some()
     }
 
     /// The cache in `dir`, which is created if missing and must belong to
@@ -528,7 +656,10 @@ impl CachedSource {
                 release: Some(release_entry),
                 release_info: Arc::into_raw(entry.clone()).cast_mut().cast(),
                 source_hash: entry.source_hash(),
+                #[cfg(unix)]
                 bytecode_file_descriptor: file.as_ref().map_or(-1, AsRawFd::as_raw_fd),
+                #[cfg(not(unix))]
+                bytecode_file_descriptor: -1,
                 bytecode_length: if file.is_some() { entry.bytecode_len() } else { 0 },
                 module_record: if record.is_empty() { ptr::null() } else { record.as_ptr() },
                 module_record_length: record.len(),
