@@ -1149,7 +1149,7 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // before-change values, and the change starts its transitions. A browser has rendered
     // the document before its first animation frame callback runs. One flag and stamp check
     // for a document that neither animates nor transitions, or did not change.
-    w.target.page.update_animations();
+    w.target.page.update_animations_pre_raf();
     // HTML "update the rendering" Step 11: update WAAPI animations that finished and drain their
     // promise reactions before Step 14 animation frame callbacks are snapshotted.
     pyro_webapi::animations::flush_due_finished(scope, &w.target.page);

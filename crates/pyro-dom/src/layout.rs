@@ -5611,7 +5611,10 @@ impl Layout {
             .mandatory_snap_containers()
             .into_iter()
             .filter_map(|key| node_of(dom, key))
-            .filter(|&el| self.style.computed_value(dom, el, "scroll-snap-type").unwrap_or_default().ends_with("mandatory"))
+            .filter(|&el| {
+                let st = self.style.computed_value(dom, el, "scroll-snap-type").unwrap_or_default();
+                !st.is_empty() && st != "none"
+            })
             .collect();
         containers.sort_by_key(|k| (k.idx, k.gen));
         containers.dedup();
@@ -5640,12 +5643,13 @@ impl Layout {
                 }
             }
         }
-        // The viewport, when the root's `scroll-snap-type` snaps mandatorily.
+        // The viewport, when the root's `scroll-snap-type` snaps (mandatory or proximity).
         if !self.snapped.contains_key(&None) && !self.smooth_targets.contains(&None) {
-            let mandatory = root.is_some_and(|root| {
-                self.style.computed_value(dom, root, "scroll-snap-type").unwrap_or_default().ends_with("mandatory")
+            let snaps = root.is_some_and(|root| {
+                let st = self.style.computed_value(dom, root, "scroll-snap-type").unwrap_or_default();
+                !st.is_empty() && st != "none"
             });
-            if mandatory {
+            if snaps {
                 let (x, y) = self.window_scroll;
                 // (A snap that does not move it keeps its scroll target.)
                 let target = self.scroll_targets.get(&None).copied();
@@ -6161,10 +6165,11 @@ impl Layout {
         }
         if self.window_scroll == (0, 0) && !self.viewport_initially_snapped {
             let doc = self.style.document();
-            let mandatory = dom.document_element(doc).ok().flatten().is_some_and(|root| {
-                self.style.computed_value(dom, root, "scroll-snap-type").unwrap_or_default().ends_with("mandatory")
+            let snaps = dom.document_element(doc).ok().flatten().is_some_and(|root| {
+                let st = self.style.computed_value(dom, root, "scroll-snap-type").unwrap_or_default();
+                !st.is_empty() && st != "none"
             });
-            if mandatory {
+            if snaps {
                 self.viewport_initially_snapped = true;
                 if self.window_scroll_to(dom, Some(0), Some(0)) {
                     if !self.initial_target_moves.contains(&ScrollTarget::Viewport) {

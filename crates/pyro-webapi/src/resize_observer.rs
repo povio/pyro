@@ -648,6 +648,14 @@ pub(crate) fn after_task(page: &PageDom) {
 /// deeper than `limit` (the shallowest target the loop delivered last): then the observation is
 /// skipped and stays active. Returns whether one was skipped.
 fn gather(page: &PageDom, owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
+    // HTML "update the rendering" (whatwg/html#11613): update post-layout scroll-state snapshots
+    // (`scroll-state(stuck)`) inside the ResizeObserver loop before gathering observations.
+    if let (Ok(dom), Some(layout)) = (page.dom.try_borrow(), page.try_layout()) {
+        if layout.push_scroll() {
+            layout.set_scroll_pushed_at(crate::event::page_now_ms(page));
+        }
+        layout.push_stuck(&dom);
+    }
     let mut skipped = false;
     let observers: Vec<_> = page.resizes.observers.borrow().iter().filter_map(Weak::upgrade).collect();
     for observer in observers {
