@@ -57,12 +57,17 @@ runs:
         cache-targets: false
         cache-bin: false
         save-if: ${{ inputs.save-cache }}
-    - name: Isolate the sccache server socket
+    - name: Isolate and configure the macOS sccache server
       if: inputs.sccache == 'true' && runner.os == 'macOS'
       shell: bash
       run: |
         socket_dir=$(mktemp -d "$RUNNER_TEMP/sccache.XXXXXX")
-        echo "SCCACHE_SERVER_UDS=$socket_dir/sock" >> "$GITHUB_ENV"
+        {
+          echo "SCCACHE_SERVER_UDS=$socket_dir/sock"
+          echo "SCCACHE_DIR=$HOME/Library/Caches/pyro-sccache"
+          echo "SCCACHE_CACHE_SIZE=20G"
+          echo "SCCACHE_IDLE_TIMEOUT=300"
+        } >> "$GITHUB_ENV"
     - uses: mozilla-actions/sccache-action@v0.0.9
       if: inputs.sccache == 'true'
       with:
