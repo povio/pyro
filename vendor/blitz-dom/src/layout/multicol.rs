@@ -417,10 +417,11 @@ struct Breaks {
     /// them and the container) and their tops.
     nested: Vec<(crate::NodeId, f32)>,
     /// pyro: the baselines of the strip's lines (its inline formatting contexts', not nested
-    /// containers'), in tree order: the container's first baseline is the highest a column shows, its last the
-    /// lowest one the last row's columns show. Each is with the middle of its line box, which says the column
-    /// the line is in (a baseline on a column's bottom edge, as of a line of `line-height: 0`, is that column's).
-    baselines: Vec<(f32, f32)>,
+    /// containers'), in tree order: `(alphabetic, dominant, middle)`. The container's first
+    /// baseline is the highest a column shows, its last the lowest one the last row's columns show.
+    /// Each is with the middle of its line box, which says the column the line is in (a baseline on
+    /// a column's bottom edge, as of a line of `line-height: 0`, is that column's).
+    baselines: Vec<(f32, Option<f32>, f32)>,
     /// pyro: inline line ranges `(lines, orphans)` for blocks with `orphans > 1`, so `fill_range`
     /// enforces per-fragment `orphans` when a `widows` break would otherwise leave too few lines
     /// in a continuation column (CSS Break 3 § 3.3; WPT `widows-orphans-018`, `-019`).
@@ -2436,15 +2437,24 @@ impl LayoutPassState<'_> {
             }
         }
 
-        if columns.fragments.len() > 1 && !vertical {
+        if columns.fragments.len() > 1 {
             // pyro: a baseline is shown in the column its line box is in (by the line's middle: one on a column's
-            // bottom edge belongs to that column, not the next), WPT css-flexbox `flex-align-baseline-multicol-001`.
+            // bottom edge belongs to that column, not the next), WPT css-flexbox `flex-align-baseline-multicol-001..003`.
             let line_of = |y: f32, last: bool| {
-                let mut lines = breaks.baselines.iter().filter(|&&(baseline, _)| (baseline - y).abs() <= EPSILON);
-                (if last { lines.last() } else { lines.next() }).map_or(y, |&(_, middle)| middle)
+                let mut lines = breaks.baselines.iter().filter(|&&(baseline, _, _)| (baseline - y).abs() <= EPSILON);
+                (if last { lines.last() } else { lines.next() }).map_or(y, |&(_, _, middle)| middle)
+            };
+            let dominant_line_of = |y: f32, last: bool| {
+                let mut lines = breaks
+                    .baselines
+                    .iter()
+                    .filter(|&&(_, dom, _)| dom.is_some_and(|d| (d - y).abs() <= EPSILON));
+                (if last { lines.last() } else { lines.next() }).map_or(y, |&(_, _, middle)| middle)
             };
             baselines.first = baselines.first.map(|y| y + columns.shift_at(line_of(y, false)).1);
             baselines.last = baselines.last.map(|y| y + columns.shift_at(line_of(y, true)).1);
+            baselines.dominant_first = baselines.dominant_first.map(|y| y + columns.shift_at(dominant_line_of(y, false)).1);
+            baselines.dominant_last = baselines.dominant_last.map(|y| y + columns.shift_at(dominant_line_of(y, true)).1);
             // pyro: the first baseline is the highest of those the first row's columns show, not
             // the strip's first (Chromium; WPT css-multicol `baseline-002`).
             let first_top = columns.fragments[0].top;
@@ -2454,17 +2464,26 @@ impl LayoutPassState<'_> {
                 .take_while(|f| f.top == first_top)
                 .map(|f| f.end)
                 .fold(f32::NEG_INFINITY, f32::max);
-            for &(y, middle) in breaks.baselines.iter().filter(|&&(_, middle)| middle < row_end) {
-                let y = y + columns.shift_at(middle).1;
+            for &(y, dom, middle) in breaks.baselines.iter().filter(|&&(_, _, middle)| middle < row_end) {
+                let shift_y = columns.shift_at(middle).1;
+                let y = y + shift_y;
                 baselines.first = Some(baselines.first.map_or(y, |first| first.min(y)));
+                if let Some(d) = dom {
+                    let d = d + shift_y;
+                    baselines.dominant_first = Some(baselines.dominant_first.map_or(d, |first| first.min(d)));
+                }
             }
             // pyro: and the last is the lowest of those the last row's columns show (Chromium; the same tests:
-            // `flex-align-baseline-multicol-001` `last baseline`), unless the last row is a spanner's.
+            // `flex-align-baseline-multicol-001..003` `last baseline`), unless the last row is a spanner's.
             if let Some(last_top) = columns.fragments.last().filter(|f| !f.spanner).map(|f| f.top) {
-                for &(y, middle) in &breaks.baselines {
+                for &(y, dom, middle) in &breaks.baselines {
                     if let Some(fragment) = columns.fragment_at(middle).filter(|f| !f.spanner && f.top == last_top) {
                         let y = y + fragment.offset.y;
                         baselines.last = Some(baselines.last.map_or(y, |last| last.max(y)));
+                        if let Some(d) = dom {
+                            let d = d + fragment.offset.y;
+                            baselines.dominant_last = Some(baselines.dominant_last.map_or(d, |last| last.max(d)));
+                        }
                     }
                 }
             }
@@ -3574,6 +3593,11 @@ impl BaseDocument {
             });
             let origin = top + content_top + text.block_offset;
             let scale = text.layout.scale();
+            let wm = node.writing_mode();
+            let central_dominant = wm.is_vertical() && !wm.is_sideways();
+            let inline_level = node
+                .primary_styles()
+                .is_some_and(|style| style.clone_display().outside() == style::values::specified::box_::DisplayOutside::Inline);
             // Lines with text or an atomic inline (a line of boxes alone has an empty text
             // range); parley's empty line after a trailing `<br>` has neither.
             let mut lines: Vec<(f32, f32)> = text
@@ -3582,7 +3606,26 @@ impl BaseDocument {
                 .filter(|line| !line.text_range().is_empty() || line.items().next().is_some())
                 .map(|line| {
                     let m = line.metrics();
-                    found.baselines.push((origin + m.baseline / scale, origin + (m.block_min_coord + m.block_max_coord) / 2.0 / scale));
+                    let dominant = central_dominant.then(|| {
+                        let ascent = ((m.baseline - m.content_block_min_coord) / scale).round();
+                        let descent = ((m.content_block_max_coord - m.baseline) / scale).round();
+                        let half = (ascent + descent) / 2.0;
+                        let atomic = line
+                            .items()
+                            .any(|item| matches!(item, parley::layout::PositionedLayoutItem::InlineBox(_)));
+                        let central = m.content_block_min_coord / scale + if atomic || inline_level { half } else { half.ceil() };
+                        let central = if wm.intersects(stylo_taffy::WritingMode::LINE_INVERTED) {
+                            (m.block_min_coord + m.block_max_coord) / scale - central
+                        } else {
+                            central
+                        };
+                        origin + central
+                    });
+                    found.baselines.push((
+                        origin + m.baseline / scale,
+                        dominant,
+                        origin + (m.block_min_coord + m.block_max_coord) / 2.0 / scale,
+                    ));
                     (origin + m.block_min_coord / scale, origin + m.block_max_coord / scale)
                 })
                 .collect();
@@ -5112,7 +5155,7 @@ struct Found {
     /// The floats' block ranges.
     floats: Vec<(f32, f32)>,
     /// pyro: see [`Breaks::baselines`].
-    baselines: Vec<(f32, f32)>,
+    baselines: Vec<(f32, Option<f32>, f32)>,
     orphan_groups: Vec<(Vec<(f32, f32)>, usize)>,
     /// pyro: see [`Breaks::clones`].
     clones: Vec<(f32, f32, f32, f32)>,

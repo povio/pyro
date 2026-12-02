@@ -33855,7 +33855,7 @@ diff --git a/packages/blitz-dom/src/layout/multicol.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/multicol.rs
-@@ -0,0 +1,5822 @@
+@@ -0,0 +1,5865 @@
 +//! pyro: CSS Multi-column Layout (<https://drafts.csswg.org/css-multicol/>).
 +//!
 +//! A multi-column container lays its content out once, in a strip one column wide (its flow
@@ -34275,10 +34275,11 @@ new file mode 100644
 +    /// them and the container) and their tops.
 +    nested: Vec<(crate::NodeId, f32)>,
 +    /// pyro: the baselines of the strip's lines (its inline formatting contexts', not nested
-+    /// containers'), in tree order: the container's first baseline is the highest a column shows, its last the
-+    /// lowest one the last row's columns show. Each is with the middle of its line box, which says the column
-+    /// the line is in (a baseline on a column's bottom edge, as of a line of `line-height: 0`, is that column's).
-+    baselines: Vec<(f32, f32)>,
++    /// containers'), in tree order: `(alphabetic, dominant, middle)`. The container's first
++    /// baseline is the highest a column shows, its last the lowest one the last row's columns show.
++    /// Each is with the middle of its line box, which says the column the line is in (a baseline on
++    /// a column's bottom edge, as of a line of `line-height: 0`, is that column's).
++    baselines: Vec<(f32, Option<f32>, f32)>,
 +    /// pyro: inline line ranges `(lines, orphans)` for blocks with `orphans > 1`, so `fill_range`
 +    /// enforces per-fragment `orphans` when a `widows` break would otherwise leave too few lines
 +    /// in a continuation column (CSS Break 3 § 3.3; WPT `widows-orphans-018`, `-019`).
@@ -36294,15 +36295,24 @@ new file mode 100644
 +            }
 +        }
 +
-+        if columns.fragments.len() > 1 && !vertical {
++        if columns.fragments.len() > 1 {
 +            // pyro: a baseline is shown in the column its line box is in (by the line's middle: one on a column's
-+            // bottom edge belongs to that column, not the next), WPT css-flexbox `flex-align-baseline-multicol-001`.
++            // bottom edge belongs to that column, not the next), WPT css-flexbox `flex-align-baseline-multicol-001..003`.
 +            let line_of = |y: f32, last: bool| {
-+                let mut lines = breaks.baselines.iter().filter(|&&(baseline, _)| (baseline - y).abs() <= EPSILON);
-+                (if last { lines.last() } else { lines.next() }).map_or(y, |&(_, middle)| middle)
++                let mut lines = breaks.baselines.iter().filter(|&&(baseline, _, _)| (baseline - y).abs() <= EPSILON);
++                (if last { lines.last() } else { lines.next() }).map_or(y, |&(_, _, middle)| middle)
++            };
++            let dominant_line_of = |y: f32, last: bool| {
++                let mut lines = breaks
++                    .baselines
++                    .iter()
++                    .filter(|&&(_, dom, _)| dom.is_some_and(|d| (d - y).abs() <= EPSILON));
++                (if last { lines.last() } else { lines.next() }).map_or(y, |&(_, _, middle)| middle)
 +            };
 +            baselines.first = baselines.first.map(|y| y + columns.shift_at(line_of(y, false)).1);
 +            baselines.last = baselines.last.map(|y| y + columns.shift_at(line_of(y, true)).1);
++            baselines.dominant_first = baselines.dominant_first.map(|y| y + columns.shift_at(dominant_line_of(y, false)).1);
++            baselines.dominant_last = baselines.dominant_last.map(|y| y + columns.shift_at(dominant_line_of(y, true)).1);
 +            // pyro: the first baseline is the highest of those the first row's columns show, not
 +            // the strip's first (Chromium; WPT css-multicol `baseline-002`).
 +            let first_top = columns.fragments[0].top;
@@ -36312,17 +36322,26 @@ new file mode 100644
 +                .take_while(|f| f.top == first_top)
 +                .map(|f| f.end)
 +                .fold(f32::NEG_INFINITY, f32::max);
-+            for &(y, middle) in breaks.baselines.iter().filter(|&&(_, middle)| middle < row_end) {
-+                let y = y + columns.shift_at(middle).1;
++            for &(y, dom, middle) in breaks.baselines.iter().filter(|&&(_, _, middle)| middle < row_end) {
++                let shift_y = columns.shift_at(middle).1;
++                let y = y + shift_y;
 +                baselines.first = Some(baselines.first.map_or(y, |first| first.min(y)));
++                if let Some(d) = dom {
++                    let d = d + shift_y;
++                    baselines.dominant_first = Some(baselines.dominant_first.map_or(d, |first| first.min(d)));
++                }
 +            }
 +            // pyro: and the last is the lowest of those the last row's columns show (Chromium; the same tests:
-+            // `flex-align-baseline-multicol-001` `last baseline`), unless the last row is a spanner's.
++            // `flex-align-baseline-multicol-001..003` `last baseline`), unless the last row is a spanner's.
 +            if let Some(last_top) = columns.fragments.last().filter(|f| !f.spanner).map(|f| f.top) {
-+                for &(y, middle) in &breaks.baselines {
++                for &(y, dom, middle) in &breaks.baselines {
 +                    if let Some(fragment) = columns.fragment_at(middle).filter(|f| !f.spanner && f.top == last_top) {
 +                        let y = y + fragment.offset.y;
 +                        baselines.last = Some(baselines.last.map_or(y, |last| last.max(y)));
++                        if let Some(d) = dom {
++                            let d = d + fragment.offset.y;
++                            baselines.dominant_last = Some(baselines.dominant_last.map_or(d, |last| last.max(d)));
++                        }
 +                    }
 +                }
 +            }
@@ -37432,6 +37451,11 @@ new file mode 100644
 +            });
 +            let origin = top + content_top + text.block_offset;
 +            let scale = text.layout.scale();
++            let wm = node.writing_mode();
++            let central_dominant = wm.is_vertical() && !wm.is_sideways();
++            let inline_level = node
++                .primary_styles()
++                .is_some_and(|style| style.clone_display().outside() == style::values::specified::box_::DisplayOutside::Inline);
 +            // Lines with text or an atomic inline (a line of boxes alone has an empty text
 +            // range); parley's empty line after a trailing `<br>` has neither.
 +            let mut lines: Vec<(f32, f32)> = text
@@ -37440,7 +37464,26 @@ new file mode 100644
 +                .filter(|line| !line.text_range().is_empty() || line.items().next().is_some())
 +                .map(|line| {
 +                    let m = line.metrics();
-+                    found.baselines.push((origin + m.baseline / scale, origin + (m.block_min_coord + m.block_max_coord) / 2.0 / scale));
++                    let dominant = central_dominant.then(|| {
++                        let ascent = ((m.baseline - m.content_block_min_coord) / scale).round();
++                        let descent = ((m.content_block_max_coord - m.baseline) / scale).round();
++                        let half = (ascent + descent) / 2.0;
++                        let atomic = line
++                            .items()
++                            .any(|item| matches!(item, parley::layout::PositionedLayoutItem::InlineBox(_)));
++                        let central = m.content_block_min_coord / scale + if atomic || inline_level { half } else { half.ceil() };
++                        let central = if wm.intersects(stylo_taffy::WritingMode::LINE_INVERTED) {
++                            (m.block_min_coord + m.block_max_coord) / scale - central
++                        } else {
++                            central
++                        };
++                        origin + central
++                    });
++                    found.baselines.push((
++                        origin + m.baseline / scale,
++                        dominant,
++                        origin + (m.block_min_coord + m.block_max_coord) / 2.0 / scale,
++                    ));
 +                    (origin + m.block_min_coord / scale, origin + m.block_max_coord / scale)
 +                })
 +                .collect();
@@ -38970,7 +39013,7 @@ new file mode 100644
 +    /// The floats' block ranges.
 +    floats: Vec<(f32, f32)>,
 +    /// pyro: see [`Breaks::baselines`].
-+    baselines: Vec<(f32, f32)>,
++    baselines: Vec<(f32, Option<f32>, f32)>,
 +    orphan_groups: Vec<(Vec<(f32, f32)>, usize)>,
 +    /// pyro: see [`Breaks::clones`].
 +    clones: Vec<(f32, f32, f32, f32)>,
@@ -49313,7 +49356,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
              style.grid_row = taffy::Line {
                  start: style_helpers::line(*row as i16),
                  end: style_helpers::span(rowspan),
-@@ -726,11 +3836,81 @@
+@@ -726,11 +3836,84 @@
                  }
              }
  
@@ -49362,8 +49405,11 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +            // pyro: `max-width` does not apply to a table cell (CSS 2.1 leaves it undefined;
 +            // Chromium ignores it): the cell spans its column, as wide as the column grew.
 +            style.max_size.width = style_helpers::auto();
-+            // pyro: nor does `max-height` (Chromium; WPT css-tables `table-cell-overflow-explicit-height-002`).
++            // pyro: nor does `max-height` or `min-height` (CSS 2.1 §10.7 leaves them undefined on
++            // table cells; Chromium ignores both: WPT css-tables `table-cell-overflow-explicit-height-002`,
++            // css-flexbox `flex-align-baseline-table-001`, css-grid `grid-align-baseline-table-001`).
 +            style.max_size.height = style_helpers::auto();
++            style.min_size.height = style_helpers::auto();
 +            crate::resolve::phase_profile::table_cell_collected();
 +            let length_width = if is_fixed { None } else { length_width };
 +            let percent_lengths = percent_width
@@ -49395,7 +49441,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
                  style,
              });
  
-@@ -740,7 +3920,9 @@
+@@ -740,7 +3923,9 @@
          | DisplayInside::FlowRoot
          | DisplayInside::Flex
          | DisplayInside::Grid
@@ -49406,7 +49452,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
              node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
              // Probably a table caption: ignore
              // println!(
-@@ -801,7 +3983,7 @@
+@@ -801,7 +3986,7 @@
      type CustomIdent = Atom;
  
      fn get_core_container_style(&self, _node_id: taffy::NodeId) -> &taffy::Style<Atom> {
@@ -49415,7 +49461,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
      }
  
      fn resolve_calc_value(&self, calc_ptr: *const (), parent_size: f32) -> f32 {
-@@ -809,8 +3991,19 @@
+@@ -809,8 +3994,19 @@
      }
  
      fn set_unrounded_layout(&mut self, node_id: taffy::NodeId, layout: &taffy::Layout) {
@@ -49437,7 +49483,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
      }
  
      fn compute_child_layout(
-@@ -818,9 +4011,144 @@
+@@ -818,9 +4014,144 @@
          node_id: taffy::NodeId,
          inputs: taffy::tree::LayoutInput,
      ) -> taffy::LayoutOutput {
@@ -49584,7 +49630,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
      }
  }
  
-@@ -843,6 +4171,135 @@
+@@ -843,6 +4174,135 @@
          &self.ctx.cells[usize::from(child_node_id)].style
      }
  
@@ -49720,7 +49766,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
      fn set_detailed_grid_info(
          &mut self,
          _node_id: taffy::NodeId,
-@@ -851,3 +4308,676 @@
+@@ -851,3 +4311,676 @@
          *self.ctx.computed_grid_info.borrow_mut() = Some(detailed_grid_info);
      }
  }
