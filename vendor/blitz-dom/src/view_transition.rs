@@ -11,6 +11,8 @@ use style::stylesheets::layer_rule::LayerOrder;
 pub struct Participant {
     pub name: String,
     pub target: Option<NodeId>,
+    /// pyro: whether this participant represents `target`'s `::backdrop` pseudo-element.
+    pub target_is_backdrop: bool,
     pub old: Option<Geometry>,
     pub new: Option<Geometry>,
     /// pyro: CSS View Transitions 2 nested group parent name (`view-transition-group`).
@@ -25,6 +27,7 @@ pub struct Participant {
 pub struct PaintState {
     pub roots: style::FxHashMap<NodeId, NodeId>,
     pub suppressed: style::FxHashSet<NodeId>,
+    pub suppressed_backdrops: style::FxHashSet<NodeId>,
     pub images: style::FxHashMap<NodeId, Raster>,
 }
 
@@ -32,6 +35,9 @@ pub struct Raster {
     pub pixels: std::sync::Arc<Vec<u8>>,
     pub size: (f64, f64),
     pub ink: [f64; 4],
+    /// pyro: actual pixel dimensions `(width, height)` of `pixels`, which may be scaled up
+    /// for transformed participants so scaled-up snapshots stay crisp.
+    pub raster_size: (u32, u32),
 }
 
 #[derive(Clone, Copy)]
@@ -70,10 +76,66 @@ struct BoxNode {
 pub(crate) struct Tree {
     nodes: Vec<BoxNode>,
     live_participants: Vec<NodeId>,
+    live_backdrops: Vec<NodeId>,
     group_frames: style::FxHashMap<NodeId, (style::Atom, String)>,
 }
 
 impl BaseDocument {
+    /// pyro: resolves the CSS px rectangle `(x, y, width, height)` of a top-layer element's
+    /// `::backdrop` pseudo-element against the viewport (CSS Position 4 § 3.2).
+    pub fn backdrop_css_rect(&self, id: NodeId) -> Option<(f64, f64, f64, f64)> {
+        let style = self.backdrop_style(id)?;
+        if style.get_box().display.is_none() {
+            return None;
+        }
+        let pos = style.get_position();
+        let vp = self.viewport();
+        let scale = vp.scale_f64();
+        let vp_w = vp.window_size.0 as f64 / scale;
+        let vp_h = vp.window_size.1 as f64 / scale;
+        let resolve_inset = |inset: &style::values::computed::Inset, basis: f64| -> Option<f64> {
+            match inset {
+                style::values::generics::position::Inset::LengthPercentage(lp) => {
+                    Some(lp.resolve(style::values::computed::CSSPixelLength::new(basis as f32)).px() as f64)
+                }
+                _ => None,
+            }
+        };
+        let resolve_size = |size: &style::values::computed::Size, basis: f64| -> Option<f64> {
+            match size {
+                style::values::generics::length::GenericSize::LengthPercentage(lp) => {
+                    Some(lp.0.resolve(style::values::computed::CSSPixelLength::new(basis as f32)).px() as f64)
+                }
+                _ => None,
+            }
+        };
+        let resolve_axis = |start: Option<f64>, end: Option<f64>, size: Option<f64>, vp: f64| -> (f64, f64) {
+            match size {
+                Some(s) => {
+                    let origin = if let Some(l) = start { l } else if let Some(r) = end { vp - r - s } else { 0.0 };
+                    (origin, s.max(0.0))
+                }
+                None => {
+                    let l = start.unwrap_or(0.0);
+                    let r = end.unwrap_or(0.0);
+                    (l, (vp - l - r).max(0.0))
+                }
+            }
+        };
+        let (x, w) = resolve_axis(
+            resolve_inset(&pos.left, vp_w),
+            resolve_inset(&pos.right, vp_w),
+            resolve_size(&pos.width, vp_w),
+            vp_w,
+        );
+        let (y, h) = resolve_axis(
+            resolve_inset(&pos.top, vp_h),
+            resolve_inset(&pos.bottom, vp_h),
+            resolve_size(&pos.height, vp_h),
+            vp_h,
+        );
+        Some((x, y, w, h))
+    }
     /// pyro: the document's resolved `@view-transition` rule as `(navigation is auto, types)`
     /// (css-view-transitions-2 "resolve the view transition rule": the last effective rule, after
     /// layers and media; the rule's own descriptors only, so its types do not cascade from an
@@ -133,6 +195,7 @@ impl BaseDocument {
         let root = tree.nodes[0].id;
         let paint = self.transition_paint.get_or_insert_with(Default::default);
         paint.suppressed.extend(tree.live_participants.iter().copied());
+        paint.suppressed_backdrops.extend(tree.live_backdrops.iter().copied());
         paint.roots.insert(origin, root);
         paint.images.extend(bindings);
         self.resolve_transition_transforms(root);
@@ -583,13 +646,24 @@ impl BaseDocument {
         let count = nodes.len();
         let group_frames = generated.into_iter().map(|(index, name, css)| (nodes[index].id, (name, css))).collect();
         self.layout_transition_tree(origin, nodes[0].id);
-        let live_participants: Vec<NodeId> = participants.iter().filter(|part| part.new.is_some()).filter_map(|part| part.target).collect();
+        let live_participants: Vec<NodeId> = participants
+            .iter()
+            .filter(|part| part.new.is_some() && !part.target_is_backdrop)
+            .filter_map(|part| part.target)
+            .collect();
+        let live_backdrops: Vec<NodeId> = participants
+            .iter()
+            .filter(|part| part.new.is_some() && part.target_is_backdrop)
+            .filter_map(|part| part.target)
+            .collect();
         for &target in &live_participants {
             if let Some(node) = self.nodes.get_mut(target) {
                 node.flags.insert(crate::node::NodeFlags::IN_VIEW_TRANSITION);
             }
         }
-        self.transition_trees.get_or_insert_with(Default::default).insert(origin, Tree { nodes, group_frames, live_participants });
+        self.transition_trees
+            .get_or_insert_with(Default::default)
+            .insert(origin, Tree { nodes, group_frames, live_participants, live_backdrops });
         Some(count)
     }
 

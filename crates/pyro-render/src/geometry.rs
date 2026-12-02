@@ -1299,7 +1299,7 @@ impl Geometry {
         doc: &BaseDocument,
         id: NodeId,
         root: Option<NodeId>,
-    ) -> Option<Rect> {
+    ) -> Option<(Rect, Option<NodeId>)> {
         if Some(id) == root {
             return None;
         }
@@ -1311,11 +1311,57 @@ impl Geometry {
                 let own = Rect::new(lb.x, lb.y, lb.x + lb.width, lb.y + lb.height);
                 rect = Some(rect.map_or(own, |r| r.union(own)));
             }
-            rect.filter(|r| r.width() > 0.0 || r.height() > 0.0)
+            rect.filter(|r| r.width() > 0.0 || r.height() > 0.0).map(|r| (r, None))
         } else if bounds.width == 0.0 && bounds.height == 0.0 {
-            self.inline_union(doc, id).filter(|r| r.width() > 0.0 || r.height() > 0.0)
+            // pyro: when an inline participant lives in a single inline root, return its rect in
+            // that inline root's local coordinates so ancestor transforms (e.g. `transform: scale(2)`
+            // in WPT `inline-with-offset-from-containing-block`) are preserved on `::view-transition-group`.
+            if let Some(root_id) = self.single_inline_root(doc, id) {
+                if let Some((t, _)) = self.transform(doc, root_id) {
+                    let inv = t.inverse();
+                    if inv.is_finite() {
+                        let (top, bottom) = inline_block_growth(doc, id);
+                        let mut acc: Option<Rect> = None;
+                        self.root_inline_items(doc, id, root_id, 0, &mut |origin, _, r| {
+                            let local_origin = inv * origin;
+                            let r = local_origin.transform_rect_bbox(Rect::new(r.x0, r.y0 - top, r.x1, r.y1 + bottom));
+                            acc = Some(acc.map_or(r, |a| a.union(r)));
+                        });
+                        if let Some(r) = acc.filter(|r| r.width() > 0.0 || r.height() > 0.0) {
+                            return Some((r, Some(root_id)));
+                        }
+                    }
+                }
+            }
+            self.inline_union(doc, id).filter(|r| r.width() > 0.0 || r.height() > 0.0).map(|r| (r, None))
         } else {
             None
+        }
+    }
+
+    fn single_inline_root(&self, doc: &BaseDocument, id: NodeId) -> Option<NodeId> {
+        let mut child = id;
+        let mut cur = doc.get_node(id)?.parent;
+        loop {
+            let r = cur?;
+            let n = doc.get_node(r)?;
+            if n.flags.is_inline_root() {
+                return Some(r);
+            }
+            let anon: Vec<NodeId> = n
+                .anonymous_blocks
+                .iter()
+                .copied()
+                .filter(|&a| doc.get_node(a).is_some_and(|n| n.flags.is_inline_root() && holds_child(a, &n.children, child)))
+                .collect();
+            if anon.len() == 1 {
+                return Some(anon[0]);
+            }
+            if !anon.is_empty() {
+                return None;
+            }
+            child = r;
+            cur = n.parent;
         }
     }
 

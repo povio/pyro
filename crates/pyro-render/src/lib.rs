@@ -673,6 +673,8 @@ pub struct RgbaImage {
     pub data: Vec<u8>,
 }
 
+pub(crate) const BACKDROP_KEY_BIT: u64 = 1 << 63;
+
 #[derive(Clone, Debug)]
 pub struct TransitionBox {
     pub key: u64,
@@ -2703,6 +2705,27 @@ impl Renderer {
                 let Some(key) = mirror.key_of(id) else { return (false, visited) };
                 collected.push((id, key, name.clone()));
             }
+            // pyro: CSS View Transitions 1: a top-layer element's `::backdrop` pseudo-element
+            // can also have a `view-transition-name` and participate in the transition
+            // (WPT `dialog-in-top-layer-during-transition-old`, `-new`).
+            if mirror.doc.is_in_top_layer(id) {
+                if let Some(bstyle) = mirror.doc.backdrop_style(id) {
+                    let bdisplay = bstyle.clone_display();
+                    if !bdisplay.is_none() && !bdisplay.is_contents() {
+                        let bvtn = bstyle.get_view_transition_name();
+                        let bname = bvtn.value.as_atom();
+                        let b_in_scope = bvtn.scope.get_shadow_root_for_scoped(node).map(|s| s.id) == root_scope;
+                        if &**bname != "none" && b_in_scope {
+                            count += 1;
+                            if count > MAX_NAMES || (&**bname != "match-element" && !names.insert(bname.clone())) {
+                                return (false, visited);
+                            }
+                            let Some(key) = mirror.key_of(id) else { return (false, visited) };
+                            collected.push((id, key | BACKDROP_KEY_BIT, bname.clone()));
+                        }
+                    }
+                }
+            }
             if !mirror.doc.content_visibility_skipped(id, false) {
                 if node.children.len() > MAX_NODES - visited - pending.len() { return (false, visited) }
                 pending.extend(node.children.iter().rev().copied());
@@ -2723,7 +2746,7 @@ impl Renderer {
                     }
                 }
             }
-            collected.sort_by_key(|(id, _, _)| (if *id == root { 0 } else { 1 }, rank.get(id).copied().unwrap_or(usize::MAX)));
+            collected.sort_by_key(|(id, key, _)| (if *id == root { 0 } else { 1 }, rank.get(id).copied().unwrap_or(usize::MAX), if (*key & BACKDROP_KEY_BIT) != 0 { 0 } else { 1 }));
         }
         for (id, key, name) in &collected {
             if !accept(*id, *key, name) { return (false, visited); }
@@ -2751,6 +2774,7 @@ impl Renderer {
                     groups.push(Participant {
                         name: if auto { format!("-ua-vt-{}", item.key) } else { item.name.clone() },
                         target: None,
+                        target_is_backdrop: false,
                         old: None,
                         new: None,
                         containing_group: None,
@@ -2771,7 +2795,9 @@ impl Renderer {
                         group.children_border_insets = item.children_border_insets;
                     }
                 } else {
-                    group.target = mirror.node(item.key);
+                    let is_bd = (item.key & BACKDROP_KEY_BIT) != 0;
+                    group.target = mirror.node(item.key & !BACKDROP_KEY_BIT);
+                    group.target_is_backdrop = is_bd;
                     group.new = geometry;
                     group.containing_group = item.containing_group.clone();
                     if !item.children_border.is_empty() {
@@ -2879,6 +2905,7 @@ impl Renderer {
 
     fn capture_scrolled_transition(&mut self, page: u64, root: u64, old: bool, remaining_pixels: u64, work: &mut u64, recordings: &mut usize) -> Option<Vec<TransitionBox>> {
         let mut ids = Vec::new();
+        let mut is_backdrops = Vec::new();
         let mut inline_rects = Vec::new();
         let mut boxes = Vec::new();
         self.mirrors.get_mut(&page)?.doc.ensure_paint_tree();
@@ -2899,23 +2926,57 @@ impl Renderer {
         let (valid, _) = self.collect_transition_boxes(page, root, |id, key, name| {
             if name.len() > 1024 { return false; }
             let Some(node) = doc.get_node(id) else { return false; };
+            let is_backdrop = (key & BACKDROP_KEY_BIT) != 0;
+            if is_backdrop {
+                let Some((bx, by, bw, bh)) = doc.backdrop_css_rect(id) else { return true; };
+                let transform = Affine::translate((bx * scale, by * scale));
+                let size = (bw * scale, bh * scale);
+                boxes.push(TransitionBox {
+                    key,
+                    name: name.to_owned(),
+                    size,
+                    transform: transform.as_coeffs(),
+                    ink: [0.0, 0.0, size.0, size.1],
+                    image: None,
+                    group_styles: String::new(),
+                    group_classes: Vec::new(),
+                    containing_group: None,
+                    children_border: String::new(),
+                    children_border_insets: [0.0, 0.0],
+                });
+                ids.push(id);
+                is_backdrops.push(true);
+                inline_rects.push(None);
+                return true;
+            }
             let size = node.final_layout().size;
             let inline_rect = geom.transition_inline_rect(doc, id, document_root);
             let mut transform = Affine::IDENTITY;
-            if let Some(r) = inline_rect {
-                transform = Affine::translate((r.x0 * scale, r.y0 * scale));
-            } else {
-                let mut current = Some(id);
-                while let Some(ancestor) = current.and_then(|id| doc.get_node(id)) {
-                    if Some(ancestor.id) == scope { break; }
-                    let Some(left) = work.checked_sub(1) else { return false; };
-                    *work = left;
-                    let location = ancestor.final_layout().location;
-                    let scroll = ancestor.scroll_offset();
-                    let offset = if ancestor.id == id { Affine::IDENTITY } else { Affine::translate((-scroll.x * scale, -scroll.y * scale)) };
-                    transform = Affine::translate((location.x as f64 * scale, location.y as f64 * scale)) * ancestor.transform().as_deref().copied().unwrap_or_default() * offset * transform;
-                    current = ancestor.containing_block();
+            let local_root = inline_rect.and_then(|(_, r)| r);
+            let mut current = match inline_rect {
+                Some((r, Some(root_id))) => {
+                    transform = Affine::translate((r.x0 * scale, r.y0 * scale));
+                    Some(root_id)
                 }
+                Some((r, None)) => {
+                    transform = Affine::translate((r.x0 * scale, r.y0 * scale));
+                    None
+                }
+                None => Some(id),
+            };
+            while let Some(ancestor) = current.and_then(|id| doc.get_node(id)) {
+                if Some(ancestor.id) == scope { break; }
+                let Some(left) = work.checked_sub(1) else { return false; };
+                *work = left;
+                let location = ancestor.final_layout().location;
+                let scroll = ancestor.scroll_offset();
+                let offset = if ancestor.id == id || Some(ancestor.id) == local_root {
+                    Affine::IDENTITY
+                } else {
+                    Affine::translate((-scroll.x * scale, -scroll.y * scale))
+                };
+                transform = Affine::translate((location.x as f64 * scale, location.y as f64 * scale)) * ancestor.transform().as_deref().copied().unwrap_or_default() * offset * transform;
+                current = ancestor.containing_block();
             }
             let scroll = doc.viewport_scroll();
             if let Some(scope_id) = scope {
@@ -2965,7 +3026,7 @@ impl Renderer {
             if !transform.is_finite() { return false; }
             let size = if Some(id) == document_root {
                 viewport_size
-            } else if let Some(r) = inline_rect {
+            } else if let Some((r, _)) = inline_rect {
                 (r.width() * scale, r.height() * scale)
             } else {
                 (size.width as f64 * scale, size.height as f64 * scale)
@@ -3021,6 +3082,7 @@ impl Renderer {
                 children_border_insets,
             });
             ids.push(id);
+            is_backdrops.push(false);
             inline_rects.push(inline_rect);
             true
         });
@@ -3080,28 +3142,52 @@ impl Renderer {
             let reserved = boxes.iter().try_fold(0u64, |sum, item| sum.checked_add(minimum_area(item)?))?;
             remaining = remaining.checked_sub(reserved)?;
             let phases: Vec<_> = boxes.iter().map(|item| transition_phase(item.transform)).collect();
+            let transforms: Vec<_> = boxes.iter().map(|item| item.transform).collect();
             let mut records = boxes.iter_mut().zip(&phases);
             let doc = &mut self.mirrors.get_mut(&page)?.doc;
             let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
-            anyrender_svg::with_text_threshold(threshold, || blitz_paint::with_glyph_grid(Affine::IDENTITY,self.subpixel_text_positioning, || blitz_paint::record_transition_boxes(doc, &ids, &phases, &inline_rects, recordings, work, |id, scene, ink| {
+            anyrender_svg::with_text_threshold(threshold, || blitz_paint::with_glyph_grid(Affine::IDENTITY,self.subpixel_text_positioning, || blitz_paint::record_transition_boxes(doc, &ids, &is_backdrops, &phases, &transforms, &inline_rects, recordings, work, |id, is_bd, scene, ink| {
                 let (record, phase) = records.next()?;
                 let minimum = minimum_area(record)?;
                 remaining += minimum;
-                let ink = if Some(id) == document_root {
+                let ink = if !is_bd && Some(id) == document_root {
                     let [_, _, _, _, left, top] = record.transform;
                     kurbo::Rect::new(-left, -top, viewport_size.0 - left, viewport_size.1 - top)
                 } else { clamp_transition_ink(ink, *phase, record.transform, viewport_size) };
                 record.ink = [ink.x0-phase.0, ink.y0-phase.1, ink.x1-phase.0, ink.y1-phase.1];
                 if !ink.is_finite() { return None; }
-                let (width, height) = (ink.width() as u32, ink.height() as u32);
-                if width == 0 || height == 0 { return Some(()); }
+                let (ink_w, ink_h) = (ink.width(), ink.height());
+                let (base_w, base_h) = (ink_w as u32, ink_h as u32);
+                if base_w == 0 || base_h == 0 { return Some(()); }
+                // pyro: rasterize transformed participants at their transform scale (clamped to
+                // 4x and within the pixel budget) so scaled-up snapshots stay crisp
+                // (WPT `content-with-transform-old-image`, `object-view-box-old-image`).
+                let [a, b, c, d, _, _] = record.transform;
+                let (sx, sy) = (a.hypot(b).clamp(1.0, 4.0), c.hypot(d).clamp(1.0, 4.0));
+                let scaled = (sx - 1.0).abs() > 1e-3 || (sy - 1.0).abs() > 1e-3;
+                let (mut width, mut height) = if scaled {
+                    ((ink_w * sx).round().max(1.0) as u32, (ink_h * sy).round().max(1.0) as u32)
+                } else {
+                    (base_w, base_h)
+                };
+                if !pyro_canvas::valid_size(width, height)
+                    || u64::from(width) * u64::from(height) > remaining
+                {
+                    (width, height) = (base_w, base_h);
+                }
                 if !pyro_canvas::valid_size(width, height) { return None; }
                 remaining = remaining.checked_sub(u64::from(width) * u64::from(height))?;
                 if !pyro_raster::capture::surface(width.into(), height.into(), 2) { return None; }
                 let mut renderer = VelloCpuImageRenderer::with_threads(width, height, 0);
                 renderer.set_text_aliasing_threshold(threshold);
                 let mut data = Vec::new();
-                renderer.render_to_vec(|out| out.append_scene(scene, Affine::translate((-ink.x0, -ink.y0))), &mut data);
+                let raster_xform = if width != base_w || height != base_h {
+                    Affine::scale_non_uniform(f64::from(width) / ink_w, f64::from(height) / ink_h)
+                        * Affine::translate((-ink.x0, -ink.y0))
+                } else {
+                    Affine::translate((-ink.x0, -ink.y0))
+                };
+                renderer.render_to_vec(|out| out.append_scene(scene, raster_xform), &mut data);
                 record.image = Some(RgbaImage { width, height, data });
                 Some(())
             })))?;

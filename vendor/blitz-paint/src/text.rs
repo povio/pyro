@@ -266,6 +266,11 @@ pub fn with_glyph_grid<R>(device: Affine, subpixel: bool, paint: impl FnOnce() -
     paint()
 }
 
+pub(crate) fn with_glyph_grid_device<R>(device: Affine, paint: impl FnOnce() -> R) -> R {
+    let (_, subpixel) = DEVICE_GRID.get();
+    with_glyph_grid(device, subpixel, paint)
+}
+
 fn glyph_grid(transform: Affine, horizontal: bool) -> impl Fn(f32) -> f32 {
     let (device, subpixel) = DEVICE_GRID.get();
     let [xx, xy, yx, yy, origin, _] = (device * transform).as_coeffs();
