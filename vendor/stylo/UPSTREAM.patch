@@ -1907,7 +1907,7 @@ diff -ruN a/parser.rs b/parser.rs
          &mut self,
 diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 --- a/properties/cascade.rs	2026-11-11 19:55:57
-+++ b/properties/cascade.rs	2026-12-02 03:30:47
++++ b/properties/cascade.rs	2026-12-02 17:04:56
 @@ -329,6 +329,8 @@
          tree_counting_caches,
      );
@@ -2164,7 +2164,7 @@ diff -ruN a/properties/cascade.rs b/properties/cascade.rs
 +                }
                  let (next_var, fallback) = match next.function {
 +                    SubstitutionFunction::Custom(ref function) => {
-+                        for arg in &function.arguments { check_declaration_value_cycle!(arg); }
++                        for arg in &function.arguments { let _ = check_declaration_value_cycle!(arg); }
 +                        // Locals and parameters shadow the element map. Let invocation identify
 +                        // the element properties actually read through the active bindings.
 +                        let deps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));
@@ -11199,7 +11199,7 @@ diff -ruN a/stylesheets/supports_rule.rs b/stylesheets/supports_rule.rs
  }
 diff -ruN a/stylist.rs b/stylist.rs
 --- a/stylist.rs	2026-11-11 19:55:57
-+++ b/stylist.rs	2026-12-01 16:51:16
++++ b/stylist.rs	2026-12-02 17:04:56
 @@ -31,8 +31,8 @@
  use crate::parser::ParserContext;
  use crate::properties::StyleBuilder;
@@ -11566,13 +11566,10 @@ diff -ruN a/stylist.rs b/stylist.rs
          | Component::AttributeInNoNamespace { .. }
          | Component::AttributeOther(_)
          | Component::Empty
-@@ -2863,7 +3071,83 @@
-     fn clear(&mut self) {
-         self.element_map.clear();
-         self.pseudos_map.clear();
-+    }
-+}
-+
+@@ -2866,6 +3074,82 @@
+     }
+ }
+ 
 +/// pyro: the `::before` and `::after` rules (one pseudo-element level, in
 +/// `normal_rules`) whose declarations can make the pseudo-element generate a box: they declare
 +/// `content`, `display` or `animation-name`, looked up on the block's longhand set, so `all`,
@@ -11616,7 +11613,7 @@ diff -ruN a/stylist.rs b/stylist.rs
 +                )
 +            ),
 +        })
-     }
++    }
 +
 +    fn map(&self, pseudo: &PseudoElement) -> Option<&SelectorMap<Rule>> {
 +        if pseudo.is_before() {
@@ -11647,10 +11644,20 @@ diff -ruN a/stylist.rs b/stylist.rs
 +        self.before.shrink_if_needed();
 +        self.after.shrink_if_needed();
 +    }
- }
- 
++}
++
  /// The id of a given layer, a sequentially-increasing identifier.
-@@ -3361,6 +3645,10 @@
+ #[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq, PartialOrd, Ord)]
+ pub struct LayerId(u16);
+@@ -3261,6 +3545,7 @@
+ #[derive(Copy, Clone, Debug, MallocSizeOf)]
+ enum StylistImplicitScopeRoot {
+     Normal(ImplicitScopeRoot),
++    #[allow(dead_code)]
+     Cached(usize),
+ }
+ // Should be safe, only mutated through mutable methods in `Stylist`.
+@@ -3361,6 +3646,10 @@
      /// cascade level.
      normal_rules: ElementAndPseudoRules,
  
@@ -11661,7 +11668,7 @@ diff -ruN a/stylist.rs b/stylist.rs
      /// The `:host` pseudo rules that are the rightmost selector (without
      /// accounting for pseudo-elements), or `:scope` rules that may match
      /// the featureless host.
-@@ -3522,10 +3810,22 @@
+@@ -3522,10 +3811,22 @@
  }
  
  impl CascadeData {
@@ -11684,7 +11691,7 @@ diff -ruN a/stylist.rs b/stylist.rs
              featureless_host_rules: None,
              slotted_rules: None,
              part_rules: None,
-@@ -3732,6 +4032,25 @@
+@@ -3732,6 +4033,25 @@
          self.normal_rules.rules(pseudo_elements)
      }
  
@@ -11710,7 +11717,7 @@ diff -ruN a/stylist.rs b/stylist.rs
      /// Returns the featureless pseudo rule map for a given pseudo-element.
      #[inline]
      pub fn featureless_host_rules(
-@@ -3794,12 +4113,33 @@
+@@ -3794,12 +4114,33 @@
              if condition_ref.conditions.is_empty() {
                  return true;
              }
@@ -11746,7 +11753,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                          &mut context.extra_data.cascade_input_flags,
                      )
                      .to_bool(/* unknown = */ false)
-@@ -3850,6 +4190,7 @@
+@@ -3850,6 +4191,7 @@
  
      fn shrink_maps_if_needed(&mut self) {
          self.normal_rules.shrink_if_needed();
@@ -11754,7 +11761,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          if let Some(ref mut host_rules) = self.featureless_host_rules {
              host_rules.shrink_if_needed();
          }
-@@ -3955,10 +4296,20 @@
+@@ -3955,10 +4297,20 @@
          quirks_mode: QuirksMode,
          mut collected_scope_dependencies: Option<&mut Vec<Dependency>>,
      ) -> Result<(), AllocErr> {
@@ -11776,7 +11783,7 @@ diff -ruN a/stylist.rs b/stylist.rs
              let pseudo_elements = selector.pseudo_elements();
              let inner_pseudo_element = pseudo_elements.first();
              if let Some(pseudo) = inner_pseudo_element {
-@@ -4102,6 +4453,15 @@
+@@ -4102,6 +4454,15 @@
                  // :scope may match featureless shadow host if the scope
                  // root is the shadow root.
                  // See https://github.com/w3c/csswg-drafts/issues/9025
@@ -11792,7 +11799,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                  let rules = if matches_featureless_host_only {
                      self.featureless_host_rules.get_or_insert_with(Box::default)
                  } else if rule.selector.is_slotted() {
-@@ -4249,6 +4609,47 @@
+@@ -4249,6 +4610,47 @@
                      self.extra_data
                          .add_font_face(rule, containing_rule_state.layer_id);
                  },
@@ -11840,7 +11847,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                  CssRule::FontFeatureValues(ref rule) => {
                      self.extra_data
                          .add_font_feature_values(rule, containing_rule_state.layer_id);
-@@ -4476,6 +4877,13 @@
+@@ -4476,6 +4878,13 @@
                                  | ImplicitScopeRoot::DocumentElement => {
                                      StylistImplicitScopeRoot::Normal(root)
                                  },
@@ -11854,7 +11861,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                                  ImplicitScopeRoot::ShadowHost(_)
                                  | ImplicitScopeRoot::InShadowTree(_) => {
                                      // Style data can be shared between shadow trees, so we must
-@@ -4746,6 +5154,53 @@
+@@ -4746,6 +5155,53 @@
                          iter.skip_children();
                      }
                  },
@@ -11908,7 +11915,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                  CssRule::Media(ref media_rule) => {
                      let mq = media_rule.media_queries.read_with(guard);
                      let effective_now = mq.evaluate(
-@@ -4817,6 +5272,7 @@
+@@ -4817,6 +5273,7 @@
      /// Clears the cascade data, but not the invalidation data.
      fn clear_cascade_data(&mut self) {
          self.normal_rules.clear();
@@ -15013,7 +15020,7 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 +}
 diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 --- a/values/computed/mod.rs	2026-11-11 19:55:57
-+++ b/values/computed/mod.rs	2026-12-01 16:28:55
++++ b/values/computed/mod.rs	2026-12-02 17:04:56
 @@ -51,7 +51,8 @@
  pub use self::animation::{
      AnimationComposition, AnimationDirection, AnimationDuration, AnimationFillMode,
@@ -15213,7 +15220,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 +                AngleOrPercentage::Angle(angle.to_computed_value(context))
 +            },
 +            specified::AngleOrPercentage::Calc(calc) => {
-+                use specified::calc::{CalcNode, Leaf};
++                use specified::calc::Leaf;
 +                let node = calc.node.map_leaves(|leaf| match leaf {
 +                    Leaf::Percentage(p) => Leaf::Angle(specified::NoCalcAngle::from_degrees(p.get() * 360.0)),
 +                    other => other.clone(),
@@ -15227,7 +15234,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
          }
 diff -ruN a/values/computed/position.rs b/values/computed/position.rs
 --- a/values/computed/position.rs	2026-11-11 19:55:57
-+++ b/values/computed/position.rs	2026-11-23 06:58:46
++++ b/values/computed/position.rs	2026-12-02 17:04:56
 @@ -21,7 +21,7 @@
      PositionOrAuto as GenericPositionOrAuto, ZIndex as GenericZIndex,
  };
@@ -15237,7 +15244,7 @@ diff -ruN a/values/computed/position.rs b/values/computed/position.rs
      GridTemplateAreas, ObjectFit, PositionAnchor, PositionArea, PositionAreaAxis,
      PositionAreaKeyword, PositionAreaType, PositionTryFallbacks, PositionTryFallbacksTryTactic,
      PositionTryFallbacksTryTacticKeyword, PositionTryOrder, PositionVisibility, ScopedName,
-@@ -144,6 +144,48 @@
+@@ -144,6 +144,47 @@
  
  /// A computed type for `inset` properties.
  pub type Inset = GenericInset<Percentage, LengthPercentage>;
@@ -15247,7 +15254,6 @@ diff -ruN a/values/computed/position.rs b/values/computed/position.rs
 +/// through a `calc()` of both, which layout resolves (Chrome interpolates their px).
 +impl crate::values::animated::Animate for Inset {
 +    fn animate(&self, other: &Self, procedure: crate::values::animated::Procedure) -> Result<Self, ()> {
-+        use crate::values::animated::Animate;
 +        use crate::values::computed::length_percentage::anchor_interpolation as anchor;
 +        match (self, other) {
 +            (Self::LengthPercentage(from), Self::LengthPercentage(to)) => {
