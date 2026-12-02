@@ -120,7 +120,7 @@ export interface BrowserContextEvents {
  * (`pushState` + `popstate`, settled). Booted before the test runs: the
  * app's shell and boot requests come from before the test seeded anything.
  */
-export type BootSpec = { url: string; routes?: UrlMatch | UrlMatch[]; pool?: number };
+export type BootSpec = { url: string; routes?: UrlMatch | UrlMatch[]; pool?: number; cookies?: Cookie[] };
 
 /** Contexts not closed yet, of every browser of this process. */
 const openContextSet = new Set<BrowserContext>();
@@ -286,12 +286,18 @@ export class Browser {
   }
 
   /** The prepared-page profile for these settings, registered on first use. */
-  _profile(url: string, initScripts: string[], viewport: { width: number; height: number } | null, pool: number): Promise<number> {
-    const key = JSON.stringify([url, initScripts, viewport, pool]);
+  _profile(
+    url: string,
+    initScripts: string[],
+    viewport: { width: number; height: number } | null,
+    pool: number,
+    cookies: Record<string, unknown>[] = [],
+  ): Promise<number> {
+    const key = JSON.stringify([url, initScripts, viewport, pool, cookies]);
     let id = this._profiles.get(key);
     if (!id) {
       id = this._lp.cdp
-        .send('Pyro.registerPreparedPage', { url, initScripts, ...(viewport ? { viewport } : {}), pool })
+        .send('Pyro.registerPreparedPage', { url, initScripts, ...(cookies.length ? { cookies } : {}), ...(viewport ? { viewport } : {}), pool })
         .then((r: { profileId: number }) => r.profileId);
       id.catch(() => this._profiles.delete(key));
       this._profiles.set(key, id);
@@ -469,13 +475,24 @@ export class BrowserContext {
     const viewport = page.viewportSize();
     const scripts = [...this._initScripts, ...page._pendingScripts];
     // A booted page brings its own browser context: only the context's first page can take one,
-    // and only when nothing would have changed how it loaded.
-    const plain = !this._idPromise && !this._cookies.length && !o.extraHTTPHeaders && !o.userAgent && !media(o) && !emulates(o) && !this._permissions.size;
-    const boot = plain && gotoUrl ? await this._browser._bootFor(gotoUrl, o.baseURL) : undefined;
+    // and only when nothing would have changed how it loaded. Context cookies already baked into
+    // `boot.spec.cookies` (e.g. a gate/auth cookie also set by `addCookies` in a test helper) keep
+    // the context eligible for the booted/forked page.
+    const candidateBoot = !this._idPromise && gotoUrl ? await this._browser._bootFor(gotoUrl, o.baseURL) : undefined;
+    const bootCookies = candidateBoot?.spec.cookies?.map((c) => cdpCookie(c, candidateBoot.url)) ?? [];
+    const plain =
+      !this._idPromise &&
+      cookiesCoveredByBoot(this._cookies, bootCookies, candidateBoot?.url) &&
+      !o.extraHTTPHeaders &&
+      !o.userAgent &&
+      !media(o) &&
+      !emulates(o) &&
+      !this._permissions.size;
+    const boot = plain ? candidateBoot : undefined;
     if (boot && !this._idPromise) {
       let acquired: { sessionId: string; targetId: string; browserContextId: string; ready: boolean } | undefined;
       const taking = (async () => {
-        const profileId = await this._browser._profile(boot.url, scripts, viewport, boot.spec.pool ?? 2);
+        const profileId = await this._browser._profile(boot.url, scripts, viewport, boot.spec.pool ?? 2, bootCookies);
         try {
           acquired = await this.cdp.send('Pyro.acquirePreparedPage', { profileId, attach: true });
           return acquired!.browserContextId;
@@ -536,7 +553,7 @@ export class BrowserContext {
     } else if (o.httpCredentials) {
       setup.push(send('Fetch.enable', page._fetchParams(false)));
     }
-    if (fresh && this._cookies.length) setup.push(send('Network.setCookies', { cookies: this._cookies.map(cdpCookie) }));
+    if (fresh && this._cookies.length) setup.push(send('Network.setCookies', { cookies: this._cookies.map((c) => cdpCookie(c)) }));
     for (const source of scripts) setup.push(send('Page.addScriptToEvaluateOnNewDocument', { source }));
     // The clock's init scripts only reach the next document: catch up the current one.
     const clock = this.clock._bundle();
@@ -620,7 +637,7 @@ export class BrowserContext {
   }
   async addCookies(cookies: Cookie[]): Promise<void> {
     const page = this.attached()[0];
-    if (page) await page._send('Network.setCookies', { cookies: cookies.map(cdpCookie) });
+    if (page) await page._send('Network.setCookies', { cookies: cookies.map((c) => cdpCookie(c)) });
     else this._cookies.push(...cookies);
   }
   async cookies(urls?: string | string[]): Promise<Cookie[]> {
@@ -923,12 +940,38 @@ function media(o: ContextOptions): Record<string, string> | undefined {
   return Object.keys(m).length ? m : undefined;
 }
 
-function cdpCookie(c: Cookie): Record<string, unknown> {
+function cdpCookie(c: Cookie, fallbackUrl?: string): Record<string, unknown> {
   const out: Record<string, unknown> = { name: c.name, value: c.value };
   for (const k of ['url', 'domain', 'path', 'httpOnly', 'secure', 'sameSite'] as const) if (c[k] !== undefined) out[k] = c[k];
   if (c.expires !== undefined && c.expires >= 0) out.expires = c.expires;
-  if (!out.url && !out.domain) throw new Error(`cookie ${c.name}: give url or domain`);
+  if (!out.url && !out.domain) {
+    if (fallbackUrl) out.url = fallbackUrl;
+    else throw new Error(`cookie ${c.name}: give url or domain`);
+  }
   return out;
+}
+
+function cookieIdentity(c: Record<string, unknown>): string {
+  const domain = typeof c.domain === 'string' && c.domain
+    ? c.domain.replace(/^\./, '').toLowerCase()
+    : typeof c.url === 'string'
+      ? new URL(c.url).hostname.toLowerCase()
+      : '';
+  const path = typeof c.path === 'string' && c.path ? c.path : '/';
+  return `${c.name}\0${c.value}\0${domain}\0${path}`;
+}
+
+function cookiesCoveredByBoot(contextCookies: Cookie[], bootCookies: Record<string, unknown>[], bootUrl?: string): boolean {
+  if (!contextCookies.length) return true;
+  if (!bootCookies.length) return false;
+  const covered = new Set(bootCookies.map(cookieIdentity));
+  return contextCookies.every((c) => {
+    try {
+      return covered.has(cookieIdentity(cdpCookie(c, bootUrl)));
+    } catch {
+      return false;
+    }
+  });
 }
 
 /**

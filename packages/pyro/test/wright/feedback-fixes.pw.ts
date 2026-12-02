@@ -8,6 +8,7 @@
 import { createServer, type Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { expect, test } from './fixtures';
+import { chromium } from '../../src/wright/index';
 
 let server: Server;
 let SITE = '';
@@ -62,6 +63,20 @@ test.beforeAll(async () => {
       const hasCookie = (req.headers.cookie ?? '').includes('gate=passed');
       res.writeHead(200, { 'content-type': 'text/html' });
       res.end(`<!doctype html><html><body><h1>${hasCookie ? 'Welcome' : 'Denied'}</h1></body></html>`);
+      return;
+    }
+    if (path === '/gated-app' || path === '/gated-app/sub') {
+      if (!(req.headers.cookie ?? '').includes('rb_gate=ok')) {
+        res.writeHead(307, { location: '/gate' });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { 'content-type': 'text/html' });
+      res.end(`<!doctype html><html><body><h1>Gated Shell</h1><div id="path"></div><script>
+        const render = () => (document.getElementById('path').textContent = location.pathname);
+        addEventListener('popstate', render);
+        render();
+      </script></body></html>`);
       return;
     }
     res.writeHead(404).end('not found');
@@ -348,4 +363,32 @@ test('locator.scrollIntoViewIfNeeded centers offscreen elements instead of pinni
   // Centered in an 800px viewport (~380px), not pinned to the bottom edge (~760px).
   expect(box!.y).toBeGreaterThan(250);
   expect(box!.y).toBeLessThan(500);
+});
+
+test('BootSpec cookies pre-boot gated pages and stay pooled when test adds matching cookie', async () => {
+  const gateCookie = { name: 'rb_gate', value: 'ok', domain: '127.0.0.1', path: '/', httpOnly: true, sameSite: 'Lax' as const };
+  const b = await chromium.launch({
+    boot: [{ url: `${SITE}/gated-app`, routes: `${SITE}/gated-app/**`, pool: 1, cookies: [gateCookie] }],
+  });
+  try {
+    // 1. Direct goto uses pre-booted page behind the HttpOnly gate.
+    const ctx1 = await b.newContext();
+    const p1 = await ctx1.newPage();
+    await p1.goto(`${SITE}/gated-app/sub`);
+    await expect(p1.getByRole('heading', { name: 'Gated Shell' })).toBeVisible();
+    await expect(p1.locator('#path')).toHaveText('/gated-app/sub');
+    expect((b as any)._stats.pooled).toBe(1);
+    await ctx1.close();
+
+    // 2. Context that also calls addCookies with the same gate cookie (e.g. passGate helper) still hits the pool.
+    const ctx2 = await b.newContext();
+    await ctx2.addCookies([gateCookie]);
+    const p2 = await ctx2.newPage();
+    await p2.goto(`${SITE}/gated-app/sub`);
+    await expect(p2.getByRole('heading', { name: 'Gated Shell' })).toBeVisible();
+    expect((b as any)._stats.pooled).toBe(2);
+    await ctx2.close();
+  } finally {
+    await b.close();
+  }
 });

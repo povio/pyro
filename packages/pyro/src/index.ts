@@ -35,11 +35,25 @@ export * from './steps.js';
 export { Cdp, CdpError } from './cdp.js';
 export { ScreenshotMismatchError, updateMode, type ScreenshotResult } from './screenshots.js';
 
+export type ProfileCookie = {
+  name: string;
+  value: string;
+  url?: string;
+  domain?: string;
+  path?: string;
+  expires?: number;
+  httpOnly?: boolean;
+  secure?: boolean;
+  sameSite?: 'Strict' | 'Lax' | 'None';
+};
+
 export type Profile = {
   /** Where its pages boot (and stay until a test takes one). */
   url: string;
   /** Written to localStorage before the app's scripts run (e.g. auth tokens). */
   localStorage?: Record<string, string>;
+  /** Cookies seeded into the profile's browser context before navigating to `url`. */
+  cookies?: ProfileCookie[];
   /** Run in every document before its scripts. */
   initScripts?: string[];
   viewport?: { width: number; height: number };
@@ -377,9 +391,11 @@ export class Pyro {
         ...(profile.localStorage ? [storageScript(profile.localStorage)] : []),
         ...(profile.initScripts ?? []),
       ];
+      const cookies = profile.cookies?.map((c) => profileCdpCookie(c, profile.url));
       const params = {
         url: profile.url,
         initScripts: scripts,
+        ...(cookies?.length ? { cookies } : {}),
         ...(profile.viewport ? { viewport: profile.viewport } : {}),
         pool: profile.pool ?? 2,
         ...(profile.setup?.length ? { setup: profile.setup.map((s) => s.toStep()) } : {}),
@@ -692,12 +708,22 @@ function contextParams(p?: Profile): { userAgent?: string; proxyServer?: string;
   };
 }
 
+function profileCdpCookie(c: ProfileCookie, fallbackUrl: string): Record<string, unknown> {
+  const out: Record<string, unknown> = { name: c.name, value: c.value };
+  for (const k of ['url', 'domain', 'path', 'httpOnly', 'secure', 'sameSite'] as const) if (c[k] !== undefined) out[k] = c[k];
+  if (c.expires !== undefined && c.expires >= 0) out.expires = c.expires;
+  if (!out.url && !out.domain) out.url = fallbackUrl;
+  return out;
+}
+
 async function freshPage(conn: Conn, entry?: ProfileEntry, extra: string[] = []): Promise<Page> {
   const cdp = conn.cdp;
   // The profile's agent and proxy are its context's, as for its booted pages.
   const { browserContextId } = await cdp.send('Target.createBrowserContext', contextParams(entry?.profile));
   const { targetId } = await cdp.send('Target.createTarget', { url: 'about:blank', browserContextId });
   const { sessionId } = await cdp.send('Target.attachToTarget', { targetId, flatten: true });
+  const cookies = entry?.profile.cookies?.map((c) => profileCdpCookie(c, entry.profile.url));
+  if (cookies?.length) await cdp.send('Network.setCookies', { cookies }, sessionId);
   for (const source of [...(entry?.scripts ?? []), ...extra]) {
     await cdp.send('Page.addScriptToEvaluateOnNewDocument', { source }, sessionId);
   }

@@ -1837,6 +1837,10 @@ impl Host for EngineHost {
         self.override_timezone(page, Some(timezone_id.to_owned()))
     }
 
+    fn set_cookies(&mut self, context: ContextKey, cookies: &[serde_json::Value]) -> CdpResult<()> {
+        self.set_cookies_json(context, cookies)
+    }
+
     fn settle_page(&mut self, page: PageKey) {
         if self.pages.contains_key(&page) {
             self.thread.browser.engine.settle();

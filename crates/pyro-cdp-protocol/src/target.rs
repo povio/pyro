@@ -232,6 +232,10 @@ pub trait Host {
     fn set_timezone(&mut self, _page: PageKey, _timezone_id: &str) -> CdpResult<()> {
         Ok(())
     }
+    /// Seeds cookies in `context` before navigating a prepared page (`Pyro.registerPreparedPage`).
+    fn set_cookies(&mut self, _context: ContextKey, _cookies: &[serde_json::Value]) -> CdpResult<()> {
+        Ok(())
+    }
     /// A prepared page finished booting and now waits: shrink it to its
     /// live size (full collection, free pages returned).
     fn settle_page(&mut self, _page: PageKey) {}
@@ -265,6 +269,10 @@ pub struct PreparedProfile {
     /// Run before document scripts in every page of this profile context, including popups.
     #[serde(default)]
     pub init_scripts: Vec<String>,
+    /// Cookies seeded into the profile's browser context before navigating to `url`
+    /// (same shape as `Network.setCookies` / `Storage.setCookies`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub cookies: Vec<serde_json::Value>,
     #[serde(default)]
     pub viewport: Option<ViewportSize>,
     #[serde(default = "default_pool")]
@@ -690,6 +698,7 @@ impl<H: Host> Browser<H> {
         let profile = &mut self.prepared_profiles[id];
         profile.url.clear();
         profile.init_scripts.clear();
+        profile.cookies.clear();
         profile.setup.clear();
         profile.viewport = None;
         profile.base = None;
@@ -952,8 +961,9 @@ impl<H: Host> Browser<H> {
         if let Some(locale) = &profile.locale {
             self.host.set_locale(page, locale);
         }
+        let cookied = profile.cookies.is_empty() || self.host.set_cookies(key, &profile.cookies).is_ok();
         let zoned = profile.timezone_id.as_deref().is_none_or(|z| self.host.set_timezone(page, z).is_ok());
-        if !zoned || self.host.navigate(page, &profile.url).is_err() {
+        if !cookied || !zoned || self.host.navigate(page, &profile.url).is_err() {
             self.host.close_page(page);
             self.dispose_context(&context_id, &mut Discard);
             return false;
@@ -1048,6 +1058,7 @@ impl<H: Host> Browser<H> {
                     "profileId": profile_id,
                     "url": profile.url,
                     "initScripts": profile.init_scripts,
+                    "cookies": profile.cookies,
                     "viewport": profile.viewport,
                     "setup": profile.setup,
                     "base": profile.base,
