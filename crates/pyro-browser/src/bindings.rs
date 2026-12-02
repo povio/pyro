@@ -1062,6 +1062,7 @@ impl Browser {
                 // speculation rules script (the DOM queues no other): its rule set goes.
                 if event.reason == pyro_dom::script::ResourceReason::Removed {
                     self.speculation_script_removed(target, event.node);
+                    self.web_bundle_script_removed(target, event.node);
                 } else {
                     self.script_event(target, event.node);
                 }

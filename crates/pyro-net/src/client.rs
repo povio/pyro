@@ -2209,6 +2209,7 @@ pub fn default_accept(d: Destination) -> &'static str {
         Destination::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         Destination::EventSource => "text/event-stream",
         Destination::SpeculationRules => "application/speculationrules+json",
+        Destination::WebBundle => "application/webbundle;v=b2",
         _ => "*/*",
     }
 }
@@ -2988,6 +2989,13 @@ impl Io {
 
             // Observers must see a start before every terminal/response path,
             // including local data URLs and requests rejected before I/O.
+            if req.destination != Destination::WebBundle {
+                if let Some(store) = req.defaults.web_bundles.clone() {
+                    if let Some(res) = store.resolve(&req.url).await {
+                        return self.serve_webbundle(id, &req, sink, same_origin, res);
+                    }
+                }
+            }
             if req.url.scheme() == "data" {
                 return self.serve_data(id, &req, sink, None);
             }
@@ -4790,6 +4798,39 @@ impl Io {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
         let head = self.head(&req.url, status, headers, ResponseKind::Basic, false);
         self.deliver_body(id, req, sink, head, body)
+    }
+
+    /// Serves a subresource matched by a `<script type="webbundle">` rule.
+    fn serve_webbundle(
+        &self,
+        id: RequestId,
+        req: &Request,
+        sink: &SharedSink,
+        same_origin: bool,
+        res: Result<crate::web_bundle::BundleResponse, String>,
+    ) -> Result<(), NetError> {
+        let bundle_resp = res.map_err(NetError::Other)?;
+        let is_uuid = matches!(req.url.scheme(), "uuid-in-package" | "urn");
+        if !is_uuid {
+            corp_check(req, &req.url, &bundle_resp.headers)?;
+        }
+        let kind = if is_uuid || same_origin {
+            ResponseKind::Basic
+        } else {
+            match req.mode {
+                RequestMode::SameOrigin => {
+                    return Err(NetError::Cors("Cross-origin request in same-origin mode".into()));
+                }
+                RequestMode::Cors => {
+                    let origin = req.origin.as_deref().unwrap_or("null");
+                    cors::cors_check(&bundle_resp.headers, origin, req.credentials).map_err(NetError::Cors)?;
+                    ResponseKind::Cors
+                }
+                RequestMode::NoCors | RequestMode::Navigate => ResponseKind::Opaque,
+            }
+        };
+        let head = self.head(&req.url, bundle_resp.status, bundle_resp.headers, kind, false);
+        self.deliver_body(id, req, sink, head, bundle_resp.body)
     }
 }
 

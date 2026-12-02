@@ -2291,7 +2291,7 @@ simple_class!(HtmlScriptElement, "HTMLScriptElement", HtmlElement, |def| {
     );
     def.static_method("supports", 1, |s, a| {
         let t = dom_string(a.get(0))?;
-        Ok(s.boolean(matches!(t.as_str(), "classic" | "module" | "importmap") || (SPECULATION_RULES_SUPPORTED && t == "speculationrules")))
+        Ok(s.boolean(matches!(t.as_str(), "classic" | "module" | "importmap" | "webbundle") || (SPECULATION_RULES_SUPPORTED && t == "speculationrules")))
     });
 });
 simple_class!(HtmlDivElement, "HTMLDivElement", HtmlElement, |def| {
