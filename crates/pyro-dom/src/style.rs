@@ -2422,6 +2422,22 @@ impl StyleEngine {
         }
     }
 
+    /// Computed `color`: direct sRGB formatting for opaque legacy colors
+    /// (bypassing `PropertyId` parsing and `stylo::serialize`), falling back to
+    /// `stylo::serialize` for translucent or wide-gamut colors.
+    pub fn computed_color(&self, dom: &Dom, el: NodeId) -> Option<String> {
+        let style = self.stylo_style(dom, el)?;
+        let c = style.get_inherited_text().color;
+        if c.is_legacy_syntax() && c.alpha() == Some(1.0) {
+            let srgb = c.to_color_space(style::color::ColorSpace::Srgb);
+            let r = (srgb.c0().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let g = (srgb.c1().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let b = (srgb.c2().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+            return Some(format!("rgb({r}, {g}, {b})"));
+        }
+        crate::stylo::serialize(&style, "color")
+    }
+
     /// Computed `visibility`: direct enum read (bypassing `stylo::serialize`)
     /// with a zero-Blitz fast path when no author stylesheets or inline styles
     /// exist on the element or its flat-tree ancestors.

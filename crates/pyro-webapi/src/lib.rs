@@ -43,6 +43,7 @@ pub mod css;
 pub mod csp;
 pub mod custom;
 pub mod data_transfer;
+pub mod dom_rect;
 pub mod dom_parser;
 mod edit_commands;
 pub mod editing;
@@ -260,6 +261,8 @@ pub use xhr::XhrLimits;
 pub fn register(engine: &pyro_js::Engine) {
     engine.set_wrapper_property_hook(target::pin_wrapper_with_properties);
     engine.register::<target::EventTarget>();
+    engine.register::<dom_rect::DomRectReadOnly>();
+    engine.register::<dom_rect::DomRect>();
     trusted_types::register(engine);
     engine.register::<scheduler::WebScheduler>();
     storage_access::register(engine);

@@ -205,9 +205,17 @@ struct TransformCache {
 }
 
 #[derive(Default)]
+struct BoxCache {
+    generation: u64,
+    scale_bits: u64,
+    boxes: FxHashMap<NodeId, Option<LayoutBox>>,
+}
+
+#[derive(Default)]
 pub(crate) struct Geometry {
     inline_cache: std::cell::RefCell<InlineCache>,
     transform_cache: std::cell::RefCell<TransformCache>,
+    box_cache: std::cell::RefCell<BoxCache>,
 }
 
 /// An inline root's text at least this long (bytes) has the fragments of its elements indexed
@@ -819,6 +827,24 @@ impl Geometry {
     /// arithmetic on them agrees wherever it is done; a 1/100 unit tolerance
     /// keeps f32 layout noise (19.999998) from losing a whole unit.
     pub(crate) fn element_box(&self, doc: &BaseDocument, id: NodeId) -> Option<LayoutBox> {
+        let generation = doc.root_node().tree().geometry_generation();
+        let scale_bits = doc.viewport().scale_f64().to_bits();
+        {
+            let mut cache = self.box_cache.borrow_mut();
+            if cache.generation != generation || cache.scale_bits != scale_bits {
+                cache.boxes.clear();
+                cache.generation = generation;
+                cache.scale_bits = scale_bits;
+            } else if let Some(&hit) = cache.boxes.get(&id) {
+                return hit;
+            }
+        }
+        let result = self.element_box_uncached(doc, id);
+        self.box_cache.borrow_mut().boxes.insert(id, result);
+        result
+    }
+
+    fn element_box_uncached(&self, doc: &BaseDocument, id: NodeId) -> Option<LayoutBox> {
         // The fallback content of a canvas that is not drawable is not rendered: no box, though
         // an earlier layout (while `content` was `drawable`) may have left one on it (WPT
         // draw-element-image/layout-canvas-children).

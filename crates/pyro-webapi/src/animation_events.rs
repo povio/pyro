@@ -185,6 +185,12 @@ pub(crate) struct State {
     hidden_read: Cell<Option<(NodeId, Stamp)>>,
     /// The style stamp of the last frame update.
     stamp: Cell<Option<Stamp>>,
+    /// The style stamp at which `style_flush` already verified there were no
+    /// active animations, transitions, or anchor evals to process.
+    idle_flush_stamp: Cell<Option<Stamp>>,
+    /// The style stamp at which `layout_flush` already synced layout and
+    /// verified there were no active animations/transitions.
+    idle_layout_stamp: Cell<Option<Stamp>>,
     queued: Cell<bool>,
     animations: RefCell<Vec<Timeline>>,
     transitions: RefCell<Vec<Timeline>>,
@@ -1132,19 +1138,26 @@ pub(crate) fn observe(page: &Rc<PageDom>, el: NodeId) {
 /// the style is unchanged.
 pub(crate) fn style_flush(page: &Rc<PageDom>, read: Option<NodeId>) {
     let state = &page.animation_events;
-    // A style flush after a change is a style change event for animations
-    // too: the animations the styles ask for now start now (their values are
-    // in the styles this flush reads), as at a frame.
-    let pending = {
+    // Fast path: repeated style/layout reads (`getComputedStyle`, `getBoundingClientRect`)
+    // within the same unchanged DOM/style stamp when no animations or transitions are
+    // tracked skip double-borrowing `dom` and calling `take_anchor_evals`.
+    let current_stamp = {
         let (Ok(dom), Some(layout)) = (page.dom.try_borrow(), page.try_layout()) else { return };
+        if page.is_disposed() || page.scripting_disabled() {
+            return;
+        }
         let style = layout.style();
-        !page.is_disposed()
-            && !page.scripting_disabled()
-            // (Inline animations of a sheet's `@keyframes` too: `tracking`.)
-            && (dom.smil_seen() || state.tracking(&dom, style, page.document()))
-            && state.stamp.get() != Some(style.observation_stamp(&dom))
+        let stamp = style.observation_stamp(&dom);
+        if state.idle_flush_stamp.get() == Some(stamp) && !dom.smil_seen() && !state.listed.get() {
+            return;
+        }
+        let pending = (dom.smil_seen() || state.tracking(&dom, style, page.document()))
+            && state.stamp.get() != Some(stamp);
+        (stamp, pending)
     };
+    let (stamp, pending) = current_stamp;
     if pending {
+        state.idle_flush_stamp.set(None);
         update(page, true);
     }
     let mut planned = Vec::new();
@@ -1158,6 +1171,9 @@ pub(crate) fn style_flush(page: &Rc<PageDom>, read: Option<NodeId>) {
         if !state.transitions_tracked(&dom, style) {
             // (As `update`: untracked used `anchor()` px changes are dropped.)
             let _ = style.take_anchor_evals(&dom);
+            if !dom.smil_seen() && !state.tracking(&dom, style, page.document()) {
+                state.idle_flush_stamp.set(Some(stamp));
+            }
             return;
         }
         track_style_changes(state, &dom, style);
@@ -1267,16 +1283,38 @@ fn finish_overlay_exits(page: &Rc<PageDom>) {
 /// sync right before the read's full one (two syncs per read of a changed
 /// document).
 pub(crate) fn layout_flush(page: &Rc<PageDom>, el: NodeId) {
+    // Fast path: repeated layout reads (`getBoundingClientRect`, `offset*`,
+    // `client*`) within the same unchanged DOM/style stamp when no animations
+    // or transitions are tracked and layout is already synced.
+    let state = &page.animation_events;
+    if let (Ok(dom), Some(layout)) = (page.dom.try_borrow(), page.try_layout()) {
+        let stamp = layout.style().observation_stamp(&dom);
+        if state.idle_layout_stamp.get() == Some(stamp)
+            && !dom.smil_seen()
+            && !state.listed.get()
+        {
+            return;
+        }
+    }
     // pyro: an iframe showing a responsively embedded document is read at its content's size.
     page.sync_responsive_frames();
+    let mut synced_stamp = None;
     if let (Ok(dom), Some(layout)) = (page.dom.try_borrow(), page.try_layout()) {
         if !page.is_disposed() && !page.scripting_disabled() {
-            track_style_changes(&page.animation_events, &dom, layout.style());
+            track_style_changes(state, &dom, layout.style());
         }
         layout.synced_geometry_source(&dom);
+        if !dom.smil_seen() && !state.listed.get() && !state.tracking(&dom, layout.style(), page.document()) {
+            synced_stamp = Some(layout.style().observation_stamp(&dom));
+        }
     }
     style_flush(page, Some(el));
     crate::layout_api::apply_owed_scroll_anchors(page);
+    if let Some(stamp) = synced_stamp {
+        if state.idle_flush_stamp.get() == Some(stamp) {
+            state.idle_layout_stamp.set(Some(stamp));
+        }
+    }
 }
 
 /// Once transitions are tracked, the engine keeps the elements whose style a

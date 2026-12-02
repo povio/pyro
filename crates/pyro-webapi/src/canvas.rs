@@ -103,8 +103,6 @@ where
     lazy_globals!(
         def,
         MODULE,
-        "DOMRectReadOnly",
-        "DOMRect",
         "DOMQuad",
         "DOMPointReadOnly",
         "DOMPoint",
@@ -135,8 +133,6 @@ where
     lazy_globals!(
         def,
         MODULE,
-        "DOMRectReadOnly",
-        "DOMRect",
         "DOMQuad",
         "DOMPointReadOnly",
         "DOMPoint",
@@ -155,8 +151,8 @@ where
     );
 }
 
-pub(crate) fn rect_value<'s>(s: &Scope<'s>, page: &Rc<PageDom>, readonly: bool, rect: pyro_dom::layout::Rect) -> JsResult<Value<'s>> {
-    MODULE.helper(s, page, "rectValue", &[s.number(rect.x), s.number(rect.y), s.number(rect.width), s.number(rect.height), s.boolean(readonly)])
+pub(crate) fn rect_value<'s>(s: &Scope<'s>, _page: &Rc<PageDom>, readonly: bool, rect: pyro_dom::layout::Rect) -> JsResult<Value<'s>> {
+    crate::dom_rect::rect_value(s, readonly, rect)
 }
 
 /// A `SVGRect` (`getBBox()`, `createSVGRect()`): a DOMRect whose members take finite numbers only.
