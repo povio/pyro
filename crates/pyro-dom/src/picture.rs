@@ -338,7 +338,7 @@ pub fn supported_image_type(t: &str) -> bool {
     let essence = t.split(';').next().unwrap_or("").trim_matches(|c: char| c.is_ascii_whitespace()).to_ascii_lowercase();
     matches!(
         essence.as_str(),
-        "image/gif" | "image/png" | "image/apng" | "image/jpeg" | "image/jpg" | "image/pjpeg" | "image/webp" | "image/avif" | "image/svg+xml"
+        "image/gif" | "image/png" | "image/apng" | "image/jpeg" | "image/jpg" | "image/pjpeg" | "image/webp" | "image/avif" | "image/jxl" | "image/svg+xml"
             | "image/x-icon" | "image/vnd.microsoft.icon" | "image/bmp"
     )
 }

@@ -112,7 +112,7 @@ pub(crate) fn object_loads_image(element: &ElementData) -> bool {
             }
             let path = data.split(['?', '#']).next().unwrap_or_default();
             let extension = path.rsplit_once('.').map_or("", |(_, ext)| ext);
-            ["svg", "svgz", "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif"]
+            ["svg", "svgz", "png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "avif", "jxl"]
                 .iter()
                 .any(|known| extension.eq_ignore_ascii_case(known))
         }),
