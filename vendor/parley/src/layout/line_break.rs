@@ -3276,7 +3276,7 @@ fn reset_trailing_whitespace_level<B: Brush>(layout: &Layout<B>, line_items: &mu
                     // css-text `trailing-space-and-text-alignment-rtl-004`).
                     let breaks_spaces = |character: &Character| {
                         layout.data.styles[character.style_index as usize].white_space_collapse
-                            == crate::style::WhiteSpaceCollapse::BreakSpaces
+                            == WhiteSpaceCollapse::BreakSpaces
                     };
                     let resets = characters.iter().all(|character| match character.whitespace {
                         Whitespace::Space

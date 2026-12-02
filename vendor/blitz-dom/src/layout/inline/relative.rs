@@ -189,24 +189,6 @@ impl BaseDocument {
     }
 }
 
-/// pyro: whether an inline box between `id` and its inline root `root_id` paints a box (a background,
-/// a border or a shadow): the root's effect pass (blitz-paint `draw_inline_effects`), which paints a
-/// faded or filtered inline box's area after the rest of the layout, would paint that box over it
-/// again; such an inline box paints at its own entry instead ([`effect_entry`]).
-pub(crate) fn painted_ancestor(nodes: &crate::NodeTree, id: NodeId, root_id: NodeId) -> bool {
-    let root = &nodes[root_id];
-    let container = root.is_anonymous().then_some(root.parent).flatten();
-    let mut ancestor = nodes.get(id).and_then(|node| node.parent);
-    while let Some(node) = ancestor.filter(|&a| a != root_id && Some(a) != container).and_then(|a| nodes.get(a)) {
-        #[cfg(test)]
-        crate::util::CHAIN_STEPS.with(|steps| steps.set(steps.get() + 1));
-        if node.primary_styles().is_some_and(|style| paints_box(&style)) {
-            return true;
-        }
-        ancestor = node.parent;
-    }
-    false
-}
 
 /// pyro: whether a box of style `style` paints (a background, a border or a shadow).
 fn paints_box(style: &style::properties::ComputedValues) -> bool {

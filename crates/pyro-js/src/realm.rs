@@ -689,11 +689,6 @@ impl RealmInner {
         Ok(v)
     }
 
-    pub(crate) fn prune_identity(&self, key: IdentityKey) {
-        let mut map = self.identity.borrow_mut();
-        Self::prune_identity_in(&mut map, self.engine.group(), key);
-    }
-
     /// Prunes a batch of dead identity keys under a single `identity` borrow
     /// and a single hash lookup per key (`Entry::Occupied`).
     pub(crate) fn prune_identities(&self, keys: &[IdentityKey]) {
@@ -3081,7 +3076,7 @@ impl<'s> Scope<'s> {
     /// Like [`Scope::report_exception`], appending the module root URL to
     /// generic SyntaxError messages (e.g. linking/instantiation errors) so
     /// distinct root scripts produce distinct ErrorEvent messages.
-    pub fn report_module_exception(&self, error: &JsError, root_url: &str) {
+    pub fn report_module_exception(&self, error: &JsError, _root_url: &str) {
         if matches!(error, JsError::Terminated) {
             return;
         }

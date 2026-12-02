@@ -292,10 +292,14 @@
              descent: -metrics.descent,
              leading: metrics.leading,
              underline_offset,
-@@ -132,6 +238,121 @@
-     }
- }
- 
+@@ -128,10 +234,125 @@
+             strikethrough_size,
+             x_height: metrics.x_height,
+             cap_height: metrics.cap_height,
++        }
++    }
++}
++
 +/// pyro: WebKit's and Chromium's (macOS) extra ascent for Times,
 +/// Helvetica and Courier, "to closely match the vertical metrics of their
 +/// Microsoft counterparts": 15% of the rounded ascent plus descent, rounded
@@ -387,10 +391,10 @@
 +            font_metrics: FontMetrics::from_skrifa_metrics(&font_ref, &metrics, font_size)
 +                .with_face_metrics(font.synthesis.face_metrics(), font_size),
 +            hyphen,
-+        }
-+    }
-+}
-+
+         }
+     }
+ }
+ 
 +/// The metrics of the runs of one font at one size and variation location in a [`ShapedText`].
 +#[derive(Clone, Debug, PartialEq)]
 +struct RunMetricsEntry {
@@ -432,10 +436,13 @@
      }
  
      /// Get a [`ShapedSlice`] of the run at `run_index`.
-@@ -218,6 +443,288 @@
+@@ -215,9 +440,292 @@
          }
-     }
- 
+         for shaped_cluster in self.shaped_clusters.iter_mut() {
+             shaped_cluster.style_index = remap[shaped_cluster.style_index as usize];
++        }
++    }
++
 +    /// pyro: sets the advance of the shaped cluster at `index` (a tab, once the line breaker knows
 +    /// the tab stop it reaches). A cluster whose glyphs are stored takes the difference on its
 +    /// last glyph; an inline glyph's advance is its cluster's.
@@ -497,6 +504,7 @@
 +        }
 +    }
 +
++    /// Sets the advance width of the cluster at `index` and adjusts its trailing glyph.
 +    pub fn set_cluster_advance(&mut self, index: u32, advance: f32) {
 +        let Some(cluster) = self.shaped_clusters.get_mut(index as usize) else {
 +            return;
@@ -539,9 +547,9 @@
 +    pub fn set_character_justification(&mut self, index: usize, none: bool, before: bool, after: bool) {
 +        if let Some(character) = self.characters.get_mut(index) {
 +            character.flags = character.flags.with_justification(none, before, after);
-+        }
-+    }
-+
+         }
+     }
+ 
 +    /// pyro: gives the one glyph of the shaped cluster at `index` back the x offset and the
 +    /// cluster back the advance [`Self::shift_cluster`] returned.
 +    pub fn unshift_cluster(&mut self, index: u32, x: f32, advance: f32) {
@@ -592,7 +600,7 @@
 +        {
 +            return None;
 +        }
-+        let coords: alloc::vec::Vec<skrifa::instance::NormalizedCoord> = self.normalized_coords
++        let coords: Vec<skrifa::instance::NormalizedCoord> = self.normalized_coords
 +            [run.normalized_coords_range.clone()]
 +        .iter()
 +        .map(|coord| skrifa::instance::NormalizedCoord::from_bits(coord.to_bits()))
@@ -625,7 +633,7 @@
 +            return Some((glyph.to_u32(), advance));
 +        }
 +        // The same coords, in skrifa's type.
-+        let coords: alloc::vec::Vec<skrifa::instance::NormalizedCoord> = self.normalized_coords
++        let coords: Vec<skrifa::instance::NormalizedCoord> = self.normalized_coords
 +            [run.normalized_coords_range.clone()]
 +        .iter()
 +        .map(|coord| skrifa::instance::NormalizedCoord::from_bits(coord.to_bits()))
@@ -648,7 +656,7 @@
 +            flags: cluster.flags.bits(),
 +            advance: cluster.advance,
 +        };
-+        let mut own = alloc::vec::Vec::new();
++        let mut own = Vec::new();
 +        if keep {
 +            if cluster.has_inline_glyph() {
 +                own.push(Glyph { id: cluster.glyph_offset, x: 0., y: 0., advance: cluster.advance });
@@ -683,7 +691,7 @@
 +    pub fn restore_cluster(&mut self, index: u32, saved: ClusterGlyphs) {
 +        if let Some(cluster) = self.shaped_clusters.get_mut(index as usize) {
 +            cluster.glyph_offset = saved.glyph_offset;
-+            cluster.flags = super::data::ShapedClusterFlags::from_bits(saved.flags);
++            cluster.flags = ShapedClusterFlags::from_bits(saved.flags);
 +            cluster.advance = saved.advance;
 +        }
 +    }
@@ -721,7 +729,7 @@
      /// The character data of the text, in logical order.
      ///
      /// [`ShapedRun::characters_range`] indexes into this. The nth [`Character`] corresponds exactly
-@@ -273,7 +780,12 @@
+@@ -273,7 +781,12 @@
          font: &FontInstance,
          glyph_buffer: &harfrust::GlyphBuffer,
          normalized_coords: &[harfrust::NormalizedCoord],
@@ -735,7 +743,7 @@
          debug_assert_eq!(
              range.char_range.len(),
              text[range.byte_range.clone()].chars().count(),
-@@ -302,42 +814,71 @@
+@@ -302,42 +815,71 @@
                  index
              });
  
@@ -825,7 +833,7 @@
                  grapheme_start: info.is_grapheme_start(),
              });
          }
-@@ -386,6 +927,7 @@
+@@ -386,6 +928,7 @@
  
          self.runs.push(ShapedRun {
              range,
@@ -833,7 +841,7 @@
              font_size: options.font_size,
              font_index,
              characters_range: characters_start as u32..self.characters.len() as u32,
-@@ -395,13 +937,19 @@
+@@ -395,13 +938,19 @@
              bidi_level: segment.bidi_level,
              advance: run_advance,
              font_metrics,
@@ -853,7 +861,7 @@
      /// The range of text this run corresponds to.
      pub range: TextRange,
      /// Font size.
-@@ -423,6 +971,14 @@
+@@ -423,6 +972,14 @@
      pub bidi_level: BidiLevel,
      /// Total advance of the run.
      pub advance: f32,
@@ -868,7 +876,7 @@
      /// The font metrics of this run.
      pub font_metrics: FontMetrics,
  }
-@@ -486,8 +1042,12 @@
+@@ -486,8 +1043,12 @@
              )
          };
  
@@ -882,7 +890,7 @@
              style_index: first_character.style_index,
              flags: ShapedClusterFlags::new(glyph_len)
                  .with_grapheme_start(first_character.grapheme_start)
-@@ -501,6 +1061,21 @@
+@@ -501,6 +1062,21 @@
              glyph_offset,
              advance,
          });
@@ -904,7 +912,7 @@
      }
  
      let mut cluster = Cluster {
-@@ -534,7 +1109,15 @@
+@@ -534,7 +1110,15 @@
              y: -(glyph_pos.y_offset as f32) * scale_factor,
              advance: (glyph_pos.x_advance as f32) * scale_factor,
          };
@@ -921,7 +929,7 @@
              // Defer this potential zero-offset, single glyph cluster
              cluster.inline_glyph = Some(glyph);
          } else {
-@@ -647,9 +1230,18 @@
+@@ -647,9 +1231,18 @@
              char_end: text.chars().count().try_into().unwrap(),
              options: ShapeOptions {
                  font_size: 32.0,
@@ -940,7 +948,7 @@
              },
          }];
          shaper.shape_text(
-@@ -765,7 +1357,8 @@
+@@ -765,7 +1358,8 @@
  
      #[test]
      fn newlines_removed() {
@@ -950,7 +958,7 @@
              let shaped = shape_with_font(&alloc::format!("a{newline}b"), ROBOTO);
  
              let index = shaped
-@@ -805,18 +1398,36 @@
+@@ -805,18 +1399,36 @@
                  char_end: 1,
                  options: ShapeOptions {
                      font_size: 32.0,
@@ -1198,7 +1206,7 @@
 +        let adjust = if options.face_size_adjust { font.synthesis.size_adjust() } else { 1.0 };
 +        let face_variations = face.as_ref().is_some_and(|face| !face.variations.is_empty());
 +        let auto_opsz_scaled = adjust != 1.0 && options.auto_opsz && !options.variations.is_empty();
-+        let variations: alloc::vec::Vec<FontVariation>;
++        let variations: Vec<FontVariation>;
 +        let adjusted;
 +        let options = if adjust != 1.0 || face_variations {
 +            let (auto, rest) = if options.auto_opsz && !options.variations.is_empty() {
@@ -1239,7 +1247,7 @@
 +        } else {
 +            options
 +        };
-+        let face_features: alloc::vec::Vec<harfrust::Feature>;
++        let face_features: Vec<harfrust::Feature>;
 +        let features: &[harfrust::Feature] = match &face {
 +            Some(face) if !face.features.is_empty() => {
 +                face_features = face
@@ -1707,7 +1715,7 @@
 +    language: Option<&harfrust::Language>,
 +    features: &[harfrust::Feature],
 +    point_size: f32,
-+) -> Option<alloc::vec::Vec<harfrust::GlyphPosition>> {
++) -> Option<Vec<harfrust::GlyphPosition>> {
 +    use alloc::vec::Vec;
 +    const POSITIONING: [&[u8; 4]; 4] = [b"vhal", b"vchw", b"vpal", b"vkrn"];
 +    let vertical_tag = |tag: harfrust::Tag| match &tag.to_be_bytes() {
@@ -2395,14 +2403,14 @@
 +pub fn removes_segment_break(before: char, after: char) -> bool {
 +    use icu_properties::props::EastAsianWidth;
 +    let east_asian = |ch: char| {
-+        let width = icu_properties::CodePointMapData::<EastAsianWidth>::new().get(ch);
++        let width = CodePointMapData::<EastAsianWidth>::new().get(ch);
 +        matches!(width, EastAsianWidth::Fullwidth | EastAsianWidth::Wide | EastAsianWidth::Halfwidth)
-+            && icu_properties::CodePointMapData::<Script>::new().get(ch) != Script::Hangul
++            && CodePointMapData::<Script>::new().get(ch) != Script::Hangul
 +    };
 +    let punctuation = |ch: char| {
 +        east_asian(ch)
 +            && matches!(
-+                icu_properties::CodePointMapData::<GeneralCategory>::new().get(ch),
++                CodePointMapData::<GeneralCategory>::new().get(ch),
 +                GeneralCategory::ConnectorPunctuation
 +                    | GeneralCategory::DashPunctuation
 +                    | GeneralCategory::OpenPunctuation
@@ -2422,7 +2430,7 @@
 +    if matches!(ch, '\'' | '"') {
 +        return true;
 +    }
-+    let category = icu_properties::CodePointMapData::<GeneralCategory>::new().get(ch);
++    let category = CodePointMapData::<GeneralCategory>::new().get(ch);
 +    match category {
 +        GeneralCategory::InitialPunctuation | GeneralCategory::FinalPunctuation => true,
 +        GeneralCategory::OpenPunctuation => opening,

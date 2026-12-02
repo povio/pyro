@@ -683,11 +683,6 @@ pub(crate) fn control_delete(
     };
 }
 
-/// Inserts `text` at a text control's selection (paste, insertText).
-pub(crate) fn control_insert(page: &Rc<PageDom>, el: NodeId, text: &str, input_type: &str) -> bool {
-    control_replace(page, el, None, text, input_type, Some(text))
-}
-
 /// Inserts pasted `text` at a text control's selection, aborting if the clipboard changed
 /// during either the `paste` or `beforeinput` event handler.
 pub(crate) fn control_insert_paste(

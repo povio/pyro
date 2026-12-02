@@ -31,7 +31,7 @@ use crate::{
         LayoutPassState,
         inline::{build_inline_layout_into, prebreak_unwrapped_inline_layout},
     },
-    node::{NodeFlags, TextBrush, TextLayout, TransformContext},
+    node::{NodeFlags, TextLayout, TransformContext},
     BaseDocument,
 };
 

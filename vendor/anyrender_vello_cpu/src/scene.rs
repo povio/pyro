@@ -257,7 +257,7 @@ struct Run {
 /// across its start, which keeps the join there. With `dashed`, each run knows how far along its
 /// subpath it starts, so its dashes keep their phase (lengths measured for what is reached only).
 fn cull_far_segments(path: &BezPath, transform: Affine, bounds: Rect, reach: f64, dashed: bool) -> Vec<Run> {
-    use kurbo::{ParamCurve as _, ParamCurveArclen as _, PathEl};
+    use kurbo::{ParamCurveArclen as _, PathEl};
     let near = bounds.inflate(reach + 1.0, reach + 1.0);
     let far = |bbox: Rect| !transform.transform_rect_bbox(bbox).overlaps(near);
     let size = {
@@ -308,7 +308,7 @@ fn cull_far_segments(path: &BezPath, transform: Affine, bounds: Rect, reach: f64
     let mut open: Option<Run> = None;
     let mut first_kept: Option<bool> = None;
     let mut broken = false;
-    let mut segment = |el: PathEl, from: kurbo::Point, pos: &mut f64, open: &mut Option<Run>, runs: &mut Vec<Run>, first_kept: &mut Option<bool>, broken: &mut bool, splits: &mut usize| {
+    let segment = |el: PathEl, from: kurbo::Point, pos: &mut f64, open: &mut Option<Run>, runs: &mut Vec<Run>, first_kept: &mut Option<bool>, broken: &mut bool, splits: &mut usize| {
         let mut list = Vec::new();
         match el {
             PathEl::LineTo(p) => {
@@ -351,7 +351,7 @@ fn cull_far_segments(path: &BezPath, transform: Affine, bounds: Rect, reach: f64
             *pos += len;
         }
     };
-    let mut end_subpath = |closed: bool, open: &mut Option<Run>, runs: &mut Vec<Run>, first_run: usize, first_kept: Option<bool>, broken: bool| {
+    let end_subpath = |closed: bool, open: &mut Option<Run>, runs: &mut Vec<Run>, first_run: usize, first_kept: Option<bool>, broken: bool| {
         if closed && !broken {
             if let Some(mut run) = open.take() {
                 run.path.close_path();
@@ -415,7 +415,7 @@ fn curves_bbox(path: &BezPath) -> Rect {
     use kurbo::PathEl;
     let mut bbox: Option<Rect> = None;
     let mut last = kurbo::Point::ZERO;
-    let mut add = |p: kurbo::Point, bbox: &mut Option<Rect>| {
+    let add = |p: kurbo::Point, bbox: &mut Option<Rect>| {
         *bbox = Some(bbox.map_or(Rect::from_points(p, p), |b| b.union_pt(p)));
     };
     for el in path.elements() {

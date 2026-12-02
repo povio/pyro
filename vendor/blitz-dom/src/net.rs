@@ -177,12 +177,6 @@ pub fn asks_same_request(
         && (wanted.cors.is_none() || stored.cors == wanted.cors)
 }
 
-/// pyro: whether a CORS fetch of `url` from the document at `document` is checked (and so may
-/// differ from a fetch without CORS): a cross-origin URL, not `data:` (whose response is the same).
-pub(crate) fn cors_checked(url: &Url, document: &Url) -> bool {
-    url.scheme() != "data" && url.origin() != document.origin()
-}
-
 
 /// Carries `@font-face` descriptors from CSS parsing through to font
 /// registration so `parley::Collection::register_fonts` can alias the bytes

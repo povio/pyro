@@ -632,21 +632,6 @@ impl Dom {
         before
     }
 
-    /// `a` is an unclosed node of `b`: `a`'s root is a shadow-including
-    /// inclusive ancestor of `b`, or an open shadow root whose host is.
-    fn is_unclosed_node_of(&self, mut a: u32, b: u32) -> bool {
-        loop {
-            let root = self.root_idx(a);
-            if self.shadow_including_ancestor(root, b) {
-                return true;
-            }
-            match &self.n(root).kind {
-                NodeKind::Fragment(f) if f.shadow == Some(crate::ShadowRootMode::Open) => a = f.host,
-                _ => return false,
-            }
-        }
-    }
-
     /// [`Dom::event_path`] for a dispatch with the legacy target override
     /// flag (DOM "dispatch" step 5): `target`'s own entry has
     /// `target_override` as its shadow-adjusted target, so its listeners run

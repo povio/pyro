@@ -463,8 +463,6 @@ impl Sink for HtmlSink<'_> {
 
 #[derive(Default)]
 struct TreeSink {
-    /// pyro: as [`HtmlSink::nonce`].
-    nonce: String,
     tree: RenderTree,
     /// Open elements (indices into `tree.nodes`).
     open: Vec<u32>,
@@ -599,7 +597,7 @@ impl Dom {
     /// The nodes [`Dom::render_html`] would serialize, keyed (see
     /// [`RenderTree`]).
     pub fn render_tree(&self, doc: NodeId, opts: &RenderHtml<'_>) -> DomResult<RenderTree> {
-        let mut sink = TreeSink { nonce: self.snapshot_nonce(self.check(doc)?), ..Default::default() };
+        let mut sink = TreeSink::default();
         self.render_walk(doc, opts, &mut sink)?;
         Ok(sink.tree)
     }
@@ -1310,7 +1308,7 @@ impl Dom {
             }
             let kids: Vec<u32> = self.child_idx_iter(p).filter(|&k| self.render_child(k)).collect();
             let fresh: Vec<u32> = kids.iter().copied().filter(|k| inserted.contains(k)).collect();
-            let mut sink = TreeSink { nonce: self.snapshot_nonce(d), ..Default::default() };
+            let mut sink = TreeSink::default();
             self.render_walk_from(fresh, opts, &mut sink, NIL, false);
             ops.push(DeltaOp::Children {
                 parent: (p != d).then(|| render_key(self.id_of(p))),
@@ -1389,7 +1387,7 @@ impl Dom {
             }
             // The node alone: the walk stops at the first node it writes
             // (the node's own content, not its subtree).
-            let mut sink = TreeSink { nonce: self.snapshot_nonce(d), ..Default::default() };
+            let mut sink = TreeSink::default();
             self.render_walk_from(vec![i], opts, &mut sink, NIL, true);
             let Some(first) = sink.tree.nodes.into_iter().next() else { continue };
             if first.key != render_key(self.id_of(i)) {

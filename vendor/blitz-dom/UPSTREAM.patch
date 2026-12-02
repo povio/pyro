@@ -10044,6 +10044,15 @@ diff --git a/packages/blitz-dom/src/html.rs b/packages/blitz-dom/src/html.rs
 diff --git a/packages/blitz-dom/src/iframe.rs b/packages/blitz-dom/src/iframe.rs
 --- a/packages/blitz-dom/src/iframe.rs
 +++ b/packages/blitz-dom/src/iframe.rs
+@@ -10,7 +10,7 @@
+ 
+ use crate::document::DocumentEvent;
+ use crate::net::{DocumentSrcHandler, ResourceHandler, stamped_request};
+-use crate::{BaseDocument, DocumentConfig, UserAgentStylesheet, local_name};
++use crate::{BaseDocument, DocumentConfig, local_name};
+ 
+ /// Maximum nesting depth of documents-within-documents. Iframes nested deeper
+ /// than this are not loaded (this guards against infinitely recursive
 @@ -53,11 +53,27 @@
          node_id: NodeId,
          base_url: Option<String>,
@@ -10107,7 +10116,7 @@ diff --git a/packages/blitz-dom/src/iframe.rs b/packages/blitz-dom/src/iframe.rs
          let sub_doc = self
              .html_parser_provider
              .clone()
-@@ -115,13 +143,71 @@
+@@ -115,13 +143,65 @@
          self.shell_provider.request_redraw();
      }
  
@@ -10153,12 +10162,6 @@ diff --git a/packages/blitz-dom/src/iframe.rs b/packages/blitz-dom/src/iframe.rs
 +            .collect()
 +    }
 +
-+    /// pyro: whether the frame element `node_id` names a frame table entry (it then shows that
-+    /// entry's document or none, never its own attributes').
-+    pub(crate) fn names_frame(&self, node_id: NodeId) -> bool {
-+        self.get_node(node_id).is_some_and(|node| node.reserved_attr(crate::FRAME_ATTRIBUTE).is_some())
-+    }
-+
 +    /// pyro: attach the frame table entry `frame` as `node_id`'s sub-document: its markup at its
 +    /// URL, made for its client, with its own frame table.
 +    pub(crate) fn load_frame_document(&mut self, node_id: NodeId, frame: &crate::FrameContent) {
@@ -10180,7 +10183,7 @@ diff --git a/packages/blitz-dom/src/iframe.rs b/packages/blitz-dom/src/iframe.rs
      }
  
      /// Start fetching HTML for an iframe from `url`. The parsed document is
-@@ -137,7 +223,11 @@
+@@ -137,7 +217,11 @@
          let signal = self.new_iframe_generation(node_id, Some(handler.request_id()));
          self.net_provider.fetch(
              self.id(),
@@ -10193,7 +10196,7 @@ diff --git a/packages/blitz-dom/src/iframe.rs b/packages/blitz-dom/src/iframe.rs
              Box::new(handler),
          );
      }
-@@ -182,6 +272,6 @@
+@@ -182,6 +266,6 @@
              return;
          }
  
@@ -17372,7 +17375,7 @@ diff --git a/packages/blitz-dom/src/layout/first_letter.rs b/packages/blitz-dom/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/first_letter.rs
-@@ -0,0 +1,797 @@
+@@ -0,0 +1,793 @@
 +//! pyro: `::first-letter` (CSS 2.1 5.12.2, CSS Pseudo-Elements 4 2.2).
 +//!
 +//! The first letter of a block container's first formatted line takes the style of the
@@ -17494,13 +17497,9 @@ new file mode 100644
 +    Stop,
 +}
 +
-+/// Where the first letter is in `text` (Chromium's `FirstLetterPseudoElement::FirstLetterLength`
-+/// for one text node; collapsible white space before it stays outside the letter).
-+pub(crate) fn scan_text(text: &str) -> TextScan {
-+    scan_text_in(text, false)
-+}
-+
-+/// pyro: [`scan_text`] in Dutch text when `dutch`: the digraph "IJ" (or "ij") is one letter
++/// pyro: where the first letter is in `text` (Chromium's `FirstLetterPseudoElement::FirstLetterLength`
++/// for one text node; collapsible white space before it stays outside the letter), in Dutch text
++/// when `dutch`: the digraph "IJ" (or "ij") is one letter
 +/// (CSS Pseudo-Elements 4 § 2.2.2; WPT css-pseudo `first-letter-digraph`).
 +pub(crate) fn scan_text_in(text: &str, dutch: bool) -> TextScan {
 +    let mut chars = text.char_indices().peekable();
@@ -19380,7 +19379,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
              // Bullet glyphs live in the bundled bullet font. The position-outside
              // path already asks for it; without the same span here a marker like
              // disclosure-closed (U+25B8) falls back to the element's own font and
-@@ -76,54 +701,549 @@
+@@ -76,54 +701,548 @@
              Marker::Char(char) => {
                  let mut marker_style = parley_style.clone();
                  marker_style.font_family = BULLET_FONT_FAMILY.into();
@@ -19785,7 +19784,6 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
 +        kind: TextAnnotationKind,
 +        first_line_holder: Option<&style::properties::ComputedValues>,
 +    ) -> Option<TextAnnotation> {
-+        use style::values::computed::text::TextEmphasisPosition;
 +        use style::values::specified::text::RubyPosition;
 +        let node = &nodes[node_id];
 +        let style = node.primary_styles()?;
@@ -19936,7 +19934,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
      ) {
          let node = &nodes[node_id];
  
-@@ -143,6 +1263,52 @@
+@@ -143,6 +1262,52 @@
                      }
                  }
  
@@ -19989,7 +19987,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                  let display = node.display_style().unwrap_or(Display::inline());
                  let position = style
                      .map(|s| s.clone_position())
-@@ -161,41 +1327,44 @@
+@@ -161,41 +1326,44 @@
                          // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                      }
                      (DisplayOutside::None, DisplayInside::Contents) => {
@@ -20056,7 +20054,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                              }
                              builder.push_inline_box(InlineBox {
                                  id: node_id.as_u64(),
-@@ -210,66 +1379,296 @@
+@@ -210,66 +1378,296 @@
                                      .primary_styles()
                                      .map(|s| stylo_to_parley::vertical_align(&s))
                                      .unwrap_or_default(),
@@ -20374,7 +20372,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
                          }
                          builder.push_inline_box(InlineBox {
                              id: node_id.as_u64(),
-@@ -284,17 +1683,152 @@
+@@ -284,17 +1682,152 @@
                                  .primary_styles()
                                  .map(|s| stylo_to_parley::vertical_align(&s))
                                  .unwrap_or_default(),
@@ -20530,7 +20528,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/build.rs b/packages/blitz-dom/
              }
              NodeData::Comment { .. } => {
                  // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
-@@ -303,3 +1837,581 @@
+@@ -303,3 +1836,581 @@
          }
      }
  }
@@ -22367,7 +22365,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          inline_layout
              .layout
 -            .set_text_indent(resolved_text_indent * scale, indent_options);
-+            .set_text_indent((resolved_text_indent * scale - hang_first), indent_options);
++            .set_text_indent(resolved_text_indent * scale - hang_first, indent_options);
 +
 +        // pyro: `::first-line` styles that change layout (`TextLayout::first_line_layout`): the
 +        // build gave them to the text up to where the first line ended last time (all of it at
@@ -22382,7 +22380,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/layout.rs b/packages/blitz-dom
          // few ulps of slack in that case so that the content doesn't wrap.
          let max_advance = {
 -            let max_content_width = inline_layout.layout.calculate_content_widths().max;
-+            let max_content_width = inline_layout.content_widths((resolved_text_indent * scale - hang_first)).max;
++            let max_content_width = inline_layout.content_widths(resolved_text_indent * scale - hang_first).max;
              let fit_width = width.max(max_content_width);
              let rounding_error = (fit_width + pbw).abs() * 8.0 * f32::EPSILON;
 +            // pyro: and the layout unit (1/64 px) each atomic inline's width was rounded up to
@@ -24239,7 +24237,7 @@ diff --git a/packages/blitz-dom/src/layout/inline/relative.rs b/packages/blitz-d
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/inline/relative.rs
-@@ -0,0 +1,243 @@
+@@ -0,0 +1,225 @@
 +//! pyro: relative positioning of inline boxes that are not atomic (CSS 2.1 § 9.4.3): such a box
 +//! has no layout box of its own, so the offset moves what its fragments hold where they are
 +//! painted (glyph runs, the boxes of its fragments) and the atomic inline boxes in it.
@@ -24431,24 +24429,6 @@ new file mode 100644
 +    }
 +}
 +
-+/// pyro: whether an inline box between `id` and its inline root `root_id` paints a box (a background,
-+/// a border or a shadow): the root's effect pass (blitz-paint `draw_inline_effects`), which paints a
-+/// faded or filtered inline box's area after the rest of the layout, would paint that box over it
-+/// again; such an inline box paints at its own entry instead ([`effect_entry`]).
-+pub(crate) fn painted_ancestor(nodes: &crate::NodeTree, id: NodeId, root_id: NodeId) -> bool {
-+    let root = &nodes[root_id];
-+    let container = root.is_anonymous().then_some(root.parent).flatten();
-+    let mut ancestor = nodes.get(id).and_then(|node| node.parent);
-+    while let Some(node) = ancestor.filter(|&a| a != root_id && Some(a) != container).and_then(|a| nodes.get(a)) {
-+        #[cfg(test)]
-+        crate::util::CHAIN_STEPS.with(|steps| steps.set(steps.get() + 1));
-+        if node.primary_styles().is_some_and(|style| paints_box(&style)) {
-+            return true;
-+        }
-+        ancestor = node.parent;
-+    }
-+    false
-+}
 +
 +/// pyro: whether a box of style `style` paints (a background, a border or a shadow).
 +fn paints_box(style: &style::properties::ComputedValues) -> bool {
@@ -24768,7 +24748,7 @@ new file mode 100644
 +                        })
 +                };
 +                let bottoms: Vec<f32> = (0..lines).map(|index| line_bottom(index)).collect();
-+                drop(line_bottom);
++                let _ = line_bottom;
 +                drop(root_style);
 +                // pyro: the bottom each line would have as the clamp line laid out again with root
 +                // text alone beside the ellipsis (`LineClamp::relaid`), if it would be.
@@ -26420,7 +26400,7 @@ diff --git a/packages/blitz-dom/src/layout/math/mod.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/math/mod.rs
-@@ -0,0 +1,714 @@
+@@ -0,0 +1,715 @@
 +//! pyro: MathML layout (MathML Core § 3): a box class for the MathML elements that have a layout
 +//! algorithm of their own (`NodeFlags::IS_MATH_BOX`), a `MathKind` dispatch, and the OpenType
 +//! MATH constants the algorithms read. An element without one is built and laid out as it was
@@ -26492,13 +26472,14 @@ new file mode 100644
 +pub(crate) mod types;
 +pub(crate) mod underover;
 +
-+pub(crate) use types::{ChildMetrics, ChildPlacement, MathContext, MathKind, MathLayout, TableKind};
++pub(crate) use types::{ChildMetrics, MathContext, MathKind, TableKind};
 +
 +/// The MATH table's `MathConstants` (OpenType § MATH). The discriminant indexes
 +/// `MathFontParameters::constants`: 0 to 51 are the table's records after its four leading 16-bit
 +/// fields, in order (51, the radical degree's raise, is a plain 16-bit percentage that follows
 +/// the last record); 52 to 55 are the four leading fields (the two percentages, the two minimum
 +/// heights).
++#[allow(dead_code)]
 +#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 +pub(crate) enum MathConstant {
 +    MathLeading = 0,
@@ -34238,7 +34219,7 @@ diff --git a/packages/blitz-dom/src/layout/multicol.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/multicol.rs
-@@ -0,0 +1,5865 @@
+@@ -0,0 +1,5863 @@
 +//! pyro: CSS Multi-column Layout (<https://drafts.csswg.org/css-multicol/>).
 +//!
 +//! A multi-column container lays its content out once, in a strip one column wide (its flow
@@ -35928,7 +35909,6 @@ new file mode 100644
 +                        consumed += row_height;
 +                        top += row_height + clone_bottom + clone_top;
 +                        available = next_height;
-+                        row_top = top;
 +                        continue;
 +                    }
 +                }
@@ -35954,7 +35934,6 @@ new file mode 100644
 +                consumed += row_height;
 +                top += row_height + clone_bottom + clone_top;
 +                available = next_height;
-+                row_top = top;
 +            }
 +            let mut index = 0;
 +            let mut previous_top = f32::NAN;
@@ -42271,7 +42250,7 @@ diff --git a/packages/blitz-dom/src/layout/replaced.rs b/packages/blitz-dom/src/
 -        .maybe_resolve(basis_for_max_and_preferred, &resolve_calc_value)
 -        .maybe_max(min_size)
 -        .maybe_sub(box_sizing_adjustment);
-+    let mut min_size = floor_zero(
++    let min_size = floor_zero(
 +        style
 +            .min_size()
 +            .maybe_resolve(parent_size, &resolve_calc_value)
@@ -45815,7 +45794,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +                        && il.layout.inline_boxes().all(|b| b.kind.is_span_edge())
 +                    {
 +                        let cw = il.content_widths(0.0);
-+                        let ceil_lu = |v: f32| ((v / scale * 64.0 - 0.01).ceil() / 64.0);
++                        let ceil_lu = |v: f32| (v / scale * 64.0 - 0.01).ceil() / 64.0;
 +                        let lo_raw = (ceil_lu(cw.min) + pbw).max(pbw);
 +                        let hi_raw = (ceil_lu(cw.max) + pbw).max(pbw);
 +                        let lo = cap(lo_raw).max(floor);
@@ -46756,7 +46735,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +        let first = self.runs.partition_point(|run| run.1 <= a);
 +        let last = self.runs.partition_point(|run| run.0 < b);
 +        let mut pieces: Vec<(u32, u32, CollapsedEdge)> = Vec::new();
-+        let mut push = |pieces: &mut Vec<(u32, u32, CollapsedEdge)>, s: u32, e: u32, edge: CollapsedEdge| {
++        let push = |pieces: &mut Vec<(u32, u32, CollapsedEdge)>, s: u32, e: u32, edge: CollapsedEdge| {
 +            if s >= e || edge == CollapsedEdge::NONE {
 +                return;
 +            }
@@ -50878,7 +50857,7 @@ diff --git a/packages/blitz-dom/src/layout/table.rs b/packages/blitz-dom/src/lay
 +    let mut sizes = vec![0.0f32; n];
 +    // Spreads `amount` over the columns `pick` selects, by `weight`, from `base`; the last one takes
 +    // what rounding leaves (none here: f32 math).
-+    let mut spread = |sizes: &mut Vec<f32>,
++    let spread = |sizes: &mut Vec<f32>,
 +                      pick: &dyn Fn(&DistColumn) -> bool,
 +                      weight: &dyn Fn(&DistColumn) -> f32,
 +                      total_weight: f32,
@@ -56623,7 +56602,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
      sync::{Arc, atomic::AtomicUsize, mpsc::Sender},
  };
  use style::{
-@@ -36,6 +36,154 @@
+@@ -36,6 +36,148 @@
      req
  }
  
@@ -56768,17 +56747,11 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
 +        && (wanted.cors.is_none() || stored.cors == wanted.cors)
 +}
 +
-+/// pyro: whether a CORS fetch of `url` from the document at `document` is checked (and so may
-+/// differ from a fetch without CORS): a cross-origin URL, not `data:` (whose response is the same).
-+pub(crate) fn cors_checked(url: &Url, document: &Url) -> bool {
-+    url.scheme() != "data" && url.origin() != document.origin()
-+}
-+
 +
  /// Carries `@font-face` descriptors from CSS parsing through to font
  /// registration so `parley::Collection::register_fonts` can alias the bytes
  /// under the `font-family` declared in CSS rather than whatever family name
-@@ -52,16 +200,54 @@
+@@ -52,16 +194,54 @@
      /// parses this as a range; we record the lower bound, which equals the
      /// upper bound in the common single-value case.
      pub weight: Option<f32>,
@@ -56835,7 +56808,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
      /// Stylesheet loaded for an `@import` rule, to be attached to the rule on the document thread
      ImportedCss(ServoArc<Locked<ImportRule>>, ServoArc<Stylesheet>),
      Font(Bytes, FontFaceOverrides),
-@@ -140,6 +326,15 @@
+@@ -140,6 +320,15 @@
      pub guard: SharedRwLock,
      pub net_provider: Arc<dyn NetProvider>,
      pub abort_signal: Option<AbortSignal>,
@@ -56851,7 +56824,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
  }
  
  impl NetHandler for ResourceHandler<StylesheetHandler> {
-@@ -148,12 +343,32 @@
+@@ -148,12 +337,32 @@
      }
  
      fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
@@ -56885,7 +56858,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
              None,
              None,
              Origin::Author,
-@@ -166,18 +381,33 @@
+@@ -166,18 +375,33 @@
                  shell_provider: self.shell_provider.clone(),
                  abort_signal: self.data.abort_signal.clone(),
                  import_depth: 0,
@@ -56921,7 +56894,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
  /// Maximum depth of nested `@import` rules. Imports nested deeper than this
  /// are refused, preventing unbounded recursion (e.g. a stylesheet whose
  /// resolved `@import` URL yields another stylesheet importing in turn, with
-@@ -194,6 +424,17 @@
+@@ -194,6 +418,17 @@
      /// Depth of `@import` nesting for the stylesheet this loader is parsing
      /// (0 for a top-level stylesheet)
      pub(crate) import_depth: usize,
@@ -56939,7 +56912,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
  }
  impl ServoStylesheetLoader for StylesheetLoader {
      fn request_stylesheet(
-@@ -224,10 +465,21 @@
+@@ -224,10 +459,21 @@
          };
  
          let url = import.url.url().unwrap().clone();
@@ -56962,7 +56935,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
              ResourceHandler::boxed(
                  self.tx.clone(),
                  self.doc_id,
-@@ -262,12 +514,36 @@
+@@ -262,12 +508,36 @@
  
  impl NetHandler for ResourceHandler<NestedStylesheetHandler> {
      fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
@@ -57000,7 +56973,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
              None,
              None,
              Origin::Author,
-@@ -275,7 +551,7 @@
+@@ -275,7 +545,7 @@
              self.data.lock.clone(),
              Some(&self.data.loader),
              None, // error_reporter
@@ -57009,7 +56982,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
          ));
  
          // Fetch @font-face fonts
-@@ -288,6 +564,13 @@
+@@ -288,6 +558,13 @@
              &self.shell_provider,
              &self.data.lock.read(),
              self.data.loader.abort_signal.as_ref(),
@@ -57023,7 +56996,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
          );
  
          let import_rule = self.data.import_rule.clone();
-@@ -300,6 +583,10 @@
+@@ -300,6 +577,10 @@
      overrides: FontFaceOverrides,
  }
  impl NetHandler for ResourceHandler<FontFaceHandler> {
@@ -57034,7 +57007,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
      fn bytes(mut self: Box<Self>, resolved_url: String, bytes: Bytes) {
          let result = self.data.parse(bytes);
          self.respond(resolved_url, result)
-@@ -387,6 +674,9 @@
+@@ -387,6 +668,9 @@
      shell_provider: &Arc<dyn ShellProvider>,
      read_guard: &SharedRwLockReadGuard,
      abort_signal: Option<&AbortSignal>,
@@ -57044,7 +57017,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
  ) {
      fetch_font_face_rules(
          sheet.contents(read_guard).rules(read_guard).iter(),
-@@ -397,9 +687,91 @@
+@@ -397,9 +681,91 @@
          shell_provider,
          read_guard,
          abort_signal,
@@ -57136,7 +57109,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
  /// Fetch the fonts of the `@font-face` rules among `rules`
  #[allow(clippy::too_many_arguments)]
  pub(crate) fn fetch_font_face_rules<'a>(
-@@ -409,10 +781,50 @@
+@@ -409,10 +775,50 @@
      node_id: Option<NodeId>,
      network_provider: &Arc<dyn NetProvider>,
      shell_provider: &Arc<dyn ShellProvider>,
@@ -57189,7 +57162,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
          .filter_map(|rule| match rule {
              CssRule::FontFace(font_face) => {
                  let descriptor = &font_face.read_with(read_guard).descriptors;
-@@ -421,38 +833,99 @@
+@@ -421,38 +827,99 @@
                  // Capture the @font-face descriptors so parley can register
                  // the font under the CSS-declared family name (and weight /
                  // style) rather than whatever metadata the TTF reports.
@@ -57307,7 +57280,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
      source_list.0.iter().find_map(|source| {
          let url_source = match source {
              Source::Url(url_source) => url_source,
-@@ -468,6 +941,11 @@
+@@ -468,6 +935,11 @@
              return None;
          };
  
@@ -57319,7 +57292,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
          let format = match &url_source.format_hint {
              Some(FontFaceSourceFormat::Keyword(keyword)) => *keyword,
              Some(FontFaceSourceFormat::String(string)) => font_format_from_string(string),
-@@ -492,7 +970,8 @@
+@@ -492,7 +964,8 @@
              return None;
          }
  
@@ -57329,7 +57302,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
      })
  }
  
-@@ -550,6 +1029,19 @@
+@@ -550,6 +1023,19 @@
          .map_or(FontFaceSourceFormatKeyword::None, |(_, format)| *format)
  }
  
@@ -57349,7 +57322,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
  /// Translate stylo's `@font-face` `font-style` descriptor into the fontique
  /// `FontStyle` enum used by parley. Stylo encodes Italic and Oblique-with-
  /// angle distinctly; CSS's bare `normal` is parsed as `Oblique(0deg, 0deg)`
-@@ -560,11 +1052,14 @@
+@@ -560,11 +1046,14 @@
      match style {
          FontStyleRange::Italic => Fq::Italic,
          FontStyleRange::Oblique(min, max) => {
@@ -57366,7 +57339,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
                  Fq::Normal
              } else {
                  Fq::Oblique(angle)
-@@ -585,51 +1080,212 @@
+@@ -585,51 +1074,212 @@
  
  pub struct ImageHandler {
      kind: ImageType,
@@ -57606,7 +57579,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
  
          Err(format!(
              "Could not parse image ({} bytes): image-crate error: {image_err}; svg fallback error: {svg_err}",
-@@ -649,6 +1305,62 @@
+@@ -649,6 +1299,62 @@
          FontStyleRange::Oblique(Angle::from_degrees(min_deg), Angle::from_degrees(max_deg))
      }
  
@@ -57669,7 +57642,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
      /// The source picked from the `src` list of each `@font-face` rule in `css`
      fn preferred_sources(css: &str) -> Vec<Option<(String, FontFaceSourceFormatKeyword)>> {
          let lock = SharedRwLock::new();
-@@ -673,7 +1385,7 @@
+@@ -673,7 +1379,7 @@
                  CssRule::FontFace(font_face) => font_face.read_with(&guard).descriptors.src.clone(),
                  _ => None,
              })
@@ -57678,7 +57651,7 @@ diff --git a/packages/blitz-dom/src/net.rs b/packages/blitz-dom/src/net.rs
              .collect()
      }
  
-@@ -800,3 +1512,11 @@
+@@ -800,3 +1506,11 @@
          );
      }
  }
@@ -63018,7 +62991,7 @@ new file mode 100644
 +    out
 +}
 +
-+/// The source of the `<svg>` subtree at `root` for usvg (see the module docs).
++// The source of the `<svg>` subtree at `root` for usvg (see the module docs).
 +thread_local! {
 +    /// pyro: set while serializing when a `view-box` reference box was the root's CSS box guessed before
 +    /// layout: the source then depends on the root's laid-out size ([`svg_source_for_viewport`]).
@@ -65330,7 +65303,7 @@ new file mode 100644
 +        })?;
 +        let (start_tag, rest) = written.split_at(end);
 +        let mut start_tag = start_tag.trim_end_matches('/').trim_end().to_string();
-+        let mut take_attr = |tag: &mut String, name: &str| -> Option<String> {
++        let take_attr = |tag: &mut String, name: &str| -> Option<String> {
 +            let key = format!(" {name}=\"");
 +            let start = tag.find(&key)?;
 +            let value_start = start + key.len();
@@ -67144,7 +67117,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +        inline::{build_inline_layout_into, prebreak_unwrapped_inline_layout},
      },
 -    node::TextBrush,
-+    node::{NodeFlags, TextBrush, TextLayout, TransformContext},
++    node::{NodeFlags, TextLayout, TransformContext},
 +    BaseDocument,
  };
  

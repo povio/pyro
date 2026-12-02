@@ -434,7 +434,7 @@ impl PageRasters {
         let maximum = BYTE_BUDGET;
         #[cfg(feature = "test-budgets")]
         let maximum = maximum.min(TEST_BUDGET.get());
-        self.used.fetch_update(Ordering::AcqRel, Ordering::Acquire, |used| {
+        self.used.try_update(Ordering::AcqRel, Ordering::Acquire, |used| {
             used.checked_add(bytes).filter(|next| *next <= maximum)
         }).map_err(|_| limit())?;
         Ok(Reservation(self.used.clone(), bytes))

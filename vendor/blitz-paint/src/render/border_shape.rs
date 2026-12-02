@@ -190,7 +190,7 @@ impl BorderShape {
         // Its contours: the one with the largest bounds is the outer side.
         let mut best: Option<(f64, BezPath)> = None;
         let mut current = BezPath::new();
-        let mut take = |path: BezPath, best: &mut Option<(f64, BezPath)>| {
+        let take = |path: BezPath, best: &mut Option<(f64, BezPath)>| {
             use kurbo::Shape as _;
             let area = path.bounding_box().area();
             if path.elements().len() > 1 && best.as_ref().is_none_or(|(a, _)| area > *a) {

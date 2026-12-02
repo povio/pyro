@@ -3149,7 +3149,7 @@ index 1569071..43b407d 100644
                              shaped_clusters,
                              offset: offset
 diff --git a/src/layout/line_break.rs b/src/layout/line_break.rs
-index 3c3798c..22baef6 100644
+index 3c3798c..52890d5 100644
 --- a/src/layout/line_break.rs
 +++ b/src/layout/line_break.rs
 @@ -10,7 +10,8 @@ use alloc::vec::Vec;
@@ -5155,7 +5155,7 @@ index 3c3798c..22baef6 100644
 +                    // css-text `trailing-space-and-text-alignment-rtl-004`).
 +                    let breaks_spaces = |character: &Character| {
 +                        layout.data.styles[character.style_index as usize].white_space_collapse
-+                            == crate::style::WhiteSpaceCollapse::BreakSpaces
++                            == WhiteSpaceCollapse::BreakSpaces
 +                    };
 +                    let resets = characters.iter().all(|character| match character.whitespace {
 +                        Whitespace::Space
@@ -7405,7 +7405,7 @@ index 0000000..f149ec6
 +}
 diff --git a/src/shape/justify.rs b/src/shape/justify.rs
 new file mode 100644
-index 0000000..1433f36
+index 0000000..afe7a72
 --- /dev/null
 +++ b/src/shape/justify.rs
 @@ -0,0 +1,78 @@
@@ -7458,7 +7458,7 @@ index 0000000..1433f36
 +    for index in 0..count {
 +        let character = shaped_text.characters()[index];
 +        let style = &styles[character.style_index as usize];
-+        while atomic.next_if(|&position| position <= character.text_byte_start as u32).is_some() {
++        while atomic.next_if(|&position| position <= character.text_byte_start).is_some() {
 +            after_expansion = false;
 +        }
 +        let Some(ch) = text.get(character.text_byte_start as usize..).and_then(|rest| rest.chars().next()) else {
@@ -7488,7 +7488,7 @@ index 0000000..1433f36
 +    }
 +}
 diff --git a/src/shape/mod.rs b/src/shape/mod.rs
-index 060a32d..fa4d591 100644
+index 060a32d..6c1e672 100644
 --- a/src/shape/mod.rs
 +++ b/src/shape/mod.rs
 @@ -4,6 +4,10 @@
@@ -8153,7 +8153,7 @@ index 060a32d..fa4d591 100644
 +
 +/// pyro: whether `style`'s `white-space` preserves segment breaks (`pre`, `pre-wrap`, `pre-line`,
 +/// `break-spaces`), where a line or paragraph separator breaks the line.
-+fn preserves_breaks<B: Brush>(style: &crate::resolve::ResolvedStyle<B>) -> bool {
++fn preserves_breaks<B: Brush>(style: &ResolvedStyle<B>) -> bool {
 +    style.white_space_collapse != crate::WhiteSpaceCollapse::Collapse
 +}
 diff --git a/src/shape/upright.rs b/src/shape/upright.rs

@@ -307,11 +307,13 @@ impl Store {
     }
 
     /// Adds the hints `url`'s origin asked for to `h` (a header the request has keeps its value).
+    #[cfg(test)]
     pub(crate) fn add_to(&self, url: &Url, ua: bool, h: &mut HeaderMap) {
         self.add_to_unless(url, ua, &[], None, None, h)
     }
 
-    /// [`Store::add_to`] without the hints whose Permissions Policy feature (`ch-device-memory` for
+    /// Adds the hints `url`'s origin asked for to `h` (a header the request has keeps its value),
+    /// without the hints whose Permissions Policy feature (`ch-device-memory` for
     /// `sec-ch-device-memory` and `device-memory`) is in `denied`.
     pub(crate) fn add_to_unless(
         &self,

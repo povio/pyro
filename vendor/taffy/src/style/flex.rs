@@ -72,6 +72,7 @@ pub trait FlexboxItemStyle: CoreStyle {
     fn flex_basis(&self) -> Dimension {
         Style::<Self::CustomIdent>::DEFAULT.flex_basis
     }
+    /// Optional `calc-size()` calculation for `flex-basis`.
     #[inline(always)]
     fn flex_basis_calculation(&self) -> Option<super::CalcSizeFunction> {
         None

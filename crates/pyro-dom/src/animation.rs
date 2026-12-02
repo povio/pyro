@@ -476,7 +476,6 @@ pub fn eased_progress(progress: f64, before: bool, easing: &str) -> f64 {
 /// A computed easing from CSS text; `None`: not one.
 pub(crate) fn easing_function(text: &str) -> Option<style::values::computed::TimingFunction> {
     use style::properties::PropertyDeclaration;
-    use style::values::computed::ToComputedValue as _;
     let url = crate::stylo::url_data();
     let block = style::properties::declaration_block::parse_style_attribute(
         &format!("animation-timing-function: {text}"),

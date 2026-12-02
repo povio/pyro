@@ -522,7 +522,6 @@ fn text_selection(
     (start, end): (crate::editing::Point, crate::editing::Point),
 ) -> Option<((u64, u32), (u64, u32))> {
     use crate::editing::{deep_backward, deep_forward, is_text, len, local};
-    use crate::range::compare_boundary_points_dom as compare;
     if start == end {
         return None;
     }

@@ -85,7 +85,6 @@
 //! element-timing attribute) adds a field to `Candidate` in a commit of its own and
 //! says so in its hand-back; it does not write a second scan.
 
-use std::cell::RefCell;
 use std::rc::Rc;
 
 use pyro_dom::layout::Rect;

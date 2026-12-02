@@ -274,7 +274,7 @@ pub fn static_node_list_rc<'s>(s: &Scope<'s>, page: &Rc<PageDom>, ids: impl Into
 }
 
 /// `document.getElementsByName(name)`: a live `NodeList`.
-pub fn elements_by_name<'s>(s: &Scope<'s>, page: &PageDom, root: NodeId, name: String) -> JsResult<Object<'s>> {
+pub fn elements_by_name<'s>(s: &Scope<'s>, _page: &PageDom, root: NodeId, name: String) -> JsResult<Object<'s>> {
     let page = page_rc(s)?;
     let data = NodeListData {
         source: NodeListSource::Members(NodeHold::new(&page, root)?, CollectionKind::Name(name)),
@@ -2216,7 +2216,7 @@ impl SvgAngleData {
                 }
                 match crate::smil::fold(&AngleSpace, &contributions, AngleVal::Angle(base)) {
                     AngleVal::Angle(angle) => angle,
-                    AngleVal::Keyword(_) => Angle::ZERO,
+                    AngleVal::Keyword => Angle::ZERO,
                 }
             }
         }
@@ -3519,7 +3519,7 @@ impl Space for LengthSpace<'_> {
 #[derive(Clone)]
 enum AngleVal {
     Angle(Angle),
-    Keyword(String),
+    Keyword,
 }
 
 /// An angle: units convert through degrees, the result in the unit of the nearer end.
@@ -3529,7 +3529,7 @@ impl Space for AngleSpace {
     fn parse(&self, text: &str, _kind: Option<&str>) -> Option<AngleVal> {
         match Angle::parse(text) {
             Some(angle) => Some(AngleVal::Angle(angle)),
-            None => Some(AngleVal::Keyword(text.trim().to_owned())).filter(|_| !text.trim().is_empty()),
+            None => (!text.trim().is_empty()).then_some(AngleVal::Keyword),
         }
     }
     fn lerp(&self, a: &AngleVal, b: &AngleVal, t: f64) -> AngleVal {
@@ -3554,13 +3554,13 @@ impl Space for AngleSpace {
     fn scale(&self, a: &AngleVal, k: f64) -> AngleVal {
         match a {
             AngleVal::Angle(x) => AngleVal::Angle(Angle { value: Angle::clamp(f64::from(x.value) * k), unit: x.unit }),
-            AngleVal::Keyword(_) => a.clone(),
+            AngleVal::Keyword => a.clone(),
         }
     }
     fn zero(&self, like: &AngleVal) -> AngleVal {
         match like {
             AngleVal::Angle(x) => AngleVal::Angle(Angle { value: 0.0, unit: x.unit }),
-            AngleVal::Keyword(_) => AngleVal::Angle(Angle::ZERO),
+            AngleVal::Keyword => AngleVal::Angle(Angle::ZERO),
         }
     }
     fn distance(&self, a: &AngleVal, b: &AngleVal) -> Option<f64> {

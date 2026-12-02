@@ -3545,6 +3545,7 @@ where
 #[derive(Copy, Clone, Debug, MallocSizeOf)]
 enum StylistImplicitScopeRoot {
     Normal(ImplicitScopeRoot),
+    #[allow(dead_code)]
     Cached(usize),
 }
 // Should be safe, only mutated through mutable methods in `Stylist`.
