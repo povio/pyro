@@ -199,6 +199,19 @@ impl ElementCx<'_, '_> {
         {
             return;
         }
+        // pyro: CSS UI 4 § 7.1.1: a native text field whose border and background are not set in
+        // the author or user origin keeps its native Field background, ignoring animation or
+        // transition-origin `background-color` (WPT appearance-animation-002,
+        // appearance-transition-003).
+        if self.native_textfield() {
+            let color = if self.dark_color_scheme() {
+                Color::from_rgb8(45, 45, 45)
+            } else {
+                Color::WHITE
+            };
+            scene.fill(Fill::NonZero, self.transform, color, None, &self.frame.border_box_path());
+            return;
+        }
         let style = self.style.clone();
         self.draw_background_layers(scene, &style, &self.element.background_images, None, None, None);
     }

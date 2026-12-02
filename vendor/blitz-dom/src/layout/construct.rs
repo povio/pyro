@@ -476,7 +476,11 @@ fn classify_flow_children(
             let position = style
                 .map(|s| s.clone_position())
                 .unwrap_or(PositionProperty::Static);
-            let float = style.map(|s| s.clone_float()).unwrap_or(Float::None);
+            let float = if child.is_br_or_wbr() {
+                Float::None
+            } else {
+                style.map(|s| s.clone_float()).unwrap_or(Float::None)
+            };
 
             // Ignore nodes whose whitespace is entirely collapsed away
             if child.is_collapsible_whitespace_node() {
@@ -1443,7 +1447,8 @@ fn split_inline_sequence(nodes: &crate::NodeTree, node_id: NodeId) -> Vec<(NodeI
         .collect();
     let out_of_flow = |id: NodeId| {
         nodes[id].primary_styles().is_some_and(|style| {
-            style.clone_position().is_absolutely_positioned() || style.clone_float().is_floating()
+            style.clone_position().is_absolutely_positioned()
+                || (!nodes[id].is_br_or_wbr() && style.clone_float().is_floating())
         })
     };
     let whitespace = |id: NodeId| nodes[id].is_collapsible_whitespace_node();
@@ -2026,6 +2031,7 @@ fn place_complex_child(
         // A float after inline content belongs to that inline formatting context
         // (it sits beside the line it follows rather than below it).
         else if out.anonymous_block_id.is_some()
+            && !doc.nodes[child_id].is_br_or_wbr()
             && doc.nodes[child_id]
                 .primary_styles()
                 .is_some_and(|s| s.clone_float() != Float::None)
