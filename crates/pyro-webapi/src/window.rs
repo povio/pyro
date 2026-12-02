@@ -376,6 +376,7 @@ where
     crate::cache_storage::define_globals(def);
     crate::event_source::define_globals(def);
     crate::websocket::define_globals(def);
+    crate::webtransport::define_globals(def);
     crate::indexeddb::define_globals(def);
     crate::editing_globals::define_globals(def);
     crate::font_loading::define_globals(def);
