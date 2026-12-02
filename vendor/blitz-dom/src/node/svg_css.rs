@@ -1456,10 +1456,13 @@ impl<'a> Writer<'a> {
                 }
             }
             // pyro: `vector-effect: non-scaling-stroke` (SVG 2 § 13.3), which usvg does not read:
-            // the stroke is as wide in the `<svg>`'s coordinates as `stroke-width` says, so in the
-            // element's own it is that over the scale of its transforms (when they scale alike in
-            // every direction).
-            if !is_root && let Some(width) = self.non_scaling_stroke_width(node, tag, style) {
+            // shapes in a group container are wrapped in `<g id="__pyro_nss_...">` so anyrender_svg
+            // strokes their screen-space path directly (handling non-uniform scales and
+            // `preserveAspectRatio="none"`). Outside a group container, fall back to uniform scaling.
+            if !is_root
+                && !in_group_container(node)
+                && let Some(width) = self.non_scaling_stroke_width(node, tag, style)
+            {
                 let _ = write!(declarations, "stroke-width:{};", num(width));
             }
             if let (Some(shadow), false) = (self.shadow_copy, is_root) {
@@ -1583,12 +1586,26 @@ impl<'a> Writer<'a> {
             && styles.as_ref().is_some_and(|style| {
                 style.get_effects().mix_blend_mode == style::computed_values::mix_blend_mode::T::PlusLighter
             });
+        let non_scaling_stroke = is_svg
+            && !is_root
+            && in_group_container(node)
+            && matches!(tag, "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon")
+            && styles.as_ref().is_some_and(|style| {
+                style
+                    .get_svg()
+                    .vector_effect
+                    .contains(style::values::specified::svg::VectorEffect::NON_SCALING_STROKE)
+            });
         if let Some(clip) = &marker_clip {
             let _ = write!(self.out, "<g clip-path=\"url(#{clip})\">");
         }
         if plus_lighter {
             let id = self.new_id("compose");
             let _ = write!(self.out, "<g id=\"__pyro_compose_pluslighter_{}\">", &id["__pyro_compose_".len()..]);
+        }
+        if non_scaling_stroke {
+            let id = self.new_id("nss");
+            let _ = write!(self.out, "<g id=\"{id}\">");
         }
         self.out.push('<');
         self.out.push_str(tag);
@@ -1814,6 +1831,9 @@ impl<'a> Writer<'a> {
             self.out.push_str("</");
             self.out.push_str(tag);
             self.out.push('>');
+        }
+        if non_scaling_stroke {
+            self.out.push_str("</g>");
         }
         if plus_lighter {
             self.out.push_str("</g>");

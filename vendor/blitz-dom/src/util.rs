@@ -689,6 +689,60 @@ fn inject_svg_viewport_size(svg: &str, vw: f32, vh: f32) -> Option<String> {
     Some(out)
 }
 
+/// pyro: wraps SVG shapes with `vector-effect: non-scaling-stroke` (attribute or inline `style`)
+/// in `<g id="__pyro_nss_N">...</g>` for nested/standalone SVGs parsed directly by `usvg` (outside
+/// `svg_css.rs`), so `anyrender_svg` strokes their screen-space path directly.
+#[cfg(feature = "svg")]
+fn wrap_non_scaling_stroke_elements(svg: &str) -> Option<String> {
+    if !svg.contains("non-scaling-stroke") {
+        return None;
+    }
+    let doc = usvg::roxmltree::Document::parse_with_options(
+        svg,
+        usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
+    )
+    .ok()?;
+    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
+    for node in doc.descendants().filter(|n| {
+        n.is_element()
+            && n.tag_name().namespace() == Some("http://www.w3.org/2000/svg")
+            && matches!(
+                n.tag_name().name(),
+                "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
+            )
+    }) {
+        let has_nss = node
+            .attribute("vector-effect")
+            .is_some_and(|v| v.split_ascii_whitespace().any(|t| t == "non-scaling-stroke"))
+            || node.attribute("style").is_some_and(|s| s.contains("non-scaling-stroke"));
+        if has_nss
+            && !node
+                .parent()
+                .and_then(|p| p.attribute("id"))
+                .is_some_and(|id| id.starts_with("__pyro_nss_"))
+        {
+            ranges.push(node.range());
+        }
+    }
+    if ranges.is_empty() {
+        return None;
+    }
+    ranges.sort_by_key(|r| r.start);
+    let mut out = String::with_capacity(svg.len() + ranges.len() * 32);
+    let mut pos = 0usize;
+    for (i, r) in ranges.into_iter().enumerate() {
+        if r.start < pos {
+            continue;
+        }
+        use std::fmt::Write;
+        out.push_str(&svg[pos..r.start]);
+        let _ = write!(out, "<g id=\"__pyro_nss_{i}\">{}</g>", &svg[r.start..r.end]);
+        pos = r.end;
+    }
+    out.push_str(&svg[pos..]);
+    Some(out)
+}
+
 #[cfg(feature = "svg")]
 fn bind_inline_svg_images(source: &[u8], fallback: usvg::Size) -> Option<(String, String, Vec<(Arc<Vec<u8>>, usvg::Size)>)> {
     if !source.windows(18).any(|w| w.eq_ignore_ascii_case(b"data:image/svg+xml")) {
@@ -735,6 +789,9 @@ fn bind_inline_svg_images(source: &[u8], fallback: usvg::Size) -> Option<(String
                 }
                 if let Some(sized_svg) = inject_svg_viewport_size(&current, size.width(), size.height()) {
                     current = std::borrow::Cow::Owned(sized_svg);
+                }
+                if let Some(wrapped) = wrap_non_scaling_stroke_elements(&current) {
+                    current = std::borrow::Cow::Owned(wrapped);
                 }
                 if let std::borrow::Cow::Owned(s) = current {
                     decoded = s.into_bytes();
@@ -801,7 +858,9 @@ fn svg_data_kind(mime: &str, bytes: Arc<Vec<u8>>, options: &usvg::Options, page:
     };
     let text = inline_svgs.as_ref().map_or(after_rasters, |entry| entry.0.as_bytes());
     let checked = crate::svg_refs::break_reference_cycles(text);
-    let tree = usvg::Tree::from_str(std::str::from_utf8(&checked).ok()?, &nested_options).ok()?;
+    let checked_str = std::str::from_utf8(&checked).ok()?;
+    let wrapped = wrap_non_scaling_stroke_elements(checked_str);
+    let tree = usvg::Tree::from_str(wrapped.as_deref().unwrap_or(checked_str), &nested_options).ok()?;
     drop(nested_options);
     if let Some((_, _, handles, _)) = inline { owners.lock().ok()?.extend(handles.into_iter().map(|entry| entry.0)); }
     Some(usvg::ImageKind::SVG(tree))
@@ -966,7 +1025,15 @@ pub fn parse_svg_resources(source: &[u8], resources: Option<&SvgResources>, page
     let media = crate::svg_refs::resolve_scheme_media(defaulted, false);
     let defaulted = media.as_deref().unwrap_or(defaulted);
     let schemed = crate::svg_refs::resolve_light_dark(defaulted, false);
-    let mut svg = crate::node::SvgImageData::from_xml_bytes(schemed.as_deref().unwrap_or(defaulted), &options, page)?;
+    let final_bytes = schemed.as_deref().unwrap_or(defaulted);
+    let wrapped_nss = std::str::from_utf8(final_bytes)
+        .ok()
+        .and_then(wrap_non_scaling_stroke_elements);
+    let mut svg = crate::node::SvgImageData::from_xml_bytes(
+        wrapped_nss.as_deref().map_or(final_bytes, str::as_bytes),
+        &options,
+        page,
+    )?;
     drop(options);
     let tree = Arc::get_mut(&mut svg.tree).unwrap();
     tree.external_images = external_images.into_inner().unwrap();
