@@ -268,6 +268,7 @@ pub(crate) fn preload_type_supported(kind: ResourceKind, type_attr: Option<&str>
                 | "image/gif"
                 | "image/webp"
                 | "image/avif"
+                | "image/jxl"
                 | "image/svg+xml"
                 | "image/bmp"
                 | "image/x-ms-bmp"

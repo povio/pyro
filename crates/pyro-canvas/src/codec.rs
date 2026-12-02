@@ -51,6 +51,15 @@ pub fn decode_oriented(bytes: &[u8], oriented: bool) -> Option<Pixmap> {
         let (rgba, w, h, _charge) = decoder(bytes, &Default::default())?;
         return crate::pixmap_from_premultiplied(rgba, w, h);
     }
+    if pyro_raster::is_jxl(bytes) {
+        let (stored_width, stored_height, _) = pyro_raster::jxl_geometry(bytes).ok()?;
+        if !valid_size(stored_width, stored_height) {
+            return None;
+        }
+        let raster = pyro_raster::PageRasters::default().decode(bytes).ok()?;
+        let (pixels, w, h) = unorient_raster(&raster, stored_width, stored_height, oriented)?;
+        return crate::pixmap_from_straight(pixels, w, h);
+    }
     let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(crate::MAX_SIDE);
@@ -85,40 +94,54 @@ pub fn decode_bitmap(bytes: &[u8], oriented: bool, page: &pyro_raster::PageRaste
         let (rgba, width, height, charge) = SVG_DECODER.get()?(bytes, page)?;
         (crate::pixmap_from_premultiplied(rgba, width, height)?, charge)
     } else {
-        let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
-        let (stored_width, stored_height) = reader.into_dimensions().ok()?;
+        let (stored_width, stored_height) = if pyro_raster::is_jxl(bytes) {
+            let (w, h, _) = pyro_raster::jxl_geometry(bytes).ok()?;
+            (w, h)
+        } else {
+            let reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format().ok()?;
+            reader.into_dimensions().ok()?
+        };
         if !valid_size(stored_width, stored_height) { return None; }
         let raster = page.decode(bytes).ok()?;
         let input = raster.blob.data();
         let charge = page.reserve(input.len()).ok()?;
-        let (pixels, width, height) = if oriented || raster.orientation == 1 {
-            (input.to_vec(), raster.width, raster.height)
-        } else {
-            let width = stored_width as usize;
-            let height = stored_height as usize;
-            let mut pixels = vec![0; input.len()];
-            for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
-                let (col, row) = (index % width, index / width);
-                let (x, y) = match raster.orientation {
-                    2 => (width - 1 - col, row),
-                    3 => (width - 1 - col, height - 1 - row),
-                    4 => (col, height - 1 - row),
-                    5 => (row, col),
-                    6 => (height - 1 - row, col),
-                    7 => (height - 1 - row, width - 1 - col),
-                    8 => (row, width - 1 - col),
-                    _ => return None,
-                };
-                let offset = (y * raster.width as usize + x) * 4;
-                pixel.copy_from_slice(input.get(offset..offset + 4)?);
-            }
-            (pixels, stored_width, stored_height)
-        };
+        let (pixels, width, height) = unorient_raster(&raster, stored_width, stored_height, oriented)?;
         (crate::pixmap_from_straight(pixels, width, height)?, charge)
     };
     let mut bitmap = crate::Bitmap::new(pixmap)?;
     bitmap.page_charge = Some(std::sync::Arc::new(charge));
     Some(bitmap)
+}
+
+fn unorient_raster(
+    raster: &pyro_raster::Raster,
+    stored_width: u32,
+    stored_height: u32,
+    oriented: bool,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let input = raster.blob.data();
+    if oriented || raster.orientation == 1 {
+        return Some((input.to_vec(), raster.width, raster.height));
+    }
+    let width = stored_width as usize;
+    let height = stored_height as usize;
+    let mut pixels = vec![0; input.len()];
+    for (index, pixel) in pixels.chunks_exact_mut(4).enumerate() {
+        let (col, row) = (index % width, index / width);
+        let (x, y) = match raster.orientation {
+            2 => (width - 1 - col, row),
+            3 => (width - 1 - col, height - 1 - row),
+            4 => (col, height - 1 - row),
+            5 => (row, col),
+            6 => (height - 1 - row, col),
+            7 => (height - 1 - row, width - 1 - col),
+            8 => (row, width - 1 - col),
+            _ => return None,
+        };
+        let offset = (y * raster.width as usize + x) * 4;
+        pixel.copy_from_slice(input.get(offset..offset + 4)?);
+    }
+    Some((pixels, stored_width, stored_height))
 }
 
 /// Reads a PNG's 4-byte `cICP` chunk (`[primaries, transfer, matrix, full_range]`) if present

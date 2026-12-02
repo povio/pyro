@@ -1040,7 +1040,10 @@ impl Browser {
             // A PNG/GIF/JPEG/WebP whose header does not parse is corrupt: `error`, as Chromium
             // (and as `fetch_for_load_event` has it for `<object>` and SVG `<image>`). A format
             // without a header parser here (AVIF, ICO, ...) loads with no natural size.
-            if !ok_status || matches!(r.mime.as_str(), "image/png" | "image/gif" | "image/jpeg" | "image/webp") {
+            if !ok_status
+                || matches!(r.mime.as_str(), "image/png" | "image/gif" | "image/jpeg" | "image/webp")
+                || (cfg!(target_os = "macos") && r.mime == "image/jxl")
+            {
                 return None;
             }
             decodable = true;
@@ -1880,7 +1883,8 @@ impl Browser {
                         && (pyro_dom::image::dimensions(body).is_some()
                             || r.mime == "image/svg+xml"
                             || body.trim_ascii_start().starts_with(b"<svg")
-                            || !matches!(r.mime.as_str(), "image/png" | "image/gif" | "image/jpeg" | "image/webp"))
+                            || (!matches!(r.mime.as_str(), "image/png" | "image/gif" | "image/jpeg" | "image/webp")
+                                && !(cfg!(target_os = "macos") && r.mime == "image/jxl")))
                 })
         });
         // pyro: an SVG `<image>`'s request settles its `decode()` calls, as an `<img>`'s does.

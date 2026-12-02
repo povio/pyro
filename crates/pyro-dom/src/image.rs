@@ -5,6 +5,9 @@
 /// (width, height) in image pixels, or `None` when the bytes are not a
 /// supported image or the header is truncated or invalid.
 pub fn dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if let Some(dims) = pyro_raster::jxl_dimensions(bytes) {
+        return Some(dims);
+    }
     let dims =
         png(bytes).or_else(|| gif(bytes)).or_else(|| jpeg(bytes)).or_else(|| webp(bytes)).or_else(|| bmp(bytes))?;
     // An EXIF orientation that turns the image a quarter (5 to 8) shows it with its sides
