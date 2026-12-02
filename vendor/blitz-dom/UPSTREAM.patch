@@ -80810,7 +80810,7 @@ diff --git a/packages/blitz-dom/src/view_transition.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/view_transition.rs
-@@ -0,0 +1,618 @@
+@@ -0,0 +1,667 @@
 +use crate::{BaseDocument, ElementData, NodeData, NodeId};
 +use markup5ever::{QualName, local_name, ns};
 +use style::context::CascadeInputs;
@@ -80950,7 +80950,13 @@ new file mode 100644
 +        let mut css = String::new();
 +        let filter = self.resolved_style_value(target, "backdrop-filter");
 +        if !filter.is_empty() && filter != "none" { css.push_str("backdrop-filter:"); css.push_str(&filter); css.push(';'); }
-+        for (property, initial) in [("mix-blend-mode", "normal"), ("text-orientation", "mixed"), ("color-scheme", "normal")] {
++        for (property, initial) in [
++            ("mix-blend-mode", "normal"),
++            ("writing-mode", "horizontal-tb"),
++            ("direction", "ltr"),
++            ("text-orientation", "mixed"),
++            ("color-scheme", "normal"),
++        ] {
 +            let value = self.resolved_style_value(target, property);
 +            if !value.is_empty() && value != initial { css.push_str(property); css.push(':'); css.push_str(&value); css.push(';'); }
 +        }
@@ -81048,6 +81054,35 @@ new file mode 100644
 +            true
 +        }
 +    }
++    /// Marks live view-transition participants as grouping (`NodeFlags::IN_VIEW_TRANSITION`)
++    /// during live-image recording so elements whose `view-transition-name` was cleared during the
++    /// animation still flatten `transform-style: preserve-3d` (CSS View Transitions 1 § 3.1).
++    pub fn set_transition_participants_grouping(&mut self, ids: &[NodeId], active: bool) -> bool {
++        let mut needs_refresh = false;
++        for &id in ids {
++            let Some(node) = self.nodes.get_mut(id) else { continue };
++            let had = node.flags.contains(crate::node::NodeFlags::IN_VIEW_TRANSITION);
++            if active {
++                node.flags.insert(crate::node::NodeFlags::IN_VIEW_TRANSITION);
++            } else {
++                node.flags.remove(crate::node::NodeFlags::IN_VIEW_TRANSITION);
++            }
++            if had != active
++                && node.primary_styles().is_some_and(|s| {
++                    s.get_box().transform_style == style::computed_values::transform_style::T::Preserve3d
++                        && &**s.get_view_transition_name().value.as_atom() == "none"
++                })
++            {
++                needs_refresh = true;
++            }
++        }
++        if needs_refresh && let Some(root_id) = self.try_root_element().map(|n| n.id) {
++            self.resolve_transition_transforms(root_id);
++            self.build_transition_paint_tree(root_id);
++        }
++        needs_refresh
++    }
++
 +    pub fn clear_transition_tree(&mut self, origin: NodeId) {
 +        let Some(trees) = self.transition_trees.as_mut() else {
 +            return;
@@ -81126,10 +81161,24 @@ new file mode 100644
 +            if both {
 +                css.push_str("animation-name:-ua-view-transition-group-anim-");
 +                cssparser::serialize_identifier(&part.name, &mut css).ok()?;
++                let mut from_css = part.old?.declarations(scale);
++                let old_filter = self
++                    .transition_group_styles
++                    .as_ref()
++                    .and_then(|saved| saved.get(&(origin, part.name.clone())))
++                    .and_then(|s| s.strip_prefix("backdrop-filter:"))
++                    .and_then(|rest| rest.split(';').next());
++                if let Some(filter) = old_filter {
++                    from_css.push_str("backdrop-filter:");
++                    from_css.push_str(filter);
++                    from_css.push(';');
++                } else if css.contains("backdrop-filter:") {
++                    from_css.push_str("backdrop-filter:none;");
++                }
 +                generated.push((
 +                    descriptors.len(),
 +                    style::Atom::from(format!("-ua-view-transition-group-anim-{}", part.name)),
-+                    part.old?.declarations(scale),
++                    from_css,
 +                ));
 +            }
 +            let group = descriptors.len();

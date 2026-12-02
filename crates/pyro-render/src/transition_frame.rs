@@ -284,7 +284,8 @@ fn record_live(doc: &mut BaseDocument, targets: &[Option<NodeId>], phases:&[(f64
     let mut images = FxHashMap::default();
     let mut offsets = phases.iter().zip(transforms);
     let window = (viewport.0 as f64, viewport.1 as f64);
-    blitz_paint::record_transition_boxes(doc,&ids,phases,&inline_rects,recordings,&mut budget.work,|id,scene,ink| {
+    doc.set_transition_participants_grouping(&ids, true);
+    let recorded = blitz_paint::record_transition_boxes(doc,&ids,phases,&inline_rects,recordings,&mut budget.work,|id,scene,ink| {
         let (phase, transform) = offsets.next()?;
         let (size, reserved) = sizes.remove(&id)?;
         let ink = if Some(id) == root { Rect::new(0.,0.,size.0,size.1) } else { super::clamp_transition_ink(ink, *phase, *transform, window) };
@@ -301,6 +302,8 @@ fn record_live(doc: &mut BaseDocument, targets: &[Option<NodeId>], phases:&[(f64
         }
         images.insert(id,Raster { pixels: std::sync::Arc::new(data),size,ink:[ink.x0-phase.0,ink.y0-phase.1,ink.x1-phase.0,ink.y1-phase.1] });
         Some(())
-    })?;
+    });
+    doc.set_transition_participants_grouping(&ids, false);
+    recorded?;
     Some(images)
 }
