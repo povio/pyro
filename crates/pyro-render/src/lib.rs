@@ -3293,7 +3293,7 @@ impl Renderer {
                                 if let Some(parts) = v.components() {
                                     let context = Context {
                                         style: &style,
-                                        for_property: PropertyId::Custom(atom),
+                                        for_property: PropertyId::Custom(atom.clone()),
                                         current_longhand: None,
                                     };
                                     let comps = parts
@@ -3315,6 +3315,40 @@ impl Renderer {
                                                 | C::Resolution(_) => "numeric",
                                             };
                                             let serialized = match component {
+                                                C::Image(img)
+                                                    if parts.len() == 1
+                                                        && !matches!(
+                                                            img,
+                                                            style::values::generics::image::GenericImage::Url(_)
+                                                        ) =>
+                                                {
+                                                    // pyro: preserve specified color keywords in gradient
+                                                    // images (e.g. `linear-gradient(red, red)` for WPT
+                                                    // `registered-property-value-007.https.html`) when the
+                                                    // winning custom property declaration is unparsed CSS.
+                                                    let guard = mirror.doc.guard().read();
+                                                    let raw = style.rules.as_ref().and_then(|rules| {
+                                                        for rule in rules.self_and_ancestors() {
+                                                            let Some(source) = rule.style_source() else { continue };
+                                                            for decl in source.read(&guard).declarations() {
+                                                                if let style::properties::PropertyDeclaration::Custom(c) = decl {
+                                                                    if c.name == atom {
+                                                                        return match &c.value {
+                                                                            style::properties::CustomDeclarationValue::Unparsed(u)
+                                                                                if !u.css.contains("var(") =>
+                                                                            {
+                                                                                Some(u.css.trim().to_string())
+                                                                            }
+                                                                            _ => None,
+                                                                        };
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        None
+                                                    });
+                                                    raw.unwrap_or_else(|| component.to_css_string())
+                                                }
                                                 C::Image(_) => component.to_css_string(),
                                                 _ => component.clone().to_resolved_value(&context).to_css_string(),
                                             };

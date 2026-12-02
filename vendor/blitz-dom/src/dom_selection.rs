@@ -489,7 +489,12 @@ fn borrowed_space_end(
         return None;
     }
     let this = &layout.text_nodes[index].1;
-    let (next_id, next) = layout.text_nodes.get(index + 1)?;
+    // pyro: skip intermediate collapsed empty text nodes (e.g. a newline before `<script>`
+    // after DOM reordering in WPT `custom-highlight-painting-staticrange-004`) that produced
+    // zero bytes in `layout.text` so we find the next node that actually borrowed the space.
+    let (next_id, next) = layout.text_nodes[index + 1..]
+        .iter()
+        .find(|(_, range)| !range.is_empty())?;
     if next.start != this.end {
         return None;
     }
