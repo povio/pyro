@@ -1856,6 +1856,23 @@ pub(crate) fn create(
         bindings.set_prerendering(true);
     }
     bindings.set_opaque_origin(frame.sandbox.opaque);
+    // HTML § 7.4.2.2: preserve sticky user activation (but not transient activation)
+    // when navigating a browsing context to a same-origin document.
+    if let Some(prev) = frame.page_dom.as_ref().filter(|p| p.has_dom_sticky_activation()) {
+        let prev_url = prev
+            .dom
+            .borrow()
+            .document_url_parsed(prev.document())
+            .ok()
+            .flatten()
+            .map(|u| u.to_string())
+            .unwrap_or_default();
+        let prev_origin = frame_origin(host, page, &prev_url, prev.has_opaque_origin());
+        let new_origin = frame_origin(host, page, url, frame.sandbox.opaque);
+        if prev_origin.is_some() && prev_origin == new_origin {
+            bindings.inherit_sticky_activation();
+        }
+    }
     // CSP `'self'` in a sandboxed document: its precursor origin, the one it would have without
     // the sandbox (Chrome): its URL's for a fetched document, else (about:blank, about:srcdoc)
     // its parent's own `'self'`.

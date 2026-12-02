@@ -2325,6 +2325,12 @@ impl PageDom {
         self.sticky_activation.get()
     }
 
+    /// HTML § 7.4.2.2: preserve sticky user activation across a same-origin navigation
+    /// while leaving transient activation unset.
+    pub fn inherit_sticky_activation(&self) {
+        self.sticky_activation.set(true);
+    }
+
     /// HTML "completely finish loading": `load` and `pageshow` are done.
     pub fn set_completely_loaded(&self) {
         self.completely_loaded.set(true);

@@ -7650,7 +7650,7 @@ impl Layout {
             // resolved value: the property does not apply; WPT cssom `getComputedStyle-resolved-min-max-clamping`).
             if self.style.computed_display(dom, el).as_deref() == Some("inline") {
                 let atomic = dom.element(el).ok().is_some_and(|e| {
-                    !e.is_html() || !matches!(&*e.name.local, "span" | "a" | "b" | "i" | "em" | "strong" | "code" | "small" | "label" | "font" | "u" | "s" | "sub" | "sup" | "abbr" | "cite" | "q" | "mark" | "bdi" | "bdo" | "kbd" | "samp" | "var" | "time" | "data" | "dfn" | "ins" | "del" | "wbr" | "slot")
+                    !e.is_html() || !matches!(&*e.name.local, "span" | "a" | "b" | "i" | "em" | "strong" | "code" | "small" | "label" | "font" | "u" | "s" | "sub" | "sup" | "abbr" | "cite" | "q" | "mark" | "bdi" | "bdo" | "kbd" | "samp" | "var" | "time" | "data" | "dfn" | "ins" | "del" | "wbr" | "slot" | "source" | "picture")
                 });
                 if !atomic {
                     if let Some(declared) = declared.clone() {

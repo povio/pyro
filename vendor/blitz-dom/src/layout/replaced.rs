@@ -236,6 +236,10 @@ pub struct ReplacedContext {
     /// width to its container's intrinsic sizes, or the default object width when its width is a
     /// percentage (Chromium and WebKit; WPT css-sizing `svg-intrinsic-size-006`).
     pub svg_root: bool,
+    /// pyro: a `<video>` with no loaded media/poster: with an explicit `aspect-ratio` (such as
+    /// the presentational hint from `width`/`height` attributes) and no natural size, it
+    /// stretches to a definite available width (CSSWG #7524).
+    pub video_no_media: bool,
 }
 
 /// Whether a height/width value is violating it's min- and max- constraints
@@ -474,6 +478,15 @@ pub fn compute_replaced_layout(
                     } else {
                         0.0
                     };
+                    Size { width, height: width / ratio }
+                }
+                _ => inherent_size,
+            }
+        }
+        Some(ratio) if context.video_no_media && style_aspect_ratio.is_some() && intrinsic.width.is_none() && intrinsic.height.is_none() && intrinsic_ratio.is_none() => {
+            match available_space.width {
+                AvailableSpace::Definite(width) => {
+                    let width = (width - pb_sum.width).max(0.0);
                     Size { width, height: width / ratio }
                 }
                 _ => inherent_size,
