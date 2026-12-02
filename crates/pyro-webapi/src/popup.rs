@@ -143,6 +143,9 @@ pub struct PopupState {
     /// the new document's (HTML "determining navigation params policy container"; the embedder, which
     /// starts the load, knows nothing of it).
     navigator_csp: RefCell<Option<(String, String, std::sync::Arc<crate::csp::InheritedCsp>)>>,
+    /// The origin and document base URL of the document that asked this popup to navigate to an
+    /// `about:blank` URL (`popup.location`, `window.open`), taken by that navigation's commit.
+    navigator_about_base: RefCell<Option<(String, String, String)>>,
 }
 
 impl std::fmt::Debug for PopupState {
@@ -178,6 +181,16 @@ impl PopupState {
         *self.navigator_csp.borrow_mut() = local.then(|| {
             (url.to_owned(), navigator.navigation_initiator_origin(), std::sync::Arc::new(crate::csp::InheritedCsp::of(navigator)))
         });
+        let blank = url.get(..11).is_some_and(|prefix| prefix.eq_ignore_ascii_case("about:blank"));
+        *self.navigator_about_base.borrow_mut() = blank.then(|| {
+            let base = navigator
+                .dom
+                .borrow()
+                .document_base_url(navigator.document())
+                .map(str::to_owned)
+                .unwrap_or_else(|_| "about:blank".to_owned());
+            (url.to_owned(), navigator.navigation_initiator_origin(), base)
+        });
     }
 
     /// The popup's live document, if the page exists (and the opener may still reach it).
@@ -209,6 +222,7 @@ impl PopupTicket {
             opener_child: Cell::new(None),
             document_pip: Cell::new(false),
             navigator_csp: RefCell::new(None),
+            navigator_about_base: RefCell::new(None),
         });
         (Rc::new(Self(state.clone())), state)
     }
@@ -295,6 +309,14 @@ impl PopupTicket {
     /// Drops the navigator's note: its navigation committed nothing (`take_navigator_csp`).
     pub fn clear_navigator_csp(&self) {
         self.0.navigator_csp.borrow_mut().take();
+        self.0.navigator_about_base.borrow_mut().take();
+    }
+
+    /// The origin and document base URL of the document that asked the popup to navigate to `url`
+    /// (`about:blank`), spent on commit.
+    pub fn take_navigator_about_base(&self, url: &str) -> Option<(String, String)> {
+        let (noted, origin, base) = self.0.navigator_about_base.borrow_mut().take()?;
+        (noted == url).then_some((origin, base))
     }
 }
 
@@ -385,7 +407,8 @@ impl PopupData {
             // `PopupCommand::OpenNamed`, `PopupAction::Navigate`, `NavigateOpts` and the loader to
             // `Request` (four crates). A placeholder referrer URL would leak into COOP reports.
             // A Picture-in-Picture window closes rather than show another document.
-            self.popup.note_navigator(&self.page, &resolved);
+            let nav_doc = incumbent.as_deref().unwrap_or(&self.page);
+            self.popup.note_navigator(nav_doc, &resolved);
             let command = document_pip_command(
                 &self.popup,
                 PopupCommand::OpenNamed {

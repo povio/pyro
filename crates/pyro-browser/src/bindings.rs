@@ -1567,6 +1567,11 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
         // A local-scheme target takes the policy container of the document that navigates it (`page`'s,
         // not the target frame's or its parent's): HTML "determining navigation params policy container".
         let initiator_csp = b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().and_then(|dom| crate::initiator_csp(&request.url, dom)));
+        let initiator_base_url = b.doc(page).and_then(|p| {
+            p.main_frame.page_dom.as_ref().and_then(|dom| {
+                dom.dom.borrow().document_base_url(dom.document()).ok().map(str::to_owned)
+            })
+        });
         let navigated = b.navigate_frame_with_handling(
             target,
             NavigateOpts {
@@ -1589,6 +1594,7 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                 initiator_origin: Some(b.doc(page).map_or_else(|| "null".into(), |p| p.main_frame.origin.clone())),
                 initiator_document: b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().map(|dom| dom.id())),
                 initiator_csp,
+                initiator_base_url,
             },
             if request.replace { crate::HistoryHandling::Replace } else { crate::HistoryHandling::Push },
         )

@@ -58,6 +58,8 @@ struct DocFacts {
     /// traversal back to a local-scheme document reloads its stored policies, not the iframe's
     /// current `csp` attribute).
     local_required_csp: Option<String>,
+    /// Snapshotted base URL for `about:srcdoc` / `about:blank` entries restored on history traversal.
+    about_base_url: Option<String>,
 }
 impl PartialEq for DocFacts {
     fn eq(&self, _: &Self) -> bool {
@@ -743,7 +745,8 @@ impl PageNav {
             let doc = st.doc_seq;
             for e in st.entries.iter_mut().filter(|e| e.doc == doc) {
                 let local_required_csp = e.facts.local_required_csp.take();
-                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp };
+                let about_base_url = e.facts.about_base_url.take();
+                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp, about_base_url };
             }
         }
         // The entry this navigation leaves (HTML `navigation.activation.from`): a traversal's is
@@ -994,7 +997,8 @@ impl PageNav {
                 let doc = old_st.doc_seq;
                 for e in entries.iter_mut().filter(|e| e.doc == doc) {
                     let local_required_csp = e.facts.local_required_csp.take();
-                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp };
+                    let about_base_url = e.facts.about_base_url.take();
+                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp, about_base_url };
                 }
             }
             let left = entries.get(index).cloned().filter(|_| !initial);
@@ -1110,6 +1114,14 @@ impl PageNav {
         let idx = st.index;
         if let Some(entry) = st.entries.get_mut(idx) {
             entry.facts.local_required_csp = policy;
+        }
+    }
+
+    pub(crate) fn set_current_about_base_url(&self, base_url: Option<String>) {
+        let mut st = self.state.borrow_mut();
+        let idx = st.index;
+        if let Some(entry) = st.entries.get_mut(idx) {
+            entry.facts.about_base_url = base_url;
         }
     }
 
@@ -1523,6 +1535,7 @@ impl PageNav {
                 // The policy container of the document that started it, as it began (a local-scheme
                 // target takes it).
                 initiator_csp: source.csp,
+                initiator_base_url: source.base_url,
             };
             let nav = b.doc(page).map(|p| p.nav.clone());
             if let Some(nav) = &nav {
@@ -2595,6 +2608,7 @@ fn apply_traversal(
             initiator_origin: None,
             initiator_document: None,
             initiator_csp: None,
+            initiator_base_url: entry.facts.about_base_url.clone(),
         };
         if let Some(policy) = entry.facts.local_required_csp.clone() {
             b.set_traverse_local_required_csp(page, policy);
@@ -2824,6 +2838,8 @@ pub(crate) struct NavSource {
     /// The source document's referrer policy: the request's (`None`: the navigated document's, for a
     /// navigation it starts itself).
     policy: Option<pyro_net::ReferrerPolicy>,
+    /// The source document's active base URL (`document.baseURI`), for `about:blank` navigations.
+    base_url: Option<String>,
 }
 
 impl NavSource {
@@ -2841,6 +2857,9 @@ impl NavSource {
             csp: page.as_ref().and_then(|page| crate::initiator_csp(target, page)),
             initiator: Some(page.as_ref().map_or_else(|| "null".into(), |page| page.navigation_initiator_origin())),
             policy: page.as_ref().map(|page| page.referrer_policy()),
+            base_url: page.as_ref().and_then(|page| {
+                page.dom.borrow().document_base_url(page.document()).ok().map(str::to_owned)
+            }),
         }
     }
 }
@@ -3947,6 +3966,9 @@ pub(crate) fn navigation_module<'s>(s: &Scope<'s>, nav: &Rc<PageNav>) -> JsResul
             referrer: None,
             document: incumbent.as_ref().map(|page| page.id()),
             csp: incumbent.as_ref().and_then(|page| crate::initiator_csp(target.as_str(), page)),
+            base_url: incumbent.as_ref().and_then(|page| {
+                page.dom.borrow().document_base_url(page.document()).ok().map(str::to_owned)
+            }),
             initiator: incumbent.map(|page| page.navigation_initiator_origin()),
             // (And its policy with it.)
             policy: None,
