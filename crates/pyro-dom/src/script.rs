@@ -572,6 +572,10 @@ impl Dom {
                 let reason =
                     if local == "loading" { ResourceReason::AttrChanged } else { ResourceReason::SourceChanged };
                 self.push_resource(idx, ResourceKind::Img, reason);
+            } else if local == "href"
+                && self.n(idx).element().is_some_and(|e| e.name.ns == ns!(svg) && &*e.name.local == "image")
+            {
+                self.push_resource(idx, ResourceKind::SvgImage, ResourceReason::AttrChanged);
             }
             return;
         }

@@ -1491,11 +1491,10 @@ impl Browser {
         let loaded = state.main_frame.loaded;
         let href = {
             let dom = bindings.dom.borrow();
-            // pyro: a pending `decode()` fetches a disconnected one too, as Chrome does.
-            let connected = dom.is_connected(node).unwrap_or(false)
-                || dom.root_node(node, true).ok().is_some_and(|r| dom.is_connected(r).unwrap_or(false))
-                || bindings.has_pending_decode(node);
-            connected
+            // SVG `<image>` in the active document fetches even when detached (as Chrome does,
+            // e.g. `document.createElementNS(svg, 'image')` with `xlink:href` before `drawImage`).
+            let active = dom.node_document(node).ok() == Some(bindings.document());
+            active
                 .then(|| {
                     dom.get_attribute(node, "href")
                         .ok()

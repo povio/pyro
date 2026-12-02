@@ -884,9 +884,10 @@
       }
       const flip = o.imageOrientation === 'flipY';
       const smooth = o.resizeQuality !== 'pixelated';
+      const colorSpaceConversion = o.colorSpaceConversion !== 'none';
       let made;
       try {
-        made = natives.makeBitmap(image, crop, rw, rh, flip, smooth);
+        made = natives.makeBitmap(image, crop, rw, rh, flip, smooth, colorSpaceConversion);
       } catch (e) {
         if (!natives.isBlob(image)) throw e;
         return new PromiseC((resolve, reject) => queueTask(() => reject(e)));
@@ -919,7 +920,11 @@
     if (typeof CSSImageValueC === 'function' && image instanceof CSSImageValueC) return [4, String(image)];
     if (imageData) {
       const d = images.get(image);
-      if (d) return [2, unorm8Of(d.data), d.width, d.height, d.colorSpace];
+      if (d) {
+        return isFloat16(d.data)
+          ? [2, unorm8Of(d.data), d.width, d.height, d.colorSpace, new Float32Array(d.data)]
+          : [2, d.data, d.width, d.height, d.colorSpace];
+      }
       if (natives.isBlob(image)) return [3, image];
     }
     return null;
@@ -952,12 +957,12 @@
   class OffscreenCanvas {
     constructor(width, height) {
       if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'OffscreenCanvas': 2 arguments required, but only ${arguments.length} present.`);
-      offscreens.set(this, { width: offscreenSize(width, 'width'), height: offscreenSize(height, 'height'), context: null, renderer: null, webgl: null, webglKind: null, detached: false, placeholder: null, lang: natives.inheritedLang(), rtl: false });
+      offscreens.set(this, { width: offscreenSize(width, 'width'), height: offscreenSize(height, 'height'), context: null, renderer: null, webgl: null, webglKind: null, webglPlaceholder: null, detached: false, placeholder: null, lang: natives.inheritedLang(), rtl: false });
     }
     get width() { return oc(this).width; }
-    set width(v) { const o = live(this); o.width = offscreenSize(v, 'width'); if (o.context) natives.resizeContext(o.context, o.width, o.height); }
+    set width(v) { const o = live(this); o.width = offscreenSize(v, 'width'); if (o.context) natives.resizeContext(o.context, o.width, o.height); if (o.webglPlaceholder) natives.resizeContext(o.webglPlaceholder, o.width, o.height); }
     get height() { return oc(this).height; }
-    set height(v) { const o = live(this); o.height = offscreenSize(v, 'height'); if (o.context) natives.resizeContext(o.context, o.width, o.height); }
+    set height(v) { const o = live(this); o.height = offscreenSize(v, 'height'); if (o.context) natives.resizeContext(o.context, o.width, o.height); if (o.webglPlaceholder) natives.resizeContext(o.webglPlaceholder, o.width, o.height); }
     getContext(type, options) {
       const o = oc(this);
       if (arguments.length < 1) throw new TypeErrorC(`Failed to execute 'getContext' on 'OffscreenCanvas': 1 argument required, but only 0 present.`);
@@ -977,6 +982,9 @@
         if (o.webgl) return o.webglKind === type ? o.webgl : null;
         o.webgl = natives.offscreenWebGLContext(this, type === 'webgl2', options);
         o.webglKind = type;
+        if (o.placeholder && !o.webglPlaceholder) {
+          o.webglPlaceholder = natives.offscreenContext(this, o.width, o.height, o.placeholder, 'srgb', o.lang, o.rtl);
+        }
         return o.webgl;
       }
       if (type !== '2d' || o.renderer || o.webgl) return null;
@@ -1599,7 +1607,9 @@
     // `format` 'rgba-float16' turns 8-bit data into floats; the pixel format
     // otherwise follows the data's type (a cloned float ImageData).
     imageDataOf(data, width, height, space, format) {
-      if (format === 'rgba-float16' && !isFloat16(data)) data = float16Of(data);
+      if (format === 'rgba-float16' && !isFloat16(data)) {
+        data = data instanceof Float32Array ? new Float16ArrayC(data) : float16Of(data);
+      }
       const o = Object.create(ImageData.prototype);
       images.set(o, { width, height, data, colorSpace: space, pixelFormat: isFloat16(data) ? 'rgba-float16' : 'rgba-unorm8' });
       return o;

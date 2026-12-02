@@ -478,6 +478,8 @@ pub struct PageDom {
     /// weakly, and converted rows) for one that is not.
     #[allow(clippy::type_complexity)]
     pub(crate) canvas_surfaces: RefCell<Vec<(NodeId, std::rc::Weak<RefCell<pyro_canvas::Surface>>, pyro_dom::canvas_color::Space, RefCell<Option<(std::sync::Weak<Vec<u8>>, std::sync::Arc<Vec<u8>>)>>)>>,
+    /// Origin-clean flags of registered `<canvas>` 2D contexts (for HTML-in-Canvas privacy).
+    pub(crate) canvas_clean_flags: RefCell<FxHashMap<NodeId, Rc<Cell<bool>>>>,
     /// `<canvas>` elements whose WebGL/WebGL2 default framebuffer has been drawn to (for Paint Timing FCP).
     pub(crate) webgl_drawn_canvases: RefCell<FxHashSet<NodeId>>,
     /// Canvas elements whose control went to an `OffscreenCanvas`
@@ -1458,6 +1460,7 @@ impl PageDom {
             image_bytes_kept: Cell::new((0, 0)),
             image_bytes_refused: Cell::new(0),
             canvas_surfaces: RefCell::new(Vec::new()),
+            canvas_clean_flags: RefCell::new(FxHashMap::default()),
             webgl_drawn_canvases: RefCell::new(FxHashSet::default()),
             canvas_placeholders: RefCell::new(Vec::new()),
             canvas_commits: RefCell::new(Vec::new()),
@@ -4467,6 +4470,22 @@ impl PageDom {
             return cicp_raw;
         }
         self.image_pixmap(node, oriented).map(|(b, clean)| (b, clean, None))
+    }
+    /// Decodes `node`'s image bytes without applying ICC/cICP color-space conversion
+    /// (`createImageBitmap` with `colorSpaceConversion: "none"`).
+    pub(crate) fn image_pixmap_raw(
+        &self,
+        node: NodeId,
+        oriented: bool,
+    ) -> Option<(pyro_canvas::Bitmap, bool)> {
+        let raw = {
+            let images = self.image_bytes.borrow();
+            let entry = images.get(&node)?;
+            let budget = self.raster_budget()?;
+            pyro_canvas::codec::decode_raw_png_bitmap(entry.bytes.bytes(), &budget)
+                .map(|bitmap| (bitmap, entry.clean))
+        };
+        raw.or_else(|| self.image_pixmap(node, oriented))
     }
     /// Records the committed document response's `Last-Modified` time (Unix milliseconds;
     /// `None`: no valid header).
