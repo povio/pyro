@@ -72,6 +72,51 @@ pub(super) fn content_length_parse_all(headers: &HeaderMap) -> Option<u64> {
     content_length_parse_all_values(headers.get_all(CONTENT_LENGTH).into_iter())
 }
 
+/// Browser-compatible HTTP/1.1 response Content-Length parsing (WPT `fetch/content-length/parsing`).
+/// - Multiple comma-separated or repeated values must be byte-identical after trimming OWS; any
+///   disagreement (including `"030"` vs `"30"`, `"30,"`, `"aaaah"` vs `"nah"`) is `Err(())`.
+/// - When all values agree, valid ASCII digits yield `Ok(Some(len))`; non-numeric values (e.g.
+///   `"aaaah"`, `"42s"`, `"-1"`, `""`) are ignored (`Ok(None)`, close-delimited).
+#[cfg(all(feature = "http1", feature = "client"))]
+pub(super) fn content_length_parse_h1_response(headers: &HeaderMap) -> Result<Option<u64>, ()> {
+    let mut first: Option<&[u8]> = None;
+    for h in headers.get_all(CONTENT_LENGTH) {
+        for raw in h.as_bytes().split(|&b| b == b',') {
+            let trimmed = trim_ows(raw);
+            if let Some(prev) = first {
+                if prev != trimmed {
+                    return Err(());
+                }
+            } else {
+                first = Some(trimmed);
+            }
+        }
+    }
+    match first {
+        None => Ok(None),
+        Some(tok) => Ok(from_digits(tok)),
+    }
+}
+
+#[cfg(all(feature = "http1", feature = "client"))]
+fn trim_ows(mut bytes: &[u8]) -> &[u8] {
+    while let Some((&b, rest)) = bytes.split_first() {
+        if b == b' ' || b == b'\t' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&b, rest)) = bytes.split_last() {
+        if b == b' ' || b == b'\t' {
+            bytes = rest;
+        } else {
+            break;
+        }
+    }
+    bytes
+}
+
 #[cfg(any(feature = "client", all(feature = "server", feature = "http2")))]
 pub(super) fn content_length_parse_all_values(values: ValueIter<'_, HeaderValue>) -> Option<u64> {
     // If multiple Content-Length headers were sent, everything can still
