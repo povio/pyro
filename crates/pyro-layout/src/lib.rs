@@ -524,6 +524,7 @@ impl BlitzGeometry {
             sticky_offsets: None,
             scroll_targets: None,
             popover_anchors: dom.popover_anchor_keys(),
+            canvas_drawn_transforms: Vec::new(),
             animations: None,
             frame_animations: Vec::new(),
             transition_frames: Vec::new(),
@@ -1298,12 +1299,27 @@ impl GeometrySource for BlitzGeometry {
                 height: *height,
                 rgba: rgba.clone(),
                 tainting: false,
+                premultiplied: false,
             })
             .collect();
         RENDERER.with(|r| {
             if let Ok(mut r) = r.try_borrow_mut() {
                 if let Some(r) = r.as_mut() {
                     r.set_page_canvases(self.page, &imgs);
+                }
+            }
+        });
+    }
+
+    fn set_selection_and_highlights(
+        &self,
+        selection: Option<((u64, u32), (u64, u32))>,
+        highlights: &[(Option<String>, Vec<((u64, u32), (u64, u32))>)],
+    ) {
+        RENDERER.with(|r| {
+            if let Ok(mut r) = r.try_borrow_mut() {
+                if let Some(r) = r.as_mut() {
+                    r.set_page_selection_and_highlights(self.page, selection, highlights);
                 }
             }
         });

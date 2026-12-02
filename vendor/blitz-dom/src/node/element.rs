@@ -1250,6 +1250,8 @@ pub struct RasterImageData {
     pub animation: Option<Arc<pyro_raster::AnimatedRaster>>,
     /// pyro: pixel density `(dx, dy)` from EXIF resolution and/or `Content-DPR` (default `(1.0, 1.0)`).
     pub density: (f32, f32),
+    /// pyro: whether `data` is already premultiplied RGBA8 (used for sRGB `<canvas>` bitmaps).
+    pub premultiplied: bool,
 }
 impl RasterImageData {
     pub fn new(width: u32, height: u32, data: Arc<Vec<u8>>) -> Self {
@@ -1261,6 +1263,7 @@ impl RasterImageData {
             tainting: false,
             animation: None,
             density: (1.0, 1.0),
+            premultiplied: false,
         }
     }
 

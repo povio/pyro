@@ -825,18 +825,20 @@ impl EngineHost {
             canvases: s
                 .canvases
                 .into_iter()
-                .map(|(node, width, height, rgba)| pyro_render::CanvasImage {
+                .map(|(node, width, height, rgba, premultiplied)| pyro_render::CanvasImage {
                     key: pyro_dom::snapshot::render_key(node),
                     width,
                     height,
                     rgba,
                     tainting: s.tainting_canvases.contains(&node),
+                    premultiplied,
                 })
                 .collect(),
             element_scroll: Some(s.element_scroll),
             sticky_offsets: Some(s.sticky_offsets),
             scroll_targets: Some(s.scroll_targets),
             popover_anchors: s.popover_anchors,
+            canvas_drawn_transforms: s.canvas_drawn_transforms,
             // CSS animations, transitions and Web Animations as they are now.
             animations: Some(Arc::new(pyro_layout::animation_frame(&dom.animation_frame()))),
             // pyro: what `content-visibility: auto` skips as the page's layout engine determined it.

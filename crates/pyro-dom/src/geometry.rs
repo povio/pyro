@@ -889,6 +889,13 @@ pub trait GeometrySource {
     /// HTML-in-Canvas: syncs current `<canvas>` bitmaps into the renderer's live mirror before
     /// `element_image` paints a subtree containing a nested `<canvas>`.
     fn set_canvases(&self, _canvases: &[(u64, u32, u32, std::sync::Arc<Vec<u8>>)]) {}
+    /// HTML-in-Canvas: syncs document selection and custom highlights into the renderer's live
+    /// mirror before `element_image` paints a subtree.
+    fn set_selection_and_highlights(
+        &self,
+        _selection: Option<((u64, u32), (u64, u32))>,
+        _highlights: &[(Option<String>, Vec<((u64, u32), (u64, u32))>)],
+    ) {}
     fn overflowing_text_hits(&self, _key: u64, _border: [f64; 4]) -> Vec<[f64; 4]> { Vec::new() }
     fn anchor_scroll_shift(&self, _key: u64, _scroll: &dyn Fn(Option<u64>) -> (f64, f64), _sticky: &dyn Fn(u64) -> (f64, f64)) -> (f64, f64) { (0.0, 0.0) }
     /// The engine's resolved value of one element's `property` as of the last sync (`None`: the engine

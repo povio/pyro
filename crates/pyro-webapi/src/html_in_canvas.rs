@@ -439,6 +439,7 @@ pub(crate) fn element_image_with_backdrop(
             hooks.refresh_frame_documents(&owners);
         }
     }
+    let (selection, highlights) = page.selection_and_highlights();
     let layout = page.layout();
     let dom = page.dom.borrow();
     check_painted(page, &layout, &dom, canvas, element)?;
@@ -465,7 +466,15 @@ pub(crate) fn element_image_with_backdrop(
                 .collect();
             source.set_canvases(&canvases);
         }
-        source.element_image_with_backdrop(key, 1.0, backdrop)
+        let has_sel_or_hl = selection.is_some() || !highlights.is_empty();
+        if has_sel_or_hl {
+            source.set_selection_and_highlights(selection, &highlights);
+        }
+        let res = source.element_image_with_backdrop(key, 1.0, backdrop);
+        if has_sel_or_hl {
+            source.set_selection_and_highlights(None, &[]);
+        }
+        res
     });
     let blend_mode = layout
         .style()
@@ -865,6 +874,26 @@ pub(crate) fn clear_geometry(page: &Rc<PageDom>, canvas: NodeId, element: NodeId
     state.clips.retain(|(c, e, _)| !(*c == canvas && *e == element));
     state.hittable.retain(|&(c, e)| !(c == canvas && e == element));
     Ok(())
+}
+
+/// `drawElementImage` transforms for CSS anchor positioning: `(element_key, canvas_key, [a, b, c, d, e, f])`.
+pub(crate) fn drawn_transform_keys(page: &PageDom) -> Vec<(u64, u64, [f64; 6])> {
+    let state = page.html_in_canvas.borrow();
+    state
+        .transforms
+        .iter()
+        .filter_map(|(canvas, el, vals)| {
+            if vals.len() == 6 {
+                Some((
+                    pyro_dom::snapshot::render_key(*el),
+                    pyro_dom::snapshot::render_key(*canvas),
+                    [vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]],
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
 }
 
 /// `drawElementImage` (without `preserveElementGeometry`): the element's

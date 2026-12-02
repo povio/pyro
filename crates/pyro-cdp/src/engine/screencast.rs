@@ -178,7 +178,7 @@ fn look(browser: &Browser, pid: PageId) -> Option<Look> {
         scroll_targets: v.scroll_targets,
         hovered: v.hovered,
         focused: v.focused,
-        bitmaps: v.canvases.into_iter().map(|(node, _, _, rgba)| (node, rgba)).collect(),
+        bitmaps: v.canvases.into_iter().map(|(node, _, _, rgba, _)| (node, rgba)).collect(),
         animations: dom.animation_stamp(),
     })
 }

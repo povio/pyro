@@ -375,6 +375,14 @@ impl Mirror {
         self.doc.set_popover_anchors(anchors);
     }
 
+    pub(crate) fn set_canvas_drawn_transforms(&mut self, items: &[(u64, u64, [f64; 6])]) {
+        let transforms = items
+            .iter()
+            .filter_map(|&(el, canvas, mat)| Some((self.node(el)?, (self.node(canvas)?, mat))))
+            .collect();
+        self.doc.set_canvas_drawn_transforms(transforms);
+    }
+
     /// Gives the document the directions of the scroll containers' last scrolls (by key;
     /// `u64::MAX`: the viewport's, which is the root element's), for `scroll-state(scrolled)`.
     /// Whether they changed.
@@ -477,7 +485,7 @@ impl Mirror {
                 None => (None, None),
             };
             let same = matches!(&element.special_data, SpecialElementData::Image(image)
-                if matches!(&**image, ImageData::Raster(r) if r.width == canvas.width && r.height == canvas.height && r.tainting == canvas.tainting)
+                if matches!(&**image, ImageData::Raster(r) if r.width == canvas.width && r.height == canvas.height && r.tainting == canvas.tainting && r.premultiplied == canvas.premultiplied)
                     && ours(image, &canvas.rgba));
             if !same {
                 let replaced = std::mem::take(&mut element.special_data);
@@ -490,6 +498,7 @@ impl Mirror {
                 }
                 let mut raster = RasterImageData::new(canvas.width, canvas.height, canvas.rgba.clone());
                 raster.tainting = canvas.tainting;
+                raster.premultiplied = canvas.premultiplied;
                 element.special_data = SpecialElementData::Image(Box::new(ImageData::Raster(raster)));
             }
             self.canvases.push((id, canvas.rgba.clone(), poster));

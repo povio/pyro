@@ -2647,9 +2647,9 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
         c.clean.set(false);
     }
     if let Some((pw, ph, rgba)) = image.pixels {
-        // Painted in sRGB, converted to the canvas's color space; the source rectangle maps
-        // onto the pixels (one per CSS px, rounded up).
-        let bitmap = pyro_canvas::pixmap_from_straight(rgba, pw, ph)
+        // Painted in premultiplied sRGB, converted to the canvas's color space; the source
+        // rectangle maps onto the pixels (one per CSS px, rounded up).
+        let bitmap = pyro_canvas::pixmap_from_premultiplied(rgba, pw, ph)
             .and_then(Bitmap::new)
             .and_then(|bitmap| convert_bitmap(bitmap, Space::Srgb, c.space));
         if let Some(bitmap) = bitmap {
@@ -3822,6 +3822,13 @@ impl Placeholder {
         }
         Some((frame.width, frame.height, frame.straight.clone()?))
     }
+
+    /// The frame's premultiplied RGBA rows, `None` while it has no pixels.
+    fn premultiplied_rgba(&self) -> Option<(u32, u32, Arc<Vec<u8>>)> {
+        let frame = self.frame();
+        let bitmap = frame.bitmap.as_ref()?;
+        Some((frame.width, frame.height, Arc::new(bitmap.data_as_u8_slice().to_vec())))
+    }
 }
 
 /// An offscreen context of this thread whose frames go to a placeholder.
@@ -4206,6 +4213,58 @@ impl PageDom {
         // WebGL canvases that presented a default drawing buffer.
         for (canvas, (w, h, rgba)) in self.webgl_bitmaps.borrow().iter() {
             out.push((*canvas, *w, *h, rgba.clone()));
+        }
+        out
+    }
+
+    /// Like [`Self::canvas_bitmaps`], but returns `(node, w, h, rgba, premultiplied)` so sRGB
+    /// `<canvas content=drawable>` bitmaps avoid a lossy premul -> straight -> premul 1/255
+    /// roundtrip when compositing HTML-in-Canvas ink overflow onto the page.
+    pub fn canvas_bitmaps_for_render(&self) -> Vec<(NodeId, u32, u32, Arc<Vec<u8>>, bool)> {
+        let list = self.canvas_surfaces.borrow();
+        let mut out = Vec::new();
+        for (canvas, surface, space, converted) in list.iter() {
+            let Some(surface) = surface.upgrade() else {
+                converted.borrow_mut().take();
+                continue;
+            };
+            let mut surface = surface.borrow_mut();
+            let (w, h) = canvas_size(self, *canvas);
+            if (surface.width(), surface.height()) != (w, h) || !surface.is_allocated() {
+                continue;
+            }
+            let drawable = self.dom.try_borrow().is_ok_and(|dom| crate::html_in_canvas::is_drawable_canvas(&dom, *canvas));
+            if drawable && *space == Space::Srgb {
+                if let Some(rgba) = surface.premultiplied_rgba() {
+                    out.push((*canvas, w, h, rgba, true));
+                }
+            } else if let Some(mut rgba) = surface.straight_rgba() {
+                if *space != Space::Srgb {
+                    let mut converted = converted.borrow_mut();
+                    rgba = match &*converted {
+                        Some((source, srgb)) if std::ptr::eq(source.as_ptr(), Arc::as_ptr(&rgba)) => srgb.clone(),
+                        _ => {
+                            let mut srgb = rgba.as_ref().clone();
+                            pyro_dom::canvas_color::convert_pixels(&mut srgb, *space, Space::Srgb);
+                            let srgb = Arc::new(srgb);
+                            *converted = Some((Arc::downgrade(&rgba), srgb.clone()));
+                            srgb
+                        }
+                    };
+                }
+                out.push((*canvas, w, h, rgba, false));
+            }
+        }
+        drop(list);
+        for (canvas, placeholder) in self.canvas_placeholders.borrow().iter() {
+            let drawable = self.dom.try_borrow().is_ok_and(|dom| crate::html_in_canvas::is_drawable_canvas(&dom, *canvas));
+            if drawable {
+                if let Some((w, h, rgba)) = placeholder.premultiplied_rgba() {
+                    out.push((*canvas, w, h, rgba, true));
+                }
+            } else if let Some((w, h, rgba)) = placeholder.rgba() {
+                out.push((*canvas, w, h, rgba, false));
+            }
         }
         out
     }

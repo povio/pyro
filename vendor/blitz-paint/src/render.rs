@@ -1448,6 +1448,22 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 .and_then(|parent| self.dom.as_ref().tree().get(parent))
                 .and_then(|parent| parent.element_data())
                 .is_some_and(|parent| parent.is_drawable_canvas())
+                || (self.privacy.is_none() && {
+                    let mut cur = node.parent;
+                    let mut inside_drawable_canvas = false;
+                    while let Some(pid) = cur {
+                        if let Some(p) = self.dom.as_ref().tree().get(pid) {
+                            if p.element_data().is_some_and(|el| el.is_drawable_canvas()) {
+                                inside_drawable_canvas = true;
+                                break;
+                            }
+                            cur = p.parent;
+                        } else {
+                            break;
+                        }
+                    }
+                    inside_drawable_canvas
+                })
                 || (self.privacy.is_some()
                     && node
                         .element_data()
@@ -2780,7 +2796,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// pyro: paints the content of the positioned inline box `span_id` that its inline root left for
     /// its entry in the paint tree (`inline_pass_entries`): its fragments and text, as the root paints
     /// them. Nothing when the root painted it itself (or was not painted).
-    pub(crate) fn render_inline_drawable(&self, scene: &mut impl PaintScene, root_id: NodeId, transform: Affine) {
+    pub(crate) fn render_inline_drawable(&self, scene: &mut impl PaintScene, root_id: NodeId, drawable_id: NodeId, transform: Affine) {
         let Some(root) = self.dom.get_node(root_id) else { return };
         let layout = root.final_layout().clone();
         let cx = self.element_cx(root, layout.clone(), transform, None);
@@ -2789,6 +2805,39 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             (layout.border.top + layout.padding.top) as f64,
         );
         cx.draw_inline_layout(scene, pos);
+        // Also paint out-of-flow descendants of `drawable_id` contained by this inline root
+        // (e.g. `position: fixed` elements contained by an inline `[drawable]` element).
+        let mut children: Vec<NodeId> = root.hoisted_children.borrow().iter().copied().collect();
+        for cid in root.paint_children.borrow().iter().flatten().copied() {
+            if !children.contains(&cid) {
+                children.push(cid);
+            }
+        }
+        let everything = Rect::new(-1e7, -1e7, 1e7, 1e7);
+        for child_id in children {
+            let Some(child) = self.dom.get_node(child_id) else { continue };
+            if !child.taffy_position().is_out_of_flow() {
+                continue;
+            }
+            let mut cur = child.parent;
+            let mut inside = false;
+            while let Some(pid) = cur {
+                if pid == drawable_id {
+                    inside = true;
+                    break;
+                }
+                if pid == root_id {
+                    break;
+                }
+                if self.dom.get_node(pid).and_then(|n| n.element_data()).is_some_and(|e| e.attrs().iter().any(|a| &*a.name.local == "drawable")) {
+                    break;
+                }
+                cur = self.dom.get_node(pid).and_then(|n| n.parent);
+            }
+            if inside {
+                self.render_node(scene, child_id, transform, everything);
+            }
+        }
     }
 
     fn draw_inline_pass_entry(&self, scene: &mut impl PaintScene, span_id: NodeId) {
@@ -3395,7 +3444,11 @@ fn to_peniko_image(image: &RasterImageData, quality: peniko::ImageQuality, elaps
             format: peniko::ImageFormat::Rgba8,
             width: image.width,
             height: image.height,
-            alpha_type: peniko::ImageAlphaType::Alpha,
+            alpha_type: if image.premultiplied {
+                peniko::ImageAlphaType::AlphaPremultiplied
+            } else {
+                peniko::ImageAlphaType::Alpha
+            },
         },
         sampler: ImageSampler {
             x_extend: peniko::Extend::Repeat,
