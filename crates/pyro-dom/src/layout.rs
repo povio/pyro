@@ -3686,17 +3686,34 @@ impl Layout {
         if let Some(owner) = self.transition_pseudo_owner_at(dom, x, y) {
             return Some(owner);
         }
-        if let Some(index) = self.hit_index_for(dom, false) {
-            return self.hit_test_indexed(dom, &index, x, y, None);
+        let hit = if let Some(index) = self.hit_index_for(dom, false) {
+            self.hit_test_indexed(dom, &index, x, y, None)
+        } else {
+            let started = std::time::Instant::now();
+            let hit = self.hit_test_descent(dom, x, y, false, None);
+            let took = started.elapsed();
+            let mut state = self.hit_index.borrow_mut();
+            state.rented += took;
+            state.rented_since_build += took;
+            state.descent_cost.record(took);
+            state.bought_unseen = 0;
+            hit
+        };
+        if let Some(owner) = self.list_marker_owner_at(dom, x, y) {
+            let hit_is_ancestor = hit.is_none_or(|h| {
+                let mut cur = dom.parent_element(owner).ok().flatten();
+                while let Some(anc) = cur {
+                    if anc == h {
+                        return true;
+                    }
+                    cur = dom.parent_element(anc).ok().flatten();
+                }
+                false
+            });
+            if hit_is_ancestor {
+                return Some(owner);
+            }
         }
-        let started = std::time::Instant::now();
-        let hit = self.hit_test_descent(dom, x, y, false, None);
-        let took = started.elapsed();
-        let mut state = self.hit_index.borrow_mut();
-        state.rented += took;
-        state.rented_since_build += took;
-        state.descent_cost.record(took);
-        state.bought_unseen = 0;
         hit
     }
 
@@ -3766,6 +3783,13 @@ impl Layout {
         let (sx, sy) = (self.window_scroll.0 as f64, self.window_scroll.1 as f64);
         let key = source.scroll_button_owner_at(x + sx, y + sy)?;
         // (The engine's hit test does not know inertness: an inert scroller's button is not hit.)
+        crate::geometry::node_of(dom, key).filter(|&owner| !self.style.is_inert(dom, owner))
+    }
+
+    fn list_marker_owner_at(&self, dom: &Dom, x: f64, y: f64) -> Option<NodeId> {
+        let source = self.synced_geometry_source(dom)?;
+        let (sx, sy) = (self.window_scroll.0 as f64, self.window_scroll.1 as f64);
+        let key = source.list_marker_owner_at(x + sx, y + sy)?;
         crate::geometry::node_of(dom, key).filter(|&owner| !self.style.is_inert(dom, owner))
     }
 

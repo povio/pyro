@@ -1475,6 +1475,72 @@ impl Renderer {
         })?
     }
 
+    /// pyro: the key of the nearest DOM element owning an outside `::marker` box at document point
+    /// `(x, y)` (CSS Pseudo-Elements 4 § 3.2; WPT cssom-view `elementFromPoint-list-001`,
+    /// css-pseudo `marker-hit-testing`).
+    pub fn list_marker_owner_at(&self, page: u64, x: f64, y: f64) -> Option<u64> {
+        use blitz_dom::node::{ListItemLayoutPosition, Marker};
+        use style::computed_values::{pointer_events::T as PointerEvents, visibility::T as Visibility};
+        let m = self.mirrors.get(&page)?;
+        let g = self.geometry.get(&page)?;
+        let mut hit = None;
+        let mut stack: Vec<_> = m.doc.try_root_element().map(|r| r.id).into_iter().collect();
+        while let Some(id) = stack.pop() {
+            let Some(node) = m.doc.get_node(id) else { continue };
+            // Push children in reverse so tree order is preserved.
+            if let Some(after) = node.after() {
+                stack.push(after);
+            }
+            for &child in node.children.iter().rev() {
+                stack.push(child);
+            }
+            if let Some(before) = node.before() {
+                stack.push(before);
+            }
+            let Some(el) = node.element_data() else { continue };
+            let Some(item) = el.list_item_data.as_deref() else { continue };
+            let ListItemLayoutPosition::Outside(ref layout) = item.position else { continue };
+            let Some(style) = node.primary_styles() else { continue };
+            if style.get_inherited_ui().pointer_events == PointerEvents::None
+                || style.get_inherited_box().visibility != Visibility::Visible
+            {
+                continue;
+            }
+            let Some(b) = g.element_box(&m.doc, id) else { continue };
+            let scale = layout.scale().max(1e-6);
+            let mh = f64::from((layout.height() / scale).max(b.height as f32));
+            if y < b.y || y >= b.y + mh {
+                continue;
+            }
+            let mw = match item.marker {
+                Marker::Image { width, .. } => f64::from(width + item.image_gap),
+                Marker::Char(_) => (f64::from(layout.full_width() / scale) + 8.0).max(20.0),
+                Marker::String(_) => f64::from(layout.full_width() / scale),
+            };
+            if mw <= 0.0 {
+                continue;
+            }
+            let rtl = !style.writing_mode.is_bidi_ltr();
+            let in_x = if rtl {
+                x >= b.x + b.width && x < b.x + b.width + mw
+            } else {
+                x >= b.x - mw && x < b.x
+            };
+            if !in_x {
+                continue;
+            }
+            let mut cur = Some(id);
+            while let Some(cid) = cur {
+                if let Some(key) = m.key_of(cid) {
+                    hit = Some(key);
+                    break;
+                }
+                cur = m.doc.get_node(cid).and_then(|n| n.parent);
+            }
+        }
+        hit
+    }
+
     /// pyro: the `::scroll-button()` of the element `owner` that the painted hit test finds at the
     /// client point (`x`, `y`) of `page` (as [`Self::generated_hit`]): the physical direction it
     /// scrolls and whether it is enabled (blitz-dom `BaseDocument::scroll_button_hit`).

@@ -630,7 +630,7 @@ impl crate::document::BaseDocument {
     /// pyro: the `::backdrop` style with any running animation of it (`Element.animate` with
     /// `pseudoElement: '::backdrop'`, `ElementData::sampled_backdrop`) cascaded on it.
     pub fn backdrop_style(&self, node_id: NodeId) -> Option<Arc<ComputedValues>> {
-        let base = self.pseudo_element_style(node_id, &style::selector_parser::PseudoElement::Backdrop, false)?;
+        let base = self.pseudo_element_style_in_tree(node_id, &style::selector_parser::PseudoElement::Backdrop, false, false)?;
         let Some(block) = self.nodes.get(node_id)?.element_data().and_then(|e| e.sampled_backdrop.clone()) else {
             return Some(base);
         };
@@ -645,6 +645,9 @@ impl crate::document::BaseDocument {
         pseudo: &style::selector_parser::PseudoElement,
         generated_only: bool,
     ) -> Option<Arc<ComputedValues>> {
+        if !generated_only && *pseudo == style::selector_parser::PseudoElement::Backdrop {
+            return self.backdrop_style(node_id);
+        }
         self.pseudo_element_style_in_tree(node_id, pseudo, generated_only, false)
     }
 
