@@ -640,6 +640,37 @@ pub(super) fn join_anonymous_right(
     right: NodeId,
     seam: Point,
 ) -> Option<Point> {
+    // If `right` is an unstyled inline wrapper whose children include an unrendered element
+    // (e.g. `<span id="second">Second block<select style="visibility:hidden"></select></span>`),
+    // move the prefix before the unrendered element into `left` and leave the wrapper + hidden
+    // element in place (Chromium).
+    if dom.node_type(right).ok() == Some(NodeType::Element)
+        && dom.get_attribute(right, "style").ok()?.is_none()
+        && dom.children(right).ok()?.any(|c| dom.node_type(c).ok() == Some(NodeType::Element) && !super::target_range::rendered(page, dom, c))
+    {
+        let mut moved_any = false;
+        while let Some(child) = dom.first_child(right).ok()? {
+            if dom.node_type(child).ok() == Some(NodeType::Element) && !super::target_range::rendered(page, dom, child) {
+                break;
+            }
+            dom.append_child(left, child).ok()?;
+            moved_any = true;
+        }
+        if moved_any {
+            if let Ok(Some(ws)) = dom.next_sibling(left) {
+                if is_text(dom, ws)
+                    && dom.next_sibling(ws).ok().flatten() == Some(right)
+                    && dom.char_data(ws).ok().is_some_and(|s| s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')))
+                {
+                    let _ = dom.remove_node(ws);
+                }
+            }
+            if dom.child_count(right).ok() == Some(0) {
+                let _ = dom.remove_node(right);
+            }
+            return Some(seam);
+        }
+    }
     let start = (host, dom.index_in_parent(right).ok()?);
     let mut node = right;
     let mut styles = Vec::new();
