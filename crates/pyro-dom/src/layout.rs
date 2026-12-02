@@ -3993,7 +3993,7 @@ impl Layout {
             }
         }
         // The topmost modal dialog's box, for the fallback below.
-        if let Some(m) = dom.topmost_modal() {
+        if let Some(m) = dom.topmost_modal_for(self.document()) {
             if !result.boxes.contains_key(&m) {
                 if let Some(b) = self.layout_box(dom, m) {
                     result.insert_box(dom, m, b);
@@ -4304,7 +4304,7 @@ impl Layout {
         // nothing (pointer input then targets the root, as Chrome does),
         // nor does an inert modal dialog's.
         let hit = best.map(|(_, node)| node).or_else(|| {
-            dom.topmost_modal().filter(|&m| {
+            dom.topmost_modal_for(self.document()).filter(|&m| {
                 dom.node_document(m).ok() == Some(self.document())
                     && result.get(m).is_some()
                     && self.is_visible(dom, m)
@@ -6674,7 +6674,31 @@ impl Layout {
                 // pyro: the target's `scroll-margin` grows it and the scroller's `scroll-padding`
                 // shrinks the part of the scrollport that counts as visible (CSS Scroll Snap 1 § 3, § 4;
                 // WPT css-scroll-snap `scroll-margin-focus`, `scroll-padding-focus`).
-                let target = self.scroll_margin_rect(dom, el);
+                let mut target = self.scroll_margin_rect(dom, el);
+                // pyro: focusing a `<textarea>` with a non-zero selection reveals the caret line
+                // (not just the top of the textarea) in ancestor scroll containers.
+                if dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "textarea") {
+                    if let (Ok(sel), Ok(val)) = (dom.selection_snapshot(el), dom.value(el)) {
+                        let end = sel.range.1 as usize;
+                        if end > 0 && target.height > 0.0 {
+                            let mut u16_pos = 0usize;
+                            let mut lines = 0usize;
+                            for ch in val.chars() {
+                                if u16_pos >= end {
+                                    break;
+                                }
+                                if ch == '\n' {
+                                    lines += 1;
+                                }
+                                u16_pos += ch.len_utf16();
+                            }
+                            let line_h = (self.style.computed_font_size(dom, Some(el)) * 1.2).max(1.0);
+                            let caret_y = (lines as f64 * line_h).min((target.height - line_h).max(0.0));
+                            target.y += caret_y;
+                            target.height = line_h.min(target.height);
+                        }
+                    }
+                }
                 let (x, width, y, height) = self.rect_in_scrollport(dom, node, target);
                 let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
                 let alignment = RevealAlignment::Logical { block: ScrollAlign::Nearest, inline: ScrollAlign::Nearest };

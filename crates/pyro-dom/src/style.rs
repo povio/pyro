@@ -1636,10 +1636,10 @@ impl StyleEngine {
         }
         // A modal dialog or fullscreen element blocks its document: the root is inert and the
         // topmost blocking element's subtree escapes ancestor inertness.
-        if let Some(blocking) = dom.topmost_blocking() {
+        if let Some(blocking) = dom.topmost_blocking_for(self.doc) {
             if blocking == el {
                 c.host_inert = e.is_html() && e.attr("inert").is_some();
-            } else if parent.is_none() && dom.check(blocking).is_ok_and(|m| dom.n(m).owner_doc == dom.n(idx).owner_doc) {
+            } else if parent.is_none() {
                 c.host_inert = true;
             }
         }
