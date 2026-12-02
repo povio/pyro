@@ -359,10 +359,15 @@ pub(crate) fn run_on(page: &Weak<PageDom>, task: Box<dyn FnOnce()>) {
     }
 }
 
+pub(crate) fn state(services: &ContextServices) -> Rc<std::cell::RefCell<State>> {
+    services.ext::<std::cell::RefCell<State>>()
+}
+
 impl ContextServices {
     /// A `FedCm.<method>` command (CDP; WebDriver's FedCM extension commands).
     pub fn fedcm_command(&self, method: &str, params: &Json) -> Result<Json, String> {
-        let mut state = self.fedcm.borrow_mut();
+        let ext = state(self);
+        let mut state = ext.borrow_mut();
         match method {
             "enable" => {
                 state.listening = true;
@@ -408,7 +413,7 @@ impl ContextServices {
 
     /// The `FedCm.dialogShown` / `dialogClosed` events (method, params) raised since the last call.
     pub fn take_fedcm_events(&self) -> Vec<(&'static str, Json)> {
-        std::mem::take(&mut self.fedcm.borrow_mut().events)
+        std::mem::take(&mut state(self).borrow_mut().events)
     }
 
     /// A response of `url` carried a `Set-Login` header: the origin's login status (FedCM "set the login status").
@@ -422,12 +427,12 @@ impl ContextServices {
             "logged-out" => false,
             _ => return,
         };
-        self.fedcm.borrow_mut().set_login(&url.origin().ascii_serialization(), logged_in);
+        state(self).borrow_mut().set_login(&url.origin().ascii_serialization(), logged_in);
     }
 
     /// `navigator.credentials.preventSilentAccess()` for the site `rp`.
     pub(crate) fn fedcm_prevent_silent_access(&self, rp: &str) {
-        self.fedcm.borrow_mut().prevent_silent(rp);
+        state(self).borrow_mut().prevent_silent(rp);
     }
 }
 
@@ -672,7 +677,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         if !top_level && top_origin.as_deref() != Some(origin.as_str()) {
             return Err(JsError::dom("NotAllowedError", "Only a top-level document or a frame of its origin sets the login status."));
         }
-        page.context_services().fedcm.borrow_mut().set_login(&origin, a.get(0).to_bool());
+        state(&page.context_services()).borrow_mut().set_login(&origin, a.get(0).to_bool());
         Ok(s.undefined())
     })?;
     native.set_atom("setStatus", set_status.value())?;
@@ -717,14 +722,14 @@ mod tests {
         for wrong in ["Logged-In", "LOGGED-IN", "logged-in-ish", ""] {
             services.fedcm_set_login(&idp, wrong);
         }
-        assert!(!services.fedcm.borrow().logged_in("https://idp.test"));
+        assert!(!state(&services).borrow().logged_in("https://idp.test"));
         services.fedcm_set_login(&idp, " logged-in ");
-        assert!(services.fedcm.borrow().logged_in("https://idp.test"));
+        assert!(state(&services).borrow().logged_in("https://idp.test"));
         services.fedcm_set_login(&idp, "logged-out");
-        assert!(!services.fedcm.borrow().logged_in("https://idp.test"));
+        assert!(!state(&services).borrow().logged_in("https://idp.test"));
         // Not from a URL FedCM does not talk to.
         services.fedcm_set_login(&Url::parse("http://idp.test/").unwrap(), "logged-in");
-        assert!(!services.fedcm.borrow().logged_in("http://idp.test"));
+        assert!(!state(&services).borrow().logged_in("http://idp.test"));
     }
 
     #[test]

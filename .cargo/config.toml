@@ -42,3 +42,5 @@ rustflags = ["-C", "link-arg=-fuse-ld=lld"]
 [alias]
 t = "test --profile test-fast"
 tall = "test --profile test-fast --workspace --features pyro/render"
+nt = "nextest run --cargo-profile test-fast"
+ntall = "nextest run --cargo-profile test-fast --workspace --features pyro/render"

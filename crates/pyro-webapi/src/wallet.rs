@@ -30,13 +30,14 @@ impl ContextServices {
             }
             other => return Err(format!("unknown virtual wallet action '{other}'")),
         };
-        *self.wallet.borrow_mut() = wallet;
+        *self.ext::<std::cell::RefCell<VirtualWallet>>().borrow_mut() = wallet;
         Ok(())
     }
 
     /// The wallet's behavior: `(action, protocol, response)`, the action `None` when no virtual wallet is set.
     pub(crate) fn virtual_wallet(&self) -> (Option<&'static str>, Option<String>, Option<serde_json::Value>) {
-        let wallet = self.wallet.borrow();
+        let ext = self.ext::<std::cell::RefCell<VirtualWallet>>();
+        let wallet = ext.borrow();
         (wallet.action, wallet.protocol.clone(), wallet.response.clone())
     }
 }
