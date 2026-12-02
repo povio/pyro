@@ -263,18 +263,30 @@ impl BaseDocument {
         if !self.nodes.has_shadow_hosts {
             return;
         }
-        let Some(node) = self.nodes.get(node_id).filter(|node| node.is_element()) else { return };
-        for &slot in &node.children {
-            let Some(slot) = self.nodes.get(slot) else { continue };
-            if !slot.flags.contains(NodeFlags::IS_ASSIGNED_SLOT) {
-                continue;
-            }
-            for &child in &slot.children {
-                let Some(child) = self.nodes.get(child).filter(|child| child.is_element()) else { continue };
-                if let Some(mut data) = style::dom::TElement::mutate_data(&child) {
-                    data.hint.insert(RestyleHint::restyle_subtree());
+        let Some(start) = self.nodes.get(node_id).filter(|node| node.is_element()) else { return };
+        let mut stack = vec![start.id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.nodes.get(id) else { continue };
+            if node.flags.contains(NodeFlags::IS_ASSIGNED_SLOT) {
+                for &child in &node.children {
+                    let Some(child_node) = self.nodes.get(child).filter(|c| c.is_element()) else { continue };
+                    if child_node.flags.contains(NodeFlags::IS_ASSIGNED_SLOT) {
+                        stack.push(child);
+                    } else {
+                        if let Some(mut data) = style::dom::TElement::mutate_data(&child_node) {
+                            data.hint.insert(RestyleHint::restyle_subtree());
+                        }
+                        child_node.mark_ancestors_dirty();
+                    }
                 }
-                child.mark_ancestors_dirty();
+            } else {
+                for &child in &node.children {
+                    if let Some(child_node) = self.nodes.get(child) {
+                        if child_node.is_element() {
+                            stack.push(child);
+                        }
+                    }
+                }
             }
         }
     }

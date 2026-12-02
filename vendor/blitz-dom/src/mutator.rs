@@ -1207,12 +1207,22 @@ impl DocumentMutator<'_> {
             return;
         }
         if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
-            data.hint |= RestyleHint::RESTYLE_DESCENDANTS;
+            data.hint |= RestyleHint::restyle_subtree();
         }
         node.mark_ancestors_dirty();
     }
 
     fn restyle_for_attribute_change(&mut self, node_id: NodeId, attr: &LocalName) {
+        // pyro: `exportparts` changes which `::part()` rules match descendants in nested shadow trees.
+        if &**attr == "exportparts" {
+            let node = &mut self.doc.nodes[node_id];
+            if node.flags.is_in_document() {
+                if let Some(mut data) = node.try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
+                    data.hint |= RestyleHint::restyle_subtree();
+                }
+                node.mark_ancestors_dirty();
+            }
+        }
         // pyro: an operator's `lspace`, `rspace` and `form` decide the spacing of its embellished
         // operator, which may be an ancestor (`mathml_operator`).
         if matches!(&**attr, "lspace" | "rspace" | "form") {
