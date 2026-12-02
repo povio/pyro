@@ -372,8 +372,7 @@ impl crate::navigator_extras::ContextServices {
         }
         let mut count = doomed.iter().filter(|r| unregister(r)).count();
         for registration in &pending {
-            registration.clear();
-            registration.notify();
+            registration.clear_and_notify();
             count += 1;
         }
         count
@@ -725,6 +724,25 @@ impl Registration {
         }
         if let Some(context) = self.context.upgrade() {
             context.service_workers.uninstalling.borrow_mut().retain(|r| r.id != self.id);
+        }
+    }
+
+    /// Clears slots and notifies client pages of null slots BEFORE firing `redundant`
+    /// statechange events, so listeners on `statechange -> 'redundant'` observe null slots.
+    fn clear_and_notify(self: &Rc<Self>) {
+        self.cookies.clear();
+        let mut versions = Vec::new();
+        for slot in [&self.evaluating, &self.installing, &self.waiting, &self.active] {
+            if let Some(version) = slot.take() {
+                versions.push(version);
+            }
+        }
+        if let Some(context) = self.context.upgrade() {
+            context.service_workers.uninstalling.borrow_mut().retain(|r| r.id != self.id);
+        }
+        self.notify();
+        for version in versions {
+            version.redundant();
         }
     }
 
@@ -1347,8 +1365,7 @@ pub(crate) fn deliver(version: u64, up: SwUp) {
                             .iter()
                             .any(|slot| slot.borrow().as_ref().is_some_and(|v| v.controls_any() || v.active_events.get() > 0));
                         if !busy {
-                            registration.clear();
-                            registration.notify();
+                            registration.clear_and_notify();
                         }
                     } else if registration.waiting.borrow().is_some() {
                         try_activate(&registration);
@@ -1870,8 +1887,7 @@ fn unregister(registration: &Rc<Registration>) -> bool {
         .iter()
         .any(|slot| slot.borrow().as_ref().is_some_and(|v| v.controls_any() || v.active_events.get() > 0));
     if !controls {
-        registration.clear();
-        registration.notify();
+        registration.clear_and_notify();
     } else {
         context.service_workers.uninstalling.borrow_mut().push(registration.clone());
     }
