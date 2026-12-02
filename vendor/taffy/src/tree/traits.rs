@@ -639,6 +639,12 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
         self.block_container_passes_percentage_height(node_id)
     }
 
+    /// pyro: for a non-containing-block wrapper (split inline / anonymous block), whether margins
+    /// can collapse through its actual containing block's block-axis edges (CSS Sizing 4 `stretch`).
+    fn block_container_stretch_margins_adjoin(&self, _node_id: NodeId) -> Option<Line<bool>> {
+        None
+    }
+
     /// pyro: the border-box height the container's children resolve percentage heights against
     /// when its own height is not known: a multi-column container's strip, laid out as tall as its
     /// content, whose children's percentages resolve against the column height.

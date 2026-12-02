@@ -1173,7 +1173,7 @@ fn compute_inner(
         justify_items,
         direction,
         own_margins_collapse_with_children,
-        children_margins_adjoin_own_edges,
+        tree.block_container_stretch_margins_adjoin(node_id).unwrap_or(children_margins_adjoin_own_edges),
         margin_trim,
         #[cfg(feature = "content_size")]
         is_scroll_container,
@@ -1976,7 +1976,16 @@ fn block_item_known_dimensions(
         || item.max_size_keyword.width.is_stretch()
         || item.max_size_calculation.width.is_some_and(|(basis, _)| basis.is_stretch());
     if (item.is_table || item.is_compressible_replaced) && !is_stretch && !stretch_keyword {
-        Size::NONE
+        let keyword_height = resolve_stretch_height(
+            item.size_style.height,
+            container_percentage_resolution_height,
+            item_non_auto_margin,
+            children_margins_adjoin_own_edges,
+        );
+        Size {
+            width: None,
+            height: keyword_height.maybe_clamp(item.min_size.height, item.max_size.height),
+        }
     } else {
         // The automatic width of a block-level box whose `justify-self` is neither `normal` nor `stretch`
         // is equivalent to `fit-content` rather than `stretch`
@@ -2085,7 +2094,9 @@ fn block_item_known_dimensions(
                 }
             };
             let (max, min) = (resolve(max_keyword), resolve(min_keyword));
-            let automatic = if known_dimensions.height.is_none() && (calculation.is_some() || min_keyword.is_stretch()) {
+            let automatic = if known_dimensions.height.is_none()
+                && (calculation.is_some() || min_keyword.is_stretch() || max_keyword.is_stretch())
+            {
                 resolve(Dimension::max_content())
             } else {
                 None
@@ -2098,7 +2109,7 @@ fn block_item_known_dimensions(
                 }
                 None => {
                     if let Some(content) = automatic {
-                        let bounded = if calculation.is_some() {
+                        let bounded = if calculation.is_some() || max_keyword.is_stretch() {
                             content.maybe_min(max).maybe_max(min).maybe_max(item.min_size.height)
                         } else {
                             content.maybe_max(min)
