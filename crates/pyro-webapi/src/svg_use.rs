@@ -191,14 +191,30 @@ fn rebuild(page: &PageDom, host: NodeId, target: Option<NodeId>) {
     }
 }
 
+/// Whether `host` is connected and has a local `#fragment` `href` / `xlink:href`
+/// (even if its target element has not been parsed/inserted into the tree yet).
+fn has_fragment_href(page: &PageDom, host: NodeId) -> bool {
+    let dom = page.dom.borrow();
+    if !dom.is_connected(host).unwrap_or(false) {
+        return false;
+    }
+    let href = dom
+        .get_attribute(host, "href")
+        .ok()
+        .flatten()
+        .or_else(|| dom.get_attribute_ns(host, Some("http://www.w3.org/1999/xlink"), "href").ok().flatten());
+    href.and_then(|h| h.trim().strip_prefix('#')).is_some_and(|id| !id.is_empty())
+}
+
 /// The loader saw `host` (an SVG `<use>`) connected, removed or changed.
 pub fn update(page: &Rc<PageDom>, host: NodeId) {
     let target = referenced(page, host);
     let print = fingerprint(page, target);
+    let keep = target.is_some() || has_fragment_href(page, host);
     {
         let mut hosts = page.use_hosts.borrow_mut();
         hosts.retain(|(h, _)| *h != host);
-        if target.is_some() && hosts.len() < MAX_HOSTS {
+        if keep && hosts.len() < MAX_HOSTS {
             hosts.push((host, print));
         }
     }
@@ -217,15 +233,16 @@ pub(crate) fn after_task(page: &PageDom) {
     for (host, old) in hosts {
         let target = referenced(page, host);
         let print = fingerprint(page, target);
-        if print != old || target.is_none() {
+        if print != old || (target.is_none() && !has_fragment_href(page, host)) {
             changed.push((host, target, print));
         }
     }
     for (host, target, print) in changed {
+        let keep = target.is_some() || has_fragment_href(page, host);
         {
             let mut hosts = page.use_hosts.borrow_mut();
             hosts.retain(|(h, _)| *h != host);
-            if target.is_some() {
+            if keep {
                 hosts.push((host, print));
             }
         }

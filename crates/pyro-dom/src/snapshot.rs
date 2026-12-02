@@ -1014,8 +1014,11 @@ impl Dom {
                             valueless: false,
                         });
                     }
-                    // A user-agent shadow root (`<use>` instance) renders as if absent.
-                    let rendered_shadow = e.shadow_root != NIL && !self.has_ua_shadow_idx(e.shadow_root);
+                    // User-agent shadow roots render as if absent, except SVG `<use>` instances
+                    // whose shadow tree provides SVG 2 selector isolation, style inheritance,
+                    // `:hover`, and independent CSS animations/transitions.
+                    let rendered_shadow = e.shadow_root != NIL
+                        && (!self.has_ua_shadow_idx(e.shadow_root) || (e.name.ns == ns!(svg) && local == "use"));
                     let details_slots = self.renders_details_slots(n);
                     if rendered_shadow || details_slots {
                         attrs.push(marker(SHADOW_HOST_ATTR));

@@ -332,6 +332,12 @@ impl BaseDocument {
     /// Adds `sheet`, the sheet of the `<style>` or `<link>` element `node_id` in the shadow tree
     /// of `host`, to that shadow root's styles (in live tree order).
     pub(crate) fn add_shadow_stylesheet(&mut self, host: NodeId, node_id: NodeId, sheet: DocumentStyleSheet) {
+        // SVG 2 § 5.6: `<svg:use>` shadow trees use their host tree's stylesheets, never their own.
+        if self.nodes.get(host).is_some_and(|n| {
+            n.element_data().is_some_and(|e| e.name.ns == markup5ever::ns!(svg) && e.name.local == markup5ever::local_name!("use"))
+        }) {
+            return;
+        }
         let before = self
             .nodes
             .shadow_roots

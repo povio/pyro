@@ -929,6 +929,52 @@ pub fn prepare_sprite(source: SvgResource, page: &pyro_raster::PageRasters) -> O
 }
 
 #[cfg(feature = "svg")]
+/// pyro: resolves CSS `env(--name, fallback)` expressions in standalone SVG images to their
+/// fallback value when no `link-parameters` are passed (usvg does not understand `env()`).
+fn resolve_svg_env_fallbacks(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    let mut changed = false;
+    while i < bytes.len() {
+        if i + 4 <= bytes.len()
+            && bytes[i..i + 4].eq_ignore_ascii_case(b"env(")
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-' || bytes[i - 1] == b'_'))
+        {
+            let start = i + 4;
+            let mut depth = 1usize;
+            let mut j = start;
+            let mut comma = None;
+            while j < bytes.len() && depth > 0 {
+                match bytes[j] {
+                    b'(' => depth += 1,
+                    b')' => depth -= 1,
+                    b',' if depth == 1 && comma.is_none() => comma = Some(j),
+                    _ => {}
+                }
+                if depth > 0 {
+                    j += 1;
+                }
+            }
+            if depth == 0 {
+                if let Some(c) = comma {
+                    let ident = input[start..c].trim();
+                    if ident.starts_with("--") {
+                        out.push_str(input[c + 1..j].trim());
+                        i = j + 1;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        let ch = input[i..].chars().next()?;
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    changed.then_some(out)
+}
+
 pub fn parse_svg_resources(source: &[u8], resources: Option<&SvgResources>, page: &pyro_raster::PageRasters) -> Result<crate::node::SvgImageData, usvg::Error> {
     let expanded;
     let source = if source.starts_with(&[0x1f, 0x8b]) {
@@ -961,6 +1007,21 @@ pub fn parse_svg_resources(source: &[u8], resources: Option<&SvgResources>, page
     let external_images = std::sync::Mutex::new(Vec::new());
     let embedded = std::sync::Mutex::new(Vec::new());
     let _scratch = page.reserve(source.len().checked_mul(3).ok_or(usvg::Error::ElementsLimitReached)?).map_err(|_| usvg::Error::ElementsLimitReached)?;
+    let env_resolved;
+    let source = if source.windows(4).any(|w| w.eq_ignore_ascii_case(b"env(")) {
+        if let Ok(text) = std::str::from_utf8(source) {
+            if let Some(replaced) = resolve_svg_env_fallbacks(text) {
+                env_resolved = replaced.into_bytes();
+                env_resolved.as_slice()
+            } else {
+                source
+            }
+        } else {
+            source
+        }
+    } else {
+        source
+    };
     let inline = bind_inline_rasters(source, page)?;
     let default_size = svg_root_viewport_size(source).unwrap_or(usvg::Options::default().default_size);
     let after_rasters = inline.as_ref().map_or(source, |entry| entry.0.as_bytes());

@@ -1366,9 +1366,8 @@ fn transitions_from_changes(
     let mut starting = Starting::default();
     let mut hidden = FxHashSet::default();
     for (el, pseudo, before, now) in changes {
-        // The document's own tree only: the rules are the document's (a
-        // document rule does not style a shadow tree's elements).
-        if !dom.in_document_tree(el) {
+        // The document's own tree, plus `<svg:use>` shadow trees (which use document stylesheets).
+        if !in_document_or_svg_use_shadow(dom, el) {
             continue;
         }
         // A `::before`/`::after` whose style changed while both styles generate a box (its
@@ -1439,7 +1438,7 @@ fn transitions_from_changes(
     // moved or resized, another element took the anchor name): its computed values changed, as
     // Chrome computes them to px (WPT css-anchor-position `anchor-transition-eval`, `-name`).
     for (el, (px_before, px_now)) in evals {
-        if !dom.in_document_tree(el) || hidden.contains(&el) {
+        if !in_document_or_svg_use_shadow(dom, el) || hidden.contains(&el) {
             continue;
         }
         let Some(now) = style.stylo_style(dom, el) else { continue };
@@ -1767,10 +1766,30 @@ fn drop_removed_hidden_roots(state: &State, dom: &pyro_dom::Dom) {
     }
     let mut roots = state.hidden_roots.borrow_mut();
     let before = roots.len();
-    roots.retain(|r| dom.in_document_tree(*r));
+    roots.retain(|r| in_document_or_svg_use_shadow(dom, *r));
     if roots.len() != before {
         state.hidden_content.borrow_mut().retain(|d, (r, _)| dom.is_alive(*d) && roots.contains(r));
     }
+}
+
+/// Whether `el` is in the document tree or inside an `<svg:use>` shadow tree rooted in the document tree.
+fn in_document_or_svg_use_shadow(dom: &pyro_dom::Dom, mut el: NodeId) -> bool {
+    for _ in 0..16 {
+        if dom.in_document_tree(el) {
+            return true;
+        }
+        let Ok(root) = dom.root_node(el, false) else { return false };
+        if !dom.is_shadow_root(root).unwrap_or(false) {
+            return false;
+        }
+        let Ok(Some(host)) = dom.fragment_host(root) else { return false };
+        let Ok(e) = dom.element(host) else { return false };
+        if e.name.ns != markup5ever::ns!(svg) || &*e.name.local != "use" {
+            return false;
+        }
+        el = host;
+    }
+    false
 }
 
 /// `el` is now really `display: none`: the hidden content it holds (or is)
@@ -1807,7 +1826,7 @@ fn reveal_hidden_content(
         out
     };
     for (d, before) in revealed {
-        if !dom.in_document_tree(d) || !is_ancestor(dom, root, d) {
+        if !in_document_or_svg_use_shadow(dom, d) || !is_ancestor(dom, root, d) {
             continue;
         }
         // Not rendered yet: still hidden content of a root inside this one
