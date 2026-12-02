@@ -118,6 +118,7 @@ pub(crate) enum QueryKind {
     ShowNotification { title: String, tag: String, options_json: String },
     GetNotifications { tag: String },
     CloseNotification(u64),
+    NavigateClient { client: String, url: String },
 }
 
 /// What a worker's thread tells the browser thread.
@@ -1369,6 +1370,37 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
             })
             .unwrap_or_else(|| "null".to_owned())),
         QueryKind::Unregister => Ok(unregister(&registration).to_string()),
+        QueryKind::NavigateClient { client: id, url } => {
+            let Some(c) = registry
+                .live_clients()
+                .into_iter()
+                .find(|c| c.id == id && registration.shares_storage(c))
+            else {
+                return reply_error("TypeError", "Failed to execute 'navigate' on 'WindowClient': Client is gone.");
+            };
+            let Some(page) = c.page.upgrade() else {
+                return reply_error("TypeError", "Failed to execute 'navigate' on 'WindowClient': Client is gone.");
+            };
+            let same_origin = pyro_net::Url::parse(&url)
+                .ok()
+                .is_some_and(|u| u.origin().ascii_serialization() == registration.origin);
+            page.navigate(crate::page::NavigationRequest {
+                url,
+                target: None,
+                method: "GET".into(),
+                body: None,
+                content_type: None,
+                opener: false,
+                popup: None,
+                window_features: Default::default(),
+                referrer_policy: None,
+                source: None,
+                form_entries: None,
+                replace: false,
+                user_initiated: false,
+            });
+            Ok(if same_origin { client_json(&c) } else { "null".into() })
+        }
         // The Update algorithm for the registration, started by one of its workers. Ignored while a
         // job is under way (the registering job's own script evaluation, an earlier update). The job
         // fetches on the network of the document that registered the worker, which a worker has no

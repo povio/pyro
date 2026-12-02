@@ -1340,11 +1340,18 @@ impl Client {
                 trace!("not chunked, read till eof");
                 Ok(Some((DecodedLength::CLOSE_DELIMITED, false)))
             }
-        } else if let Some(len) = headers::content_length_parse_all(&inc.headers) {
-            Ok(Some((DecodedLength::checked_new(len)?, false)))
         } else if inc.headers.contains_key(header::CONTENT_LENGTH) {
-            debug!("illegal Content-Length header");
-            Err(Parse::content_length_invalid())
+            match headers::content_length_parse_h1_response(&inc.headers) {
+                Ok(Some(len)) => Ok(Some((DecodedLength::checked_new(len)?, false))),
+                Ok(None) => {
+                    trace!("non-numeric Content-Length, read till eof");
+                    Ok(Some((DecodedLength::CLOSE_DELIMITED, false)))
+                }
+                Err(()) => {
+                    debug!("conflicting Content-Length headers");
+                    Err(Parse::content_length_invalid())
+                }
+            }
         } else {
             trace!("neither Transfer-Encoding nor Content-Length");
             Ok(Some((DecodedLength::CLOSE_DELIMITED, false)))

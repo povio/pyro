@@ -2784,14 +2784,29 @@ impl Io {
             }
             return Ok(resp);
         }
-        // Keep the 421 response alive while retrying so hyper's pool opens a fresh connection.
+        // On 421 Misdirected Request, retry once on a fresh connection (bypassing the idle pool,
+        // since the first connection may already have returned to the pool once its short body buffered).
         let _held_421 = result.ok();
+        let fresh_421 = resend_421.then(|| {
+            let tls = if self.shared.ignore_certificate_errors.load(Ordering::Relaxed) {
+                self.shared.tls.insecure()
+            } else {
+                self.shared.tls.verified()
+            };
+            let sessions = if self.shared.ignore_certificate_errors.load(Ordering::Relaxed) {
+                self.insecure_sessions.clone()
+            } else {
+                self.sessions.clone()
+            };
+            http_client(&self.shared.config, &tls, self.shared.proxy.clone(), sessions)
+        });
+        let retry_client = fresh_421.as_ref().unwrap_or(client);
         let mut retry = build(again.0, again.1)?;
         let (interim_tx, mut interim_rx) = tokio::sync::mpsc::unbounded_channel::<(StatusCode, HeaderMap, Instant)>();
         hyper::ext::on_informational(&mut retry, move |resp| {
             let _ = interim_tx.send((resp.status(), resp.headers().clone(), Instant::now()));
         });
-        let fut = client.request(retry);
+        let fut = retry_client.request(retry);
         tokio::pin!(fut);
         let result = loop {
             tokio::select! {

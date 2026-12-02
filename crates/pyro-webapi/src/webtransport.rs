@@ -398,9 +398,9 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         // Fetch standard blocks is a failed connection.
         let secure = crate::secure_context::secure(s, &page);
         let bad_port = pyro_net::is_bad_port(url.port_or_known_default().unwrap_or(443));
-        // CSP `connect-src` and the Connection-Allowlist: a blocked session fails like one that could not connect.
+        // CSP `connect-src`, Connection-Allowlist, and Local Network Access: a blocked session fails like one that could not connect.
         let csp = pyro_net::csp::CspRequest::new(url.clone(), pyro_net::csp::RequestDest::Empty);
-        let blocked = crate::csp::check_request(&page, csp, None).is_err();
+        let blocked = crate::csp::check_request(&page, csp, None).is_err() || !crate::fetch::lna_allowed(&page, &url);
         let net = page.net.borrow().clone();
         let poster = page.remote_poster();
         match (net, poster) {

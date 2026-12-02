@@ -350,8 +350,17 @@
     focus() {
       return PromiseC.reject(new DOMExceptionC("Failed to execute 'focus' on 'WindowClient': Not allowed to focus a window.", 'InvalidAccessError'));
     }
-    navigate() {
-      return PromiseC.reject(new TypeErrorC("Failed to execute 'navigate' on 'WindowClient': Navigation is not supported."));
+    navigate(url) {
+      let resolved;
+      try {
+        resolved = new URL(String(url), self.location.href).href;
+      } catch {
+        return PromiseC.reject(new TypeErrorC("Failed to execute 'navigate' on 'WindowClient': Invalid URL."));
+      }
+      if (resolved === 'about:blank') {
+        return PromiseC.reject(new TypeErrorC("Failed to execute 'navigate' on 'WindowClient': Cannot navigate to about:blank."));
+      }
+      return query('navigateClient', clientData.get(this).id, resolved).then((c) => (c ? client(c) : null));
     }
   }
   tag(WindowClient, 'WindowClient');
