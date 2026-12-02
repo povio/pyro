@@ -2214,7 +2214,6 @@ impl Renderer {
 
     fn collect_transition_boxes(&self, page: u64, root: u64, mut accept: impl FnMut(blitz_dom::NodeId, u64, &str) -> bool) -> (bool, usize) {
         use style::dom::TElement;
-        use style::values::specified::box_::ContentVisibility;
         const MAX_NODES: usize = 16_384;
         const MAX_NAMES: usize = 256;
         let Some(mirror) = self.mirrors.get(&page) else { return (false, 0) };
@@ -2245,7 +2244,7 @@ impl Renderer {
                 let Some(key) = mirror.key_of(id) else { return (false, visited) };
                 collected.push((id, key, name.clone()));
             }
-            if style.get_box().slow_clone_content_visibility() != ContentVisibility::Hidden {
+            if !mirror.doc.content_visibility_skipped(id, false) {
                 if node.children.len() > MAX_NODES - visited - pending.len() { return (false, visited) }
                 pending.extend(node.children.iter().rev().copied());
             }
