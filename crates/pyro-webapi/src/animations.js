@@ -714,17 +714,28 @@
   Object.defineProperty(AnimationTimeline.prototype, Symbol.toStringTag, { value: 'AnimationTimeline', configurable: true });
   Object.defineProperty(DocumentTimeline.prototype, Symbol.toStringTag, { value: 'DocumentTimeline', configurable: true });
   const documentTimeline = new DocumentTimeline();
+  const timelineStateOf = tl => {
+    if (tl === null || tl === undefined) return null;
+    const st = timelines.get(tl);
+    if (st !== undefined) return st;
+    if (!isObject(tl)) return null;
+    const info = native.timelineInfo(tl);
+    if (typeof info === 'number') return { origin: info };
+    if (info === true) return { scroll: true };
+    return null;
+  };
   // (A scroll or view progress timeline's time is a percentage: animations on one stay unresolved
   // for now.)
   const timelineTime = tl => {
     if (tl === null) return null;
-    if (!timelines.get(tl).scroll) return tl.currentTime;
+    const st = timelineStateOf(tl);
+    if (!st || !st.scroll) return tl.currentTime;
     // A scroll or view progress timeline's time: a percentage (the times of animations on it
     // are percentages too, Web Animations 2 "progress-based timelines").
     const t = tl.currentTime;
     return t === null ? null : t.value;
   };
-  const progressBased = a => a.timeline !== null && timelines.get(a.timeline).scroll === true;
+  const progressBased = a => a.timeline !== null && timelineStateOf(a.timeline)?.scroll === true;
   // ----- scroll and view progress timelines (Scroll-driven Animations 1) ----
 
   // A timeline's times are percentages (`CSSUnitValue`s, CSS Typed OM). The scroll position
@@ -1667,8 +1678,9 @@
     // A CSS animation's or transition's object whose effect script removed shows nothing: its
     // CSS run gives no values (the engine's `Scripted.gone`).
     if (!e) {
+      const tst0 = timelineStateOf(a.timeline);
       reportState(a.key, [
-        null, a.cssId, [], a.startTime, a.holdTime, a.rate, a.timeline && !timelines.get(a.timeline).scroll ? timelines.get(a.timeline).origin : null,
+        null, a.cssId, [], a.startTime, a.holdTime, a.rate, tst0 && !tst0.scroll ? tst0.origin : null,
         0, 0, 'none', 0, 1, 0, 'normal', null, 'replace', 1, 0,
       ]);
       return;
@@ -1695,8 +1707,8 @@
     // (On a progress-based timeline: the timing in percentages, and the timeline the engine
     // reads the scroll position of.)
     const t = timingOn(e);
-    const tst = a.timeline !== null ? timelines.get(a.timeline) : null;
-    const scrollRef = tst && tst.scroll
+    const tst = timelineStateOf(a.timeline);
+    const scrollRef = tst && tst.scroll && tst.inset
       ? [tst.subject === null ? tst.source : null, tst.subject, AXES.indexOf(tst.axis) + (tst.nearest ? 4 : 0), tst.inset[0][0], tst.inset[0][1], tst.inset[1][0], tst.inset[1][1], tst.subject === null && tst.source === null ? 1 : 0, tst.subjectPseudo || 0]
       : null;
     // A CSS animation's or transition's own effect has no keyframes (the
@@ -1706,7 +1718,7 @@
       for (const { prop, value } of f.values.values()) text += `${prop}: ${value}; `;
       return [offset, f.easing.text === 'linear' ? null : f.easing.text, f.composite === 'auto' ? null : f.composite, text];
     });
-    const origin = a.timeline && !timelines.get(a.timeline).scroll ? timelines.get(a.timeline).origin : null;
+    const origin = tst && !tst.scroll ? tst.origin : null;
     reportState(a.key, [
       target, a.css !== undefined ? a.cssId : -1, frames, a.startTime, a.holdTime, a.rate, origin,
       t.delay, t.endDelay, t.fill === 'auto' ? 'none' : t.fill, t.iterationStart, t.iterations,
@@ -1914,7 +1926,7 @@
       if (effect !== undefined && effect !== null && !(effects.has(effect))) {
         throw new TypeError("Failed to construct 'Animation': parameter 1 is not of type 'AnimationEffect'.");
       }
-      if (timeline !== undefined && timeline !== null && !timelines.has(timeline)) {
+      if (timeline !== undefined && timeline !== null && !timelineStateOf(timeline)) {
         throw new TypeError("Failed to construct 'Animation': parameter 2 is not of type 'AnimationTimeline'.");
       }
       const a = {
@@ -1944,13 +1956,13 @@
     set timeline(v) {
       const a = brand(animations, this, 'an Animation');
       a.scripted = true;
-      if (v !== null && !timelines.has(v)) throw new TypeError("The provided value is not of type 'AnimationTimeline'.");
+      if (v !== null && !timelineStateOf(v)) throw new TypeError("The provided value is not of type 'AnimationTimeline'.");
       override(a, 'timeline');
       if (v === a.timeline) return;
       // Web Animations 2 "setting the timeline of an animation": to or from a progress-based
       // timeline the animation's times are converted (a time becomes a progress, an
       // auto-aligned start time follows the timeline), as CSS sets it (`setTimelineOf`).
-      if (progressBased(a) || timelines.get(v)?.scroll === true) {
+      if (progressBased(a) || timelineStateOf(v)?.scroll === true) {
         setTimelineOf(a, v);
         return;
       }
@@ -2461,7 +2473,7 @@
   const triggerUnits = new Set();
   let triggerListening = false;
   const TRIGGER_ACTIONS = ['none', 'play', 'play-once', 'play-forwards', 'play-backwards', 'pause', 'reset', 'replay'];
-  const isTimeBased = timeline => timeline === null || timelines.get(timeline).scroll !== true;
+  const isTimeBased = timeline => timeline === null || timelineStateOf(timeline)?.scroll !== true;
   function newTriggerUnit(spec) {
     return { spec, state: 'idle', members: [] };
   }
@@ -3051,7 +3063,7 @@
     const endBefore = endOf(a);
     const progress = ct === null ? null : endBefore > 0 && endBefore !== Infinity ? ct / endBefore : 0;
     a.timeline = next;
-    const toFinite = next !== null && timelines.get(next).scroll;
+    const toFinite = next !== null && timelineStateOf(next)?.scroll;
     if (toFinite) {
       applyPendingRate(a);
       a.autoAlign = true;
@@ -3198,6 +3210,10 @@
         throw new TypeError(transition ? 'Expected a CSSTransition' : 'Expected a CSSAnimation');
     },
     cssObject: id => cssRuns.get(id) ?? null,
+    timelineInfo: tl => {
+      const st = timelines.get(tl);
+      return st === undefined ? null : st.scroll ? true : st.origin;
+    },
     animate, elementAnimations, rootAnimations, cssSync, viewRuns, flushDueFinished, timeline: () => documentTimeline,
   };
 })
