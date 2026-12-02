@@ -6,19 +6,6 @@ Pyro is one npm package, `@povio/pyro`. It contains the browser binaries, the `p
 Pyro was called Lightningpanda up to version 0.0.33, published as `@povio/lightning-panda` with the `lightningpanda` command. The rename moved every name, with no aliases: class `Pyro`, `PYRO_*` environment variables, the `Pyro.*` CDP domain, `@povio/pyro/wright` and `pyro run` for Playwright tests. These docs use the new names. See [Versions](/reference/versions#renamed-from-lightningpanda) for the full mapping.
 :::
 
-## Before the first `@povio/pyro` release {#try-today}
-
-`@povio/pyro` is not on npm yet. The next release is the first published under that name, and the install commands below work from then on. To try Pyro today, either:
-
-- install `@povio/lightning-panda` (0.0.33, `bun add --dev @povio/lightning-panda`) and use the old names from the table in [Versions](/reference/versions#renamed-from-lightningpanda). It lacks the changes made on `main` since 0.0.33; or
-- build the browser from a checkout of the [repository](https://github.com/povio/pyro) (see [Building from source](#building-from-source)), build the client there, install it from the checkout, and point it at your browser. A checkout has no bundled browsers in `native/`, so `PYRO_BIN` is required:
-
-  ```sh
-  (cd /path/to/pyro/packages/pyro && bun install && bun run build)
-  bun add --dev /path/to/pyro/packages/pyro
-  PYRO_BIN=/path/to/pyro/target/release/pyro bunx pyro version
-  ```
-
 ## Install the package
 
 Add it as a development dependency:

@@ -2,10 +2,10 @@
 
 Pyro is a headless browser written in Rust. It runs JavaScript on JavaScriptCore, the engine behind Safari, and never uses V8. Clients drive it over the Chrome DevTools Protocol (CDP). It is built for one job above all others: running browser end-to-end tests quickly and with little memory.
 
-It ships as one npm package, `@povio/pyro`. The package holds the browser binaries for macOS and Linux, the `pyro` CLI, a typed client, a Playwright-compatible test API and a suite runner. You do not need a Rust toolchain, Chrome or Playwright to use it.
+It ships as one npm package, `@povio/pyro`. The package holds the browser binaries for macOS, Linux and Windows (x64, final releases), the `pyro` CLI, a typed client, a Playwright-compatible test API, an MCP server and stateful AI agent CLI, and a suite runner. You do not need a Rust toolchain, Chrome or Playwright to use it.
 
 ::: info Formerly Lightningpanda
-Pyro was called Lightningpanda up to version 0.0.33, published as `@povio/lightning-panda` with the `lightningpanda` command. The rename moved every name (class `Pyro`, `PYRO_*` environment variables, the `Pyro.*` CDP domain, `@povio/pyro/wright` and `pyro run` for Playwright tests), and these docs use the new ones. `@povio/pyro` is not on npm yet: the next release is the first under that name. [Installation](/guide/installation#try-today) says how to try Pyro today; [Versions](/reference/versions#renamed-from-lightningpanda) maps each old name to its new one.
+Pyro was called Lightningpanda up to version 0.0.33, published as `@povio/lightning-panda` with the `lightningpanda` command. The rename moved every name (class `Pyro`, `PYRO_*` environment variables, the `Pyro.*` CDP domain, `@povio/pyro/wright` and `pyro run` for Playwright tests), and these docs use the new ones. [Versions](/reference/versions#renamed-from-lightningpanda) maps each old name to its new one.
 :::
 
 ## Who it is for
@@ -40,7 +40,7 @@ The three paths share one browser and can be mixed in the same project. [Choosin
 - **Web API coverage is partial.** Common application APIs work: DOM, events, fetch and XHR, Web Storage, IndexedDB, workers, WebSocket, Canvas 2D, custom elements, shadow DOM, observers. Others are absent, for example WebGL, WebGPU, WebRTC and `SharedWorker`. See [Web platform support](/reference/web-platform).
 - **Screenshots are not Chromium pixels.** Rendering uses Blitz (Stylo, Taffy, Parley) and a CPU rasterizer. Baselines must come from Pyro itself. See [Rendering](/guide/rendering).
 - **It has no headed mode, trace viewer or Playwright HTML report.** The Playwright module records video and screenshots of failed tests; see [Video](/playwright/runner#video).
-- **It does not run on Windows.** Windows machines can connect to a browser running on macOS or Linux. See [Platforms](/guide/platforms).
+- **Windows x64 is supported on final releases (no fork mode).** Fork mode (`serve --fork`) requires POSIX `fork()` (macOS Apple silicon and Linux). See [Platforms](/guide/platforms).
 
 ## Status
 

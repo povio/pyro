@@ -10,10 +10,6 @@ bun init -y
 bun add --dev @povio/pyro
 ```
 
-::: tip Not on npm yet
-`@povio/pyro` has not been published yet. Until it is, install the client from a checkout and set `PYRO_BIN` as described in [Before the first `@povio/pyro` release](/guide/installation#try-today); every command on this page then works unchanged.
-:::
-
 All three starts use the same small app. Save it as `site/index.html`:
 
 ```html

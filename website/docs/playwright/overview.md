@@ -4,10 +4,6 @@
 
 This section is for teams with an existing Playwright suite. It covers what carries over unchanged, what behaves differently, and what is missing.
 
-::: info Not on npm under this name yet
-`@povio/pyro` is published from its next release on. To try it today, install it from a checkout and set `PYRO_BIN`, or use `@povio/lightning-panda` 0.0.33 with the old names. See [Before the first release](/guide/installation#try-today).
-:::
-
 ## The one-line change
 
 ```ts
