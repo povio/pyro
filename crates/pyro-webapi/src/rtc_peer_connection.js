@@ -1325,7 +1325,10 @@
           const Q = S.P.peer;
           if (Q && !Q.closed) {
             const pairs = matchRemoteReceivers(Q, S.t);
-            for (const { RT } of pairs) {
+            const ssrc = fi.meta && fi.meta.synchronizationSource;
+            const matched = ssrc !== undefined && S.ssrcs ? pairs.filter((p) => S.ssrcs[p.encIdx] === ssrc) : [];
+            const targets = matched.length ? matched : pairs;
+            for (const { RT } of targets) {
               if (RT.receiver.encReadableCtrl) {
                 const meta = O.assign({}, fi.meta, { receiveTime: performance.now() });
                 const rf = isV ? new RTCEncodedVideoFrame(token, { type: fi.type, data: copyBuf.slice(0), meta })
@@ -2732,7 +2735,26 @@
   const matchRemoteReceivers = (Q, T) => {
     const out = [];
     const direct = Q.transceivers.find((x) => !x.stopped && x.mid === T.mid);
-    if (direct && !(T.sender.encodings.length > 1 && T.sender.encodings.every((e) => e.rid !== undefined && Q.transceivers.some((x) => !x.stopped && x.mid === e.rid)))) {
+    if (T.sender.encodings.length > 1) {
+      if (T.sender.encodings.every((e) => e.rid !== undefined && Q.transceivers.some((x) => !x.stopped && x.mid === e.rid))) {
+        for (let i = 0; i < T.sender.encodings.length; i++) {
+          const enc = T.sender.encodings[i];
+          const rt = Q.transceivers.find((x) => !x.stopped && x.mid === enc.rid);
+          if (rt) out.push({ RT: rt, encIdx: i, enc });
+        }
+        return out;
+      }
+      // SDP-munged simulcast (e.g., swapRidAndMidExtensionsInSimulcastOffer) where Q has one m-section per encoding.
+      const qSameKind = Q.transceivers.filter((x) => !x.stopped && x.kind === T.kind);
+      const pSameKind = T.P.transceivers.filter((x) => !x.stopped && x.kind === T.kind);
+      if (pSameKind.length === 1 && qSameKind.length >= T.sender.encodings.length) {
+        for (let i = 0; i < T.sender.encodings.length; i++) {
+          out.push({ RT: qSameKind[i], encIdx: i, enc: T.sender.encodings[i] || { active: true } });
+        }
+        return out;
+      }
+    }
+    if (direct) {
       out.push({ RT: direct, encIdx: 0, enc: T.sender.encodings[0] || { active: true } });
       return out;
     }
@@ -2743,7 +2765,6 @@
         if (rt) out.push({ RT: rt, encIdx: i, enc });
       }
     }
-    if (!out.length && direct) out.push({ RT: direct, encIdx: 0, enc: T.sender.encodings[0] || { active: true } });
     return out;
   };
   const syncMediaTracks = (P) => {
