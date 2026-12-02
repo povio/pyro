@@ -1519,8 +1519,14 @@ impl GeometrySource for BlitzGeometry {
         work: &mut u64,
         child_transitions: &[pyro_dom::geometry::TransitionFrame],
     ) -> Option<Vec<pyro_dom::geometry::TransitionBox>> {
-        RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.capture_transition_budgeted_with_frames(self.page, root, old, pixels, work, &mut 0, child_transitions)?.into_iter().map(|item| pyro_dom::geometry::TransitionBox {
-            key: item.key, name: item.name, size: item.size, transform: item.transform, ink: item.ink, rgba: item.image.map(|image| Arc::new(image.data)), group_styles: item.group_styles, group_classes: item.group_classes, containing_group: item.containing_group, children_border: item.children_border, children_border_insets: item.children_border_insets,
+        RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.capture_transition_budgeted_with_frames(self.page, root, old, pixels, work, &mut 0, child_transitions)?.into_iter().map(|item| {
+            let (rgba, raster_size) = match item.image {
+                Some(image) => (Some(Arc::new(image.data)), (image.width, image.height)),
+                None => (None, (0, 0)),
+            };
+            pyro_dom::geometry::TransitionBox {
+                key: item.key, name: item.name, size: item.size, transform: item.transform, ink: item.ink, rgba, raster_size, group_styles: item.group_styles, group_classes: item.group_classes, containing_group: item.containing_group, children_border: item.children_border, children_border_insets: item.children_border_insets,
+            }
         }).collect()))
     }
 

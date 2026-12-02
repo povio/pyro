@@ -106,6 +106,12 @@ impl HighlightCache {
         self.effective.clear();
     }
 
+    fn any_decoration(&self, mask: u32) -> bool {
+        self.styles
+            .iter()
+            .any(|((_, layer), style)| (mask & (1 << layer)) != 0 && style.as_ref().is_some_and(|s| s.decoration.is_some()))
+    }
+
     fn layer_style(&mut self, doc: &BaseDocument, node_id: NodeId, layer: usize) -> Option<LayerStyle> {
         if let Some((_, style)) = self.styles.iter().find(|(key, _)| *key == (node_id, layer)) {
             return style.clone();
@@ -788,13 +794,36 @@ pub(crate) fn stroke_highlighted_text<S: PaintScene>(
             for (rect, _) in sorted.iter().filter(|(_, m)| *m == mask) {
                 inside.extend(Rect::new(rect.x0, -FAR, rect.x1, FAR).path_elements(0.1));
             }
+            let spans: SmallVec<[(f32, f32); 4]> =
+                pieces.iter().filter(|piece| piece.mask == mask).map(|piece| (piece.x0, piece.x1)).collect();
+            let has_hl_deco = context.highlights.any_decoration(mask);
+            let selected = TextPaintOptions { shadows: false, ..options };
             context.highlights.mask = mask;
             context.highlighting = true;
-            context.highlight_spans = Some(
-                pieces.iter().filter(|piece| piece.mask == mask).map(|piece| (piece.x0, piece.x1)).collect(),
-            );
+            // pyro: paint the highlight's own underline/overline unclipped BEFORE glyphs (their
+            // segments are clamped to `highlight_spans`) so wavy/dotted stroke end-caps are not
+            // clipped at the highlight rect boundary and glyphs draw over them
+            // (WPT `css-target-text-decoration-001`).
+            if has_hl_deco {
+                context.highlight_spans = Some(spans.clone());
+                context.highlight_decorations_only = Some(false);
+                stroke_text(
+                    scene,
+                    std::iter::once(line),
+                    doc,
+                    transform,
+                    selected,
+                    root,
+                    Some(text),
+                    context,
+                    turned,
+                    Some(layout),
+                );
+                context.highlight_decorations_only = None;
+                context.highlight_spans = None;
+            }
+            context.skip_highlight_decorations = has_hl_deco;
             push_clip_path(scene, transform, &inside);
-            let selected = TextPaintOptions { shadows: false, ..options };
             stroke_text(
                 scene,
                 std::iter::once(line),
@@ -807,9 +836,27 @@ pub(crate) fn stroke_highlighted_text<S: PaintScene>(
                 turned,
                 Some(layout),
             );
-            context.highlight_spans = None;
-            context.highlighting = false;
+            context.skip_highlight_decorations = false;
             scene.pop_layer();
+            if has_hl_deco {
+                context.highlight_spans = Some(spans);
+                context.highlight_decorations_only = Some(true);
+                stroke_text(
+                    scene,
+                    std::iter::once(line),
+                    doc,
+                    transform,
+                    selected,
+                    root,
+                    Some(text),
+                    context,
+                    turned,
+                    Some(layout),
+                );
+                context.highlight_decorations_only = None;
+                context.highlight_spans = None;
+            }
+            context.highlighting = false;
         }
         cache = std::mem::take(&mut context.highlights);
     }

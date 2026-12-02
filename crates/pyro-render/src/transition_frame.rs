@@ -3,12 +3,12 @@ use pyro_dom::geometry::TransitionFrame;
 use rustc_hash::FxHashMap;
 
 pub(super) struct Resolved {
-    live: FxHashMap<NodeId, blitz_dom::view_transition::Raster>,
+    live: FxHashMap<(NodeId, bool), blitz_dom::view_transition::Raster>,
     path: Vec<NodeId>,
     installed: bool,
     pub frame: TransitionFrame,
     pub origin: NodeId,
-    pub targets: Vec<Option<NodeId>>,
+    pub targets: Vec<Option<(NodeId, bool)>>,
 }
 
 pub(super) fn resolve_document(
@@ -18,7 +18,10 @@ pub(super) fn resolve_document(
     for frame in frames.iter().filter(|f| f.document == document) {
         if frame.old.len() > 256 || frame.new.len() > 256 || frame.samples.len() > 1024 { continue; }
         let Some(origin) = lookup(frame.root) else { continue };
-        let targets = frame.new.iter().map(|item| lookup(item.key)).collect();
+        let targets = frame.new.iter().map(|item| {
+            let is_bd = (item.key & super::BACKDROP_KEY_BIT) != 0;
+            lookup(item.key & !super::BACKDROP_KEY_BIT).map(|id| (id, is_bd))
+        }).collect();
         out.push(Resolved { origin, frame: frame.clone(), targets, path: Vec::new(), installed: false, live: Default::default() });
     }
 }
@@ -132,6 +135,7 @@ impl Resolved {
                         groups.push(Participant {
                             name: if auto { format!("-ua-vt-{}", item.key) } else { item.name.clone() },
                             target: None,
+                            target_is_backdrop: false,
                             old: None,
                             new: None,
                             containing_group: None,
@@ -151,16 +155,19 @@ impl Resolved {
                             part.children_border = item.children_border.clone();
                             part.children_border_insets = item.children_border_insets;
                         }
-                        rasters[index].0 = item.rgba.as_ref().map(|pixels| opaque(Raster { pixels: pixels.clone(), ink: item.ink, size: item.size }, item.key));
+                        rasters[index].0 = item.rgba.as_ref().map(|pixels| opaque(Raster { pixels: pixels.clone(), ink: item.ink, size: item.size, raster_size: item.raster_size }, item.key));
                     } else {
                         part.new = geometry;
-                        part.target = self.targets[offset];
+                        if let Some((tid, is_bd)) = self.targets[offset] {
+                            part.target = Some(tid);
+                            part.target_is_backdrop = is_bd;
+                            rasters[index].1 = live.remove(&(tid, is_bd)).map(|raster| opaque(raster, item.key));
+                        }
                         part.containing_group = item.containing_group.clone();
                         if !item.children_border.is_empty() {
                             part.children_border = item.children_border.clone();
                             part.children_border_insets = item.children_border_insets;
                         }
-                        rasters[index].1 = part.target.and_then(|id|live.remove(&id)).map(|raster| opaque(raster, item.key));
                     }
                 }
             }
@@ -267,13 +274,16 @@ fn under_base(pixels: &std::sync::Arc<Vec<u8>>, base: [u8; 3]) -> std::sync::Arc
     std::sync::Arc::new(out)
 }
 
-fn record_live(doc: &mut BaseDocument, targets: &[Option<NodeId>], phases:&[(f64,f64)], transforms:&[[f64;6]], budget: &mut pyro_dom::geometry::TransitionAllowance, recordings: &mut usize, threshold: Option<u8>) -> Option<FxHashMap<NodeId, blitz_dom::view_transition::Raster>> {
+fn record_live(doc: &mut BaseDocument, targets: &[Option<(NodeId, bool)>], phases:&[(f64,f64)], transforms:&[[f64;6]], budget: &mut pyro_dom::geometry::TransitionAllowance, recordings: &mut usize, threshold: Option<u8>) -> Option<FxHashMap<(NodeId, bool), blitz_dom::view_transition::Raster>> {
     use anyrender::{ImageRenderer, PaintScene};
     use blitz_dom::view_transition::Raster;
     use kurbo::{Affine, Rect};
     if budget.pixels == 0 || budget.work == 0 { return None; }
-    let ids: Vec<_> = targets.iter().flatten().copied().collect();
-    if ids.is_empty() { return Some(FxHashMap::default()); }
+    let entries: Vec<(NodeId, bool)> = targets.iter().flatten().copied().collect();
+    if entries.is_empty() { return Some(FxHashMap::default()); }
+    let ids: Vec<NodeId> = entries.iter().map(|&(id, _)| id).collect();
+    let is_backdrops: Vec<bool> = entries.iter().map(|&(_, bd)| bd).collect();
+    let non_backdrop_ids: Vec<NodeId> = entries.iter().filter(|&&(_, bd)| !bd).map(|&(id, _)| id).collect();
     let initial = budget.clone();
     super::charge_transition_tree(doc, 1, &mut 16_384, &mut budget.work, &mut budget.pixels)?;
     let repeats = ids.len() as u64 - 1;
@@ -285,45 +295,70 @@ fn record_live(doc: &mut BaseDocument, targets: &[Option<NodeId>], phases:&[(f64
     let geom = super::geometry::Geometry::default();
     let mut sizes = FxHashMap::default();
     let mut inline_rects = Vec::with_capacity(ids.len());
-    for id in &ids {
-        let bounds = doc.get_node(*id)?.final_layout().size;
-        let inline_rect = geom.transition_inline_rect(doc, *id, root);
-        let size = if Some(*id) == root {
-            (viewport.0 as f64, viewport.1 as f64)
-        } else if let Some(r) = inline_rect {
-            (r.width() * scale, r.height() * scale)
+    for &(id, is_bd) in &entries {
+        let (size, inline_rect) = if is_bd {
+            let (_, _, bw, bh) = doc.backdrop_css_rect(id).unwrap_or((0.0, 0.0, 0.0, 0.0));
+            ((bw * scale, bh * scale), None)
         } else {
-            (bounds.width as f64 * scale, bounds.height as f64 * scale)
+            let bounds = doc.get_node(id)?.final_layout().size;
+            let inline_rect = geom.transition_inline_rect(doc, id, root);
+            let size = if Some(id) == root {
+                (viewport.0 as f64, viewport.1 as f64)
+            } else if let Some((r, _)) = inline_rect {
+                (r.width() * scale, r.height() * scale)
+            } else {
+                (bounds.width as f64 * scale, bounds.height as f64 * scale)
+            };
+            (size, inline_rect)
         };
         if !size.0.is_finite() || !size.1.is_finite() { return None; }
         let area = (size.0.ceil() as u64).checked_mul(size.1.ceil() as u64)?;
         budget.pixels = budget.pixels.checked_sub(area)?;
-        sizes.insert(*id,(size,area));
+        sizes.insert((id, is_bd),(size,area));
         inline_rects.push(inline_rect);
     }
     let mut images = FxHashMap::default();
     let mut offsets = phases.iter().zip(transforms);
     let window = (viewport.0 as f64, viewport.1 as f64);
-    doc.set_transition_participants_grouping(&ids, true);
-    let recorded = blitz_paint::record_transition_boxes(doc,&ids,phases,&inline_rects,recordings,&mut budget.work,|id,scene,ink| {
+    doc.set_transition_participants_grouping(&non_backdrop_ids, true);
+    let recorded = blitz_paint::record_transition_boxes(doc,&ids,&is_backdrops,phases,transforms,&inline_rects,recordings,&mut budget.work,|id,is_bd,scene,ink| {
         let (phase, transform) = offsets.next()?;
-        let (size, reserved) = sizes.remove(&id)?;
-        let ink = if Some(id) == root { Rect::new(0.,0.,size.0,size.1) } else { super::clamp_transition_ink(ink, *phase, *transform, window) };
+        let (size, reserved) = sizes.remove(&(id, is_bd))?;
+        let ink = if !is_bd && Some(id) == root { Rect::new(0.,0.,size.0,size.1) } else { super::clamp_transition_ink(ink, *phase, *transform, window) };
         if !ink.is_finite() { return None; }
-        let (width,height) = (ink.width() as u32,ink.height() as u32);
+        let (ink_w, ink_h) = (ink.width(), ink.height());
+        let (base_w, base_h) = (ink_w as u32, ink_h as u32);
+        let [a, b, c, d, _, _] = *transform;
+        let (sx, sy) = (a.hypot(b).clamp(1.0, 4.0), c.hypot(d).clamp(1.0, 4.0));
+        let scaled = (sx - 1.0).abs() > 1e-3 || (sy - 1.0).abs() > 1e-3;
+        let (mut width, mut height) = if scaled && base_w > 0 && base_h > 0 {
+            ((ink_w * sx).round().max(1.0) as u32, (ink_h * sy).round().max(1.0) as u32)
+        } else {
+            (base_w, base_h)
+        };
         let mut data = Vec::new();
-        if width > 0 && height > 0 {
-            if !pyro_canvas::valid_size(width,height) {return None;}
-            budget.pixels = (budget.pixels + reserved).checked_sub(u64::from(width)*u64::from(height))?;
+        if base_w > 0 && base_h > 0 {
+            let avail = budget.pixels + reserved;
+            if !pyro_canvas::valid_size(width, height) || u64::from(width) * u64::from(height) > avail {
+                (width, height) = (base_w, base_h);
+            }
+            if !pyro_canvas::valid_size(width, height) { return None; }
+            budget.pixels = avail.checked_sub(u64::from(width) * u64::from(height))?;
             if !pyro_raster::capture::surface(width.into(), height.into(), 2) { return None; }
             let mut renderer = anyrender_vello_cpu::VelloCpuImageRenderer::with_threads(width, height, 0);
             renderer.set_text_aliasing_threshold(threshold);
-            renderer.render_to_vec(|out| out.append_scene(scene,Affine::translate((-ink.x0,-ink.y0))), &mut data);
+            let raster_xform = if width != base_w || height != base_h {
+                Affine::scale_non_uniform(f64::from(width) / ink_w, f64::from(height) / ink_h)
+                    * Affine::translate((-ink.x0, -ink.y0))
+            } else {
+                Affine::translate((-ink.x0, -ink.y0))
+            };
+            renderer.render_to_vec(|out| out.append_scene(scene, raster_xform), &mut data);
         }
-        images.insert(id,Raster { pixels: std::sync::Arc::new(data),size,ink:[ink.x0-phase.0,ink.y0-phase.1,ink.x1-phase.0,ink.y1-phase.1] });
+        images.insert((id, is_bd), Raster { pixels: std::sync::Arc::new(data), size, ink: [ink.x0 - phase.0, ink.y0 - phase.1, ink.x1 - phase.0, ink.y1 - phase.1], raster_size: (width, height) });
         Some(())
     });
-    doc.set_transition_participants_grouping(&ids, false);
+    doc.set_transition_participants_grouping(&non_backdrop_ids, false);
     recorded?;
     Some(images)
 }

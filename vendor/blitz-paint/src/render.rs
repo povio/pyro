@@ -732,6 +732,14 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// The `::backdrop` of top-layer element `id`: a box filling the painted
     /// area below the element (UA style: `position: fixed; inset: 0`).
     fn paint_backdrop(&self, scene: &mut impl PaintScene, id: NodeId) {
+        if self
+            .dom
+            .transition_paint
+            .as_deref()
+            .is_some_and(|s| s.suppressed_backdrops.contains(&id))
+        {
+            return;
+        }
         let Some(style) = self.dom.backdrop_style(id) else {
             return;
         };
@@ -831,6 +839,47 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 }
             },
         );
+    }
+
+    /// pyro: paints a top-layer element's `::backdrop` pseudo-element at `phase` for view-transition capture.
+    pub(crate) fn render_backdrop_participant(
+        &self,
+        scene: &mut impl PaintScene,
+        id: NodeId,
+        phase: (f64, f64),
+    ) -> Option<(f64, f64)> {
+        let style = self.dom.backdrop_style(id)?;
+        let (_, _, w, h) = self.dom.backdrop_css_rect(id)?;
+        if style.get_inherited_box().visibility == StyloVisibility::Visible {
+            let effects = style.get_effects();
+            let opacity = effects.opacity;
+            let color = style
+                .slow_clone_background_color()
+                .resolve_to_absolute(&style.clone_color());
+            if opacity > 0.0 && color.alpha > 0.0 && self.backgrounds {
+                let rect = Rect::new(phase.0, phase.1, phase.0 + w * self.scale, phase.1 + h * self.scale);
+                self.layer_manager.maybe_with_layer(
+                    scene,
+                    opacity < 1.0,
+                    BlendMode::default(),
+                    opacity,
+                    Affine::IDENTITY,
+                    &rect,
+                    None,
+                    None,
+                    |scene| {
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            color.as_srgb_color(),
+                            None,
+                            &rect,
+                        );
+                    },
+                );
+            }
+        }
+        Some((w, h))
     }
 
     /// pyro: the effects of the inline boxes a float sits in: the product of their opacities and
@@ -1040,6 +1089,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         scene: &mut impl PaintScene,
         id: NodeId,
         offset: (f64, f64),
+        local_root: Option<NodeId>,
     ) -> bool {
         fn holds_child(root: NodeId, children: &[NodeId], target: NodeId) -> bool {
             children.iter().any(|&c| c == target && c != root)
@@ -1078,7 +1128,11 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 x: scaled_pb.left - scroll.x,
                 y: scaled_pb.top - scroll.y,
             };
-            let doc_t = self.doc_transform_of(root_id);
+            let doc_t = if local_root == Some(root_id) {
+                Affine::IDENTITY
+            } else {
+                self.doc_transform_of(root_id)
+            };
             let transform = Affine::translate(offset) * self.scrolled_transform(ifc_node, doc_t);
             let cx = self.element_cx(ifc_node, *layout, transform, None);
             cx.draw_inline_layout(scene, content_position);
@@ -2355,8 +2409,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         cx.draw_image(scene);
                         if let Some(image) = self.dom.transition_paint.as_deref().and_then(|state| state.images.get(&node.id)) {
                             let [left, top, right, bottom] = image.ink;
-                            let (width, height) = ((right - left) as u32, (bottom - top) as u32);
-                            if width != 0 && height != 0 && image.size.0 > 0. && image.size.1 > 0. {
+                            let (ink_w, ink_h) = (right - left, bottom - top);
+                            let (width, height) = if image.raster_size.0 != 0 && image.raster_size.1 != 0 {
+                                image.raster_size
+                            } else {
+                                (ink_w as u32, ink_h as u32)
+                            };
+                            if width != 0 && height != 0 && ink_w > 0. && ink_h > 0. && image.size.0 > 0. && image.size.1 > 0. {
                                 let content_box = cx.frame.content_box;
                                 let container_size = taffy::Size {
                                     width: content_box.width() as f32,
@@ -2402,7 +2461,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                     let draw_transform = cx.transform
                                         * Affine::translate((tx, ty))
                                         * Affine::scale_non_uniform(x_scale, y_scale)
-                                        * Affine::translate((left, top));
+                                        * Affine::translate((left, top))
+                                        * Affine::scale_non_uniform(ink_w / f64::from(width), ink_h / f64::from(height));
                                     let b = cx.style.get_box();
                                     let clip_content = !matches!(b.overflow_x, style::values::computed::Overflow::Visible)
                                         || !matches!(b.overflow_y, style::values::computed::Overflow::Visible)

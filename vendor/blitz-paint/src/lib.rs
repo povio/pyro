@@ -130,11 +130,13 @@ pub fn paint_scene_for_device_clipped(
 pub fn record_transition_boxes(
     doc: &mut BaseDocument,
     participants: &[NodeId],
+    is_backdrop: &[bool],
     phases: &[(f64,f64)],
-    inline_rects: &[Option<kurbo::Rect>],
+    transforms: &[[f64; 6]],
+    inline_rects: &[Option<(kurbo::Rect, Option<NodeId>)>],
     recordings: &mut usize,
     work: &mut u64,
-    mut consume: impl FnMut(NodeId, Scene, kurbo::Rect) -> Option<()>,
+    mut consume: impl FnMut(NodeId, bool, Scene, kurbo::Rect) -> Option<()>,
 ) -> Option<()> {
     if participants.len() > 256 || doc.tree().len() > 16_384 { return None; }
     if participants.is_empty() { return Some(()); }
@@ -145,21 +147,39 @@ pub fn record_transition_boxes(
     let scale = doc.viewport().scale_f64();
     let (width, height) = doc.viewport().window_size;
     let widgets = HashMap::new();
-    let named = participants.iter().copied().collect();
+    let named: std::collections::HashSet<NodeId> = participants
+        .iter()
+        .zip(is_backdrop)
+        .filter(|&(_, &bd)| !bd)
+        .map(|(&id, _)| id)
+        .collect();
     let mut painter = BlitzDomPainter::new(doc, scale, width, height, 0.0, 0.0, &widgets);
     painter.transition_children = Some(&named);
-    painter.draw_text_context.borrow_mut().transition_exclude = Some(participants.to_vec());
-    if phases.len() != participants.len() || inline_rects.len() != participants.len() { return None; }
-    pyro_raster::capture::scope(work, |budget| { let mut painter = painter; painter.capture_budget = Some(budget); for ((&id,&phase), &inline_rect) in participants.iter().zip(phases).zip(inline_rects) {
+    let non_backdrop: Vec<NodeId> = named.iter().copied().collect();
+    painter.draw_text_context.borrow_mut().transition_exclude = Some(non_backdrop);
+    if phases.len() != participants.len()
+        || transforms.len() != participants.len()
+        || inline_rects.len() != participants.len()
+        || is_backdrop.len() != participants.len()
+    {
+        return None;
+    }
+    pyro_raster::capture::scope(work, |budget| { let mut painter = painter; painter.capture_budget = Some(budget); for ((((&id, &bd), &phase), &xform), &inline_rect) in participants.iter().zip(is_backdrop).zip(phases).zip(transforms).zip(inline_rects) {
         if !budget.take(1) { return None; }
         let node = doc.get_node(id)?;
         painter.top_layer_root.set(Some(id));
         painter.draw_text_context.borrow_mut().transition_root = Some(id);
         *recordings += 1;
         let mut scene = Scene::new();
-        let local = if let Some(r) = inline_rect {
+        let linear = kurbo::Affine::new([xform[0], xform[1], xform[2], xform[3], 0.0, 0.0]);
+        let local = text::with_glyph_grid_device(linear, || if bd {
+            let (bw, bh) = painter
+                .render_backdrop_participant(&mut capture::Recording(&mut scene, budget), id, phase)
+                .unwrap_or((0.0, 0.0));
+            kurbo::Rect::new(phase.0, phase.1, bw * scale + phase.0, bh * scale + phase.1)
+        } else if let Some((r, local_root)) = inline_rect {
             let offset = (phase.0 - r.x0 * scale, phase.1 - r.y0 * scale);
-            painter.render_inline_participant(&mut capture::Recording(&mut scene, budget), id, offset);
+            painter.render_inline_participant(&mut capture::Recording(&mut scene, budget), id, offset, local_root);
             kurbo::Rect::new(phase.0, phase.1, r.width() * scale + phase.0, r.height() * scale + phase.1)
         } else {
             let size = node.final_layout().size;
@@ -168,10 +188,10 @@ pub fn record_transition_boxes(
                 painter.render_element(&mut capture::Recording(&mut scene, budget), id, parent, kurbo::Rect::new(-1e7, -1e7, 1e7, 1e7));
             }
             kurbo::Rect::new(phase.0, phase.1, size.width as f64 * scale+phase.0, size.height as f64 * scale+phase.1)
-        };
+        });
         if budget.exhausted.get() { return None; }
         let ink = bounds::scene_bounds(&scene.commands).map_or(local, |bounds| local.union(bounds));
-        consume(id, scene, ink.expand())?;
+        consume(id, bd, scene, ink.expand())?;
     }
     Some(()) })?
 }
