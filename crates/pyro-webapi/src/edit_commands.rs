@@ -474,7 +474,11 @@ impl Flat {
     fn text(&self, a: u32, b: u32) -> String {
         let mut b = (b as usize).min(self.units.len());
         let a = (a as usize).min(b);
-        // A selection ending at the end of a block does not take the block's line break.
+        // Skip trailing replaced-element OBJECT markers outside the selected block, then drop
+        // a block-boundary line break at the end of the selection.
+        while b > a && self.units[b - 1] == OBJECT {
+            b -= 1;
+        }
         if b > a && self.seps.binary_search(&(b as u32 - 1)).is_ok() {
             b -= 1;
         }

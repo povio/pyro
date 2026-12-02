@@ -1737,6 +1737,9 @@ impl JsClass for MouseEvent {
             target_value(s, &e.page, k)
         });
         def.getter("fromElement", |s, e| {
+            if e.iface == EventInterface::PointerEvent {
+                return Ok(s.null());
+            }
             let st = e.state.borrow();
             let k = match st.ty.as_str() {
                 "mouseout" | "mouseleave" => st.target,
@@ -1748,6 +1751,9 @@ impl JsClass for MouseEvent {
             target_value(s, &e.page, k)
         });
         def.getter("toElement", |s, e| {
+            if e.iface == EventInterface::PointerEvent {
+                return Ok(s.null());
+            }
             let st = e.state.borrow();
             let k = match st.ty.as_str() {
                 "mouseout" | "mouseleave" => e.fields.borrow().related_target,

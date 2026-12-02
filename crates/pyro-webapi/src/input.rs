@@ -364,11 +364,15 @@ pub fn focus_element_with_transition(page: &Rc<PageDom>, el: NodeId, token: &Foc
             }
         }
     }
-    if is_text_control(&page.dom.borrow(), el) {
+    let text_ctrl = is_text_control(&page.dom.borrow(), el);
+    if text_ctrl {
         page.editing_target.set(Some(el));
     }
     page.caret_hidden.set(false);
     crate::editing::caret_on_focus(page, el);
+    if text_ctrl {
+        page.last_selected_control.set(Some(el));
+    }
     page.remember_focus_value(el);
     multifield_on_focus(page, el);
     let scrolled = if token.prevents_scroll() {
@@ -479,7 +483,7 @@ pub(crate) fn blur_if_focus_disabled(page: &Rc<PageDom>, owner: NodeId, attribut
 /// Firefox and the spec's focus fixup rule fire nothing; Chromium-based
 /// browsers do (MDN, "Element: blur event").
 pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool) {
-    let focused = {
+    let (focused, prev_anchor) = {
         let dom = page.dom.borrow();
         let Some(f) = dom.focused(page.document()).ok().flatten() else { return };
         let inside = dom.is_connected(node).unwrap_or(false)
@@ -488,7 +492,42 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
         if !inside {
             return;
         }
-        f
+        // HTML "sequential focus navigation starting point": remember a connected element immediately
+        // before the removed subtree so pressing Tab continues from where the focused element was.
+        let prev = if children_only {
+            Some(node)
+        } else {
+            let mut cur = dom.prev_sibling(node).ok().flatten();
+            let mut found = None;
+            while let Some(sib) = cur {
+                if dom.element(sib).is_ok() {
+                    let mut p = sib;
+                    while let Ok(Some(last)) = dom.last_child(p) {
+                        if dom.element(last).is_ok() {
+                            p = last;
+                        } else {
+                            let mut prev_el = dom.prev_sibling(last).ok().flatten();
+                            while let Some(e) = prev_el {
+                                if dom.element(e).is_ok() {
+                                    break;
+                                }
+                                prev_el = dom.prev_sibling(e).ok().flatten();
+                            }
+                            if let Some(e) = prev_el {
+                                p = e;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    found = Some(p);
+                    break;
+                }
+                cur = dom.prev_sibling(sib).ok().flatten();
+            }
+            found.or_else(|| dom.parent_element(node).ok().flatten())
+        };
+        (f, prev)
     };
     blur_element(page, focused);
     // The blur left nothing focused and the removal follows: this is the focus fixup rule's reset
@@ -498,6 +537,9 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
     if let Ok(doc) = dom.node_document(focused) {
         if dom.focused(doc).ok().flatten().is_none() {
             dom.queue_focus_reset(doc);
+            if prev_anchor.is_some() {
+                page.sequential_start.set(prev_anchor);
+            }
         }
     }
 }
@@ -4260,8 +4302,9 @@ pub(crate) fn update_hover_after_task(page: &Rc<PageDom>) {
         HOVER_UPDATE_DELAY,
         Box::new(move || {
             if let Some(page) = weak.upgrade() {
-                page.hover_update_queued.set(false);
-                update_hover_now(&page);
+                if page.hover_update_queued.replace(false) {
+                    update_hover_now(&page);
+                }
             }
         }),
     );
@@ -4271,6 +4314,13 @@ pub(crate) fn update_hover_after_task(page: &Rc<PageDom>) {
 /// a stationary pointer (WPT `dom/nodes/moveBefore/hover-style-update.html`).
 pub fn flush_move_hover(page: &Rc<PageDom>) {
     if page.hover_dirty_on_frame.replace(false) {
+        update_hover_now(page);
+    }
+}
+
+/// Flush any queued hover re-hit-test during the rendering update (before rAF callbacks).
+pub fn flush_hover_update(page: &Rc<PageDom>) {
+    if page.hover_update_queued.replace(false) {
         update_hover_now(page);
     }
 }
@@ -4513,19 +4563,25 @@ fn text_select_move(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
         drag.started = true;
         page.text_drag.set(Some(drag));
     }
+    let anchor_editable = crate::editing::editing_host(&page.dom.borrow(), anchor.0).is_some();
+    if !anchor_editable && page.layout().user_select_none(&page.dom.borrow(), target) {
+        return;
+    }
     let (hit, _) = caret_in(page, target, m, false);
     let focus = {
         let dom = page.dom.borrow();
         let layout = page.layout();
         if !layout.user_select_none(&dom, hit.0) {
             Some(hit)
-        } else {
+        } else if anchor_editable {
+            let host = crate::editing::editing_host(&dom, anchor.0);
             let after = crate::editing::compare(page, (hit.0, 0), anchor) > 0;
             let result = layout.text_result(&dom);
-            let runs = result
-                .text_runs
-                .iter()
-                .filter(|r| dom.is_connected(r.node).unwrap_or(false) && !layout.user_select_none(&dom, r.node));
+            let runs = result.text_runs.iter().filter(|r| {
+                dom.is_connected(r.node).unwrap_or(false)
+                    && !layout.user_select_none(&dom, r.node)
+                    && crate::editing::editing_host(&dom, r.node) == host
+            });
             if after {
                 runs.filter(|r| crate::editing::compare(page, (r.node, r.end), (hit.0, 0)) < 0)
                     .map(|r| (r.node, r.end))
@@ -4535,6 +4591,8 @@ fn text_select_move(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
                     .map(|r| (r.node, r.start))
                     .min_by(|a, b| crate::editing::compare(page, *a, *b).cmp(&0))
             }
+        } else {
+            None
         }
     };
     let live = |n: NodeId| page.dom.borrow().is_connected(n).unwrap_or(false);
@@ -4884,6 +4942,37 @@ fn dispatch_mouse_inner(
                 let extended = m.modifiers.shift && closest_link(page, target).is_none() && crate::editing::extend_on_press(page, target);
                 if !extended {
                     crate::editing::caret_on_press(page, target);
+                    // A press inside a text entry control places its caret at the clicked offset
+                    // regardless of `user-select` (used `user-select` is always `contain` on controls).
+                    let control_offset = {
+                        let dom = page.dom.borrow();
+                        if crate::editing::is_text_entry_control(&dom, target) {
+                            let value = dom.value(target).unwrap_or_default();
+                            let utf16_len = pyro_dom::dom::utf16_len(&value);
+                            let layout = page.layout();
+                            let mut best: Option<((f64, f64), u32)> = None;
+                            for i in 0..=utf16_len {
+                                let Some(r) = layout.value_range_rects(&dom, target, i, i).into_iter().next() else { continue };
+                                let dy = if m.y < r.y { r.y - m.y } else if m.y > r.y + r.height { m.y - (r.y + r.height) } else { 0.0 };
+                                let dx = (m.x - r.x).abs();
+                                let key = (dy, dx);
+                                if best.is_none_or(|(b, _)| key < b) {
+                                    best = Some((key, i));
+                                }
+                            }
+                            best.map(|(_, i)| i)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(off) = control_offset {
+                        let mut dom = page.dom.borrow_mut();
+                        let prev = dom.selection(target).ok();
+                        if dom.set_selection_range(target, off, off).is_ok() && prev != Some((off, off)) {
+                            drop(dom);
+                            crate::editing::queue_selectionchange(page);
+                        }
+                    }
                 }
             }
             if place_caret {
@@ -5410,7 +5499,19 @@ fn touch_pan_chain(page: &PageDom, target: NodeId) -> Vec<(NodeId, u8)> {
     let mut chain = Vec::new();
     let mut cur = Some(target);
     while let Some(el) = cur {
-        chain.push((el, layout.style().computed(&dom, el).map_or(0, |c| c.pan_denied)));
+        // Pointer Events 3: `touch-action` does not apply to non-replaced inline elements,
+        // table rows, row groups, table columns, or column groups.
+        let display = layout.computed_style_value(&dom, el, "display");
+        let replaced = dom.element(el).is_ok_and(|e| {
+            matches!(
+                &*e.name.local,
+                "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "audio" | "input" | "textarea" | "select" | "svg"
+            )
+        });
+        let ignored = (display == "inline" && !replaced)
+            || matches!(display.as_str(), "table-row" | "table-row-group" | "table-header-group" | "table-footer-group" | "table-column" | "table-column-group");
+        let denied = if ignored { 0 } else { layout.style().computed(&dom, el).map_or(0, |c| c.pan_denied) };
+        chain.push((el, denied));
         cur = flat_parent_element(&dom, el);
     }
     if chain.iter().all(|&(_, denied)| denied == 0) {
@@ -5496,7 +5597,8 @@ fn pan_scroll(page: &Rc<PageDom>, start: NodeId, pan: &mut TouchPan, finger: (f6
             let to = layout.clamp_scroll_position(&dom, node, want);
             layout.set_scroll_position(&dom, node, to)
         };
-        for (axis, d) in [finger.0, finger.1].into_iter().enumerate() {
+        let order = if finger.1.abs() > finger.0.abs() { [(1usize, finger.1), (0usize, finger.0)] } else { [(0usize, finger.0), (1usize, finger.1)] };
+        for (axis, d) in order {
             // Content follows the finger: the scroll offset moves the other way.
             let amount = -(d.round().clamp(i32::MIN as f64 + 1.0, i32::MAX as f64) as i32);
             if amount == 0 {
@@ -5543,6 +5645,11 @@ fn pan_scroll(page: &Rc<PageDom>, start: NodeId, pan: &mut TouchPan, finger: (f6
                     }
                     if chosen.is_some() || contained {
                         pan.latch[axis] = Some(chosen);
+                        // Lock the gesture to the latched scroll node so changing direction mid-swipe
+                        // does not chain to a different scroller on the perpendicular axis.
+                        if pan.latch[1 - axis].is_none() && chosen.is_some() {
+                            pan.latch[1 - axis] = Some(chosen);
+                        }
                     }
                     chosen
                 }

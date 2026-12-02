@@ -884,7 +884,6 @@ fn define_child_node<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
         // The context node itself may have moved into the fragment.
         let still_child = dom.parent(n.id).js()? == Some(parent);
         match c {
-            Some(c) if c == n.id => {}
             Some(c) if still_child => {
                 dom.replace_child(parent, c, n.id).js()?;
             }

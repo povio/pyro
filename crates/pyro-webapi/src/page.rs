@@ -441,6 +441,7 @@ pub struct PageDom {
     pub(crate) aria_refs: RefCell<FxHashMap<(NodeId, &'static str), crate::html::AriaRefs>>,
     pub(crate) focus_transition: RefCell<Option<FocusTransition>>,
     pub(crate) editing_target: Cell<Option<NodeId>>,
+    pub(crate) last_selected_control: Cell<Option<NodeId>>,
     /// Set when an editing host is blurred so the caret is hidden until refocused.
     pub(crate) caret_hidden: Cell<bool>,
     clicking: RefCell<Vec<NodeId>>,
@@ -1475,6 +1476,7 @@ impl PageDom {
             aria_refs: RefCell::new(FxHashMap::default()),
             focus_transition: RefCell::new(None),
             editing_target: Cell::new(None),
+            last_selected_control: Cell::new(None),
             caret_hidden: Cell::new(false),
             clicking: RefCell::new(Vec::new()),
             submitting: RefCell::new(Vec::new()),
@@ -3736,12 +3738,12 @@ impl PageDom {
         // HTML "update the rendering": the ResizeObserver step comes before the IntersectionObserver
         // one, so its notification task is queued first (WPT resize-observer `ordering`).
         crate::resize_observer::after_task(self);
+        crate::animation_events::after_task(self);
+        crate::smil::after_task(self);
         crate::intersection_observer::after_task(self);
         self.frame_resize_after_task();
         self.visual_viewport_after_task();
         crate::layout_api::schedule_scroll_clamp(self);
-        crate::animation_events::after_task(self);
-        crate::smil::after_task(self);
         crate::input::update_hover_after_task(self);
         self.url_params_helpers.borrow_mut().retain(|realm, _| {
             self.realms.borrow().get(realm).and_then(|r| r.upgrade()).is_some_and(|r| !r.is_disposed())

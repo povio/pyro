@@ -1165,6 +1165,10 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // HTML "update the rendering" Step 10: evaluate media queries and report changes,
     // after Step 9 scroll steps and before Step 11 animations.
     pyro_webapi::PageDom::run_pending_media_queries();
+    pyro_webapi::input::flush_hover_update(&w.target.page);
+    for frame in &frame_tree_extra {
+        pyro_webapi::input::flush_hover_update(frame);
+    }
     pyro_webapi::popover::check_select_picker_appearances(&w.target.page);
     // pyro: the frame determines `content-visibility: auto` relevance anew (CSS Contain 2 § 4.1).
     pyro_webapi::layout_api::content_visibility_frame(&w.target.page);
@@ -1255,6 +1259,11 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // HTML "update the rendering": the ResizeObserver step, after the callbacks' and the style
     // update's changes (no work without an observer, or when the layout did not change).
     pyro_webapi::resize_observer::rendering_step(&w.target.page);
+    // HTML "update the rendering": update intersection observations after ResizeObserver.
+    pyro_webapi::intersection_observer::after_task(&w.target.page);
+    for frame in &frame_tree_extra {
+        pyro_webapi::intersection_observer::after_task(frame);
+    }
     // HTML-in-Canvas: the `paint` events of `<canvas content=drawable>` (none without one).
     pyro_webapi::html_in_canvas::run_paint_step(&w.target.page);
     w.target.page.sync_frame_resources();
