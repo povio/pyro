@@ -2416,18 +2416,20 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     }
                     // pyro: the stacking contexts with a negative z-index go under the box's own
                     // inline content (CSS 2.1 Appendix E, step 3 before step 7).
-                    cx.register_negative_inline_spans(content_position);
-                    cx.draw_neg_z_children(scene, cx.transform, child_clip_rect);
+                    let drawable_canvas = cx.element.is_drawable_canvas();
+                    if !drawable_canvas {
+                        cx.register_negative_inline_spans(content_position);
+                        cx.draw_neg_z_children(scene, cx.transform, child_clip_rect);
+                    }
                     // pyro: HTML-in-Canvas: a canvas with content=drawable whose children are all
                     // inline is an inline root; that content is laid out, not painted in place.
-                    let drawable_canvas = cx.element.is_drawable_canvas();
                     if !hidden && !drawable_canvas {
                         cx.draw_marker(scene, content_position);
                     }
                     if !drawable_canvas {
                         cx.draw_inline_layout(scene, content_position);
+                        cx.draw_children_above(scene, cx.transform, child_clip_rect);
                     }
-                    cx.draw_children_above(scene, cx.transform, child_clip_rect);
                     if !cx.has_positioned_level_children() && !drawable_canvas {
                         cx.draw_inline_boxes_over_atomics(scene, content_position);
                     }
@@ -8898,7 +8900,7 @@ impl ElementCx<'_, '_> {
         if let Some(privacy) = &self.context.privacy
             && let Some(image) = self.element.image_data()
         {
-            if !matches!(&*self.element.name.local, "img" | "input" | "image" | "video" | "embed" | "object" | "svg") {
+            if !matches!(&*self.element.name.local, "img" | "input" | "image" | "video" | "embed" | "object" | "svg" | "canvas") {
                 privacy.unclassified.set(true);
             } else if !privacy.admit(image) {
                 return;

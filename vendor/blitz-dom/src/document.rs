@@ -4440,15 +4440,16 @@ impl BaseDocument {
     #[cfg(feature = "svg")]
     pub fn inline_svg_for_privacy(&self, node_id: NodeId, width: f32, height: f32) -> Option<Arc<crate::node::SvgImageData>> {
         let node = self.get_node(node_id)?;
-        let (mut source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)));
+        let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)));
+        let mut source = self.with_cross_svg_references(self.with_svg_sprites(source));
         // A filter with the image of an opaque response is not applied (its `url(#id)` is `none`,
-        // which makes the whole `filter` value invalid).
-        for id in self.opaque_filter_ids(node_id) {
+        // which makes the whole `filter` value invalid) — including filters referenced from
+        // outside `node_id` (e.g. inside an external `<mask>`).
+        for id in self.opaque_filter_ids(self.root_node().id) {
             for quote in ["", "\"", "'"] {
                 source = source.replace(&format!("url({quote}#{id}{quote})"), "none");
             }
         }
-        let source = self.with_cross_svg_references(self.with_svg_sprites(source));
         let resources = self.svg_images_for_paint();
         crate::util::parse_svg_resources(source.as_bytes(), Some(&resources), &self.raster_budget).ok().map(|mut svg| {
             if svg.intrinsic_dimensions.view_box.is_none() {
@@ -4527,15 +4528,25 @@ impl BaseDocument {
     }
 
     pub(crate) fn with_svg_sprites(&self, mut svg: String) -> String {
-        // pyro: HTML-in-Canvas privacy: a sprite file is fetched without a record of its origin
-        // (`SvgResource::opaque` is false for all), so none is merged into what a canvas a page
-        // can read back is painted from: the `<use>` of one draws nothing there.
-        if self.svg_sprites.is_empty() || blitz_dom_privacy_paint() {
+        if self.svg_sprites.is_empty() {
             return svg;
         }
+        let privacy = blitz_dom_privacy_paint();
         let mut defs = String::new();
         const MAX_EXPANDED: usize = 8 << 20;
         for (href, sprite) in &self.svg_sprites {
+            // HTML-in-Canvas privacy: only inline same-origin SVG sprites (cross-origin `<use>`
+            // is already rejected by `resolve_sprite`, checked again here as defense-in-depth).
+            if privacy {
+                let same_origin = self
+                    .url()
+                    .join(href)
+                    .ok()
+                    .is_some_and(|u| u.origin() == self.url().origin());
+                if !same_origin {
+                    continue;
+                }
+            }
             let attr = format!("href=\"{}\"", href.replace('&', "&amp;").replace('"', "&quot;"));
             let count = svg.matches(&attr).count();
             if count == 0 { continue; }
@@ -4574,14 +4585,7 @@ impl BaseDocument {
         if !svg.contains("(#") && !svg.contains("href=\"#") {
             return svg;
         }
-        // pyro: HTML-in-Canvas privacy: a resource defined outside the painted subtree (a gradient,
-        // pattern, marker, filter, mask or clip path of another `<svg>`) is not read by it: its
-        // colours (`currentColor` of the link around it) and images are the page's, not the
-        // subtree's. The reference is then unresolved, and drawn as usvg draws one (none, or no
-        // paint).
-        if blitz_dom_privacy_paint() {
-            return svg;
-        }
+        let privacy = blitz_dom_privacy_paint();
         fn referenced(text: &str, out: &mut Vec<String>) {
             for (open, close) in [("url(#", ')'), ("href=\"#", '"')] {
                 let mut rest = text;
@@ -4637,10 +4641,19 @@ impl BaseDocument {
             };
             let resource = node.element_data().is_some_and(|data| {
                 data.name.ns == markup5ever::ns!(svg)
-                    && (matches!(
-                        data.name.local.as_ref(),
-                        "filter" | "clipPath" | "mask" | "linearGradient" | "radialGradient" | "pattern" | "marker"
-                    ) || use_ids.contains(&id))
+                    && if privacy {
+                        // In HTML-in-Canvas privacy mode, allow `<use>` targets, `<mask>`s, and
+                        // non-opaque `<filter>`s (serialized with unvisited colors and without
+                        // opaque images; opaque `<filter>`s are stripped so they do not render).
+                        use_ids.contains(&id)
+                            || &*data.name.local == "mask"
+                            || (&*data.name.local == "filter" && !self.filter_has_opaque_image(node.id))
+                    } else {
+                        matches!(
+                            data.name.local.as_ref(),
+                            "filter" | "clipPath" | "mask" | "linearGradient" | "radialGradient" | "pattern" | "marker"
+                        ) || use_ids.contains(&id)
+                    }
             });
             // pyro: nor one in contents `content-visibility: hidden` skips (CSS Contain 2 § 4.1:
             // not rendered, its resources neither; WPT css-contain

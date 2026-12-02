@@ -73,11 +73,24 @@ pub(crate) fn resolve_sprites(
     sources: &mut HashMap<(String, String), Arc<SvgResource>>,
     fetcher: &Arc<dyn Fetcher>,
     timeout: Duration,
-) {
-    let Ok(base) = url::Url::parse(base) else { return };
+) -> Vec<String> {
+    let Ok(base) = url::Url::parse(base) else { return Vec::new() };
+    let mut pending = Vec::new();
+    let mut changed = false;
     for href in hrefs {
-        let _ = resolve_sprite(doc, href, &base, scope, sources, fetcher, timeout);
+        let before = doc.svg_sprites.len();
+        if resolve_sprite(doc, href.clone(), &base, scope, sources, fetcher, timeout).is_err()
+            && !pending.contains(&href)
+        {
+            pending.push(href);
+        } else if doc.svg_sprites.len() != before {
+            changed = true;
+        }
     }
+    if changed {
+        doc.damage_inline_svgs();
+    }
+    pending
 }
 
 fn resolve_sprite(doc: &mut BaseDocument, href: String, base: &url::Url, scope: &str,
@@ -159,10 +172,11 @@ pub(crate) fn resolve_images(
     sources: &mut HashMap<(String, String), Arc<SvgResource>>,
     fetcher: &Arc<dyn Fetcher>,
     timeout: Duration,
-) {
+) -> Vec<String> {
     const MAX_BYTES: usize = 8 << 20;
-    let Ok(base) = url::Url::parse(base) else { return };
+    let Ok(base) = url::Url::parse(base) else { return Vec::new() };
     let mut changed = false;
+    let mut pending = Vec::new();
     for href in hrefs {
         if doc.svg_images.read().unwrap().contains_key(&href) {
             continue;
@@ -172,7 +186,12 @@ pub(crate) fn resolve_images(
         let data = match sources.get(&key).filter(|source| source.belongs_to(&doc.raster_budget)) {
             Some(data) => data.clone(),
             None => {
-                let Ok(response) = fetch_image(fetcher, &key.1, timeout) else { continue };
+                let Ok(response) = fetch_image(fetcher, &key.1, timeout) else {
+                    if !pending.contains(&href) {
+                        pending.push(href);
+                    }
+                    continue;
+                };
                 if response.body.is_empty() || response.body.len() > MAX_BYTES {
                     continue;
                 }
@@ -187,6 +206,7 @@ pub(crate) fn resolve_images(
     if changed {
         doc.damage_inline_svgs();
     }
+    pending
 }
 
 /// The external SVG `<image>`/`<feImage>` hrefs of a fresh document. (Walked, not selected: a

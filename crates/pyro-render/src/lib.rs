@@ -1900,29 +1900,39 @@ impl Renderer {
                         m.doc.set_content_visibility_state(state);
                     }
                 }
-                let images = mirror::take_svg_image_hrefs();
-                if let (false, Some(m)) = (images.is_empty(), self.mirrors.get_mut(&live.page)) {
-                    svg_use::resolve_images(
-                        &mut m.doc,
-                        images,
-                        &snap.base_url,
-                        &snap.resource_scope,
-                        &mut self.svg_images,
-                        fetcher,
-                        self.fetch_timeout,
-                    );
+                let mut images = mirror::take_svg_image_hrefs();
+                if let Some(m) = self.mirrors.get_mut(&live.page) {
+                    if !m.pending_svg_images.is_empty() {
+                        images.extend(std::mem::take(&mut m.pending_svg_images));
+                    }
+                    if !images.is_empty() {
+                        m.pending_svg_images = svg_use::resolve_images(
+                            &mut m.doc,
+                            images,
+                            &snap.base_url,
+                            &snap.resource_scope,
+                            &mut self.svg_images,
+                            fetcher,
+                            self.fetch_timeout,
+                        );
+                    }
                 }
-                let hrefs = mirror::take_sprite_hrefs();
-                if let (false, Some(m)) = (hrefs.is_empty(), self.mirrors.get_mut(&live.page)) {
-                    svg_use::resolve_sprites(
-                        &mut m.doc,
-                        hrefs,
-                        &snap.base_url,
-                        &snap.resource_scope,
-                        &mut self.sprites,
-                        fetcher,
-                        self.fetch_timeout,
-                    );
+                let mut hrefs = mirror::take_sprite_hrefs();
+                if let Some(m) = self.mirrors.get_mut(&live.page) {
+                    if !m.pending_sprites.is_empty() {
+                        hrefs.extend(std::mem::take(&mut m.pending_sprites));
+                    }
+                    if !hrefs.is_empty() {
+                        m.pending_sprites = svg_use::resolve_sprites(
+                            &mut m.doc,
+                            hrefs,
+                            &snap.base_url,
+                            &snap.resource_scope,
+                            &mut self.sprites,
+                            fetcher,
+                            self.fetch_timeout,
+                        );
+                    }
                 }
                 if let Some((hovered, focused)) = live.interaction {
                     // Restyled and laid out by the settle below.
@@ -4120,6 +4130,37 @@ impl Renderer {
         let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
         let subpixel = self.subpixel_text_positioning;
         let m = self.mirrors.get_mut(&page)?;
+        // Retry any external SVG `<image>`/`<feImage>` or `<use>` sprites whose async network
+        // fetches finished since the last mirror sync.
+        if !m.pending_svg_images.is_empty() || !m.pending_sprites.is_empty() {
+            let fetcher = m.bridge.fetcher();
+            let base = m.base_url.clone();
+            let scope = m.scope.clone();
+            if !m.pending_svg_images.is_empty() {
+                let pending = std::mem::take(&mut m.pending_svg_images);
+                m.pending_svg_images = svg_use::resolve_images(
+                    &mut m.doc,
+                    pending,
+                    &base,
+                    &scope,
+                    &mut self.svg_images,
+                    &fetcher,
+                    self.fetch_timeout,
+                );
+            }
+            if !m.pending_sprites.is_empty() {
+                let pending = std::mem::take(&mut m.pending_sprites);
+                m.pending_sprites = svg_use::resolve_sprites(
+                    &mut m.doc,
+                    pending,
+                    &base,
+                    &scope,
+                    &mut self.sprites,
+                    &fetcher,
+                    self.fetch_timeout,
+                );
+            }
+        }
         let id = m.node(key)?;
         let (scene, size, ink, taints) = anyrender_svg::with_text_threshold(threshold, || {
             blitz_paint::with_glyph_grid(Affine::IDENTITY, subpixel, || blitz_paint::paint_element_subtree(&mut m.doc, id, scale))
