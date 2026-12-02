@@ -459,6 +459,7 @@ jobs:
         env:
           VERSION: ${{ needs.release.outputs.version }}
         run: |
+          sudo apt-get install -y --no-install-recommends zopfli
           scripts/npm/pack-platform-packages.sh packages/pyro/native platform-packages "$VERSION"
           # The thin tarball (packed above) and the four platform tarballs agree: one version, exact pins, no native/.
           node scripts/npm/check-sizes.mjs npm-package --layout thin
