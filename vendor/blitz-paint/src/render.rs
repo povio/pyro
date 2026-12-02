@@ -1631,6 +1631,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             // wherever their containing block puts them (a fixed box under a scroller scrolled out
             // of view; WPT css-position `position-sticky-escape-scroller-002`).
             && !has_clip_escapes(self.dom.as_ref().tree(), node)
+            && !((node.column_fragments().is_some() || node.vertical_column_fragments().is_some())
+                && subtree_has_post_frag_offset(self.dom.as_ref().tree(), node_id, false))
             && self.post_frag_clip.get().is_none()
         {
             return;

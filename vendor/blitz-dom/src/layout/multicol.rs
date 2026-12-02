@@ -4597,13 +4597,8 @@ impl BaseDocument {
                                 .map(|&i| self.first_unit_bottom(items[i].id, items[i].top))
                                 .fold(row_top, f32::max)
                         };
-                        let start = if prev_avoid_after {
-                            prev_unit_top
-                        } else {
-                            prev_unit_top.max(prev_bottom - 2.0 * EPSILON)
-                        };
                         found.strict.push((
-                            start.min(prev_bottom.min(row_top) - 2.0 * EPSILON),
+                            prev_unit_top.min(prev_bottom.min(row_top) - 2.0 * EPSILON),
                             end.max(row_top + 2.0 * EPSILON),
                         ));
                     }
@@ -4613,14 +4608,8 @@ impl BaseDocument {
                         found.gaps.push((gap_start, gap_end));
                     }
                 }
-                let row_breakable_leaf = row_leaf
-                    && !row_avoid_after
-                    && row_items.iter().all(|&i| {
-                        let n = &self.nodes[items[i].id];
-                        n.primary_styles().is_some_and(|s| fragmentable(n, &s) && !avoids_column_break_inside(&s))
-                    });
                 let unit_top = if row_leaf {
-                    if row_breakable_leaf { row_bottom } else { row_top }
+                    row_top
                 } else {
                     row_items
                         .iter()
@@ -4878,13 +4867,8 @@ impl BaseDocument {
                             .map(|&i| self.first_unit_bottom(items[i].id, items[i].top))
                             .fold(row_top, f32::max)
                     };
-                    let start = if prev_avoid_after {
-                        prev_unit_top
-                    } else {
-                        prev_unit_top.max(prev_bottom - 2.0 * EPSILON)
-                    };
                     found.strict.push((
-                        start.min(prev_bottom.min(row_top) - 2.0 * EPSILON),
+                        prev_unit_top.min(prev_bottom.min(row_top) - 2.0 * EPSILON),
                         end.max(row_top + 2.0 * EPSILON),
                     ));
                 }
@@ -4894,14 +4878,8 @@ impl BaseDocument {
                     found.gaps.push((gap_start, gap_end));
                 }
             }
-            let row_breakable_leaf = row_leaf
-                && !row_avoid_after
-                && row_items.iter().all(|&i| {
-                    let n = &self.nodes[items[i].id];
-                    n.primary_styles().is_some_and(|s| fragmentable(n, &s) && !avoids_column_break_inside(&s))
-                });
             let unit_top = if row_leaf {
-                if row_breakable_leaf { row_bottom } else { row_top }
+                row_top
             } else {
                 row_items
                     .iter()
@@ -5255,10 +5233,17 @@ impl BaseDocument {
             }
         }
 
-        let trailing_spacing_only = style.get_inherited_table().border_collapse
+        let spacing_y = if style.get_inherited_table().border_collapse
             == style::computed_values::border_collapse::T::Separate
+        {
+            style.get_inherited_table().border_spacing.vertical().to_f32_px()
+        } else {
+            0.0
+        };
+        let trailing_spacing_only = spacing_y > EPSILON
             && layout.border.bottom + layout.padding.bottom <= EPSILON
-            && table_box_bottom > bands[bands.len() - 1].1 + EPSILON;
+            && table_box_bottom > bands[bands.len() - 1].1 + EPSILON
+            && table_box_bottom - bands[bands.len() - 1].1 <= spacing_y + 1.0;
         if trailing_spacing_only {
             found.gaps.push((bands[bands.len() - 1].1, table_box_bottom));
         }
@@ -5293,16 +5278,7 @@ impl BaseDocument {
                 crate::util::ensure_stack(|| self.collect_breaks(cell_id, cell_top, found, None, trims));
             }
             let last = bands.len() - 1;
-            let first_end = if whole_bands[0] {
-                bands[0].1
-            } else {
-                parts
-                    .iter()
-                    .filter(|p| band_of(p.1) == Some(0))
-                    .map(|&(cid, ctop, _, _)| self.first_unit_bottom(cid, ctop))
-                    .fold(bands[0].0 + 2.0 * EPSILON, f32::max)
-            };
-            found.strict.push((table_box_top, first_end));
+            found.strict.push((table_box_top, if whole_bands[0] { bands[0].1 } else { bands[0].0 + 2.0 * EPSILON }));
             if !trailing_spacing_only {
                 found.strict.push((if whole_bands[last] { bands[last].0 } else { bands[last].1 - 2.0 * EPSILON }, table_box_bottom));
             }
