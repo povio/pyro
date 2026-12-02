@@ -176,11 +176,10 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                 }
             }
             usvg::Node::Image(img) => {
-                if !img.is_visible() {
-                    continue;
-                }
                 // pyro: a `<foreignObject>`'s stand-in (blitz-dom `svg_css`): its painter draws
-                // its content in the image's place, through the error handler.
+                // its content in the image's place, through the error handler. Even when the
+                // `<foreignObject>` itself has `visibility: hidden`, descendants with
+                // `visibility: visible` must still paint (SVG 2 / CSS Display).
                 if let Some(id) = crate::foreign_object_id(img.kind()) {
                     let size = img.size();
                     crate::FOREIGN_OBJECT.with(|f| {
@@ -192,6 +191,9 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                     });
                     error_handler(scene, node);
                     crate::FOREIGN_OBJECT.with(|f| f.set(None));
+                    continue;
+                }
+                if !img.is_visible() {
                     continue;
                 }
                 match img.kind() {
@@ -1331,21 +1333,53 @@ fn pattern_brush(
     let raster_ctx = Ctx {
         cull: Rect::new(0.0, 0.0, width as f64, height as f64),
     };
-    let pixels = rasterize(width, height, TEXT_THRESHOLD.get(), |painter| {
+    // pyro: usvg's `push_pattern_transform` wraps `pattern.root()` in an anonymous group
+    // for `patternContentUnits="objectBoundingBox"` / `viewBox` without updating descendants'
+    // `abs_transform` (usvg TODO in paint_server.rs). Unwrap those wrapper groups and fold
+    // their transforms into `content_ts`.
+    let mut pattern_group = pattern.root();
+    let mut extra_ts = Affine::IDENTITY;
+    while pattern_group.children().len() == 1 {
+        if let usvg::Node::Group(g) = &pattern_group.children()[0]
+            && g.id().is_empty()
+            && g.opacity().get() == 1.0
+            && g.blend_mode() == usvg::BlendMode::Normal
+            && !g.isolate()
+            && g.clip_path().is_none()
+            && g.mask().is_none()
+            && g.filters().is_empty()
+            && !g.transform().is_identity()
+            && g.children().iter().all(|c| {
+                c.abs_transform() == usvg::Transform::identity()
+                    || matches!(c, usvg::Node::Group(cg) if cg.abs_transform() == cg.transform())
+            })
+        {
+            extra_ts *= util::to_affine(&g.transform());
+            pattern_group = g;
+            continue;
+        }
+        break;
+    }
+    let mut pixels = rasterize(width, height, TEXT_THRESHOLD.get(), |painter| {
         let mut no_errors: fn(&mut Scene, &Node) = |_, _| {};
         render_group(
             painter,
-            pattern.root(),
+            pattern_group,
             Affine::IDENTITY,
-            content_ts,
+            content_ts * extra_ts,
             &mut no_errors,
             &raster_ctx,
         );
     });
+    let alpha = opacity.get();
+    if alpha < 1.0 {
+        for c in &mut pixels {
+            *c = ((*c as f32) * alpha).round().clamp(0.0, 255.0) as u8;
+        }
+    }
     let image = premultiplied_image(pixels, width, height)
         .with_extend(peniko::Extend::Repeat)
-        .with_quality(peniko::ImageQuality::Medium)
-        .with_alpha(opacity.get());
+        .with_quality(peniko::ImageQuality::Medium);
     let brush_ts = pattern_ts
         * Affine::translate((rect.x() as f64, rect.y() as f64))
         * Affine::scale_non_uniform(tile_w / width as f64, tile_h / height as f64);

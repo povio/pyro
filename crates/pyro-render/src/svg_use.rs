@@ -20,7 +20,7 @@ pub(crate) fn resolve(
         if el.name.ns != blitz_dom::ns!(svg) { continue; }
         let Some(href) = el.attrs().iter().find(|attr| &*attr.name.local == "href").map(|attr| attr.value.clone()) else { continue };
         if !href.starts_with('#') && !href.is_empty() {
-            resolve_sprite(doc, href, base.as_ref().ok_or("invalid SVG base URL")?, "", &mut sources, fetcher, timeout)?;
+            resolve_sprite(doc, href, base.as_ref().ok_or("invalid SVG base URL")?, "", &mut sources, fetcher, timeout, 0)?;
         }
     }
     Ok(())
@@ -76,13 +76,14 @@ pub(crate) fn resolve_sprites(
 ) {
     let Ok(base) = url::Url::parse(base) else { return };
     for href in hrefs {
-        let _ = resolve_sprite(doc, href, &base, scope, sources, fetcher, timeout);
+        let _ = resolve_sprite(doc, href, &base, scope, sources, fetcher, timeout, 0);
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_sprite(doc: &mut BaseDocument, href: String, base: &url::Url, scope: &str,
-    sources: &mut HashMap<(String, String), Arc<SvgResource>>, fetcher: &Arc<dyn Fetcher>, timeout: Duration) -> Result<(), String> {
-    if doc.svg_sprites.contains_key(&href) { return Ok(()); }
+    sources: &mut HashMap<(String, String), Arc<SvgResource>>, fetcher: &Arc<dyn Fetcher>, timeout: Duration, depth: u8) -> Result<(), String> {
+    if depth >= 8 || doc.svg_sprites.contains_key(&href) { return Ok(()); }
     let mut url = base.join(&href).map_err(|error| error.to_string())?;
     // SVG 2 / Chromium security: `<use>` must not load `data:` URLs or cross-origin resources.
     if url.scheme() == "data" || (matches!(url.scheme(), "http" | "https") && url.origin() != base.origin()) {
@@ -103,16 +104,106 @@ fn resolve_sprite(doc: &mut BaseDocument, href: String, base: &url::Url, scope: 
             source
         }
     };
-    let (prefix, suffix) = definition(std::str::from_utf8(&source.bytes).map_err(|error| error.to_string())?, fragment.as_deref())?;
+    let text = std::str::from_utf8(&source.bytes).map_err(|error| error.to_string())?;
+    let (prefix, suffix) = definition(text, fragment.as_deref())?;
     if !source.bindings.is_empty() {
         let mut images = doc.svg_images.write().unwrap();
         for (name, image) in &source.bindings {
             if !images.contains_key(name) && !retain_source(&mut images, name.clone(), image.clone(), String::capacity) { return Ok(()); }
         }
     }
-    let local = format!("pyro-sprite-{}", doc.svg_sprites.len());
+    static NEXT_SPRITE_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    let local = format!("pyro-sprite-{}", NEXT_SPRITE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+
+    // Resolve nested external `<use>` / `<image>` references and `:target` styles inside the sprite.
+    let mut rewritten_source: Option<(Arc<SvgResource>, std::ops::Range<usize>, std::ops::Range<usize>)> = None;
+    if let Ok(parsed) = roxmltree::Document::parse(text) {
+        let mut target_styles = String::new();
+        if fragment.is_some() {
+            for node in parsed.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style") {
+                if let Some(css) = node.text() {
+                    if css.contains(":target") {
+                        target_styles.push_str("<style>");
+                        target_styles.push_str(&css.replace(":target", &format!("#{local}")));
+                        target_styles.push_str("</style>");
+                    }
+                }
+            }
+        }
+        let elem_range = prefix.start..suffix.end;
+        let mut attr_rewrites: Vec<(std::ops::Range<usize>, String)> = Vec::new();
+        for node in parsed.descendants().filter(|n| n.is_element() && n.range().start >= elem_range.start && n.range().end <= elem_range.end) {
+            let tag = node.tag_name().name();
+            if tag == "use" {
+                if let Some(attr) = node.attributes().find(|a| a.name() == "href") {
+                    let val = attr.value().trim();
+                    if !val.is_empty() && !val.starts_with('#') {
+                        if let Ok(abs) = url.join(val) {
+                            let abs_str = abs.to_string();
+                            let _ = resolve_sprite(doc, abs_str.clone(), &url, scope, sources, fetcher, timeout, depth + 1);
+                            if let Some(nested) = doc.svg_sprites.get(&abs_str) {
+                                attr_rewrites.push((attr.range_value(), format!("#{}", nested.local)));
+                            }
+                        }
+                    }
+                }
+            } else if matches!(tag, "image" | "feImage") {
+                if let Some(attr) = node.attributes().find(|a| a.name() == "href") {
+                    let val = attr.value().trim();
+                    if is_external_image(val) {
+                        if let Ok(abs) = url.join(val) {
+                            let abs_str = abs.to_string();
+                            if !doc.svg_images.read().unwrap().contains_key(&abs_str) {
+                                let img_key = (scope.to_owned(), abs_str.clone());
+                                let data = match sources.get(&img_key).filter(|s| s.belongs_to(&doc.raster_budget)) {
+                                    Some(d) => Some(d.clone()),
+                                    None => fetch_image(fetcher, &abs_str, timeout).ok().and_then(|resp| {
+                                        if resp.body.is_empty() || resp.body.len() > (8 << 20) { return None; }
+                                        let d = Arc::new(SvgResource::new(resp.body, resp.opaque, &doc.raster_budget)?);
+                                        retain_source(sources, img_key, d.clone(), |(s, u)| s.capacity() + u.capacity());
+                                        Some(d)
+                                    }),
+                                };
+                                if let Some(data) = data {
+                                    retain_source(&mut doc.svg_images.write().unwrap(), abs_str.clone(), data, String::capacity);
+                                }
+                            }
+                            attr_rewrites.push((attr.range_value(), abs_str));
+                        }
+                    }
+                }
+            }
+        }
+        if !target_styles.is_empty() || !attr_rewrites.is_empty() {
+            attr_rewrites.sort_by_key(|(r, _)| r.start);
+            let mut out = String::with_capacity(target_styles.len() + elem_range.len() + 64);
+            out.push_str(&target_styles);
+            let new_prefix_start = 0usize;
+            let mut cursor = elem_range.start;
+            let mut new_prefix_end = target_styles.len() + (prefix.end - elem_range.start);
+            let mut new_suffix_start = target_styles.len() + (suffix.start - elem_range.start);
+            for (r, repl) in attr_rewrites {
+                if r.start < cursor || r.end > elem_range.end { continue; }
+                out.push_str(&text[cursor..r.start]);
+                if r.end <= prefix.end {
+                    let delta = repl.len() as isize - (r.end - r.start) as isize;
+                    new_prefix_end = (new_prefix_end as isize + delta) as usize;
+                    new_suffix_start = (new_suffix_start as isize + delta) as usize;
+                }
+                out.push_str(&repl);
+                cursor = r.end;
+            }
+            out.push_str(&text[cursor..elem_range.end]);
+            let new_suffix_end = out.len();
+            if let Some(res) = SvgResource::new(out.into_bytes(), false, &doc.raster_budget) {
+                rewritten_source = Some((Arc::new(res), new_prefix_start..new_prefix_end, new_suffix_start..new_suffix_end));
+            }
+        }
+    }
+
+    let (final_source, final_prefix, final_suffix) = rewritten_source.unwrap_or((source, prefix, suffix));
     let Ok(charge) = doc.raster_budget.reserve(href.capacity() + local.capacity() + std::mem::size_of::<(String, blitz_dom::util::SvgSprite)>()) else { return Ok(()) };
-    doc.svg_sprites.insert(href, blitz_dom::util::SvgSprite { local, source, prefix, suffix, charge });
+    doc.svg_sprites.insert(href, blitz_dom::util::SvgSprite { local, source: final_source, prefix: final_prefix, suffix: final_suffix, charge });
     Ok(())
 }
 

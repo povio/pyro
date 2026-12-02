@@ -275,6 +275,7 @@ impl LayoutPassState<'_> {
             return output;
         }
 
+        let content_box_width = (output.size.width - inset.left - inset.right).max(content_width);
         let place = [(numerator, num, baseline - up - num.ascent), (denominator, den, baseline + down - den.ascent)];
         for (order, (child, metrics, top)) in place.into_iter().enumerate() {
             let (child_padding, child_border) = {
@@ -285,7 +286,7 @@ impl LayoutPassState<'_> {
                 )
             };
             let location = Point {
-                x: inset.left + (content_width - metrics.margin_box_width()) / 2.0 + metrics.margin.left,
+                x: inset.left + (content_box_width - metrics.margin_box_width()) / 2.0 + metrics.margin.left,
                 y: top + metrics.margin.top,
             };
             let layout = taffy::Layout {
