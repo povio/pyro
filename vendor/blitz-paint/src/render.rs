@@ -1037,6 +1037,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             cx.draw_inline_layout(scene, content_position);
         }
         self.draw_text_context.borrow_mut().only_within = prev_only;
+        if let Some(node) = self.dom.get_node(id).filter(|n| n.is_split_inline()) {
+            let doc_t = self.doc_transform_of(id);
+            let parent = Affine::translate(offset) * doc_t * self.node_transform(node, Affine::IDENTITY).inverse();
+            if parent.is_finite() {
+                self.render_element(scene, id, parent, Rect::new(-1e7, -1e7, 1e7, 1e7));
+            }
+        }
         true
     }
 

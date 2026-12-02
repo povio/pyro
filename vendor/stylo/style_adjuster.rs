@@ -190,9 +190,8 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
     /// `-webkit-box-orient: vertical` and a line clamp the box is a block container whose lines
     /// are clamped, as in Blink and Gecko (above); the style keeps that in
     /// `WEBKIT_LINE_CLAMP_APPLIES`, since the display that made it apply is gone. Any other
-    /// vertical box is a block container too (its children stack), a horizontal one a flex
-    /// container (they sit in a row). Runs before every other display fixup, so none sees
-    /// `-webkit-box`.
+    /// `-webkit-box` (horizontal or non-clamping vertical) is a single-line flex container.
+    /// Runs before every other display fixup, so none sees `-webkit-box`.
     #[cfg(feature = "servo")]
     fn adjust_for_webkit_box(&mut self) {
         use crate::values::specified::box_::{BoxOrient, DisplayInside, DisplayOutside};
@@ -204,15 +203,16 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         let block = disp.outside() == DisplayOutside::Block;
         let vertical = box_style.slow_clone__webkit_box_orient() == BoxOrient::Vertical;
         let clamps = vertical && !box_style.slow_clone_line_clamp().is_none();
-        let new_display = match (vertical, block) {
+        let new_display = match (clamps, block) {
             (true, true) => Display::FlowRoot,
             (true, false) => Display::InlineBlock,
             (false, true) => Display::Flex,
             (false, false) => Display::InlineFlex,
         };
-        // pyro: a horizontal box is a single-line flex row: `-webkit-box-direction`,
-        // `-webkit-box-align` and `-webkit-box-pack` give its direction and alignment.
-        if !vertical {
+        // pyro: a non-clamping `-webkit-box` is a single-line flex container:
+        // `-webkit-box-orient`, `-webkit-box-direction`, `-webkit-box-align` and
+        // `-webkit-box-pack` give its direction and alignment.
+        if !clamps {
             use crate::values::computed::{BoxAlign, BoxDirection, BoxPack};
             use crate::values::specified::align::{AlignFlags, ContentDistribution, ItemPlacement};
             use crate::values::specified::position::{FlexDirection, FlexWrap};
@@ -222,9 +222,11 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
                 box_style.slow_clone__webkit_box_direction(),
             );
             let pos = self.style.mutate_position();
-            pos.set_flex_direction(match direction {
-                BoxDirection::Normal => FlexDirection::Row,
-                BoxDirection::Reverse => FlexDirection::RowReverse,
+            pos.set_flex_direction(match (vertical, direction) {
+                (false, BoxDirection::Normal) => FlexDirection::Row,
+                (false, BoxDirection::Reverse) => FlexDirection::RowReverse,
+                (true, BoxDirection::Normal) => FlexDirection::Column,
+                (true, BoxDirection::Reverse) => FlexDirection::ColumnReverse,
             });
             pos.set_flex_wrap(FlexWrap::NOWRAP);
             pos.set_align_items(ItemPlacement(match align {
