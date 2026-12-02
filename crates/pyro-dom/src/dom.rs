@@ -1589,6 +1589,34 @@ impl Dom {
         self.publish_image_defaults(self.id_of(doc));
     }
 
+    /// HTML post-insertion steps for `<meta>` elements (`name=referrer` and `http-equiv=default-style`).
+    /// Returns `true` when `default-style` changed the document's preferred stylesheet set.
+    pub fn process_meta_post_insertion(&mut self, id: NodeId) -> bool {
+        let Ok(idx) = self.check(id) else { return false };
+        self.process_referrer_meta(idx);
+        let n = self.n(idx);
+        if !n.in_document_tree() {
+            return false;
+        }
+        let Some(e) = n.element() else { return false };
+        if !e.is_html() || e.name.local != local_name!("meta") {
+            return false;
+        }
+        if !e.attr_local(&local_name!("http-equiv")).is_some_and(|v| v.eq_ignore_ascii_case("default-style")) {
+            return false;
+        }
+        let Some(content) = e.attr_local(&local_name!("content")).filter(|c| !c.is_empty()).map(str::to_owned) else {
+            return false;
+        };
+        let doc = n.owner_doc;
+        if self.doc_data(doc).preferred_sheet_name.as_deref() == Some(content.as_str()) {
+            return false;
+        }
+        self.doc_data_mut(doc).preferred_sheet_name = Some(content.into());
+        self.version = self.version.wrapping_add(1);
+        true
+    }
+
     pub fn effective_referrer_policy(&self, doc: NodeId) -> &'static str {
         self.document_data(doc).ok().and_then(|d| d.meta_referrer_policy.or(d.header_referrer_policy)).unwrap_or("strict-origin-when-cross-origin")
     }
@@ -1628,7 +1656,10 @@ impl Dom {
         let mut i = root;
         while i != NIL {
             if self.is_html_meta(i) {
-                self.process_referrer_meta(i);
+                let parser_meta = self.n(i).element().is_some_and(|e| e.flags & crate::node::element_flags::PARSER_INSERTED != 0);
+                if parser_meta || !self.resources.enabled || !self.connected_for_resources(i) {
+                    self.process_referrer_meta(i);
+                }
                 self.process_viewport_meta(i);
             }
             i = self.following_in(i, root);

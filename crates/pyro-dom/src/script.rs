@@ -172,7 +172,7 @@ impl Dom {
     /// tree flags or id map), but its nodes report their resources as a
     /// connected document's would: the loader resolves each event's document
     /// when it handles it, after the parsed nodes moved to their real one.
-    fn connected_for_resources(&self, i: u32) -> bool {
+    pub(crate) fn connected_for_resources(&self, i: u32) -> bool {
         // Nothing in a `<use>` instance loads or runs (SVG 2: its scripts do
         // not execute; it is not a document tree of its own).
         // (`push_resource` keeps a `<use>` instance's resources from loading.)
@@ -341,13 +341,14 @@ impl Dom {
             local_name!("img") => ResourceKind::Img,
             local_name!("object") if e.is_html() => ResourceKind::Object,
             local_name!("embed") if e.is_html() => ResourceKind::Embed,
-            // HTML: a refresh pragma acts when inserted into the document
-            // tree (connected, not in a shadow tree), decided here because
-            // the loader may see the event after the meta was removed.
+            // HTML: refresh, default-style, and referrer `<meta>` pragmas act in post-insertion
+            // steps when inserted into the document tree (connected, not in a shadow tree).
             local_name!("meta")
                 if self.is_connected_idx(idx)
                     && !self.in_shadow_tree(idx)
-                    && e.attr_local(&local_name!("http-equiv")).is_some_and(|v| v.eq_ignore_ascii_case("refresh")) =>
+                    && (e.attr_local(&local_name!("http-equiv")).is_some_and(|v| {
+                        v.eq_ignore_ascii_case("refresh") || v.eq_ignore_ascii_case("default-style")
+                    }) || e.attr_local(&local_name!("name")).is_some_and(|v| v.eq_ignore_ascii_case("referrer"))) =>
             {
                 ResourceKind::Meta
             }
@@ -373,7 +374,7 @@ impl Dom {
         // pass and walk.
         if self.subtree_has_one_element_at_most(node) {
             self.details_after_insert(node);
-            if self.iframe_seen && self.is_connected_idx(node) {
+            if (self.iframe_seen || self.is_html_meta(node)) && self.is_connected_idx(node) {
                 self.iframe_after_parser_insert(node);
             }
             self.media_after_insert(node);
@@ -432,9 +433,12 @@ impl Dom {
     /// other element: `scan_subtree` of the node alone.
     fn resources_after_single_insert(&mut self, node: u32) {
         // A document's referrer policy is its own state, kept with or
-        // without a loader listening for resource events.
+        // without a loader listening for resource events. When the loader is
+        // enabled for script-inserted nodes, defer to post-insertion steps
+        // (`ResourceKind::Meta`) so ordering with sibling `<script>`s matches HTML.
         let meta = self.is_html_meta(node);
-        if meta {
+        let parser_meta = meta && self.n(node).element().is_some_and(|e| e.flags & element_flags::PARSER_INSERTED != 0);
+        if meta && (parser_meta || !self.resources.enabled || !self.connected_for_resources(node)) {
             self.process_referrer_meta(node);
         }
         if !self.resources.enabled || !self.connected_for_resources(node) {

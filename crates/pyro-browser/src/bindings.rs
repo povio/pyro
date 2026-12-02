@@ -1191,8 +1191,11 @@ impl Browser {
                 pyro_webapi::svg_use::update(&bindings, event.node);
                 self.svg_use_event(target, event.node);
             } else if event.kind == pyro_dom::script::ResourceKind::Meta {
-                // A refresh pragma acts on insertion only.
+                // HTML post-insertion steps for `<meta>`: referrer policy, default-style, and refresh.
                 if event.reason == pyro_dom::script::ResourceReason::Connected {
+                    if bindings.dom.borrow_mut().process_meta_post_insertion(event.node) {
+                        bindings.layout.borrow_mut().style_mut().invalidate_preferred_sheets();
+                    }
                     self.meta_refresh_event(target, event.node);
                 }
             } else {

@@ -1830,6 +1830,13 @@ impl StyleEngine {
         self.sheets_added();
     }
 
+    /// Invalidates cached styles after the document's preferred stylesheet set changes
+    /// (e.g. `<meta http-equiv="default-style">`).
+    pub fn invalidate_preferred_sheets(&mut self) {
+        self.revisions += 1;
+        self.sheets_added();
+    }
+
     /// Calls `f` with the text of each author sheet whose owner is connected,
     /// in cascade order (CSSOM edits included), then of the constructed
     /// sheets connected documents and shadow roots adopt. A `<style>`'s text
