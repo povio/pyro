@@ -262,6 +262,21 @@ fn attr(dom: &Dom, el: NodeId, name: &str) -> Option<f64> {
 /// `px` fast path first, then `resolve_len` against the element's font sizes and the viewport.
 /// Percentages (relative to the SVG viewport) are not resolved here.
 fn len_attr(dom: &Dom, style: &StyleEngine, el: NodeId, name: &str) -> Option<f64> {
+    // SVG 2 geometry properties (`width`/`height`) can be specified via CSS.
+    if matches!(name, "width" | "height") {
+        if let Some(computed) = style.stylo_style(dom, el) {
+            let size = if name == "width" {
+                &computed.get_position().width
+            } else {
+                &computed.get_position().height
+            };
+            if let style::values::generics::length::GenericSize::LengthPercentage(lp) = size {
+                if let Some(len) = lp.0.to_length() {
+                    return Some(f64::from(len.px()));
+                }
+            }
+        }
+    }
     if let Some(n) = attr(dom, el, name) {
         return Some(n);
     }
@@ -339,11 +354,20 @@ fn bounds(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId, d
         }
         "use" => {
             let (x, y) = (num_animated(dom, style, animated, el, "x"), num_animated(dom, style, animated, el, "y"));
-            let xlink = dom.get_attribute_ns(el, Some("http://www.w3.org/1999/xlink"), "href").ok().flatten();
-            let href = dom.get_attribute(el, "href").ok().flatten().or(xlink);
-            let target = href.and_then(|h| h.trim().strip_prefix('#')).and_then(|id| {
-                let root = dom.root_node(el, false).ok()?;
-                dom.get_element_by_id(root, id).ok().flatten()
+            // Prefer the `<use>` element's cloned shadow child so targets inside `<defs>`
+            // (`display: none`) still resolve CSS geometry properties like `width`/`height`.
+            let shadow_target = dom
+                .shadow_root(el)
+                .ok()
+                .flatten()
+                .and_then(|shadow| dom.element_children(shadow).ok()?.into_iter().next());
+            let target = shadow_target.or_else(|| {
+                let xlink = dom.get_attribute_ns(el, Some("http://www.w3.org/1999/xlink"), "href").ok().flatten();
+                let href = dom.get_attribute(el, "href").ok().flatten().or(xlink);
+                href.and_then(|h| h.trim().strip_prefix('#')).and_then(|id| {
+                    let root = dom.root_node(el, false).ok()?;
+                    dom.get_element_by_id(root, id).ok().flatten()
+                })
             });
             if let Some(target) = target.filter(|&t| t != el) {
                 if let Some(mut tb) = bounds(dom, style, animated, target, depth + 1) {

@@ -827,6 +827,30 @@ impl TimingRules {
         let mut seen = FxHashSet::default();
         let mut out = Vec::new();
         let Ok(document) = dom.check(doc) else { return out };
+        // Collect `<svg:use>` shadow roots so document/host-scope rules and inline
+        // animations inside `<use>` shadow trees are also discovered (SVG 2 § 5.6).
+        let use_shadows: Vec<(u32, NodeId)> = if dom.shadow_root_count() != 0 {
+            let mut roots = Vec::new();
+            let mut stack = vec![doc];
+            while let Some(tree) = stack.pop() {
+                let Ok(desc) = dom.descendants(tree) else { continue };
+                for id in desc {
+                    if let Ok(e) = dom.element(id) {
+                        if e.name.ns == markup5ever::ns!(svg) && &*e.name.local == "use" {
+                            if let Ok(Some(sr)) = dom.shadow_root(id) {
+                                if let Ok(sr_idx) = dom.check(sr) {
+                                    roots.push((sr_idx, sr));
+                                    stack.push(sr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            roots
+        } else {
+            Vec::new()
+        };
         for rule in &self.rules {
             if !rule.declarations.iter().any(|d| d.0 == longhand) {
                 continue;
@@ -838,11 +862,16 @@ impl TimingRules {
                 None => document,
             };
             // (`:host` and `::slotted()` rules match elements outside the tree they are in.)
-            let matched = if matches!(rule.shadow, Shadow::Own) {
+            let mut matched = if matches!(rule.shadow, Shadow::Own) {
                 crate::stylo::select::query(dom, root, &rule.selectors, false)
             } else {
                 rule.shadow_targets(dom)
             };
+            if matches!(rule.shadow, Shadow::Own) && rule.scope.is_none() && !use_shadows.is_empty() {
+                for &(sr_idx, _) in &use_shadows {
+                    matched.extend(crate::stylo::select::query(dom, sr_idx, &rule.selectors, false));
+                }
+            }
             for idx in matched {
                 if !rule.part.is_empty() {
                     // The host's shadow tree's elements with the parts.
@@ -864,6 +893,16 @@ impl TimingRules {
                 let inline = inline_declares(dom, id, inline_word);
                 if inline && seen.insert(id.index()) {
                     out.push(id);
+                }
+            }
+        }
+        for &(_, sr) in &use_shadows {
+            if let Ok(descendants) = dom.descendants(sr) {
+                for id in descendants {
+                    let inline = inline_declares(dom, id, inline_word);
+                    if inline && seen.insert(id.index()) {
+                        out.push(id);
+                    }
                 }
             }
         }

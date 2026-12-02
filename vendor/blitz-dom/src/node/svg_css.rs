@@ -206,6 +206,11 @@ struct Writer<'a> {
     /// The copies of `<mask>` elements written into `defs` with another `mask-type`: (the
     /// mask's id, the type, the copy's id). See [`Writer::mask_of_type`].
     typed_masks: Vec<(String, &'static str, String)>,
+    /// Depth inside an expanded `<svg:use>` shadow tree (suppresses `id` emission so shadow
+    /// clones do not collide with light-tree IDs).
+    in_use_shadow: usize,
+    /// `<use>` `width`/`height` overrides passed down to a direct `<symbol>` or `<svg>` shadow child.
+    use_size_override: Option<(Option<String>, Option<String>)>,
 }
 
 /// The side, in pixels, of the stand-in image a `<foreignObject>` is drawn as (see
@@ -303,6 +308,35 @@ pub(crate) fn svg_fragment_source(node: &Node) -> String {
     svg_source_at(node, 1)
 }
 
+/// Whether any descendant of `root` uses `context-fill` or `context-stroke` paint keywords
+/// (which `usvg` only resolves on native `<use>` elements, not expanded `<g>` shadow trees).
+fn subtree_uses_context_paint(root: &Node) -> bool {
+    let mut stack: Vec<&Node> = root.children.iter().map(|&id| &root.tree()[id]).collect();
+    while let Some(node) = stack.pop() {
+        if let Some(data) = node.element_data() {
+            for attr in data.attrs() {
+                let local = attr.name.local.as_ref();
+                if matches!(local, "fill" | "stroke" | "style")
+                    && (attr.value.contains("context-fill") || attr.value.contains("context-stroke"))
+                {
+                    return true;
+                }
+            }
+            if let Some(style) = node.primary_styles() {
+                use style::values::generics::svg::SVGPaintKind;
+                let svg = style.get_inherited_svg();
+                if matches!(svg.fill.kind, SVGPaintKind::ContextFill | SVGPaintKind::ContextStroke)
+                    || matches!(svg.stroke.kind, SVGPaintKind::ContextFill | SVGPaintKind::ContextStroke)
+                {
+                    return true;
+                }
+            }
+        }
+        stack.extend(node.children.iter().map(|&id| &node.tree()[id]));
+    }
+    false
+}
+
 fn svg_source_at(root: &Node, nesting: usize) -> String {
     let guard = root.element_data().and_then(|data| data.guard.as_ref()).map(|lock| lock.read());
     let mut writer = Writer {
@@ -323,6 +357,8 @@ fn svg_source_at(root: &Node, nesting: usize) -> String {
         shadow_copy: None,
         imported: Vec::new(),
         typed_masks: Vec::new(),
+        in_use_shadow: 0,
+        use_size_override: None,
     };
     writer.write_node(root, nesting);
     if !writer.needs_boxes {
@@ -1314,7 +1350,32 @@ impl<'a> Writer<'a> {
         let styles = node.primary_styles().map(|s| ServoArc::clone(&*s));
         let is_svg = data.name.ns == ns!(svg);
         let is_root = nesting == 0;
-        let tag = data.name.local.as_ref();
+        let orig_tag = data.name.local.as_ref();
+        // Consume any `<use>` size override handed to this direct shadow child.
+        let direct_use_size = self.use_size_override.take();
+        if is_svg && !is_root && orig_tag == "symbol" && direct_use_size.is_some() {
+            if styles.as_ref().is_some_and(|s| s.clone_display().is_none()) {
+                return;
+            }
+        }
+        let parent_is_clip_path = node
+            .parent
+            .and_then(|p| node.tree()[p].element_data())
+            .is_some_and(|e| e.name.ns == ns!(svg) && &*e.name.local == "clipPath");
+        let expand_use_shadow = is_svg
+            && !is_root
+            && orig_tag == "use"
+            && node.is_shadow_host()
+            && !node.children.is_empty()
+            && !parent_is_clip_path
+            && !subtree_uses_context_paint(node);
+        let tag = if expand_use_shadow {
+            "g"
+        } else if is_svg && !is_root && orig_tag == "symbol" && direct_use_size.is_some() {
+            "svg"
+        } else {
+            orig_tag
+        };
         // pyro: SVG 2 § 5.6: a `<use>` referencing a `<symbol>` with `display: none` renders
         // nothing (usvg ignores `display="none"` on `<symbol>` when expanding `<use>`).
         // Also inherit the `<symbol>`'s `width`/`height` attributes when `<use>` omits them,
@@ -1402,6 +1463,16 @@ impl<'a> Writer<'a> {
         }
         if let Some(h) = use_symbol_size.1 {
             rewrites.push(Rewrite { name: "height", value: Some(h), in_style: false });
+        }
+        if let Some((ow, oh)) = direct_use_size {
+            if is_svg && matches!(orig_tag, "symbol" | "svg") {
+                if let Some(w) = ow {
+                    rewrites.push(Rewrite { name: "width", value: Some(w), in_style: false });
+                }
+                if let Some(h) = oh {
+                    rewrites.push(Rewrite { name: "height", value: Some(h), in_style: false });
+                }
+            }
         }
         let mut declarations = String::new();
         let mut temp_id = None;
@@ -1525,22 +1596,31 @@ impl<'a> Writer<'a> {
                     let _ = write!(declarations, "{name}:{value};");
                 }
             }
-            // pyro: usvg does not recognize CSS `overflow: clip` on nested `<svg>` elements;
-            // clip to the nested `<svg>`'s viewport box via a synthetic `<clipPath>`.
+            // pyro: usvg does not recognize CSS `overflow: clip` on nested `<svg>` elements,
+            // and skips clipping nested `<svg>` elements that omit `width`/`height` attributes.
+            // Rewrite `overflow: clip` to `overflow: hidden` and supply the default `100%`
+            // parent-viewport dimensions when clipping is active so usvg clips natively.
             if !is_root && tag == "svg" {
                 use style::values::computed::Overflow;
                 let bx = style.get_box();
+                let clips = matches!(bx.overflow_x, Overflow::Clip | Overflow::Hidden | Overflow::Scroll)
+                    || matches!(bx.overflow_y, Overflow::Clip | Overflow::Hidden | Overflow::Scroll);
                 if matches!(bx.overflow_x, Overflow::Clip) || matches!(bx.overflow_y, Overflow::Clip) {
-                    let (vw, vh) = self.view_box_size();
-                    let clip_id = format!("__pyro_ov_{}", node.id);
-                    let _ = write!(
-                        self.defs,
-                        "<clipPath id=\"{clip_id}\"><rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"/></clipPath>",
-                        num(vw),
-                        num(vh),
-                    );
-                    marker_clip = Some(clip_id);
-                    rewrites.push(Rewrite { name: "overflow", value: None, in_style: true });
+                    rewrites.push(Rewrite { name: "overflow", value: Some("hidden".into()), in_style: true });
+                }
+                if clips {
+                    let parent_vp = self
+                        .viewports
+                        .len()
+                        .checked_sub(2)
+                        .and_then(|i| self.viewports.get(i).copied())
+                        .unwrap_or_else(|| self.view_box_size());
+                    if data.attr(local_name!("width")).is_none() && !author.contains(&LonghandId::Width) {
+                        rewrites.push(Rewrite { name: "width", value: Some(num(parent_vp.0)), in_style: false });
+                    }
+                    if data.attr(local_name!("height")).is_none() && !author.contains(&LonghandId::Height) {
+                        rewrites.push(Rewrite { name: "height", value: Some(num(parent_vp.1)), in_style: false });
+                    }
                 }
             }
             // pyro: usvg ignores `opacity` on `<tspan>`, `<textPath>`, and `<a>` inside `<text>`.
@@ -1906,7 +1986,10 @@ impl<'a> Writer<'a> {
             if is_root && is_svg && tag == "svg" && attr.name.ns == ns!() && local == "transform" {
                 continue;
             }
-            if (temp_id.is_some() || self.shadow_copy.is_some()) && attr.name.ns == ns!() && local == "id" {
+            if (temp_id.is_some() || self.shadow_copy.is_some() || self.in_use_shadow > 0) && attr.name.ns == ns!() && local == "id" {
+                continue;
+            }
+            if expand_use_shadow && matches!(local, "href" | "x" | "y" | "width" | "height") {
                 continue;
             }
             // pyro: a `calc()` filter or mask region, which usvg cannot read.
@@ -1990,10 +2073,35 @@ impl<'a> Writer<'a> {
             }
         }
 
-        if node.children.is_empty() || foreign_object || unsized_foreign_object || disabled {
+        if node.children.is_empty()
+            || foreign_object
+            || unsized_foreign_object
+            || disabled
+            || (is_svg && orig_tag == "use" && !expand_use_shadow)
+        {
             self.out.push_str(" />");
         } else {
             self.out.push('>');
+            let use_translate = if expand_use_shadow {
+                let (vw, vh) = self.view_box_size();
+                let parse_coord = |name: markup5ever::LocalName, basis: f64| -> f64 {
+                    data.attr(name)
+                        .and_then(|v| v.trim().parse::<svgtypes::Length>().ok())
+                        .map(|len| match len.unit {
+                            svgtypes::LengthUnit::Percent => basis * len.number / 100.0,
+                            _ => len.number,
+                        })
+                        .unwrap_or(0.0)
+                };
+                let tx = parse_coord(local_name!("x"), vw);
+                let ty = parse_coord(local_name!("y"), vh);
+                (tx != 0.0 || ty != 0.0).then_some((tx, ty))
+            } else {
+                None
+            };
+            if let Some((tx, ty)) = use_translate {
+                let _ = write!(self.out, "<g transform=\"translate({} {})\">", num(tx), num(ty));
+            }
             // pyro: a `<filter>` whose primitive subregions are fractions of the bounding box
             // (`primitiveUnits="objectBoundingBox"`) starts with a marker primitive (it passes the
             // source graphic on, as the first primitive's input is): usvg resolves those subregions
@@ -2026,10 +2134,23 @@ impl<'a> Writer<'a> {
                     .is_some_and(|v| v.trim().eq_ignore_ascii_case("linearrgb"));
             if linear_rgb_gradient && self.write_linear_rgb_stops(node) {
                 // LinearRGB-subdivided stops emitted directly.
+            } else if expand_use_shadow {
+                let use_w = data.attr(local_name!("width")).map(str::to_owned);
+                let use_h = data.attr(local_name!("height")).map(str::to_owned);
+                self.in_use_shadow += 1;
+                for &child_id in &node.children {
+                    self.use_size_override = Some((use_w.clone(), use_h.clone()));
+                    self.write_node(&node.tree()[child_id], nesting + 1);
+                    self.use_size_override = None;
+                }
+                self.in_use_shadow -= 1;
             } else {
                 for &child_id in &node.children {
                     self.write_node(&node.tree()[child_id], nesting + 1);
                 }
+            }
+            if use_translate.is_some() {
+                self.out.push_str("</g>");
             }
             if pan.is_some() {
                 self.out.push_str("</g>");
@@ -2940,6 +3061,10 @@ impl<'a> Writer<'a> {
                     if let Some(id) = data.attr(local_name!("id")).filter(|id| !id.is_empty()) {
                         ids.entry(id.to_string()).or_insert_with(|| data.name.local.to_string());
                     }
+                    // Do not index cloned IDs inside `<use>` shadow trees.
+                    if node.is_shadow_host() && data.name.ns == ns!(svg) && &*data.name.local == "use" {
+                        continue;
+                    }
                 }
                 // In tree order: the first of an id wins.
                 stack.extend(node.children.iter().rev().map(|&child| &node.tree()[child]));
@@ -2959,6 +3084,10 @@ impl<'a> Writer<'a> {
                 if let Some(data) = node.element_data() {
                     if let Some(id) = data.attr(local_name!("id")).filter(|id| !id.is_empty()) {
                         ids.entry(id.to_string()).or_insert(node.id);
+                    }
+                    // Do not index cloned IDs inside `<use>` shadow trees.
+                    if node.is_shadow_host() && data.name.ns == ns!(svg) && &*data.name.local == "use" {
+                        continue;
                     }
                 }
                 // In tree order: the first of an id wins.
