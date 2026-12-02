@@ -1001,6 +1001,7 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
         && (start.creator_secure || start.shared_worker || start.service.is_some());
     page.set_cross_origin_isolated(
         secure
+            && url.scheme() != "data"
             && page.embedder_policy() != pyro_net::EmbedderPolicy::UnsafeNone
             && (start.service.is_some() || (!start.shared_worker && start.creator_cross_origin_isolated)),
     );
@@ -1146,6 +1147,11 @@ fn load_main_bytes(page: &Rc<PageDom>, start: &WorkerStart, main: &MainRequest) 
                 true,
                 Some(main),
                 start.csp.guard.clone(),
+                if start.service.is_none() && !start.shared_worker {
+                    Some((start.id, start.poster.clone()))
+                } else {
+                    None
+                },
             );
             // A redirect (or a final response URL) the owner's CSP blocked or reported is
             // reported at the owner.
@@ -1665,6 +1671,7 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
                                                 false,
                                                 import.as_ref(),
                                                 guard.clone(),
+                                                None,
                                             )
                                             .map(|(bytes, mime, _)| (bytes, mime))
                                         }
@@ -1742,6 +1749,7 @@ fn fetch_script(
     main: bool,
     main_request: Option<&MainRequest>,
     csp: Option<Arc<pyro_net::csp::RequestCsp>>,
+    owner_timing: Option<(u64, RemotePoster)>,
 ) -> Result<(Bytes, String, pyro_net::Url), String> {
     let mut request = Request::get(url, destination);
     request.mode = mode;
@@ -1763,7 +1771,19 @@ fn fetch_script(
     // its document's); the entry is added when the timeline is next read.
     let request_url = request.url.clone();
     let sink = if main {
-        sink
+        if let Some((worker_id, poster)) = owner_timing {
+            let url = request.url.clone();
+            crate::resource_timing::timed_sink_callback(
+                crate::resource_timing::Initiator::Other,
+                &url,
+                move |report| {
+                    poster(Box::new(move || deliver_up(worker_id, Up::ResourceTiming(report))));
+                },
+                sink,
+            )
+        } else {
+            sink
+        }
     } else {
         let url = request.url.clone();
         crate::resource_timing::timed_sink(page, crate::resource_timing::Initiator::Other, &url, false, sink)
@@ -2116,6 +2136,7 @@ impl JsClass for WorkerGlobalScope {
                         false,
                         None,
                         guard.clone(),
+                        None,
                     )
                     .map(|(b, mime, final_url)| (b, Some((mime, final_url)))),
                 };

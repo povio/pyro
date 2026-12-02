@@ -1451,7 +1451,22 @@ impl ResourceLoader for NetLoader {
                 if pyro_net::should_upgrade_insecure(req.defaults.insecure, req.destination, req.is_imageset, &timing_url) {
                     let _ = timing_url.set_scheme("https");
                 }
-                pyro_webapi::resource_timing::timed_sink(page, *initiator, &timing_url, render_blocking, sink)
+                let mut timed_s = pyro_webapi::resource_timing::timed_sink(page, *initiator, &timing_url, render_blocking, sink);
+                if request.kind == ResourceKind::Iframe {
+                    if let Some(required) = request.required_csp.clone() {
+                        let parent_origin = request.initiator_origin.clone().unwrap_or_else(|| "null".to_owned());
+                        timed_s = Box::new(move |mut event| {
+                            if let pyro_net::ResponseEvent::Response(ref mut head) = event {
+                                if crate::csp_embedded::head_blocked(&required, &parent_origin, head) {
+                                    head.timing.timing_allow_failed = true;
+                                    head.kind = pyro_net::ResponseKind::Opaque;
+                                }
+                            }
+                            timed_s(event)
+                        });
+                    }
+                }
+                timed_s
             }
             None => sink,
         };
@@ -4672,17 +4687,6 @@ impl Browser {
         let (embedder_policy, embedder_reporting) = if secure { (embedder_policy, embedder_reporting) } else { Default::default() };
         page_dom.set_embedder_policy(embedder_policy);
         page_dom.set_embedder_reporting(embedder_reporting);
-        let cross_origin_isolated = secure
-            && embedder_policy != pyro_net::EmbedderPolicy::UnsafeNone
-            && self.page(page.page).is_some_and(|p| p.frames.coop_value() == CoopValue::SameOriginPlusCoep);
-        page_dom.set_cross_origin_isolated(cross_origin_isolated);
-        if cross_origin_isolated {
-            if let Some(realm) = self.doc(page).and_then(|p| p.main_frame.main_realm().cloned()) {
-                if let Ok(scope) = realm.scope() {
-                    let _ = pyro_webapi::secure_context::expose_shared_array_buffer(&scope);
-                }
-            }
-        }
         // Its Document-Isolation-Policy likewise (`isolation`, decided before the commit): the response's, or
         // the creator's for a local-scheme document. A policy keys the agent cluster with the origin.
         page_dom.set_document_isolation(isolation);
@@ -4792,6 +4796,19 @@ impl Browser {
         // The document's declared permissions policy (`Permissions-Policy`, and report-only); its
         // inherited one was set when the document was made (`bindings::create`).
         page_dom.set_permissions_policy_headers(resource.permissions_policy.as_deref());
+        let coi_allowed = pyro_webapi::permissions_policy::feature_allowed(&page_dom, "cross-origin-isolated");
+        let coep_isolated = coi_allowed
+            && embedder_policy != pyro_net::EmbedderPolicy::UnsafeNone
+            && self.page(page.page).is_some_and(|p| p.frames.coop_value() == CoopValue::SameOriginPlusCoep);
+        let cross_origin_isolated = secure && (coep_isolated || isolation != 0);
+        page_dom.set_cross_origin_isolated(cross_origin_isolated);
+        if cross_origin_isolated {
+            if let Some(realm) = self.doc(page).and_then(|p| p.main_frame.main_realm().cloned()) {
+                if let Ok(scope) = realm.scope() {
+                    let _ = pyro_webapi::secure_context::expose_shared_array_buffer(&scope);
+                }
+            }
+        }
         // `bindings::create` parses every `about:blank` document from the blank markup (html,
         // head, body). A document made from a body at that URL (a `javascript:` URL's string
         // result replacing an about:blank document keeps its URL) must start empty: the parser
