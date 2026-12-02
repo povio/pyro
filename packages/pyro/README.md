@@ -90,13 +90,14 @@ test.concurrent('closes a position', async () => {
   `goto(url, { timeout })`, `route(url)`, `keyboard.press(key)`,
   `evaluate(expr, as)`.
 - **Waiting** happens in the browser. A step that does not hold yet is tried
-  again when the DOM changes; an action settles before the next step (the
-  page goes quiet: no queued task, no request the action started, no timeout
-  due within 50 ms, no pending animation frame, `scroll` event, ResizeObserver
-  callback or navigation); `focus()`, `blur()` and an action with
-  `{ settle: false }` get one turn of the event loop instead, in which the
-  `scroll` events they caused are delivered too; a request check waits for
-  the request log. Each step has its own timeout (5 s default,
+  again when the DOM changes; by default an action waits only for any document
+  navigation it started plus one turn of the event loop (queued tasks and
+  `scroll` events it caused), without waiting for fetch/XHR network idle,
+  50 ms timers, rAF, or ResizeObserver. Pass `{ settle: true }` on an action
+  (or `page.run(steps, { settle: true })`), or add an `idle()` step, when you
+  want full page settle before a non-retrying `read()` or `evaluate()`; pass
+  `{ settle: false }` to skip even waiting for navigation. A request check
+  waits for the request log. Each step has its own timeout (5 s default,
   `page.run(steps, { timeout })` or per step).
 - **The reply** has `values` (reads), `results` (per step), `requests` (every
   request the page made during the run; one still in flight when the run

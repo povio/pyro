@@ -1,6 +1,6 @@
 // The native builders' wire shapes (no browser).
 import { expect, test } from 'bun:test';
-import { button, check, css, goto, heading, keyboard, role, text } from '../src/steps';
+import { button, check, css, goto, heading, keyboard, media, role, text, viewport } from '../src/steps';
 
 const step = (s: { toStep(): unknown }) => s.toStep();
 
@@ -39,4 +39,7 @@ test('keyboard and goto timeout', () => {
   expect(step(keyboard.type('ab', { settle: false }))).toEqual({ keyboard: { type: 'ab', settle: false } });
   expect(step(goto('/x', { timeout: 60_000 }))).toEqual({ goto: { url: '/x', waitUntil: 'load', timeout: 60_000 } });
   expect(step(goto('/x', 'domcontentloaded'))).toEqual({ goto: { url: '/x', waitUntil: 'domcontentloaded' } });
+  expect(step(viewport(390, 844))).toEqual({ viewport: { width: 390, height: 844 } });
+  expect(step(viewport(390, 844, { settle: true }))).toEqual({ viewport: { width: 390, height: 844, settle: true } });
+  expect(step(media({ colorScheme: 'dark', settle: true }))).toEqual({ media: { colorScheme: 'dark', settle: true } });
 });

@@ -17,19 +17,20 @@
 //! ready, and `EngineHost::flush` drives the ready ones before sending queued
 //! events.
 //!
-//! Settle: after an action (unless `settle: false`), the next step waits until
-//! the page is quiet (`Browser::page_work_since`): no queued task, no
-//! `setTimeout` due within `TIMER_HORIZON`, no pending animation frame, no
-//! navigation short of DOMContentLoaded, and no request in flight that was
-//! started after the action began (one older than the action, a long poll,
-//! is not waited for, whatever else completes meanwhile). Readiness is checked
-//! between loop tasks, so the step goes on right after the last piece of work.
-//! What the next rendering update owes is work too: `scroll` events to fire,
-//! ResizeObservers that have yet to gather or deliver. When that is all that
-//! is left, the settle runs the update at once instead of waiting out the
-//! frame interval ([`SETTLE_UPDATES`]). It gives up after [`SETTLE_MAX`],
-//! carries on, and reports what was still pending. An `idle` step (`Pyro.idle`)
-//! waits the same way for every request, up to its timeout.
+//! Settle: by default, actions (`act`, `mouse`, `keyboard`, `route`,
+//! `viewport`, `media`) do NOT wait for full page settle (network idle,
+//! 50 ms timers, rAF, ResizeObserver): they wait only for any document
+//! navigation the action started (`work.navigations > 0`, up to the step's
+//! timeout) plus one event-loop turn (queued tasks and owed `scroll` events).
+//! Subsequent `check` and `act` steps already auto-wait on DOM changes.
+//! Pass `settle: true` on a step (or on `Pyro.run`) for full page settle:
+//! wait until the page is quiet (`Browser::page_work_since`: no queued task,
+//! no `setTimeout` due within `TIMER_HORIZON`, no pending animation frame, no
+//! navigation short of DOMContentLoaded, and no request in flight started
+//! after the action began; owed `scroll` events and ResizeObservers run at
+//! once via [`SETTLE_UPDATES`]), giving up after [`SETTLE_MAX`]. Pass
+//! `settle: false` to skip even the navigation wait. An `idle` step
+//! (`Pyro.idle`) always runs full settle for every request, up to its timeout.
 //!
 //! `release`: a held reply that goes straight to the page (not a request
 //! released to the network) is delivered, and the page gets an event-loop
@@ -591,6 +592,32 @@ pub(super) fn set_file_input(page: &Rc<PageDom>, id: NodeId, files: &[UploadFile
     Ok(())
 }
 
+/// What an action step waits for after it finishes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Settle {
+    /// Explicit `settle: false` (`noWaitAfter: true`): one event-loop turn
+    /// only; skips even waiting for a navigation the action started.
+    None,
+    /// Default (`settle` omitted): waits for any document navigation the
+    /// action started (`work.navigations > 0`, up to the step's timeout),
+    /// plus one event-loop turn (queued tasks and owed `scroll` events).
+    Navigation,
+    /// Explicit `settle: true` (on the step or run): full page settle
+    /// (`Browser::page_work_since`), up to [`SETTLE_MAX`] (or `step_deadline`
+    /// while navigating).
+    Full,
+}
+
+impl Settle {
+    fn resolve(step: Option<bool>, default: Settle) -> Settle {
+        match step {
+            Some(true) => Settle::Full,
+            Some(false) => Settle::None,
+            None => default,
+        }
+    }
+}
+
 /// A run holds a few steps; the large `Act` variant is not worth boxing.
 #[allow(clippy::large_enum_variant)]
 #[derive(Clone, Debug)]
@@ -642,11 +669,10 @@ enum Step {
     /// timeout; never fails, reports what was still pending instead.
     Idle,
     /// Same-document navigation: `history.pushState` and a `popstate` event,
-    /// as a client-side router reacts to; settles like an action.
+    /// as a client-side router reacts to.
     Route {
         url: String,
-        /// Wait for the requests the route change started (default).
-        settle: bool,
+        settle: Settle,
     },
     Eval {
         expression: String,
@@ -655,13 +681,17 @@ enum Step {
         call: Option<Box<EvalCall>>,
     },
     /// Resizes the viewport mid-run (`innerWidth`, `resize`, media queries,
-    /// layout); settles like an action so listeners have run.
+    /// layout).
     Viewport {
         width: u32,
         height: u32,
+        settle: Settle,
     },
     /// Replaces the page's media emulation (`prefers-color-scheme`, ...).
-    Media(super::metrics::MediaEmulation),
+    Media {
+        emulation: super::metrics::MediaEmulation,
+        settle: Settle,
+    },
     /// The following steps drive another page of the context: a popup's
     /// `as` key, a target id, or `main` (the page the run started on).
     Page {
@@ -672,7 +702,7 @@ enum Step {
         locator: Locator,
         action: Action,
         value: String,
-        settle: bool,
+        settle: Settle,
         /// `drag`: the drop target.
         to: Option<Locator>,
         /// `upload`: the files.
@@ -689,7 +719,7 @@ enum Step {
         pointer: PointerOpts,
         /// `move`: intermediate moves from the current position.
         steps: u32,
-        settle: bool,
+        settle: Settle,
     },
     /// Keys sent to the focused element (the body when none has focus), as
     /// Playwright's `page.keyboard.press` / `keyboard.type`.
@@ -699,7 +729,7 @@ enum Step {
         /// Text typed one key press per character.
         text: Option<String>,
         modifiers: input::Modifiers,
-        settle: bool,
+        settle: Settle,
     },
     Check {
         locator: Locator,
@@ -775,7 +805,7 @@ impl Step {
             Step::Route { .. } => "route",
             Step::Eval { .. } => "eval",
             Step::Viewport { .. } => "viewport",
-            Step::Media(_) => "media",
+            Step::Media { .. } => "media",
             Step::Page { .. } => "page",
             Step::Request(_) => "request",
             Step::Act { .. } => "act",
@@ -805,8 +835,8 @@ impl Step {
             Step::Popup { .. } => "popup".into(),
             Step::Route { url, .. } => format!("route {url}"),
             Step::Eval { .. } => "eval".into(),
-            Step::Viewport { width, height } => format!("viewport {width}x{height}"),
-            Step::Media(m) => format!("media {m:?}"),
+            Step::Viewport { width, height, .. } => format!("viewport {width}x{height}"),
+            Step::Media { emulation, .. } => format!("media {emulation:?}"),
             Step::Page { target } => format!("page {target}"),
             Step::Request(m) => {
                 let mut value = serde_json::to_value(m).map(prune).unwrap_or_default();
@@ -1227,6 +1257,10 @@ enum Phase {
     /// `updates`: how many more times it may run the page's rendering update
     /// ahead of the frame interval ([`SETTLE_UPDATES`]).
     Settle { after: u64, since: Instant, until: Instant, updates: u8, navigating: bool },
+    /// An action started a document navigation (`work.navigations > 0`) under
+    /// [`Settle::Navigation`]; waits only for `work.navigations == 0` (up to
+    /// `step_deadline`), without waiting for fetch/XHR, timers, rAF, or RO.
+    Navigate,
     /// `release` let held replies go straight to the page (`requests`);
     /// waits until they are delivered, at most until `until`. The page then
     /// gets a turn to act on them.
@@ -1239,8 +1273,9 @@ enum Phase {
     /// event-loop turn; with none left, the turn after a non-settling step.
     /// A turn: the frame interval passes (`at`), then a marker task posted
     /// behind the tasks and timers due by then (`hop`) runs. `before`: the
-    /// request mark taken before the action, when it settles.
-    Act { seq: Option<Box<Sequence>>, before: Option<u64>, hop: Option<Rc<Cell<bool>>>, at: Instant },
+    /// request mark taken before the action, when it settles. `check_nav`:
+    /// when the post-step turn finishes, wait for any navigation it started.
+    Act { seq: Option<Box<Sequence>>, before: Option<u64>, hop: Option<Rc<Cell<bool>>>, at: Instant, check_nav: bool },
 }
 
 /// Where a promise an `eval` step returned lands once it settles: its JSON
@@ -1843,6 +1878,7 @@ impl Waiter {
                 }
                 _ => "waiting for the page to go quiet".into(),
             },
+            Phase::Navigate => "waiting for navigation".into(),
             Phase::Deliver { .. } => "waiting for the replies it released to reach the page".into(),
             Phase::Await(_) => "waiting for the promise to settle".into(),
             Phase::Render(_) => "waiting for the screenshot".into(),
@@ -1883,6 +1919,7 @@ impl Waiter {
             Phase::Try => ("try", 0),
             Phase::Load { .. } => ("load", 0),
             Phase::Settle { after, .. } => ("settle", *after),
+            Phase::Navigate => ("navigate", 0),
             Phase::Deliver { .. } => ("deliver", 0),
             Phase::Await(_) => ("await", 0),
             Phase::Render(_) => ("render", 0),
@@ -1919,6 +1956,7 @@ impl Waiter {
             Phase::Settle { after, updates, .. } => browser
                 .page_work_since(self.job.pid, *after)
                 .is_none_or(|w| w.quiet() || (*updates > 0 && w.only_rendering())),
+            Phase::Navigate => browser.page_work(self.job.pid).is_none_or(|w| w.navigations == 0),
             Phase::Deliver { requests, .. } => !undelivered(browser, self.job.pid, requests),
             Phase::Await(settled) => settled.borrow().is_some(),
             Phase::Render(settled) => settled.borrow().is_some(),
@@ -6005,7 +6043,7 @@ struct KeyboardParams {
 }
 
 impl KeyboardParams {
-    fn step(self) -> CdpResult<(Step, Option<u64>)> {
+    fn step(self, default_settle: Settle) -> CdpResult<(Step, Option<u64>)> {
         if self.press.is_some() == self.text.is_some() {
             return Err(CdpError::invalid_params("keyboard needs exactly one of press or type"));
         }
@@ -6013,7 +6051,7 @@ impl KeyboardParams {
             return Err(CdpError::invalid_params(format!("Unknown key: \"{key}\"")));
         }
         let modifiers = modifiers_of(&self.modifiers)?;
-        let settle = self.settle.unwrap_or(true);
+        let settle = Settle::resolve(self.settle, default_settle);
         Ok((Step::Keyboard { press: self.press, text: self.text, modifiers, settle }, self.timeout))
     }
 }
@@ -6028,7 +6066,7 @@ fn mouse_button(name: Option<&str>) -> CdpResult<MouseButton> {
 }
 
 impl MouseParams {
-    fn step(self) -> CdpResult<(Step, Option<u64>)> {
+    fn step(self, default_settle: Settle) -> CdpResult<(Step, Option<u64>)> {
         let action = match self.action.as_str() {
             "click" => MouseAction::Click,
             "dblclick" => MouseAction::DblClick,
@@ -6054,7 +6092,7 @@ impl MouseParams {
             modifiers: modifiers_of(&self.modifiers)?,
         };
         let steps = self.steps.unwrap_or(1).clamp(1, 1_000);
-        let settle = self.settle.unwrap_or(true);
+        let settle = Settle::resolve(self.settle, default_settle);
         Ok((Step::Mouse { action, x: self.x, y: self.y, pointer, steps, settle }, self.timeout))
     }
 }
@@ -6290,6 +6328,7 @@ struct PageParams {
 struct ViewportParams {
     width: u32,
     height: u32,
+    settle: Option<bool>,
 }
 
 /// `{"media": {"colorScheme": "dark"}}`: `colorScheme` (`dark`, `light`,
@@ -6302,10 +6341,11 @@ struct MediaParams {
     color_scheme: Option<String>,
     reduced_motion: Option<String>,
     media: Option<String>,
+    settle: Option<bool>,
 }
 
 impl MediaParams {
-    fn step(self) -> CdpResult<(Step, Option<u64>)> {
+    fn step(self, default_settle: Settle) -> CdpResult<(Step, Option<u64>)> {
         let mut m = super::metrics::MediaEmulation::default();
         match self.color_scheme.as_deref() {
             None | Some("light" | "no-preference") => {}
@@ -6322,7 +6362,8 @@ impl MediaParams {
             Some("print") => m.print = true,
             Some(other) => return Err(CdpError::invalid_params(format!("media: unknown media '{other}'"))),
         }
-        Ok((Step::Media(m), None))
+        let settle = Settle::resolve(self.settle, default_settle);
+        Ok((Step::Media { emulation: m, settle }, None))
     }
 }
 
@@ -6534,6 +6575,8 @@ struct RunParams {
     steps: Vec<Box<serde_json::value::RawValue>>,
     /// Per-step timeout unless a step sets its own.
     timeout: Option<u64>,
+    /// Default settle behavior for action steps in this run that omit `settle`.
+    settle: Option<bool>,
 }
 
 fn timeout_of(step: Option<u64>, default: Option<u64>) -> Duration {
@@ -6548,7 +6591,7 @@ fn deadline_after(now: Instant, timeout: Duration) -> Instant {
 }
 
 impl ActParams {
-    fn step(self, settle_default: bool) -> CdpResult<(Step, Option<u64>)> {
+    fn step(self, settle_default: Settle) -> CdpResult<(Step, Option<u64>)> {
         self.locator.validate()?;
         let action = match self.action.as_str() {
             "click" => Action::Click,
@@ -6584,7 +6627,7 @@ impl ActParams {
             }
         }
         let files = upload_files(action, &self.value, self.files)?;
-        let settle = self.settle.unwrap_or(settle_default);
+        let settle = Settle::resolve(self.settle, settle_default);
         let pointer = PointerOpts {
             button: mouse_button(self.button.as_deref())?,
             position: self.position.map(|p| (p.x, p.y)),
@@ -6688,7 +6731,7 @@ impl QueryParams {
 }
 
 impl StepParams {
-    fn step(self) -> CdpResult<(Step, Option<u64>)> {
+    fn step(self, default_settle: Settle) -> CdpResult<(Step, Option<u64>)> {
         match self {
             StepParams::Goto(p) => {
                 let dom_ready = match p.wait_until.as_deref() {
@@ -6722,7 +6765,9 @@ impl StepParams {
             StepParams::Download(p) => Ok((Step::Download { save_to: p.save_to, key: p.key }, p.timeout)),
             StepParams::DownloadCount(p) => Ok((Step::DownloadCount { key: p.key }, p.timeout)),
             StepParams::Popup(p) => Ok((Step::Popup { key: p.key }, p.timeout)),
-            StepParams::Route(p) => Ok((Step::Route { url: p.url, settle: p.settle.unwrap_or(true) }, p.timeout)),
+            StepParams::Route(p) => {
+                Ok((Step::Route { url: p.url, settle: Settle::resolve(p.settle, default_settle) }, p.timeout))
+            }
             StepParams::Eval(p) => {
                 if let Some(l) = &p.locator {
                     l.validate()?;
@@ -6735,13 +6780,16 @@ impl StepParams {
                 Ok((Step::Eval { expression: p.expression, key: p.key, call }, p.timeout))
             }
             StepParams::Request(p) => Ok((Step::Request(p.matcher), p.timeout)),
-            StepParams::Viewport(p) => Ok((Step::Viewport { width: p.width, height: p.height }, None)),
-            StepParams::Media(p) => p.step(),
+            StepParams::Viewport(p) => Ok((
+                Step::Viewport { width: p.width, height: p.height, settle: Settle::resolve(p.settle, default_settle) },
+                None,
+            )),
+            StepParams::Media(p) => p.step(default_settle),
             StepParams::Page(p) => Ok((Step::Page { target: p.target }, None)),
             StepParams::MatchScreenshot(p) => p.step(),
-            StepParams::Act(p) => p.step(true),
-            StepParams::Mouse(p) => p.step(),
-            StepParams::Keyboard(p) => p.step(),
+            StepParams::Act(p) => p.step(default_settle),
+            StepParams::Mouse(p) => p.step(default_settle),
+            StepParams::Keyboard(p) => p.step(default_settle),
             StepParams::Check(p) => p.step(),
             StepParams::Read(p) => {
                 let read = p.read()?;
@@ -6959,7 +7007,7 @@ impl EngineHost {
             | Step::Route { .. }
             | Step::Eval { .. }
             | Step::Viewport { .. }
-            | Step::Media(_)
+            | Step::Media { .. }
             | Step::Page { .. }
             | Step::Request(_)
             | Step::Mouse { .. }
@@ -6983,7 +7031,13 @@ impl EngineHost {
                         drag(page, el, target)
                     }
                     _ => {
-                        let page_quiet = self.thread.browser.page_work(pid).is_none_or(|w| w.quiet());
+                        let page_quiet = self.thread.browser.page_work(pid).is_none_or(|w| {
+                            w.tasks == 0
+                                && w.frames == 0
+                                && w.observers == 0
+                                && w.scrolls == 0
+                                && w.navigations == 0
+                        }) && self.thread.browser.page_timeouts_due(pid, TURN) == 0;
                         act(page, el, *action, value, *pointer, page_quiet, &mut self.waiters.quiet_handles)
                     }
                 };
@@ -7122,7 +7176,7 @@ impl EngineHost {
     pub(super) fn driver_domain(&mut self, action: &str, cmd: &PageCommand<'_, '_>) -> CdpResult<Option<Value>> {
         let (mut steps, single) = match action {
             "act" => {
-                let (step, timeout) = cmd.command.params::<ActParams>()?.step(false)?;
+                let (step, timeout) = cmd.command.params::<ActParams>()?.step(Settle::None)?;
                 (vec![(step, timeout_of(timeout, None))], true)
             }
             "expect" => {
@@ -7138,11 +7192,12 @@ impl EngineHost {
                 if p.steps.len() > MAX_STEPS {
                     return Err(CdpError::invalid_params("too many steps"));
                 }
+                let default_settle = Settle::resolve(p.settle, Settle::Navigation);
                 let mut steps = Vec::with_capacity(p.steps.len());
                 for (i, raw) in p.steps.iter().enumerate() {
                     let (step, timeout) = serde_json::from_str::<StepParams>(raw.get())
                         .map_err(|e| CdpError::invalid_params(e.to_string()))
-                        .and_then(StepParams::step)
+                        .and_then(|s| s.step(default_settle))
                         .map_err(|e| CdpError::invalid_params(format!("step {i}: {}", e.message)))?;
                     steps.push((step, timeout_of(timeout, p.timeout)));
                 }
@@ -7286,6 +7341,14 @@ impl EngineHost {
                     }
                     self.next_step(&mut w);
                 }
+                Phase::Navigate => {
+                    let navigating = self.thread.browser.page_work(pid).is_some_and(|w| w.navigations > 0);
+                    if navigating && now < w.step_deadline {
+                        w.phase = Phase::Navigate;
+                        return Ok(Drive::Park(Box::new(w)));
+                    }
+                    self.next_step(&mut w);
+                }
                 Phase::Deliver { requests, until } => {
                     if now < until && undelivered(&self.thread.browser, pid, &requests) {
                         // Woken by the replies' completion tasks. A request
@@ -7298,7 +7361,7 @@ impl EngineHost {
                     }
                     // The turn in which the page handles the replies.
                     w.poll_at = None;
-                    w.phase = Phase::Act { seq: None, before: None, hop: None, at: self.turn_end(pid) };
+                    w.phase = Phase::Act { seq: None, before: None, hop: None, at: self.turn_end(pid), check_nav: false };
                 }
                 Phase::Await(settled) => {
                     let outcome = settled.borrow_mut().take();
@@ -7344,20 +7407,26 @@ impl EngineHost {
                         }
                     }
                 }
-                Phase::Act { seq, before, mut hop, at } => {
+                Phase::Act { seq, before, mut hop, at, check_nav } => {
                     if now < at {
-                        w.phase = Phase::Act { seq, before, hop, at };
+                        w.phase = Phase::Act { seq, before, hop, at, check_nav };
                         return Ok(Drive::Park(Box::new(w)));
                     }
                     let done = hop.get_or_insert_with(|| self.marker());
                     // A starved loop cannot hold the step past its deadline.
                     if !done.get() && now < w.step_deadline {
-                        w.phase = Phase::Act { seq, before, hop, at };
+                        w.phase = Phase::Act { seq, before, hop, at, check_nav };
                         return Ok(Drive::Park(Box::new(w)));
                     }
                     let Some(mut seq) = seq else {
                         // The turn after a step.
                         w.job.trace_post_eval_turn_finish("end");
+                        if check_nav
+                            && self.thread.browser.page_work(pid).is_some_and(|work| work.navigations > 0)
+                        {
+                            w.phase = Phase::Navigate;
+                            continue;
+                        }
                         self.next_step(&mut w);
                         continue;
                     };
@@ -7375,7 +7444,13 @@ impl EngineHost {
                         );
                         Err(format!("{reason} (hop_done={hop_done}, {work}, {})", seq.wait_diagnostics()))
                     } else {
-                        let page_quiet = self.thread.browser.page_work(pid).is_none_or(|w| w.quiet());
+                        let page_quiet = self.thread.browser.page_work(pid).is_none_or(|w| {
+                            w.tasks == 0
+                                && w.frames == 0
+                                && w.observers == 0
+                                && w.scrolls == 0
+                                && w.navigations == 0
+                        }) && self.thread.browser.page_timeouts_due(pid, TURN) == 0;
                         seq.advance(page_quiet, &mut self.waiters.quiet_handles)
                     };
                     self.thread.browser.checkpoint();
@@ -7389,7 +7464,7 @@ impl EngineHost {
                                 Some(frame) => (Some(frame), now),
                                 None => (None, self.turn_end(pid)),
                             };
-                            w.phase = Phase::Act { seq: Some(seq), before, hop, at };
+                            w.phase = Phase::Act { seq: Some(seq), before, hop, at, check_nav };
                             return Ok(Drive::Park(Box::new(w)));
                         }
                         Ok(Some(value)) => {
@@ -7487,12 +7562,12 @@ impl EngineHost {
                     }
                     let before = matches!(
                         step,
-                        Step::Act { settle: true, .. }
-                            | Step::Mouse { settle: true, .. }
-                            | Step::Keyboard { settle: true, .. }
-                            | Step::Route { settle: true, .. }
-                            | Step::Viewport { .. }
-                            | Step::Media(_)
+                        Step::Act { settle: Settle::Full, .. }
+                            | Step::Mouse { settle: Settle::Full, .. }
+                            | Step::Keyboard { settle: Settle::Full, .. }
+                            | Step::Route { settle: Settle::Full, .. }
+                            | Step::Viewport { settle: Settle::Full, .. }
+                            | Step::Media { settle: Settle::Full, .. }
                     )
                     .then(|| self.thread.browser.request_mark(pid));
                     // Whether a step that does not settle gets its turn: not an
@@ -7523,11 +7598,11 @@ impl EngineHost {
                             (Attempt::Done(json!(state.download_count)), None)
                         }
                         Step::Popup { .. } => (self.next_popup(&mut w.job), None),
-                        Step::Viewport { width, height } => {
+                        Step::Viewport { width, height, .. } => {
                             self.resize_viewport(w.job.page, *width, *height).map_err(|e| w.job.fail(e))?;
                             (Attempt::Done(json!({ "width": width, "height": height })), None)
                         }
-                        Step::Media(emulation) => {
+                        Step::Media { emulation, .. } => {
                             self.apply_media_emulation(w.job.page, *emulation).map_err(|e| w.job.fail(e))?;
                             (Attempt::Done(json!({})), None)
                         }
@@ -7737,7 +7812,7 @@ impl EngineHost {
                                 Some(frame) => (Some(frame), now),
                                 None => (None, self.turn_end(pid)),
                             };
-                            w.phase = Phase::Act { seq: Some(seq), before, hop, at };
+                            w.phase = Phase::Act { seq: Some(seq), before, hop, at, check_nav: false };
                             return Ok(Drive::Park(Box::new(w)));
                         }
                         Attempt::RetrySoon(reason) => {
@@ -7788,17 +7863,42 @@ impl EngineHost {
                 pyro_browser::note_client_activity();
                 w.phase = Phase::Settle { after, since: now, until: now + SETTLE_MAX, updates: SETTLE_UPDATES, navigating: false };
             }
-            None if turn && matches!(step, Step::Act { .. } | Step::Eval { .. } | Step::AdvanceTime { .. }) => {
+            None if turn
+                && matches!(
+                    step,
+                    Step::Act { .. }
+                        | Step::Mouse { .. }
+                        | Step::Keyboard { .. }
+                        | Step::Route { .. }
+                        | Step::Viewport { .. }
+                        | Step::Media { .. }
+                        | Step::Eval { .. }
+                        | Step::AdvanceTime { .. }
+                ) =>
+            {
+                let check_nav = matches!(
+                    step,
+                    Step::Act { settle: Settle::Navigation, .. }
+                        | Step::Mouse { settle: Settle::Navigation, .. }
+                        | Step::Keyboard { settle: Settle::Navigation, .. }
+                        | Step::Route { settle: Settle::Navigation, .. }
+                        | Step::Viewport { settle: Settle::Navigation, .. }
+                        | Step::Media { settle: Settle::Navigation, .. }
+                );
+                let pid = w.job.pid;
+                if check_nav && self.thread.browser.page_work(pid).is_some_and(|work| work.navigations > 0) {
+                    w.phase = Phase::Navigate;
+                    return;
+                }
                 // The scroll steps the page owes run in this turn instead of
                 // at the frame interval: the `scroll` event of a `focus` that
                 // revealed its element is the step's own, and 16 ms later it
                 // would arrive inside a later step (after that one opened a
                 // popover that closes when its trigger's container scrolls).
-                let pid = w.job.pid;
                 if self.thread.browser.page_work(pid).is_some_and(|work| work.scrolls > 0) {
                     self.thread.browser.update_rendering(pid);
                 }
-                w.phase = Phase::Act { seq: None, before: None, hop: None, at: self.turn_end(pid) };
+                w.phase = Phase::Act { seq: None, before: None, hop: None, at: self.turn_end(pid), check_nav };
                 if matches!(step, Step::Eval { .. }) {
                     w.job.trace_post_eval_turn_start();
                 }
@@ -7861,7 +7961,7 @@ impl EngineHost {
     fn turn_end(&self, pid: PageId) -> Instant {
         let now = Instant::now();
         match self.thread.browser.page_work(pid) {
-            Some(w) if w.frames == 0 && w.timers == 0 => now,
+            Some(w) if w.frames == 0 && self.thread.browser.page_timeouts_due(pid, TURN) == 0 => now,
             _ => now + TURN,
         }
     }

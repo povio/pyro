@@ -757,8 +757,10 @@ export class Page {
   /**
    * Runs the steps in the browser as one command; throws on the first failing
    * step (a `ScreenshotMismatchError` for a screenshot that does not match).
+   * Pass `{ settle: true }` to wait for full page settle after every action
+   * step in the run that does not specify its own `settle`.
    */
-  async run(steps: StepLike[], opts: { timeout?: number } = {}): Promise<RunResult> {
+  async run(steps: StepLike[], opts: { timeout?: number; settle?: boolean } = {}): Promise<RunResult> {
     const prefix = this.prefix;
     this.prefix = [];
     const all = [...prefix, ...steps];
