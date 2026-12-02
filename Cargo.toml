@@ -25,6 +25,7 @@ default-members = [
     "crates/pyro-runtime",
     "crates/pyro-vpx-sys",
     "crates/pyro-webapi",
+    "crates/pyro-webapi-crypto",
 ]
 
 [workspace.package]
@@ -43,6 +44,7 @@ pyro-dom = { path = "crates/pyro-dom" }
 pyro-net = { path = "crates/pyro-net" }
 pyro-psl = { path = "crates/pyro-psl" }
 pyro-webapi = { path = "crates/pyro-webapi" }
+pyro-webapi-crypto = { path = "crates/pyro-webapi-crypto" }
 pyro-cdp-protocol = { path = "crates/pyro-cdp-protocol" }
 pyro-cdp = { path = "crates/pyro-cdp" }
 pyro-render = { path = "crates/pyro-render" }
@@ -217,6 +219,44 @@ opt-level = 0
 [profile.dev.package.shlex]
 opt-level = 0
 [profile.dev.package.find-msvc-tools]
+opt-level = 0
+[profile.dev.package.darling_core]
+opt-level = 0
+[profile.dev.package.darling_macro]
+opt-level = 0
+[profile.dev.package.darling]
+opt-level = 0
+[profile.dev.package.strum_macros]
+opt-level = 0
+[profile.dev.package.stylo_derive]
+opt-level = 0
+[profile.dev.package.bytemuck_derive]
+opt-level = 0
+[profile.dev.package.thiserror-impl]
+opt-level = 0
+[profile.dev.package.zerocopy-derive]
+opt-level = 0
+[profile.dev.package.zeroize_derive]
+opt-level = 0
+[profile.dev.package.num-derive]
+opt-level = 0
+[profile.dev.package.atomig-macro]
+opt-level = 0
+[profile.dev.package.to_shmem_derive]
+opt-level = 0
+[profile.dev.package.malloc_size_of_derive]
+opt-level = 0
+[profile.dev.package.heck]
+opt-level = 0
+[profile.dev.package.object]
+opt-level = 0
+[profile.dev.package.toml]
+opt-level = 0
+[profile.dev.package.toml_parser]
+opt-level = 0
+[profile.dev.package.toml_datetime]
+opt-level = 0
+[profile.dev.package.cmake]
 opt-level = 0
 
 # Blitz from upstream main (past 0.3.0-beta.4) with pyro's changes; see

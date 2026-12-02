@@ -899,7 +899,7 @@ pub struct Renderer {
     gpu: Option<(anyrender_vello::VelloImageRenderer, (u32, u32))>,
     resources: net::ResourceCache,
     /// Persistent documents of [`Live`] snapshots, by page.
-    mirrors: HashMap<u64, mirror::Mirror>,
+    mirrors: rustc_hash::FxHashMap<u64, mirror::Mirror>,
     /// Animated values to sample into a page's persistent document at its
     /// next sync ([`Renderer::set_animations`]).
     animations: HashMap<u64, Arc<AnimationFrame>>,
@@ -929,7 +929,7 @@ pub struct Renderer {
     pdf_cache: pdf::PdfCache,
     /// Layout queries of persistent documents, by page (present once the
     /// page's document has been laid out for them).
-    geometry: HashMap<u64, geometry::Geometry>,
+    geometry: rustc_hash::FxHashMap<u64, geometry::Geometry>,
     /// External SVG sprite files of persistent documents, by resource
     /// scope and URL.
     sprites: HashMap<(String, String), Arc<blitz_dom::util::SvgResource>>,
@@ -1276,7 +1276,7 @@ impl Renderer {
             #[cfg(feature = "gpu")]
             gpu: None,
             resources: net::ResourceCache::default(),
-            mirrors: HashMap::new(),
+            mirrors: rustc_hash::FxHashMap::default(),
             animations: HashMap::new(),
             timeline_scroll: HashMap::new(),
             pointer: HashMap::new(),
@@ -1287,7 +1287,7 @@ impl Renderer {
             scroll_targets: HashMap::new(),
             stuck: HashMap::new(),
             pdf_cache: pdf::PdfCache::default(),
-            geometry: HashMap::new(),
+            geometry: rustc_hash::FxHashMap::default(),
             sprites: HashMap::new(),
             svg_images: HashMap::new(),
             fetch_timeout: Duration::from_secs(10),

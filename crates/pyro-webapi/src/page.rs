@@ -427,6 +427,10 @@ pub struct PageDom {
     pub(crate) focusgroup_memory: RefCell<FxHashMap<NodeId, NodeId>>,
     /// Multi-field keyboard input state for `<input type="date"|"time"|"datetime-local">`.
     pub(crate) multifield_inputs: RefCell<FxHashMap<NodeId, crate::input::MultiFieldState>>,
+    /// Typed per-page extension state for decoupled WebAPI subsystems.
+    extensions: crate::extensions::ExtensionMap,
+    /// Per-page teardown hooks registered by decoupled WebAPI subsystems, run on [`PageDom::dispose`].
+    dispose_hooks: RefCell<Vec<Box<dyn FnOnce(&PageDom)>>>,
     /// HTML-in-Canvas: drawable canvases and the `paint` events they owe.
     pub(crate) html_in_canvas: crate::html_in_canvas::Shared,
     /// ARIA element reflection (`ariaLabelledByElements`, ...): per element and attribute, the
@@ -1432,6 +1436,8 @@ impl PageDom {
             focus_values: RefCell::new(FxHashMap::default()),
             focusgroup_memory: RefCell::new(FxHashMap::default()),
             multifield_inputs: RefCell::new(FxHashMap::default()),
+            extensions: crate::extensions::ExtensionMap::new(),
+            dispose_hooks: RefCell::new(Vec::new()),
             html_in_canvas: Default::default(),
             aria_refs: RefCell::new(FxHashMap::default()),
             focus_transition: RefCell::new(None),
@@ -1875,9 +1881,34 @@ impl PageDom {
         crate::custom::release_document(self);
         crate::eme::release_document(self);
         crate::payment::release_document(self);
+        let hooks: Vec<_> = self.dispose_hooks.borrow_mut().drain(..).collect();
+        for hook in hooks {
+            hook(self);
+        }
+        self.extensions.clear();
         self.timeline.release_entries();
         self.realms.borrow_mut().clear();
         drop(self.main_world.take());
+    }
+
+    /// Returns per-page extension state of type `T`, inserting `T::default()` if absent.
+    pub fn ext<T: 'static + Default>(&self) -> Rc<T> {
+        self.extensions.get_or_default::<T>()
+    }
+
+    /// Returns per-page extension state of type `T`, computing `init()` if absent.
+    pub fn ext_with<T: 'static>(&self, init: impl FnOnce() -> T) -> Rc<T> {
+        self.extensions.get_or_init(init)
+    }
+
+    /// Returns per-page extension state of type `T` if previously inserted.
+    pub fn get_ext<T: 'static>(&self) -> Option<Rc<T>> {
+        self.extensions.get::<T>()
+    }
+
+    /// Registers a one-shot hook to run when [`PageDom::dispose`] tears this page down.
+    pub fn on_dispose(&self, hook: impl FnOnce(&PageDom) + 'static) {
+        self.dispose_hooks.borrow_mut().push(Box::new(hook));
     }
 
     /// The document's frame navigated away from it, but script of other
@@ -3643,8 +3674,8 @@ impl PageDom {
             && self.pending_release.borrow().is_empty()
             && self.pending_port_reconcile.borrow().is_empty()
             && self.new_property_pins.borrow().is_empty()
-            && !self.intersections.has_observers()
-            && !self.resizes.has_observers()
+            && self.intersections.is_quiet(self, &dom)
+            && self.resizes.is_quiet(self, &dom)
     }
 
     pub fn set_hooks(&self, hooks: Option<Rc<dyn PageHooks>>) {

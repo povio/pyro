@@ -99,49 +99,18 @@
     const height = unrestricted(source.height, 0), width = unrestricted(source.width, 0);
     return new C(unrestricted(source.x, 0), unrestricted(source.y, 0), width, height);
   }
-  let setRect;
-  class DOMRectReadOnly {
-    #x; #y; #width; #height;
-    constructor(x = 0, y = 0, width = 0, height = 0) {
-      this.#x = +x; this.#y = +y; this.#width = +width; this.#height = +height;
-    }
-    static fromRect(other = {}) { return rectFrom(DOMRectReadOnly, other); }
-    get x() { return this.#x; }
-    get y() { return this.#y; }
-    get width() { return this.#width; }
-    get height() { return this.#height; }
-    get left() { return MathC.min(this.#x, this.#x + this.#width); }
-    get right() { return MathC.max(this.#x, this.#x + this.#width); }
-    get top() { return MathC.min(this.#y, this.#y + this.#height); }
-    get bottom() { return MathC.max(this.#y, this.#y + this.#height); }
-    toJSON() {
-      if (#x in this) {
-        return { x: this.#x, y: this.#y, width: this.#width, height: this.#height,
-          top: MathC.min(this.#y, this.#y + this.#height), right: MathC.max(this.#x, this.#x + this.#width),
-          bottom: MathC.max(this.#y, this.#y + this.#height), left: MathC.min(this.#x, this.#x + this.#width) };
-      }
-      const tag = this && typeof this === 'object' ? this[Symbol.toStringTag] : undefined;
-      if (tag !== 'DOMRectReadOnly' && tag !== 'DOMRect') throw new TypeErrorC('Illegal invocation');
-      return { x: this.x, y: this.y, width: this.width, height: this.height,
-        top: this.top, right: this.right, bottom: this.bottom, left: this.left };
-    }
-    static { rectParts = o => #x in o ? [o.#x, o.#y, o.#width, o.#height] : null; setRect = (rect, key, value) => {
-      switch (key) {
-        case 'x': rect.#x = +value; break;
-        case 'y': rect.#y = +value; break;
-        case 'width': rect.#width = +value; break;
-        case 'height': rect.#height = +value; break;
-      }
-    }; }
-  }
-  class DOMRect extends DOMRectReadOnly {
-    constructor(...args) { super(...args); mutableGeometry.add(this); }
-    static fromRect(other = {}) { return rectFrom(DOMRect, other); }
-    get x() { return super.x; } set x(value) { setRect(this, 'x', value); }
-    get y() { return super.y; } set y(value) { setRect(this, 'y', value); }
-    get width() { return super.width; } set width(value) { setRect(this, 'width', value); }
-    get height() { return super.height; } set height(value) { setRect(this, 'height', value); }
-  }
+  // DOMRectReadOnly and DOMRect are native Rust JsClasses (dom_rect.rs).
+  const DOMRectReadOnly = globalThis.DOMRectReadOnly;
+  const DOMRect = globalThis.DOMRect;
+  const rectSetters = {
+    x: Object.getOwnPropertyDescriptor(DOMRect.prototype, 'x').set,
+    y: Object.getOwnPropertyDescriptor(DOMRect.prototype, 'y').set,
+    width: Object.getOwnPropertyDescriptor(DOMRect.prototype, 'width').set,
+    height: Object.getOwnPropertyDescriptor(DOMRect.prototype, 'height').set,
+  };
+  rectParts = o => o instanceof DOMRectReadOnly ? [o.x, o.y, o.width, o.height] : null;
+  const isMutableRect = o => o instanceof DOMRect;
+  const setRect = (rect, key, value) => { rectSetters[key].call(rect, value); };
   // ---- SVGRect values --------------------------------------------------
   // `SVGRect` is DOMRect's legacy window alias (the same interface object), but SVG's own rectangles (`createSVGRect()`, `getBBox()`, the
   // `viewBox` of an element) take Web IDL `float`s: a TypeError for NaN and the infinities. The
@@ -564,8 +533,6 @@
     });
   });
   webidl(DOMRectList, 'DOMRectList');
-  webidl(DOMRectReadOnly, 'DOMRectReadOnly');
-  webidl(DOMRect, 'DOMRect');
   webidl(DOMQuad, 'DOMQuad');
   webidl(DOMPointReadOnly, 'DOMPointReadOnly');
   webidl(DOMPoint, 'DOMPoint');
@@ -1574,7 +1541,7 @@
       const p = pointState.get(value);
       if (p) return [mutable ? 'DOMPoint' : 'DOMPointReadOnly', [p.x, p.y, p.z, p.w]];
       const rect = rectParts(value);
-      if (rect) return [mutable ? 'DOMRect' : 'DOMRectReadOnly', rect];
+      if (rect) return [isMutableRect(value) ? 'DOMRect' : 'DOMRectReadOnly', rect];
       const points = quadPoints(value);
       if (points) return ['DOMQuad', [points[0], points[1], points[2], points[3]]];
       const matrix = matrixState.get(value);

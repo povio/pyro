@@ -130,6 +130,36 @@ impl BindingState {
     pub(crate) fn has_observers(&self) -> bool {
         !self.observers.borrow().is_empty()
     }
+    /// Whether `after_task` would do nothing for this document right now:
+    /// either no observers exist, or their observation stamp is current and
+    /// no records or resizing-animation pacing wakes are pending.
+    pub(crate) fn is_quiet(&self, page: &PageDom, dom: &pyro_dom::Dom) -> bool {
+        if !self.has_observers() {
+            return true;
+        }
+        let Some(seen) = self.stamp.get() else { return false };
+        let (layout_stamp, has_anim_source) = {
+            let Some(layout) = page.try_layout() else { return false };
+            (layout.observation_stamp(dom), layout.style().animation_stamp().is_some())
+        };
+        let anim_stamp = if has_anim_source { page.resize_animation_stamp() } else { None };
+        if seen != (page.document(), layout_stamp, anim_stamp) {
+            return false;
+        }
+        if !self.queued.get()
+            && self.observers.borrow().iter().filter_map(Weak::upgrade).any(|o| !o.records.borrow().is_empty())
+        {
+            return false;
+        }
+        if has_anim_source
+            && !self.pins.borrow().is_empty()
+            && self.wake_queued.borrow().is_none()
+            && page.resizing_animation_pacing().is_some()
+        {
+            return false;
+        }
+        true
+    }
     /// Work a page settling waits for: callbacks queued, a gather owed, or
     /// the sampling of an animation that can resize a box and ends within the
     /// settle limit (its last sizes are still to be delivered). Not one that

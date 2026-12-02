@@ -33,12 +33,26 @@ impl State {
     }
 }
 
+impl crate::navigator_extras::ContextServices {
+    /// A CDP `WebAuthn.<method>` command on the context's virtual authenticators.
+    pub fn webauthn_command(&self, method: &str, params: &Value) -> Result<Value, WebAuthnError> {
+        self.ext::<std::cell::RefCell<State>>().borrow_mut().run(method, params)
+    }
+
+    /// The `WebAuthn.credentialAdded` / `credentialAsserted` / `credentialUpdated` / `credentialDeleted`
+    /// events (method, params) the virtual authenticators raised since the last call.
+    pub fn take_webauthn_events(&self) -> Vec<(&'static str, Value)> {
+        self.ext::<std::cell::RefCell<State>>().borrow_mut().take_events()
+    }
+}
+
 /// One `create` or `get` request of the client (credentials.js): the answer of the first virtual
 /// authenticator that can give one, or `pending` when none can (no authenticator, none that fits the
 /// request, none a user touches): the request then stays open until its timeout or abort.
 pub(crate) fn authenticate(page: &Rc<PageDom>, request: &Value) -> Value {
     let services = page.context_services();
-    let mut state = services.webauthn.borrow_mut();
+    let ext = services.ext::<std::cell::RefCell<State>>();
+    let mut state = ext.borrow_mut();
     match request["op"].as_str() {
         Some("create") => state.make_credential(request),
         Some("get") => state.get_assertion(request),
@@ -50,7 +64,8 @@ pub(crate) fn authenticate(page: &Rc<PageDom>, request: &Value) -> Value {
 /// (`uvpaa`) and conditional mediation (a platform authenticator that holds discoverable credentials).
 pub(crate) fn platform(page: &Rc<PageDom>) -> Value {
     let services = page.context_services();
-    let state = services.webauthn.borrow();
+    let ext = services.ext::<std::cell::RefCell<State>>();
+    let state = ext.borrow();
     state.platform()
 }
 
@@ -58,7 +73,8 @@ pub(crate) fn platform(page: &Rc<PageDom>) -> Value {
 /// credentials are removed or updated.
 pub(crate) fn signal(page: &Rc<PageDom>, request: &Value) -> Value {
     let services = page.context_services();
-    let mut state = services.webauthn.borrow_mut();
+    let ext = services.ext::<std::cell::RefCell<State>>();
+    let mut state = ext.borrow_mut();
     state.signal(request)
 }
 
@@ -66,6 +82,7 @@ pub(crate) fn signal(page: &Rc<PageDom>, request: &Value) -> Value {
 /// Secure Payment Confirmation's "can make payment".
 pub(crate) fn has_payment_credential(page: &Rc<PageDom>, rp_id: &str, ids: &[Vec<u8>]) -> bool {
     let services = page.context_services();
-    let state = services.webauthn.borrow();
+    let ext = services.ext::<std::cell::RefCell<State>>();
+    let state = ext.borrow();
     state.has_payment_credential(rp_id, ids)
 }

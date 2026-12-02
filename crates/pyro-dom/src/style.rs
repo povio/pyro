@@ -1088,6 +1088,15 @@ impl StyleEngine {
         Some(source.as_ref()?.stamp())
     }
 
+    /// The geometry/layout-affecting animated values' stamp now (`None`: no
+    /// animation source). Paint-only animations (e.g. `opacity`, colors) keep
+    /// this stamp constant while they tick so layout syncs are not repeated
+    /// every frame.
+    pub fn animation_layout_stamp(&self) -> Option<u64> {
+        let source = self.animation_source.try_borrow().ok()?;
+        Some(source.as_ref()?.layout_stamp())
+    }
+
     /// Whether the animated values changed since the engine's styles last
     /// sampled them ([`Self::take_animation_frame`]): it must sync again
     /// although the document did not change.
@@ -1096,16 +1105,16 @@ impl StyleEngine {
     }
 
     /// [`Self::animations_changed`] for the engine's layout, which a
-    /// style-only sync leaves behind.
+    /// style-only sync leaves behind. Ignores paint-only ticks (e.g. `opacity`)
+    /// that cannot affect layout, bounding boxes, or hit-testing.
     pub fn animations_changed_for_layout(&self) -> bool {
-        self.animation_stamp().is_some_and(|stamp| Some(stamp) != self.animation_laid_out.get())
+        self.animation_layout_stamp().is_some_and(|stamp| Some(stamp) != self.animation_laid_out.get())
     }
 
     /// The engine laid the document out with the animated values now.
     pub fn animations_laid_out(&self) {
-        let stamp = self.animation_stamp();
-        self.animation_synced.set(stamp);
-        self.animation_laid_out.set(stamp);
+        self.animation_synced.set(self.animation_stamp());
+        self.animation_laid_out.set(self.animation_layout_stamp());
     }
 
     /// A read-only cascade for CSSOM consumers of font units on a transitioning target.
@@ -1434,6 +1443,16 @@ impl StyleEngine {
     /// next geometry query); the stamp they answer for, `None` when
     /// there are no computed styles (no engine, or it is inactive or syncing).
     pub fn engine_styled(&self, dom: &Dom) -> Option<(u64, u64, u32, u32)> {
+        self.engine_styled_inner(dom, self.animations_changed())
+    }
+
+    /// [`Self::engine_styled`], ignoring paint-only animation ticks (e.g.
+    /// `opacity` / `animate-pulse`) that cannot affect layout or `position: sticky`.
+    pub fn engine_styled_for_layout(&self, dom: &Dom) -> Option<(u64, u64, u32, u32)> {
+        self.engine_styled_inner(dom, self.animations_changed_for_layout())
+    }
+
+    fn engine_styled_inner(&self, dom: &Dom, animations_changed: bool) -> Option<(u64, u64, u32, u32)> {
         if self.external_syncing.get() {
             return None;
         }
@@ -1442,7 +1461,7 @@ impl StyleEngine {
         let source = {
             let external = self.external.borrow();
             let (source, at) = external.as_ref()?;
-            if *at == Some(stamp) && !source.stale() && !self.animations_changed() {
+            if *at == Some(stamp) && !source.stale() && !animations_changed {
                 return Some(stamp);
             }
             if !source.active() {
@@ -1454,7 +1473,7 @@ impl StyleEngine {
                 skip = v0 != stamp.0
                     && (g0, f0, h0) == (stamp.1, stamp.2, stamp.3)
                     && !source.stale()
-                    && !self.animations_changed()
+                    && !animations_changed
                     && dom.only_detached_changes_since(v0);
             }
             source.clone()
@@ -2086,7 +2105,7 @@ impl StyleEngine {
     /// `dom`; `None` when there is no engine or it cannot tell.
     pub fn engine_displayed(&self, dom: &Dom, el: NodeId) -> Option<bool> {
         self.owns(dom, el)?;
-        self.engine_styled(dom)?;
+        self.engine_styled_for_layout(dom)?;
         let external = self.external.borrow();
         external.as_ref()?.0.element_displayed(crate::snapshot::render_key(el))
     }
@@ -2400,6 +2419,22 @@ impl StyleEngine {
             Some(s) => Some(s.into()),
             None => crate::stylo::serialize(&style, "display"),
         }
+    }
+
+    /// Computed `color`: direct sRGB formatting for opaque legacy colors
+    /// (bypassing `PropertyId` parsing and `stylo::serialize`), falling back to
+    /// `stylo::serialize` for translucent or wide-gamut colors.
+    pub fn computed_color(&self, dom: &Dom, el: NodeId) -> Option<String> {
+        let style = self.stylo_style(dom, el)?;
+        let c = style.get_inherited_text().color;
+        if c.is_legacy_syntax() && c.alpha() == Some(1.0) {
+            let srgb = c.to_color_space(style::color::ColorSpace::Srgb);
+            let r = (srgb.c0().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let g = (srgb.c1().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+            let b = (srgb.c2().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8;
+            return Some(format!("rgb({r}, {g}, {b})"));
+        }
+        crate::stylo::serialize(&style, "color")
     }
 
     /// Computed `visibility`: direct enum read (bypassing `stylo::serialize`)

@@ -217,6 +217,7 @@ impl BaseDocument {
         // deep-nested-inline-size-containers`; Chrome iterates style and layout per container,
         // with no pass count). A cycle that never settles stops here.
         const MAX_CONTAINER_PASSES: usize = 64;
+        let mut paint_only = false;
         for pass in 0..MAX_CONTAINER_PASSES {
             // we need to resolve stylist first since it will need to drive our layout bits
             self.resolve_stylist(current_time_for_animations);
@@ -262,6 +263,27 @@ impl BaseDocument {
             self.propagate_damage_flags(root_node_id);
             timer.record_time("damage");
             phase_profile::mark(1, &mut phase_t);
+
+            // pyro: when an already-laid-out document only has pure paint damage
+            // (e.g. toggling `color`, `background-color`, `border-color`,
+            // `visibility` — no layout, construction, overflow, or stacking
+            // context damage), skip box construction, Taffy layout, rounding,
+            // transform propagation, and geometry_generation bump so layout and
+            // Geometry caches stay warm across non-geometric class/style toggles.
+            let root_damage = self.nodes[root_node_id].damage().unwrap_or_default();
+            if pass == 0
+                && self.incremental_layout
+                && self.nodes.geometry_generation() > 0
+                && !self.has_layout_damage
+                && !self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS)
+                && !self.scroll_markers_dirty
+                && (root_damage.is_empty() || root_damage == style::selector_parser::RestyleDamage::REPAINT)
+            {
+                self.resolve_deferred_tasks();
+                self.flush_pending_style_images();
+                paint_only = true;
+                break;
+            }
 
             // Fix up tree for layout (insert anonymous blocks as necessary, etc)
             self.resolve_layout_children();
@@ -341,36 +363,38 @@ impl BaseDocument {
         }
         self.nodes.bump_geometry_generation();
 
-        // Resolve transforms
-        let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
-        self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
-        self.resolve_transforms(root_node_id, resolve_all, ContainingTransform::default());
-        for fo in self.foreign_object_roots() {
-            self.resolve_transforms(fo, resolve_all, ContainingTransform::default());
+        if !paint_only {
+            // Resolve transforms
+            let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
+            self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
+            self.resolve_transforms(root_node_id, resolve_all, ContainingTransform::default());
+            for fo in self.foreign_object_roots() {
+                self.resolve_transforms(fo, resolve_all, ContainingTransform::default());
+            }
+            // pyro: classic scrollbars (`stylo_taffy::scrollbars`): an `overflow: auto` box's or the
+            // viewport's scrollbar shows when its scrollable overflow (with transforms and
+            // `overflow-clip-margin`, as resolved here) passes its scrollport, and stops showing when
+            // it no longer does with the scrollbar. A change lays the document out again (as Chrome
+            // does), a few times at most.
+            // Only a layout checks them. The first check may add and remove scrollbars; the relayouts
+            // a change makes may add more (the overflow a first bar causes: a 100px box with 95x200
+            // content gets both bars, as in Chrome) but remove none, so the passes end.
+            if self.nodes.classic_scrollbars
+                && std::mem::take(&mut self.layout_ran)
+            {
+                self.resolve_classic_scrollbars(root_node_id, !checked_query_scrollbars);
+                self.layout_ran = false;
+            }
+            // pyro: `content-visibility: auto` relevance with the transforms this pass placed (the
+            // layout passes saw the last ones): a change resolves once more.
+            if !self.cv_resolving && self.update_content_visibility() {
+                self.cv_resolving = true;
+                self.resolve_in_flush(current_time_for_animations);
+                self.cv_resolving = false;
+            }
+            #[cfg(feature = "svg")]
+            self.update_svg_image_documents();
         }
-        // pyro: classic scrollbars (`stylo_taffy::scrollbars`): an `overflow: auto` box's or the
-        // viewport's scrollbar shows when its scrollable overflow (with transforms and
-        // `overflow-clip-margin`, as resolved here) passes its scrollport, and stops showing when
-        // it no longer does with the scrollbar. A change lays the document out again (as Chrome
-        // does), a few times at most.
-        // Only a layout checks them. The first check may add and remove scrollbars; the relayouts
-        // a change makes may add more (the overflow a first bar causes: a 100px box with 95x200
-        // content gets both bars, as in Chrome) but remove none, so the passes end.
-        if self.nodes.classic_scrollbars
-            && std::mem::take(&mut self.layout_ran)
-        {
-            self.resolve_classic_scrollbars(root_node_id, !checked_query_scrollbars);
-            self.layout_ran = false;
-        }
-        // pyro: `content-visibility: auto` relevance with the transforms this pass placed (the
-        // layout passes saw the last ones): a change resolves once more.
-        if !self.cv_resolving && self.update_content_visibility() {
-            self.cv_resolving = true;
-            self.resolve_in_flush(current_time_for_animations);
-            self.cv_resolving = false;
-        }
-        #[cfg(feature = "svg")]
-        self.update_svg_image_documents();
         timer.record_time("transform");
         phase_profile::mark(5, &mut phase_t);
 

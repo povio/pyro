@@ -69,7 +69,7 @@ impl SessionKey for Es256 {
 }
 
 /// The key maker the browser hands each context's network client.
-pub(crate) struct SessionKeys;
+pub struct SessionKeys;
 
 impl KeyFactory for SessionKeys {
     fn generate(&self, alg: &str) -> Option<Arc<dyn SessionKey>> {

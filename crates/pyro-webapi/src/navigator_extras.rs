@@ -237,16 +237,8 @@ pub struct ContextServices {
     /// The `Report-To` groups the context's responses delivered, by origin
     /// (`crate::reporting_store`).
     pub(crate) report_to: RefCell<crate::reporting_store::ReportToStore>,
-    /// The context's WebAuthn virtual authenticators (`crate::webauthn`).
-    pub(crate) webauthn: RefCell<crate::webauthn::State>,
     /// The virtual sensors (`crate::sensors`).
     pub(crate) sensors: RefCell<crate::sensors::SensorHub>,
-    /// What the automation answers at the Secure Payment Confirmation dialog (`crate::payment`).
-    pub(crate) spc_mode: Cell<crate::payment::SpcMode>,
-    /// The payment sheets showing, one per top-level page (`crate::payment`).
-    pub(crate) payment_sheets: RefCell<Vec<crate::payment::Sheet>>,
-    /// FedCM: login status, connected accounts, the dialog (`crate::fedcm`).
-    pub(crate) fedcm: RefCell<crate::fedcm::State>,
     /// The WebUSB Testing API's fake devices (`crate::usb`), shared with the context's workers.
     pub(crate) usb: crate::usb::UsbHub,
     /// Bounce Tracking Mitigations: the sites its top-level navigations bounced through and the ones
@@ -254,8 +246,8 @@ pub struct ContextServices {
     pub(crate) bounce: RefCell<crate::bounce_tracking::BounceTracker>,
     /// File API "blob URL store": the context's object URLs, shared by its documents and workers.
     pub(crate) blob_urls: crate::url::BlobUrlStore,
-    /// The Digital Credentials virtual wallet (`crate::wallet`).
-    pub(crate) wallet: RefCell<crate::wallet::VirtualWallet>,
+    /// Typed per-context extension state for decoupled WebAPI subsystems.
+    extensions: crate::extensions::ExtensionMap,
 }
 
 /// A position `navigator.geolocation` reports. CDP's optional coordinates are
@@ -285,6 +277,21 @@ impl ContextServices {
     /// The context's pressure sources: what `PressureObserver` reads and `Emulation.setPressure*Override` drives.
     pub fn pressure(&self) -> &crate::pressure::PressureHub {
         &self.pressure
+    }
+
+    /// Returns per-context extension state of type `T`, inserting `T::default()` if absent.
+    pub fn ext<T: 'static + Default>(&self) -> Rc<T> {
+        self.extensions.get_or_default::<T>()
+    }
+
+    /// Returns per-context extension state of type `T`, computing `init()` if absent.
+    pub fn ext_with<T: 'static>(&self, init: impl FnOnce() -> T) -> Rc<T> {
+        self.extensions.get_or_init(init)
+    }
+
+    /// Returns per-context extension state of type `T` if previously inserted.
+    pub fn get_ext<T: 'static>(&self) -> Option<Rc<T>> {
+        self.extensions.get::<T>()
     }
 
     /// Whether loads of this context's frames may go through a service
@@ -420,17 +427,6 @@ impl ContextServices {
     /// unavailable, `None` clears the override.
     pub fn set_geolocation(&self, fix: Option<Option<GeolocationFix>>) {
         *self.geolocation.borrow_mut() = fix;
-    }
-
-    /// A CDP `WebAuthn.<method>` command on the context's virtual authenticators.
-    pub fn webauthn_command(&self, method: &str, params: &serde_json::Value) -> Result<serde_json::Value, crate::webauthn::WebAuthnError> {
-        self.webauthn.borrow_mut().run(method, params)
-    }
-
-    /// The `WebAuthn.credentialAdded` / `credentialAsserted` / `credentialUpdated` / `credentialDeleted`
-    /// events (method, params) the virtual authenticators raised since the last call.
-    pub fn take_webauthn_events(&self) -> Vec<(&'static str, serde_json::Value)> {
-        self.webauthn.borrow_mut().take_events()
     }
 
     /// The clipboard's `text/plain` entry (CDP-side inspection and tests).

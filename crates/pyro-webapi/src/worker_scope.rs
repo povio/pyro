@@ -2482,6 +2482,8 @@ pub(crate) fn secure_worker(s: &Scope<'_>) -> Option<bool> {
 /// The classes a worker's realm exposes; returns its global's class.
 fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::ClassId {
     engine.register::<EventTarget>();
+    engine.register::<crate::dom_rect::DomRectReadOnly>();
+    engine.register::<crate::dom_rect::DomRect>();
     crate::trusted_types::register(engine);
     engine.register::<crate::scheduler::WebScheduler>();
     crate::event::register_for_worker(engine);

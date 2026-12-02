@@ -38,6 +38,33 @@ impl BindingState {
     pub(crate) fn has_observers(&self) -> bool {
         !self.observers.borrow().is_empty()
     }
+    /// Whether `after_task` would do nothing for this document right now.
+    pub(crate) fn is_quiet(&self, page: &PageDom, dom: &pyro_dom::Dom) -> bool {
+        if !self.has_observers() {
+            return true;
+        }
+        if !matches!(page.container(), crate::page::FrameContainer::Top) {
+            return false;
+        }
+        let Some(seen) = self.stamp.get() else { return false };
+        let layout_stamp = {
+            let Some(layout) = page.try_layout() else { return false };
+            layout.observation_stamp(dom)
+        };
+        if seen != (page.document(), layout_stamp) {
+            return false;
+        }
+        let observers = self.observers.borrow();
+        for observer in observers.iter().filter_map(Weak::upgrade) {
+            if observer.targets.borrow().iter().any(|t| !std::ptr::eq(t.node.page.as_ptr(), page)) {
+                return false;
+            }
+            if !self.queued.get() && !observer.records.borrow().is_empty() {
+                return false;
+            }
+        }
+        true
+    }
     pub(crate) fn occluder_scanned(&self) -> u64 {
         self.occluder_scanned.get()
     }

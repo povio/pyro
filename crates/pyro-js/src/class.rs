@@ -1204,6 +1204,8 @@ pub(crate) fn is_eager_dom_interface(name: &str) -> bool {
             | "HTMLScriptElement"
             | "HTMLAnchorElement"
             | "HTMLIFrameElement"
+            | "DOMRectReadOnly"
+            | "DOMRect"
     )
 }
 

@@ -593,9 +593,12 @@ impl BlitzGeometry {
     fn retain_referenced_images(&self) {
         let loader = self.loader.borrow();
         let Some(loader) = loader.as_ref() else { return };
+        let bodies = loader.bodies();
+        if !bodies.has_images() && self.referenced_images.borrow().is_empty() {
+            return;
+        }
         let Some(images) = RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.referenced_images(self.page)) else { return };
         let document = loader.document();
-        let bodies = loader.bodies();
         let mut current = std::collections::HashSet::new();
         for (url, options) in images {
             let key = pyro_dom::layout::LayoutBodyKey::new(&document, &url, &request_options(&options), pyro_dom::layout::SubresourceKind::Image);
@@ -657,34 +660,41 @@ impl BlitzGeometry {
                     == (dom.is_quirks_mode(style.document()), dom.is_limited_quirks_mode(style.document()));
             if let (Some(restyled), true) = (restyled, vp == viewport && same_base) {
                 let profiling = pyro_render::profiling::on();
-                let t = profiling.then(Instant::now);
-                let delta = {
-                    let (style_text, stylesheet_href) = Self::render_opts(dom, style, base.parsed.as_ref(), None);
-                    let adopted = |scope: NodeId| style.adopted_sheets(scope);
-                    let opts = RenderHtml {
-                        style_text: &style_text,
-                        stylesheet_href: &stylesheet_href,
-                        mark: None,
-                        adopted: style.has_adopted().then_some(&adopted as _),
+                let no_dom_changes = version == now.0 && restyled.is_empty();
+                let ops = if no_dom_changes {
+                    Some(Vec::new())
+                } else {
+                    let t = profiling.then(Instant::now);
+                    let delta = {
+                        let (style_text, stylesheet_href) = Self::render_opts(dom, style, base.parsed.as_ref(), None);
+                        let adopted = |scope: NodeId| style.adopted_sheets(scope);
+                        let opts = RenderHtml {
+                            style_text: &style_text,
+                            stylesheet_href: &stylesheet_href,
+                            mark: None,
+                            adopted: style.has_adopted().then_some(&adopted as _),
+                        };
+                        dom.render_delta(style.document(), version, &opts).map(|mut delta| {
+                            delta.ops.extend(restyled.iter().filter_map(|&owner| dom.render_style_text(owner, &opts)));
+                            delta
+                        })
                     };
-                    dom.render_delta(style.document(), version, &opts).map(|mut delta| {
-                        delta.ops.extend(restyled.iter().filter_map(|&owner| dom.render_style_text(owner, &opts)));
-                        delta
-                    })
+                    if let Some(t) = t {
+                        SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+                    }
+                    delta.map(convert_delta)
                 };
-                if let Some(t) = t {
-                    SNAPSHOT_NS.fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
-                }
-                if let Some(delta) = delta {
-                    let ops = convert_delta(delta);
-                    let frames = frame_table(dom.frame_table(style.document()));
+                if let Some(ops) = ops {
+                    let frames = (!no_dom_changes).then(|| frame_table(dom.frame_table(style.document())));
                     let dpr = v.device_scale_factor;
                     let timings = RENDERER.with(|r| {
                         let mut r = r.try_borrow_mut().ok()?;
                         let r = r.as_mut()?;
                         guarded(r, self.page, |r| {
                             // pyro: the frame elements of the delta name entries of this table.
-                            r.set_frame_table(self.page, frames.clone());
+                            if let Some(frames) = frames.as_ref() {
+                                r.set_frame_table(self.page, frames.clone());
+                            }
                             r.sync_delta_with_anchors(
                                 self.page,
                                 &ops,

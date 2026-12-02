@@ -35,6 +35,14 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                         }
                         return resource.wrap(s);
                     }
+                    if let Some((kind, parts)) = crate::dom_rect::rect_parts(s, value) {
+                        let data = crate::dom_rect::DomRectData::new(parts[0], parts[1], parts[2], parts[3]);
+                        return Ok(if kind == "DOMRect" {
+                            s.wrap_fresh::<crate::dom_rect::DomRect>(data, None)?.value()
+                        } else {
+                            s.wrap_fresh::<crate::dom_rect::DomRectReadOnly>(data, None)?.value()
+                        });
+                    }
                     Ok(crate::file::clone_host(s, value)?.unwrap_or_else(|| s.undefined()))
                 }
                 1 => Ok(crate::message_channel::prepare_transfer(s, value)?.unwrap_or_else(|| s.undefined())),
@@ -59,7 +67,7 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                 // A transferable ImageBitmap or OffscreenCanvas: its copy
                 // here (the original is detached by mode 9), else undefined.
                 10 => geometry_parts(s, value),
-                11 => crate::canvas::MODULE.helper(s, &crate::target::page_of(s)?, "geometryFromParts", &[value, args.get(2)]),
+                11 => geometry_from_parts(s, value, args.get(2)),
                 8 => match canvas_object(s, value, true)? {
                     Some(object) => crate::canvas::make_canvas_object(s, &object),
                     None => Ok(s.undefined()),
@@ -287,6 +295,10 @@ fn module_bytes_of_other_realm<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> 
 
 /// Read geometry slots in the source realm and construct copies in the receiving realm.
 fn geometry_parts<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsResult<pyro_js::Value<'s>> {
+    if let Some((kind, parts)) = crate::dom_rect::rect_parts(s, value) {
+        let nums = s.array(&[s.number(parts[0]), s.number(parts[1]), s.number(parts[2]), s.number(parts[3])])?;
+        return Ok(s.array(&[s.string(kind), nums.value()])?.value());
+    }
     let Some(realm) = value.as_object().and_then(|object| s.object_realm(object)) else { return Ok(s.undefined()) };
     let scope = realm.scope()?;
     let page = crate::target::page_of(&scope)?;
@@ -294,6 +306,15 @@ fn geometry_parts<'s>(s: &Scope<'s>, value: pyro_js::Value<'s>) -> JsResult<pyro
     let describe = module.get_atom("geometryParts")?.as_object().ok_or(JsError::ContextDestroyed)?;
     let result = describe.call(None, &[scope.rehome(value)])?;
     Ok(Persistent::new(&scope, result).get(s))
+}
+
+fn geometry_from_parts<'s>(s: &Scope<'s>, kind: pyro_js::Value<'s>, values: pyro_js::Value<'s>) -> JsResult<pyro_js::Value<'s>> {
+    if let Ok(k) = kind.to_string() {
+        if let Some(rect) = crate::dom_rect::rect_from_parts(s, &k, values)? {
+            return Ok(rect);
+        }
+    }
+    crate::canvas::MODULE.helper(s, &crate::target::page_of(s)?, "geometryFromParts", &[kind, values])
 }
 
 /// The ImageBitmap or OffscreenCanvas `value` as a [`crate::canvas::CanvasObject`]:
@@ -841,7 +862,7 @@ fn wire_host<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<pyro_js::V
         }
         24 => module_bytes_of_other_realm(s, value),
         15 => geometry_parts(s, value),
-        16 => crate::canvas::MODULE.helper(s, &crate::target::page_of(s)?, "geometryFromParts", &[value, args.get(2)]),
+        16 => geometry_from_parts(s, value, args.get(2)),
         13 => crate::canvas::MODULE.helper(s, &crate::target::page_of(s)?, "imageInfo", &[value]),
         14 => {
             let tree = value.as_object().ok_or_else(|| JsError::dom("DataCloneError", "Malformed ImageData"))?;

@@ -905,6 +905,10 @@ fn request_animation_frame<'s>(s: &Scope<'s>, w: &WindowData, cb: Persistent) ->
 }
 
 fn schedule_animation_frame(s: &Scope<'_>, w: &WindowData, frame: &mut AnimationFrame) {
+    schedule_animation_frame_inner(s, w, frame, false);
+}
+
+fn schedule_animation_frame_inner(s: &Scope<'_>, w: &WindowData, frame: &mut AnimationFrame, geometry_only: bool) {
     frame.rendering_only = false;
     if frame.timer.is_none() {
         // Timers must not keep a disposed realm alive: hold it weakly.
@@ -916,7 +920,13 @@ fn schedule_animation_frame(s: &Scope<'_>, w: &WindowData, frame: &mut Animation
         };
         // Moving animations must advance their layout sample between callbacks,
         // including after a client command replenishes the eager-frame budget.
-        let animation_interval = w.target.page.moving_animation_frame_interval();
+        // Native actionability frames only sample box geometry, so paint-only
+        // animations (like `animate-pulse` opacity) do not block eager frames.
+        let animation_interval = if geometry_only {
+            w.target.page.geometry_animation_frame_interval()
+        } else {
+            w.target.page.moving_animation_frame_interval()
+        };
         frame.timer = Some(if animation_interval.is_none() && take_eager_frame() {
             let realm_weak = s.realm().downgrade();
             frame.backup = Some(w.sched.set_frame_timer(Duration::from_millis(FRAME_MS), true, move |browser: &mut Browser| {
@@ -942,7 +952,7 @@ pub fn request_native_frame(realm: &Realm) -> JsResult<Rc<Cell<bool>>> {
     let ready = Rc::new(Cell::new(false));
     let mut frame = window.animation.borrow_mut();
     frame.native_callbacks.push(ready.clone());
-    schedule_animation_frame(&scope, window, &mut frame);
+    schedule_animation_frame_inner(&scope, window, &mut frame, true);
     Ok(ready)
 }
 
