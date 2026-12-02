@@ -274,7 +274,7 @@ impl ElementCx<'_, '_> {
             let layout = *node.final_layout();
             let top = origin.y as f32 + layout.location.y;
             let bottom = top + layout.size.height;
-            if !(top < at - 0.01 && bottom > at + 0.01) {
+            if !(top < at - 0.01 && bottom - layout.border.bottom > at + 0.01) {
                 continue;
             }
             let at_box = origin + Vec2::new(layout.location.x as f64, layout.location.y as f64);
@@ -391,7 +391,7 @@ impl ElementCx<'_, '_> {
             let layout = *node.final_layout();
             let top = origin.y as f32 + layout.location.y;
             let bottom = top + layout.size.height;
-            if !(top < at - 0.01 && bottom > at + 0.01) {
+            if !(top < at - 0.01 && bottom - layout.border.bottom > at + 0.01) {
                 continue;
             }
             let at_box = origin + Vec2::new(layout.location.x as f64, layout.location.y as f64);
