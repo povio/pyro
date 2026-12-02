@@ -1935,7 +1935,7 @@
         throw new TypeErrorC('colorFormat requires WebGL2.');
       }
       if (d.textureType === 'texture-array' && !gl.isV2) {
-        throw dom("textureType 'texture-array' requires WebGL2.", 'InvalidStateError');
+        throw new TypeErrorC("textureType 'texture-array' requires WebGL2.");
       }
       if (d.textureType !== 'texture-array' && d.layout === 'stereo') {
         d.layout = 'stereo-left-right';
@@ -1956,6 +1956,8 @@
     }
     createQuadLayer(init = {}) {
       const d = O.assign({}, init || {});
+      if (d.layout === 'default') throw new TypeErrorC("layout 'default' is not valid for XRQuadLayer.");
+      if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
       this._checkColorFormat(d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.width !== undefined && +d.width <= 0) throw new TypeErrorC('width must be positive.');
@@ -1966,6 +1968,8 @@
     }
     createCylinderLayer(init = {}) {
       const d = O.assign({}, init || {});
+      if (d.layout === 'default') throw new TypeErrorC("layout 'default' is not valid for XRCylinderLayer.");
+      if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
       this._checkColorFormat(d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.radius !== undefined && +d.radius <= 0) throw new TypeErrorC('radius must be positive.');
@@ -1977,6 +1981,8 @@
     }
     createEquirectLayer(init = {}) {
       const d = O.assign({}, init || {});
+      if (d.layout === 'default') throw new TypeErrorC("layout 'default' is not valid for XREquirectLayer.");
+      if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
       this._checkColorFormat(d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.radius !== undefined && +d.radius < 0) d.radius = 0;
@@ -1985,7 +1991,9 @@
       return new XREquirectLayer(token, d);
     }
     createCubeLayer(init = {}) {
-      const d = init || {};
+      const d = O.assign({}, init || {});
+      if (d.layout === 'default' || d.layout === 'stereo') throw new TypeErrorC(`layout '${d.layout}' is not valid for XRCubeLayer.`);
+      if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
       this._checkColorFormat(d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.viewPixelWidth !== undefined && +d.viewPixelWidth <= 0) throw new TypeErrorC('viewPixelWidth must be positive.');
