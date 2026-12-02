@@ -874,7 +874,7 @@ pub(crate) fn multi_click(page: &Rc<PageDom>, target: NodeId, x: f64, y: f64, co
         },
     };
     let Some(scope) = scope_of(page, caret.0) else { return };
-    let block = editing::block_of(&page.dom.borrow(), caret.0, scope);
+    let block = visual_block_of(page, caret.0, scope);
     if count >= 3 {
         let n = page.dom.borrow().child_count(block).unwrap_or(0);
         editing::set_selection(page, (block, 0), (block, n));
@@ -886,6 +886,27 @@ pub(crate) fn multi_click(page: &Rc<PageDom>, target: NodeId, x: f64, y: f64, co
     if let (Some(a), Some(b)) = (flat.point_at(a as u32, true), flat.point_at(b as u32, false)) {
         editing::set_selection(page, a, b);
     }
+}
+
+/// The enclosing block-level box containing `node` inside `scope` (stopping at HTML block
+/// elements and non-inline computed `display` such as floated or inline-block elements).
+fn visual_block_of(page: &PageDom, node: NodeId, scope: NodeId) -> NodeId {
+    let dom = page.dom.borrow();
+    let layout = page.try_layout();
+    let mut cur = if editing::is_text(&dom, node) { dom.parent(node).ok().flatten() } else { Some(node) };
+    while let Some(c) = cur {
+        if c == scope || editing::is_block(&dom, c) {
+            return c;
+        }
+        if let Some(ref l) = layout {
+            let d = l.computed_style_value(&dom, c, "display");
+            if !d.is_empty() && d != "inline" && d != "contents" {
+                return c;
+            }
+        }
+        cur = dom.parent(c).ok().flatten();
+    }
+    scope
 }
 
 // ----- keys and Playwright's macOS commands -----------------------------------------

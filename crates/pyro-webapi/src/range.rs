@@ -958,6 +958,40 @@ pub(crate) fn range_value<'s>(s: &Scope<'s>, page: &Rc<PageDom>, start: Point, e
 /// clipboard-copy-selection-style-opacity): pasted elsewhere, content that faded in its source
 /// would stay faded.
 pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<String> {
+    // Preserve inline styles declared on enclosing inline ancestors (e.g. selecting the text
+    // inside `<span style="font-weight: bold;">`) with their computed values.
+    let wrapper_style = {
+        let dom = page.dom.borrow();
+        let layout = page.try_layout();
+        let common = common_ancestor(&dom, start.0, end.0).ok();
+        let mut el = common.and_then(|c| {
+            if dom.node_type(c).ok() == Some(NodeType::Element) { Some(c) } else { dom.parent_element(c).ok().flatten() }
+        });
+        let mut decls = Vec::new();
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(cur) = el {
+            if crate::editing::is_block(&dom, cur) {
+                break;
+            }
+            if let Ok(Some(raw)) = dom.get_attribute(cur, "style") {
+                for part in split_style_decls(&raw) {
+                    let Some((name, val)) = part.split_once(':') else { continue };
+                    let prop = name.trim().to_ascii_lowercase();
+                    if prop.is_empty() || prop == "opacity" || !seen.insert(prop.clone()) {
+                        continue;
+                    }
+                    let resolved = layout
+                        .as_ref()
+                        .map(|l| l.computed_style_value(&dom, cur, &prop))
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| val.trim().to_owned());
+                    decls.push(format!("{prop}: {resolved}"));
+                }
+            }
+            el = dom.parent_element(cur).ok().flatten();
+        }
+        if decls.is_empty() { None } else { Some(format!("{};", decls.join("; "))) }
+    };
     let mut dom = page.dom.borrow_mut();
     let frag = contents(&mut dom, start, end, false).ok()?;
     let restyled: Vec<(NodeId, String)> = dom
@@ -969,12 +1003,15 @@ pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<S
     for (n, style) in restyled {
         let _ = if style.is_empty() { dom.remove_attribute(n, "style").map(|_| ()) } else { dom.set_attribute(n, "style", &style) };
     }
-    dom.inner_html(frag).ok()
+    let html = dom.inner_html(frag).ok()?;
+    Some(match wrapper_style {
+        Some(style) if !html.is_empty() => format!("<span style=\"{}\">{html}</span>", style.replace('&', "&amp;").replace('"', "&quot;")),
+        _ => html,
+    })
 }
 
-/// The declarations of a `style` attribute without the `opacity` ones; `None` when it has none.
 /// Declarations split at the `;`s outside strings and parentheses.
-fn without_opacity(style: &str) -> Option<String> {
+fn split_style_decls(style: &str) -> Vec<&str> {
     let (mut parts, mut start, mut depth) = (Vec::new(), 0, 0usize);
     let (mut quote, mut escaped) = (None::<char>, false);
     for (i, c) in style.char_indices() {
@@ -995,6 +1032,12 @@ fn without_opacity(style: &str) -> Option<String> {
         }
     }
     parts.push(&style[start..]);
+    parts
+}
+
+/// The declarations of a `style` attribute without the `opacity` ones; `None` when it has none.
+fn without_opacity(style: &str) -> Option<String> {
+    let parts = split_style_decls(style);
     let is_opacity = |part: &str| part.split(':').next().is_some_and(|name| name.trim().eq_ignore_ascii_case("opacity"));
     if !parts.iter().any(|part| is_opacity(part)) {
         return None;

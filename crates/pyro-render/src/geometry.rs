@@ -1886,17 +1886,10 @@ impl Geometry {
                     let top = line_origin * kurbo::Point::new(0.0, m.block_min_coord as f64 / scale);
                     origin = shift(top.y) * origin;
                 }
-                let (line_top, line_height) =
-                    (m.block_min_coord as f64 / scale, (m.block_max_coord - m.block_min_coord) as f64 / scale);
                 for item in line.items() {
                     let parley::PositionedLayoutItem::GlyphRun(run) = item else { continue };
-                    let metrics = run.run().font_metrics();
-                    // Chromium's text box: whole-pixel ascent and descent,
-                    // the half-leading floored (CSS px, back to layout units).
-                    let (a, d) = (metrics.ascent as f64 / scale, metrics.descent as f64 / scale);
-                    let leading = ((line_height - a.round() - d.round()) * 64.0).round();
-                    let top = line_top + ((leading / 2.0).trunc() / 64.0).floor();
-                    let (top, bottom) = (top * scale, (top + a.round() + d.round()) * scale);
+                    let (top, bottom) = line.span_content_area(run.style_index());
+                    let (top, bottom) = (top as f64, bottom as f64);
                     let mut x = run.offset() as f64;
                     let mut word: Option<(usize, Vec<(u32, f64)>)> = None;
                     let mut flush = |word: &mut Option<(usize, Vec<(u32, f64)>)>| {

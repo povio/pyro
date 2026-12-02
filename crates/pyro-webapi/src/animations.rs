@@ -372,9 +372,9 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let push_scroll = s.function("pushScroll", |s, _this, _a| {
         let page = page_of(s)?;
         if let Some(layout) = page.try_layout() {
-            if layout.push_scroll() {
-                layout.set_scroll_pushed_at(page.timeline_now_ms());
-            }
+            layout.push_scroll();
+            layout.set_scroll_pushed_at(page.timeline_now_ms());
+            layout.bump_timeline_epoch();
             if let Ok(dom) = page.dom.try_borrow() {
                 layout.push_stuck(&dom);
             }
@@ -382,6 +382,15 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     natives.set_atom("pushScroll", push_scroll.value())?;
+    let timeline_epoch = s.function("timelineEpoch", |s, _this, _a| {
+        let page = page_of(s)?;
+        let epoch = page.try_layout().map_or(0, |layout| {
+            layout.push_scroll_if_due(page.timeline_now_ms());
+            layout.timeline_epoch()
+        });
+        Ok(s.number(epoch as f64))
+    })?;
+    natives.set_atom("timelineEpoch", timeline_epoch.value())?;
     Ok(natives)
 }
 
