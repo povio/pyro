@@ -132,6 +132,9 @@ pub(crate) struct Mirror {
     pub(crate) undisplayed: std::cell::RefCell<blitz_dom::UndisplayedCaches>,
     /// Scratch buffers reused across [`Mirror::apply`] calls.
     scratch: DiffScratch,
+    /// `true` once the mirror's `BaseDocument` has been given the full system
+    /// `FontContext` (deferred when built for `style_only` queries).
+    pub(crate) has_system_fonts: bool,
 }
 
 /// A bitmap given to an element, and the poster image it replaced (videos).
@@ -307,6 +310,7 @@ impl Mirror {
             canvases: Vec::new(),
             undisplayed: Default::default(),
             scratch: DiffScratch::default(),
+            has_system_fonts: true,
         };
         mirror.debug_check_keys();
         Ok(mirror)

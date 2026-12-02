@@ -3702,6 +3702,23 @@ fn install_classes(scope: &Scope<'_>) -> JsResult<()> {
             )?;
         }
     }
+    // Eagerly populate core DOM interfaces that were installed directly without
+    // a lazy `Proxy` wrapper (`SPEC_EAGER`) so their prototypes and static
+    // constants (`Node.ELEMENT_NODE`, `Element.prototype`, etc.) are ready
+    // before any script runs.
+    let eager_ids: Vec<ClassId> = realm
+        .engine
+        .classes
+        .borrow()
+        .classes
+        .iter()
+        .enumerate()
+        .filter(|(_, info)| class::is_eager_dom_interface(info.name))
+        .map(|(i, _)| i as ClassId)
+        .collect();
+    for id in eager_ids {
+        populate_class(scope, id)?;
+    }
     Ok(())
 }
 

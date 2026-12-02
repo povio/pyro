@@ -1144,11 +1144,46 @@ pub(crate) struct ClassRegistry {
 }
 
 /// `installInterfaces` flags of a class: an exposed one (a property of the
-/// global); a callback interface (not a constructor, no `prototype`).
+/// global); a callback interface (not a constructor, no `prototype`); an
+/// eager core DOM interface installed directly without a lazy `Proxy` wrapper
+/// so `Node.ELEMENT_NODE` and `x instanceof Element` hit JSC inline caches.
 pub(crate) const SPEC_EXPOSED: i32 = 1;
 pub(crate) const SPEC_CALLBACK: i32 = 2;
+pub(crate) const SPEC_EAGER: i32 = 4;
 /// Entries of `ClassRegistry::spec_data` per class.
 pub(crate) const SPEC_STRIDE: usize = 3;
+
+/// Core DOM interfaces queried in tight JS loops (`Node.ELEMENT_NODE`,
+/// `node instanceof Element`, etc.) where a permanent `Proxy` wrapper prevents
+/// JSC inline caching and adds `ProxyObject::performGet` overhead per access.
+pub(crate) fn is_eager_dom_interface(name: &str) -> bool {
+    matches!(
+        name,
+        "EventTarget"
+            | "Node"
+            | "CharacterData"
+            | "Text"
+            | "Comment"
+            | "Document"
+            | "DocumentFragment"
+            | "ShadowRoot"
+            | "Element"
+            | "HTMLElement"
+            | "SVGElement"
+            | "HTMLInputElement"
+            | "HTMLButtonElement"
+            | "HTMLSelectElement"
+            | "HTMLTextAreaElement"
+            | "HTMLLabelElement"
+            | "HTMLFormElement"
+            | "HTMLOptionElement"
+            | "HTMLSlotElement"
+            | "HTMLStyleElement"
+            | "HTMLScriptElement"
+            | "HTMLAnchorElement"
+            | "HTMLIFrameElement"
+    )
+}
 
 impl ClassRegistry {
     pub fn new() -> ClassRegistry {
@@ -1177,7 +1212,9 @@ impl ClassRegistry {
             self.spec_names.push('\n');
         }
         self.spec_names.push_str(name);
-        let flags = if exposed { SPEC_EXPOSED } else { 0 } | if callback { SPEC_CALLBACK } else { 0 };
+        let flags = if exposed { SPEC_EXPOSED } else { 0 }
+            | if callback { SPEC_CALLBACK } else { 0 }
+            | if is_eager_dom_interface(name) { SPEC_EAGER } else { 0 };
         self.spec_data.extend([parent.map_or(-1, |p| p as i32), ctor_length as i32, flags]);
         debug_assert_eq!(self.spec_data.len(), (self.classes.len() + 1) * SPEC_STRIDE);
     }

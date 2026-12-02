@@ -2896,6 +2896,17 @@ impl BaseDocument {
 
     /// pyro: drops the used `anchor()`/`anchor-size()` px recorded for `node`
     /// ([`Self::record_anchor_used`]): the next ones it records start no transition from them.
+    /// pyro: upgrade a style-only document's empty `FontContext` to the
+    /// renderer's full system `FontContext` before its first layout/paint.
+    pub fn replace_font_ctx(&mut self, mut font_ctx: FontContext) {
+        font_ctx.source_cache.make_shared();
+        if let Ok(mut guard) = self.font_ctx.lock() {
+            *guard = font_ctx;
+        }
+        self.thread_font_contexts.clear();
+        self.thread_layout_contexts.clear();
+    }
+
     pub(crate) fn forget_anchor_used(&self, node: NodeId) {
         if self.anchor_used.borrow_mut().remove(&node).is_some() {
             self.anchor_used_changed.borrow_mut().remove(&node);

@@ -702,7 +702,13 @@ impl BlitzGeometry {
         let fetcher = self.fetcher.borrow().clone();
         let timings = RENDERER.with(|r| {
             let mut r = r.try_borrow_mut().ok()?;
-            guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| r.sync_layout(&snap, &fetcher).ok())
+            guarded(r.get_or_insert_with(new_layout_renderer), self.page, |r| {
+                if style_only {
+                    r.sync_style(&snap, &fetcher).ok()
+                } else {
+                    r.sync_layout(&snap, &fetcher).ok()
+                }
+            })
         });
         if let Some(t) = timings {
             self.retain_referenced_images();

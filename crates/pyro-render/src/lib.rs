@@ -871,7 +871,14 @@ struct TimelineScroll {
 
 /// Fonts and raster backends, reused across renders on one thread.
 pub struct Renderer {
-    font_ctx: FontContext,
+    /// Lazily initialized system `FontContext` (`process_fonts()`): deferred
+    /// until the first geometry/layout/paint/PDF query so style-only Tier 1
+    /// queries (`getComputedStyle`, `getByRole`, `toHaveCSS`) never pay for
+    /// system font enumeration.
+    font_ctx: Option<FontContext>,
+    /// Fonts registered via [`Renderer::register_font`] before `font_ctx` was
+    /// initialized (and also registered into lightweight style-only contexts).
+    extra_fonts: Vec<Blob<u8>>,
     /// Content hashes of font and image blobs (`scene_hash`).
     blob_hashes: HashMap<u64, u64>,
     cpu: Option<(VelloCpuImageRenderer, (u32, u32))>,
@@ -1251,7 +1258,8 @@ impl Renderer {
     pub fn new() -> Self {
         register_hooks();
         Self {
-            font_ctx: process_fonts(),
+            font_ctx: None,
+            extra_fonts: Vec::new(),
             blob_hashes: HashMap::new(),
             cpu: None,
             cpu_threaded: None,
@@ -1288,7 +1296,44 @@ impl Renderer {
     /// Registers font bytes (TTF/OTF) for every later render, e.g. a font a
     /// test suite pins so baselines do not depend on the machine's fonts.
     pub fn register_font(&mut self, bytes: Vec<u8>) {
-        self.font_ctx.collection.register_fonts(Blob::new(Arc::new(bytes)), None);
+        let blob = Blob::new(Arc::new(bytes));
+        if let Some(ctx) = self.font_ctx.as_mut() {
+            ctx.collection.register_fonts(blob.clone(), None);
+        }
+        self.extra_fonts.push(blob);
+    }
+
+    fn ensure_fonts(&mut self) -> FontContext {
+        if self.font_ctx.is_none() {
+            let mut ctx = process_fonts();
+            for blob in &self.extra_fonts {
+                ctx.collection.register_fonts(blob.clone(), None);
+            }
+            self.font_ctx = Some(ctx);
+        }
+        self.font_ctx.as_ref().unwrap().clone()
+    }
+
+    fn style_only_fonts(&self) -> FontContext {
+        use parley::fontique::{Collection, CollectionOptions, SourceCache};
+        let mut ctx = FontContext {
+            source_cache: SourceCache::new_shared(),
+            collection: Collection::new(CollectionOptions { shared: false, system_fonts: false }),
+        };
+        for blob in &self.extra_fonts {
+            ctx.collection.register_fonts(blob.clone(), None);
+        }
+        ctx
+    }
+
+    fn ensure_mirror_fonts(&mut self, page: u64) {
+        if self.mirrors.get(&page).is_some_and(|m| !m.has_system_fonts) {
+            let fonts = self.ensure_fonts();
+            if let Some(m) = self.mirrors.get_mut(&page) {
+                m.doc.replace_font_ctx(fonts);
+                m.has_system_fonts = true;
+            }
+        }
     }
 
     /// Enables incremental sub-resource retry on mirrored documents so arriving
@@ -1325,6 +1370,17 @@ impl Renderer {
         self.snapped.remove(&page);
         self.scroll_targets.remove(&page);
         self.stuck.remove(&page);
+        // Auto-trim transient raster buffers and CPU renderers when all pages
+        // on this thread have closed so RSS does not ratchet across sequential
+        // tests/contexts.
+        if self.mirrors.is_empty() {
+            self.scratch_rgba = Vec::new();
+            self.dirty_rgba = Vec::new();
+            self.cached_fb = None;
+            self.cpu = None;
+            self.cpu_threaded = None;
+            self.cpu_dirty = None;
+        }
     }
 
     fn invalidate_fb(&mut self, page: u64) {
@@ -1662,7 +1718,8 @@ impl Renderer {
         self.mirrors.get(&page).map(|m| m.doc.try_root_element().map(|root| root.outer_html()).unwrap_or_default())
     }
 
-    fn config(&self, snap: &Snapshot, provider: Arc<dyn blitz_traits::net::NetProvider>) -> DocumentConfig {
+    fn config(&mut self, snap: &Snapshot, provider: Arc<dyn blitz_traits::net::NetProvider>, style_only: bool) -> DocumentConfig {
+        let font_ctx = if style_only { self.style_only_fonts() } else { self.ensure_fonts() };
         let mut config = DocumentConfig {
             raster_budget: snap.raster_budget.clone(),
             base_url: Some(snap.base_url.clone()),
@@ -1670,7 +1727,7 @@ impl Renderer {
             net_provider: Some(provider),
             viewport: Some(viewport_of(snap)),
             media_environment: snap.media_environment,
-            font_ctx: Some(self.font_ctx.clone()),
+            font_ctx: Some(font_ctx),
             style_threading: StyleThreading::Sequential,
             media_type: Some(media_type(snap.print)),
             line_break_override: self.hyphen_digit_breaks.then_some(parley::HYPHEN_DIGIT_LINE_BREAK_OVERRIDE),
@@ -1694,7 +1751,7 @@ impl Renderer {
     }
 
     /// The page's persistent document, brought up to `live.tree`.
-    fn mirror(&mut self, snap: &Snapshot, live: &Live, fetcher: &Arc<dyn Fetcher>) -> MirrorStats {
+    fn mirror(&mut self, snap: &Snapshot, live: &Live, fetcher: &Arc<dyn Fetcher>, style_only: bool) -> MirrorStats {
         let key = viewport_key(snap);
         let reason = match self.mirrors.get_mut(&live.page) {
             None => Some(Rebuild::First),
@@ -1735,7 +1792,7 @@ impl Renderer {
             scroll.applied = false;
         }
         let bridge = net::Bridge::new_with_defer(snap, fetcher.clone(), net::new_cache(), self.defer_failed_subresources);
-        let config = self.config(snap, bridge.provider());
+        let config = self.config(snap, bridge.provider(), style_only);
         let mutations = live.tree.nodes.len() as u32;
         match mirror::Mirror::build(
             live.tree.clone(),
@@ -1745,7 +1802,8 @@ impl Renderer {
             snap.sheets.clone(),
             key,
         ) {
-            Ok(m) => {
+            Ok(mut m) => {
+                m.has_system_fonts = !style_only;
                 self.mirrors.insert(live.page, m);
                 MirrorStats { rebuilt: reason, mutations, pages: self.mirrors.len() as u32 }
             }
@@ -1765,6 +1823,18 @@ impl Renderer {
         timings: &mut Timings,
         selection: bool,
     ) -> Result<(&'a mut blitz_dom::BaseDocument, Option<blitz_dom::NodeId>, Vec<transition_frame::Resolved>), RenderError> {
+        self.prepare_inner(snap, fetcher, fresh, timings, selection, false)
+    }
+
+    fn prepare_inner<'a>(
+        &'a mut self,
+        snap: &Snapshot,
+        fetcher: &Arc<dyn Fetcher>,
+        fresh: &'a mut Option<(blitz_dom::BaseDocument, net::Bridge)>,
+        timings: &mut Timings,
+        selection: bool,
+        style_only: bool,
+    ) -> Result<(&'a mut blitz_dom::BaseDocument, Option<blitz_dom::NodeId>, Vec<transition_frame::Resolved>), RenderError> {
         let started = Instant::now();
         // The focused text control's selection, set once laid out (its editor is made then).
         let mut control = None;
@@ -1772,7 +1842,10 @@ impl Renderer {
         let mut pseudo_scrolls: Vec<(blitz_dom::NodeId, u8, (f64, f64))> = Vec::new();
         let (doc, bridge, clip) = match &snap.live {
             Some(live) => {
-                let stats = self.mirror(snap, live, fetcher);
+                let stats = self.mirror(snap, live, fetcher, style_only);
+                if !style_only {
+                    self.ensure_mirror_fonts(live.page);
+                }
                 timings.mirror = Some(stats);
                 if let Some(offsets) = &snap.element_scroll {
                     self.timeline_scroll.insert(
@@ -1904,7 +1977,7 @@ impl Renderer {
             }
             None => {
                 let bridge = net::Bridge::new(snap, fetcher.clone(), self.resources.scoped(&snap.resource_scope));
-                let doc = blitz_html::HtmlDocument::from_html(&snap.html, self.config(snap, bridge.provider()));
+                let doc = blitz_html::HtmlDocument::from_html(&snap.html, self.config(snap, bridge.provider(), style_only));
                 let mut doc = doc.into_inner();
                 // pyro: the scrolled elements and stuck sticky boxes, by their engine attributes
                 // (with this snapshot's nonce: `engine_nodes`; selectors never see the reserved
@@ -1940,12 +2013,16 @@ impl Renderer {
         }
         let profiling = profiling::on();
         let mirrored = profiling.then(|| started.elapsed());
+        let style_only = style_only && !doc.has_scroll_driven_animations() && !doc.uses_scroll_markers();
         let (fetch, passes, resolved_latest) =
-            bridge.settle(doc, started + self.fetch_timeout, self.first_layout_wait, false);
+            bridge.settle(doc, started + self.fetch_timeout, self.first_layout_wait, style_only);
         timings.layout_passes = passes;
         let resolving = profiling.then(Instant::now);
         if !resolved_latest {
-            doc.resolve(0.0);
+            match style_only {
+                true => doc.resolve_style(0.0),
+                false => doc.resolve(0.0),
+            }
         }
         if let Some((id, start, end)) = control {
             doc.set_text_input_selection(id, start, end);
@@ -2183,6 +2260,32 @@ impl Renderer {
         Ok(timings)
     }
 
+    /// Style-only Tier 1 sync: builds/updates the mirror with an empty
+    /// `FontContext` (skipping macOS/system font enumeration) and runs Stylo
+    /// cascade only (`resolve_style`), deferring `FontContext` + Parley + Taffy
+    /// until the first geometry/layout/paint query.
+    pub fn sync_style(&mut self, snap: &Snapshot, fetcher: &Arc<dyn Fetcher>) -> Result<Timings, RenderError> {
+        let live =
+            snap.live.as_ref().ok_or_else(|| RenderError::BadArea("style queries need a live snapshot".into()))?;
+        self.invalidate_fb(live.page);
+        let mut timings = Timings::default();
+        let mut fresh = None;
+        if let Some(m) = self.mirrors.get_mut(&live.page) {
+            m.doc.clear_content_visibility_forcing();
+        }
+        let geometry_generation =
+            self.mirrors.get(&live.page).map_or(0, |m| m.doc.root_node().tree().geometry_generation());
+        self.prepare_inner(snap, fetcher, &mut fresh, &mut timings, false, true)?;
+        if self
+            .mirrors
+            .get(&live.page)
+            .is_some_and(|m| m.doc.root_node().tree().geometry_generation() != geometry_generation)
+        {
+            self.geometry.entry(live.page).or_default();
+        }
+        Ok(timings)
+    }
+
     /// [`Renderer::sync_layout`] from the changes since the page's last tree
     /// or delta (pyro-dom's change journal) instead of the whole tree. `Err`
     /// (nothing applied) when the page has no document at this viewport or
@@ -2229,14 +2332,22 @@ impl Renderer {
         // pyro: a new state of the page determines `content-visibility: auto` relevance anew.
         m.doc.clear_content_visibility_forcing();
         self.apply_animations(page);
+        // (Scroll-driven animations' values follow the layout: a style read lays the document out
+        // too, else a new view timeline subject samples the last layout, which lacks it. So do the
+        // active scroll marker's and the buttons' states.)
+        let need_layout = !style_only
+            || self
+                .mirrors
+                .get(&page)
+                .is_some_and(|m| m.doc.has_scroll_driven_animations() || m.doc.uses_scroll_markers());
+        if need_layout {
+            self.ensure_mirror_fonts(page);
+        }
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
         let profiling = profiling::on();
         let mirrored = profiling.then(|| started.elapsed());
         let mirror::Mirror { doc, bridge, .. } = m;
-        // (Scroll-driven animations' values follow the layout: a style read lays the document out
-        // too, else a new view timeline subject samples the last layout, which lacks it. So do the
-        // active scroll marker's and the buttons' states.)
-        let style_only = style_only && !doc.has_scroll_driven_animations() && !doc.uses_scroll_markers();
+        let style_only = !need_layout;
         let geometry_generation = doc.root_node().tree().geometry_generation();
         let (fetch, passes, resolved_latest) =
             bridge.settle(doc, started + self.fetch_timeout, self.first_layout_wait, style_only);
