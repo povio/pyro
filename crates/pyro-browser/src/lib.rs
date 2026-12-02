@@ -168,6 +168,7 @@ fn subresource_request_with(
         initiator_origin: None,
         purpose: None,
         parser_priority: false,
+        render_blocking: false,
         credentials: None,
         post: None,
         url,
@@ -1947,7 +1948,10 @@ impl Browser {
             .and_then(|r| pyro_net::Url::parse(r).ok())
             .and_then(|r| pyro_net::Url::parse(&origin).ok().map(|d| r.origin() == d.origin()))
             .unwrap_or(true);
-        request.initiator = same_origin_css.then_some(pyro_webapi::resource_timing::Initiator::Css);
+        let already_fetched_sheet = kind == ResourceKind::Stylesheet
+            && self.doc(frame).is_some_and(|d| d.stylesheets.has_fetched(&request.url));
+        request.initiator = (same_origin_css && !already_fetched_sheet)
+            .then_some(pyro_webapi::resource_timing::Initiator::Css);
         let cors = options.crossorigin.is_some();
         if kind == ResourceKind::Image && options.integrity.is_none() {
             let shape = speculate::Shape::of(self, &request).expect("whole image");
