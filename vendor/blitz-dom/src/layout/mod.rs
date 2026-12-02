@@ -3060,6 +3060,8 @@ impl LayoutPassState<'_> {
         output.size.height = top + grid_height + bottom;
         output.baselines.first = output.baselines.first.map(|baseline| baseline + top);
         output.baselines.last = output.baselines.last.map(|baseline| baseline + top);
+        output.baselines.dominant_first = output.baselines.dominant_first.map(|baseline| baseline + top);
+        output.baselines.dominant_last = output.baselines.dominant_last.map(|baseline| baseline + top);
         top
     }
 }
