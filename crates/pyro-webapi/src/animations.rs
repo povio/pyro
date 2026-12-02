@@ -375,7 +375,13 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // `pushScroll()`: scroll timelines take the scroll position of now (after a frame passed).
     let push_scroll = s.function("pushScroll", |s, _this, _a| {
         let page = page_of(s)?;
-        if let Some(layout) = page.try_layout() {
+        if let (Ok(dom), Ok(mut layout)) = (page.dom.try_borrow(), page.layout.try_borrow_mut()) {
+            layout.clamp_scroll_offsets(&dom);
+            layout.push_scroll();
+            layout.set_scroll_pushed_at(page.timeline_now_ms());
+            layout.bump_timeline_epoch();
+            layout.push_stuck(&dom);
+        } else if let Some(layout) = page.try_layout() {
             layout.push_scroll();
             layout.set_scroll_pushed_at(page.timeline_now_ms());
             layout.bump_timeline_epoch();

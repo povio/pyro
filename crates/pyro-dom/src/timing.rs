@@ -602,6 +602,37 @@ impl TimingRules {
         self.rules.iter().any(|rule| rule.pseudo.is_some())
     }
 
+    pub fn has_marker_rules(&self) -> bool {
+        self.rules.iter().any(|rule| rule.pseudo == Some(PseudoElement::Marker))
+    }
+
+    pub fn marker_candidates(&self, dom: &Dom, doc: NodeId) -> Vec<NodeId> {
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        let Ok(document) = dom.check(doc) else { return out };
+        for rule in &self.rules {
+            if rule.pseudo != Some(PseudoElement::Marker) {
+                continue;
+            }
+            let root = match rule.scope.map(|scope| dom.check(scope)) {
+                Some(Ok(scope)) => scope,
+                Some(Err(_)) => continue,
+                None => document,
+            };
+            let matched = if matches!(rule.shadow, Shadow::Own) {
+                crate::stylo::select::query(dom, root, &rule.selectors, false)
+            } else {
+                rule.shadow_targets(dom)
+            };
+            for idx in matched {
+                if seen.insert(idx) {
+                    out.push(dom.id_of(idx));
+                }
+            }
+        }
+        out
+    }
+
     fn is_ua_keyframes(name: &str) -> bool {
         // CSS View Transitions 1 § UA Stylesheet: UA keyframes are accessible to author sheets.
         matches!(name, "-ua-view-transition-fade-in" | "-ua-view-transition-fade-out")
@@ -1382,6 +1413,17 @@ pub fn generates_pseudo_box(style: &StyleSnapshot) -> bool {
     !displays_none(style) && !matches!(style.get_counters().content, Content::Normal | Content::None)
 }
 
+pub fn generates_pseudo_box_for(pseudo: crate::style::PseudoElement, style: &StyleSnapshot) -> bool {
+    use style::values::computed::counters::Content;
+    if displays_none(style) {
+        return false;
+    }
+    match pseudo {
+        crate::style::PseudoElement::Marker => !matches!(style.get_counters().content, Content::None),
+        _ => !matches!(style.get_counters().content, Content::Normal | Content::None),
+    }
+}
+
 /// Whether the animation at `index` of `style` is driven by a scroll or view progress timeline
 /// (`animation-timeline` other than `auto`): its progress follows a scroll position.
 pub fn timeline_driven(style: &StyleSnapshot, index: usize) -> bool {
@@ -1832,10 +1874,8 @@ fn parse_property(property: &str, value: &str) -> Option<Vec<(Longhand, Value)>>
             PropertyDeclaration::TransitionDelay(list) => time_list(list.0.iter().map(|t| computed_time_item(*longhand, t))),
             PropertyDeclaration::TransitionDuration(list) => time_list(list.0.iter().map(|t| computed_time_item(*longhand, t))),
             PropertyDeclaration::AnimationName(list) => Value::List(list.0.iter().map(style_traits::ToCss::to_css_string).collect()),
-            PropertyDeclaration::AnimationTimingFunction(list) => Value::List(list.0.iter().map(easing_text).collect()),
-            PropertyDeclaration::TransitionTimingFunction(list) => {
-                Value::List(list.0.iter().map(easing_text).collect())
-            }
+            PropertyDeclaration::AnimationTimingFunction(list) => time_list(list.0.iter().map(easing_text)),
+            PropertyDeclaration::TransitionTimingFunction(list) => time_list(list.0.iter().map(easing_text)),
             other => {
                 let mut css = String::new();
                 other.to_css(&mut css).ok()?;
@@ -1850,8 +1890,14 @@ fn parse_property(property: &str, value: &str) -> Option<Vec<(Longhand, Value)>>
 /// A specified easing as its computed value serializes (`step-start` is
 /// `steps(1, start)`, `steps(4, end)` is `steps(4)`), at full precision
 /// ([`easing_sample_text`]).
-fn easing_text(easing: &style::values::specified::TimingFunction) -> String {
-    easing_sample_text(&easing.to_computed_value_without_context())
+fn easing_text(easing: &style::values::specified::TimingFunction) -> Option<String> {
+    use style::values::generics::easing::TimingFunction as F;
+    if let F::Steps(steps, _) = easing {
+        if steps.resolve().is_none() {
+            return None;
+        }
+    }
+    Some(easing_sample_text(&easing.to_computed_value_without_context()))
 }
 
 /// pyro: a computed easing as the text the timing lists carry and the samplers parse back: a

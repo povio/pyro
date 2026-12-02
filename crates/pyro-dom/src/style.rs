@@ -1270,6 +1270,7 @@ impl StyleEngine {
                 let pseudo = match pseudo {
                     1 => Some(PseudoElement::Before),
                     2 => Some(PseudoElement::After),
+                    3 => Some(PseudoElement::Marker),
                     _ => None,
                 };
                 Some((el, pseudo, before, after))
