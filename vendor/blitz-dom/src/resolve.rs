@@ -1422,7 +1422,23 @@ impl BaseDocument {
         });
         let color = body_id
             .and_then(|id| self.nodes.get(id)?.primary_styles().map(|s| *s.get_inherited_text().get_color()))
-            .unwrap_or(AbsoluteColor::BLACK);
+            .unwrap_or_else(|| {
+                use style::queries::values::PrefersColorScheme;
+                use style::values::specified::color::ColorSchemeFlags;
+                let flags = root_el
+                    .primary_styles()
+                    .map(|s| s.get_inherited_ui().color_scheme.bits)
+                    .unwrap_or(ColorSchemeFlags::empty());
+                let dark = flags.contains(ColorSchemeFlags::DARK);
+                let light = flags.contains(ColorSchemeFlags::LIGHT);
+                let is_dark = if dark != light {
+                    dark
+                } else {
+                    self.stylist.device().color_scheme() == PrefersColorScheme::Dark
+                };
+                // Match `Device::system_color(SystemColor::Canvastext, ...)` in servo.rs.
+                if is_dark { AbsoluteColor::srgb_legacy(232, 232, 232, 1.0) } else { AbsoluteColor::BLACK }
+            });
         if self.stylist.device().body_text_color() == color {
             return false;
         }
