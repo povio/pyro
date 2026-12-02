@@ -1470,6 +1470,7 @@ impl selectors::Element for BlitzNode<'_> {
             }
             // pyro: a permission element whose permission is granted.
             NonTSPseudoClass::Granted => self.element_state().contains(style::selector_parser::GRANTED),
+            NonTSPseudoClass::XrOverlay => self.element_state().contains(style::selector_parser::XR_OVERLAY),
             NonTSPseudoClass::Required => self.element_state().contains(ElementState::REQUIRED),
             NonTSPseudoClass::UserInvalid => {
                 self.element_state().contains(ElementState::USER_INVALID)

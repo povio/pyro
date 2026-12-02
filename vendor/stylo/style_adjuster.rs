@@ -1537,6 +1537,13 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         self.adjust_for_top_layer();
         #[cfg(feature = "servo")]
         self.adjust_for_math_float(element);
+        #[cfg(feature = "servo")]
+        if self.style.get_box().get_display().is_pyro_math()
+            && !element.is_some_and(|e| e.is_mathml_element())
+        {
+            let d = self.style.get_box().get_display().without_math();
+            self.style.mutate_box().set_display(d);
+        }
         self.blockify_if_necessary(layout_parent_style, element);
         #[cfg(feature = "gecko")]
         self.adjust_for_webkit_line_clamp();

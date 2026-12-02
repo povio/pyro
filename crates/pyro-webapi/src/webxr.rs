@@ -35,6 +35,13 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("notifyActivation", notify_activation.value())?;
+    let set_dom_overlay = s.function("setDomOverlay", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let node = crate::node::opt_node_arg(s, a.get(0), "setDomOverlay").ok().flatten();
+        page.dom.borrow_mut().set_xr_overlay(node);
+        Ok(s.undefined())
+    })?;
+    native.set_atom("setDomOverlay", set_dom_overlay.value())?;
     let xr_allowed = s.function("xrSpatialTrackingAllowed", |s, _, _| {
         let page = crate::target::page_of(s)?;
         Ok(s.boolean(crate::permissions_policy::check_feature(s, &page, "xr-spatial-tracking")))

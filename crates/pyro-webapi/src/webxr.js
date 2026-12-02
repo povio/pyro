@@ -2832,6 +2832,7 @@
       if (!ss) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       if (ss.ended) return PromiseC.resolve();
       ss.ended = true;
+      if (ss.domOverlayState && native.setDomOverlay) native.setDomOverlay(null);
       if (ss.frameTimer) { clearTimeout(ss.frameTimer); ss.frameTimer = null; }
       ss.frameScheduled = false;
       ss.rafCallbacks.clear();
@@ -3456,6 +3457,7 @@
           enabled.delete('dom-overlay');
         } else {
           domOverlayState = new XRDOMOverlayState(token, 'screen');
+          if (native.setDomOverlay) native.setDomOverlay(opts.domOverlay.root);
         }
       }
       if (needsActivation) native.consumeActivation();

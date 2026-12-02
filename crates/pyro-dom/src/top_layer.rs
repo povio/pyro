@@ -56,6 +56,8 @@ pub(crate) struct TopLayer {
     modal: FxHashSet<NodeId>,
     /// Elements whose fullscreen flag is set (`:fullscreen`; the embedder keeps the stack).
     fullscreen: FxHashSet<NodeId>,
+    /// The active WebXR DOM overlay root element (`:xr-overlay`).
+    xr_overlay: Option<NodeId>,
     /// Fullscreen elements a removal took out of fullscreen (their document at that time, the
     /// element), until the embedder queues the `fullscreenchange` the removing steps owe.
     removed_fullscreen: Vec<(NodeId, NodeId)>,
@@ -436,6 +438,26 @@ impl Dom {
 
     pub(crate) fn is_granted_idx(&self, idx: u32) -> bool {
         !self.top_layer.granted.is_empty() && self.top_layer.granted.contains(&self.id_of(idx))
+    }
+
+    /// Set or clear the active WebXR DOM overlay root element (`:xr-overlay`).
+    pub fn set_xr_overlay(&mut self, el: Option<NodeId>) {
+        let prev = self.top_layer.xr_overlay;
+        if prev == el {
+            return;
+        }
+        self.top_layer.xr_overlay = el;
+        self.bump();
+        if let Some(p) = prev.and_then(|id| self.check(id).ok()) {
+            self.note(crate::dom::Change::State(p));
+        }
+        if let Some(n) = el.and_then(|id| self.check(id).ok()) {
+            self.note(crate::dom::Change::State(n));
+        }
+    }
+
+    pub(crate) fn is_xr_overlay_idx(&self, idx: u32) -> bool {
+        self.top_layer.xr_overlay == Some(self.id_of(idx))
     }
 
     /// The target `invoker` has interest in.
