@@ -279,6 +279,17 @@ impl JsClass for PerformanceEntry {
 /// Paint Timing: `first-paint` / `first-contentful-paint`.
 pub struct PerformancePaintTiming;
 
+/// Page Visibility: `visibility-state` (`visible` / `hidden`).
+pub struct VisibilityStateEntry;
+
+impl JsClass for VisibilityStateEntry {
+    const NAME: &'static str = "VisibilityStateEntry";
+    type Data = PerformanceEntryData;
+    type Parent = PerformanceEntry;
+
+    fn define(_def: &mut ClassDef<Self>) {}
+}
+
 impl JsClass for PerformancePaintTiming {
     const NAME: &'static str = "PerformancePaintTiming";
     type Data = PerformanceEntryData;

@@ -20,7 +20,7 @@ use pyro_js::{IdentityKey, JsResult, Persistent, RealmId, Scope, Value, WeakReal
 use rustc_hash::FxHashMap;
 
 use crate::page::PageDom;
-use crate::performance::{PerformanceEntryData, PerformancePaintTiming};
+use crate::performance::{PerformanceEntryData, PerformancePaintTiming, VisibilityStateEntry};
 
 /// First half of the identity key of every wrapper [`queue_entry`] makes
 /// (second half: the entry's sequence number in the document).
@@ -28,6 +28,8 @@ const ENTRY_KEY: u64 = 0x5065_7254_6c6e_0000;
 /// First half of the identity key of a paint entry's wrapper (second half:
 /// its slot, see [`wrap_paint`]).
 const PAINT_KEY: u64 = 0x5065_7254_5061_6e74;
+/// First half of the identity key of a visibility-state entry's wrapper.
+const VISIBILITY_KEY: u64 = 0x5065_7254_5669_7369;
 
 /// An entry a module queues. The object is made per observing realm (and per
 /// `buffered` read), so it must be cheap to wrap from shared Rust data
@@ -99,6 +101,13 @@ pub struct PaintRecord {
     pub presentation_time: Option<f64>,
 }
 
+/// A `visibility-state` entry (`visible` / `hidden`).
+#[derive(Clone, Copy)]
+pub struct VisibilityRecord {
+    pub name: &'static str,
+    pub start: f64,
+}
+
 /// Per-document timeline state (`PageDom::timeline`).
 #[derive(Default)]
 pub struct TimelineBuffers {
@@ -110,6 +119,8 @@ pub struct TimelineBuffers {
     observed: RefCell<FxHashMap<RealmId, Vec<String>>>,
     /// Paint entries modules reported (`report_paint`).
     paint: RefCell<Vec<PaintRecord>>,
+    /// Visibility-state entries reported (`report_visibility`).
+    visibility: RefCell<Vec<VisibilityRecord>>,
     wants_rendering: Cell<bool>,
     /// A user interaction is being followed for Soft Navigations (`perf/softnav.rs`).
     soft_armed: Cell<bool>,
@@ -183,6 +194,7 @@ impl TimelineBuffers {
         let roots = self.container.borrow_mut().take_roots();
         drop(roots);
         self.paint.borrow_mut().clear();
+        self.visibility.borrow_mut().clear();
     }
 
     /// The document's frame was removed: its realms' observer queue functions go. Each is a
@@ -226,6 +238,11 @@ impl TimelineBuffers {
     /// The buffered entries of `entry_type` as `s`'s realm's objects, oldest
     /// first (`observe({type, buffered: true})`).
     pub fn buffered<'s>(&self, s: &Scope<'s>, entry_type: &str, include_soft_navigation: bool) -> JsResult<Value<'s>> {
+        if entry_type == "visibility-state" && self.visibility.borrow().is_empty() {
+            if let Ok(page) = crate::target::page_of(s) {
+                ensure_initial_visibility(&page);
+            }
+        }
         let entries = self.buffers.borrow().get(entry_type).map(|b| b.entries.clone()).unwrap_or_default();
         let mut values: Vec<Value<'s>> = Vec::new();
         for (seq, navigation_id, entry) in &entries {
@@ -388,6 +405,74 @@ pub fn report_paint(page: &PageDom, record: PaintRecord) {
         paint.len() as u64 - 1
     };
     queue_entry(page, Rc::new(PaintEntry { slot, record }));
+}
+
+/// Wraps a `visibility-state` entry for `s`'s realm.
+pub fn wrap_visibility<'s>(s: &Scope<'s>, slot: u64, record: &VisibilityRecord) -> JsResult<Value<'s>> {
+    let key = IdentityKey(VISIBILITY_KEY, slot);
+    if let Some(o) = s.lookup_identity(key) {
+        return Ok(o.value());
+    }
+    let mut data = PerformanceEntryData::new(record.name, "visibility-state", record.start, 0.0);
+    data.navigation_id = crate::target::page_of(s)?.timeline().initial_navigation_id();
+    Ok(s.wrap::<VisibilityStateEntry>(data, Some(key))?.value())
+}
+
+struct VisibilityEntry {
+    slot: u64,
+    record: VisibilityRecord,
+}
+
+impl TimelineEntry for VisibilityEntry {
+    fn entry_type(&self) -> &'static str {
+        "visibility-state"
+    }
+    fn start_time(&self) -> f64 {
+        self.record.start
+    }
+    fn wrap<'s>(&self, s: &Scope<'s>, _key: IdentityKey) -> JsResult<Value<'s>> {
+        wrap_visibility(s, self.slot, &self.record)
+    }
+}
+
+/// Records the document's initial `visibility-state` entry at `startTime = 0` once.
+pub fn ensure_initial_visibility(page: &PageDom) {
+    if !page.timeline().visibility.borrow().is_empty() {
+        return;
+    }
+    let record = VisibilityRecord {
+        name: if page.is_hidden() { "hidden" } else { "visible" },
+        start: 0.0,
+    };
+    let slot = {
+        let mut vis = page.timeline().visibility.borrow_mut();
+        if !vis.is_empty() {
+            return;
+        }
+        vis.push(record);
+        0
+    };
+    queue_entry(page, Rc::new(VisibilityEntry { slot, record }));
+}
+
+/// Returns all `visibility-state` entries for `page`, seeding the initial entry at `startTime = 0`.
+pub fn visibility_records(page: &PageDom) -> Vec<VisibilityRecord> {
+    ensure_initial_visibility(page);
+    page.timeline().visibility.borrow().clone()
+}
+
+/// Appends a new `visibility-state` entry when the document's visibility changes.
+pub fn report_visibility(page: &PageDom, hidden: bool) {
+    let record = VisibilityRecord {
+        name: if hidden { "hidden" } else { "visible" },
+        start: crate::event::page_now_ms(page),
+    };
+    let slot = {
+        let mut vis = page.timeline().visibility.borrow_mut();
+        vis.push(record);
+        vis.len() as u64 - 1
+    };
+    queue_entry(page, Rc::new(VisibilityEntry { slot, record }));
 }
 
 /// Asks for a rendering update (an animation frame of the document's
