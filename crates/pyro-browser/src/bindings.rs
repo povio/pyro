@@ -764,6 +764,67 @@ impl PageHooks for Hooks {
         }
         host.document_value(scope, self.page, key).map(Some)
     }
+    fn frame_margins(&self) -> (Option<f32>, Option<f32>) {
+        let Some(host) = self.frames.upgrade() else { return (None, None) };
+        let Some((parent_id, owner)) = host
+            .frame(self.page)
+            .and_then(|f| Some((f.parent.clone()?, f.owner?)))
+        else {
+            return (None, None);
+        };
+        let Some(parent_key) = host.key(&parent_id) else { return (None, None) };
+        let Some(parent_page) = host.page_dom(parent_key) else { return (None, None) };
+        let Ok(dom) = parent_page.dom.try_borrow() else { return (None, None) };
+        let parse = |attr: &str| -> Option<f32> {
+            let val = dom.get_attribute(owner, attr).ok()??;
+            let bytes = val.trim_start_matches(|c: char| c.is_ascii_whitespace()).as_bytes();
+            let (neg, rest) = match bytes.first() {
+                Some(b'+') => (false, &bytes[1..]),
+                Some(b'-') => (true, &bytes[1..]),
+                _ => (false, bytes),
+            };
+            let mut acc: i64 = 0;
+            let mut any = false;
+            for &b in rest {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                any = true;
+                acc = acc.saturating_mul(10).saturating_add((b - b'0') as i64);
+            }
+            if !any {
+                return None;
+            }
+            if neg && acc > 0 {
+                return None;
+            }
+            Some(acc as f32)
+        };
+        (parse("marginwidth"), parse("marginheight"))
+    }
+    fn autofocus_same_origin_ancestors(&self) -> bool {
+        let Some(host) = self.frames.upgrade() else { return true };
+        let Some(my_origin) = host.frame(self.page).map(|f| f.origin.clone()) else {
+            return true;
+        };
+        let mut cur = self.page;
+        for _ in 0..64 {
+            let Some(parent_id) = host.frame(cur).and_then(|f| f.parent.clone()) else {
+                return true;
+            };
+            let Some(parent_key) = host.key(&parent_id) else {
+                return false;
+            };
+            let Some(parent_origin) = host.frame(parent_key).map(|f| f.origin.clone()) else {
+                return false;
+            };
+            if parent_origin != my_origin {
+                return false;
+            }
+            cur = parent_key;
+        }
+        true
+    }
     fn sibling_realms(&self, scope: &pyro_js::Scope<'_>) -> Vec<pyro_js::Realm> {
         let Some(host) = self.frames.upgrade().filter(|h| h.has_children() || h.has_retired() || !h.dom_peers.borrow().is_empty()) else {
             return Vec::new();
@@ -1849,6 +1910,23 @@ pub(crate) fn create(
         bindings.set_prerendering(true);
     }
     bindings.set_opaque_origin(frame.sandbox.opaque);
+    // HTML § 7.4.2.2: preserve sticky user activation (but not transient activation)
+    // when navigating a browsing context to a same-origin document.
+    if let Some(prev) = frame.page_dom.as_ref().filter(|p| p.has_dom_sticky_activation()) {
+        let prev_url = prev
+            .dom
+            .borrow()
+            .document_url_parsed(prev.document())
+            .ok()
+            .flatten()
+            .map(|u| u.to_string())
+            .unwrap_or_default();
+        let prev_origin = frame_origin(host, page, &prev_url, prev.has_opaque_origin());
+        let new_origin = frame_origin(host, page, url, frame.sandbox.opaque);
+        if prev_origin.is_some() && prev_origin == new_origin {
+            bindings.inherit_sticky_activation();
+        }
+    }
     // CSP `'self'` in a sandboxed document: its precursor origin, the one it would have without
     // the sandbox (Chrome): its URL's for a fetched document, else (about:blank, about:srcdoc)
     // its parent's own `'self'`.

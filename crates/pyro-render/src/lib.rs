@@ -278,6 +278,9 @@ pub struct Snapshot {
     /// strut (Quirks Mode §3.3, the line height calculation quirk). A [`Live`] document whose
     /// value changes is built anew.
     pub limited_quirks_mode: bool,
+    /// Container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths (HTML § 15.3.1).
+    pub frame_margin_width: Option<f32>,
+    pub frame_margin_height: Option<f32>,
     /// The document's HTTP `Content-Language` (one language tag), the last
     /// fallback for `:lang()`. A [`Live`] document whose value changes is
     /// built anew.
@@ -1760,6 +1763,8 @@ impl Renderer {
             xml_document: snap.xml_document,
             quirks_mode: snap.quirks_mode,
             line_height_quirk: snap.quirks_mode || snap.limited_quirks_mode,
+            frame_margin_width: snap.frame_margin_width,
+            frame_margin_height: snap.frame_margin_height,
             content_language: snap.content_language.clone(),
             html_parser_provider: Some(Arc::new(SvgImageParser)),
             frames: snap.frames.clone(),
@@ -1789,6 +1794,8 @@ impl Renderer {
                     || m.facts.1 != snap.content_language
                     || m.facts.2 != snap.quirks_mode
                     || m.facts.3 != (snap.quirks_mode || snap.limited_quirks_mode)
+                    || m.doc.tree().frame_margin_width != snap.frame_margin_width
+                    || m.doc.tree().frame_margin_height != snap.frame_margin_height
                     || m.doc.line_break_override().is_some() != self.hyphen_digit_breaks =>
             {
                 Some(Rebuild::Document)

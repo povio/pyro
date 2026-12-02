@@ -1428,17 +1428,11 @@ fn offer_rows_groups_and_table(
         r = end;
     }
     // pyro: the columns and column groups, each over every row (`<col>` and `<colgroup>`
-    // borders were not offered).
+    // borders were not offered). Each `<col span=N>` represents N individual columns,
+    // so each column offers its own left/right edges rather than only the outer span.
     if nrows > 0 {
-        let mut c = 0;
-        while c < table_columns.len().min(ncols) {
-            let column = &table_columns[c];
-            let end = c + table_columns[c..ncols.min(table_columns.len())]
-                .iter()
-                .take_while(|other| other.node_id == column.node_id)
-                .count();
-            offer_box(edges, doc, column.node_id, (0, c, nrows, end), COLUMN_PRIORITY, range);
-            c = end;
+        for c in 0..table_columns.len().min(ncols) {
+            offer_box(edges, doc, table_columns[c].node_id, (0, c, nrows, c + 1), COLUMN_PRIORITY, range);
         }
         let mut c = 0;
         while c < table_columns.len().min(ncols) {

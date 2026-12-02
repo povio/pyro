@@ -1123,6 +1123,7 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     w.target.page.set_timeline_time(now_ms);
     // HTML "update the rendering": a document's first rendering update reveals it (`pagereveal`),
     // then autofocus candidates flush before the scroll steps.
+    pyro_webapi::input::flush_move_hover(&w.target.page);
     pyro_webapi::lifecycle::reveal(&w.target.page, scope);
     // (Not while a script-blocking style sheet is pending: step 1 of "flush autofocus candidates";
     // `Browser::stylesheets_changed` asks for the frame that flushes them once it is gone.)

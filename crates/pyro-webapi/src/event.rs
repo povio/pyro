@@ -1736,6 +1736,28 @@ impl JsClass for MouseEvent {
             let k = e.fields.borrow().related_target;
             target_value(s, &e.page, k)
         });
+        def.getter("fromElement", |s, e| {
+            let st = e.state.borrow();
+            let k = match st.ty.as_str() {
+                "mouseout" | "mouseleave" => st.target,
+                "mouseover" | "mouseenter" => e.fields.borrow().related_target,
+                _ => None,
+            };
+            drop(st);
+            let k = k.filter(|key| e.page.dom.borrow().key_node(*key).is_some());
+            target_value(s, &e.page, k)
+        });
+        def.getter("toElement", |s, e| {
+            let st = e.state.borrow();
+            let k = match st.ty.as_str() {
+                "mouseout" | "mouseleave" => e.fields.borrow().related_target,
+                "mouseover" | "mouseenter" => st.target,
+                _ => None,
+            };
+            drop(st);
+            let k = k.filter(|key| e.page.dom.borrow().key_node(*key).is_some());
+            target_value(s, &e.page, k)
+        });
         def.pure_method("getModifierState", 1, |s, e, a| {
             let k = arg_string(&a, 0, "getModifierState")?;
             Ok(s.boolean(modifier_state(&e.fields.borrow(), &k)))
@@ -2115,7 +2137,7 @@ impl JsClass for ErrorEvent {
         def.getter("filename", |s, e| Ok(s.string(&e.fields.borrow().filename)));
         def.getter("lineno", |s, e| Ok(s.number(e.fields.borrow().lineno as f64)));
         def.getter("colno", |s, e| Ok(s.number(e.fields.borrow().colno as f64)));
-        def.getter("error", |s, e| Ok(e.fields.borrow().error.as_ref().map_or(s.undefined(), |p| p.get(s))));
+        def.getter("error", |s, e| Ok(e.fields.borrow().error.as_ref().map_or(s.null(), |p| p.get(s))));
     }
 }
 

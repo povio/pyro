@@ -4267,6 +4267,14 @@ pub(crate) fn update_hover_after_task(page: &Rc<PageDom>) {
     );
 }
 
+/// Refreshes `:hover` at the start of a rendering update after `moveBefore` moved elements under
+/// a stationary pointer (WPT `dom/nodes/moveBefore/hover-style-update.html`).
+pub fn flush_move_hover(page: &Rc<PageDom>) {
+    if page.hover_dirty_on_frame.replace(false) {
+        update_hover_now(page);
+    }
+}
+
 fn update_hover_now(page: &Rc<PageDom>) {
     // Pointer capture owns the target until release, even if layout changes.
     let capture = page.mouse_capture.get();
@@ -4547,7 +4555,7 @@ pub fn dispatch_mouse_intercepting_drags(
     if kind == MouseKind::Pressed {
         page.notify_input_activation();
     }
-    dispatch_mouse_inner(page, kind, m, intercept_drags, None)
+    dispatch_mouse_inner(page, kind, m, intercept_drags, None, None)
 }
 
 /// Mouse input; `touch` (the touch's pointer id) makes it the compatibility
@@ -4559,6 +4567,7 @@ fn dispatch_mouse_inner(
     m: &MouseInput,
     intercept_drags: bool,
     touch: Option<i32>,
+    touch_capture: Option<NodeId>,
 ) -> Result<Option<DragData>, String> {
     // Pointer Lock: while an element holds the lock, it is the target of every mouse event, the position they report
     // is the frozen one, and no hover or capture applies (`crate::pointer_lock`).
@@ -4949,7 +4958,8 @@ fn dispatch_mouse_inner(
             // popovers light-dismiss-event-ordering), whatever the listeners did to the event.
             if m.button != MouseButton::Right && locked.is_none() {
                 let (target, _) = live_target(page, target, tkey);
-                crate::popover::light_dismiss(page, target, m.x, m.y, false);
+                let dismiss_target = touch_capture.unwrap_or(target);
+                crate::popover::light_dismiss(page, dismiss_target, m.x, m.y, false);
             }
             // A release on an option of a customizable select's open picker picks it.
             if mouseup_ok && m.button == MouseButton::Left && !page.is_disposed() {
@@ -5795,6 +5805,8 @@ pub fn dispatch_touch(
     for id in released {
         let Some(i) = seq.active.iter().position(|t| t.input.id == id) else { continue };
         let mut t = seq.active.remove(i);
+        let captured_up = crate::pointer_capture::touch_capture(page, t.pointer_id)
+            .and_then(|c| c.pending.or(c.current));
         if !t.pointer_cancelled {
             let state = PointerState::released(&t.input);
             touch_leave(page, "pointerup", &mut t, &state, modifiers);
@@ -5803,7 +5815,7 @@ pub fn dispatch_touch(
             seq.no_tap = true;
         }
         if seq.active.is_empty() && !seq.multi && !seq.left_slop && !seq.scrolling && !seq.no_tap {
-            tap = Some((t.input.x, t.input.y, t.pointer_id, seq.mouse_suppressed));
+            tap = Some((t.input.x, t.input.y, t.pointer_id, seq.mouse_suppressed, captured_up));
         }
     }
     if kind == TouchKind::Cancel {
@@ -5828,7 +5840,7 @@ pub fn dispatch_touch(
     // A tap: Chrome's gesture tap at the release point (mousemove,
     // mousedown, mouseup, click; the mouse events not when pointerdown was
     // canceled).
-    if let Some((x, y, pointer_id, suppressed)) = tap {
+    if let Some((x, y, pointer_id, suppressed, captured_up)) = tap {
         if !page.is_disposed() {
             let m = MouseInput { x, y, modifiers, ..Default::default() };
             let down = MouseInput { button: MouseButton::Left, buttons: 1, click_count: 1, ..m.clone() };
@@ -5839,10 +5851,10 @@ pub fn dispatch_touch(
                 page.set_press_target(pointer_target(page, x, y, true));
                 page.compat_mouse_suppressed.set(true);
             } else {
-                let _ = dispatch_mouse_inner(page, MouseKind::Moved, &m, false, Some(pointer_id));
-                let _ = dispatch_mouse_inner(page, MouseKind::Pressed, &down, false, Some(pointer_id));
+                let _ = dispatch_mouse_inner(page, MouseKind::Moved, &m, false, Some(pointer_id), None);
+                let _ = dispatch_mouse_inner(page, MouseKind::Pressed, &down, false, Some(pointer_id), None);
             }
-            let _ = dispatch_mouse_inner(page, MouseKind::Released, &up, false, Some(pointer_id));
+            let _ = dispatch_mouse_inner(page, MouseKind::Released, &up, false, Some(pointer_id), captured_up);
         }
     }
     Ok(())

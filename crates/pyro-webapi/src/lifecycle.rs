@@ -150,7 +150,9 @@ pub fn flush_autofocus_candidates(page: &Rc<PageDom>) {
     let doc = page.document();
     let settled = {
         let dom = page.dom.borrow();
-        dom.focused(doc).ok().flatten().is_some() || dom.url_target_element(doc).is_some()
+        dom.focused(doc).ok().flatten().is_some()
+            || page.had_url_target.get()
+            || dom.url_target_element(doc).is_some()
     };
     if settled {
         page.autofocus_candidates.borrow_mut().clear();
@@ -181,14 +183,20 @@ fn autofocus_target(page: &Rc<PageDom>, el: NodeId) -> Option<(Rc<PageDom>, Node
         return None;
     }
     // HTML "flush autofocus candidates": a candidate whose node document now belongs to another
-    // top-level browsing context's document is skipped (a child frame of this page's is fine).
-    if !Rc::ptr_eq(&owner, page) && !owner.is_nested_frame() {
+    // top-level browsing context's document is skipped (a child frame of this page's is fine,
+    // provided every ancestor up to the top-level document is same-origin).
+    if !Rc::ptr_eq(&owner, page)
+        && (!owner.is_nested_frame() || !owner.hooks().is_none_or(|h| h.autofocus_same_origin_ancestors()))
+    {
         return None;
     }
     let target = {
         let layout = owner.layout();
         let dom = page.dom.borrow();
-        if !dom.is_connected(el).unwrap_or(false) || dom.url_target_element(doc).is_some() {
+        if !dom.is_connected(el).unwrap_or(false)
+            || owner.had_url_target.get()
+            || dom.url_target_element(doc).is_some()
+        {
             return None;
         }
         let mut ancestor = dom.parent(el).ok().flatten();
@@ -221,6 +229,9 @@ pub fn load(page: &Rc<PageDom>, doc: NodeId) {
 /// gets its own `load` event next, and the document's `pageshow` follows that ([`finish_load`]; Chrome
 /// and WPT navigation-api/ordering-and-transition/navigate-cross-document-event-order).
 pub fn load_event(page: &Rc<PageDom>, doc: NodeId) {
+    if doc == page.document() && page.dom.borrow().url_target_element(doc).is_some() {
+        page.had_url_target.set(true);
+    }
     set_ready_state(page, doc, "complete");
     page.start_font_loads();
     fire_svg_load_events(page, doc);
@@ -285,6 +296,9 @@ pub fn finish_load(page: &Rc<PageDom>, doc: NodeId) {
     // still run before the document is, as HTML's "replace" while loading says.)
     if doc == page.document() {
         page.unset_completely_loaded();
+        if page.dom.borrow().url_target_element(doc).is_some() {
+            page.had_url_target.set(true);
+        }
     }
     if let Some(w) = window_key(page, doc) {
         fire_for_document(page, w, doc, &page_transition_event(page, "pageshow"));

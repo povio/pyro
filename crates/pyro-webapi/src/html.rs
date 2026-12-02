@@ -4165,6 +4165,8 @@ simple_class!(HtmlSourceElement, "HTMLSourceElement", HtmlElement, |def| {
     reflect_str!(def, "sizes", "sizes");
     reflect_str!(def, "type", "type");
     reflect_str!(def, "media", "media");
+    reflect_ulong!(def, "width", "width", 0);
+    reflect_ulong!(def, "height", "height", 0);
 });
 simple_class!(HtmlTimeElement, "HTMLTimeElement", HtmlElement, |def| {
     reflect_str!(def, "dateTime", "datetime");

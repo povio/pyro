@@ -381,11 +381,22 @@ fn topmost_popover_ancestor(dom: &Dom, el: NodeId, stack: PopoverStack, invoker:
     let list = dom.popover_stack(stack);
     let mut best: Option<(usize, NodeId)> = None;
     for candidate in [parent_or_host(dom, el), invoker].into_iter().flatten() {
-        let Some(anc) = nearest_open_popover(dom, candidate) else { continue };
-        if let Some(pos) = list.iter().position(|&p| p == anc) {
-            if best.is_none_or(|(b, _)| b < pos) {
-                best = Some((pos, anc));
+        let mut cur = Some(candidate);
+        let mut steps = 0;
+        while let Some(n) = cur {
+            if steps > 256 {
+                break;
             }
+            steps += 1;
+            if let Some(pos) = list.iter().position(|&p| p == n) {
+                if best.is_none_or(|(b, _)| b < pos) {
+                    best = Some((pos, n));
+                }
+                break;
+            }
+            // Walk flat-tree ancestors, and if we cross an open popover of another stack that
+            // has an invoker, also check its invoker if flat-tree ancestor doesn't match.
+            cur = parent_or_host(dom, n).or_else(|| dom.popover_invoker(n));
         }
     }
     best.map(|(_, p)| p)
@@ -1087,6 +1098,9 @@ pub(crate) fn listens_for_close_request(page: &PageDom, w: NodeId) -> bool {
     dom.is_popover_showing(w)
         || dom.is_select_picker_open(w)
         || dom.is_modal(w)
+        || (is_html(&dom, w, "dialog")
+            && is_open(&dom, w)
+            && dom.get_attribute(w, "closedby").ok().flatten().is_some_and(|v| v.eq_ignore_ascii_case("none")))
         || closed_by(&dom, w) != ClosedBy::None
 }
 

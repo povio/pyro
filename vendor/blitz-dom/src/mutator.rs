@@ -1297,8 +1297,38 @@ impl DocumentMutator<'_> {
         if read_by_layout {
             node.mark_damaged();
         }
+        let picture_parent = if matches!(
+            *attr,
+            local_name!("width")
+                | local_name!("height")
+                | local_name!("srcset")
+                | local_name!("media")
+                | local_name!("type")
+        ) && node.data.is_element_with_tag_name(&local_name!("source"))
+        {
+            node.parent
+        } else {
+            None
+        };
         // Mark ancestors dirty so the style traversal visits this subtree.
         node.mark_ancestors_dirty();
+        if let Some(parent_id) = picture_parent {
+            if self.doc.nodes[parent_id]
+                .data
+                .is_element_with_tag_name(&local_name!("picture"))
+            {
+                let children = self.doc.nodes[parent_id].children.clone();
+                for child_id in children {
+                    if self.doc.nodes[child_id]
+                        .data
+                        .is_element_with_tag_name(&local_name!("img"))
+                    {
+                        self.doc.nodes[child_id].set_restyle_hint(RestyleHint::restyle_subtree());
+                        self.doc.nodes[child_id].mark_damaged();
+                    }
+                }
+            }
+        }
     }
 
     /// Restyle an in-document element whose child list changed, `changed` being the position
@@ -1368,8 +1398,15 @@ impl DocumentMutator<'_> {
         let element_changed = removed_element || parent.children[changed.clone()].iter().any(is_element);
         // pyro: an element that came or went can change counters and quotes (`layout::counters`);
         // text alone cannot (a text probe measured in a loop no longer walks the whole document).
+        let is_picture = element_changed
+            && parent
+                .element_data()
+                .is_some_and(|e| e.name.ns == markup5ever::ns!(html) && e.name.local == local_name!("picture"));
         if element_changed {
             self.doc.counters_dirty = true;
+            if is_picture {
+                hint |= RestyleHint::RESTYLE_DESCENDANTS;
+            }
         }
         // A change with no earlier element sibling restyles all children with one hint rather
         // than hinting each later sibling, so inserting or removing at the front stays linear.
@@ -1471,6 +1508,18 @@ impl DocumentMutator<'_> {
         // The traversal only descends into an element flagged as having dirty descendants.
         parent.set_dirty_descendants();
         parent.mark_ancestors_dirty();
+        if is_picture {
+            let children = self.doc.nodes[parent_id].children.clone();
+            for child_id in children {
+                if self.doc.nodes[child_id]
+                    .data
+                    .is_element_with_tag_name(&local_name!("img"))
+                {
+                    self.doc.nodes[child_id].set_restyle_hint(RestyleHint::restyle_subtree());
+                    self.doc.nodes[child_id].mark_damaged();
+                }
+            }
+        }
     }
 
     // Tree mutation methods

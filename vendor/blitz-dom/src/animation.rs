@@ -228,6 +228,10 @@ pub struct ElementEffects {
     /// pyro: animations in effect on a top-layer element's `::backdrop`: their values go into
     /// the backdrop's style (`ElementData::sampled_backdrop`, paint).
     pub backdrop: Vec<Effect>,
+    /// pyro: animations in effect on an `<option>`'s `::checkmark`.
+    pub checkmark: Vec<Effect>,
+    /// pyro: animations in effect on a `<select>`'s `::picker-icon`.
+    pub picker_icon: Vec<Effect>,
     /// pyro: the effects on the element's `::before` (`[0]`) and `::after` (`[1]`): resolved
     /// against the pseudo-element's own style and cascaded into it.
     pub pseudos: [PseudoEffects; 2],
@@ -261,12 +265,18 @@ impl ElementEffects {
             && self.current.is_empty()
             && self.marker.is_empty()
             && self.backdrop.is_empty()
+            && self.checkmark.is_empty()
+            && self.picker_icon.is_empty()
             && self.pseudos.iter().all(PseudoEffects::is_empty)
     }
 
     /// pyro: every effect, in effect or only current.
     fn all(&self) -> impl Iterator<Item = &Effect> {
-        self.own().chain(&self.marker).chain(&self.backdrop)
+        self.own()
+            .chain(&self.marker)
+            .chain(&self.backdrop)
+            .chain(&self.checkmark)
+            .chain(&self.picker_icon)
     }
 
     /// pyro: the effects on the element itself.
@@ -337,6 +347,8 @@ struct Sampled {
     marker: Option<AnimationValueMap>,
     /// pyro: the values of the effects on the element's `::backdrop`.
     backdrop: Option<AnimationValueMap>,
+    checkmark: Option<AnimationValueMap>,
+    picker_icon: Option<AnimationValueMap>,
     /// pyro: the values of the effects on `::before` and `::after` (animations, transitions).
     pseudos: [(Option<AnimationValueMap>, Option<AnimationValueMap>); 2],
     /// pyro: an effect animates a property that makes a stacking context
@@ -951,6 +963,8 @@ impl BaseDocument {
             values
         }));
         let backdrop = block(sampled.backdrop);
+        let checkmark = block(sampled.checkmark);
+        let picker_icon = block(sampled.picker_icon);
         let [(before_a, before_t), (after_a, after_t)] = sampled.pseudos;
         let pseudos = [(block(before_a), block(before_t)), (block(after_a), block(after_t))];
         let Some(data) = node.element_data_mut() else {
@@ -959,6 +973,22 @@ impl BaseDocument {
         // pyro: the backdrop's values: paint cascades them into its style.
         if data.sampled_backdrop.is_some() || backdrop.is_some() {
             data.sampled_backdrop = backdrop;
+            node.insert_damage(crate::layout::damage::ALL_DAMAGE);
+            node.mark_damaged();
+        }
+        let Some(data) = node.element_data_mut() else {
+            return;
+        };
+        if data.sampled_checkmark.is_some() || checkmark.is_some() {
+            data.sampled_checkmark = checkmark;
+            node.insert_damage(crate::layout::damage::ALL_DAMAGE);
+            node.mark_damaged();
+        }
+        let Some(data) = node.element_data_mut() else {
+            return;
+        };
+        if data.sampled_picker_icon.is_some() || picker_icon.is_some() {
+            data.sampled_picker_icon = picker_icon;
             node.insert_damage(crate::layout::damage::ALL_DAMAGE);
             node.mark_damaged();
         }
@@ -1550,6 +1580,8 @@ fn sample(
         transitions: level(&element.effects.transitions, easings),
         marker: level(&element.effects.marker, easings),
         backdrop: level(&element.effects.backdrop, easings),
+        checkmark: level(&element.effects.checkmark, easings),
+        picker_icon: level(&element.effects.picker_icon, easings),
         pseudos: [pseudo(0, easings), pseudo(1, easings)],
         stacking_context,
     }

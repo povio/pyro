@@ -453,7 +453,7 @@ pub(crate) fn element_image_with_backdrop(
         if has_nested_canvas {
             let empty = std::sync::Arc::new(vec![0u8; 4]);
             let canvases: Vec<_> = page
-                .canvas_bitmaps()
+                .clean_canvas_bitmaps()
                 .into_iter()
                 .map(|(node, w, h, rgba)| {
                     if page.is_canvas_tainted(node) {
@@ -463,9 +463,7 @@ pub(crate) fn element_image_with_backdrop(
                     }
                 })
                 .collect();
-            if !canvases.is_empty() {
-                source.set_canvases(&canvases);
-            }
+            source.set_canvases(&canvases);
         }
         source.element_image_with_backdrop(key, 1.0, backdrop)
     });

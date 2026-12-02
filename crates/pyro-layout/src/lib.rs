@@ -360,6 +360,8 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
                     current: el.current.iter().map(effect).collect(),
                     marker: el.marker.iter().map(effect).collect(),
                     backdrop: el.backdrop.iter().map(effect).collect(),
+                    checkmark: el.checkmark.iter().map(effect).collect(),
+                    picker_icon: el.picker_icon.iter().map(effect).collect(),
                     pseudos: std::array::from_fn(|i| b::PseudoEffects {
                         transitions: el.pseudos[i].transitions.iter().map(effect).collect(),
                         animations: el.pseudos[i].animations.iter().map(effect).collect(),
@@ -530,6 +532,8 @@ impl BlitzGeometry {
             xml_document: dom.is_xml_document(style.document()),
             quirks_mode: dom.is_quirks_mode(style.document()),
             limited_quirks_mode: dom.is_limited_quirks_mode(style.document()),
+            frame_margin_width: dom.frame_margins(style.document()).0,
+            frame_margin_height: dom.frame_margins(style.document()).1,
             content_language: dom.content_language(style.document()).map(str::to_owned),
             registered_properties: style
                 .registered_properties()

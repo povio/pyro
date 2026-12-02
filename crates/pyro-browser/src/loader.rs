@@ -3161,7 +3161,7 @@ fn allow_from_header(headers: &http::HeaderMap, name: &str) -> Option<String> {
 /// an HTML signature is `text/html`, `<?xml` `text/xml`, a byte order mark or text without binary
 /// bytes `text/plain` (WPT `a-type.historical`). `None` for anything else, which keeps its type.
 fn sniff_unknown_document_mime(mime: &str, body: &[u8]) -> Option<&'static str> {
-    if !matches!(mime, "*/*" | "unknown/unknown" | "application/unknown") {
+    if !matches!(mime, "" | "*/*" | "unknown/unknown" | "application/unknown") {
         return None;
     }
     let header = &body[..body.len().min(1445)];

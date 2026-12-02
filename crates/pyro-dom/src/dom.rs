@@ -1218,6 +1218,7 @@ impl Dom {
             base_url: None,
             html_base: Default::default(),
             url_target: url_target(url),
+            frame_margins: (None, None),
             ids: Default::default(),
             inert_doc: NIL,
             scripting: false,
@@ -1329,6 +1330,22 @@ impl Dom {
     pub fn url_target_element(&self, doc: NodeId) -> Option<NodeId> {
         let id = self.document_data(doc).ok()?.url_target.clone()?;
         self.get_element_by_id(doc, &id).ok().flatten()
+    }
+
+    /// Container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths.
+    pub fn frame_margins(&self, doc: NodeId) -> (Option<f32>, Option<f32>) {
+        self.document_data(doc).map_or((None, None), |d| d.frame_margins)
+    }
+
+    /// Updates the container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths.
+    pub fn set_frame_margins(&mut self, doc: NodeId, margins: (Option<f32>, Option<f32>)) {
+        let Ok(i) = self.check(doc) else { return };
+        if let NodeKind::Document(d) = &mut self.n_mut(i).kind {
+            if d.frame_margins != margins {
+                d.frame_margins = margins;
+                self.bump_tree();
+            }
+        }
     }
 
         pub fn document_data(&self, doc: NodeId) -> DomResult<&DocumentData> {

@@ -313,16 +313,22 @@ pub(crate) enum Pseudo {
     After,
     /// pyro: a top-layer element's `::backdrop`.
     Backdrop,
+    /// pyro: an `<option>`'s `::checkmark`.
+    Checkmark,
+    /// pyro: a `<select>`'s `::picker-icon`.
+    PickerIcon,
 }
 
 impl Pseudo {
-    /// animations.js's code: 0 none, 1 `::marker`, 2 `::before`, 3 `::after`, 4 `::backdrop`.
+    /// animations.js's code: 0 none, 1 `::marker`, 2 `::before`, 3 `::after`, 4 `::backdrop`, 5 `::checkmark`, 6 `::picker-icon`.
     pub(crate) fn from_code(code: f64) -> Pseudo {
         match code as i32 {
             1 => Pseudo::Marker,
             2 => Pseudo::Before,
             3 => Pseudo::After,
             4 => Pseudo::Backdrop,
+            5 => Pseudo::Checkmark,
+            6 => Pseudo::PickerIcon,
             _ => Pseudo::None,
         }
     }
@@ -571,6 +577,8 @@ impl Builder {
             Level::Current => e.current.push(effect),
             Level::Marker => e.marker.push(effect),
             Level::Backdrop => e.backdrop.push(effect),
+            Level::Checkmark => e.checkmark.push(effect),
+            Level::PickerIcon => e.picker_icon.push(effect),
             Level::PseudoTransition(i) => e.pseudos[i].transitions.push(effect),
             Level::PseudoAnimation(i) => e.pseudos[i].animations.push(effect),
         }
@@ -588,6 +596,10 @@ enum Level {
     Marker,
     /// pyro: in effect on the element's `::backdrop` (`ElementAnimations::backdrop`).
     Backdrop,
+    /// pyro: in effect on an `<option>`'s `::checkmark` (`ElementAnimations::checkmark`).
+    Checkmark,
+    /// pyro: in effect on a `<select>`'s `::picker-icon` (`ElementAnimations::picker_icon`).
+    PickerIcon,
     /// In effect on the element's `::before` (0) or `::after` (1), at the transitions or the
     /// animations level (`ElementAnimations::pseudos`).
     PseudoTransition(usize),
@@ -1018,6 +1030,8 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             (Pseudo::None, level) => level,
             (Pseudo::Marker, Level::Animation) => Level::Marker,
             (Pseudo::Backdrop, Level::Animation) => Level::Backdrop,
+            (Pseudo::Checkmark, Level::Animation) => Level::Checkmark,
+            (Pseudo::PickerIcon, Level::Animation) => Level::PickerIcon,
             (pseudo, Level::Animation) if pseudo.generated_index().is_some() => Level::PseudoAnimation(pseudo.generated_index().unwrap()),
             _ => continue,
         };
@@ -1049,6 +1063,8 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
             (Pseudo::None, level) => level,
             (Pseudo::Marker, Level::Animation) => Level::Marker,
             (Pseudo::Backdrop, Level::Animation) => Level::Backdrop,
+            (Pseudo::Checkmark, Level::Animation) => Level::Checkmark,
+            (Pseudo::PickerIcon, Level::Animation) => Level::PickerIcon,
             (pseudo, Level::Animation) if pseudo.generated_index().is_some() => {
                 Level::PseudoAnimation(pseudo.generated_index().unwrap())
             }

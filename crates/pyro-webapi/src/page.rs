@@ -466,6 +466,9 @@ pub struct PageDom {
     pub(crate) autofocus_candidates: RefCell<Vec<NodeId>>,
     /// HTML: the top-level document's "autofocus processed flag".
     pub(crate) autofocus_processed: Cell<bool>,
+    /// HTML: whether the document has ever resolved a non-null target element for its URL fragment
+    /// (removing that element from the DOM does not clear the document's target element for autofocus).
+    pub(crate) had_url_target: Cell<bool>,
     /// Encoded bytes of loaded `<img>`s the embedder kept for canvas use
     /// ([`PageDom::set_image_bytes`]), decoded on first use.
     image_bytes: RefCell<FxHashMap<NodeId, ImageBytes>>,
@@ -506,6 +509,8 @@ pub struct PageDom {
     /// A deferred hover update after the hovered element was removed is
     /// scheduled (`crate::input::update_hover_after_task`).
     pub(crate) hover_update_queued: Cell<bool>,
+    /// `moveBefore` moved a node while a pointer was hovering: refresh `:hover` at the next frame.
+    pub(crate) hover_dirty_on_frame: Cell<bool>,
     /// The hovered node's ancestor chain, for boundary events after it was removed.
     pub(crate) hover_trail: RefCell<crate::input::HoverTrail>,
     press_target: Cell<Option<NodeId>>,
@@ -1226,6 +1231,15 @@ pub trait PageHooks {
     fn frame_document(&self, _iframe: NodeId) -> Option<NodeId> {
         None
     }
+    /// Container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths (HTML § 15.3.1).
+    fn frame_margins(&self) -> (Option<f32>, Option<f32>) {
+        (None, None)
+    }
+    /// HTML § 6.6.6 "flush autofocus candidates": whether every ancestor navigable up to the
+    /// top-level traversable is same-origin with this document.
+    fn autofocus_same_origin_ancestors(&self) -> bool {
+        true
+    }
     /// This document's `window.opener` as the window running in `scope` sees it (null without
     /// one): the `source` of a message its opener posts through `window.open`'s result.
     fn opener_window<'s>(&self, scope: &pyro_js::Scope<'s>) -> pyro_js::JsResult<pyro_js::Value<'s>> {
@@ -1473,6 +1487,7 @@ impl PageDom {
             image_decodes: RefCell::new(FxHashMap::default()),
             autofocus_candidates: RefCell::new(Vec::new()),
             autofocus_processed: Cell::new(false),
+            had_url_target: Cell::new(false),
             image_bytes: RefCell::new(FxHashMap::default()),
             image_bytes_kept: Cell::new((0, 0)),
             image_bytes_refused: Cell::new(0),
@@ -1487,6 +1502,7 @@ impl PageDom {
             media: Default::default(),
             pointer: RefCell::new(None),
             hover_update_queued: Cell::new(false),
+            hover_dirty_on_frame: Cell::new(false),
             hover_trail: RefCell::new(Default::default()),
             press_target: Cell::new(None),
             pressed_pseudo: Cell::new(None),
@@ -2353,6 +2369,12 @@ impl PageDom {
         self.sticky_activation.get()
     }
 
+    /// HTML § 7.4.2.2: preserve sticky user activation across a same-origin navigation
+    /// while leaving transient activation unset.
+    pub fn inherit_sticky_activation(&self) {
+        self.sticky_activation.set(true);
+    }
+
     /// HTML "completely finish loading": `load` and `pageshow` are done.
     pub fn set_completely_loaded(&self) {
         self.completely_loaded.set(true);
@@ -3136,9 +3158,23 @@ impl PageDom {
     /// Other top documents pay two empty checks.
     pub fn layout(&self) -> std::cell::Ref<'_, pyro_dom::layout::Layout> {
         self.sync_frame_viewport();
+        self.sync_frame_margins();
         self.sync_viewport_meta();
         self.resolve_inline_styles();
         self.layout.borrow()
+    }
+
+    /// Syncs the container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths onto
+    /// this document before styles are queried (HTML § 15.3.1).
+    fn sync_frame_margins(&self) {
+        if !self.is_nested_frame() {
+            return;
+        }
+        let Some(hooks) = self.hooks() else { return };
+        let margins = hooks.frame_margins();
+        if let Ok(mut dom) = self.dom.try_borrow_mut() {
+            dom.set_frame_margins(self.document(), margins);
+        }
     }
 
     /// pyro: runs the inline style CSP checks that wait ([`crate::csp::resolve_inline_styles`])

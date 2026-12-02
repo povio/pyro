@@ -2547,6 +2547,22 @@ impl LayoutPassState<'_> {
                             },
                             DEFAULT_OBJECT_SIZE,
                         ),
+                        _ if is_image
+                            && !loaded
+                            && (element_data.image_failed || is_image_input(element_data))
+                            && element_data.attr(local_name!("alt")).is_none() =>
+                        {
+                            // HTML rendering: a broken <img> or unloaded <input type=image> with
+                            // no `alt` attribute displays a broken-image icon (16x16), unlike
+                            // `alt=""` which has intrinsic size 0.
+                            (
+                                intrinsic_sizes,
+                                taffy::Size {
+                                    width: 16.0,
+                                    height: 16.0,
+                                },
+                            )
+                        }
                         _ => (intrinsic_sizes, default_object_size),
                     };
 
@@ -2671,11 +2687,18 @@ impl LayoutPassState<'_> {
                     let ratio_in_box_sizing_box = node
                         .primary_styles()
                         .is_some_and(|style| !style.get_position().aspect_ratio.auto);
+                    let video_no_media = node
+                        .element_data()
+                        .is_some_and(|e| e.name.local == local_name!("video"))
+                        && intrinsic_sizes.width.is_none()
+                        && intrinsic_sizes.height.is_none()
+                        && intrinsic_sizes.ratio.is_none();
                     let replaced_context = ReplacedContext {
                         intrinsic_sizes,
                         default_object_size,
                         ratio_in_box_sizing_box,
                         svg_root,
+                        video_no_media,
                     };
 
                     let mut style = node.layout_style();
