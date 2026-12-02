@@ -4997,7 +4997,7 @@ fn paint_only_restyles_run_no_layout_and_match_fresh_builds() {
         if r.document_size(1) != fresh.document_size(1) {
             failures.push(format!("{what}: size {:?} vs fresh {:?}", r.document_size(1), fresh.document_size(1)));
         }
-        if rebuilds != usize::from(inline_edges) as _ {
+        if rebuilds != usize::from(inline_edges) as u64 {
             failures.push(format!("{what}: shaped {rebuilds} inline layouts"));
         }
         if kind == Kind::Paint && (layouts != 0 || tables != 0) {

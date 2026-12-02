@@ -274,6 +274,8 @@ fn detached_pending_navigation_is_cancelled_and_late_completion_cannot_resurrect
             content_language: None,
             last_modified: None,
             reporting_endpoints: None, permissions_policy: None,
+            content_dpr: None,
+            cors_same_origin: false,
             connection_allowlist: None,
             link_fetches: Vec::new(),
             integrity_headers: None, integrity_policy: None,
