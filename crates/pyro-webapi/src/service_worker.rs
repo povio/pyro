@@ -938,6 +938,14 @@ pub(crate) fn document_created(page: &Rc<PageDom>) {
             .and_then(|r| r.active.borrow().clone())
     };
     let Some(active) = active else {
+        // If a WindowClient.navigate() is awaiting this frame, materialize its client now.
+        let has_pending_nav = page.request_context().frame_id.as_deref().is_some_and(|fid| {
+            PENDING_NAVIGATES.with(|list| list.borrow().iter().any(|n| n.frame_id == fid))
+        });
+        if has_pending_nav {
+            client_made(page, reserved, Some(&url));
+            return;
+        }
         // Not controlled, but still a client: made when the clients are first asked for.
         let mut unregistered = registry.unregistered.borrow_mut();
         if unregistered.len() >= 256 {
