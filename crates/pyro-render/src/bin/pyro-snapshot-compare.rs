@@ -143,6 +143,7 @@ fn compare(worker: &RenderWorker, request: Request) -> Result<serde_json::Value,
         caret: None,
         url_target: None,
         image_time_ms: 0.0,
+        image_anim_times: Vec::new(),
         video_cues: Vec::new(),
         delta: None,
     };

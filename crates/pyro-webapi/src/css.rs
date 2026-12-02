@@ -715,6 +715,11 @@ impl StyleData {
         if !css_property(name) {
             return Ok(());
         }
+        if name.eq_ignore_ascii_case("image-animation") {
+            if let StyleSource::Inline(el) = &self.source {
+                el.page.note_image_animation(el.id, value);
+            }
+        }
         let (text, known, typed) = self.text_and_backing();
         if typed.is_some() { self.edit_typed(&text, name, value, important, typed, false)?; return Ok(()) }
         let may_need_backing = declarations::may_need_signed_zero_backing(value);

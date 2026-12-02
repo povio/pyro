@@ -6173,7 +6173,7 @@ impl ElementCx<'_, '_> {
                     f64::from(height) * self.scale / f64::from(shown_height),
                 );
                 let unturn = if unoriented { Affine::new(raster.unturn()) } else { Affine::IDENTITY };
-                scene.draw_image(to_peniko_image(raster, quality, self.context.dom.image_time_ms()).as_ref(), self.transform * origin * size * unturn);
+                scene.draw_image(to_peniko_image(raster, quality, self.image_time_ms()).as_ref(), self.transform * origin * size * unturn);
             }
             #[cfg(feature = "svg")]
             blitz_dom::node::ImageData::Svg(svg) => {
@@ -6618,7 +6618,7 @@ impl ElementCx<'_, '_> {
                     f64::from(height) * self.scale / f64::from(shown_height),
                 );
                 let unturn = if unoriented { Affine::new(raster.unturn()) } else { Affine::IDENTITY };
-                scene.draw_image(to_peniko_image(raster, quality, self.context.dom.image_time_ms()).as_ref(), self.transform * origin * size * unturn);
+                scene.draw_image(to_peniko_image(raster, quality, self.image_time_ms()).as_ref(), self.transform * origin * size * unturn);
             }
             #[cfg(feature = "svg")]
             blitz_dom::node::ImageData::Svg(svg) => {
@@ -8860,6 +8860,21 @@ impl ElementCx<'_, '_> {
         crate::filters::image_filter(image, self.scale, &self.style.clone_color(), self.context.dom).1
     }
 
+    /// pyro: animated raster image sample time in milliseconds for this element, honoring CSS
+    /// `image-animation: normal | running | paused | stopped`.
+    pub(super) fn image_time_ms(&self) -> f64 {
+        use style::values::computed::ImageAnimation;
+        match self.style.get_inherited_box().image_animation {
+            ImageAnimation::Stopped => 0.0,
+            ImageAnimation::Paused => self.context.dom.node_image_time_ms(self.node.id).unwrap_or(0.0),
+            ImageAnimation::Normal | ImageAnimation::Running => self
+                .context
+                .dom
+                .node_image_time_ms(self.node.id)
+                .unwrap_or_else(|| self.context.dom.image_time_ms()),
+        }
+    }
+
     fn draw_image(&self, scene: &mut impl PaintScene) {
         // pyro: the icon box before a broken image's alt text (`BaseDocument::show_image_alt_text`).
         if self.element.attrs().iter().any(|a| &*a.name.local == "pyro-broken-image-icon") {
@@ -8995,7 +9010,7 @@ impl ElementCx<'_, '_> {
                     // blending its edge with the opposite one, as a repeating background's
                     // tiles do across their seams (WPT `background-repeat-round`,
                     // `background-size-cover`, whose references are scaled `<img>`s).
-                    let mut brush = to_peniko_image(image, quality, self.context.dom.image_time_ms());
+                    let mut brush = to_peniko_image(image, quality, self.image_time_ms());
                     if quality == peniko::ImageQuality::Low {
                         brush.sampler.x_extend = peniko::Extend::Pad;
                         brush.sampler.y_extend = peniko::Extend::Pad;

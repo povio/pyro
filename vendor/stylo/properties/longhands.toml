@@ -1311,6 +1311,15 @@ spec = "https://drafts.csswg.org/css-images/#propdef-image-rendering"
 animation_type = "discrete"
 affects = "paint"
 
+[image-animation]
+type = "ImageAnimation"
+initial = "computed::ImageAnimation::Normal"
+struct = "inherited_box"
+engine = "servo"
+spec = "https://drafts.csswg.org/css-image-animation-1/#image-animation"
+animation_type = "discrete"
+affects = "paint"
+
 [-moz-image-decoding]
 type = "ImageDecoding"
 initial = "specified::ImageDecoding::Auto"

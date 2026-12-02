@@ -740,6 +740,13 @@ fn decode_reserved(
             return Ok(raster);
         }
     }
+    if format == image::ImageFormat::Gif && gif::is_animated(bytes) {
+        #[cfg(any(test, feature = "test-budgets"))]
+        PIXEL_DECODES.update(|count| count + 1);
+        if let Ok(Some(raster)) = contained(format, || gif::decode_gif(bytes, &mut charge_slot)) {
+            return Ok(raster);
+        }
+    }
     let charge = charge_slot.ok_or_else(limit)?;
     let available = charge.1;
     let mut source = None;

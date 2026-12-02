@@ -445,8 +445,10 @@ pub struct BaseDocument {
     pub(crate) pending_device_changes: DeviceChanges,
     /// pyro: the page's supported color schemes, from its first valid `<meta name=color-scheme>`.
     pub(crate) page_color_scheme: style::values::specified::color::ColorSchemeFlags,
-    /// pyro: document timeline time in milliseconds for sampling animated images (e.g. APNG).
+    /// pyro: document timeline time in milliseconds for sampling animated images (e.g. APNG/GIF).
     pub(crate) image_time_ms: f64,
+    /// pyro: per-node animated image elapsed times for `image-animation` transitions.
+    pub(crate) image_anim_times: style::FxHashMap<NodeId, f64>,
     /// pyro: the `<meta>` elements made in this document (removed ones drop out when looked at).
     pub(crate) meta_nodes: Vec<NodeId>,
     /// pyro: the root's available space in the last layout pass.
@@ -1086,6 +1088,7 @@ impl BaseDocument {
             pending_device_changes: DeviceChanges::empty(),
             page_color_scheme: style::values::specified::color::ColorSchemeFlags::empty(),
             image_time_ms: 0.0,
+            image_anim_times: Default::default(),
             meta_nodes: Default::default(),
             last_layout_space: None,
             viewport_scrollbars: ViewportScrollbars::default(),
@@ -4230,6 +4233,16 @@ impl BaseDocument {
     /// pyro: document timeline time in milliseconds for sampling animated images.
     pub fn image_time_ms(&self) -> f64 {
         self.image_time_ms
+    }
+
+    /// pyro: sets per-node animated image elapsed times for `image-animation` transitions.
+    pub fn set_image_anim_times(&mut self, times: style::FxHashMap<NodeId, f64>) {
+        self.image_anim_times = times;
+    }
+
+    /// pyro: per-node animated image elapsed time, if tracked.
+    pub fn node_image_time_ms(&self, node: NodeId) -> Option<f64> {
+        self.image_anim_times.get(&node).copied()
     }
 
     pub fn set_url_target(&mut self, node: Option<NodeId>) -> bool {

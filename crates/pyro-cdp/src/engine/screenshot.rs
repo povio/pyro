@@ -865,6 +865,11 @@ impl EngineHost {
             caret: s.caret,
             url_target: s.url_target,
             image_time_ms: dom.document_now_ms(),
+            image_anim_times: dom
+                .image_anim_times()
+                .into_iter()
+                .map(|(node, ms)| (pyro_dom::snapshot::render_key(node), ms))
+                .collect(),
             video_cues: dom
                 .video_cues()
                 .into_iter()

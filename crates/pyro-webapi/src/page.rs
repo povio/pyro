@@ -489,6 +489,8 @@ pub struct PageDom {
     /// A 2D context, `OffscreenCanvas` or `createImageBitmap` was used:
     /// image bytes are worth keeping ([`PageDom::wants_image_bytes`]).
     pub(crate) canvas_used: Cell<bool>,
+    /// Per-element `image-animation` timeline: `(accumulated_ms, running_since_ms)`.
+    pub(crate) image_anim_state: RefCell<FxHashMap<NodeId, (f64, Option<f64>)>>,
     /// HTMLMediaElement state of the elements script or a load touched.
     pub(crate) media: crate::media::MediaElements,
     /// The last mouse input's position and state, for boundary events when
@@ -1462,6 +1464,7 @@ impl PageDom {
             canvas_placeholders: RefCell::new(Vec::new()),
             canvas_commits: RefCell::new(Vec::new()),
             canvas_used: Cell::new(false),
+            image_anim_state: RefCell::new(FxHashMap::default()),
             media: Default::default(),
             pointer: RefCell::new(None),
             hover_update_queued: Cell::new(false),
@@ -3556,6 +3559,40 @@ impl PageDom {
     /// Document clock in milliseconds since navigation start (for animated images, etc.).
     pub fn document_now_ms(&self) -> f64 {
         crate::event::page_now_ms(self)
+    }
+
+    /// Records a CSS `image-animation` state transition on `node` to freeze/resume/reset
+    /// its animated image timeline accurately.
+    pub(crate) fn note_image_animation(&self, node: NodeId, value: &str) {
+        let now = self.document_now_ms();
+        let mut map = self.image_anim_state.borrow_mut();
+        let entry = map.entry(node).or_insert((0.0, None));
+        if value.eq_ignore_ascii_case("running") || value.eq_ignore_ascii_case("normal") {
+            if entry.1.is_none() {
+                entry.1 = Some(now);
+            }
+        } else if value.eq_ignore_ascii_case("paused") {
+            if let Some(start) = entry.1.take() {
+                entry.0 += (now - start).max(0.0);
+            }
+        } else if value.eq_ignore_ascii_case("stopped") {
+            entry.0 = 0.0;
+            entry.1 = None;
+        }
+    }
+
+    /// Current elapsed animated-image time in milliseconds for each element with tracked
+    /// `image-animation` transitions.
+    pub fn image_anim_times(&self) -> Vec<(NodeId, f64)> {
+        let now = self.document_now_ms();
+        self.image_anim_state
+            .borrow()
+            .iter()
+            .map(|(&node, &(acc, since))| {
+                let elapsed = acc + since.map_or(0.0, |s| (now - s).max(0.0));
+                (node, elapsed)
+            })
+            .collect()
     }
 
     /// The document timeline's current time: the document's clock as the running task first
