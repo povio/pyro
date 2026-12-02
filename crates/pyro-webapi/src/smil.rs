@@ -294,7 +294,14 @@ fn outermost_svg(dom: &Dom, node: NodeId) -> Option<NodeId> {
         if hops > 4096 {
             break;
         }
-        cur = dom.parent_element(id).ok().flatten();
+        cur = dom.parent_element(id).ok().flatten().or_else(|| {
+            let p = dom.parent(id).ok()??;
+            if dom.is_shadow_root(p).unwrap_or(false) {
+                dom.fragment_host(p).ok().flatten()
+            } else {
+                None
+            }
+        });
     }
     found
 }
@@ -483,8 +490,28 @@ fn target_of(dom: &Dom, doc: NodeId, id: NodeId) -> Option<NodeId> {
 
 fn read_animations(dom: &Dom, doc: NodeId, version: u64) -> Read {
     let mut read = Read { version, ..Read::default() };
-    let Ok(descendants) = dom.descendants(doc) else { return read };
-    for id in descendants {
+    let mut tree_roots = vec![doc];
+    let mut seen_roots = std::collections::HashSet::new();
+    seen_roots.insert(doc);
+    let mut nodes = Vec::new();
+    while let Some(root) = tree_roots.pop() {
+        let Ok(descendants) = dom.descendants(root) else { continue };
+        for id in descendants {
+            nodes.push(id);
+            if dom.shadow_root_count() != 0 {
+                if let Ok(e) = dom.element(id) {
+                    if e.name.ns == ns!(svg) && &*e.name.local == "use" {
+                        if let Ok(Some(sr)) = dom.shadow_root(id) {
+                            if seen_roots.insert(sr) {
+                                tree_roots.push(sr);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    for id in nodes {
         let Ok(e) = dom.element(id) else { continue };
         if e.name.ns != ns!(svg) {
             continue;
