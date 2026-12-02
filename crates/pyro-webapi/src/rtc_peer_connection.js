@@ -1427,7 +1427,22 @@
   staticIdl(RTCRtpSender, ['getCapabilities']);
   idl(RTCRtpSender, 'RTCRtpSender');
 
-  const scaledDims = (w, h, enc) => {
+  const H264_LEVELS = {
+    10: [99, 1485], 11: [396, 3000], 12: [396, 6000], 13: [396, 11880],
+    20: [396, 11880], 21: [792, 19800], 22: [1620, 20250],
+    30: [1620, 40500], 31: [3600, 108000], 32: [5120, 216000],
+    40: [8192, 245760], 41: [8192, 245760], 42: [8704, 522240],
+    50: [22800, 589824], 51: [36864, 983040], 52: [36864, 2073600],
+    60: [139264, 4177920], 61: [139264, 8355840], 62: [139264, 16711680],
+  };
+  const h264LevelCap = (codec) => {
+    if (!codec || !codec.name || codec.name.toLowerCase() !== 'h264') return null;
+    const m = /(?:^|;)\s*profile-level-id=[0-9a-fA-F]{4}([0-9a-fA-F]{2})/i.exec(codec.fmtp || '');
+    if (!m) return null;
+    const idc = parseInt(m[1], 16);
+    return H264_LEVELS[idc] || null;
+  };
+  const scaledDims = (w, h, enc, codec) => {
     let tw = w || 640, th = h || 480;
     if (enc) {
       if (enc.scaleResolutionDownTo) {
@@ -1445,19 +1460,30 @@
         th = MathC.max(1, MathC.floor(th / enc.scaleResolutionDownBy));
       }
     }
+    const cap = h264LevelCap(codec);
+    if (cap) {
+      const [fs, mbs] = cap;
+      const maxMb = MathC.min(fs, MathC.floor(mbs / 60));
+      const maxPx = maxMb * 256;
+      if (tw * th > maxPx && maxPx > 0) {
+        const scale = MathC.sqrt(maxPx / (tw * th));
+        tw = MathC.max(2, MathC.floor((tw * scale) / 2) * 2);
+        th = MathC.max(2, MathC.floor((th * scale) / 2) * 2);
+      }
+    }
     return [tw, th];
   };
   const makeReceiver = (P, T, kind) => {
     const obj = new RTCRtpReceiver(token);
     const source = {
       kind, label: '', tracks: new Set(),
-      senderTrack: null, senderEnc: null,
+      senderTrack: null, senderEnc: null, senderCodec: null,
       capabilities: () => ({}),
       settings: () => {
         if (!source.senderTrack) return {};
         const s = source.senderTrack.getSettings ? source.senderTrack.getSettings() : {};
         if (kind !== 'video') return s;
-        const [w, h] = scaledDims(s.width || 640, s.height || 480, source.senderEnc);
+        const [w, h] = scaledDims(s.width || 640, s.height || 480, source.senderEnc, source.senderCodec);
         return O.assign({}, s, { width: w, height: h });
       },
       pullFrame: kind === 'video' ? () => {
@@ -1465,7 +1491,7 @@
         if (!st || st.readyState !== 'live') return null;
         if (!st.enabled) {
           const s = st.getSettings ? st.getSettings() : {};
-          const [tw, th] = scaledDims(s.width || 640, s.height || 480, source.senderEnc);
+          const [tw, th] = scaledDims(s.width || 640, s.height || 480, source.senderEnc, source.senderCodec);
           const c = new OffscreenCanvas(tw, th);
           const ctx = c.getContext('2d');
           ctx.fillStyle = '#000';
@@ -1478,7 +1504,7 @@
         if (!p) return null;
         return PromiseC.resolve(p).then((bmp) => {
           if (!bmp || !bmp.width || !bmp.height) return bmp;
-          const [tw, th] = scaledDims(bmp.width, bmp.height, source.senderEnc);
+          const [tw, th] = scaledDims(bmp.width, bmp.height, source.senderEnc, source.senderCodec);
           if (tw === bmp.width && th === bmp.height) return bmp;
           try {
             const c = new OffscreenCanvas(tw, th);
@@ -1971,18 +1997,29 @@
       const codecs = [];
       const taken = new Set();
       const wantRtx = local.some((c) => c.mimeType.toLowerCase() === 'video/rtx');
-      for (const cap of local) {
-        const mt = cap.mimeType.toLowerCase();
-        if (mt === 'video/rtx') continue;
-        const want = capToCodec(T.kind, cap);
-        const found = r.codecs.find((rc) => compatibleCodec(rc, want) && !taken.has(rc.pt));
-        if (!found) continue;
+      const pushCodec = (found, want) => {
         taken.add(found.pt);
         const c = { name: found.name, clock: found.clock, channels: found.channels, fmtp: found.fmtp, pt: found.pt, fb: found.fb.filter((f) => want.fb.includes(f) || T.kind === 'video' && RTCP_FB.video.includes(f)) };
         codecs.push(c);
         if (wantRtx && T.kind === 'video') {
           const rtx = r.codecs.find((rc) => rc.name.toLowerCase() === 'rtx' && rc.fmtp && rc.fmtp.replace(/\s/g, '') === `apt=${found.pt}`);
           if (rtx) codecs.push({ name: 'rtx', clock: rtx.clock, channels: 0, fmtp: rtx.fmtp, pt: rtx.pt, fb: [] });
+        }
+      };
+      if (T.codecPrefs.length) {
+        for (const cap of local) {
+          const mt = cap.mimeType.toLowerCase();
+          if (mt === 'video/rtx') continue;
+          const want = capToCodec(T.kind, cap);
+          const found = r.codecs.find((rc) => compatibleCodec(rc, want) && !taken.has(rc.pt));
+          if (found) pushCodec(found, want);
+        }
+      } else {
+        const localCodecs = local.filter((c) => c.mimeType.toLowerCase() !== 'video/rtx').map((c) => capToCodec(T.kind, c));
+        for (const rc of r.codecs) {
+          if (rc.name.toLowerCase() === 'rtx' || taken.has(rc.pt)) continue;
+          const want = localCodecs.find((lc) => compatibleCodec(rc, lc));
+          if (want) pushCodec(rc, want);
         }
       }
       e.codecs = codecs;
@@ -2819,6 +2856,7 @@
           }
           RT.receiver.source.senderTrack = T.sender.track;
           RT.receiver.source.senderEnc = enc;
+          RT.receiver.source.senderCodec = (T.currentCodecs && T.currentCodecs[0]) || null;
           if (RT.receiver.track.muted) {
             ms().setTrackMuted(RT.receiver.track, false);
           }
@@ -2826,6 +2864,7 @@
           if (RT.receiver.source.senderTrack === T.sender.track) {
             RT.receiver.source.senderTrack = null;
             RT.receiver.source.senderEnc = null;
+            RT.receiver.source.senderCodec = null;
           }
           if (RT.receiver.track && !RT.receiver.track.muted && (RT.currentDirection === 'inactive' || !T.sender.track || enc.active === false)) {
             ms().setTrackMuted(RT.receiver.track, true);
@@ -3928,7 +3967,7 @@
               outObj.psnrSum = { y: 40.0 * fc, u: 42.0 * fc, v: 42.0 * fc };
             }
             const tsSet = tr.sender.track && tr.sender.track.getSettings ? tr.sender.track.getSettings() : {};
-            const [fw, fh] = scaledDims(tsSet.width || 640, tsSet.height || 480, encs[i]);
+            const [fw, fh] = scaledDims(tsSet.width || 640, tsSet.height || 480, encs[i], (tr.currentCodecs && tr.currentCodecs[0]) || null);
             outObj.frameWidth = fw;
             outObj.frameHeight = fh;
           }
