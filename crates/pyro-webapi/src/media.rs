@@ -1547,6 +1547,7 @@ fn media_ready(page: &Rc<PageDom>, node: NodeId, generation: u32, info: MediaInf
 fn loaded_data(page: &Rc<PageDom>, node: NodeId, generation: u32) {
     // A MediaStream has no buffering: it has enough data as soon as it has any.
     with(page, node, |st| st.ready = if st.stream.is_some() { HAVE_ENOUGH_DATA } else { HAVE_CURRENT_DATA });
+    crate::perf::timeline::request_rendering(page);
     set_delaying(page, node, false);
     want_frame(page, node);
     if fire(page, node, generation, "loadeddata") {
@@ -2022,6 +2023,19 @@ pub(crate) fn pip_info(n: &NodeData) -> (u8, bool, u32, u32) {
     let (width, height) = video_size(n);
     let ready = peek(n.page(), n.id, |st| st.ready);
     (ready, ready >= HAVE_METADATA && (width, height) != (0, 0), width, height)
+}
+
+/// First-frame video dimensions and resolved source URL for LCP (`perf/scan.rs`) once the video has
+/// reached `HAVE_CURRENT_DATA`.
+pub(crate) fn video_lcp_info(page: &PageDom, id: NodeId) -> Option<(u32, u32, String)> {
+    let t = now(page);
+    peek(page, id, |st| {
+        if st.ready < HAVE_CURRENT_DATA || st.current_src.is_empty() {
+            return None;
+        }
+        let (w, h) = st.mse.as_ref().map_or(st.video, |m| m.presentation.dimensions(st.position_at(t)));
+        (w > 0 && h > 0).then(|| (w, h, st.current_src.clone()))
+    })
 }
 
 /// The element's MediaError in this realm: one object per error.

@@ -381,7 +381,9 @@ pub fn set_window_hidden(page: &Rc<PageDom>, hidden: bool) {
     if page.is_disposed() || page.is_unloaded() || page.window_hidden() == hidden {
         return;
     }
+    crate::perf::timeline::ensure_initial_visibility(page);
     page.set_window_hidden_state(hidden);
+    crate::perf::timeline::report_visibility(page, hidden);
     // A document that was hidden before it was revealed starts no inbound view transition, even if it
     // is visible again by then (css-view-transitions-2; Chrome skips it when the page hides while waiting).
     if hidden {

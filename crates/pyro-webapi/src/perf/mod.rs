@@ -257,7 +257,7 @@ pub fn task_accounted(depth: u32, duration: f64) -> f64 {
 
 /// Entry types every window has (User Timing, Resource Timing, Navigation
 /// Timing, Paint Timing's baseline).
-const BASE_TYPES: [&str; 5] = ["mark", "measure", "navigation", "paint", "resource"];
+const BASE_TYPES: [&str; 6] = ["mark", "measure", "navigation", "paint", "resource", "visibility-state"];
 
 /// `(ENABLED, ENTRY_TYPES)` of every module.
 fn modules() -> [(bool, &'static [&'static str]); 9] {

@@ -3366,6 +3366,14 @@ fn timeline_entries<'s>(
             }
         }
     }
+    if entry_type.is_none_or(|t| t == "visibility-state") {
+        use pyro_webapi::perf::timeline::{visibility_records, wrap_visibility};
+        for (slot, record) in visibility_records(&p.target.page).iter().enumerate() {
+            if name.is_none_or(|n| n == record.name) {
+                entries.push((record.start, wrap_visibility(s, slot as u64, record)?));
+            }
+        }
+    }
     p.user.collect(s, name, entry_type, &mut entries);
     // Event Timing's `first-input` entry and the long animation frames are on the timeline (the
     // other types of `perf/` are for observers only).
