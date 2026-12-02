@@ -688,7 +688,13 @@ fn document_trustworthy(host: &crate::frames::FrameHost, key: crate::frames::Fra
         .filter(|o| o.is_tuple());
     match origin {
         Some(origin) => pyro_net::is_potentially_trustworthy_origin(&origin),
-        None => trustworthy_url(url),
+        None => {
+            // A `data:` document has an opaque origin and is NOT a secure context (Secure Contexts §3.1/§3.2).
+            if url.len() >= 5 && url[..5].eq_ignore_ascii_case("data:") {
+                return false;
+            }
+            trustworthy_url(url)
+        }
     }
 }
 

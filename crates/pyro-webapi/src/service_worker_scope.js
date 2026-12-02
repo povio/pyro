@@ -896,6 +896,7 @@
     respondWith(response) {
       if (!(this instanceof CanMakePaymentEvent)) throw new TypeErrorC('Illegal invocation');
       if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'respondWith' on 'CanMakePaymentEvent': 1 argument required.");
+      if (!this.isTrusted) throw new DOMExceptionC("Cannot respond with data when the event is not trusted.", "InvalidStateError");
       void response;
     }
   }
@@ -927,11 +928,11 @@
     get modifiers() { const d = paymentReqEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.modifiers; }
     get paymentOptions() { const d = paymentReqEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.paymentOptions; }
     get shippingOptions() { const d = paymentReqEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.shippingOptions; }
-    openWindow(url) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); void url; return PromiseC.resolve(null); }
+    openWindow(url) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); if (!this.isTrusted) return PromiseC.reject(new DOMExceptionC("Cannot open window when the event is not trusted.", "InvalidStateError")); void url; return PromiseC.resolve(null); }
     changePaymentMethod(methodName, methodDetails = null) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); void methodName; void methodDetails; return PromiseC.resolve(null); }
     changeShippingAddress(addr = undefined) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); void addr; return PromiseC.resolve(null); }
     changeShippingOption(opt) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); void opt; return PromiseC.resolve(null); }
-    respondWith(p) { if (!paymentReqEventData.has(this)) throw new TypeErrorC('Illegal invocation'); if (arguments.length < 1) throw new TypeErrorC('1 argument required.'); void p; }
+    respondWith(p) { if (!paymentReqEventData.has(this)) throw new TypeErrorC('Illegal invocation'); if (arguments.length < 1) throw new TypeErrorC('1 argument required.'); if (!this.isTrusted) throw new DOMExceptionC("Cannot respond with data when the event is not trusted.", "InvalidStateError"); void p; }
   }
   tag(PaymentRequestEvent, 'PaymentRequestEvent');
 
