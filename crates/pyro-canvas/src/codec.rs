@@ -51,7 +51,7 @@ pub fn decode_oriented(bytes: &[u8], oriented: bool) -> Option<Pixmap> {
         let (rgba, w, h, _charge) = decoder(bytes, &Default::default())?;
         return crate::pixmap_from_premultiplied(rgba, w, h);
     }
-    if pyro_raster::is_jxl(bytes) {
+    if pyro_raster::is_imageio_format(bytes) {
         let (stored_width, stored_height, _) = pyro_raster::jxl_geometry(bytes).ok()?;
         if !valid_size(stored_width, stored_height) {
             return None;
@@ -94,7 +94,7 @@ pub fn decode_bitmap(bytes: &[u8], oriented: bool, page: &pyro_raster::PageRaste
         let (rgba, width, height, charge) = SVG_DECODER.get()?(bytes, page)?;
         (crate::pixmap_from_premultiplied(rgba, width, height)?, charge)
     } else {
-        let (stored_width, stored_height) = if pyro_raster::is_jxl(bytes) {
+        let (stored_width, stored_height) = if pyro_raster::is_imageio_format(bytes) {
             let (w, h, _) = pyro_raster::jxl_geometry(bytes).ok()?;
             (w, h)
         } else {

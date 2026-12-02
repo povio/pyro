@@ -6,7 +6,7 @@ mod icc;
 mod jpeg_source;
 mod jxl;
 pub use jpeg_source::jpeg_source;
-pub use jxl::{is_jxl, jxl_dimensions, jxl_geometry};
+pub use jxl::{is_avif, is_imageio_format, is_jxl, jxl_dimensions, jxl_geometry};
 pub use icc::to_srgb as apply_icc_to_srgb;
 mod webp;
 
@@ -318,7 +318,7 @@ enum RasterFormat {
 }
 
 fn guess_raster_format(bytes: &[u8]) -> ImageResult<RasterFormat> {
-    if jxl::is_jxl(bytes) {
+    if jxl::is_imageio_format(bytes) {
         return Ok(RasterFormat::Jxl);
     }
     image::guess_format(bytes).map(RasterFormat::Image)
@@ -600,6 +600,13 @@ fn decode_reserved(
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
         if let Ok(Some(raster)) = contained(image::ImageFormat::Png, || apng::decode_apng(bytes, &mut charge_slot)) {
+            return Ok(raster);
+        }
+    }
+    if format == RasterFormat::Image(image::ImageFormat::Gif) {
+        #[cfg(any(test, feature = "test-budgets"))]
+        PIXEL_DECODES.update(|count| count + 1);
+        if let Ok(Some(raster)) = contained(image::ImageFormat::Gif, || gif::decode_animated_gif(bytes, &mut charge_slot)) {
             return Ok(raster);
         }
     }

@@ -10,7 +10,9 @@
 //! and semi-transparent pixels convert cleanly without intermediate 8-bit
 //! quantization loss.
 
-use image::{ImageError, ImageResult};
+#[cfg(not(target_os = "macos"))]
+use image::ImageError;
+use image::ImageResult;
 
 /// Bare JPEG XL codestream signature (`0xFF 0x0A`).
 const JXL_CODESTREAM_SIG: [u8; 2] = [0xff, 0x0a];
@@ -26,9 +28,24 @@ pub fn is_jxl(bytes: &[u8]) -> bool {
     bytes.starts_with(&JXL_CODESTREAM_SIG) || bytes.starts_with(&JXL_CONTAINER_SIG)
 }
 
-/// Returns the display `(width, height)` of a JPEG XL image (with EXIF/codestream orientation
-/// 5..=8 swapping width and height), or `None` if `bytes` is not a valid/supported JPEG XL image.
+/// Returns `true` when `bytes` begins with an ISO-BMFF `ftyp` box with an AVIF major brand.
+#[inline]
+pub fn is_avif(bytes: &[u8]) -> bool {
+    bytes.len() >= 12 && &bytes[4..8] == b"ftyp" && matches!(&bytes[8..12], b"avif" | b"avis")
+}
+
+/// Returns `true` when `bytes` is a format decoded via macOS ImageIO (JPEG XL or AVIF).
+#[inline]
+pub fn is_imageio_format(bytes: &[u8]) -> bool {
+    is_jxl(bytes) || is_avif(bytes)
+}
+
+/// Returns the display `(width, height)` of a JPEG XL or AVIF image (with EXIF/codestream
+/// orientation 5..=8 swapping width and height), or `None` if `bytes` is not valid/supported.
 pub fn jxl_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
+    if !is_imageio_format(bytes) {
+        return None;
+    }
     let (w, h, orientation) = jxl_geometry(bytes).ok()?;
     let dims = if matches!(orientation, 5..=8) { (h, w) } else { (w, h) };
     (dims.0 > 0 && dims.1 > 0).then_some(dims)
@@ -54,6 +71,22 @@ pub(crate) fn decode_jxl_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u3
 pub(crate) fn decode_jxl_rgba(bytes: &[u8], max_alloc: usize) -> ImageResult<(u32, u32, u8, Vec<u8>)> {
     let _ = (bytes, max_alloc);
     Err(unsupported())
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn decode_animated_gif_imageio(
+    bytes: &[u8],
+    max_frames: usize,
+) -> Option<(u32, u32, Vec<(Vec<u8>, u32)>)> {
+    macos::decode_animated_gif(bytes, max_frames)
+}
+
+#[cfg(not(target_os = "macos"))]
+pub(crate) fn decode_animated_gif_imageio(
+    _bytes: &[u8],
+    _max_frames: usize,
+) -> Option<(u32, u32, Vec<(Vec<u8>, u32)>)> {
+    None
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -85,6 +118,7 @@ mod macos {
     type CGContextRef = *const c_void;
 
     const K_CF_NUMBER_SINT32_TYPE: isize = 3;
+    const K_CF_NUMBER_FLOAT64_TYPE: isize = 6;
     const K_CF_STRING_ENCODING_UTF8: u32 = 0x0800_0100;
 
     // CoreGraphics bitmap flags (CGImageAlphaInfo + CGBitmapInfo).
@@ -137,8 +171,12 @@ mod macos {
         static kCGImagePropertyPixelHeight: CFStringRef;
         static kCGImagePropertyOrientation: CFStringRef;
         static kCGImagePropertyProfileName: CFStringRef;
+        static kCGImagePropertyGIFDictionary: CFStringRef;
+        static kCGImagePropertyGIFUnclampedDelayTime: CFStringRef;
+        static kCGImagePropertyGIFDelayTime: CFStringRef;
 
         fn CGImageSourceCreateWithData(data: CFDataRef, options: CFDictionaryRef) -> CGImageSourceRef;
+        fn CGImageSourceGetCount(isrc: CGImageSourceRef) -> usize;
         fn CGImageSourceCopyPropertiesAtIndex(
             isrc: CGImageSourceRef,
             index: usize,
@@ -232,8 +270,8 @@ mod macos {
     }
 
     fn create_source(bytes: &[u8]) -> ImageResult<CfGuard> {
-        if !super::is_jxl(bytes) {
-            return Err(decode_err("not a JPEG XL image"));
+        if !super::is_imageio_format(bytes) {
+            return Err(decode_err("not a JPEG XL or AVIF image"));
         }
         let len = isize::try_from(bytes.len()).map_err(|_| limit())?;
         // SAFETY: `bytes.as_ptr()` is valid for `len` bytes; `CFDataCreate` copies them.
@@ -418,5 +456,128 @@ mod macos {
         } else {
             (v * 255.0).round() as u8
         }
+    }
+
+    fn dict_f64(dict: CFDictionaryRef, key: CFStringRef) -> Option<f64> {
+        // SAFETY: `dict` is a valid CFDictionaryRef and `key` is a valid CFStringRef constant.
+        let val = unsafe { CFDictionaryGetValue(dict, key) };
+        if val.is_null() {
+            return None;
+        }
+        let mut out: f64 = 0.0;
+        // SAFETY: `val` is a CFNumberRef for numeric ImageIO properties; `out` is a valid f64 pointer.
+        let ok = unsafe { CFNumberGetValue(val, K_CF_NUMBER_FLOAT64_TYPE, (&mut out as *mut f64).cast()) };
+        ok.then_some(out)
+    }
+
+    /// Fallback animated GIF decoder via macOS ImageIO when the Rust `gif` crate rejects lenient
+    /// LZW streams (e.g. WPT `gif/reset-no-gce-1.html`).
+    pub(super) fn decode_animated_gif(
+        bytes: &[u8],
+        max_frames: usize,
+    ) -> Option<(u32, u32, Vec<(Vec<u8>, u32)>)> {
+        let len = isize::try_from(bytes.len()).ok()?;
+        // SAFETY: `bytes.as_ptr()` is valid for `len` bytes.
+        let data = CfGuard::new(unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), len) })?;
+        // SAFETY: `data.as_ptr()` is a valid CFDataRef.
+        let src = CfGuard::new(unsafe { CGImageSourceCreateWithData(data.as_ptr(), ptr::null()) })?;
+        // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
+        let count = unsafe { CGImageSourceGetCount(src.as_ptr()) }.min(max_frames);
+        if count < 2 {
+            return None;
+        }
+        // SAFETY: `kCGColorSpaceSRGB` is a valid CoreGraphics constant.
+        let color_space = CfGuard::new(unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) })?;
+        let bitmap_info =
+            K_CG_BITMAP_FLOAT_COMPONENTS | K_CG_BITMAP_BYTE_ORDER_32_HOST | K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST;
+        let (mut canvas_w, mut canvas_h) = (0u32, 0u32);
+        let mut out_frames = Vec::with_capacity(count);
+
+        for i in 0..count {
+            // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef and `i < count`.
+            let img = CfGuard::new(unsafe { CGImageSourceCreateImageAtIndex(src.as_ptr(), i, ptr::null()) })?;
+            // SAFETY: `img.as_ptr()` is a valid CGImageRef.
+            let (w_usize, h_usize) = unsafe { (CGImageGetWidth(img.as_ptr()), CGImageGetHeight(img.as_ptr())) };
+            let w = u32::try_from(w_usize).ok()?;
+            let h = u32::try_from(h_usize).ok()?;
+            if w == 0 || h == 0 {
+                return None;
+            }
+            if i == 0 {
+                canvas_w = w;
+                canvas_h = h;
+            } else if w != canvas_w || h != canvas_h {
+                return None;
+            }
+            let expected_rgba = rgba_bytes(w.into(), h.into()).ok()?;
+            let float_count = w_usize.checked_mul(h_usize)?.checked_mul(4)?;
+            let bytes_per_row = w_usize.checked_mul(16)?;
+            let mut float_buf = vec![0.0f32; float_count];
+            // SAFETY: `float_buf` has `w * h * 4` f32s and outlives `ctx`.
+            let ctx = CfGuard::new(unsafe {
+                CGBitmapContextCreate(
+                    float_buf.as_mut_ptr().cast(),
+                    w_usize,
+                    h_usize,
+                    32,
+                    bytes_per_row,
+                    color_space.as_ptr(),
+                    bitmap_info,
+                )
+            })?;
+            let rect = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize { width: f64::from(w), height: f64::from(h) },
+            };
+            // SAFETY: `ctx` and `img` are valid.
+            unsafe {
+                CGContextSetBlendMode(ctx.as_ptr(), K_CG_BLEND_MODE_COPY);
+                CGContextDrawImage(ctx.as_ptr(), rect, img.as_ptr());
+            }
+            drop(ctx);
+
+            let mut rgba = Vec::with_capacity(expected_rgba);
+            for px in float_buf.chunks_exact(4) {
+                let a = px[3];
+                if !a.is_finite() || a <= 0.0 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else if a >= 1.0 {
+                    rgba.push(f32_to_u8(px[0]));
+                    rgba.push(f32_to_u8(px[1]));
+                    rgba.push(f32_to_u8(px[2]));
+                    rgba.push(255);
+                } else {
+                    let inv_a = 1.0 / a;
+                    rgba.push(f32_to_u8(px[0] * inv_a));
+                    rgba.push(f32_to_u8(px[1] * inv_a));
+                    rgba.push(f32_to_u8(px[2] * inv_a));
+                    rgba.push(f32_to_u8(a));
+                }
+            }
+
+            let mut delay_ms = 0u32;
+            // SAFETY: `src.as_ptr()` is valid.
+            if let Some(props) = CfGuard::new(unsafe { CGImageSourceCopyPropertiesAtIndex(src.as_ptr(), i, ptr::null()) }) {
+                // SAFETY: ImageIO constants are valid.
+                let (k_gif, k_unclamped, k_delay) = unsafe {
+                    (
+                        kCGImagePropertyGIFDictionary,
+                        kCGImagePropertyGIFUnclampedDelayTime,
+                        kCGImagePropertyGIFDelayTime,
+                    )
+                };
+                // SAFETY: `props` is a valid CFDictionaryRef.
+                let gif_dict = unsafe { CFDictionaryGetValue(props.as_ptr(), k_gif) };
+                if !gif_dict.is_null() {
+                    if let Some(secs) = dict_f64(gif_dict, k_unclamped).or_else(|| dict_f64(gif_dict, k_delay)) {
+                        if secs.is_finite() && secs > 0.0 {
+                            delay_ms = (secs * 1000.0).round().min(f64::from(u32::MAX)) as u32;
+                        }
+                    }
+                }
+            }
+            out_frames.push((rgba, delay_ms));
+        }
+        Some((canvas_w, canvas_h, out_frames))
     }
 }
