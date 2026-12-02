@@ -759,6 +759,13 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
         fail(sink, "its type does not suit the request's mode");
         return false;
     }
+    if kind == ResponseKind::Opaque
+        && matches!(info.internal_status, 206 | 416)
+        && !request.headers.contains_key(pyro_net::http::header::RANGE)
+    {
+        fail(sink, "an opaque ranged response cannot answer a non-ranged request");
+        return false;
+    }
     let status = match (StatusCode::from_u16(info.status), kind) {
         // An opaque-redirect response keeps its redirect's own status: the
         // navigation it answers follows the redirect it names.

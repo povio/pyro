@@ -2894,13 +2894,18 @@ impl Browser {
             (self.coop_of_blank_navigation(initiator), initial_blank)
         });
         self.commit_document(page, &opts, loader_id.clone(), "null", history, None)?;
-        if opts.referrer.is_some() {
+        if opts.referrer.is_some() || opts.referrer_policy.is_some() {
             if let Some(dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
                 dom.set_document_referrer(
                     opts.referrer.as_deref(),
                     opts.referrer_policy.unwrap_or(pyro_net::ReferrerPolicy::StrictOriginWhenCrossOrigin),
-                    None,
+                    opts.referrer_policy,
                 );
+            }
+        }
+        if opts.referrer_policy.is_some() {
+            if let Some(p) = self.doc(page) {
+                p.nav.set_current_local_referrer_policy(opts.referrer_policy);
             }
         }
         if let Some((response, initial_blank)) = coop_blank {

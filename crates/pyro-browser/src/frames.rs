@@ -650,6 +650,12 @@ impl FrameHost {
             inherited.apply(&dom);
             dom.set_document_isolation(creator.document_isolation());
             *host.creator_csp.borrow_mut() = Some(inherited);
+            let creator_url = creator.client_referrer().map(|u| u.to_string());
+            dom.set_document_referrer(
+                creator_url.as_deref(),
+                pyro_net::ReferrerPolicy::UnsafeUrl,
+                Some(creator.referrer_policy()),
+            );
         }
         // HTML "check if COOP values require a browsing context group switch": the popup's initial
         // about:blank document has the opener TOP-LEVEL document's policy, and a popup keeps its
@@ -3859,7 +3865,11 @@ impl Browser {
                 dictionary_links: Vec::new(),
                 speculation_rules: Vec::new(),
                 no_vary_search: None,
-                referrer_policy: crate::loader::parent_referrer_policy(self, key),
+                referrer_policy: frame
+                    .page_dom
+                    .as_ref()
+                    .map(|dom| dom.referrer_policy())
+                    .or_else(|| crate::loader::parent_referrer_policy(self, key)),
                 origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
                 embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                 embedder_reporting: Default::default(),

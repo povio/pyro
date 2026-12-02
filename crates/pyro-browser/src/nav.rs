@@ -58,6 +58,8 @@ struct DocFacts {
     /// traversal back to a local-scheme document reloads its stored policies, not the iframe's
     /// current `csp` attribute).
     local_required_csp: Option<String>,
+    /// Inherited referrer policy stored with a local-scheme (`about:blank`) session history entry.
+    local_referrer_policy: Option<pyro_net::ReferrerPolicy>,
 }
 impl PartialEq for DocFacts {
     fn eq(&self, _: &Self) -> bool {
@@ -743,7 +745,8 @@ impl PageNav {
             let doc = st.doc_seq;
             for e in st.entries.iter_mut().filter(|e| e.doc == doc) {
                 let local_required_csp = e.facts.local_required_csp.take();
-                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp };
+                let local_referrer_policy = e.facts.local_referrer_policy;
+                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp, local_referrer_policy };
             }
         }
         // The entry this navigation leaves (HTML `navigation.activation.from`): a traversal's is
@@ -994,7 +997,8 @@ impl PageNav {
                 let doc = old_st.doc_seq;
                 for e in entries.iter_mut().filter(|e| e.doc == doc) {
                     let local_required_csp = e.facts.local_required_csp.take();
-                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp };
+                    let local_referrer_policy = e.facts.local_referrer_policy;
+                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp, local_referrer_policy };
                 }
             }
             let left = entries.get(index).cloned().filter(|_| !initial);
@@ -1110,6 +1114,14 @@ impl PageNav {
         let idx = st.index;
         if let Some(entry) = st.entries.get_mut(idx) {
             entry.facts.local_required_csp = policy;
+        }
+    }
+
+    pub(crate) fn set_current_local_referrer_policy(&self, policy: Option<pyro_net::ReferrerPolicy>) {
+        let mut st = self.state.borrow_mut();
+        let idx = st.index;
+        if let Some(entry) = st.entries.get_mut(idx) {
+            entry.facts.local_referrer_policy = policy;
         }
     }
 
@@ -2599,7 +2611,7 @@ fn apply_traversal(
             reason: NavigationReason::History,
             cdp_request_id: None,
             referrer: None,
-            referrer_policy: None,
+            referrer_policy: entry.facts.local_referrer_policy,
             // Script-initiated history traversals carry the caller's origin for Fetch Metadata
             // (`Sec-Fetch-Site`), while browser-initiated traversals have `None`.
             initiator_origin,
@@ -2843,10 +2855,7 @@ impl NavSource {
     /// document goes into them.
     fn of_incumbent(page: Option<Rc<pyro_webapi::PageDom>>, target: &str) -> NavSource {
         NavSource {
-            referrer: page.as_ref().and_then(|page| {
-                let dom = page.dom.borrow();
-                dom.document_data(page.document()).ok().map(|d| d.url.to_string())
-            }),
+            referrer: page.as_ref().and_then(|page| page.client_referrer().map(|u| u.to_string())),
             document: page.as_ref().map(|page| page.id()),
             csp: page.as_ref().and_then(|page| crate::initiator_csp(target, page)),
             initiator: Some(page.as_ref().map_or_else(|| "null".into(), |page| page.navigation_initiator_origin())),

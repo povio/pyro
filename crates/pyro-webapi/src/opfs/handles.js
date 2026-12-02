@@ -101,7 +101,8 @@
       return native.snapshot(self);
     }
     async createWritable(options = undefined) {
-      return streams.createWritable(handle(this, 'file'), options);
+      const entry = handle(this, 'file');
+      return streams.createWritable(entry, options, () => emitFsChange('modified', this));
     }
     async createSyncAccessHandle(options = undefined) {
       return streams.createSync(handle(this, 'file'), options);
@@ -158,7 +159,13 @@
       const key = string(name);
       const createEntry = !!dictionary(options)?.create;
       await undefined;
-      return wrap(native.find(dir, key, 'directory', createEntry));
+      let existed = false;
+      if (createEntry && observers.size > 0) {
+        try { native.find(dir, key, 'directory', false); existed = true; } catch {}
+      }
+      const wrapped = wrap(native.find(dir, key, 'directory', createEntry));
+      if (createEntry && !existed) emitFsChange('appeared', wrapped);
+      return wrapped;
     }
     async getFileHandle(name, options = undefined) {
       const dir = handle(this, 'directory');
@@ -166,7 +173,13 @@
       const key = string(name);
       const createEntry = !!dictionary(options)?.create;
       await undefined;
-      return wrap(native.find(dir, key, 'file', createEntry));
+      let existed = false;
+      if (createEntry && observers.size > 0) {
+        try { native.find(dir, key, 'file', false); existed = true; } catch {}
+      }
+      const wrapped = wrap(native.find(dir, key, 'file', createEntry));
+      if (createEntry && !existed) emitFsChange('appeared', wrapped);
+      return wrapped;
     }
     async resolve(possibleDescendant) {
       const dir = handle(this, 'directory');
@@ -191,7 +204,80 @@
     value: FileSystemDirectoryHandle.prototype.entries, configurable: true, writable: true,
   });
 
-  for (const C of [FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle]) {
+  const observers = new Set();
+  function emitFsChange(type, changedHandle) {
+    if (observers.size === 0) return;
+    const changedEntry = entryOf(changedHandle);
+    if (!changedEntry) return;
+    for (const obs of observers) {
+      const records = [];
+      for (const target of obs._targets) {
+        const rootEntry = entryOf(target.root);
+        if (!rootEntry) continue;
+        if (native.same(rootEntry, changedEntry)) {
+          records.push({
+            root: target.root,
+            changedHandle,
+            relativePathComponents: [],
+            type,
+            relativePathMovedFrom: null,
+          });
+        } else if (native.kind(rootEntry) === 'directory') {
+          let rel = null;
+          try { rel = native.resolve(rootEntry, changedEntry); } catch {}
+          if (rel !== null && (target.recursive || rel.length <= 1)) {
+            records.push({
+              root: target.root,
+              changedHandle,
+              relativePathComponents: rel,
+              type,
+              relativePathMovedFrom: null,
+            });
+          }
+        }
+      }
+      if (records.length > 0) {
+        const delivered = obs;
+        const schedule = typeof setTimeout === 'function' ? fn => setTimeout(fn, 20) : native.nextTask;
+        schedule(() => {
+          if (observers.has(delivered)) {
+            delivered._callback(records, delivered);
+          }
+        });
+      }
+    }
+  }
+
+  class FileSystemObserver {
+    constructor(callback) {
+      if (typeof callback !== 'function') {
+        throw new TypeErrorC("Failed to construct 'FileSystemObserver': parameter 1 is not of type 'Function'.");
+      }
+      this._callback = callback;
+      this._targets = [];
+    }
+    async observe(root, options = undefined) {
+      handle(root);
+      const recursive = !!dictionary(options)?.recursive;
+      await undefined;
+      this._targets.push({root, recursive});
+      observers.add(this);
+    }
+    unobserve(root) {
+      const targetEntry = handle(root);
+      this._targets = this._targets.filter(t => {
+        const e = entryOf(t.root);
+        return !e || !native.same(e, targetEntry);
+      });
+      if (this._targets.length === 0) observers.delete(this);
+    }
+    disconnect() {
+      this._targets = [];
+      observers.delete(this);
+    }
+  }
+
+  for (const C of [FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle, FileSystemObserver]) {
     for (const name of getOwnPropertyNames(C.prototype)) {
       if (name === 'constructor') continue;
       const desc = getOwnPropertyDescriptor(C.prototype, name);
@@ -209,5 +295,6 @@
     getDirectory, wrapEntry: wrap, FileSystemHandle, FileSystemDirectoryHandle, FileSystemFileHandle,
     FileSystemWritableFileStream: streams.FileSystemWritableFileStream,
     FileSystemSyncAccessHandle: streams.FileSystemSyncAccessHandle,
+    FileSystemObserver,
   };
 })

@@ -230,6 +230,7 @@ pub(crate) fn define_file_system_globals<W: JsClass>(def: &mut ClassDef<W>) wher
     file_system_global!(def, "FileSystemDirectoryHandle");
     file_system_global!(def, "FileSystemFileHandle");
     file_system_global!(def, "FileSystemWritableFileStream");
+    file_system_global!(def, "FileSystemObserver");
 }
 
 /// Worker interfaces belong on the global object itself. Registering one as
@@ -252,6 +253,11 @@ pub(crate) fn install_worker_file_system_globals(s: &Scope<'_>) -> JsResult<()> 
     install!(FileSystemDirectoryHandle);
     install!(FileSystemFileHandle);
     install!(FileSystemWritableFileStream);
+    if s.global_data::<crate::worker_scope::DedicatedWorkerGlobalScope>().is_some()
+        || s.global_data::<crate::worker_scope::SharedWorkerGlobalScope>().is_some()
+    {
+        install!(FileSystemObserver);
+    }
     // StorageManager is an own property of a worker global (not an accessor of its prototype).
     struct StorageManagerInterface;
     impl pyro_js::LazyGlobalInterface for StorageManagerInterface {
@@ -270,7 +276,7 @@ pub(crate) fn install_worker_file_system_globals(s: &Scope<'_>) -> JsResult<()> 
 
 pub(crate) fn hide_file_system_globals(s: &Scope<'_>) -> JsResult<()> {
     for name in ["FileSystemHandle", "FileSystemDirectoryHandle", "FileSystemFileHandle",
-                 "FileSystemWritableFileStream", "FileSystemSyncAccessHandle"] {
+                 "FileSystemWritableFileStream", "FileSystemSyncAccessHandle", "FileSystemObserver"] {
         s.global().delete(name)?;
     }
     Ok(())
