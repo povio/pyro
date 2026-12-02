@@ -39,6 +39,14 @@ impl Dom {
             if f.shadow.is_none() || self.first_by_id(root, id) != el {
                 return root;
             }
+            let host_root = self.root_idx(f.host);
+            let host_in_tree_scope = matches!(
+                &self.n(host_root).kind,
+                NodeKind::Document(_) | NodeKind::Fragment(crate::node::FragmentData { shadow: Some(_), .. })
+            );
+            if !host_in_tree_scope {
+                return root;
+            }
             el = f.host;
         }
     }

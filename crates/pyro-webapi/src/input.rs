@@ -373,6 +373,17 @@ pub fn focus_element_with_transition(page: &Rc<PageDom>, el: NodeId, token: &Foc
     if text_ctrl {
         page.last_selected_control.set(Some(el));
     }
+    // If `:focus` styles (e.g. `#host:focus { display: none; }` with `delegatesFocus`) made the
+    // newly focused element unrendered, schedule a rendering update so focus fixup blurs it.
+    let hidden_after_focus = {
+        let dom = page.dom.borrow();
+        !page.layout().is_visible(&dom, el)
+    };
+    if hidden_after_focus {
+        if let Some(hooks) = page.hooks() {
+            hooks.request_animation_frame();
+        }
+    }
     page.remember_focus_value(el);
     multifield_on_focus(page, el);
     let scrolled = if token.prevents_scroll() {

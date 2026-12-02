@@ -2210,26 +2210,134 @@ pub fn move_caret(page: &Rc<PageDom>, host: NodeId, key: &str, extend: bool) {
     }
 }
 
+fn step_in_text(dom: &Dom, node: NodeId, offset: u32, forward: bool) -> Option<Point> {
+    let data: Vec<u16> = dom.char_data(node).unwrap_or("").encode_utf16().collect();
+    let n = data.len() as u32;
+    if forward && offset < n {
+        let mut o = offset + 1;
+        if o < n && (0xDC00..0xE000).contains(&data[o as usize]) {
+            o += 1;
+        }
+        return Some((node, o));
+    }
+    if !forward && offset > 0 {
+        let mut o = offset - 1;
+        if o > 0 && (0xDC00..0xE000).contains(&data[o as usize]) {
+            o -= 1;
+        }
+        return Some((node, o));
+    }
+    None
+}
+
+fn step_editable(dom: &Dom, host: NodeId, orig: Point, forward: bool) -> Point {
+    let mut p = orig;
+    if !is_text(dom, p.0) && !is_container(dom, p.0) && p.0 != host {
+        if let Some(parent) = dom.parent(p.0).ok().flatten() {
+            if let Ok(idx) = dom.index_in_parent(p.0) {
+                p = (parent, idx);
+            }
+        }
+    }
+    p = editable_edge(dom, p, forward);
+    if is_text(dom, p.0) && editing_host(dom, p.0) == Some(host) {
+        if let Some(next) = step_in_text(dom, p.0, p.1, forward) {
+            return next;
+        }
+    }
+    // Convert start/end of a text node into a boundary in its parent.
+    let (mut parent, mut off) = if is_text(dom, p.0) {
+        let Some(par) = dom.parent(p.0).ok().flatten() else { return orig };
+        let Ok(idx) = dom.index_in_parent(p.0) else { return orig };
+        (par, if forward { idx + 1 } else { idx })
+    } else {
+        p
+    };
+
+    let mut crossed_block = false;
+    loop {
+        while if forward { off >= dom.child_count(parent).unwrap_or(0) } else { off == 0 } {
+            if parent == host {
+                return orig;
+            }
+            if is_block(dom, parent) {
+                crossed_block = true;
+            }
+            let Some(gp) = dom.parent(parent).ok().flatten() else { return orig };
+            let Ok(idx) = dom.index_in_parent(parent) else { return orig };
+            parent = gp;
+            off = if forward { idx + 1 } else { idx };
+        }
+        let child_idx = if forward { off } else { off - 1 };
+        let Some(child) = dom.child_at(parent, child_idx).ok().flatten() else { return orig };
+        match dom.node_type(child) {
+            Ok(NodeType::Text | NodeType::CDataSection) => {
+                let data = dom.char_data(child).unwrap_or("");
+                if data.is_empty() || (crossed_block && data.chars().all(char::is_whitespace)) {
+                    off = if forward { off + 1 } else { off - 1 };
+                    continue;
+                }
+                if crossed_block {
+                    return (child, if forward { 0 } else { len(dom, child) });
+                }
+                let start_off = if forward { 0 } else { len(dom, child) };
+                return step_in_text(dom, child, start_off, forward).unwrap_or((child, start_off));
+            }
+            Ok(NodeType::Element) => {
+                if editing_host(dom, child) != Some(host) {
+                    if crossed_block {
+                        return (parent, off);
+                    }
+                    let after_off = if forward { off + 1 } else { off - 1 };
+                    let adj = if forward {
+                        dom.child_at(parent, after_off).ok().flatten()
+                    } else if after_off > 0 {
+                        dom.child_at(parent, after_off - 1).ok().flatten()
+                    } else {
+                        None
+                    };
+                    if let Some(t) = adj.filter(|&n| is_text(dom, n) && editing_host(dom, n) == Some(host)) {
+                        return (t, if forward { 0 } else { len(dom, t) });
+                    }
+                    return (parent, after_off);
+                }
+                if local(dom, child) == "br" {
+                    if crossed_block {
+                        return (parent, off);
+                    }
+                    crossed_block = true;
+                    off = if forward { off + 1 } else { off - 1 };
+                    continue;
+                }
+                if !is_container(dom, child) {
+                    if crossed_block {
+                        return (parent, off);
+                    }
+                    return (parent, if forward { off + 1 } else { off - 1 });
+                }
+                if is_block(dom, child) {
+                    crossed_block = true;
+                }
+                parent = child;
+                off = if forward { 0 } else { dom.child_count(child).unwrap_or(0) };
+            }
+            _ => {
+                off = if forward { off + 1 } else { off - 1 };
+            }
+        }
+    }
+}
+
 pub(crate) fn step(dom: &Dom, host: NodeId, p: Point, forward: bool) -> Point {
+    if editing_host(dom, host) == Some(host) {
+        return step_editable(dom, host, p, forward);
+    }
     let p = insertion_point(dom, if forward { deep_forward(dom, p) } else { deep_backward(dom, p) });
     if !is_text(dom, p.0) {
         return p;
     }
-    let data: Vec<u16> = dom.char_data(p.0).unwrap_or("").encode_utf16().collect();
-    let n = data.len() as u32;
-    if forward && p.1 < n {
-        let mut o = p.1 + 1;
-        if o < n && (0xDC00..0xE000).contains(&data[o as usize]) {
-            o += 1;
-        }
-        return (p.0, o);
-    }
-    if !forward && p.1 > 0 {
-        let mut o = p.1 - 1;
-        if o > 0 && (0xDC00..0xE000).contains(&data[o as usize]) {
-            o -= 1;
-        }
-        return (p.0, o);
+    if let Some(next) = step_in_text(dom, p.0, p.1, forward) {
+        return next;
     }
     // Into the adjacent text node (crossing a block edge or a <br> counts as
     // a step).

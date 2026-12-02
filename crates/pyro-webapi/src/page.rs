@@ -2611,6 +2611,11 @@ impl PageDom {
                             crate::csp::resolve_base_uri(&page);
                         }
                     }
+                    IframeChange::Meta if connected => {
+                        if self.dom.borrow_mut().process_meta_post_insertion(event.node) {
+                            self.layout.borrow_mut().style_mut().invalidate_preferred_sheets();
+                        }
+                    }
                     IframeChange::Policy if connected => {
                         if let Some(page) = self.this.upgrade() {
                             crate::trusted_types::policy_added(&page);

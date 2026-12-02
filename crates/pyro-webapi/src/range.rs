@@ -781,6 +781,13 @@ impl JsClass for Range {
             surround_contents(r, &mut r.page.dom.borrow_mut(), node)?;
             Ok(s.undefined())
         });
+        def.method("expand", 0, |s, r, a| {
+            let unit = if a.get(0).is_undefined() { String::new() } else { dom_string(a.get(0))? };
+            if let Some((start, end)) = crate::edit_commands::expand_range(&r.page, r.live.start(), r.live.end(), &unit) {
+                r.page.dom.borrow_mut().set_live_range(&r.live, start, end).js()?;
+            }
+            Ok(s.undefined())
+        });
     }
 }
 
