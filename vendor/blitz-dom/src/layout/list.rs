@@ -385,7 +385,10 @@ fn image_marker(element: &crate::node::ElementData, resolution: f32) -> Option<M
         return None;
     }
     let (width, height) = match &image.image {
-        ImageData::Raster(raster) => (raster.width as f32 / resolution, raster.height as f32 / resolution),
+        ImageData::Raster(raster) => {
+            let (dx, dy) = raster.shown_density(false);
+            (raster.width as f32 / (resolution * dx), raster.height as f32 / (resolution * dy))
+        }
         #[cfg(feature = "svg")]
         // pyro: no natural size at all → NaN (the caller's default size).
         ImageData::Svg(svg) => match (svg.intrinsic_width(), svg.intrinsic_height()) {

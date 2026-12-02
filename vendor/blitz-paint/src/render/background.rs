@@ -798,7 +798,8 @@ impl ElementCx<'_, '_> {
                         ImageData::Raster(raster) => {
                             let unoriented = blitz_dom::util::image_unoriented(&self.style) && raster.orientation != 1;
                             let (w, h) = raster.shown_size(unoriented);
-                            Some((w as f32 / layer.resolution, h as f32 / layer.resolution))
+                            let (dx, dy) = raster.shown_density(unoriented);
+                            Some((w as f32 / (layer.resolution * dx), h as f32 / (layer.resolution * dy)))
                         }
                         #[cfg(feature = "svg")]
                         ImageData::Svg(svg) => svg.intrinsic_width().zip(svg.intrinsic_height()),
@@ -1435,8 +1436,9 @@ impl ElementCx<'_, '_> {
         // passed separately (usvg's resolved `Tree::size` is only used as the
         // source coordinate space of the rendered tree).
         let zoom = self.style.effective_zoom.value();
-        let intrinsic_width = svg.intrinsic_width().filter(|w| w.is_finite() && *w > 0.0).map(|w| w * zoom);
-        let intrinsic_height = svg.intrinsic_height().filter(|h| h.is_finite() && *h > 0.0).map(|h| h * zoom);
+        let dpr = if svg.density > 0.0 { svg.density } else { 1.0 };
+        let intrinsic_width = svg.intrinsic_width().filter(|w| w.is_finite() && *w > 0.0).map(|w| w * zoom / dpr);
+        let intrinsic_height = svg.intrinsic_height().filter(|h| h.is_finite() && *h > 0.0).map(|h| h * zoom / dpr);
         let aspect_ratio = match (intrinsic_width, intrinsic_height) {
             (Some(w), Some(h)) => Some(w / h),
             _ => svg.viewbox_aspect_ratio(),
@@ -1572,10 +1574,11 @@ impl ElementCx<'_, '_> {
         };
         let unoriented = blitz_dom::util::image_unoriented(&self.style) && image_data.orientation != 1;
         let (image_width, image_height) = image_data.shown_size(unoriented);
+        let (dx, dy) = image_data.shown_density(unoriented);
         let zoom = self.style.effective_zoom.value();
         let size_mode = BackgroundSizeComputeMode::Size(
-            image_width as f32 * zoom / layer.resolution,
-            image_height as f32 * zoom / layer.resolution,
+            image_width as f32 * zoom / (layer.resolution * dx),
+            image_height as f32 * zoom / (layer.resolution * dy),
         );
         self.draw_raster_image_data(scene, layer, area, image_data, size_mode);
     }

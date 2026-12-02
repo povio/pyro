@@ -283,12 +283,26 @@ pub struct LayoutBody {
     pub status: u16,
     /// pyro: the `Referrer-Policy` it was served with (a style sheet's requests follow it).
     pub referrer_policy: Option<String>,
+    /// pyro: the `Content-DPR` header value as `f32::to_bits()`, if present.
+    pub content_dpr_bits: Option<u32>,
 }
 
 impl LayoutBody {
     /// A body of a response that is not the network's (a `data:` URL, a local file) at `url`.
     pub fn local(url: &str, bytes: Vec<u8>) -> Self {
-        LayoutBody { image_lease: None, bytes: std::sync::Arc::new(bytes), final_url: url.to_owned(), opaque: false, status: 200, referrer_policy: None }
+        LayoutBody {
+            image_lease: None,
+            bytes: std::sync::Arc::new(bytes),
+            final_url: url.to_owned(),
+            opaque: false,
+            status: 200,
+            referrer_policy: None,
+            content_dpr_bits: None,
+        }
+    }
+
+    pub fn content_dpr(&self) -> Option<f32> {
+        self.content_dpr_bits.map(f32::from_bits)
     }
 }
 

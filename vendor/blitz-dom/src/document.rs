@@ -3281,9 +3281,9 @@ impl BaseDocument {
                 self.stylist
                     .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
             }
-            Resource::Image(_kind, width, height, image_data, orientation, animation) => {
+            Resource::Image(_kind, width, height, image_data, orientation, animation, density) => {
                 // Create the ImageData and cache it
-                let raster = RasterImageData { width, height, data: image_data, orientation, tainting: false, animation };
+                let raster = RasterImageData { width, height, data: image_data, orientation, tainting: false, animation, density };
                 let image = ImageData::Raster(raster);
 
                 let Some(url) = res.resolved_url.as_ref() else {

@@ -8927,14 +8927,16 @@ impl ElementCx<'_, '_> {
             // decoded pixels' space).
             let unoriented = blitz_dom::util::image_unoriented(&self.style) && image.orientation != 1;
             let (shown_width, shown_height) = image.shown_size(unoriented);
+            let (dx, dy) = image.shown_density(unoriented);
             let (shown_width, shown_height) = (shown_width as f32, shown_height as f32);
+            let (natural_width, natural_height) = (shown_width / dx, shown_height / dy);
             let unturn = unoriented.then(|| Affine::new(image.unturn()));
-            let view = blitz_dom::util::object_view_box(&self.style, shown_width, shown_height);
+            let view = blitz_dom::util::object_view_box(&self.style, natural_width, natural_height);
             let object_size = match view {
                 Some((_, _, width, height)) => taffy::Size { width, height },
                 None => taffy::Size {
-                    width: shown_width,
-                    height: shown_height,
+                    width: natural_width,
+                    height: natural_height,
                 },
             };
             let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
@@ -8949,15 +8951,17 @@ impl ElementCx<'_, '_> {
             let x = x + x_offset.px() as f64;
             let y = y + y_offset.px() as f64;
 
-            let x_scale = paint_size.width as f64 / object_size.width as f64;
-            let y_scale = paint_size.height as f64 / object_size.height as f64;
+            let css_x_scale = paint_size.width as f64 / object_size.width as f64;
+            let css_y_scale = paint_size.height as f64 / object_size.height as f64;
+            let x_scale = css_x_scale / dx as f64;
+            let y_scale = css_y_scale / dy as f64;
             // The whole image's place (its part outside the view box too).
             let (view_x, view_y) = view.map_or((0.0, 0.0), |(left, top, _, _)| (left as f64, top as f64));
-            let (x, y) = (x - view_x * x_scale, y - view_y * y_scale);
+            let (x, y) = (x - view_x * css_x_scale, y - view_y * css_y_scale);
             let (x_offset, y_offset, paint_size) = match view {
                 Some(_) => (
-                    CSSPixelLength::new(x_offset.px() - (view_x * x_scale) as f32),
-                    CSSPixelLength::new(y_offset.px() - (view_y * y_scale) as f32),
+                    CSSPixelLength::new(x_offset.px() - (view_x * css_x_scale) as f32),
+                    CSSPixelLength::new(y_offset.px() - (view_y * css_y_scale) as f32),
                     taffy::Size {
                         width: (shown_width as f64 * x_scale) as f32,
                         height: (shown_height as f64 * y_scale) as f32,

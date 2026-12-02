@@ -90,6 +90,20 @@ pub trait NetHandler: Send + Sync + 'static {
         let _ = referrer_policy;
         self.bytes_from(resolved_url, final_url, opaque, bytes)
     }
+
+    /// pyro: [`Self::bytes_meta`] with the response's `Content-DPR` header value, if present.
+    fn bytes_meta_dpr(
+        self: Box<Self>,
+        resolved_url: String,
+        final_url: String,
+        opaque: bool,
+        referrer_policy: Option<String>,
+        content_dpr: Option<f32>,
+        bytes: Bytes,
+    ) {
+        let _ = content_dpr;
+        self.bytes_meta(resolved_url, final_url, opaque, referrer_policy, bytes)
+    }
 }
 
 /// A callback which gets called every time a network request completes

@@ -1021,10 +1021,13 @@ impl Browser {
         // As Chromium, a response whose body is an image is shown and fires `load` whatever its
         // status (a 404 page that is an image); otherwise only a 2xx `image/*` one loads.
         let error = result.as_ref().err().cloned();
+        let mut exif_density = (1.0f64, 1.0f64);
         let outcome = result.ok().filter(|r| !r.body.is_empty()).and_then(|r| {
             let ok_status = (200..300).contains(&r.status);
             let body = &r.body[..r.body.len().min(MAX_IMAGE_BYTES)];
             if let Some((w, h)) = pyro_dom::image::dimensions(body) {
+                let (dx, dy) = pyro_raster::jpeg_exif_density(body);
+                exif_density = (f64::from(dx), f64::from(dy));
                 decodable = true;
                 raster = Some(r);
                 return Some(Some((w as f64, h as f64)));
@@ -1047,9 +1050,15 @@ impl Browser {
             r.mime.starts_with("image/").then_some(None)
         });
         let decodable = decodable && outcome.is_some();
-        // The density-corrected natural size (HTML): a `2x` candidate of 200 px is 100 px wide.
+        // The density-corrected natural size (HTML): a `2x` candidate of 200 px is 100 px wide,
+        // multiplied by EXIF resolution density when present.
+        let (dx, dy) = if density > 0.0 && density != 1.0 {
+            (density * exif_density.0, density * exif_density.1)
+        } else {
+            exif_density
+        };
         let natural =
-            outcome.flatten().map(|(w, h)| if density > 0.0 && density != 1.0 { (w / density, h / density) } else { (w, h) });
+            outcome.flatten().map(|(w, h)| if dx != 1.0 || dy != 1.0 { (w / dx, h / dy) } else { (w, h) });
         // An SVG with one natural dimension is laid out at its completed, density-corrected
         // size; one with none keeps sizing from its ratio in layout.
         let natural = natural.or(reported.filter(|(_, intrinsic)| *intrinsic).map(|(size, _)| size));
@@ -1086,6 +1095,7 @@ impl Browser {
                         bytes: resource.body.clone(), final_url: resource.url.clone(), status: resource.status,
                         opaque: crate::loader::is_opaque(resource, cors, &state.main_frame.origin),
                         referrer_policy: resource.referrer_policy.map(|policy| policy.as_str().to_owned()),
+                        content_dpr_bits: resource.content_dpr.map(|d| (d as f32).to_bits()),
                     });
                     used |= bodies.refresh_image(&slot, body);
                 }
@@ -1840,6 +1850,7 @@ impl Browser {
                     opaque: r.opaque,
                     status: r.status,
                     referrer_policy: r.referrer_policy.map(|p| p.as_str().to_owned()),
+                    content_dpr_bits: r.content_dpr.map(|d| (d as f32).to_bits()),
                 });
             }
         }

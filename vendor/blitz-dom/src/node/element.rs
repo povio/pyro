@@ -1224,6 +1224,8 @@ pub struct RasterImageData {
     pub tainting: bool,
     /// pyro: animated raster frames (e.g. APNG), if the image has more than one frame.
     pub animation: Option<Arc<pyro_raster::AnimatedRaster>>,
+    /// pyro: pixel density `(dx, dy)` from EXIF resolution and/or `Content-DPR` (default `(1.0, 1.0)`).
+    pub density: (f32, f32),
 }
 impl RasterImageData {
     pub fn new(width: u32, height: u32, data: Arc<Vec<u8>>) -> Self {
@@ -1234,6 +1236,7 @@ impl RasterImageData {
             orientation: 1,
             tainting: false,
             animation: None,
+            density: (1.0, 1.0),
         }
     }
 
@@ -1270,6 +1273,17 @@ impl RasterImageData {
             (self.height, self.width)
         } else {
             (self.width, self.height)
+        }
+    }
+
+    /// pyro: the image's pixel density `(dx, dy)` as shown (`unoriented` swaps axes when orientation did).
+    pub fn shown_density(&self, unoriented: bool) -> (f32, f32) {
+        let (dx, dy) = self.density;
+        let (dx, dy) = (if dx > 0.0 { dx } else { 1.0 }, if dy > 0.0 { dy } else { 1.0 });
+        if unoriented && (5..=8).contains(&self.orientation) {
+            (dy, dx)
+        } else {
+            (dx, dy)
         }
     }
 }
