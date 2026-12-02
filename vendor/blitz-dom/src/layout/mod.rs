@@ -3745,13 +3745,22 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     /// pyro: an element in the top layer (a modal dialog, a showing popover) has the initial
     /// containing block as its static-position rectangle.
     fn containing_block_passes_over(&self, container: NodeId, candidate: NodeId) -> bool {
+        // pyro: a top-layer element's containing block is always the initial containing block
+        // (viewport), never a positioned ancestor (WPT `popover-open-overflow-display.tentative.html`).
+        let container = dom_node_id(container);
+        let candidate_id = dom_node_id(candidate);
+        if self.doc.is_in_top_layer(candidate_id) {
+            return true;
+        }
         // pyro: a positioned box between a column spanner and its multi-column container is no
         // containing block of the spanner's out-of-flow descendants (`layout::multicol`).
-        let container = dom_node_id(container);
-        let mut at = self.nodes[dom_node_id(candidate)].parent;
+        let mut at = self.nodes[candidate_id].parent;
         while let Some(node) = at {
             if node == container {
                 return false;
+            }
+            if self.doc.is_in_top_layer(node) {
+                return true;
             }
             if self.nodes[node].primary_styles().is_some_and(|s| s.get_column().column_span == style::values::computed::ColumnSpan::All) {
                 // The multi-column container it spans, and whether `container` is between them.
