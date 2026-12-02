@@ -2458,6 +2458,7 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
     vertical: Option<VerticalLine>,
     brush_override: Option<Color>,
     cut: Option<TextCut>,
+    first_line: Option<(NodeId, NodeId)>,
 ) {
     // Glyphs snap to quarter pixels as the text's do (`stroke_text`).
     let snap = !recording && vertical.is_none();
@@ -2543,6 +2544,7 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
     // it (nested ruby; emphasis marks outside ruby annotations).
     let mut drawn: Vec<Drawn> = Vec::new();
     // A ruby annotation goes over the part of its base on the line its base starts on.
+    let mut fl_cache = Vec::new();
     for (annotation, ruby_base) in annotations.iter().zip(ruby_bases) {
         let (TextAnnotationKind::Ruby { base }, Some(ruby_base)) = (&annotation.kind, ruby_base) else {
             continue;
@@ -2551,7 +2553,12 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
             continue;
         }
         let content = outside(&drawn, annotation.under, ruby_base.extent, ruby_base.content);
-        let edge = draw_annotation(scene, annotation, ruby_base.extent, content, brush_override, doc, transform, scale, snap, fit);
+        let fl_color = brush_override.or_else(|| {
+            let (root_id, fl_id) = first_line?;
+            let style = doc.first_line_style(root_id, fl_id, annotation.node_id, &mut fl_cache)?;
+            Some(decoration_entry_of(annotation.node_id, &style).fill_color)
+        });
+        let edge = draw_annotation(scene, annotation, ruby_base.extent, content, fl_color, doc, transform, scale, snap, fit);
         drawn.push(Drawn { under: annotation.under, extent: ruby_base.extent, edge });
     }
     let ruby_drawn = drawn.len();
@@ -2625,47 +2632,45 @@ fn draw_annotation<S: PaintScene>(
     let baseline = f64::from(metrics.baseline) * fit;
     let (content_min, content_max) =
         (f64::from(metrics.content_block_min_coord) * fit, f64::from(metrics.content_block_max_coord) * fit);
-    let (rt_top_inset, rt_bottom_inset) = if matches!(annotation.kind, TextAnnotationKind::Ruby { .. }) {
+    let (rt_top_inset, rt_bottom_inset, rt_inline_start, rt_inline_end) = if matches!(annotation.kind, TextAnnotationKind::Ruby { .. }) {
         doc.get_node(annotation.node_id)
             .and_then(|node| node.primary_styles())
-            .map_or((0.0, 0.0), |style| {
+            .map_or((0.0, 0.0, 0.0, 0.0), |style| {
                 let m = style.get_margin();
                 let p = style.get_padding();
                 let b = style.get_border();
-                let mt = match &m.margin_top {
+                let margin = |v: &style::values::generics::length::GenericMargin<style::values::computed::LengthPercentage>| match v {
                     style::values::generics::length::GenericMargin::LengthPercentage(lp) => {
                         lp.to_length().map_or(0.0, |l| f64::from(l.px()))
                     }
                     _ => 0.0,
                 };
-                let mb = match &m.margin_bottom {
-                    style::values::generics::length::GenericMargin::LengthPercentage(lp) => {
-                        lp.to_length().map_or(0.0, |l| f64::from(l.px()))
+                let border = |s: style::values::specified::BorderStyle, w: f32| {
+                    if matches!(s, style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden) {
+                        0.0
+                    } else {
+                        f64::from(w)
                     }
-                    _ => 0.0,
                 };
-                let pt = p.padding_top.0.to_length().map_or(0.0, |l| f64::from(l.px()));
-                let pb = p.padding_bottom.0.to_length().map_or(0.0, |l| f64::from(l.px()));
-                let bt = if matches!(
-                    b.border_top_style,
-                    style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden
-                ) {
-                    0.0
+                let top = margin(&m.margin_top) + p.padding_top.0.to_length().map_or(0.0, |l| f64::from(l.px())) + border(b.border_top_style, b.border_top_width.0.to_f32_px());
+                let bottom = margin(&m.margin_bottom) + p.padding_bottom.0.to_length().map_or(0.0, |l| f64::from(l.px())) + border(b.border_bottom_style, b.border_bottom_width.0.to_f32_px());
+                let left = margin(&m.margin_left) + p.padding_left.0.to_length().map_or(0.0, |l| f64::from(l.px())) + border(b.border_left_style, b.border_left_width.0.to_f32_px());
+                let right = margin(&m.margin_right) + p.padding_right.0.to_length().map_or(0.0, |l| f64::from(l.px())) + border(b.border_right_style, b.border_right_width.0.to_f32_px());
+                let wm = style.writing_mode;
+                let (over, under, is, ie) = if !wm.is_vertical() {
+                    if wm.is_bidi_ltr() { (top, bottom, left, right) } else { (top, bottom, right, left) }
+                } else if wm.is_sideways() && wm.is_vertical_lr() {
+                    if wm.is_bidi_ltr() { (left, right, bottom, top) } else { (left, right, top, bottom) }
+                } else if wm.is_bidi_ltr() {
+                    (right, left, top, bottom)
                 } else {
-                    f64::from(b.border_top_width.0.to_f32_px())
+                    (right, left, bottom, top)
                 };
-                let bb = if matches!(
-                    b.border_bottom_style,
-                    style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden
-                ) {
-                    0.0
-                } else {
-                    f64::from(b.border_bottom_width.0.to_f32_px())
-                };
-                ((mt + pt + bt) * scale * fit, (mb + pb + bb) * scale * fit)
+                let factor = scale * fit;
+                (over * factor, under * factor, is * factor, ie * factor)
             })
     } else {
-        (0.0, 0.0)
+        (0.0, 0.0, 0.0, 0.0)
     };
     let y = if annotation.under {
         content.1 + rt_top_inset + baseline - content_min
@@ -2681,10 +2686,10 @@ fn draw_annotation<S: PaintScene>(
                 .map(|s| s.get_inherited_text().ruby_align)
         })
         .flatten();
-    let rt_width = f64::from(annotation.layout.width()) * fit;
+    let rt_width = f64::from(annotation.layout.width()) * fit + rt_inline_start + rt_inline_end;
     let x = match ruby_align {
-        Some(style::values::specified::text::RubyAlign::Start) => base.0,
-        _ => (base.0 + base.1) / 2.0 - rt_width / 2.0,
+        Some(style::values::specified::text::RubyAlign::Start) => base.0 + rt_inline_start,
+        _ => (base.0 + base.1) / 2.0 - rt_width / 2.0 + rt_inline_start,
     };
     let transform = transform * Affine::translate((x, y - baseline)) * Affine::scale(fit);
     for item in line.items() {

@@ -6195,7 +6195,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          };
          let pushed = self.layer_manager.maybe_push_layer(
              scene,
-@@ -360,26 +1260,52 @@
+@@ -360,26 +1260,53 @@
          let transform = self.scrolled_transform(node, transform);
          if node.flags.is_inline_root() {
              if let Some(layout) = &cx.element.inline_layout_data {
@@ -6253,12 +6253,13 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                        None,
 +                        Some(Color::BLACK),
 +                        None,
++                        None,
 +                    );
 +                }
              }
          }
          if let Some(children) = &*node.layout_children.borrow() {
-@@ -405,20 +1331,82 @@
+@@ -405,20 +1332,82 @@
      ///
      /// Approaching rendering this way guarantees we have all the styles we need when rendering text with not having
      /// to traverse back to the parent for its styles, or needing to pass down styles
@@ -6342,7 +6343,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          // Only draw elements with a style
          let Some(styles) = node.primary_styles() else {
              return;
-@@ -429,19 +1417,52 @@
+@@ -429,19 +1418,52 @@
          if node.local_name() == "input" && node.attr(local_name!("type")) == Some("hidden") {
              return;
          }
@@ -6398,7 +6399,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          let should_clip = self.should_clip_node(node, &styles);
          let is_text_input = node
              .element_data()
-@@ -460,7 +1481,8 @@
+@@ -460,7 +1482,8 @@
              size.height as f64 * self.scale,
          );
          let border_box = Rect::from_origin_size(Point::ORIGIN, box_size);
@@ -6408,7 +6409,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          let content_position = kurbo::Point {
              x: scaled_pb.left,
              y: scaled_pb.top,
-@@ -482,10 +1504,72 @@
+@@ -482,10 +1505,72 @@
          // Cull elements that fall entirely outside the current clip rectangle. In addition to
          // the viewport, `clip_rect` is narrowed by any ancestor scrollport (see below), so this
          // also culls elements scrolled out of view inside a clipping/scrolling container.
@@ -6485,7 +6486,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          {
              return;
          }
-@@ -508,10 +1592,23 @@
+@@ -508,10 +1593,23 @@
          }
  
          // Optimise zero-area (/very small area) clips by not rendering at all
@@ -6510,7 +6511,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              return;
          }
  
-@@ -528,23 +1625,145 @@
+@@ -528,23 +1626,145 @@
          // rectangle passed to descendants to the visible (clipped) region so that content
          // scrolled out of view is culled rather than drawn and clipped away. The box used
          // here matches the clip applied to the content below.
@@ -6664,7 +6665,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
          // CSS 2 `clip` property (absolutely positioned elements only). Applies to the whole of
          // the element's rendering (including outlines and shadows), so it is the outermost layer.
-@@ -552,6 +1771,44 @@
+@@ -552,6 +1772,44 @@
          if css_clip_rect.is_some_and(|rect| rect.is_zero_area()) {
              return;
          }
@@ -6709,7 +6710,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          let css_clip_layer_pushed = self.layer_manager.maybe_push_layer(
              scene,
              css_clip_rect.is_some(),
-@@ -566,40 +1823,120 @@
+@@ -566,40 +1824,120 @@
          // Use the viewport in scene coordinates so outlines, shadows and overflowing
          // descendants are not clipped to the element's border box.
          let blend = convert_blend_mode(effects.mix_blend_mode);
@@ -6850,7 +6851,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              |scene| {
                  // If the element has a CSS `mask`, then push an isolation layer for the
                  // masked content. The mask is applied when the layer is popped below.
-@@ -608,684 +1945,6508 @@
+@@ -608,684 +1946,6511 @@
                  // Save it so that the mask can be drawn untransformed by scroll offsets.
                  let unscrolled_transform = cx.transform;
  
@@ -10575,6 +10576,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                        None,
 +                        None,
 +                        cut,
++                        text_layout.first_line.filter(|_| line.text_range().start == 0).map(|fl| (self.node.id, fl)),
 +                    );
 +                }
 +            }
@@ -11045,6 +11047,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                        vertical,
 +                        None,
 +                        None,
++                        text_layout.first_line.filter(|_| line.text_range().start == 0).map(|fl| (self.node.id, fl)),
 +                    );
 +                }
 +            }
@@ -11727,6 +11730,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                        transform,
 +                        self.scale,
 +                        recording,
++                        None,
 +                        None,
 +                        None,
 +                        None,
@@ -14005,7 +14009,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      fn with_replaced_content_clip<S: PaintScene>(
          &self,
          scene: &mut S,
-@@ -1293,15 +8454,38 @@
+@@ -1293,15 +8458,38 @@
          paint_size: taffy::Size<f32>,
          x_offset: f32,
          y_offset: f32,
@@ -14045,7 +14049,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              BlendMode::default(),
              1.0,
              self.transform,
-@@ -1310,9 +8494,320 @@
+@@ -1310,9 +8498,320 @@
              None,
              paint,
          );
@@ -14366,7 +14370,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if let Some(image) = self.element.raster_image_data() {
              let width = self.frame.content_box.width() as u32;
              let height = self.frame.content_box.height() as u32;
-@@ -1329,9 +8824,22 @@
+@@ -1329,9 +8828,22 @@
                  width: width as f32,
                  height: height as f32,
              };
@@ -14392,7 +14396,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              };
              let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1347,10 +8855,28 @@
+@@ -1347,10 +8859,28 @@
  
              let x_scale = paint_size.width as f64 / object_size.width as f64;
              let y_scale = paint_size.height as f64 / object_size.height as f64;
@@ -14421,7 +14425,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
              self.with_replaced_content_clip(
                  scene,
-@@ -1358,13 +8884,68 @@
+@@ -1358,13 +8888,68 @@
                  paint_size,
                  x_offset.px(),
                  y_offset.px(),
@@ -14491,7 +14495,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      #[cfg(feature = "custom-widget")]
      fn draw_custom_widget(&self, scene: &mut impl PaintScene) {
          if let Some(widget_scene) = self.custom_widget_scene {
-@@ -1379,26 +8960,52 @@
+@@ -1379,26 +8964,52 @@
  
      fn draw_sub_document(&self, scene: &mut impl PaintScene) {
          if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
@@ -14555,7 +14559,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          }
      }
  
-@@ -1427,6 +9034,32 @@
+@@ -1427,6 +9038,32 @@
      }
  }
  
@@ -14588,7 +14592,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
      Insets {
          x0: input.left,
-@@ -1438,6 +9071,13 @@
+@@ -1438,6 +9075,13 @@
  
  /// Convert Stylo and Taffy types into Kurbo types
  fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
@@ -14602,7 +14606,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      // Resolve and rescale
      // We have to scale since document pixels are not same same as rendered pixels
      let width: f64 = layout.size.width as f64;
-@@ -1457,12 +9097,435 @@
+@@ -1457,12 +9101,435 @@
          }
      };
      let s_border = style.get_border();
@@ -29080,7 +29084,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
      stack.clear();
      path_scratch.clear();
      deco_boxes.clear();
-@@ -608,152 +1815,947 @@
+@@ -608,144 +1815,944 @@
      // for each run, only resolve styles for the nodes newly descended into (popping
      // as we ascend). `path_scratch` is a reusable buffer for the run's node path.
      for line in lines {
@@ -29842,6 +29846,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +    vertical: Option<VerticalLine>,
 +    brush_override: Option<Color>,
 +    cut: Option<TextCut>,
++    first_line: Option<(NodeId, NodeId)>,
 +) {
 +    // Glyphs snap to quarter pixels as the text's do (`stroke_text`).
 +    let snap = !recording && vertical.is_none();
@@ -29927,6 +29932,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +    // it (nested ruby; emphasis marks outside ruby annotations).
 +    let mut drawn: Vec<Drawn> = Vec::new();
 +    // A ruby annotation goes over the part of its base on the line its base starts on.
++    let mut fl_cache = Vec::new();
 +    for (annotation, ruby_base) in annotations.iter().zip(ruby_bases) {
 +        let (TextAnnotationKind::Ruby { base }, Some(ruby_base)) = (&annotation.kind, ruby_base) else {
 +            continue;
@@ -29935,7 +29941,12 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +            continue;
 +        }
 +        let content = outside(&drawn, annotation.under, ruby_base.extent, ruby_base.content);
-+        let edge = draw_annotation(scene, annotation, ruby_base.extent, content, brush_override, doc, transform, scale, snap, fit);
++        let fl_color = brush_override.or_else(|| {
++            let (root_id, fl_id) = first_line?;
++            let style = doc.first_line_style(root_id, fl_id, annotation.node_id, &mut fl_cache)?;
++            Some(decoration_entry_of(annotation.node_id, &style).fill_color)
++        });
++        let edge = draw_annotation(scene, annotation, ruby_base.extent, content, fl_color, doc, transform, scale, snap, fit);
 +        drawn.push(Drawn { under: annotation.under, extent: ruby_base.extent, edge });
 +    }
 +    let ruby_drawn = drawn.len();
@@ -29945,8 +29956,8 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +        let content = outside(&drawn[..ruby_drawn], annotation.under, extent, content);
 +        draw_annotation(scene, annotation, extent, content, Some(color), doc, transform, scale, snap, fit);
 +    }
- }
- 
++}
++
 +/// pyro: an annotation drawn over (or under) a base: its side, the base's extent (layout x) and
 +/// the annotation's outer edge (block axis).
 +struct Drawn {
@@ -30009,47 +30020,45 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +    let baseline = f64::from(metrics.baseline) * fit;
 +    let (content_min, content_max) =
 +        (f64::from(metrics.content_block_min_coord) * fit, f64::from(metrics.content_block_max_coord) * fit);
-+    let (rt_top_inset, rt_bottom_inset) = if matches!(annotation.kind, TextAnnotationKind::Ruby { .. }) {
++    let (rt_top_inset, rt_bottom_inset, rt_inline_start, rt_inline_end) = if matches!(annotation.kind, TextAnnotationKind::Ruby { .. }) {
 +        doc.get_node(annotation.node_id)
 +            .and_then(|node| node.primary_styles())
-+            .map_or((0.0, 0.0), |style| {
++            .map_or((0.0, 0.0, 0.0, 0.0), |style| {
 +                let m = style.get_margin();
 +                let p = style.get_padding();
 +                let b = style.get_border();
-+                let mt = match &m.margin_top {
++                let margin = |v: &style::values::generics::length::GenericMargin<style::values::computed::LengthPercentage>| match v {
 +                    style::values::generics::length::GenericMargin::LengthPercentage(lp) => {
 +                        lp.to_length().map_or(0.0, |l| f64::from(l.px()))
 +                    }
 +                    _ => 0.0,
 +                };
-+                let mb = match &m.margin_bottom {
-+                    style::values::generics::length::GenericMargin::LengthPercentage(lp) => {
-+                        lp.to_length().map_or(0.0, |l| f64::from(l.px()))
++                let border = |s: style::values::specified::BorderStyle, w: f32| {
++                    if matches!(s, style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden) {
++                        0.0
++                    } else {
++                        f64::from(w)
 +                    }
-+                    _ => 0.0,
 +                };
-+                let pt = p.padding_top.0.to_length().map_or(0.0, |l| f64::from(l.px()));
-+                let pb = p.padding_bottom.0.to_length().map_or(0.0, |l| f64::from(l.px()));
-+                let bt = if matches!(
-+                    b.border_top_style,
-+                    style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden
-+                ) {
-+                    0.0
++                let top = margin(&m.margin_top) + p.padding_top.0.to_length().map_or(0.0, |l| f64::from(l.px())) + border(b.border_top_style, b.border_top_width.0.to_f32_px());
++                let bottom = margin(&m.margin_bottom) + p.padding_bottom.0.to_length().map_or(0.0, |l| f64::from(l.px())) + border(b.border_bottom_style, b.border_bottom_width.0.to_f32_px());
++                let left = margin(&m.margin_left) + p.padding_left.0.to_length().map_or(0.0, |l| f64::from(l.px())) + border(b.border_left_style, b.border_left_width.0.to_f32_px());
++                let right = margin(&m.margin_right) + p.padding_right.0.to_length().map_or(0.0, |l| f64::from(l.px())) + border(b.border_right_style, b.border_right_width.0.to_f32_px());
++                let wm = style.writing_mode;
++                let (over, under, is, ie) = if !wm.is_vertical() {
++                    if wm.is_bidi_ltr() { (top, bottom, left, right) } else { (top, bottom, right, left) }
++                } else if wm.is_sideways() && wm.is_vertical_lr() {
++                    if wm.is_bidi_ltr() { (left, right, bottom, top) } else { (left, right, top, bottom) }
++                } else if wm.is_bidi_ltr() {
++                    (right, left, top, bottom)
 +                } else {
-+                    f64::from(b.border_top_width.0.to_f32_px())
++                    (right, left, bottom, top)
 +                };
-+                let bb = if matches!(
-+                    b.border_bottom_style,
-+                    style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden
-+                ) {
-+                    0.0
-+                } else {
-+                    f64::from(b.border_bottom_width.0.to_f32_px())
-+                };
-+                ((mt + pt + bt) * scale * fit, (mb + pb + bb) * scale * fit)
++                let factor = scale * fit;
++                (over * factor, under * factor, is * factor, ie * factor)
 +            })
 +    } else {
-+        (0.0, 0.0)
++        (0.0, 0.0, 0.0, 0.0)
 +    };
 +    let y = if annotation.under {
 +        content.1 + rt_top_inset + baseline - content_min
@@ -30065,10 +30074,10 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +                .map(|s| s.get_inherited_text().ruby_align)
 +        })
 +        .flatten();
-+    let rt_width = f64::from(annotation.layout.width()) * fit;
++    let rt_width = f64::from(annotation.layout.width()) * fit + rt_inline_start + rt_inline_end;
 +    let x = match ruby_align {
-+        Some(style::values::specified::text::RubyAlign::Start) => base.0,
-+        _ => (base.0 + base.1) / 2.0 - rt_width / 2.0,
++        Some(style::values::specified::text::RubyAlign::Start) => base.0 + rt_inline_start,
++        _ => (base.0 + base.1) / 2.0 - rt_width / 2.0 + rt_inline_start,
 +    };
 +    let transform = transform * Affine::translate((x, y - baseline)) * Affine::scale(fit);
 +    for item in line.items() {
@@ -30132,10 +30141,10 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +            y: glyph.y,
 +        }),
 +    );
-+}
-+
+ }
+ 
  /// Draw selection highlight rectangles for the given byte range in a layout.
- /// Uses Parley's Selection type for accurate geometry calculation.
+@@ -753,7 +2760,7 @@
  pub(crate) fn draw_text_selection(
      scene: &mut impl PaintScene,
      layout: &Layout<TextBrush>,
@@ -30144,7 +30153,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
      selection_start: usize,
      selection_end: usize,
  ) {
-@@ -761,12 +2763,54 @@
+@@ -761,12 +2768,54 @@
      let focus = Cursor::from_byte_index(layout, selection_end, Affinity::Downstream);
      let selection = Selection::new(anchor, focus);
  
@@ -30201,7 +30210,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  /// Approximates macOS font smoothing (stem dilation). CoreGraphics dilates each side by an amount
  /// in device pixels that grows with the device ppem up to 0.3px (fitted to Safari's ink at 9-72px
  /// and 1x-3x scale), and keeps dilating at large sizes, so there is no ppem cutoff. glifo applies
-@@ -804,3 +2848,241 @@
+@@ -804,3 +2853,241 @@
      }
      prev.1
  }
