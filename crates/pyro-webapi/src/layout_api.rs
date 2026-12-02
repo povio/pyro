@@ -669,7 +669,9 @@ pub fn run_frame_scroll_steps(page: &Rc<PageDom>, deliver_scrolls: bool) {
     // frames (WPT scroll-anchoring `after-scrollable-range-shrinkage-*`).
     let owed = {
         let (checked, queued) = page.scroll_clamp.get();
-        queued || (page.dom.try_borrow().is_ok_and(|dom| checked != Some(dom.version())) && page.layout.try_borrow().is_ok_and(|layout| layout.has_scroll_offsets()))
+        queued
+            || (page.dom.try_borrow().is_ok_and(|dom| checked != Some(dom.version()))
+                && page.layout.try_borrow().is_ok_and(|layout| layout.has_scroll_offsets() || layout.snap_owed()))
     };
     if owed {
         let (checked, _) = page.scroll_clamp.get();
@@ -683,11 +685,13 @@ pub fn run_frame_scroll_steps(page: &Rc<PageDom>, deliver_scrolls: bool) {
             if layout.push_scroll() {
                 layout.set_scroll_pushed_at(crate::event::page_now_ms(page));
             }
-            if let Ok(dom) = page.dom.try_borrow() {
-                layout.push_stuck(&dom);
-            }
         }
         clamp_scrolls(page, true);
+        if let Some(layout) = page.try_layout() {
+            if layout.push_scroll() {
+                layout.set_scroll_pushed_at(crate::event::page_now_ms(page));
+            }
+        }
     }
     crate::smooth_scroll::step(page);
     if deliver_scrolls {
@@ -703,9 +707,6 @@ fn push_scroll_offsets(page: &Rc<PageDom>) {
     if let Some(layout) = page.try_layout() {
         if layout.push_scroll() {
             layout.set_scroll_pushed_at(crate::event::page_now_ms(page));
-        }
-        if let Ok(dom) = page.dom.try_borrow() {
-            layout.push_stuck(&dom);
         }
     }
 }
