@@ -1103,7 +1103,13 @@ impl Browser {
             // document state to load for yet. The event waits in the queue for the drain after that.
             // So does a `<meta http-equiv=refresh>` it was given (WPT
             // coop-same-origin-allow-popups-document-write): its refresh starts with the page.
-            let waits = matches!(event.kind, pyro_dom::script::ResourceKind::Img | pyro_dom::script::ResourceKind::Meta);
+            let waits = matches!(
+                event.kind,
+                pyro_dom::script::ResourceKind::Img
+                    | pyro_dom::script::ResourceKind::Meta
+                    | pyro_dom::script::ResourceKind::Script
+                    | pyro_dom::script::ResourceKind::Stylesheet
+            );
             if waits && self.doc(target).is_none() {
                 deferred.push(event);
                 continue;

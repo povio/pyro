@@ -586,7 +586,11 @@ impl Browser {
         if let Some(blocker) = blocker {
             bindings.block_rendering(node, blocker);
         }
-        let referrer = self.doc(page).map(|p| p.main_frame.url.clone()).unwrap_or_default();
+        let referrer = bindings
+            .client_referrer()
+            .map(|u| u.to_string())
+            .or_else(|| self.doc(page).map(|p| p.main_frame.url.clone()))
+            .unwrap_or_default();
         let environment = document_encoding(&bindings).unwrap_or_default();
         for import in urls {
             // (A `<style>`'s imports: the document's policy.)

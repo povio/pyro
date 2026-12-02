@@ -68,6 +68,16 @@
   const symbolIterator = Symbol.iterator;
   const objToString = O.prototype.toString;
   const fnToString = Function.prototype.toString;
+  const nativeInterfaceStrings = new WM();
+  const wrappedFnToString = {
+    toString() {
+      const mapped = apply(wmGet, nativeInterfaceStrings, [this]);
+      if (mapped !== undefined) return mapped;
+      return apply(fnToString, this, []);
+    },
+  }.toString;
+  apply(wmSet, nativeInterfaceStrings, [wrappedFnToString, 'function toString() { [native code] }']);
+  defineProperty(Function.prototype, 'toString', { value: wrappedFnToString, writable: true, enumerable: false, configurable: true });
   const ErrorCtor = Error;
   const RegExpC = RegExp, DateC = Date, MapC = Map, SetC = Set, WeakMapC = WeakMap, WeakSetC = WeakSet;
   const ArrayBufferC = ArrayBuffer, DataViewC = DataView;
@@ -394,6 +404,9 @@
         if (parent >= 0) setPrototypeOf(C, ctors[parent]);
         classTargets[i] = C;
         const P = eager ? C : lazyProxy(C, i);
+        const nativeSrc = `function ${name}() { [native code] }`;
+        apply(wmSet, nativeInterfaceStrings, [P, nativeSrc]);
+        if (P !== C) apply(wmSet, nativeInterfaceStrings, [C, nativeSrc]);
         if (exposed) {
           exposedValue.value = P;
           defineProperty(global, name, exposedValue);

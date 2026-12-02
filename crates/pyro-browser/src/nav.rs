@@ -1530,7 +1530,7 @@ impl PageNav {
                 reason: NavigationReason::Script,
                 cdp_request_id: None,
                 // The document that navigates (`location`, `window.open`).
-                referrer: source.referrer.or_else(|| b.doc(page).map(|p| p.main_frame.url.clone())),
+                referrer: source.referrer.or_else(|| b.doc(page).and_then(|p| p.main_frame.navigation_referrer())),
                 referrer_policy: source.policy,
                 // Who started it: the source document the caller named (the incumbent's), else the
                 // navigated document itself (its own script: a reload, `navigation.navigate()`).

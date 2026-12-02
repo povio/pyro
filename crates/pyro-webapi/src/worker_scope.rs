@@ -1355,6 +1355,65 @@ fn run_script(
     // the error (`error` at the Worker).
     // Until it settles, what the worker is sent waits (`WorkerLoop::held`).
     state.starting.set(true);
+    if Scope::has_module_phases() {
+        state.graph.loading.set(true);
+        let loaded = match s.load_module_graph(&script.0, &script.1) {
+            Ok(Some(loaded)) => loaded,
+            Ok(None) => {
+                state.starting.set(false);
+                state.graph.loading.set(false);
+                return false;
+            }
+            Err(e) => {
+                state.starting.set(false);
+                state.graph.loading.set(false);
+                s.report_exception(&e);
+                return false;
+            }
+        };
+        let url = script.1.clone();
+        let (started, failed_eval, failed_load) =
+            (state.starting.clone(), state.starting.clone(), state.starting.clone());
+        let (graph_done, graph_failed) = (state.graph.clone(), state.graph.clone());
+        let watched = s.then(
+            loaded,
+            move |s, _| {
+                graph_done.loading.set(false);
+                match s.link_and_evaluate_module(&url) {
+                    Ok(promise) => {
+                        let (done_s, err_s) = (started.clone(), failed_eval.clone());
+                        if let Err(e) = s.then(
+                            promise,
+                            move |_, _| done_s.set(false),
+                            move |s, error| {
+                                err_s.set(false);
+                                s.report_exception(&JsError::thrown(pyro_js::Persistent::new(s, error)));
+                            },
+                        ) {
+                            started.set(false);
+                            s.report_exception(&e);
+                        }
+                    }
+                    Err(e) => {
+                        started.set(false);
+                        s.report_exception(&e);
+                    }
+                }
+            },
+            move |s, error| {
+                failed_load.set(false);
+                graph_failed.loading.set(false);
+                s.report_exception(&JsError::thrown(pyro_js::Persistent::new(s, error)));
+            },
+        );
+        if let Err(e) = watched {
+            state.starting.set(false);
+            state.graph.loading.set(false);
+            s.report_exception(&e);
+            return false;
+        }
+        return true;
+    }
     // One engine step fetches and evaluates the graph: its requests are static imports or
     // `import()`s of the top level, which the engine does not tell apart (`GraphPhase::mixed`).
     state.graph.mixed.set(true);
@@ -1612,7 +1671,10 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
         // HTML "fetch the descendants of a module script" / HostLoadImportedModule: the request's
         // referrer is the importing script's URL; its policy the creator's for a static import
         // and the worker script's own for an `import()`.
-        let referrer_url = request.referrer_url().and_then(|u| pyro_net::Url::parse(&u).ok());
+        let referrer_url = request
+            .referrer_url()
+            .and_then(|u| pyro_net::Url::parse(&u).ok())
+            .or_else(|| self.page.upgrade().and_then(|p| p.client_referrer()));
         let owner_policy = self.owner_policy;
         let request = RefCell::new(Some(request));
         self.sched.post(TaskSource::Networking, move |_| {

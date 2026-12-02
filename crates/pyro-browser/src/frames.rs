@@ -652,6 +652,7 @@ impl FrameHost {
             let inherited = pyro_webapi::csp::InheritedCsp::of(&creator);
             inherited.apply(&dom);
             dom.set_document_isolation(creator.document_isolation());
+            dom.inherit_initial_referrer(&creator);
             *host.creator_csp.borrow_mut() = Some(inherited);
             let creator_url = creator.client_referrer().map(|u| u.to_string());
             dom.set_document_referrer(

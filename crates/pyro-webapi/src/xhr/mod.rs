@@ -922,21 +922,13 @@ impl Xhr {
             return;
         }
         // XHR "request error steps": the upload object hears the same error
-        // first, with 0 and 0.
+        // first, with 0 and 0. Calling `open()` inside an error/abort handler
+        // does not suppress the remaining progress/loadend events.
         if !self.upload_complete.replace(true) && self.upload_listeners.get() {
             self.fire_upload(kind, 0, 0);
-            if self.generation.get() != generation {
-                return;
-            }
             self.fire_upload("loadend", 0, 0);
-            if self.generation.get() != generation {
-                return;
-            }
         }
         self.fire(kind, true, 0);
-        if self.generation.get() != generation {
-            return;
-        }
         self.fire("loadend", true, 0);
     }
     fn abort(&self) {
