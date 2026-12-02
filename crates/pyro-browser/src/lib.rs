@@ -1974,6 +1974,13 @@ impl Browser {
                         // pyro: the body with its URL after redirects (a sheet resolves its URLs
                         // against it), its tainting and its status, together, after the checks.
                         200..=299 => {
+                            if kind == ResourceKind::Image
+                                && (r.url.starts_with("http://") || r.url.starts_with("https://"))
+                                && r.mime != "image/svg+xml"
+                                && r.body.trim_ascii_start().starts_with(b"<")
+                            {
+                                return Err("SVG image requires image/svg+xml MIME type".into());
+                            }
                             if kind == ResourceKind::Image && r.body.len() <= 64 * 1024 * 1024 {
                                 if browser.doc(frame).is_some_and(|s| s.main_frame.loader_id == loader_id) {
                                     if let Some(bindings) = browser.page(frame.page).and_then(|p| p.frames.page_dom(frame)) {

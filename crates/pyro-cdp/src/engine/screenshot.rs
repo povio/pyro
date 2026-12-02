@@ -447,6 +447,15 @@ fn serve_capture(b: &mut Browser, request: CaptureRequest, done: Box<dyn FnOnce(
         Box::new(move |_, result| {
             done(result.and_then(|r| {
                 if (200..300).contains(&r.status) {
+                    // HTML/Fetch CORB/ORB: an HTTP(S) `<img>` response with markup body (`<...`)
+                    // must only be decoded as SVG when served with `image/svg+xml`.
+                    if kind == ResourceKind::Image
+                        && (r.url.starts_with("http://") || r.url.starts_with("https://"))
+                        && r.mime != "image/svg+xml"
+                        && r.body.trim_ascii_start().starts_with(b"<")
+                    {
+                        return Err("SVG image requires image/svg+xml MIME type".into());
+                    }
                     // (`r.opaque` is the final origin's tainting: `fetch_subresource_options`, `loader::is_opaque`.)
                     let (url, opaque) = (r.url.clone(), r.opaque);
                     let referrer_policy = r.referrer_policy.map(|p| p.as_str().to_owned());

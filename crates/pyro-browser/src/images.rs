@@ -1029,7 +1029,8 @@ impl Browser {
                 raster = Some(r);
                 return Some(Some((w as f64, h as f64)));
             }
-            if r.mime == "image/svg+xml" || (ok_status && body.trim_ascii_start().starts_with(b"<svg")) {
+            let allow_svg_sniff = !r.url.starts_with("http://") && !r.url.starts_with("https://");
+            if r.mime == "image/svg+xml" || (allow_svg_sniff && ok_status && body.trim_ascii_start().starts_with(b"<svg")) {
                 decodable = true;
                 reported = svg_reported_size(body, density);
                 let size = svg_size(body);
