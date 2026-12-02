@@ -1951,11 +1951,11 @@
         sections.push(writeSection(P, e, r, 'active'));
         return;
       }
-      const e = { mid, T, data: false, rejected: rejectedRemote || T.stopped || T.stopping, direction: 'inactive' };
+      const e = { mid, T, data: false, rejected: rejectedRemote || T.stopped, direction: 'inactive' };
       // Codecs: the local preference order restricted to what the remote listed (JSEP 5.3.1).
       const theySend = sendOf(r.direction || 'sendrecv');
       const theyRecv = recvOf(r.direction || 'sendrecv');
-      e.direction = mkDir(sendOf(T.direction) && theyRecv, recvOf(T.direction) && theySend);
+      e.direction = T.stopping ? 'inactive' : mkDir(sendOf(T.direction) && theyRecv, recvOf(T.direction) && theySend);
       const local = usable(T.kind, T.codecPrefs.length ? T.codecPrefs : codecsOf(T.kind), e.direction);
       const codecs = [];
       const taken = new Set();
@@ -2542,6 +2542,17 @@
       // remote m-sections); an addTransceiver()/addTrack() made while it was pending stays, without its mid.
       const gone = P.transceivers.filter((T) => !keep.has(T) && T.fromRemote);
       P.transceivers = P.transceivers.filter((T) => keep.has(T) || !T.fromRemote);
+      for (const T of P.transceivers) {
+        if (!keep.has(T)) {
+          if (T.firedRecv) {
+            dropFromStreams(T);
+            ms().setTrackMuted(T.receiver.track, true);
+            T.firedRecv = false;
+          }
+          T.mid = null;
+          T.dtls = null;
+        }
+      }
       for (const T of gone) {
         dropFromStreams(T);
         T.mid = null;
@@ -3439,8 +3450,8 @@
       }
     }
     for (const T of P.transceivers) {
-      if (T.stopping && !T.stopped) stopTransceiver(T);
-      else normalizeScalability(T);
+      if (T.stopping && !T.stopped && T.mid === null) stopTransceiver(T);
+      else if (!T.stopped) normalizeScalability(T);
     }
     removeStopped(P);
     if (!P.mlines.some((e) => e.data && !e.rejected)) P.sctp = null;
@@ -4317,6 +4328,7 @@
         T.sender.track = track;
         T.sender.streams = ss;
         T.addedByAddTrack = true;
+        T.fromRemote = false;
         if (T.direction === 'recvonly') T.direction = 'sendrecv';
         else if (T.direction === 'inactive') T.direction = 'sendonly';
       } else {
