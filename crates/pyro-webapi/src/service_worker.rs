@@ -199,6 +199,9 @@ impl State {
 #[derive(Default)]
 pub struct Registry {
     registrations: RefCell<Vec<Rc<Registration>>>,
+    /// Registrations that were unregistered while still controlling clients or
+    /// running extendable events, kept alive until they can be cleared.
+    uninstalling: RefCell<Vec<Rc<Registration>>>,
     clients: RefCell<Vec<Weak<ClientInner>>>,
     /// Navigations a worker handled: (frame id, the id reserved for the
     /// client the navigation creates, its `resultingClientId`). Taken when
@@ -356,10 +359,24 @@ impl crate::navigator_extras::ContextServices {
             .filter(|r| r.origin == origin)
             .cloned()
             .collect();
-        for registration in &doomed {
+        let pending: Vec<Rc<Registration>> = self
+            .service_workers
+            .uninstalling
+            .borrow()
+            .iter()
+            .filter(|r| r.origin == origin)
+            .cloned()
+            .collect();
+        for registration in doomed.iter().chain(&pending) {
             release_clients(self, registration);
         }
-        doomed.iter().filter(|r| unregister(r)).count()
+        let mut count = doomed.iter().filter(|r| unregister(r)).count();
+        for registration in &pending {
+            registration.clear();
+            registration.notify();
+            count += 1;
+        }
+        count
     }
 
     fn unregister_service_workers_where(&self, matches: impl Fn(&str) -> bool) -> usize {
@@ -705,6 +722,9 @@ impl Registration {
             if let Some(version) = slot.take() {
                 version.redundant();
             }
+        }
+        if let Some(context) = self.context.upgrade() {
+            context.service_workers.uninstalling.borrow_mut().retain(|r| r.id != self.id);
         }
     }
 
@@ -1852,6 +1872,8 @@ fn unregister(registration: &Rc<Registration>) -> bool {
     if !controls {
         registration.clear();
         registration.notify();
+    } else {
+        context.service_workers.uninstalling.borrow_mut().push(registration.clone());
     }
     true
 }
