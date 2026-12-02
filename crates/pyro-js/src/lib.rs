@@ -41,7 +41,10 @@ pub use realm::{
     NativeCallbackHook, Realm, RealmId, RealmOptions, Scope, UnhandledRejectionHandler, ValueDescription, WeakRealm,
     WrapperRef,
 };
-pub use sampling::{monotonic_seconds, sampling_profiler_disable_on_thread, sampling_profiler_enabled};
+pub use sampling::{
+    monotonic_seconds, sampling_profiler_disable_on_thread, sampling_profiler_enabled,
+    sampling_profiler_prepare_on_thread,
+};
 pub use string::{atom, JsString};
 pub use value::{Args, JsType, Object, StringUnits, Value};
 

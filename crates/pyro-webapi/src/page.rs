@@ -2260,6 +2260,9 @@ impl PageDom {
     /// constructed). It only lets the document ask: nothing is started for it until a `Profiler` is constructed.
     pub fn set_js_profiling(&self, allowed: bool) {
         self.js_profiling.set(allowed);
+        if allowed {
+            pyro_js::sampling_profiler_prepare_on_thread();
+        }
     }
 
     /// Whether this document fetched the classic script at `url` itself.
