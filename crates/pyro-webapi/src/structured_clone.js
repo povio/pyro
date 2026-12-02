@@ -282,7 +282,7 @@
                     // (Counted with the buffers: the copy holds the bytes again.)
                     bytes += moduleBytes.length;
                     if (bytes > 64 * 1024 * 1024) fail('Clone buffer limit exceeded', true);
-                    if (clusterBound) put(clusterBound, 0, true);
+                    if (typeof clusterBound === 'object' && clusterBound !== null) put(clusterBound, 0, true);
                     return remember(source, wasmModules.make(new U8(moduleBytes)));
                 }
                 if (kind === '[object Date]') return remember(source, new D(call(dateTime, source)));

@@ -2008,13 +2008,22 @@
       try {
         const st = tracks.get(capturerOf(this, 'getPhotoCapabilities').track);
         if (st.readyState !== 'live') throw new DOMExceptionC('The associated Track is in an invalid state.', 'InvalidStateError');
-        if (!photoSupport(st)) throw new DOMExceptionC('Photo capabilities are not available for this track.', 'NotSupportedError');
-        return resolve({
-          redEyeReduction: 'never',
-          imageHeight: { min: 1, max: 2160, current: st.settings.height, step: 1 },
-          imageWidth: { min: 1, max: 3840, current: st.settings.width, step: 1 },
-          fillLightMode: ['off'],
-        });
+        return new PromiseC((res, rej) => task(() => {
+          if (st.readyState !== 'live') {
+            rej(new DOMExceptionC('The associated Track was stopped.', 'OperationError'));
+            return;
+          }
+          if (!photoSupport(st)) {
+            rej(new DOMExceptionC('Photo capabilities are not available for this track.', 'NotSupportedError'));
+            return;
+          }
+          res({
+            redEyeReduction: 'never',
+            imageHeight: { min: 1, max: 2160, current: st.settings.height, step: 1 },
+            imageWidth: { min: 1, max: 3840, current: st.settings.width, step: 1 },
+            fillLightMode: ['off'],
+          });
+        }));
       } catch (e) {
         return reject(e);
       }
@@ -2023,10 +2032,22 @@
       try {
         const st = tracks.get(capturerOf(this, 'getPhotoSettings').track);
         if (st.readyState !== 'live') throw new DOMExceptionC('The associated Track is in an invalid state.', 'InvalidStateError');
-        // A generated track has no photo settings to report: an empty PhotoSettings (Chrome).
-        if (st.source.generated) return resolve({});
-        if (!photoSupport(st)) throw new DOMExceptionC('Photo settings are not available for this track.', 'NotSupportedError');
-        return resolve({ fillLightMode: 'off', imageHeight: st.settings.height, imageWidth: st.settings.width, redEyeReduction: false });
+        return new PromiseC((res, rej) => task(() => {
+          if (st.readyState !== 'live') {
+            rej(new DOMExceptionC('The associated Track was stopped.', 'OperationError'));
+            return;
+          }
+          // A generated track has no photo settings to report: an empty PhotoSettings (Chrome).
+          if (st.source.generated) {
+            res({});
+            return;
+          }
+          if (!photoSupport(st)) {
+            rej(new DOMExceptionC('Photo settings are not available for this track.', 'NotSupportedError'));
+            return;
+          }
+          res({ fillLightMode: 'off', imageHeight: st.settings.height, imageWidth: st.settings.width, redEyeReduction: false });
+        }));
       } catch (e) {
         return reject(e);
       }

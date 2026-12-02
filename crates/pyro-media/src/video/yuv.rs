@@ -4,6 +4,7 @@
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Matrix {
+    Identity,
     Bt601,
     Bt709,
     Bt2020,
@@ -13,6 +14,7 @@ impl Matrix {
     /// (Kr, Kb).
     fn coefficients(self) -> (f32, f32) {
         match self {
+            Matrix::Identity => (0.0, 0.0),
             Matrix::Bt601 => (0.299, 0.114),
             Matrix::Bt709 => (0.2126, 0.0722),
             Matrix::Bt2020 => (0.2627, 0.0593),
@@ -95,6 +97,26 @@ pub fn to_rgba(p: &Picture<'_>, transfer: OutputTransfer) -> Vec<u8> {
         }
     };
     let mut out = vec![255u8; p.width * p.height * 4];
+    if p.matrix == Matrix::Identity {
+        for row in 0..p.height {
+            let line = &mut out[row * p.width * 4..(row + 1) * p.width * 4];
+            for col in 0..p.width {
+                let g = (read(&p.y, col, row) - y_off) * y_scale;
+                let (b, r) = match &p.uv {
+                    Some((u, v)) => {
+                        let (cx, cy) = (col >> p.ss.0, row >> p.ss.1);
+                        ((read(u, cx, cy) - y_off) * y_scale, (read(v, cx, cy) - y_off) * y_scale)
+                    }
+                    None => (g, g),
+                };
+                let px = &mut line[col * 4..col * 4 + 3];
+                px[0] = encode(r);
+                px[1] = encode(g);
+                px[2] = encode(b);
+            }
+        }
+        return out;
+    }
     for row in 0..p.height {
         let line = &mut out[row * p.width * 4..(row + 1) * p.width * 4];
         for col in 0..p.width {
@@ -137,5 +159,31 @@ mod tests {
         let gray = |transfer| to_rgba(&picture, transfer).chunks_exact(4).map(|pixel| pixel[0]).collect::<Vec<_>>();
         assert_eq!(gray(OutputTransfer::Preserve), [0, 26, 128, 255]);
         assert_eq!(gray(OutputTransfer::Bt709ToSrgb), [0, 41, 140, 255]);
+    }
+
+    #[test]
+    fn identity_matrix_maps_gbr_planes_to_rgba() {
+        let g = [255u8, 0, 0, 255];
+        let b = [0u8, 0, 255, 0];
+        let r = [255u8, 255, 0, 0];
+        let picture = Picture {
+            width: 4,
+            height: 1,
+            y: Plane { data: &g, stride: 4 },
+            uv: Some((Plane { data: &b, stride: 4 }, Plane { data: &r, stride: 4 })),
+            ss: (0, 0),
+            depth: 8,
+            full_range: true,
+            matrix: Matrix::Identity,
+        };
+        assert_eq!(
+            to_rgba(&picture, OutputTransfer::Preserve),
+            [
+                255, 255, 0, 255, // yellow
+                255, 0, 0, 255,   // red
+                0, 0, 255, 255,   // blue
+                0, 255, 0, 255,   // green
+            ]
+        );
     }
 }
