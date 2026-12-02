@@ -475,8 +475,10 @@ impl ElementCx<'_, '_> {
                 let (outer, inner) = grooved_edge_colors(color, if horizontal { Edge::Top } else { Edge::Left }, style == BorderStyle::Ridge);
                 if horizontal {
                     let half = rect.y0 + t / 2.0;
-                    fill(scene, outer, &Rect::new(rect.x0, rect.y0, rect.x1, half));
+                    // Draw bottom half first, then top half, matching `border-bottom` paint order
+                    // when `t` is odd and the two halves meet at a half-pixel seam.
                     fill(scene, inner, &Rect::new(rect.x0, half, rect.x1, rect.y1));
+                    fill(scene, outer, &Rect::new(rect.x0, rect.y0, rect.x1, half));
                 } else {
                     let half = rect.x0 + t / 2.0;
                     fill(scene, outer, &Rect::new(rect.x0, rect.y0, half, rect.y1));

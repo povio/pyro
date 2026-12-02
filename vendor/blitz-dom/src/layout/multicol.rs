@@ -1760,13 +1760,13 @@ impl LayoutPassState<'_> {
                 // (A new row after a gap: the outer column the gap starts in; a gap that reaches
                 // past its end is truncated there.)
                 let fresh = row_left == row_height;
-                let mut column_end = boundary(if fresh && placed > 0 { top - row_gap } else { top });
+                let mut column_end = boundary(if fresh && placed > 0 { (top - row_gap - 0.5).max(content_top) } else { top });
                 if top >= column_end - EPSILON {
                     top = column_end;
                     column_end = boundary(top);
                 }
                 let at_column_start = (top - (column_end - outer_height)).abs() <= EPSILON;
-                if fresh && top + row_height > column_end + EPSILON && !at_column_start {
+                if fresh && placed > 0 && top + row_height > column_end + EPSILON && !at_column_start {
                     // A row that does not fit what is left of its outer column starts the next.
                     top = column_end;
                     continue;
@@ -3911,6 +3911,31 @@ impl BaseDocument {
                 // holds it whole too: the next outer column does not show it again (Chromium; WPT
                 // css-multicol `nested-with-too-tall-line`, `multicol-nested-011`). (From its last
                 // layout: the passes make it hold.)
+                if let Some(columns) = child.column_fragments().filter(|c| c.nested.is_none()) {
+                    // Record row gaps between consecutive non-spanner column rows so outer
+                    // fragmentainer breaks suppress row gaps (CSSWG #11520).
+                    let mut prev_row: Option<(f32, f32)> = None;
+                    for fragment in &columns.fragments {
+                        if fragment.spanner {
+                            prev_row = None;
+                            continue;
+                        }
+                        let row_top = fragment.top;
+                        let row_bottom = fragment.top + fragment.height;
+                        if let Some((pt, pb)) = prev_row {
+                            if (row_top - pt).abs() <= 0.5 {
+                                prev_row = Some((pt, pb.max(row_bottom)));
+                            } else {
+                                if row_top > pb + EPSILON {
+                                    found.gaps.push((child_top + pb, child_top + row_top));
+                                }
+                                prev_row = Some((row_top, row_bottom));
+                            }
+                        } else {
+                            prev_row = Some((row_top, row_bottom));
+                        }
+                    }
+                }
                 if let Some(columns) = child.column_fragments().filter(|c| c.nested.is_some()) {
                     // pyro: and no break goes through its lines where its columns show them (from
                     // its last layout): the outer columns break between its rows of lines, which a
@@ -4166,7 +4191,14 @@ impl BaseDocument {
         }
         // pyro: no break goes through a box's block-start border and padding: a column
         // holds them whole, as Chromium does (WPT css-contain `contain-size-breaks-001`).
-        let head = (child_top, child_top + layout.border.top + layout.padding.top);
+        // A grid container's block-start padding can itself fragment across fragmentainers
+        // (WPT css-gaps `grid-gap-decorations-fragmentation-041`).
+        let head_extent = if style.clone_display().inside() == DisplayInside::Grid {
+            layout.border.top
+        } else {
+            layout.border.top + layout.padding.top
+        };
+        let head = (child_top, child_top + head_extent);
         if head.1 > head.0 + EPSILON {
             let head = (head.0, head.1 + 2.0 * EPSILON);
             found.strict.push(head);
