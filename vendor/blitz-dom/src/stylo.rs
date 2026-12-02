@@ -645,7 +645,22 @@ impl crate::document::BaseDocument {
         pseudo: &style::selector_parser::PseudoElement,
         generated_only: bool,
     ) -> Option<Arc<ComputedValues>> {
-        self.pseudo_element_style_in_tree(node_id, pseudo, generated_only, false)
+        let base = self.pseudo_element_style_in_tree(node_id, pseudo, generated_only, false)?;
+        let sampled = match pseudo {
+            style::selector_parser::PseudoElement::Checkmark => {
+                self.nodes.get(node_id)?.element_data().and_then(|e| e.sampled_checkmark.clone())
+            }
+            style::selector_parser::PseudoElement::PickerIcon => {
+                self.nodes.get(node_id)?.element_data().and_then(|e| e.sampled_picker_icon.clone())
+            }
+            _ => None,
+        };
+        let Some(block) = sampled else {
+            return Some(base);
+        };
+        let read_guard = self.guard.read();
+        let guards = style::shared_lock::StylesheetGuards::same(&read_guard);
+        Some(self.stylist.compute_for_declarations::<&crate::Node>(&guards, &base, block))
     }
 
     /// [`Self::pseudo_element_style`] of a pseudo-element of a pseudo-element tree that `only_child`

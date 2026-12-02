@@ -360,6 +360,8 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
                     current: el.current.iter().map(effect).collect(),
                     marker: el.marker.iter().map(effect).collect(),
                     backdrop: el.backdrop.iter().map(effect).collect(),
+                    checkmark: el.checkmark.iter().map(effect).collect(),
+                    picker_icon: el.picker_icon.iter().map(effect).collect(),
                     pseudos: std::array::from_fn(|i| b::PseudoEffects {
                         transitions: el.pseudos[i].transitions.iter().map(effect).collect(),
                         animations: el.pseudos[i].animations.iter().map(effect).collect(),

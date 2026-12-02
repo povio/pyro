@@ -227,6 +227,10 @@ pub struct ElementData {
     /// pyro: the values of the animations in effect on the element's `::backdrop` (sampled by
     /// `BaseDocument::sample_animations`), which paint cascades on the backdrop's style.
     pub sampled_backdrop: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the values of the animations in effect on an `<option>`'s `::checkmark`.
+    pub sampled_checkmark: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the values of the animations in effect on a `<select>`'s `::picker-icon`.
+    pub sampled_picker_icon: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
     /// pyro: the sampled values of the effects on the element's `::before` (`[0]`) and `::after`
     /// (`[1]`): at the animations level (`.0`) and the transitions level (`.1`) of the pseudo's
     /// cascade (`animation::cascade_sampled_pseudos`).
@@ -562,6 +566,8 @@ impl Clone for ElementData {
             sampled_animations: None,
             sampled_marker: None,
             sampled_backdrop: None,
+            sampled_checkmark: None,
+            sampled_picker_icon: None,
             marker_combined_box: None,
             sampled_pseudos: Default::default(),
             sampled_transitions: None,
@@ -707,6 +713,8 @@ impl ElementData {
             sampled_animations: None,
             sampled_marker: None,
             sampled_backdrop: None,
+            sampled_checkmark: None,
+            sampled_picker_icon: None,
             marker_combined_box: None,
             sampled_pseudos: Default::default(),
             sampled_transitions: None,

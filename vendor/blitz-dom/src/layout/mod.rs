@@ -2314,11 +2314,12 @@ impl LayoutPassState<'_> {
                         ),
                         _ if is_image
                             && !loaded
-                            && element_data.image_failed
+                            && (element_data.image_failed || is_image_input(element_data))
                             && element_data.attr(local_name!("alt")).is_none() =>
                         {
-                            // HTML rendering: a broken <img> with no `alt` attribute displays a
-                            // broken-image icon (16x16), unlike `alt=""` which has intrinsic size 0.
+                            // HTML rendering: a broken <img> or unloaded <input type=image> with
+                            // no `alt` attribute displays a broken-image icon (16x16), unlike
+                            // `alt=""` which has intrinsic size 0.
                             (
                                 intrinsic_sizes,
                                 taffy::Size {
