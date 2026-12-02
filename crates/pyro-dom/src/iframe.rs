@@ -15,6 +15,9 @@ pub enum IframeAttribute {
 pub enum IframeChange {
     Connected,
     Disconnected,
+    /// Disconnected while preparing a `<template for>` content patch: its `pagehide` runs with
+    /// the document's throw-on-dynamic-markup-insertion counter incremented.
+    DisconnectedInPatch,
     AttributeChanged(IframeAttribute),
     /// HTML "prepare the script element" is due for a `<script>` the parser
     /// did not insert: it became connected, had a child inserted, or got a
@@ -50,8 +53,13 @@ pub(crate) struct IframeQueue {
     /// `<object>`/`<embed>` elements with a child navigable (their `Connected` queued, not yet
     /// their `Disconnected`): what an attribute change compares against.
     object_frames: FxHashSet<NodeId>,
+    /// True while `template_patch::Patches::prepare` is removing patched-over nodes.
+    in_template_patch: bool,
 }
 impl Dom {
+    pub(crate) fn set_in_template_patch(&mut self, active: bool) {
+        self.iframes.in_template_patch = active;
+    }
     /// Registers a browsing-context document and queues its existing iframes.
     /// Inert/parser-only documents are not watched unless explicitly registered.
     pub fn watch_iframes(&mut self, document: NodeId) -> DomResult<()> {
@@ -154,6 +162,11 @@ impl Dom {
                 _ => {}
             }
         }
+        let change = if change == IframeChange::Disconnected && self.iframes.in_template_patch {
+            IframeChange::DisconnectedInPatch
+        } else {
+            change
+        };
         self.add_ref(node).expect("live iframe");
         self.iframes.events.entry(document).or_default().push(IframeEvent { node, change });
         self.touch_hook();

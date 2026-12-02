@@ -967,10 +967,23 @@ impl Geometry {
         } else {
             client_width.max(o.x1 - (l.border.left + g.0) as f64)
         };
+        // pyro: HTML § 15.3.13: a scrolling `<fieldset>`'s anonymous scrollable content box
+        // excludes its rendered `<legend>`, so the legend's height past the top border is not
+        // part of `scrollHeight`.
+        let legend_extra = if node.primary_styles().is_some_and(|s| {
+            !matches!(s.clone_overflow_y(), style::values::computed::Overflow::Visible | style::values::computed::Overflow::Clip)
+        }) {
+            doc.fieldset_rendered_legend(id).and_then(|lid| doc.get_node(lid)).map_or(0.0, |legend| {
+                let ll = legend.unrounded_layout();
+                ((ll.size.height + ll.margin.top + ll.margin.bottom) - l.border.top).max(0.0) as f64
+            })
+        } else {
+            0.0
+        };
         let scroll_height = if reversed.y {
             client_height.max((l.size.height - l.border.bottom - g.3) as f64 - o.y0)
         } else {
-            client_height.max(o.y1 - (l.border.top + g.2) as f64)
+            client_height.max(o.y1 - (l.border.top + g.2) as f64 - legend_extra)
         };
         Some(LayoutBox {
             x: rect.x0,
