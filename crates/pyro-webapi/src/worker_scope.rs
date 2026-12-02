@@ -2722,6 +2722,9 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                    }
                    const fi = efMap.get(orig);
                    if (!fi || fi.kind !== 'audio') throw new TypeError(\"Failed to construct 'RTCEncodedAudioFrame': parameter 1 is not of type 'RTCEncodedAudioFrame'.\");
+                   if (opts && opts.metadata && opts.metadata.synchronizationSource !== undefined && opts.metadata.synchronizationSource !== fi.meta.synchronizationSource) {
+                     throw new DOMException(\"Failed to construct 'RTCEncodedAudioFrame': Invalid modification of metadata.\", 'InvalidModificationError');
+                   }
                    const meta = Object.assign({}, fi.meta, (opts && opts.metadata) || {});
                    efMap.set(this, { kind: 'audio', data: fi.data.slice(0), meta, written: false });
                  }
@@ -2780,6 +2783,18 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                        const w = this._kfWaiters.shift();
                        if (w) w(m.timestamp);
                      } else if (m.__kind === 'frame' && m.frame && this._readCtrl) {
+                       const fi = efMap.get(m.frame);
+                       if (fi && fi.meta && typeof m.timeOrigin === 'number') {
+                         const delta = m.timeOrigin - g.performance.timeOrigin;
+                         const wNow = g.performance.now();
+                         if (typeof fi.meta.receiveTime === 'number') {
+                           fi.meta.receiveTime = Math.min(wNow, Math.max(0, fi.meta.receiveTime + delta));
+                         }
+                         if (typeof fi.meta.captureTime === 'number') {
+                           const cap = Math.max(0, fi.meta.captureTime + delta);
+                           fi.meta.captureTime = typeof fi.meta.receiveTime === 'number' ? Math.min(fi.meta.receiveTime, cap) : Math.min(wNow, cap);
+                         }
+                       }
                        this._frameSeq.set(m.frame, ++this._nextSeq);
                        try { this._readCtrl.enqueue(m.frame); } catch (_) {}
                      }
