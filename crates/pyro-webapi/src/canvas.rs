@@ -4224,7 +4224,7 @@ impl PageDom {
     pub fn canvas_bitmaps_for_render(&self) -> Vec<(NodeId, u32, u32, Arc<Vec<u8>>, bool)> {
         let list = self.canvas_surfaces.borrow();
         let mut out = Vec::new();
-        for (canvas, surface, space, converted) in list.iter() {
+        for (canvas, surface, space, _, converted) in list.iter() {
             let Some(surface) = surface.upgrade() else {
                 converted.borrow_mut().take();
                 continue;
