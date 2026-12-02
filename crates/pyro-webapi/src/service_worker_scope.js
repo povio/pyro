@@ -80,11 +80,18 @@
       if (!d.dispatching && d.pendingCount === 0) {
         throw new DOMExceptionC("Failed to execute 'waitUntil' on 'ExtendableEvent': The event handler is already finished and no extend lifetime promises are outstanding.", 'InvalidStateError');
       }
+      const trackActivity = this.type !== 'install' && this.type !== 'activate';
+      if (trackActivity && d.pendingCount === 0) native.eventActivity(1);
       d.pendingCount++;
       const p = resolved(promise);
       // "Upon fulfillment or rejection of promise, queue a microtask to decrement the pending
       // promises count": a waitUntil() made by a handler of the same settlement still sees it.
-      const done = () => { queueMicrotaskC(() => { d.pendingCount--; }); };
+      const done = () => {
+        queueMicrotaskC(() => {
+          d.pendingCount--;
+          if (trackActivity && d.pendingCount === 0) native.eventActivity(-1);
+        });
+      };
       p.then(done, done);
       d.promises.push(p);
     }
@@ -711,19 +718,27 @@
   // fetch handler. This worker is running, since it is evaluating.
   function route(job) {
     for (const rule of routerRules) {
-      if (rule.matches(job.request, 'running')) return rule.source;
+      if (rule.matches(job.request, 'running')) return { source: rule.source, matched: true };
     }
-    return { type: 'fetch-event' };
+    return { source: { type: 'fetch-event' }, matched: false };
   }
 
   // The 'cache' source: a match in the (named) cache answers; no entry or a failing lookup is the
   // network's, not the fetch handler's.
   function fromCache(job, source) {
     const options = source.cacheName === undefined ? {} : { cacheName: source.cacheName };
+    native.setRouterTiming(job.id, 'cache', 'cache', true, true);
     self.caches.match(job.request, options).then((response) => {
-      if (response === undefined) native.passthrough(job.id);
-      else settle(job, { response: resolved(response) });
-    }, () => native.passthrough(job.id));
+      if (response === undefined) {
+        native.setRouterTiming(job.id, 'cache', 'network', true, true);
+        native.passthrough(job.id);
+      } else {
+        settle(job, { response: resolved(response) });
+      }
+    }, () => {
+      native.setRouterTiming(job.id, 'cache', 'network', true, true);
+      native.passthrough(job.id);
+    });
   }
 
   // The `fetch` event for `job`, dispatched; null when it cannot be made (the request
@@ -815,14 +830,21 @@
   }
 
   function dispatchFetch(job) {
-    const source = route(job);
+    const { source, matched } = route(job);
+    const hasRules = routerRules.length > 0;
     if (source.type === 'network') {
+      if (hasRules) native.setRouterTiming(job.id, 'network', 'network', false, true);
       native.passthrough(job.id);
       return;
     }
     if (source.type === 'cache') {
       fromCache(job, source);
       return;
+    }
+    if (hasRules) {
+      const matchedName = !matched ? '' : source.type === 'race' ? 'race-network-and-fetch-handler' : 'fetch-event';
+      const finalName = !matched ? '' : 'fetch-event';
+      native.setRouterTiming(job.id, matchedName, finalName, false, false);
     }
     // 'race': the network request starts before the handler runs (it may run long); the native
     // side answers with the first good response, and `passthrough` below means "the network's".

@@ -1586,7 +1586,19 @@ fn navigation_redirect_stop(browser: &Browser, page: PageId) -> Option<std::sync
 fn hop_sink(hops: std::sync::Arc<NavigationHops>) -> pyro_net::ResponseSink {
     let mut redirect: Option<pyro_net::ResponseHead> = None;
     Box::new(move |event| match event {
-        pyro_net::ResponseEvent::Response(head) if head.kind == pyro_net::ResponseKind::OpaqueRedirect => redirect = Some(head),
+        pyro_net::ResponseEvent::Response(mut head) => {
+            let is_followable_redirect = matches!(head.status.as_u16(), 301 | 302 | 303 | 307 | 308)
+                && head.headers.contains_key(pyro_net::http::header::LOCATION);
+            if is_followable_redirect {
+                redirect = Some(head);
+            } else {
+                if head.kind == pyro_net::ResponseKind::OpaqueRedirect {
+                    head.kind = pyro_net::ResponseKind::Basic;
+                }
+                forward_hop_event(&hops, pyro_net::ResponseEvent::Response(head));
+            }
+        }
+        pyro_net::ResponseEvent::Data(_) if redirect.is_some() => {}
         pyro_net::ResponseEvent::Finished { .. } if redirect.is_some() => {
             let Some(head) = redirect.take() else { return };
             let handle = hops.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).handle.clone();

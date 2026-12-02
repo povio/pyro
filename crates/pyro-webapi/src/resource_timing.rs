@@ -259,6 +259,10 @@ pub struct ResourceEntry {
     pub content_encoding: &'static str,
     pub render_blocking: bool,
     pub delivery_type: &'static str,
+    pub worker_router_evaluation_start: f64,
+    pub worker_cache_lookup_start: f64,
+    pub worker_matched_router_source: &'static str,
+    pub worker_final_router_source: &'static str,
     pub server_timing: Vec<crate::server_timing::Metric>,
 }
 
@@ -310,11 +314,28 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     let t = &r.timing;
     // A step never comes before the one it follows (clamped forward).
     let after = |floor: f64, t: Option<Instant>| t.map_or(floor, |t| ms(t).max(floor));
+    // Service Worker Static Routing API timing fields.
+    if let Some(eval_start) = t.worker_router_evaluation_start {
+        e.worker_router_evaluation_start = ms(eval_start).max(start).max(0.1);
+    }
+    if let Some(cache_start) = t.worker_cache_lookup_start {
+        e.worker_cache_lookup_start = ms(cache_start).max(e.worker_router_evaluation_start).max(start).max(0.1);
+    }
+    if let Some(matched) = t.worker_matched_router_source {
+        e.worker_matched_router_source = matched;
+    }
+    if let Some(final_src) = t.worker_final_router_source {
+        e.worker_final_router_source = final_src;
+    }
     // A service worker's fetch handling: `workerStart` lies between `startTime` and `fetchStart`
     // (and `redirectStart`), and is exposed whatever the Timing-Allow-Origin check says.
     if let Some(worker) = t.worker_start {
-        e.worker_start = ms(worker).max(start).max(0.1);
+        e.worker_start = ms(worker).max(e.worker_router_evaluation_start).max(start).max(0.1);
         e.fetch_start = e.worker_start;
+    } else if e.worker_cache_lookup_start > 0.0 {
+        e.fetch_start = e.fetch_start.max(e.worker_cache_lookup_start);
+    } else if e.worker_router_evaluation_start > 0.0 {
+        e.fetch_start = e.fetch_start.max(e.worker_router_evaluation_start);
     }
     if t.redirect_count > 0 {
         e.redirect_start = e.worker_start.max(start);
@@ -390,11 +411,16 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     };
     e.delivery_type = if r.prefetched {
         "navigational-prefetch"
+    } else if t.worker_final_router_source == Some("cache") {
+        "cache-storage"
     } else if r.from_cache || t.revalidated {
         "cache"
     } else {
         ""
     };
+    if t.worker_final_router_source == Some("cache") {
+        e.fetch_start = e.response_start;
+    }
     e
 }
 

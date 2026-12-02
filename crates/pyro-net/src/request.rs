@@ -457,8 +457,14 @@ impl PrefetchRedirectStop {
 
     /// Whether a navigation to `target` would go through a worker of one of the scopes.
     pub fn stops_at(&self, target: &Url) -> bool {
-        let partition = crate::cookies::partition_key(target);
         let text = target.as_str().split('#').next().unwrap_or("");
+        if self.navigation {
+            // Navigation hops return to the browser thread where `service_worker_route`
+            // performs the exact partition/site/scope match (cross-site iframes use the
+            // top-level partition, which differs from `partition_key(target)`).
+            return self.scopes.iter().any(|(_, scope)| text.starts_with(scope.as_str()));
+        }
+        let partition = crate::cookies::partition_key(target);
         self.scopes.iter().any(|(p, scope)| *p == partition && text.starts_with(scope.as_str()))
     }
 }
