@@ -173,6 +173,32 @@ for arch in x64 arm64; do
     echo "$out/$base.tar.gz"
 done
 
+windows_assets=()
+if [[ -d "$in/windows-x64" ]]; then
+    base="pyro-rust-v$version-windows-x64"
+    dir="$out/$base"
+    rm -rf "${dir:?}"
+    mkdir -p "$dir/pyro-client" "$dir/third-party/JavaScriptCore"
+    cp -R "$in/windows-x64/." "$dir/"
+    rm -f "$dir/MANIFEST.sha256"
+    [[ -f "$dir/pyro.exe" ]] || fail "$base is missing pyro.exe"
+    [[ -f "$dir/pyro-snapshot-compare.exe" ]] || fail "$base is missing pyro-snapshot-compare.exe"
+    cp "$root/LICENSE" "$root/NOTICE" "$dir/"
+    tar xzf "$client" -C "$dir/pyro-client" --strip-components=1
+    cp -R "$in/jsc-licenses" "$dir/third-party/JavaScriptCore/licenses"
+    rev="$(tr -d '[:space:]' < "$in/jsc/inputs/REVISION")"
+    {
+        echo "WebKit $rev"
+        echo "Patched JavaScriptCore is statically linked into pyro.exe; the ICU DLLs it loads are beside pyro.exe."
+        echo "Matching already-patched source, original notices, patches and build instructions: $source_asset"
+        echo "https://github.com/povio/pyro/releases/download/v$version/$source_asset"
+    } > "$dir/third-party/JavaScriptCore/SOURCE.txt"
+    no_manifest "$dir"
+    (cd "$out" && zip -qr "$base.zip" "$base")
+    echo "$out/$base.zip"
+    windows_assets+=("$base.zip")
+fi
+
 cp "$client" "$out/"
 cd "$out"
 shasum -a 256 "$source_asset" \
@@ -181,5 +207,6 @@ shasum -a 256 "$source_asset" \
     "pyro-rust-v$version-macos-x64.tar.gz" \
     "pyro-rust-v$version-linux-x64.tar.gz" \
     "pyro-rust-v$version-linux-arm64.tar.gz" \
+    "${windows_assets[@]}" \
     "povio-pyro-$version.tgz" > SHA256SUMS.txt
 cat SHA256SUMS.txt

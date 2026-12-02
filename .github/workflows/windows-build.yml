@@ -1,0 +1,125 @@
+name: Windows build
+
+# Builds the Windows x64 browser (linked statically against patched JavaScriptCore,
+# with ICU DLLs staged beside pyro.exe) and pyro-snapshot-compare.exe.
+# Called by publish-npm.yml on final releases (not RCs), and triggered on PRs
+# that touch the Windows build pipeline.
+on:
+  workflow_call:
+    inputs:
+      version:
+        type: string
+        required: true
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - '.github/workflows/windows-build.yml'
+      - '.github/workflows/jsc-windows.yml'
+      - 'scripts/jsc/build-windows.ps1'
+      - 'crates/pyro-jsc-sys/build.rs'
+      - 'crates/pyro-jsc-sys/webkit/patches/0045-windows-build.patch'
+      - 'crates/pyro-vpx-sys/build.rs'
+
+permissions:
+  contents: read
+
+jobs:
+  jsc:
+    uses: ./.github/workflows/jsc-windows.yml
+
+  build:
+    needs: jsc
+    runs-on: windows-2022
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - uses: actions/download-artifact@v4
+        if: inputs.version != ''
+        with:
+          name: release-manifests
+          path: .
+      - uses: actions/download-artifact@v4
+        with:
+          name: patched-jsc-windows-x64
+          path: patched-jsc
+      - uses: ./.github/actions/rust-setup
+        id: rust
+        with:
+          cache-key: release-registry-windows-x64
+          save-cache: 'true'
+          target: x86_64-pc-windows-msvc
+      - name: Install NASM and make for libvpx / libjpeg-turbo / OpenH264
+        shell: pwsh
+        run: |
+          choco install -y --no-progress nasm make strawberryperl
+          $env:PATH = "C:\Program Files\NASM;C:\Strawberry\perl\bin;C:\ProgramData\chocolatey\bin;$env:PATH"
+          nasm -v
+          make --version
+      - name: Build browser with rendering and comparison worker
+        shell: pwsh
+        env:
+          PYRO_JSC_DIR: ${{ github.workspace }}\patched-jsc
+          SCCACHE_GHA_ENABLED: 'true'
+          RUSTC_WRAPPER: sccache
+          SH: C:\Program Files\Git\bin\sh.exe
+        run: |
+          $env:PATH = "C:\Program Files\NASM;C:\Strawberry\perl\bin;C:\ProgramData\chocolatey\bin;$env:PATH"
+          cargo build --locked --release --package pyro --package pyro-render --features render --target x86_64-pc-windows-msvc
+      - name: Compiler-cache stats and shutdown
+        if: always() && steps.rust.outcome == 'success'
+        shell: pwsh
+        run: |
+          sccache --show-stats
+          sccache --stop-server
+      - name: Verify and stage Windows binaries
+        shell: pwsh
+        env:
+          INPUT_VERSION: ${{ inputs.version }}
+        run: |
+          $version = if ($env:INPUT_VERSION) {
+            $env:INPUT_VERSION
+          } else {
+            ((Get-Content Cargo.toml) | Select-String -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value
+          }
+          $binary = 'target\x86_64-pc-windows-msvc\release\pyro.exe'
+          $comparator = 'target\x86_64-pc-windows-msvc\release\pyro-snapshot-compare.exe'
+          New-Item -ItemType Directory -Force -Path 'archive\windows-x64', 'native\win32-x64' | Out-Null
+          Copy-Item $binary 'archive\windows-x64\pyro.exe'
+          Copy-Item $comparator 'archive\windows-x64\pyro-snapshot-compare.exe'
+          Copy-Item $binary 'native\win32-x64\pyro.exe'
+          if (Test-Path 'patched-jsc\bin') {
+            Get-ChildItem 'patched-jsc\bin' -Filter 'icu*.dll' | ForEach-Object {
+              Copy-Item $_.FullName 'archive\windows-x64\'
+              Copy-Item $_.FullName 'native\win32-x64\'
+            }
+          }
+          $ver = & 'archive\windows-x64\pyro.exe' version
+          Write-Host $ver
+          if (-not ($ver -contains "pyro $version")) {
+            throw "unexpected version output: $ver (expected pyro $version)"
+          }
+          $evalOut = & 'archive\windows-x64\pyro.exe' eval -e 'console.log("windows-smoke-ok")'
+          if ($evalOut.Trim() -ne 'windows-smoke-ok') {
+            throw "unexpected eval output: $evalOut"
+          }
+      - name: Write the artifact manifest
+        if: inputs.version != ''
+        shell: bash
+        run: scripts/release/artifact-manifest.sh write archive/windows-x64
+      - uses: actions/upload-artifact@v4
+        if: inputs.version != ''
+        with:
+          name: archive-windows-x64
+          path: archive/windows-x64/
+          if-no-files-found: error
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        if: inputs.version != ''
+        with:
+          name: native-windows-x64
+          path: native/
+          if-no-files-found: error
+          retention-days: 7

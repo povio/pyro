@@ -302,7 +302,7 @@ pub struct ServeOptions {
     pub fonts: Vec<PathBuf>,
     /// `--parent-pid` (or `PYRO_PARENT_PID`): exit with this
     /// process ([`crate::lifetime`]).
-    pub parent_pid: Option<libc::pid_t>,
+    pub parent_pid: Option<crate::lifetime::Pid>,
 }
 
 impl ServeOptions {
@@ -474,8 +474,8 @@ fn parse_scrollbars(flag: &str, value: &str) -> Result<bool, String> {
 /// Environment equivalent of `--parent-pid`.
 pub const PARENT_PID_ENV: &str = "PYRO_PARENT_PID";
 
-fn parse_pid(value: &str) -> Result<libc::pid_t, String> {
-    match value.trim().parse::<libc::pid_t>() {
+fn parse_pid(value: &str) -> Result<crate::lifetime::Pid, String> {
+    match value.trim().parse::<crate::lifetime::Pid>() {
         Ok(pid) if pid > 0 => Ok(pid),
         _ => Err(format!("--parent-pid: '{value}' is not a process id")),
     }
@@ -751,9 +751,12 @@ pub fn serve_main(args: &[String]) -> ExitCode {
             if let Err(e) = waiting.wait_ready() {
                 eprintln!("pyro serve: --fork: {e}");
                 crate::fork::cleanup_for_exit();
+                #[cfg(unix)]
                 // SAFETY: ends the process without static destructors
                 // while the server thread runs.
                 unsafe { libc::_exit(1) };
+                #[cfg(not(unix))]
+                std::process::exit(1);
             }
         });
         if let Err(e) = watch {

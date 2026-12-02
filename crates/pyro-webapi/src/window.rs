@@ -711,7 +711,16 @@ pub(crate) fn platform(page: &PageDom) -> String {
         .value
         .as_ref()
         .and_then(|v| v.platform.clone())
-        .unwrap_or_else(|| if cfg!(target_os = "macos") { "MacIntel" } else { "Linux x86_64" }.into())
+        .unwrap_or_else(|| {
+            if cfg!(target_os = "macos") {
+                "MacIntel"
+            } else if cfg!(target_os = "windows") {
+                "Win32"
+            } else {
+                "Linux x86_64"
+            }
+            .into()
+        })
 }
 
 /// HTML "navigator compatibility mode": Chrome if the user agent string contains "Chrome", else WebKit if it

@@ -1,0 +1,56 @@
+Pyro patch 0045: Windows JSCOnly build guards for JSFork.cpp.
+
+Windows JSCOnly builds with USE(SYSTEM_MALLOC) and without pthreads:
+- <bmalloc/BPlatform.h> and libpas headers/symbols are not built; guard them with
+  !USE(SYSTEM_MALLOC).
+- Thread::didForkInChild() is declared under #if USE(PTHREADS) in Threading.h;
+  guard the call site the same way.
+
+diff --git a/Source/JavaScriptCore/API/JSFork.cpp b/Source/JavaScriptCore/API/JSFork.cpp
+--- a/Source/JavaScriptCore/API/JSFork.cpp
++++ b/Source/JavaScriptCore/API/JSFork.cpp
+@@ -37,12 +37,14 @@
+ #include "VM.h"
+ #include "VMTraps.h"
+ #include <wtf/CryptographicallyRandomNumber.h>
++#if !USE(SYSTEM_MALLOC)
+ #include <bmalloc/BPlatform.h>
++#endif
+ #include <wtf/AutomaticThread.h>
+ #include <wtf/Threading.h>
+ 
+ WTF_IGNORE_WARNINGS_IN_THIRD_PARTY_CODE_BEGIN
+-#if BUSE(LIBPAS)
++#if !USE(SYSTEM_MALLOC) && BUSE(LIBPAS)
+ #include <bmalloc/bmalloc_prefault_supply.h>
+ #include <bmalloc/pas_page_malloc.h>
+ #include <bmalloc/pas_scavenger.h>
+@@ -72,7 +74,7 @@ bool JSPrepareForFork(JSContextGroupRef group, double timeoutSeconds)
+         if (vm.heap.collectionScope())
+             vm.heap.collectNow(Sync, CollectionScope::Full);
+     }
+-#if BUSE(LIBPAS)
++#if !USE(SYSTEM_MALLOC) && BUSE(LIBPAS)
+     bmalloc_prefault_supply_suspend();
+     pas_scavenger_suspend();
+ #endif
+@@ -85,15 +87,17 @@ bool JSPrepareForFork(JSContextGroupRef group, double timeoutSeconds)
+ void JSDidFork(bool isChild)
+ {
+     if (isChild) {
+-#if BUSE(LIBPAS)
++#if !USE(SYSTEM_MALLOC) && BUSE(LIBPAS)
+         pas_thread_local_cache_did_fork_in_child();
+ #endif
++#if USE(PTHREADS)
+         Thread::currentSingleton().didForkInChild();
++#endif
+         cryptographicallyRandomNumberDidForkInChild();
+         VMTraps::recreateQueueAfterFork();
+     }
+     VMTraps::releaseQueueAfterFork();
+-#if BUSE(LIBPAS)
++#if !USE(SYSTEM_MALLOC) && BUSE(LIBPAS)
+     pas_scavenger_resume();
+     bmalloc_prefault_supply_resume();
+ #endif
