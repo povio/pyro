@@ -402,48 +402,19 @@ fn ray_transform(
         }
     };
     let length = if length.is_finite() { length } else { 0.0 };
-    let mut distance = box_styles.offset_distance.resolve(CSSPixelLength::new(length as f32)).px() as f64;
+    let length = if ray.contain {
+        // CSS Motion Path 1 § 3.1 (`ray()` with `contain`): reduce the path length by half the
+        // box's larger side, clamping to 0 when the box is already larger than the ray.
+        let half = (reference_box.width().px() as f64).max(reference_box.height().px() as f64) / 2.0;
+        (length - half).max(0.0)
+    } else {
+        length
+    };
+    let distance = box_styles.offset_distance.resolve(CSSPixelLength::new(length as f32)).px() as f64;
     let rotate = &box_styles.offset_rotate;
     let mut angle = rotate.angle.radians64();
     if rotate.auto {
         angle += (theta - 90.0).to_radians();
-    }
-    if ray.contain {
-        // The box's corners about the anchor point, turned: each must stay within the circle of
-        // the ray's length about its start, which bounds the distance to an interval per corner.
-        let size = (reference_box.width().px() as f64, reference_box.height().px() as f64);
-        let corners = [(0.0, 0.0), (size.0, 0.0), (size.0, size.1), (0.0, size.1)]
-            .map(|(x, y)| Affine::rotate(angle) * (kurbo::Point::new(x, y) - frame.anchor.to_vec2()))
-            .map(|p| p.to_vec2());
-        let range = |radius: f64| {
-            corners.iter().try_fold((f64::NEG_INFINITY, f64::INFINITY), |(lo, hi), c| {
-                let b = direction.dot(*c);
-                let disc = b * b - (c.hypot2() - radius * radius);
-                if disc < 0.0 {
-                    return None;
-                }
-                let root = disc.sqrt();
-                let (a, z) = (lo.max(-b - root), hi.min(-b + root));
-                (a <= z).then_some((a, z))
-            })
-        };
-        // Chrome keeps half the box's larger side from the end of the ray, whatever the anchor
-        // and direction (measured); the circle test decides only whether the box fits at all.
-        let half = size.0.max(size.1) / 2.0;
-        distance = match range(length) {
-            Some(_) if length >= half => distance.clamp(-(length - half), length - half),
-            Some((lo, hi)) => distance.clamp(lo, hi),
-            // Too big to fit at any distance: the shortest ray it fits in, at the one distance
-            // it fits there (CSS Motion Path 1: the path length is increased).
-            None => {
-                let (mut lo, mut hi) = (length, corners.iter().map(|c| c.hypot()).fold(length, f64::max) * 2.0 + 1.0);
-                for _ in 0..60 {
-                    let mid = (lo + hi) / 2.0;
-                    if range(mid).is_some() { hi = mid } else { lo = mid }
-                }
-                range(hi).map_or(0.0, |(a, z)| (a + z) / 2.0)
-            }
-        };
     }
     let point = start + direction * distance;
     Some(frame.place(point, angle))
