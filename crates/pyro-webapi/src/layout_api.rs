@@ -982,7 +982,7 @@ pub(crate) fn scroll_into_view<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> 
     } else if !arg.is_undefined() && !arg.is_null() && !arg.to_bool() {
         block = ScrollAlign::End;
     }
-    let page = n.page();
+    let page = &owner_page(n);
     let waiter = perform_scroll(page, behavior, &[], |dom, layout| {
         let moved = if nearest {
             layout.scroll_into_view_nearest_script_targets(dom, n.id, block, inline)
@@ -1003,7 +1003,7 @@ fn scroll_target_node(target: &pyro_dom::layout::ScrollTarget) -> Option<NodeId>
 
 pub(crate) fn scroll_into_view_if_needed<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
     let center_if_needed = a.get(0).is_undefined() || a.get(0).to_bool();
-    let page = n.page();
+    let page = &owner_page(n);
     let moved =
         page.layout.borrow_mut().scroll_into_view_if_needed_script_targets(&page.dom.borrow(), n.id, center_if_needed);
     fire_scroll_targets(page, moved);
