@@ -342,6 +342,19 @@
 
   const exports = {
     TrustedHTML, TrustedScript, TrustedScriptURL, TrustedHTMLParserOptions, TrustedTypePolicy, TrustedTypePolicyFactory, SecurityPolicyViolationEvent,
+    // Constructs the SecurityPolicyViolationEvent for native dispatch (so no JS frame sits on
+    // the stack during dispatch, allowing microtask checkpoints between listeners in shadow trees).
+    makeViolationEvent(init) {
+      const doc = typeof global.document === 'object' && global.document !== null ? global.document : null;
+      const full = {
+        bubbles: true, composed: true,
+        documentURI: native.documentURI(doc === null ? String_(global.location?.href ?? '') : ''),
+        referrer: doc === null ? '' : String_(doc.referrer ?? ''),
+      };
+      const names = keys(init);
+      for (let n = 0; n < names.length; n++) full[names[n]] = init[names[n]];
+      return new SecurityPolicyViolationEvent('securitypolicyviolation', full);
+    },
     // A violation of another directive (csp.rs, already in its own task): fired at `target` (a
     // connected element), else the document, else the global (a worker).
     dispatchViolation(target, init) {

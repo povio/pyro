@@ -627,6 +627,8 @@ impl JsClass for Node {
                 dom = page.dom.borrow_mut();
             }
             dom.append_child(n.id, c).js()?;
+            drop(dom);
+            page.resolve_inline_styles();
             Ok(a.get(0))
         });
         def.method("insertBefore", 2, |s, n, a| {

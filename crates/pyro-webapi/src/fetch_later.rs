@@ -216,7 +216,15 @@ fn fetch_later<'s>(s: &Scope<'s>, input: Value<'s>, init: Value<'s>) -> JsResult
     let length = total_request_length(&request);
     let available = available_quota(&page, &origin);
     if available < length {
-        return Err(quota_exceeded(s, length, available));
+        let other_doc_pending = page
+            .fetch_state
+            .deferred
+            .pool()
+            .records
+            .borrow()
+            .iter()
+            .any(|r| r.pending() && r.owner != page.id());
+        return Err(quota_exceeded(s, (!other_doc_pending).then_some((length, available))));
     }
     let activated = Rc::new(Cell::new(false));
     let record = Rc::new(DeferredRecord {
@@ -257,13 +265,15 @@ fn fetch_later<'s>(s: &Scope<'s>, input: Value<'s>, init: Value<'s>) -> JsResult
 
 /// A `QuotaExceededError` whose `requested` is the request's total length and `quota` the quota
 /// still available (a plain DOMException of that name if page script replaced the interface).
-fn quota_exceeded(s: &Scope<'_>, requested: usize, available: usize) -> JsError {
+fn quota_exceeded(s: &Scope<'_>, amounts: Option<(usize, usize)>) -> JsError {
     const MESSAGE: &str = "fetchLater: the deferred-fetch quota is exceeded.";
     let made = (|| {
         let ctor = s.global().get("QuotaExceededError").ok()?.as_object()?;
         let options = s.object();
-        options.set_atom("requested", s.number(requested as f64)).ok()?;
-        options.set_atom("quota", s.number(available as f64)).ok()?;
+        if let Some((requested, available)) = amounts {
+            options.set_atom("requested", s.number(requested as f64)).ok()?;
+            options.set_atom("quota", s.number(available as f64)).ok()?;
+        }
         ctor.construct(&[s.string(MESSAGE), options.value()]).ok()
     })();
     match made {
