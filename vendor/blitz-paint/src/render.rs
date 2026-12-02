@@ -6953,9 +6953,17 @@ impl ElementCx<'_, '_> {
         let border_box = style.get_position().box_sizing == style::computed_values::box_sizing::T::BorderBox
             || child.column_fragments().is_some_and(|columns| columns.nested.is_some());
         let nested_multicol = child.column_fragments().is_some();
+        let css_border_top = if style.get_border().border_top_style.none_or_hidden() {
+            0.0
+        } else {
+            style.get_border().border_top_width.0.to_f32_px()
+        };
         drop(style);
         let layout = *child.final_layout();
-        if clone && child.element_data().is_some() && layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01 {
+        let has_in_flow_child = child.layout_children.borrow().as_deref().is_some_and(|kids| {
+            kids.iter().any(|&cid| !tree[cid].is_out_of_flow())
+        });
+        if clone && child.element_data().is_some() && (layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01 || has_in_flow_child) {
             let mut origin = Vec2::new(layout.location.x as f64, layout.location.y as f64);
             let mut at = child.layout_parent.get();
             let mut steps = 0;
@@ -6972,10 +6980,11 @@ impl ElementCx<'_, '_> {
                 let (top, bottom) = (origin.y as f32, origin.y as f32 + layout.size.height);
                 let (cut_start, cut_end) = (top < start - 0.01, bottom > end + 0.01);
                 if (cut_start || cut_end) && bottom > start + 0.01 && top < end - 0.01 {
+                    let clone_border_top = css_border_top.min(layout.border.top);
                     let (above, below) = if border_box {
                         (0.0, 0.0)
                     } else {
-                        (layout.border.top + layout.padding.top, layout.border.bottom + layout.padding.bottom)
+                        (clone_border_top + layout.padding.top, layout.border.bottom + layout.padding.bottom)
                     };
                     let from = if cut_start { start - above } else { top };
                     let col_bottom = tree[container]
@@ -6993,6 +7002,9 @@ impl ElementCx<'_, '_> {
                         bottom
                     };
                     let mut piece = layout;
+                    if cut_start {
+                        piece.border.top = clone_border_top;
+                    }
                     piece.size.height = (to - from).max(0.0);
                     let box_transform = transform.pre_translate(Vec2::new(origin.x * self.scale, from as f64 * self.scale));
                     let cx = self.context.element_cx(child, piece, box_transform, None);

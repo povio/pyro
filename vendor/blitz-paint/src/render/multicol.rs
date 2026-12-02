@@ -281,9 +281,12 @@ impl ElementCx<'_, '_> {
             // pyro: a box of `box-decoration-break: clone` that holds its content ends its fragment
             // with its own block-end border and padding, drawn by `draw_clone_fragment` (for the
             // container's own children) over that room: a background drawn here would cover them.
+            let has_in_flow_child = node.layout_children.borrow().as_deref().is_some_and(|kids| {
+                kids.iter().any(|&cid| !tree[cid].is_out_of_flow())
+            });
             let cloned = style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone
                 && style.get_position().box_sizing != style::computed_values::box_sizing::T::BorderBox
-                && layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01
+                && (layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01 || has_in_flow_child)
                 && layout.border.bottom + layout.padding.bottom > 0.0;
             if !cloned {
                 // pyro: an auto-height grid breaking cleanly between rows (no in-flow item

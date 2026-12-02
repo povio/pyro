@@ -4001,7 +4001,7 @@ impl BaseDocument {
                 if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON {
                     found.overflow_continuations.insert(child_id, child_top + layout.scrollable_overflow_rect.bottom());
                 }
-                Self::record_fragmentable_decorations(&style, layout, child_top, child_bottom, found);
+                self.record_fragmentable_decorations(child_id, &style, layout, child_top, child_bottom, found);
                 // pyro: not into a column spanner: it is a row of its own, and what overflows it
                 // is no content of the columns after it (WPT css-multicol
                 // `spanner-fragmentation-005`).
@@ -4044,7 +4044,7 @@ impl BaseDocument {
                     }
                 }
             } else if fragmentable_flex_or_grid(child, &style) {
-                Self::record_fragmentable_decorations(&style, layout, child_top, child_bottom, found);
+                self.record_fragmentable_decorations(child_id, &style, layout, child_top, child_bottom, found);
                 let clips_y = style.get_box().overflow_y == Overflow::Clip;
                 let clip_mark = clips_y.then(|| (
                     found.bottom,
@@ -4208,6 +4208,8 @@ impl BaseDocument {
     /// pyro: records `break-inside: avoid`, block-start/end border+padding unbreakable ranges,
     /// and `box-decoration-break: clone` insets for any fragmentable container (block, flex, grid).
     fn record_fragmentable_decorations(
+        &self,
+        node_id: crate::NodeId,
         style: &ComputedValues,
         layout: &taffy::Layout,
         child_top: f32,
@@ -4242,10 +4244,19 @@ impl BaseDocument {
             found.whole.push(tail);
         }
         // pyro: a box of `box-decoration-break: clone` repeats its borders and padding in
-        // each fragment.
-        let holds_content = layout.scrollable_overflow_rect.bottom() <= layout.size.height + EPSILON;
+        // each fragment. Skip only when overflow comes solely from out-of-flow descendants
+        // with no in-flow children (WPT `box-decoration-break-clone-005.tentative`).
+        let has_in_flow_child = self.nodes[node_id].layout_children.borrow().as_deref().is_some_and(|kids| {
+            kids.iter().any(|&cid| !self.nodes[cid].is_out_of_flow())
+        });
+        let holds_content = layout.scrollable_overflow_rect.bottom() <= layout.size.height + EPSILON || has_in_flow_child;
         if style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone && holds_content {
-            let top_inset = layout.border.top + layout.padding.top;
+            let css_border_top = if style.get_border().border_top_style.none_or_hidden() {
+                0.0
+            } else {
+                style.get_border().border_top_width.0.to_f32_px()
+            };
+            let top_inset = css_border_top.min(layout.border.top) + layout.padding.top;
             let bottom_inset = layout.border.bottom + layout.padding.bottom;
             let content = (layout.size.height - top_inset - bottom_inset).max(0.0);
             let step = content.min(1.0);
@@ -4332,7 +4343,7 @@ impl BaseDocument {
                 found.strict.push((item_top, item_bottom));
             }
         } else if fragmentable(item, item_style) {
-            Self::record_fragmentable_decorations(item_style, item_layout, item_top, item_bottom, found);
+            self.record_fragmentable_decorations(item_id, item_style, item_layout, item_top, item_bottom, found);
             let clips_y = item_style.get_box().overflow_y == Overflow::Clip;
             let clip_mark = clips_y.then(|| (
                 found.bottom,
@@ -4348,7 +4359,7 @@ impl BaseDocument {
                 Self::clamp_clipped_breaks(found, item_bottom, prev_bottom, s0, l0, w0, g0, f0, fa0);
             }
         } else if fragmentable_flex_or_grid(item, item_style) {
-            Self::record_fragmentable_decorations(item_style, item_layout, item_top, item_bottom, found);
+            self.record_fragmentable_decorations(item_id, item_style, item_layout, item_top, item_bottom, found);
             let clips_y = item_style.get_box().overflow_y == Overflow::Clip;
             let clip_mark = clips_y.then(|| (
                 found.bottom,
@@ -4720,7 +4731,7 @@ impl BaseDocument {
                     matches!(&el.detailed_layout_info, taffy::DetailedLayoutInfo::Grid(sub) if sub.rows.subgrid)
                 });
                 if is_row_subgrid && fragmentable_flex_or_grid(child, &style) {
-                    Self::record_fragmentable_decorations(&style, layout, item_top, item_bottom, found);
+                    self.record_fragmentable_decorations(child_id, &style, layout, item_top, item_bottom, found);
                     stack.push((child_id, item_top, layout.size));
                     continue;
                 }
@@ -5003,7 +5014,7 @@ impl BaseDocument {
                 prev_cap = Some((cap_bottom, cap_layout.margin.bottom));
                 found.bottom = found.bottom.max(cap_bottom);
                 if fragmentable(cap, &cap_style) {
-                    Self::record_fragmentable_decorations(&cap_style, cap_layout, cap_top, cap_bottom, found);
+                    self.record_fragmentable_decorations(cap_id, &cap_style, cap_layout, cap_top, cap_bottom, found);
                     crate::util::ensure_stack(|| self.collect_breaks(cap_id, cap_top, found, None, trims));
                 } else {
                     found.strict.push((cap_top, cap_bottom));
