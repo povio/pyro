@@ -540,8 +540,8 @@ impl Descent<'_> {
         for line in text.layout.lines() {
             let mut origin = origin * geometry::line_slot(doc, root_id, &line.metrics(), scale);
             if let Some(shift) = &columns {
-                let top = line_origin * kurbo::Point::new(0.0, line.metrics().block_min_coord as f64 / scale);
-                origin = shift(top.y) * origin;
+                let top = geometry::line_block_start(doc, root_id, line_origin, &line.metrics(), scale);
+                origin = shift(top) * origin;
             }
             for item in line.items() {
                 let (start, r) = geometry::inline_item_rect(&line, &item, scale, text.layout.is_rtl());
