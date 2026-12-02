@@ -270,7 +270,6 @@ pub struct PageDom {
     window_chrome: Cell<(bool, i32, i32)>,
     /// Each realm's original `Object.defineProperty` ([Replaceable] setters).
     pub(crate) define_properties: RefCell<FxHashMap<RealmId, Persistent>>,
-    pub(crate) rect_value_fn: RefCell<FxHashMap<RealmId, Persistent>>,
     /// MessagePorts whose peer was collected; their pins are reconciled at
     /// the next `after_task` (recorded from `Drop`, which must not run JS).
     pub(crate) pending_port_reconcile: RefCell<Vec<std::rc::Weak<crate::message_channel::PortInner>>>,
@@ -1330,7 +1329,6 @@ impl PageDom {
             worker_wire: RefCell::new(FxHashMap::default()),
             workers: RefCell::new(Vec::new()),
             define_properties: RefCell::new(FxHashMap::default()),
-            rect_value_fn: RefCell::new(FxHashMap::default()),
             pending_port_reconcile: RefCell::new(Vec::new()),
             last_removals: Cell::new(u64::MAX),
             next_event: Cell::new(1),
@@ -1934,7 +1932,6 @@ impl PageDom {
         drop(self.structured_clones.take());
         drop(self.worker_wire.take());
         drop(self.define_properties.take());
-        drop(self.rect_value_fn.take());
         drop(self.event_unforgeables.take());
         drop(self.document_unforgeables.take());
         drop(self.event_clock.take());
