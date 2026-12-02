@@ -308,6 +308,141 @@ pub(crate) fn svg_fragment_source(node: &Node) -> String {
     svg_source_at(node, 1)
 }
 
+/// Locale-appropriate CJK fallback font family list for SVG `lang` / `xml:lang`.
+fn svg_lang_cjk_fallback(lang: &str) -> Option<&'static str> {
+    let lower = lang.trim().to_ascii_lowercase();
+    let primary = lower.split('-').next().unwrap_or("");
+    match primary {
+        "ja" => Some("'Hiragino Kaku Gothic ProN','Hiragino Sans','Hiragino Sans GB','Noto Sans CJK JP',sans-serif"),
+        "zh" => {
+            if lower.contains("tw") || lower.contains("hk") || lower.contains("mo") || lower.contains("hant") {
+                Some("'PingFang TC','Songti TC','Noto Sans CJK TC',sans-serif")
+            } else {
+                Some("'PingFang SC','Songti SC','STHeiti','Noto Sans CJK SC',sans-serif")
+            }
+        }
+        "ko" => Some("'Apple SD Gothic Neo','AppleGothic','Noto Sans CJK KR',sans-serif"),
+        _ => None,
+    }
+}
+
+/// Expands consecutive `Z`/`z` commands in an SVG path `d` attribute into explicit
+/// zero-length subpaths (`M x y L x y Z`) so `usvg` places `marker-mid` at each
+/// implicit subpath vertex (SVG 2 § 9.3.3). Returns `None` if no consecutive `Z`/`z` exist.
+fn expand_consecutive_closepath_for_markers(d: &str) -> Option<String> {
+    use svgtypes::{PathParser, PathSegment};
+    let mut segs = Vec::new();
+    let mut prev_close = false;
+    let mut has_consecutive = false;
+    for seg in PathParser::from(d) {
+        let seg = seg.ok()?;
+        let is_close = matches!(seg, PathSegment::ClosePath { .. });
+        if is_close && prev_close {
+            has_consecutive = true;
+        }
+        prev_close = is_close;
+        segs.push(seg);
+    }
+    if !has_consecutive {
+        return None;
+    }
+    let mut out = String::with_capacity(d.len() + 32);
+    let mut cx = 0.0f64;
+    let mut cy = 0.0f64;
+    let mut sx = 0.0f64;
+    let mut sy = 0.0f64;
+    let mut prev_was_close = false;
+    for seg in segs {
+        match seg {
+            PathSegment::MoveTo { abs, x, y } => {
+                if abs {
+                    cx = x;
+                    cy = y;
+                } else {
+                    cx += x;
+                    cy += y;
+                }
+                sx = cx;
+                sy = cy;
+                prev_was_close = false;
+                let _ = write!(out, "M{} {} ", num(cx), num(cy));
+            }
+            PathSegment::LineTo { abs, x, y } => {
+                if abs { cx = x; cy = y; } else { cx += x; cy += y; }
+                prev_was_close = false;
+                let _ = write!(out, "L{} {} ", num(cx), num(cy));
+            }
+            PathSegment::HorizontalLineTo { abs, x } => {
+                if abs { cx = x; } else { cx += x; }
+                prev_was_close = false;
+                let _ = write!(out, "L{} {} ", num(cx), num(cy));
+            }
+            PathSegment::VerticalLineTo { abs, y } => {
+                if abs { cy = y; } else { cy += y; }
+                prev_was_close = false;
+                let _ = write!(out, "L{} {} ", num(cx), num(cy));
+            }
+            PathSegment::CurveTo { abs, x1, y1, x2, y2, x, y } => {
+                let (ax1, ay1, ax2, ay2, ax, ay) = if abs {
+                    (x1, y1, x2, y2, x, y)
+                } else {
+                    (cx + x1, cy + y1, cx + x2, cy + y2, cx + x, cy + y)
+                };
+                cx = ax;
+                cy = ay;
+                prev_was_close = false;
+                let _ = write!(out, "C{} {} {} {} {} {} ", num(ax1), num(ay1), num(ax2), num(ay2), num(ax), num(ay));
+            }
+            PathSegment::SmoothCurveTo { abs, x2, y2, x, y } => {
+                let (ax2, ay2, ax, ay) = if abs { (x2, y2, x, y) } else { (cx + x2, cy + y2, cx + x, cy + y) };
+                cx = ax;
+                cy = ay;
+                prev_was_close = false;
+                let _ = write!(out, "S{} {} {} {} ", num(ax2), num(ay2), num(ax), num(ay));
+            }
+            PathSegment::Quadratic { abs, x1, y1, x, y } => {
+                let (ax1, ay1, ax, ay) = if abs { (x1, y1, x, y) } else { (cx + x1, cy + y1, cx + x, cy + y) };
+                cx = ax;
+                cy = ay;
+                prev_was_close = false;
+                let _ = write!(out, "Q{} {} {} {} ", num(ax1), num(ay1), num(ax), num(ay));
+            }
+            PathSegment::SmoothQuadratic { abs, x, y } => {
+                if abs { cx = x; cy = y; } else { cx += x; cy += y; }
+                prev_was_close = false;
+                let _ = write!(out, "T{} {} ", num(cx), num(cy));
+            }
+            PathSegment::EllipticalArc { abs, rx, ry, x_axis_rotation, large_arc, sweep, x, y } => {
+                if abs { cx = x; cy = y; } else { cx += x; cy += y; }
+                prev_was_close = false;
+                let _ = write!(
+                    out,
+                    "A{} {} {} {} {} {} {} ",
+                    num(rx),
+                    num(ry),
+                    num(x_axis_rotation),
+                    u8::from(large_arc),
+                    u8::from(sweep),
+                    num(cx),
+                    num(cy),
+                );
+            }
+            PathSegment::ClosePath { .. } => {
+                cx = sx;
+                cy = sy;
+                if prev_was_close {
+                    // Implicit zero-length subpath at `(sx, sy)` -> emit explicit vertex for `marker-mid`.
+                    let _ = write!(out, "M{} {} L{} {} Z ", num(sx), num(sy), num(sx), num(sy));
+                } else {
+                    out.push_str("Z ");
+                }
+                prev_was_close = true;
+            }
+        }
+    }
+    Some(out)
+}
+
 /// Whether any descendant of `root` uses `context-fill` or `context-stroke` paint keywords
 /// (which `usvg` only resolves on native `<use>` elements, not expanded `<g>` shadow trees).
 fn subtree_uses_context_paint(root: &Node) -> bool {
@@ -1623,6 +1758,38 @@ impl<'a> Writer<'a> {
                     }
                 }
             }
+            // pyro: usvg ignores `lang` / `xml:lang` when selecting CJK fallback fonts.
+            // When a text element has an explicit `xml:lang` or `lang` (with `xml:lang`
+            // taking precedence per SVG 2 § 5.10.2) and no author `font-family`, supply
+            // a locale-appropriate CJK fallback family list.
+            if !is_root
+                && matches!(tag, "text" | "tspan" | "textPath")
+                && !author.contains(&LonghandId::FontFamily)
+                && data.attr(local_name!("font-family")).is_none()
+            {
+                let xml_lang = data
+                    .attrs()
+                    .iter()
+                    .find(|a| a.name.ns == markup5ever::ns!(xml) && &*a.name.local == "lang")
+                    .map(|a| a.value.as_str());
+                let lang = xml_lang.or_else(|| data.attr(local_name!("lang")));
+                if let Some(family) = lang.and_then(svg_lang_cjk_fallback) {
+                    let _ = write!(declarations, "font-family:{family};");
+                }
+            }
+            // pyro: usvg drops consecutive `Z`/`z` commands (implicit zero-length subpaths),
+            // omitting `marker-mid` markers at those vertices (SVG 2 § 9.3.3). Expand
+            // consecutive `Z`/`z` into explicit zero-length subpaths when markers are active.
+            if !is_root
+                && tag == "path"
+                && (data.attr(markup5ever::LocalName::from("marker-mid")).is_some()
+                    || data.attr(markup5ever::LocalName::from("marker")).is_some()
+                    || author.contains(&LonghandId::MarkerMid))
+                && let Some(d) = data.attr(local_name!("d"))
+                && let Some(expanded) = expand_consecutive_closepath_for_markers(d)
+            {
+                rewrites.push(Rewrite { name: "d", value: Some(expanded), in_style: false });
+            }
             // pyro: usvg ignores `opacity` on `<tspan>`, `<textPath>`, and `<a>` inside `<text>`.
             // Fold their effective `opacity` into `fill-opacity` and `stroke-opacity`.
             if !is_root && matches!(tag, "tspan" | "textPath" | "a") {
@@ -2006,7 +2173,7 @@ impl<'a> Writer<'a> {
             let attr_cc = if is_svg
                 && attr.name.ns == ns!()
                 && matches!(local, "fill" | "stroke")
-                && matches!(tag, "g" | "svg" | "a" | "symbol" | "switch" | "defs" | "marker" | "pattern" | "mask" | "clipPath" | "text" | "tspan")
+                && matches!(tag, "g" | "svg" | "use" | "a" | "symbol" | "switch" | "defs" | "marker" | "pattern" | "mask" | "clipPath" | "text" | "tspan")
             {
                 Some("currentColor")
             } else {
