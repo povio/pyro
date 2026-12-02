@@ -190,6 +190,8 @@ pub enum RequestDest {
     Manifest,
     /// `<link rel=prefetch>` (Chrome: default-src).
     Prefetch,
+    /// A form submission (`form-action`, checked on redirects).
+    FormAction,
     /// A top-level navigation, a report or anything no directive governs.
     Other,
 }
@@ -226,6 +228,7 @@ pub fn effective_directive(dest: RequestDest) -> Option<&'static str> {
         }
         RequestDest::Worker | RequestDest::SharedWorker | RequestDest::ServiceWorker => "worker-src",
         RequestDest::Prefetch => "default-src",
+        RequestDest::FormAction => "form-action",
         RequestDest::Other => return None,
     })
 }
@@ -555,8 +558,9 @@ impl PolicyList {
             if request.dest == RequestDest::Prefetch && self.prefetch_allowed_by_any(policy, request, url) {
                 continue;
             }
-            // Chrome reports a redirected request by the URL it started with.
-            let blocked = if request.redirected { &request.original_url } else { url };
+            // Chrome reports a redirected subresource/form request by the URL it started with,
+            // and a redirected frame-src navigation by the redirect target URL.
+            let blocked = if request.redirected && request.dest != RequestDest::Frame { &request.original_url } else { url };
             // Chrome reports a blocked WebSocket by its HTTP URL (`ws:` as `http:`, `wss:` as
             // `https:`), as Fetch's "request URL" of the handshake is (WPT securitypolicyviolation/
             // blockeduri-ws-wss-scheme, inside-worker/*-connect-src).

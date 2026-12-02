@@ -689,7 +689,7 @@ impl Browser {
             dom.set_image_lazy(node, lazy || from_deferral);
             dom.set_image_source(node, picture_source.as_deref());
         }
-        let top_url = self.page(page.page).and_then(|p| url::Url::parse(&p.main_frame.base_url).ok());
+        let top_credentials = self.page(page.page).and_then(|p| p.top_credentials.clone());
         let source = {
             let dom = bindings.dom.borrow();
             match picture_source.as_deref().or(dom.get_attribute(node, "src").ok().flatten()) {
@@ -708,8 +708,8 @@ impl Browser {
                         if u.username().is_empty() && u.password().is_none() {
                             return true;
                         }
-                        top_url.as_ref().is_some_and(|top| {
-                            u.origin() == top.origin() && u.username() == top.username() && u.password() == top.password()
+                        top_credentials.as_ref().is_some_and(|(orig, user, pass)| {
+                            u.origin() == *orig && u.username() == user && u.password() == pass.as_deref()
                         })
                     })
                     .map_or(Source::Invalid, |u| Source::Url(u.to_string())),

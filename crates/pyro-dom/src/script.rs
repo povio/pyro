@@ -308,7 +308,8 @@ impl Dom {
                                 || t.eq_ignore_ascii_case("preload")
                                 || t.eq_ignore_ascii_case("prefetch")
                                 || t.eq_ignore_ascii_case("manifest")
-                            || t.eq_ignore_ascii_case("compression-dictionary")
+                                || t.eq_ignore_ascii_case("icon")
+                                || t.eq_ignore_ascii_case("compression-dictionary")
                         })
                 }) =>
             {

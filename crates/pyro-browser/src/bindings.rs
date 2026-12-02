@@ -1567,6 +1567,27 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
         // A local-scheme target takes the policy container of the document that navigates it (`page`'s,
         // not the target frame's or its parent's): HTML "determining navigation params policy container".
         let initiator_csp = b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().and_then(|dom| crate::initiator_csp(&request.url, dom)));
+        // CSP `form-action`: check redirects of form submissions against the submitting document's policies.
+        let is_form = request.method == "POST"
+            || request.source.is_some_and(|node| {
+                b.doc(page)
+                    .and_then(|p| p.main_frame.page_dom.clone())
+                    .is_some_and(|dom| dom.dom.borrow().element(node).is_ok_and(|e| &*e.name.local == "form"))
+            });
+        if is_form {
+            b.pending_form_action_guard = b
+                .doc(page)
+                .and_then(|p| p.main_frame.page_dom.clone())
+                .and_then(|dom| {
+                    let list = pyro_webapi::csp::policy_list(&dom)?;
+                    let url = url::Url::parse(&request.url).ok()?;
+                    let guard = pyro_net::csp::RequestCsp::new(
+                        list,
+                        pyro_net::csp::CspRequest::new(url, pyro_net::csp::RequestDest::FormAction),
+                    );
+                    Some((target, dom, guard))
+                });
+        }
         let navigated = b.navigate_frame_with_handling(
             target,
             NavigateOpts {
@@ -1602,6 +1623,7 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
         });
         // (Taken by the about:blank commit, unless the navigation went elsewhere.)
         b.blank_initiator = None;
+        b.pending_form_action_guard = None;
         navigated
     };
     if let Err(e) = result {
