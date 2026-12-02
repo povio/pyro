@@ -2642,16 +2642,20 @@
     }
     return parts.join('\r\n');
   };
-  const extractRemoteCreds = (P) => {
+  const extractAllRemoteCreds = (P) => {
     const rem = P.currentRemote || P.pendingRemote;
-    if (!rem || !rem.parsed) return null;
-    const sec = rem.parsed.sections.find((s) => s.port !== 0);
-    if (!sec) return null;
-    const ufrag = sec.ufrag !== null ? sec.ufrag : rem.parsed.session.ufrag;
-    const pwd = sec.pwd !== null ? sec.pwd : rem.parsed.session.pwd;
-    const fps = sec.fingerprints.length ? sec.fingerprints : rem.parsed.session.fingerprints;
-    return { ufrag, pwd, fp: fps.length ? fps[0].value.toUpperCase() : null };
+    if (!rem || !rem.parsed) return [];
+    const out = [];
+    for (const sec of rem.parsed.sections) {
+      if (sec.port === 0) continue;
+      const ufrag = sec.ufrag !== null ? sec.ufrag : rem.parsed.session.ufrag;
+      const pwd = sec.pwd !== null ? sec.pwd : rem.parsed.session.pwd;
+      const fps = sec.fingerprints.length ? sec.fingerprints : rem.parsed.session.fingerprints;
+      out.push({ ufrag, pwd, fp: fps.length ? fps[0].value.toUpperCase() : null });
+    }
+    return out;
   };
+  const extractRemoteCreds = (P) => extractAllRemoteCreds(P)[0] || null;
   const extractSdpCandidates = (P, parsed) => {
     for (const sec of parsed.sections) {
       if (sec.port === 0) continue;
@@ -2743,8 +2747,11 @@
     return out;
   };
   const syncMediaTracks = (P) => {
-    const Q = P.peer;
-    if (!Q || P.closed || Q.closed || P.connectionState !== 'connected') return;
+    const peerList = [];
+    if (P.peer && !P.peer.closed) peerList.push(P.peer);
+    if (P.extraPeers) for (const ep of P.extraPeers) if (ep && !ep.closed && !peerList.includes(ep)) peerList.push(ep);
+    if (!peerList.length || P.closed || P.connectionState !== 'connected') return;
+    for (const Q of peerList) {
     for (const T of P.transceivers) {
       if (T.stopped || !T.mid) continue;
       const pairs = matchRemoteReceivers(Q, T);
@@ -2796,6 +2803,7 @@
           }
         }
       }
+    }
     }
     if (!P.mediaTimer) {
       P.mediaTimer = setInterval(() => {
@@ -2977,16 +2985,22 @@
         return;
       }
     }
-    const pRem = extractRemoteCreds(P);
+    const pRems = extractAllRemoteCreds(P);
+    const pRem = pRems[0] || null;
     if (!pRem || !pRem.ufrag || !pRem.pwd) return;
     let Q = null;
+    let pMatched = null;
+    let qMatched = null;
     for (const cand of loopbackPeers) {
       if (cand === P || cand.closed || cand.config.iceTransportPolicy === 'relay') continue;
       if (!cand.currentLocal || !cand.currentRemote) continue;
-      if (cand.ufrag !== pRem.ufrag || cand.pwd !== pRem.pwd) continue;
-      const qRem = extractRemoteCreds(cand);
-      if (!qRem || qRem.ufrag !== P.ufrag || qRem.pwd !== P.pwd) continue;
+      const pm = pRems.find((c) => c.ufrag === cand.ufrag && c.pwd === cand.pwd);
+      if (!pm) continue;
+      const qm = extractAllRemoteCreds(cand).find((c) => c.ufrag === P.ufrag && c.pwd === P.pwd);
+      if (!qm) continue;
       Q = cand;
+      pMatched = pm;
+      qMatched = qm;
       break;
     }
     if (!Q) {
@@ -3050,15 +3064,27 @@
     }
     // Require at least one side to have received a remote candidate (trickled or embedded in SDP).
     if (!P.remoteCandidates.length && !Q.remoteCandidates.length) return;
-    if (P.connecting || Q.connecting) return;
+    if (P.connecting) return;
+    const fpOk = (!pMatched.fp || (Q.cert && pMatched.fp === Q.cert.fingerprint.toUpperCase()))
+      && (!qMatched.fp || (P.cert && qMatched.fp === P.cert.fingerprint.toUpperCase()));
+    const bringUp = (A, B) => bringUpPeer(A, B, fpOk);
+    if (Q.connecting || Q.connected) {
+      // Split-bundle peer: Q is already connected to another PeerConnection for a different m-section.
+      if (Q.peer === P || (Q.extraPeers && Q.extraPeers.includes(P))) return;
+      P.connecting = true;
+      P.peer = Q;
+      if (!Q.extraPeers) Q.extraPeers = [];
+      Q.extraPeers.push(P);
+      task(() => {
+        bringUp(P, Q);
+        syncMediaTracks(Q);
+      });
+      return;
+    }
     P.connecting = true;
     Q.connecting = true;
     P.peer = Q;
     Q.peer = P;
-    const qRem = extractRemoteCreds(Q);
-    const fpOk = (!pRem.fp || (Q.cert && pRem.fp === Q.cert.fingerprint.toUpperCase()))
-      && (!qRem.fp || (P.cert && qRem.fp === P.cert.fingerprint.toUpperCase()));
-    const bringUp = (A, B) => bringUpPeer(A, B, fpOk);
     task(() => {
       bringUp(P, Q);
       if (Q.bringUpSelf) Q.bringUpSelf(P, fpOk);

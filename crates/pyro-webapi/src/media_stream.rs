@@ -75,11 +75,18 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.array(&[s.number(f64::from(w)), s.number(f64::from(h))])?.value())
     })?;
     native.set_atom("displayViewport", viewport.value())?;
-    // canvasDrawn(canvas): whether anything was drawn on the canvas's 2D surface (a canvas read but never drawn on
-    // has no bitmap, so `captureStream()` has no frame of it).
+    // canvasDrawn(canvas): 0 if nothing was drawn, 1 for a 2D/placeholder canvas, 2 for a WebGL canvas.
     let drawn = s.function("canvasDrawn", |s, _, a| {
         let n = s.unwrap::<crate::node::Node>(a.get(0)).ok_or_else(|| JsError::Type("The provided value is not of type 'HTMLCanvasElement'.".into()))?;
-        Ok(s.boolean(n.page().canvas_has_pixels(n.id)))
+        let page = n.page();
+        let kind = if page.webgl_drawn_canvases.borrow().contains(&n.id) {
+            2.0
+        } else if page.canvas_has_pixels(n.id) {
+            1.0
+        } else {
+            0.0
+        };
+        Ok(s.number(kind))
     })?;
     native.set_atom("canvasDrawn", drawn.value())?;
     // consumeActivation(): HTML "consume user activation" if the document has transient activation; whether it had.

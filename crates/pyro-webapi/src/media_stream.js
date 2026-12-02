@@ -975,7 +975,17 @@
       // The canvas as it is now (a snapshot: what drawing into it did so far). A canvas nothing was drawn on
       // has produced no frame (a getImageData() of it is no frame either, Chrome): nothing to show yet.
       pullFrame: () => {
-        if (!canvas.width || !canvas.height || !native.canvasDrawn(canvas)) return null;
+        const w = canvas.width, h = canvas.height;
+        const drawn = w && h ? native.canvasDrawn(canvas) : 0;
+        if (!drawn) return null;
+        if (drawn === 2) {
+          const gl = canvas.getContext('webgl') || canvas.getContext('webgl2');
+          if (gl && typeof gl.readPixels === 'function') {
+            const px = new Uint8ClampedArray(w * h * 4);
+            gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+            return createImageBitmap(new ImageData(px, w, h));
+          }
+        }
         return createImageBitmap(canvas);
       },
     };
@@ -2056,14 +2066,12 @@
       const st = tracks.get(t);
       if (st.kind !== 'video' || st.readyState !== 'live' || st.muted || !st.source.pullFrame) continue;
       if (!st.enabled) return blackFrame(st.settings.width || 1, st.settings.height || 1);
-      // A display capture delivers at its frameRate, not once per rendering update (painting the page is
-      // the expensive part).
-      if (st.source.display) {
-        const now = perfNow();
-        if (st.lastPull !== undefined && now - st.lastPull < (1000 / (st.settings.frameRate || DISPLAY_FPS)) * 0.9) return null;
-        st.lastPull = now;
-      }
-      return st.source.pullFrame(st.settings, st);
+      const fps = st.settings.frameRate || (st.source.display ? DISPLAY_FPS : NATIVE_FPS);
+      const now = fps > 0 ? perfNow() : 0;
+      if (fps > 0 && st.lastPull !== undefined && now - st.lastPull < (1000 / fps) * 0.9) return null;
+      const frame = st.source.pullFrame(st.settings, st);
+      if (frame && fps > 0) st.lastPull = now;
+      return frame;
     }
     return null;
   };
