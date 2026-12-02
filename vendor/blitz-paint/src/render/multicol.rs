@@ -198,7 +198,7 @@ impl ElementCx<'_, '_> {
                 // (Where the strip's `end` is shown, to the column box's bottom.)
                 let free = (fragment.top + fragment.height - fragment.extended - (fragment.end + fragment.offset.y)) as f64;
                 if free > 0.5 / scale {
-                    let rest = Rect::new(-UNBOUNDED, end * scale, UNBOUNDED, (end + free) * scale);
+                    let rest = Rect::new(-UNBOUNDED, (end * scale).round(), UNBOUNDED, ((end + free) * scale).round());
                     let shown = (screen * transform).transform_rect_bbox(rest);
                     if clip_rect.overlaps(shown) {
                         let pushed =
@@ -281,9 +281,12 @@ impl ElementCx<'_, '_> {
             // pyro: a box of `box-decoration-break: clone` that holds its content ends its fragment
             // with its own block-end border and padding, drawn by `draw_clone_fragment` (for the
             // container's own children) over that room: a background drawn here would cover them.
+            let has_in_flow_child = node.layout_children.borrow().as_deref().is_some_and(|kids| {
+                kids.iter().any(|&cid| !tree[cid].is_out_of_flow())
+            });
             let cloned = style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone
                 && style.get_position().box_sizing != style::computed_values::box_sizing::T::BorderBox
-                && layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01
+                && (layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01 || has_in_flow_child)
                 && layout.border.bottom + layout.padding.bottom > 0.0;
             if !cloned {
                 // pyro: an auto-height grid breaking cleanly between rows (no in-flow item
@@ -475,8 +478,10 @@ impl ElementCx<'_, '_> {
                 let (outer, inner) = grooved_edge_colors(color, if horizontal { Edge::Top } else { Edge::Left }, style == BorderStyle::Ridge);
                 if horizontal {
                     let half = rect.y0 + t / 2.0;
-                    fill(scene, outer, &Rect::new(rect.x0, rect.y0, rect.x1, half));
+                    // Draw bottom half first, then top half, matching `border-bottom` paint order
+                    // when `t` is odd and the two halves meet at a half-pixel seam.
                     fill(scene, inner, &Rect::new(rect.x0, half, rect.x1, rect.y1));
+                    fill(scene, outer, &Rect::new(rect.x0, rect.y0, rect.x1, half));
                 } else {
                     let half = rect.x0 + t / 2.0;
                     fill(scene, outer, &Rect::new(rect.x0, rect.y0, half, rect.y1));

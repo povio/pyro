@@ -229,6 +229,9 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// already painted by `draw_clone_fragment` for the current column, so `draw_paint_child`
     /// does not overwrite them with the uncloned slice.
     pub(crate) cloned_box_painted: RefCell<Vec<NodeId>>,
+    /// pyro: while painting a continuation fragment of a `box-decoration-break: clone` fieldset,
+    /// suppress the legend's border shift and border gap (the legend only appears in fragment 1).
+    pub(crate) suppress_fieldset_legend: std::cell::Cell<bool>,
     /// pyro: while a multi-column container paints a spanner's row: the container, whose boxes
     /// that carry the spanner do not paint their own box there (the row is no part of them).
     pub(crate) spanner_row_container: std::cell::Cell<Option<NodeId>>,
@@ -416,6 +419,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             column_range: std::cell::Cell::new(None),
             post_frag_clip: std::cell::Cell::new(None),
             cloned_box_painted: RefCell::new(Vec::new()),
+            suppress_fieldset_legend: std::cell::Cell::new(false),
             spanner_row_container: std::cell::Cell::new(None),
             spanner_row_spanner: std::cell::Cell::new(None),
             spanner_row_except: std::cell::Cell::new(None),
@@ -2876,6 +2880,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// pyro: how far below a fieldset's border box top its block-start border is drawn: centred on
     /// its rendered legend's margin box when that is taller than the border.
     fn fieldset_border_shift(&self, fieldset: NodeId, layout: &Layout) -> Option<f32> {
+        if self.suppress_fieldset_legend.get() {
+            return None;
+        }
         let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
         let legend = self.dom.as_ref().get_node(legend)?.final_layout();
         let outer = legend.size.height + legend.margin.top + legend.margin.bottom;
@@ -2899,6 +2906,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// border box's horizontal extent (in the fieldset's border-box space, CSS px), before any
     /// `position: relative` visual offset (HTML § 15.3.13; WPT `legend-position-relative`).
     pub(crate) fn fieldset_legend_gap(&self, fieldset: NodeId) -> Option<(f32, f32, f32, f32)> {
+        if self.suppress_fieldset_legend.get() {
+            return None;
+        }
         let legend_id = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
         let legend_node = self.dom.as_ref().get_node(legend_id)?;
         let legend = legend_node.final_layout();
@@ -6953,9 +6963,17 @@ impl ElementCx<'_, '_> {
         let border_box = style.get_position().box_sizing == style::computed_values::box_sizing::T::BorderBox
             || child.column_fragments().is_some_and(|columns| columns.nested.is_some());
         let nested_multicol = child.column_fragments().is_some();
+        let css_border_top = if style.get_border().border_top_style.none_or_hidden() {
+            0.0
+        } else {
+            style.get_border().border_top_width.0.to_f32_px()
+        };
         drop(style);
         let layout = *child.final_layout();
-        if clone && child.element_data().is_some() && layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01 {
+        let has_in_flow_child = child.layout_children.borrow().as_deref().is_some_and(|kids| {
+            kids.iter().any(|&cid| !tree[cid].is_out_of_flow())
+        });
+        if clone && child.element_data().is_some() && (layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01 || has_in_flow_child) {
             let mut origin = Vec2::new(layout.location.x as f64, layout.location.y as f64);
             let mut at = child.layout_parent.get();
             let mut steps = 0;
@@ -6972,10 +6990,11 @@ impl ElementCx<'_, '_> {
                 let (top, bottom) = (origin.y as f32, origin.y as f32 + layout.size.height);
                 let (cut_start, cut_end) = (top < start - 0.01, bottom > end + 0.01);
                 if (cut_start || cut_end) && bottom > start + 0.01 && top < end - 0.01 {
+                    let clone_border_top = css_border_top.min(layout.border.top);
                     let (above, below) = if border_box {
                         (0.0, 0.0)
                     } else {
-                        (layout.border.top + layout.padding.top, layout.border.bottom + layout.padding.bottom)
+                        (clone_border_top + layout.padding.top, layout.border.bottom + layout.padding.bottom)
                     };
                     let from = if cut_start { start - above } else { top };
                     let col_bottom = tree[container]
@@ -6993,8 +7012,12 @@ impl ElementCx<'_, '_> {
                         bottom
                     };
                     let mut piece = layout;
+                    if cut_start {
+                        piece.border.top = clone_border_top;
+                    }
                     piece.size.height = (to - from).max(0.0);
                     let box_transform = transform.pre_translate(Vec2::new(origin.x * self.scale, from as f64 * self.scale));
+                    let prev_suppress = self.context.suppress_fieldset_legend.replace(cut_start);
                     let cx = self.context.element_cx(child, piece, box_transform, None);
                     if !after {
                         cx.draw_outset_box_shadow(scene);
@@ -7009,6 +7032,7 @@ impl ElementCx<'_, '_> {
                         }
                         cx.draw_outline(scene);
                     }
+                    self.context.suppress_fieldset_legend.set(prev_suppress);
                 }
             }
         }
@@ -7042,7 +7066,18 @@ impl ElementCx<'_, '_> {
         // overflow is not in its overflow rectangle.)
         let bottom = if child.column_fragments().is_some() { f32::INFINITY } else { top + size.height.max(overflow) };
         const EPS: f32 = 0.01;
-        if top >= start - EPS && top < end - EPS {
+        let is_zero_height_monolithic = size.height <= EPS
+            && overflow > EPS
+            && child.primary_styles().is_some_and(|s| {
+                s.get_box().used_containment().contains(style::values::specified::box_::Contain::SIZE)
+            });
+        if is_zero_height_monolithic && end.is_finite() && (top - end).abs() <= EPS {
+            // Zero-height monolithic box right at a fragmentainer's end fits in that fragmentainer
+            // and overflows below it rather than moving to the next fragmentainer.
+            ColumnShare::Inside
+        } else if is_zero_height_monolithic && start.is_finite() && (top - start).abs() <= EPS {
+            ColumnShare::Outside
+        } else if top >= start - EPS && top < end - EPS {
             // (Starts in the column.)
             ColumnShare::Inside
         } else if top < start - EPS && bottom > start + EPS {
@@ -7317,11 +7352,17 @@ impl ElementCx<'_, '_> {
                             if end.is_finite()
                                 && (child_border_end - end).abs() <= 0.5
                                 && child_overflow_end > end + 0.01
-                                && let Some(frag) = columns.fragments.iter().find(|f| !f.spanner && f.start == start && f.end == end)
                             {
-                                let col_bottom = frag.top + row_height_of(frag) - frag.offset.y;
-                                if col_bottom > end + 0.5 {
-                                    range.y1 = range.y1.max(col_bottom as f64 * self.scale);
+                                let is_monolithic = tree[child_id].primary_styles().is_some_and(|s| {
+                                    s.get_box().used_containment().contains(style::values::specified::box_::Contain::SIZE)
+                                });
+                                if is_monolithic {
+                                    range.y1 = 1e9;
+                                } else if let Some(frag) = columns.fragments.iter().find(|f| !f.spanner && f.start == start && f.end == end) {
+                                    let col_bottom = frag.top + row_height_of(frag) - frag.offset.y;
+                                    if col_bottom > end + 0.5 {
+                                        range.y1 = range.y1.max(col_bottom as f64 * self.scale);
+                                    }
                                 }
                             }
                         }

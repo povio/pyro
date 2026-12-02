@@ -399,6 +399,9 @@ struct Breaks {
     trims: Vec<(f32, f32, f32, f32)>,
     /// pyro: forced breaks (`break-before`/`break-after: column`, `page`, ...), sorted.
     forced: Vec<f32>,
+    /// pyro: a forced break-after on a zero-height box right at `start` (CSS Break 3 § 3.2:
+    /// allowed at fragmentainer block-start when it is a valid class A break point).
+    forced_at_start: bool,
     /// pyro: forced breaks at the end of a table row (`break-after: column` on a row/group),
     /// where a repeated footer is placed immediately after the row rather than at column bottom.
     forced_row_ends: Vec<f32>,
@@ -746,6 +749,15 @@ impl Breaks {
             let cap = start + height - self.clone_room(start, height);
             let limit = self.trimmed_limit(cap);
             // pyro: a forced break before the column's end ends it there.
+            if run.columns.is_empty()
+                && self.forced_at_start
+                && (start - self.start).abs() <= EPSILON
+                && run.columns.len() + 1 < max_columns
+                && to > start + EPSILON
+            {
+                run.columns.push((start, start));
+                continue;
+            }
             let forced = (run.columns.len() + 1 < max_columns)
                 .then(|| self.forced.get(self.forced.partition_point(|&f| f <= start + EPSILON)).copied().filter(|&f| f < to - EPSILON))
                 .flatten();
@@ -815,9 +827,9 @@ impl Breaks {
                     // the 1px columns of a container with no height left
                     // (`multicol-span-all-children-height-003`).
                     loose.unwrap_or_else(|| match containing(&self.loose, limit) {
-                        Some((a, b)) if no_height && a <= start + EPSILON => b,
+                        Some((a, b)) if no_height && a <= start + EPSILON => forced.map_or(b, |f| b.min(f)),
                         _ => match containing(&self.whole, limit) {
-                            Some((a, b)) if a <= start + EPSILON => b,
+                            Some((a, b)) if a <= start + EPSILON => forced.map_or(b, |f| b.min(f)),
                             _ => limit,
                         },
                     })
@@ -1760,13 +1772,13 @@ impl LayoutPassState<'_> {
                 // (A new row after a gap: the outer column the gap starts in; a gap that reaches
                 // past its end is truncated there.)
                 let fresh = row_left == row_height;
-                let mut column_end = boundary(if fresh && placed > 0 { top - row_gap } else { top });
+                let mut column_end = boundary(if fresh && placed > 0 { (top - row_gap - 0.5).max(content_top) } else { top });
                 if top >= column_end - EPSILON {
                     top = column_end;
                     column_end = boundary(top);
                 }
                 let at_column_start = (top - (column_end - outer_height)).abs() <= EPSILON;
-                if fresh && top + row_height > column_end + EPSILON && !at_column_start {
+                if fresh && placed > 0 && top + row_height > column_end + EPSILON && !at_column_start {
                     // A row that does not fit what is left of its outer column starts the next.
                     top = column_end;
                     continue;
@@ -2294,6 +2306,12 @@ impl LayoutPassState<'_> {
                 let painted = snap(fragment.offset.y);
                 fragment.block_rounding_error = fragment.offset.y - painted;
                 fragment.offset.y = painted;
+                if fragment.start.is_finite() {
+                    fragment.start = snap(fragment.start);
+                }
+                if fragment.end.is_finite() {
+                    fragment.end = snap(fragment.end);
+                }
             }
         }
         let right = fragments.iter().map(|f| f.x + f.width).fold(width - border.right, f32::max);
@@ -2954,6 +2972,13 @@ impl BaseDocument {
             return false;
         }
         let node = &self.nodes[id];
+        if node.primary_styles().is_some_and(|s| {
+            s.get_box()
+                .used_containment()
+                .contains(style::values::specified::box_::Contain::SIZE)
+        }) {
+            return false;
+        }
         if depth > 0 {
             let layout = node.unrounded_layout();
             if first && (layout.border.top > 0.0 || layout.padding.top > 0.0) {
@@ -3304,6 +3329,7 @@ impl BaseDocument {
         // What overflows a box of a fixed height is content of the strip too.
         let end = end.max(found.bottom);
         found.trims.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let forced_at_start = found.forced_at_start && end > start + EPSILON;
         found.forced.append(&mut found.forced_after);
         found.forced.sort_by(f32::total_cmp);
         found.forced.dedup_by(|a, b| (*a - *b).abs() <= EPSILON);
@@ -3319,6 +3345,7 @@ impl BaseDocument {
             gaps: found.gaps,
             trims: found.trims,
             forced: found.forced,
+            forced_at_start,
             forced_row_ends: found.forced_row_ends,
             overflow_breaks: found.overflow_breaks,
             overlapping_starts: found.overlapping_starts,
@@ -3836,6 +3863,9 @@ impl BaseDocument {
                         next_parallel_break = true;
                         found.parallel_break_after = true;
                     } else {
+                        if found.container == Some(parent) && child_index + 1 < children.len() && (boundary - top).abs() <= EPSILON {
+                            found.forced_at_start = true;
+                        }
                         found.forced_after.push(boundary);
                     }
                 }
@@ -3911,6 +3941,31 @@ impl BaseDocument {
                 // holds it whole too: the next outer column does not show it again (Chromium; WPT
                 // css-multicol `nested-with-too-tall-line`, `multicol-nested-011`). (From its last
                 // layout: the passes make it hold.)
+                if let Some(columns) = child.column_fragments().filter(|c| c.nested.is_none()) {
+                    // Record row gaps between consecutive non-spanner column rows so outer
+                    // fragmentainer breaks suppress row gaps (CSSWG #11520).
+                    let mut prev_row: Option<(f32, f32)> = None;
+                    for fragment in &columns.fragments {
+                        if fragment.spanner {
+                            prev_row = None;
+                            continue;
+                        }
+                        let row_top = fragment.top;
+                        let row_bottom = fragment.top + fragment.height;
+                        if let Some((pt, pb)) = prev_row {
+                            if (row_top - pt).abs() <= 0.5 {
+                                prev_row = Some((pt, pb.max(row_bottom)));
+                            } else {
+                                if row_top > pb + EPSILON {
+                                    found.gaps.push((child_top + pb, child_top + row_top));
+                                }
+                                prev_row = Some((row_top, row_bottom));
+                            }
+                        } else {
+                            prev_row = Some((row_top, row_bottom));
+                        }
+                    }
+                }
                 if let Some(columns) = child.column_fragments().filter(|c| c.nested.is_some()) {
                     // pyro: and no break goes through its lines where its columns show them (from
                     // its last layout): the outer columns break between its rows of lines, which a
@@ -3953,7 +4008,7 @@ impl BaseDocument {
                 if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON {
                     found.overflow_continuations.insert(child_id, child_top + layout.scrollable_overflow_rect.bottom());
                 }
-                Self::record_fragmentable_decorations(&style, layout, child_top, child_bottom, found);
+                self.record_fragmentable_decorations(child_id, &style, layout, child_top, child_bottom, found);
                 // pyro: not into a column spanner: it is a row of its own, and what overflows it
                 // is no content of the columns after it (WPT css-multicol
                 // `spanner-fragmentation-005`).
@@ -3972,15 +4027,23 @@ impl BaseDocument {
                     let previous_end = found.parallel_end;
                     let previous_constrained = found.constrained_end;
                     let previous_after = std::mem::take(&mut found.parallel_break_after);
+                    let has_following_parallel = parallel_ends.get(child_index).is_some_and(|&end| end > child_bottom + EPSILON);
                     found.parallel_end = found.parallel_end.max(parallel_ends.get(child_index).copied().unwrap_or(f32::NEG_INFINITY));
-                    found.parallel |= parallel_tail && found.fixed_columns && layout.size.height <= EPSILON;
+                    found.parallel |= (parallel_tail || (has_following_parallel && layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON))
+                        && found.fixed_columns
+                        && layout.size.height <= EPSILON;
                     if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON && layout.size.height > EPSILON {
                         found.constrained_end = Some(found.constrained_end.map_or(child_bottom, |e| e.min(child_bottom)));
                     }
                     crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, trims));
-                    if found.parallel_break_after && parallel_ends.get(child_index).is_some_and(|&end| end > child_bottom + EPSILON) {
-                        next_parallel_break = true;
-                        found.parallel_break_after = false;
+                    if found.parallel_break_after {
+                        if parallel_ends.get(child_index).is_some_and(|&end| end > child_bottom + EPSILON) {
+                            next_parallel_break = true;
+                            found.parallel_break_after = false;
+                        } else if found.container == Some(parent) {
+                            found.forced_after.push(child_bottom + layout.margin.bottom.max(0.0));
+                            found.parallel_break_after = false;
+                        }
                     }
                     found.parallel_break_after |= previous_after;
                     found.parallel = previous_parallel;
@@ -3991,7 +4054,7 @@ impl BaseDocument {
                     }
                 }
             } else if fragmentable_flex_or_grid(child, &style) {
-                Self::record_fragmentable_decorations(&style, layout, child_top, child_bottom, found);
+                self.record_fragmentable_decorations(child_id, &style, layout, child_top, child_bottom, found);
                 let clips_y = style.get_box().overflow_y == Overflow::Clip;
                 let clip_mark = clips_y.then(|| (
                     found.bottom,
@@ -4013,15 +4076,17 @@ impl BaseDocument {
             } else if child.flags.is_table_root() && !avoids_column_break_inside(&style) {
                 self.collect_table_breaks(child_id, child_top, child_bottom, &style, layout, found, trims);
             } else {
-                found.strict.push((child_top, child_bottom));
-                found.loose.push((child_top, child_bottom));
-                if held_whole(child, &style) {
-                    found.whole.push((child_top, child_bottom));
-                    if let Some(anc_end) = found.constrained_end
-                        && child_top < anc_end - EPSILON
-                        && child_bottom > anc_end + EPSILON
-                    {
-                        found.constrained_whole.push((child_top, child_bottom, anc_end));
+                if !found.parallel {
+                    found.strict.push((child_top, child_bottom));
+                    found.loose.push((child_top, child_bottom));
+                    if held_whole(child, &style) {
+                        found.whole.push((child_top, child_bottom));
+                        if let Some(anc_end) = found.constrained_end
+                            && child_top < anc_end - EPSILON
+                            && child_bottom > anc_end + EPSILON
+                        {
+                            found.constrained_whole.push((child_top, child_bottom, anc_end));
+                        }
                     }
                 }
                 if nested {
@@ -4032,7 +4097,8 @@ impl BaseDocument {
         // pyro: CSS Break 3 § 5.2 — a trailing child's bottom margin contained by an auto-height
         // non-collapsing block container (e.g. `flow-root`, `fieldset`) is truncated when an
         // unforced break falls within it (WPT css-break `trailing-child-margin-000`, `-002`).
-        if found.container != Some(parent)
+        if !found.parallel
+            && found.container != Some(parent)
             && let Some((last_bottom, last_margin)) = previous
             && last_margin > EPSILON
         {
@@ -4099,7 +4165,12 @@ impl BaseDocument {
         let child_bottom = child_top + layout.size.height;
         found.bottom = found.bottom.max(child_bottom);
         if is_frag {
+            let previous_constrained = found.constrained_end;
+            if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON && layout.size.height > EPSILON {
+                found.constrained_end = Some(found.constrained_end.map_or(child_bottom, |e| e.min(child_bottom)));
+            }
             crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, trims));
+            found.constrained_end = previous_constrained;
         } else {
             found.strict.push((child_top, child_bottom));
             found.loose.push((child_top, child_bottom));
@@ -4155,6 +4226,8 @@ impl BaseDocument {
     /// pyro: records `break-inside: avoid`, block-start/end border+padding unbreakable ranges,
     /// and `box-decoration-break: clone` insets for any fragmentable container (block, flex, grid).
     fn record_fragmentable_decorations(
+        &self,
+        node_id: crate::NodeId,
         style: &ComputedValues,
         layout: &taffy::Layout,
         child_top: f32,
@@ -4166,7 +4239,14 @@ impl BaseDocument {
         }
         // pyro: no break goes through a box's block-start border and padding: a column
         // holds them whole, as Chromium does (WPT css-contain `contain-size-breaks-001`).
-        let head = (child_top, child_top + layout.border.top + layout.padding.top);
+        // A grid container's block-start padding can itself fragment across fragmentainers
+        // (WPT css-gaps `grid-gap-decorations-fragmentation-041`).
+        let head_extent = if style.clone_display().inside() == DisplayInside::Grid {
+            layout.border.top
+        } else {
+            layout.border.top + layout.padding.top
+        };
+        let head = (child_top, child_top + head_extent);
         if head.1 > head.0 + EPSILON {
             let head = (head.0, head.1 + 2.0 * EPSILON);
             found.strict.push(head);
@@ -4182,10 +4262,19 @@ impl BaseDocument {
             found.whole.push(tail);
         }
         // pyro: a box of `box-decoration-break: clone` repeats its borders and padding in
-        // each fragment.
-        let holds_content = layout.scrollable_overflow_rect.bottom() <= layout.size.height + EPSILON;
+        // each fragment. Skip only when overflow comes solely from out-of-flow descendants
+        // with no in-flow children (WPT `box-decoration-break-clone-005.tentative`).
+        let has_in_flow_child = self.nodes[node_id].layout_children.borrow().as_deref().is_some_and(|kids| {
+            kids.iter().any(|&cid| !self.nodes[cid].is_out_of_flow())
+        });
+        let holds_content = layout.scrollable_overflow_rect.bottom() <= layout.size.height + EPSILON || has_in_flow_child;
         if style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone && holds_content {
-            let top_inset = layout.border.top + layout.padding.top;
+            let css_border_top = if style.get_border().border_top_style.none_or_hidden() {
+                0.0
+            } else {
+                style.get_border().border_top_width.0.to_f32_px()
+            };
+            let top_inset = css_border_top.min(layout.border.top) + layout.padding.top;
             let bottom_inset = layout.border.bottom + layout.padding.bottom;
             let content = (layout.size.height - top_inset - bottom_inset).max(0.0);
             let step = content.min(1.0);
@@ -4272,7 +4361,7 @@ impl BaseDocument {
                 found.strict.push((item_top, item_bottom));
             }
         } else if fragmentable(item, item_style) {
-            Self::record_fragmentable_decorations(item_style, item_layout, item_top, item_bottom, found);
+            self.record_fragmentable_decorations(item_id, item_style, item_layout, item_top, item_bottom, found);
             let clips_y = item_style.get_box().overflow_y == Overflow::Clip;
             let clip_mark = clips_y.then(|| (
                 found.bottom,
@@ -4288,7 +4377,7 @@ impl BaseDocument {
                 Self::clamp_clipped_breaks(found, item_bottom, prev_bottom, s0, l0, w0, g0, f0, fa0);
             }
         } else if fragmentable_flex_or_grid(item, item_style) {
-            Self::record_fragmentable_decorations(item_style, item_layout, item_top, item_bottom, found);
+            self.record_fragmentable_decorations(item_id, item_style, item_layout, item_top, item_bottom, found);
             let clips_y = item_style.get_box().overflow_y == Overflow::Clip;
             let clip_mark = clips_y.then(|| (
                 found.bottom,
@@ -4660,7 +4749,7 @@ impl BaseDocument {
                     matches!(&el.detailed_layout_info, taffy::DetailedLayoutInfo::Grid(sub) if sub.rows.subgrid)
                 });
                 if is_row_subgrid && fragmentable_flex_or_grid(child, &style) {
-                    Self::record_fragmentable_decorations(&style, layout, item_top, item_bottom, found);
+                    self.record_fragmentable_decorations(child_id, &style, layout, item_top, item_bottom, found);
                     stack.push((child_id, item_top, layout.size));
                     continue;
                 }
@@ -4916,6 +5005,9 @@ impl BaseDocument {
         trims: (bool, bool),
     ) {
         use style::values::computed::BreakBetween as B;
+        if style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone {
+            self.record_fragmentable_decorations(child_id, style, layout, child_top, child_bottom, found);
+        }
         let mut has_captions = false;
         let mut prev_cap: Option<(f32, f32)> = None;
         let table_children = self.nodes[child_id].layout_children.borrow().clone();
@@ -4943,7 +5035,7 @@ impl BaseDocument {
                 prev_cap = Some((cap_bottom, cap_layout.margin.bottom));
                 found.bottom = found.bottom.max(cap_bottom);
                 if fragmentable(cap, &cap_style) {
-                    Self::record_fragmentable_decorations(&cap_style, cap_layout, cap_top, cap_bottom, found);
+                    self.record_fragmentable_decorations(cap_id, &cap_style, cap_layout, cap_top, cap_bottom, found);
                     crate::util::ensure_stack(|| self.collect_breaks(cap_id, cap_top, found, None, trims));
                 } else {
                     found.strict.push((cap_top, cap_bottom));
@@ -5145,6 +5237,7 @@ struct Found {
     /// pyro: see [`Breaks::forced`]; `forced_after` from `break-after` (dropped after the last child).
     forced: Vec<f32>,
     forced_after: Vec<f32>,
+    forced_at_start: bool,
     forced_row_ends: Vec<f32>,
     parallel_break_after: bool,
     overlapping_starts: Vec<FlowContinuation>,

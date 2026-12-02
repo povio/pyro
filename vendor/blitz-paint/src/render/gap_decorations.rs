@@ -243,8 +243,9 @@ impl ElementCx<'_, '_> {
             }
             let crosses = rule.from < from_y - 0.5
                 && (rule.to > from_y + 0.5
-                    || ((rule.to - from_y).abs() <= 0.5 && rule.end.is_some())
-                    || rule.end.is_some_and(|j| rule.to + j.gap >= from_y - 0.5));
+                    || (!flex
+                        && (((rule.to - from_y).abs() <= 0.5 && rule.end.is_some())
+                            || rule.end.is_some_and(|j| rule.to + j.gap >= from_y - 0.5))));
             if !crosses {
                 continue;
             }
@@ -333,7 +334,7 @@ impl ElementCx<'_, '_> {
             None
         };
         // css-gaps-1 §3.5 `rule-overlap`: the decorations of one direction are painted above the other's.
-        let is_multicol = !matches!(self.style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid);
+        let is_grid = self.style.clone_display().inside() == DisplayInside::Grid;
         let rows_over = column.rule_overlap == RuleOverlap::RowOverColumn;
         for pass in 0..2 {
             let row_pass = (pass == 1) == rows_over;
@@ -368,14 +369,14 @@ impl ElementCx<'_, '_> {
                         if rule_from <= frag_lo + 0.5 {
                             rule_from = rule_from.max(frag_lo);
                             rule_start = None;
-                        } else if !is_multicol && rule_start.is_some_and(|j| rule_from - j.gap <= frag_lo + 0.5) {
+                        } else if is_grid && rule_start.is_some_and(|j| rule_from - j.gap <= frag_lo + 0.5) {
                             rule_from = frag_lo;
                             rule_start = None;
                         }
                         if rule_to >= frag_hi - 0.5 {
                             rule_to = rule_to.min(frag_hi);
                             rule_end = None;
-                        } else if !is_multicol && rule_end.is_some_and(|j| rule_to + j.gap >= frag_hi - 0.5) {
+                        } else if is_grid && rule_end.is_some_and(|j| rule_to + j.gap >= frag_hi - 0.5) {
                             rule_to = frag_hi;
                             rule_end = None;
                         }
@@ -401,10 +402,14 @@ impl ElementCx<'_, '_> {
                 let mut thickness = (width * scale).round().max(1.0);
                 let (horizontal, across, p_from, p_to) = if !vertical_wm {
                     let center_px = rule.center * scale;
-                    let outwards = rule.snap_outwards && style == BorderStyle::Solid;
-                    let across = if outwards { (center_px - thickness / 2.0).floor() } else { (center_px - thickness / 2.0).round() };
+                    let outwards = rule.snap_outwards && style == BorderStyle::Solid && (width - rule.gap_half * 2.0).abs() <= 0.5;
+                    let across = if outwards {
+                        ((rule.center - rule.gap_half) * scale).round()
+                    } else {
+                        (center_px - thickness / 2.0).round()
+                    };
                     if outwards {
-                        thickness = (center_px + thickness / 2.0).ceil() - across;
+                        thickness = (((rule.center + rule.gap_half) * scale).round() - across).max(thickness);
                     }
                     (!rule.vertical, across, (from * scale).round(), (to * scale).round())
                 } else if rule.vertical {
@@ -914,14 +919,31 @@ impl ElementCx<'_, '_> {
                 occupied[r * nc + c] = true;
             }
         }
+        let explicit_col_height = match &self.style.get_column().column_height {
+            style::values::generics::length::LengthPercentageOrAuto::LengthPercentage(lp) => {
+                Some(lp.0.px() as f64)
+            }
+            style::values::generics::length::LengthPercentageOrAuto::Auto => None,
+        };
         let mut row_gap_index: Vec<Option<usize>> = Vec::with_capacity(nr.saturating_sub(1));
         let mut total_row_gaps = 0usize;
+        let mut cum_row_h = col_rows[0].bottom - col_rows[0].top;
         for h in 0..nr.saturating_sub(1) {
-            if col_rows[h + 1].has_spanner_before {
+            let gap_h = col_rows[h + 1].top - col_rows[h].bottom;
+            let is_continuation = !col_rows[h + 1].has_spanner_before
+                && gap_h <= 0.5
+                && explicit_col_height.is_some_and(|ch| cum_row_h < ch - 0.5);
+            if col_rows[h + 1].has_spanner_before || is_continuation {
                 row_gap_index.push(None);
+                if is_continuation {
+                    cum_row_h += col_rows[h + 1].bottom - col_rows[h + 1].top;
+                } else {
+                    cum_row_h = col_rows[h + 1].bottom - col_rows[h + 1].top;
+                }
             } else {
                 row_gap_index.push(Some(total_row_gaps));
                 total_row_gaps += 1;
+                cum_row_h = col_rows[h + 1].bottom - col_rows[h + 1].top;
             }
         }
         let column = self.style.get_column();
