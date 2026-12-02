@@ -1479,6 +1479,10 @@ impl Node {
         self.element_data().and_then(|el| el.picker_icon)
     }
 
+    pub fn picker(&self) -> Option<NodeId> {
+        self.element_data().and_then(|el| el.picker)
+    }
+
     pub fn select_label(&self) -> Option<NodeId> {
         self.element_data().and_then(|el| el.select_label)
     }

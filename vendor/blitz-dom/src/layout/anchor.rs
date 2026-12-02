@@ -376,7 +376,13 @@ impl BaseDocument {
             PositionAnchorKeyword::Auto | PositionAnchorKeyword::Normal if !pos.position_area.is_none() || matches!(pos.position_anchor.value,PositionAnchorKeyword::Auto) => {
                 // pyro: the implicit anchor of a `::before` / `::after` is its originating element
                 // (css-anchor-position-1 § 2.3 implicit anchor element), of a popover its invoker.
-                let originating = node.parent.filter(|&p| self.nodes.get(p).is_some_and(|host| host.before() == Some(node.id) || host.after() == Some(node.id)));
+                let originating = node.parent.filter(|&p| {
+                    self.nodes.get(p).is_some_and(|host| {
+                        host.before() == Some(node.id)
+                            || host.after() == Some(node.id)
+                            || host.picker() == Some(node.id)
+                    })
+                });
                 let source = self.popover_anchors.get(&node.id).copied().or(originating)?;
                 self.nodes.get(source)?;
                 self.anchor_lookup_visits.set(self.anchor_lookup_visits.get().saturating_add(1));

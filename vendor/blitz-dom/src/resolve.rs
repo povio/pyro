@@ -694,7 +694,8 @@ impl BaseDocument {
         let mut holders: HashSet<NodeId> = HashSet::new();
         let mut roots: Vec<NodeId> = self.focus_node_id.into_iter().collect();
         roots.extend(self.top_layer.iter().filter(|&t| {
-            self.nodes.get(t).is_some_and(|n| n.flags.is_in_document() && n.is_element()) && self.renders_in_top_layer(t)
+            self.nodes.get(t).is_some_and(|n| n.flags.is_in_document() && n.element_data().is_some())
+                && self.renders_in_top_layer(t)
         }));
         for root in roots {
             // (Inclusive: a focused or top-layer `auto` element holds itself.)

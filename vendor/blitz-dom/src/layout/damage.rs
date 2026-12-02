@@ -196,6 +196,7 @@ impl BaseDocument {
             self.nodes[node_id].select_label(),
             self.nodes[node_id].after(),
             self.nodes[node_id].picker_icon(),
+            self.nodes[node_id].picker(),
         ]
         .into_iter()
         .flatten()
@@ -609,12 +610,13 @@ impl BaseDocument {
         }
         let anonymous_blocks = std::mem::take(&mut node.anonymous_blocks);
         let children = std::mem::take(&mut node.children);
-        let (checkmark, before, select_label, after, picker_icon) = (
+        let (checkmark, before, select_label, after, picker_icon, picker) = (
             node.checkmark(),
             node.before(),
             node.select_label(),
             node.after(),
             node.picker_icon(),
+            node.picker(),
         );
         // pyro: its scroll pseudo-element boxes, and a group's markers (`scroll_markers`).
         let scroll_pseudos = super::scroll_markers::owned_pseudo_nodes(node);
@@ -635,7 +637,7 @@ impl BaseDocument {
                 crate::util::ensure_stack(|| self.clear_damage_and_dirty_flags(*child));
             }
         }
-        for pseudo_id in [checkmark, before, select_label, after, picker_icon].into_iter().flatten() {
+        for pseudo_id in [checkmark, before, select_label, after, picker_icon, picker].into_iter().flatten() {
             crate::util::ensure_stack(|| self.clear_damage_and_dirty_flags(pseudo_id));
             // pyro: a pseudo-element's children are what its content generates (text, the box
             // of a `content: url()` image), which no other walk reaches: an image's flags are

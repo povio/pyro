@@ -676,6 +676,9 @@ impl BaseDocument {
         while let Some(id) = stack.pop() {
             order.insert(id, order.len());
             let node = &self.nodes[id];
+            if let Some(picker) = node.picker() {
+                stack.push(picker);
+            }
             if let Some(picker_icon) = node.picker_icon() {
                 stack.push(picker_icon);
             }
@@ -1716,6 +1719,7 @@ fn tree_order_children(node: &Node) -> Vec<NodeId> {
         .chain(node.children.iter().copied())
         .chain(node.after())
         .chain(node.picker_icon())
+        .chain(node.picker())
         .collect()
 }
 
@@ -1802,7 +1806,7 @@ impl TopLayer {
     }
 
     /// Puts `id` in the top layer at `rank`, or takes it out (`None`).
-    fn set(&mut self, id: NodeId, rank: Option<u32>) {
+    pub(crate) fn set(&mut self, id: NodeId, rank: Option<u32>) {
         if self.rank_of.get(&id).copied() == rank {
             return;
         }
@@ -1887,7 +1891,7 @@ impl BaseDocument {
         self.top_layer.iter().filter(|&id| {
             self.nodes
                 .get(id)
-                .is_some_and(|n| n.flags.is_in_document() && n.is_element())
+                .is_some_and(|n| n.flags.is_in_document() && n.element_data().is_some())
                 && self.renders_in_top_layer(id)
                 && !self.skipped_by_content_visibility(id)
         })

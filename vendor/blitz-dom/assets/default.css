@@ -337,10 +337,12 @@ select {
    base-select`). Follows the generic `select` reset rules above so it overrides
    `text-align: initial`, `line-height: initial`, etc. on equal specificity. */
 @appearance-base {
-    select:not([multiple]):not([size]),
-    select[size="0"]:not([multiple]),
-    select[size="1"]:not([multiple]),
-    select[size=""]:not([multiple]) {
+    select:where(
+        :not([multiple]):not([size]),
+        [size="0"]:not([multiple]),
+        [size="1"]:not([multiple]),
+        [size=""]:not([multiple])
+    ) {
         display: inline-flex;
         gap: 0.5em;
         box-sizing: border-box;
@@ -358,6 +360,24 @@ select {
         min-inline-size: calc-size(auto, max(size, 24px));
         min-block-size: calc-size(auto, max(size, 24px, 1lh));
         cursor: default;
+    }
+
+    select:where([multiple], [size]:not([size="0"], [size="1"], [size=""])) {
+        display: inline-block;
+        box-sizing: content-box;
+        overflow-inline: auto;
+        overflow-block: auto;
+        border: 1px solid currentColor;
+        border-radius: 0;
+        background-color: transparent;
+        color: inherit;
+        font: inherit;
+        text-align: inherit;
+        line-height: inherit;
+        letter-spacing: inherit;
+        word-spacing: inherit;
+        vertical-align: baseline;
+        block-size: calc(max(24px, 1lh) * attr(size type(<integer>), 4));
     }
 
     select:disabled {
@@ -382,6 +402,29 @@ select {
         content: counter(fake-counter-name, disclosure-open);
         display: block;
         margin-inline-start: auto;
+    }
+
+    select::picker(select) {
+        position: fixed;
+        width: fit-content;
+        height: fit-content;
+        box-sizing: border-box;
+        border: 1px solid;
+        padding: 0;
+        color: CanvasText;
+        background-color: Canvas;
+        margin: 0;
+        inset: auto;
+        min-inline-size: anchor-size(self-inline);
+        min-block-size: 1lh;
+        max-block-size: stretch;
+        overflow: auto;
+        position-area: block-end span-inline-end;
+        position-try-order: most-block-size;
+        position-try-fallbacks:
+            block-start span-inline-end,
+            block-end span-inline-start,
+            block-start span-inline-start;
     }
 }
 
@@ -529,6 +572,7 @@ option {
         min-inline-size: 24px;
         min-block-size: max(24px, 1lh);
         white-space: nowrap;
+        font-weight: inherit;
     }
 
     option::checkmark {
@@ -543,14 +587,12 @@ option {
         background-color: color-mix(in oklab, currentcolor 10%, transparent);
     }
 
-    option:disabled {
+    select:not(:disabled) option:disabled {
         color: color-mix(in oklab, currentcolor 50%, transparent);
     }
 
-    optgroup legend {
-        font-weight: bolder;
-        padding-inline: 0.5em;
-        min-block-size: 1lh;
+    select:not(:disabled) optgroup:disabled {
+        color: color-mix(in oklab, currentcolor 50%, transparent);
     }
 }
 
@@ -575,6 +617,32 @@ optgroup::-servo-text-control-inner-container {
 select[multiple] optgroup option,
 select[size]:not([size="0"], [size="1"], [size=""]) optgroup option {
     padding-inline-start: 20px;
+}
+
+/* pyro: base-appearance overrides for optgroup / legend / listbox optgroup option;
+   placed after the generic rules above so they win on equal specificity. */
+@appearance-base {
+    optgroup {
+        font-weight: inherit;
+    }
+
+    optgroup::-servo-text-control-inner-container {
+        font-weight: bolder;
+        padding-block: 0;
+        padding-inline: 0.5em;
+        min-block-size: 1lh;
+    }
+
+    optgroup legend {
+        font-weight: bolder;
+        padding-inline: 0.5em;
+        min-block-size: 1lh;
+    }
+
+    select[multiple] optgroup option,
+    select[size]:not([size="0"], [size="1"], [size=""]) optgroup option {
+        padding-inline: 0.5em;
+    }
 }
 
 /* HTML § 4.10.10: `<option>` renders its label text without `<br>` line breaks. */

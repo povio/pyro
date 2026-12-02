@@ -30,6 +30,7 @@ macro_rules! iter_children_and_pseudos {
         let select_label = node.select_label();
         let after = node.after();
         let picker_icon = node.picker_icon();
+        let picker = node.picker();
         let children = core::mem::take(&mut node.children);
 
         if let Some(checkmark) = checkmark {
@@ -49,6 +50,9 @@ macro_rules! iter_children_and_pseudos {
         }
         if let Some(picker_icon) = picker_icon {
             $cb(picker_icon)
+        }
+        if let Some(picker) = picker {
+            $cb(picker)
         }
 
         // Reload node and put children back
@@ -207,6 +211,24 @@ impl BaseDocument {
             } else if let Some(label_id) = self.nodes[node_id].select_label() {
                 cb(label_id, self);
             }
+        } else if crate::layout::construct::is_base_select_picker(&self.nodes[node_id]) {
+            if let Some(select_id) = self.nodes[node_id].parent {
+                let invoker = crate::layout::construct::base_select_invoker_button(self, select_id);
+                let children: Vec<NodeId> = self.nodes[select_id]
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&c| Some(c) != invoker)
+                    .collect();
+                for child_id in children {
+                    cb(child_id, self);
+                }
+            }
+        } else if let Some(label_id) = self.nodes[node_id]
+            .select_label()
+            .filter(|_| self.nodes[node_id].element_data().is_some_and(|el| el.name.local == markup5ever::local_name!("option")))
+        {
+            cb(label_id, self);
         } else {
             self.iter_children_mut(node_id, &mut cb);
         }
@@ -221,6 +243,11 @@ impl BaseDocument {
         let picker_icon = self.nodes[node_id].picker_icon();
         if let Some(picker_icon_id) = picker_icon {
             cb(picker_icon_id, self);
+        }
+
+        let picker = self.nodes[node_id].picker();
+        if let Some(picker_id) = picker {
+            cb(picker_id, self);
         }
     }
 
