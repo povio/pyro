@@ -174,6 +174,9 @@ struct Walk {
     /// instances of each counter there were when its subtree began: an increment or set in the
     /// subtree of a counter made outside it makes a new counter instead (CSS Contain 2 § 3.3).
     barriers: Vec<HashMap<Atom, usize>>,
+    /// pyro: nesting depth of HTML list containers (`ol`, `ul`, `menu`, `dir`) for HTML § 4.4.8
+    /// `list owner` scoping.
+    html_list_depth: usize,
 }
 
 impl Walk {
@@ -571,6 +574,28 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
     if !display.is_contents() {
         walk.apply(&style, parent, node_id, display.is_list_item(), list);
         list_attributes(doc, node_id, &style, list, walk);
+        // pyro: HTML § 4.4.8 ("list owner"): an HTML `<li>` with no ancestor `ol`/`ul`/`menu`
+        // has its parent element as its list owner, so that parent scopes its own `list-item`
+        // counter (WPT grouping-li-reftest-list-owner-parent).
+        if !list
+            && walk.html_list_depth == 0
+            && !doc.style_declares(&style, &[style::properties::LonghandId::CounterReset])
+            && node.children.iter().any(|&child_id| {
+                doc.nodes[child_id].element_data().is_some_and(|el| {
+                    el.name.ns == markup5ever::ns!(html)
+                        && el.name.local == markup5ever::local_name!("li")
+                })
+            })
+        {
+            let list_item = Atom::from("list-item");
+            walk.counters.entry(list_item.clone()).or_default().push(Instance {
+                value: 0,
+                scope: node_id,
+                sibling: false,
+                reversed: false,
+            });
+            walk.made.push((node_id, list_item));
+        }
         if display.is_list_item() {
             item_value(doc, node_id, &style, parent, walk);
             let value = walk.list_item(parent, node_id);
@@ -639,10 +664,16 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
         }
         walk.leave(pseudo_scope());
     }
+    if list {
+        walk.html_list_depth += 1;
+    }
     for &child_id in node.children.iter() {
         if matches!(doc.nodes[child_id].data, NodeData::Element(_)) {
             crate::util::ensure_stack(|| walk_element(doc, child_id, scope, walk));
         }
+    }
+    if list {
+        walk.html_list_depth -= 1;
     }
     if let Some(after) = pseudos[0].as_deref().filter(|style| generates(style)) {
         walk.apply(after, scope, pseudo_scope(), after.clone_display().is_list_item(), false);
