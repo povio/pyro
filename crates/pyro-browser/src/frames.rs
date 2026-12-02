@@ -649,6 +649,7 @@ impl FrameHost {
             let inherited = pyro_webapi::csp::InheritedCsp::of(&creator);
             inherited.apply(&dom);
             dom.set_document_isolation(creator.document_isolation());
+            dom.inherit_initial_referrer(&creator);
             *host.creator_csp.borrow_mut() = Some(inherited);
         }
         // HTML "check if COOP values require a browsing context group switch": the popup's initial
@@ -3859,7 +3860,11 @@ impl Browser {
                 dictionary_links: Vec::new(),
                 speculation_rules: Vec::new(),
                 no_vary_search: None,
-                referrer_policy: crate::loader::parent_referrer_policy(self, key),
+                referrer_policy: frame
+                    .page_dom
+                    .as_ref()
+                    .map(|dom| dom.referrer_policy())
+                    .or_else(|| crate::loader::parent_referrer_policy(self, key)),
                 origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
                 embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                 embedder_reporting: Default::default(),

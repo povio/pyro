@@ -2894,13 +2894,19 @@ impl Browser {
             (self.coop_of_blank_navigation(initiator), initial_blank)
         });
         self.commit_document(page, &opts, loader_id.clone(), "null", history, None)?;
-        if opts.referrer.is_some() {
-            if let Some(dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
+        let blank_policy = opts
+            .referrer_policy
+            .or_else(|| crate::loader::parent_referrer_policy(self, page));
+        if let Some(d) = self.doc(page) {
+            if let Some(dom) = d.main_frame.page_dom.clone() {
                 dom.set_document_referrer(
                     opts.referrer.as_deref(),
                     opts.referrer_policy.unwrap_or(pyro_net::ReferrerPolicy::StrictOriginWhenCrossOrigin),
-                    None,
+                    blank_policy,
                 );
+            }
+            if !matches!(history, HistoryHandling::Traverse) {
+                d.nav.set_current_local_referrer_policy(blank_policy);
             }
         }
         if let Some((response, initial_blank)) = coop_blank {
