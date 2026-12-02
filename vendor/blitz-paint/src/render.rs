@@ -1789,18 +1789,22 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         )
         .as_deref()
         {
-            Some([crate::filters::FilterStep::Graph(graph)]) => Some(graph.filter.clone()),
+            Some([crate::filters::FilterStep::Graph(graph)]) => Some(graph.clone()),
             _ => None,
         };
         #[cfg(not(feature = "svg"))]
-        let backdrop_graph: Option<Arc<anyrender::Filter>> = None;
+        let backdrop_graph: Option<()> = None;
         let backdrop_space = match backdrop_graph {
             Some(_) => Affine::translate(cx.frame.border_box.origin().to_vec2()) * Affine::scale(self.scale),
             None => Affine::IDENTITY,
         };
-        let backdrop_filter = backdrop_graph.or_else(|| {
-            convert_filters(&effects.backdrop_filter.0, self.scale, &current_color, self.dom).map(Arc::new)
-        });
+        #[cfg(feature = "svg")]
+        let backdrop_filter = backdrop_graph
+            .as_ref()
+            .map(|graph| graph.filter.clone())
+            .or_else(|| convert_filters(&effects.backdrop_filter.0, self.scale, &current_color, self.dom).map(Arc::new));
+        #[cfg(not(feature = "svg"))]
+        let backdrop_filter = convert_filters(&effects.backdrop_filter.0, self.scale, &current_color, self.dom).map(Arc::new);
         // pyro: `backdrop-filter`: the backdrop is captured here, before the element's own layers
         // (its clip-path, mask and blend mode are no backdrop root for it), and drawn first in its
         // effect group (`paint_effect_group`). See anyrender_vello_cpu's `backdrop`.
@@ -1808,6 +1812,33 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let backdrop_clip = backdrop_filter.as_ref().map(|_| (backdrop_space.inverse() * cx.frame.border_box_path(), backdrop_space));
         if let (Some(backdrop), Some((clip, space))) = (&backdrop_filter, &backdrop_clip) {
             scene.push_layer(Fill::NonZero, BlendMode::default(), 0.0, cx.transform * *space, clip, None, Some(backdrop.clone()));
+            #[cfg(feature = "svg")]
+            if let Some(graph) = backdrop_graph.as_ref().filter(|g| g.has_images()) {
+                if let Some(privacy) = self.privacy.as_ref() {
+                    use anyrender::recording::RenderCommand;
+                    let mut recorded = Scene::new();
+                    graph.push_images(&mut recorded, cx.transform * *space);
+                    let mut allowed = privacy.allowed.borrow_mut();
+                    for cmd in &recorded.commands {
+                        match cmd {
+                            RenderCommand::Fill(f) => {
+                                if let anyrender::Paint::Image(brush) = &f.brush {
+                                    allowed.push(brush.image.data.id());
+                                }
+                            }
+                            RenderCommand::Stroke(s) => {
+                                if let anyrender::Paint::Image(brush) = &s.brush {
+                                    allowed.push(brush.image.data.id());
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    scene.append_scene(recorded, Affine::IDENTITY);
+                } else {
+                    graph.push_images(scene, cx.transform * *space);
+                }
+            }
             scene.pop_layer();
         }
         let css_clip_layer_pushed = self.layer_manager.maybe_push_layer(

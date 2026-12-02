@@ -849,6 +849,16 @@ pub trait GeometrySource {
     fn element_image(&self, _key: u64, _scale: f64) -> Option<ElementImage> {
         None
     }
+    /// HTML-in-Canvas `drawElementImage` with an optional canvas backdrop `(width, height, rgba, dx, dy)`
+    /// for elements whose `backdrop-filter` filters the canvas pixels behind them.
+    fn element_image_with_backdrop(
+        &self,
+        key: u64,
+        scale: f64,
+        _backdrop: Option<(u32, u32, &[u8], f64, f64)>,
+    ) -> Option<ElementImage> {
+        self.element_image(key, scale)
+    }
     /// HTML-in-Canvas: syncs current `<canvas>` bitmaps into the renderer's live mirror before
     /// `element_image` paints a subtree containing a nested `<canvas>`.
     fn set_canvases(&self, _canvases: &[(u64, u32, u32, std::sync::Arc<Vec<u8>>)]) {}
