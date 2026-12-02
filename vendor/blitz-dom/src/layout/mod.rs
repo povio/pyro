@@ -1748,11 +1748,13 @@ impl LayoutPassState<'_> {
                         // pyro: less its inline-axis scrollbar gutters (classic scrollbars).
                         let gutter = taffy::CoreStyle::scrollbar_gutter_size(&node.layout_style()).width;
                         let content_width = (output.size.width - pb.horizontal_axis_sum() - gutter).max(0.0);
+                        let content_height = (output.size.height - pb.vertical_axis_sum()).max(0.0);
                         let suppresses_baseline = node.layout_style().contain().suppresses_baseline();
                         let doc = &mut *self.doc;
                         let scale = doc.viewport.scale();
                         let node = &mut doc.nodes[dom_node_id(node_id)];
                         let style = node.primary_styles().map(|style| style::servo_arc::Arc::clone(&*style));
+                        let is_vertical = style.as_deref().is_some_and(|s| s.writing_mode.is_vertical());
                         if let Some(input) = node
                             .data
                             .downcast_element_mut()
@@ -1778,12 +1780,11 @@ impl LayoutPassState<'_> {
                             // pyro: and lines below its content box (Chrome scrolls a textarea
                             // to them: a classic `overflow: auto` scrollbar shows).
                             let text_height = input.editor.try_layout().map_or(0.0, |layout| layout.height() / scale);
-                            let content_height = (output.size.height - pb.vertical_axis_sum()).max(0.0);
                             // pyro: a textarea's first baseline is its first line's (the placeholder's while
                             // it shows), clamped into its border box as a scroll container's is; it has no
                             // last baseline (Chrome; WPT css-inline `baseline-source-first-textarea-001`).
                             // (Horizontal lines: a vertical textarea keeps its synthesized baseline.)
-                            if !suppresses_baseline && style.as_deref().is_some_and(|style| !style.writing_mode.is_vertical()) {
+                            if !suppresses_baseline && !is_vertical {
                                 let placeholder_line = input
                                     .placeholder
                                     .as_deref()
@@ -1801,10 +1802,11 @@ impl LayoutPassState<'_> {
                                 let mut output = output;
                                 let overflow = output.scrollable_overflow_rect;
                                 let mut rect = overflow.rect();
-                                let is_vertical = style.as_deref().is_some_and(|s| s.writing_mode.is_vertical());
-                                let (inline_start, inline_end) = if is_vertical { (pb.top, pb.bottom) } else { (pb.left, pb.right) };
-                                rect.right = rect.right.max(inline_start + text_width + inline_end);
-                                rect.bottom = rect.bottom.max(pb.top + text_height + pb.bottom);
+                                // pyro: in Taffy's logical coordinates, content overflowing into
+                                // padding-inline-end / padding-block-end only creates scrollable
+                                // overflow when it extends past the padding box itself.
+                                rect.right = rect.right.max(pb.left + text_width);
+                                rect.bottom = rect.bottom.max(pb.top + text_height);
                                 output.scrollable_overflow_rect =
                                     taffy::ScrollableOverflow::new(rect, overflow.is_reversed());
                                 return ChildLayout::Done(output);
@@ -2310,7 +2312,7 @@ impl LayoutPassState<'_> {
                             },
                             default_object_size,
                         ),
-                        Some((width, height)) if is_video || (is_image && (!loaded || raster)) => (
+                        Some((width, height)) if (is_video && !loaded) || (is_image && (!loaded || raster)) => (
                             IntrinsicSizes {
                                 width: Some(width),
                                 height: Some(height),

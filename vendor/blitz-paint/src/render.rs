@@ -1268,7 +1268,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             return;
         }
         let cx = self.element_cx(node, *node.final_layout(), transform, None);
-        let clip = if cx.text_input.is_some() {
+        let clip = if cx.text_input.is_some_and(|t| !t.is_multiline) {
             cx.frame.text_input_clip_path()
         } else {
             cx.overflow_clip_path(&styles)
@@ -1497,7 +1497,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let is_text_input = node
             .element_data()
             .and_then(|el| el.text_input_data())
-            .is_some();
+            .is_some_and(|t| !t.is_multiline);
 
         // Apply padding/border offset to inline root
         let taffy::Layout {
@@ -7775,7 +7775,7 @@ impl ElementCx<'_, '_> {
                     f64::from(position.y - between.1 + location.y) * self.scale,
                 );
                 let frame = create_css_rect(&styles, node.final_layout(), self.scale);
-                let mut clip = if node.element_data().is_some_and(|el| el.text_input_data().is_some()) {
+                let mut clip = if node.element_data().is_some_and(|el| el.text_input_data().is_some_and(|t| !t.is_multiline)) {
                     frame.text_input_clip_path()
                 } else {
                     box_shadow::overflow_clip_path(&frame, &styles, self.scale)

@@ -664,6 +664,7 @@ fn build_inline_layout_with(
         if let Some(style) = &styled {
             builder.push_style_span(style.clone());
         }
+        let root_line_height = parley_style.line_height;
         let parley_style = styled.as_ref().unwrap_or(&parley_style);
         // pyro: a string marker is bidi-isolated in the item's direction (the UA's `::marker {
         // unicode-bidi: isolate }`; WPT css-lists `list-style-type-string-006`).
@@ -712,6 +713,12 @@ fn build_inline_layout_with(
             Marker::Char(char) => {
                 let mut marker_style = parley_style.clone();
                 marker_style.font_family = BULLET_FONT_FAMILY.into();
+                // pyro: without a `::marker` line-height override, keep the item's own font strut
+                // in charge of line height so the bundled bullet font's ascent/descent split
+                // doesn't add 1px to the first line (WPT quirks `line-height-in-list-item.html`).
+                if marker_style.line_height == root_line_height {
+                    marker_style.line_height = parley::LineHeight::Absolute(0.0);
+                }
                 // pyro: a symbol and its space are not spaced by `letter-spacing` or
                 // `word-spacing` (Blink; WPT css-pseudo `marker-word-spacing`).
                 marker_style.letter_spacing = 0.0;
