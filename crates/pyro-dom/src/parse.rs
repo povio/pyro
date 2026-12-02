@@ -191,9 +191,13 @@ fn cannot_insert(d: &Dom, parent: u32, child: &NodeOrText<u32>) -> bool {
     // A Document (one a script gave children before writing to it) takes no second element:
     // the parser's insertion is dropped, as DOM's pre-insert validity would refuse it.
     if matches!(d.n(parent).kind, NodeKind::Document(_)) {
-        if let NodeOrText::AppendNode(n) = child {
-            if d.n(*n).is_element() && document_has_child(d, parent, |c| c != *n && d.n(c).is_element()) {
-                return true;
+        match child {
+            // HTML "insert a character": if the adjusted insertion location is in a Document node, return.
+            NodeOrText::AppendText(_) => return true,
+            NodeOrText::AppendNode(n) => {
+                if d.n(*n).is_element() && document_has_child(d, parent, |c| c != *n && d.n(c).is_element()) {
+                    return true;
+                }
             }
         }
     }
