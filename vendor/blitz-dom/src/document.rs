@@ -232,7 +232,7 @@ impl UserAgentStylesheet {
     pub fn quirks_sheet() -> Self {
         static SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
             UserAgentStylesheet::parse(
-                "li { list-style-position: inside; }\n:is(ul, ol, menu, dir) li { list-style-position: outside; }\n",
+                "li { list-style-position: inside; }\n:is(ul, ol, menu, dir) li { list-style-position: outside; }\ntable { color: -moz-inherit-from-body; }\n",
             )
         });
         SHEET.clone()
