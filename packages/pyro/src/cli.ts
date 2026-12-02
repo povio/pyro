@@ -6,6 +6,9 @@ import { resolveBinary } from './binary.js';
 /** The commands of this package, after the browser binary's own in `pyro --help`. */
 const PACKAGE_COMMANDS = `
 commands of the npm package:
+  open, snapshot, click, fill, screenshot, pdf, close, ...
+                               stateful CLI for AI agents (agent-browser UX):
+                               see \`pyro open --help\`
   mcp [options]                MCP server for AI agents (Claude Code, Cursor, Codex, ...):
                                see \`pyro mcp --help\`
   profile <command> [options]  stored identities for agents, signed in by a person:
@@ -14,6 +17,51 @@ commands of the npm package:
   e2e [options]                one-process runner for @povio/pyro/e2e specs (needs Bun)
 `;
 
+const AGENT_CLI_LEADING_VALUE_FLAGS = new Set([
+  '-s',
+  '--session',
+  '--ws',
+  '--viewport',
+  '--device-scale-factor',
+  '--user-agent',
+  '--proxy',
+  '--timeout-action',
+  '--timeout-navigation',
+  '--profile-dir',
+  '--profile',
+  '--allowed-origins',
+  '--blocked-origins',
+  '--output-dir',
+  '--idle-timeout',
+]);
+
+function firstSubcommand(argv: string[]): string | undefined {
+  for (let i = 0; i < argv.length; i++) {
+    const arg = argv[i];
+    if (arg === '--') return argv[i + 1];
+    if (AGENT_CLI_LEADING_VALUE_FLAGS.has(arg)) {
+      i++;
+      continue;
+    }
+    if (arg.startsWith('-')) continue;
+    return arg;
+  }
+  return undefined;
+}
+
+// Internal background daemon for the stateful agent CLI.
+if (process.argv[2] === '__agent-daemon') {
+  const { runDaemon } = await import('./agent-cli/daemon.js');
+  process.exit(await runDaemon(process.argv[3] ?? ''));
+}
+// Stateful agent CLI (`pyro open`, `pyro snapshot`, `pyro click`, `pyro fill`, `pyro pdf`, ...).
+const leadingCmd = firstSubcommand(process.argv.slice(2));
+if (leadingCmd) {
+  const { AGENT_CLI_COMMANDS, main } = await import('./agent-cli/cli.js');
+  if (AGENT_CLI_COMMANDS.has(leadingCmd)) {
+    process.exit(await main(process.argv.slice(2)));
+  }
+}
 // `pyro mcp`: the MCP server for AI agents (Node or Bun). It ends the
 // process when its client goes away: the browser's connection would keep it.
 if (process.argv[2] === 'mcp') {

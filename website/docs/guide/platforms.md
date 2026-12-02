@@ -1,6 +1,6 @@
 # Platforms and limits
 
-Pyro's browser runs on macOS and Linux. The client runs anywhere Node 22+ or Bun runs, and can drive a browser on another machine.
+Pyro's browser runs on macOS, Linux, and Windows x64 (final releases). The client runs anywhere Node 22+ or Bun runs, and can drive a browser on another machine.
 
 ## Supported platforms
 
@@ -10,7 +10,7 @@ Pyro's browser runs on macOS and Linux. The client runs anywhere Node 22+ or Bun
 | macOS 14+, Intel | bundled | no | macOS system framework | `macos-15-intel` runner |
 | Linux x64, glibc 2.39+ | bundled | yes | patched, linked into the binary; ICU in `lib/` | `ubuntu-24.04` runner |
 | Linux arm64, glibc 2.39+ | bundled | yes | patched, linked into the binary; ICU in `lib/` | `ubuntu-24.04-arm` runner |
-| Windows | none | | | client only, against a remote browser |
+| Windows x64 | bundled (final releases) | no | patched, bundled DLLs | `windows-latest` runner |
 | Linux with older glibc, Alpine (musl) | none | | | client only, against a remote browser |
 
 glibc 2.39 or newer means Ubuntu 24.04, Debian 13, Fedora 40 or newer. Check yours with `ldd --version`.
@@ -57,7 +57,9 @@ When you copy a browser out of the package, copy its whole `native/<platform>/` 
 
 ## Windows
 
-There is no Windows browser. Run the browser on a macOS or Linux machine (or a Linux VM, or WSL 2 with a glibc 2.39+ distribution) and connect to it from Windows:
+Final releases (such as `0.0.50`) ship a native Windows x64 browser binary (`win32-x64`) with patched JavaScriptCore. Fork mode (`serve --fork`) is POSIX-only, so Windows runs in thread mode.
+
+If you need fork mode or are using a release candidate without a Windows binary, you can also run the browser on a macOS or Linux host (or WSL 2 with glibc 2.39+) and connect from Windows:
 
 ```sh
 # on the browser host

@@ -8,9 +8,7 @@ This page builds one test from nothing: install the package, start a small app, 
 bun add --dev @povio/pyro
 ```
 
-The package bundles the browser for macOS 14+ (Apple silicon and Intel) and Linux x64 and arm64 with glibc 2.39 or newer (Ubuntu 24.04, for example). Nothing is downloaded at install time. The client runs on Bun and on Node 22+; the examples here use `bun test`. See [Installation](/guide/installation) and [Platforms and limits](/guide/platforms).
-
-`@povio/pyro` is not on npm yet. Until its first release, follow [Before the first release](/guide/installation#try-today) to install it from a checkout or use the previous package name.
+The package bundles the browser for macOS 14+ (Apple silicon and Intel), Linux x64/arm64 (glibc 2.39+), and Windows x64 (final releases). Nothing is downloaded at install time. The client runs on Bun and on Node 22+; the examples here use `bun test`. See [Installation](/guide/installation) and [Platforms and limits](/guide/platforms).
 
 ## The example app
 

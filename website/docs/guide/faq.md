@@ -28,7 +28,7 @@ Basic flows work: `puppeteer.connect({ browserWSEndpoint: 'ws://127.0.0.1:9222/'
 
 ## Does it work on Windows?
 
-The browser does not. Run it on macOS or Linux (a Linux VM or WSL 2 with glibc 2.39+ works) and connect from Windows with `Pyro.connect()` or `PYRO_WS`. See [Platforms](/guide/platforms#windows).
+Yes — final releases (`0.0.50`+) bundle a native Windows x64 browser (thread mode; fork mode requires POSIX). You can also connect from Windows to a remote macOS/Linux/WSL 2 browser with `Pyro.connect()` or `PYRO_WS`. See [Platforms](/guide/platforms#windows).
 
 ## Does it work in CI?
 

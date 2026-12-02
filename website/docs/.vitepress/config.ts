@@ -5,6 +5,7 @@ const guide = [
     text: 'Getting started',
     items: [
       { text: 'What is Pyro?', link: '/guide/introduction' },
+      { text: 'How Pyro compares', link: '/guide/comparisons' },
       { text: 'Installation', link: '/guide/installation' },
       { text: 'Quick start', link: '/guide/quick-start' },
       { text: 'Choosing an API', link: '/guide/choosing-an-api' },
@@ -88,7 +89,7 @@ const scraping = [
       { text: 'Concurrency at scale', link: '/scraping/concurrency' },
       { text: 'Screenshots and PDFs', link: '/scraping/pdf' },
       { text: 'Puppeteer and raw CDP', link: '/scraping/cdp' },
-      { text: 'AI agents: MCP and tool calling', link: '/scraping/agents' },
+      { text: 'AI agents: CLI, MCP and SDK', link: '/scraping/agents' },
       { text: 'Running as a service', link: '/scraping/service' },
     ],
   },
@@ -153,7 +154,7 @@ const reference = [
 export default defineConfig({
   title: 'Pyro',
   description:
-    'A headless browser on JavaScriptCore for fast E2E tests, Playwright suites and scraping.',
+    'A Rust headless browser on JavaScriptCore for fast E2E tests, Playwright suites, AI agents, scraping and HTML-to-PDF.',
   lang: 'en-US',
   cleanUrls: false,
   lastUpdated: false,
@@ -167,6 +168,7 @@ export default defineConfig({
     logo: '/logo.svg',
     nav: [
       { text: 'Guide', link: '/guide/introduction', activeMatch: '^/guide/' },
+      { text: 'Compare', link: '/guide/comparisons', activeMatch: '^/guide/comparisons' },
       { text: 'Playwright', link: '/playwright/overview', activeMatch: '^/playwright/' },
       { text: 'E2E', link: '/e2e/overview', activeMatch: '^/e2e/' },
       { text: 'Scraping', link: '/scraping/overview', activeMatch: '^/scraping/' },

@@ -1,17 +1,57 @@
-# AI agents: MCP and tool calling
+# AI agents: CLI, MCP and tool calling
 
 Pyro can be the browser of an LLM agent. The agent reads a page as an accessibility snapshot in which every element it can act on has a ref (`button "Sign in" [ref=e11]`), acts by ref, and gets the page's new snapshot back from the action. Pyro waits until the page is quiet before an action returns, so that snapshot is the action's outcome.
 
-There are two ways in, with the same 24 tools:
+There are three ways in, backed by the same snapshot/ref engine:
 
-- **`pyro mcp`**, an MCP server for agent apps (Claude Code, Claude Desktop, Cursor, Codex, VS Code and other MCP clients).
-- **`@povio/pyro/agent`**, a module for your own agent loop with a model API's tool calling.
+- **Stateful agent CLI (`pyro open`, `snapshot -i`, `click @e1`, `fill`, `pdf`, `close`)** — zero-MCP-schema CLI ergonomics (like `agent-browser`) for bash-first coding agents (Claude Code, Codex, OpenCode, scripts).
+- **`pyro mcp`** — an MCP server for agent apps (Claude Code, Claude Desktop, Cursor, Codex, VS Code and other MCP clients) with 24 tools.
+- **`@povio/pyro/agent`** — a TypeScript module for your own agent loop with a model API's tool calling.
 
 The package ships `AGENTS.md` (`node_modules/@povio/pyro/AGENTS.md`), which explains how a model should use the tools. The MCP server sends its essentials to the client as the server's `instructions`.
 
 This page is about an agent that drives the browser. For a coding agent that writes tests, see [Writing tests with AI agents](/e2e/ai-agents).
 
-`@povio/pyro` is not on npm yet: until its first release, see [Before the first release](/guide/installation#try-today).
+## The stateful agent CLI
+
+CLI-first agents can drive a persistent browser session directly from shell commands without loading MCP schemas into context. The first command auto-starts a lightweight background daemon for the session (default `default`, or `-s/--session <name>`) and keeps the browser warm across calls:
+
+```sh
+pyro open https://example.com
+pyro snapshot -i                  # interactive elements only, with [ref=eN]
+pyro fill @e3 "hello world"       # accepts both @e3 and e3
+pyro click @e4
+pyro get text                     # visible page text (or `pyro get text @e5`)
+pyro pdf page.pdf                 # save current page as PDF
+pyro screenshot page.png --full   # save full-page PNG
+pyro close                        # close browser and stop the session daemon
+```
+
+### Commands
+
+| Command | What it does |
+| --- | --- |
+| `open, goto <url>` | Open a URL in the current tab |
+| `back` | Go back in history |
+| `snapshot [-i\|--interactive]` | Accessibility tree with refs (`-i` keeps interactive elements only) |
+| `click <ref> [--double] [--button left\|right\|middle]` | Click an element by `@eN` or `eN` |
+| `dblclick <ref>` | Double-click an element |
+| `fill, type <ref> <text> [--submit] [--slowly]` | Fill or type text into an input |
+| `press <key>` | Press a key or chord (`Enter`, `Escape`, `Control+a`) |
+| `select <ref> <value...>` | Select dropdown option(s) |
+| `hover <ref>` / `drag <fromRef> <toRef>` | Hover or drag and drop |
+| `wait <ms> \| --text <str> \| --text-gone <str>` | Wait for time or text |
+| `get text [ref] \| url \| title \| box <ref...>` | Read visible text, URL, title, or bounding boxes |
+| `screenshot [path] [--full] [--ref <ref>] [--jpeg]` | Capture viewport, full page, or element |
+| `pdf [path]` | Render current page to PDF |
+| `tab [list \| new [url] \| <index> \| close [index]]` | Manage tabs |
+| `dialog <accept\|dismiss> [text]` / `upload <file...>` | Answer JS dialogs or file choosers |
+| `resize <w> <h> [--dpr <n>]` | Resize viewport |
+| `console [--errors]` / `network [--static]` | Inspect console logs and network requests |
+| `js <expr> [--ref <ref>]` | Evaluate JavaScript in the live session page |
+| `sessions` / `close [--all]` | List running sessions or stop them |
+
+Global flags work before or after the command: `-s/--session <name>` (or `$PYRO_SESSION`), `--json`, `--no-snapshot`, `--profile <name>`, `--fork`, `--ws <url>`, `--viewport <w>x<h>`, `--allowed-origins <list>`, `--blocked-origins <list>`, `--idle-timeout <sec>`. Run `pyro open --help` for the full list.
 
 ## The MCP server
 
