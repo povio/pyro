@@ -4124,7 +4124,7 @@ impl Browser {
     /// gets the error (`FrameNavigateFailed` with `error_page`), then the
     /// document commits and loads. In a child frame (a CSP block) the frame
     /// then loads like any other, firing its container's `load`.
-    fn commit_error_document(
+    pub(crate) fn commit_error_document(
         &mut self,
         page: FrameKey,
         opts: NavigateOpts,
@@ -6352,6 +6352,12 @@ impl Browser {
     /// "complete" in `window.stop()`, as in Chromium.
     fn abort_document_load(&mut self, page: FrameKey) {
         let Some(mut state) = self.doc_mut(page) else { return };
+        let had_parser = state.load.as_ref().is_some_and(|l| l.parser.is_some());
+        if had_parser {
+            if let Some(dom) = state.main_frame.page_dom.as_ref() {
+                dom.set_parser_aborted(true);
+            }
+        }
         let mut removed_stream = None;
         if let Some(load) = &mut state.load {
             load.parser = None;

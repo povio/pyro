@@ -538,6 +538,9 @@ pub struct PageDom {
     /// script nesting level.
     pub(crate) script_parser: RefCell<Option<pyro_dom::parse::DocumentParser>>,
     pub(crate) script_parser_active: Cell<bool>,
+    /// HTML "active parser was aborted" (set when `window.stop()` aborts an active parser;
+    /// causes subsequent `document.open()` calls to bail out as a no-op).
+    parser_aborted: Cell<bool>,
     pub(crate) script_parser_doc: Cell<Option<NodeId>>,
     pub(crate) script_parser_close: Cell<bool>,
     pub(crate) script_nesting: Cell<u32>,
@@ -1496,6 +1499,7 @@ impl PageDom {
             typing_values: Default::default(),
             script_parser: RefCell::new(None),
             script_parser_active: Cell::new(false),
+            parser_aborted: Cell::new(false),
             script_parser_doc: Cell::new(None),
             script_parser_close: Cell::new(false),
             script_nesting: Cell::new(0),
@@ -2444,6 +2448,14 @@ impl PageDom {
 
     /// HTML document open steps: an open while the container's `load` for this document is
     /// being fired mutes the next one.
+    pub fn set_parser_aborted(&self, aborted: bool) {
+        self.parser_aborted.set(aborted);
+    }
+
+    pub fn is_parser_aborted(&self) -> bool {
+        self.parser_aborted.get()
+    }
+
     pub fn note_document_opened_for_iframe_load(&self) {
         if self.iframe_load_in_progress.get() {
             self.mute_iframe_load.set(true);

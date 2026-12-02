@@ -2450,8 +2450,7 @@ impl Browser {
         let cluster = p.frames.cluster_group.get();
         let frame = &mut p.main_frame;
         frame.sandbox = frames::Sandbox::from_bits(frame.sandbox.to_bits() | flags.to_bits());
-        let was_opaque = frame.origin == "null";
-        if flags.opaque && !was_opaque {
+        if flags.opaque {
             frame.origin = "null".to_owned();
             frame.opaque_origin = token;
             for realm in &frame.realms {
@@ -2459,7 +2458,7 @@ impl Browser {
             }
         }
         let sandbox = frame.sandbox;
-        let (opaque, key) = (flags.opaque && !was_opaque, frames::frame_origin_key(frame));
+        let (opaque, key) = (flags.opaque, frames::frame_origin_key(frame));
         if let Some(dom) = &frame.page_dom {
             if sandbox.scripts_disabled {
                 dom.set_scripting_disabled(true);
@@ -2838,12 +2837,24 @@ impl Browser {
         }
         // `about:srcdoc` is the iframe's `srcdoc`, never fetched: navigating
         // to it (a srcdoc document's `location.reload()`) loads it again.
+        // In a non-srcdoc navigable (e.g. top-level / popup), `about:srcdoc`
+        // cannot be navigated directly and commits an error page.
         if opts.url == "about:srcdoc" {
             if let Some((frame_id, html)) = self.srcdoc_of(page) {
                 self.cancel_pending_document(page);
                 let referrer = opts.referrer.clone().unwrap_or_default();
                 return self.begin_srcdoc(page, frame_id, html, referrer, opts.initiator_base_url, history);
             }
+            let loader_id = LoaderId(format!("{:032X}", self.next()));
+            self.cancel_pending_document(page);
+            self.commit_error_document(
+                page,
+                opts,
+                loader_id.clone(),
+                "about:srcdoc cannot be navigated directly".into(),
+                history,
+            );
+            return Ok(loader_id);
         }
         let loader_id = LoaderId(format!("{:032X}", self.next()));
         // Invalidate the previous fetch even for blank or failed navigation.

@@ -852,7 +852,21 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
             Err(e) => Err(e),
             Ok(None) => Ok(()),
             Ok(Some(f)) if run_level > TIMER_NESTING_LIMIT => call_nested_timer(&scope, w, f, &vals),
-            Ok(Some(f)) => f.call(None, &vals).map(|_| ()),
+            Ok(Some(f)) => {
+                // WebIDL "invoke a callback function": enter the callback's realm so
+                // `entry_realm()` reflects the callback's settings object.
+                if let Some(cb_realm) = scope.object_realm(f).filter(|r| !r.is_disposed() && r.id() != realm.id()) {
+                    if let Ok(cb_scope) = cb_realm.scope() {
+                        let cb_f = cb_scope.rehome_object(f);
+                        let cb_vals: Vec<Value<'_>> = vals.iter().map(|v| cb_scope.rehome(*v)).collect();
+                        cb_f.call(None, &cb_vals).map(|_| ())
+                    } else {
+                        f.call(None, &vals).map(|_| ())
+                    }
+                } else {
+                    f.call(None, &vals).map(|_| ())
+                }
+            }
         };
         drop(span);
         w.timer_nesting.set(outer);

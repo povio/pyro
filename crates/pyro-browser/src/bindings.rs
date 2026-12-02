@@ -573,6 +573,11 @@ impl PageHooks for Hooks {
         // At once: the parser and the load steps check the count before
         // they go on, even within the script's own parser task.
         let host = self.frames.upgrade().filter(|host| host.matches(self.page, &self.loader));
+        if let Some(page) = host.as_ref().and_then(|host| host.page_dom(self.page)) {
+            if page.ready_state(page.document()) == "loading" {
+                page.set_parser_aborted(true);
+            }
+        }
         if let Some(nav) = host.as_ref().and_then(|host| host.nav(self.page)) {
             nav.abort_document();
         }
