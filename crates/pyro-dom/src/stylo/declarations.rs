@@ -313,10 +313,17 @@ pub fn overlaps(a: &str, b: &str) -> bool {
         return true;
     }
     let (Some(x), Some(y)) = (property_id(a), property_id(b)) else { return false };
+    let same_or_logical = |l: style::properties::LonghandId, m: style::properties::LonghandId| {
+        l == m || (l.logical_group().is_some() && l.logical_group() == m.logical_group())
+    };
     match (x.as_shorthand(), y.as_shorthand()) {
-        (Err(Id::Longhand(l)), Err(Id::Longhand(m))) => l == m,
-        (Err(Id::Longhand(l)), Ok(s)) | (Ok(s), Err(Id::Longhand(l))) => l.is_longhand_of(s),
-        (Ok(s), Ok(t)) => s == t || s.longhands().any(|l| l.is_longhand_of(t)),
+        (Err(Id::Longhand(l)), Err(Id::Longhand(m))) => same_or_logical(l, m),
+        (Err(Id::Longhand(l)), Ok(s)) | (Ok(s), Err(Id::Longhand(l))) => {
+            l.is_longhand_of(s) || s.longhands().any(|m| same_or_logical(l, m))
+        }
+        (Ok(s), Ok(t)) => {
+            s == t || s.longhands().any(|l| l.is_longhand_of(t) || t.longhands().any(|m| same_or_logical(l, m)))
+        }
         _ => false,
     }
 }

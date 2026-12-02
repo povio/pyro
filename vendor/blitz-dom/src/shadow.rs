@@ -263,18 +263,30 @@ impl BaseDocument {
         if !self.nodes.has_shadow_hosts {
             return;
         }
-        let Some(node) = self.nodes.get(node_id).filter(|node| node.is_element()) else { return };
-        for &slot in &node.children {
-            let Some(slot) = self.nodes.get(slot) else { continue };
-            if !slot.flags.contains(NodeFlags::IS_ASSIGNED_SLOT) {
-                continue;
-            }
-            for &child in &slot.children {
-                let Some(child) = self.nodes.get(child).filter(|child| child.is_element()) else { continue };
-                if let Some(mut data) = style::dom::TElement::mutate_data(&child) {
-                    data.hint.insert(RestyleHint::restyle_subtree());
+        let Some(start) = self.nodes.get(node_id).filter(|node| node.is_element()) else { return };
+        let mut stack = vec![start.id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.nodes.get(id) else { continue };
+            if node.flags.contains(NodeFlags::IS_ASSIGNED_SLOT) {
+                for &child in &node.children {
+                    let Some(child_node) = self.nodes.get(child).filter(|c| c.is_element()) else { continue };
+                    if child_node.flags.contains(NodeFlags::IS_ASSIGNED_SLOT) {
+                        stack.push(child);
+                    } else {
+                        if let Some(mut data) = style::dom::TElement::mutate_data(&child_node) {
+                            data.hint.insert(RestyleHint::restyle_subtree());
+                        }
+                        child_node.mark_ancestors_dirty();
+                    }
                 }
-                child.mark_ancestors_dirty();
+            } else {
+                for &child in &node.children {
+                    if let Some(child_node) = self.nodes.get(child) {
+                        if child_node.is_element() {
+                            stack.push(child);
+                        }
+                    }
+                }
             }
         }
     }
@@ -294,16 +306,27 @@ impl BaseDocument {
     }
 
     /// Adds `sheet`, the sheet of the `<style>` or `<link>` element `node_id` in the shadow tree
-    /// of `host`, to that shadow root's styles (in node order).
+    /// of `host`, to that shadow root's styles (in live tree order).
     pub(crate) fn add_shadow_stylesheet(&mut self, host: NodeId, node_id: NodeId, sheet: DocumentStyleSheet) {
+        let before = self
+            .nodes
+            .shadow_roots
+            .get(&host)
+            .and_then(|root| {
+                root.sheets
+                    .keys()
+                    .copied()
+                    .filter(|&id| id != node_id && self.compare_document_order(node_id, id).is_lt())
+                    .min_by(|&a, &b| self.compare_document_order(a, b))
+                    .and_then(|id| root.sheets.get(&id).cloned())
+            });
         let guard = self.guard.read();
         let root = self.nodes.shadow_roots.entry(host).or_insert_with(ShadowStyles::new);
         if let Some(old) = root.sheets.insert(node_id, sheet.clone()) {
             let custom_media = root.styles.data.custom_media_map();
             root.styles.stylesheets.remove_stylesheet(None, custom_media, old, &guard);
         }
-        let before = root.sheets.range((std::ops::Bound::Excluded(node_id), std::ops::Bound::Unbounded)).next();
-        match before.map(|(_, s)| s.clone()) {
+        match before {
             Some(before) => root.styles.stylesheets.insert_stylesheet_before(sheet, before, &guard),
             None => root.styles.stylesheets.append_stylesheet(sheet, &guard),
         }

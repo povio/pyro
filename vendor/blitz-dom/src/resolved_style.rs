@@ -609,8 +609,10 @@ impl BaseDocument {
                     || *tag == local_name!("textarea")
                     || *tag == local_name!("button"))
             });
-        let generates_box =
-            node.flags.is_in_document() && !display.is_none() && stored_styles.is_some();
+        let generates_box = node.flags.is_in_document()
+            && !display.is_none()
+            && !display.is_contents()
+            && stored_styles.is_some();
         let has_layout_box = generates_box && !is_non_atomic_inline;
 
         let Ok(property_id) = PropertyId::parse_enabled_for_all_content(property_name) else {
@@ -768,6 +770,24 @@ impl BaseDocument {
                     && self.anchor_zeroes_auto(node, matches!(property_name, "margin-left" | "margin-right"))
                 {
                     return format_px(0.0);
+                }
+                // CSS Box 4 § 2: `margin-trim` discards margins for layout, not for the resolved
+                // value of `margin-*`. Resolve non-auto percentage margins against the containing
+                // block's inline content size when an ancestor trims margins.
+                if let style::values::computed::length::Margin::LengthPercentage(lp) = specified {
+                    if let Some(cb_id) = node.containing_block()
+                        && let Some(cb) = self.get_node(cb_id)
+                        && cb.primary_styles().is_some_and(|s| !s.get_margin().margin_trim.is_empty())
+                    {
+                        let pl = cb.final_layout();
+                        let vertical = cb.primary_styles().is_some_and(|s| s.writing_mode.is_vertical());
+                        let cb_inline = if vertical {
+                            (pl.size.height - pl.border.top - pl.border.bottom - pl.padding.top - pl.padding.bottom).max(0.0)
+                        } else {
+                            (pl.size.width - pl.border.left - pl.border.right - pl.padding.left - pl.padding.right).max(0.0)
+                        };
+                        return format_used_px(lp.resolve(CSSPixelLength::new(cb_inline)).px());
+                    }
                 }
                 let margin = match property_name {
                     "margin-top" => layout.margin.top,

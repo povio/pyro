@@ -744,6 +744,7 @@ class Longhand(Property):
                 "OverscrollBehavior",
                 "PageOrientation",
                 "PointerEvents",
+                "CaretAnimation",
                 "CaretShape",
                 "PositionTryOrder",
                 "PositionVisibility",

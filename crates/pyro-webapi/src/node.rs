@@ -627,6 +627,8 @@ impl JsClass for Node {
                 dom = page.dom.borrow_mut();
             }
             dom.append_child(n.id, c).js()?;
+            drop(dom);
+            crate::css::drain_cleared_adopted_sheets(s, page);
             Ok(a.get(0))
         });
         def.method("insertBefore", 2, |s, n, a| {
@@ -635,6 +637,7 @@ impl JsClass for Node {
             let r = opt_node_arg(s, a.get(1), "insertBefore")?;
             blur_moved(n.page(), c);
             n.page().dom.borrow_mut().insert_before(n.id, c, r).js()?;
+            crate::css::drain_cleared_adopted_sheets(s, n.page());
             Ok(a.get(0))
         });
         def.method("removeChild", 1, |s, n, a| {
@@ -656,6 +659,7 @@ impl JsClass for Node {
             let old = node_arg(s, a.get(1), "replaceChild")?;
             blur_removed_child(n.page(), n.id, old);
             n.page().dom.borrow_mut().replace_child(n.id, new, old).js()?;
+            crate::css::drain_cleared_adopted_sheets(s, n.page());
             Ok(a.get(1))
         });
         def.method("cloneNode", 0, |s, n, a| {
@@ -2705,6 +2709,7 @@ impl JsClass for Document {
         def.method("adoptNode", 1, |s, n, a| {
             let src = node_arg(s, a.get(0), "adoptNode")?;
             n.page().dom.borrow_mut().adopt_node(n.id, src).js()?;
+            crate::css::drain_cleared_adopted_sheets(s, n.page());
             Ok(a.get(0))
         });
         def.method("elementFromPoint", 2, crate::html::element_from_point);

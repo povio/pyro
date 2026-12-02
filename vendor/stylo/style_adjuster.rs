@@ -1246,6 +1246,26 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         self.style.mutate_box().set_contain(contain);
     }
 
+    /// pyro: outside `::marker` pseudo-elements are block containers (`inline-block`), while
+    /// inside `::marker` pseudo-elements remain `inline` (CSS Lists 3 § 3.1; WPT css-pseudo
+    /// `marker-display-computed`).
+    #[cfg(feature = "servo")]
+    fn adjust_for_marker_display(&mut self) {
+        use crate::computed_values::list_style_position::T as ListStylePosition;
+        use crate::selector_parser::PseudoElement;
+        if !self.style.pseudo.is_some_and(|p| *p == PseudoElement::Marker) {
+            return;
+        }
+        if self.style.get_box().slow_clone_display().is_none() {
+            return;
+        }
+        if self.style.get_parent_box().slow_clone_display().is_list_item()
+            && self.style.get_parent_list().slow_clone_list_style_position() == ListStylePosition::Outside
+        {
+            self.style.mutate_box().set_display(Display::InlineBlock);
+        }
+    }
+
     #[cfg(feature = "gecko")]
     fn adjust_for_marker_pseudo(&mut self, author_or_user_specified_properties: &LonghandIdSet) {
         use crate::values::computed::counters::Content;
@@ -1561,6 +1581,7 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         self.adjust_for_marker_pseudo(author_or_user_specified_properties);
         #[cfg(feature = "servo")]
         {
+            self.adjust_for_marker_display();
             self.adjust_for_scroll_marker_group();
             self.adjust_for_author_styled_button(element, author_or_user_specified_properties);
             self.adjust_for_permission_element(element);

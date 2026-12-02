@@ -244,6 +244,18 @@ impl ToComputedValue for BorderSideWidth {
 
     #[inline]
     fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
+        // Snap float px before converting to Au so e.g. 2.999px floors to 2px
+        // instead of rounding to 180 Au (3px) before snapping.
+        if let LineWidth::Length(ref length) = self.0 {
+            let px = length.to_computed_value(context).px();
+            if px <= 0.0 {
+                return ComputedBorderSideWidth(Au(0));
+            }
+            let au_per_dev_px = context.device().app_units_per_device_pixel();
+            let dev_px = au_per_dev_px as f32 / app_units::AU_PER_PX as f32;
+            let snapped_dev_px = if px < dev_px { 1.0 } else { (px / dev_px).floor() };
+            return ComputedBorderSideWidth(Au((snapped_dev_px as i32).saturating_mul(au_per_dev_px)));
+        }
         ComputedBorderSideWidth(snap_as_border_width(
             self.0.to_computed_value(context),
             context,

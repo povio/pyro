@@ -344,6 +344,9 @@ pub struct Dom {
     /// Elements created by the parser or cloned with `on*` attributes whose
     /// handlers the bindings have not compiled yet.
     pending_inline_handlers: Vec<NodeId>,
+    /// Shadow roots adopted into an unrelated document whose `adoptedStyleSheets`
+    /// must be cleared per the Constructable Stylesheets spec.
+    cleared_adopted_shadow_roots: Vec<NodeId>,
     pub(crate) mutation: MutationState,
     /// Ranges to adjust on mutation (`crate::live_range`); empty when none exists.
     pub(crate) live_ranges: Vec<std::rc::Weak<crate::live_range::LiveRange>>,
@@ -505,6 +508,7 @@ impl Dom {
             custom_definition_owners: Default::default(),
             shadow_roots: 0,
             pending_inline_handlers: Vec::new(),
+            cleared_adopted_shadow_roots: Vec::new(),
             base_seen: false,
             viewport_meta_version: 0,
             parsing_written: false,
@@ -3795,6 +3799,8 @@ impl Dom {
         // A node that moves to a document of another window keeps the realm
         // it was created in (see `creation_document`).
         let created_in = self.realm_doc(old).filter(|&from| Some(from) != self.realm_doc(doc));
+        let same_template_family =
+            self.doc_data(old).inert_doc == doc || self.doc_data(doc).inert_doc == old;
         let mut templates = Vec::new();
         let mut stack = vec![node];
         let mut moved = 0u32;
@@ -3832,6 +3838,10 @@ impl Dom {
                     registry
                 };
                 self.n_mut(i).owner_doc = doc;
+                if shadow_flags.is_some() && !same_template_family {
+                    let sr_id = self.id_of(i);
+                    self.cleared_adopted_shadow_roots.push(sr_id);
+                }
                 if element || shadow_flags.is_some() { self.set_registry_idx(i, registry); }
                 moved += 1;
                 held += u32::from(self.n(i).ext_refs > 0);
@@ -3971,6 +3981,10 @@ impl Dom {
     }
     pub fn take_pending_inline_handlers(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.pending_inline_handlers)
+    }
+
+    pub fn take_cleared_adopted_shadow_roots(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.cleared_adopted_shadow_roots)
     }
 
     /// The pending entries whose node document is `doc`. One `Dom` holds the documents of every

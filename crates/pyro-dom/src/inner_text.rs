@@ -142,6 +142,8 @@ struct State<'a> {
     /// Computed white-space of the element whose text is being written.
     white_space: WhiteSpace,
     transform: TextTransform,
+    /// Word-boundary tracking for `text-transform: capitalize`.
+    in_word: bool,
     /// `Selection.toString`: the part of each Text node a range selects. Text nodes in no entry
     /// are outside the range (see [`Dom::rendered_range_text`]).
     clip: Option<&'a rustc_hash::FxHashMap<NodeId, String>>,
@@ -287,19 +289,34 @@ fn lower_codepoint(cp: u32) -> u32 {
     }
 }
 
-/// applyTextTransform (Html.zig:1001-1022).
-fn apply_text_transform(text: &str, transform: TextTransform) -> String {
-    text.chars()
-        .map(|c| {
-            let cp = c as u32;
-            let mapped = match transform {
-                TextTransform::Uppercase => upper_codepoint(cp),
-                TextTransform::Lowercase => lower_codepoint(cp),
-                _ => cp,
-            };
-            char::from_u32(mapped).unwrap_or(c)
-        })
-        .collect()
+/// applyTextTransform (CSS Text 3 § 2.1: full Unicode case mapping).
+fn apply_text_transform(text: &str, transform: TextTransform, in_word: &mut bool) -> String {
+    match transform {
+        TextTransform::Uppercase => text.to_uppercase(),
+        TextTransform::Lowercase => text.to_lowercase(),
+        TextTransform::Capitalize => {
+            let mut out = String::with_capacity(text.len());
+            for c in text.chars() {
+                if c.is_alphanumeric() {
+                    if !*in_word {
+                        for uc in c.to_uppercase() {
+                            out.push(uc);
+                        }
+                        *in_word = true;
+                    } else {
+                        out.push(c);
+                    }
+                } else if c == '_' || c == '\'' || c == '\u{2019}' {
+                    out.push(c);
+                } else {
+                    *in_word = false;
+                    out.push(c);
+                }
+            }
+            out
+        }
+        _ => text.to_owned(),
+    }
 }
 
 impl Dom {
@@ -379,6 +396,14 @@ impl Dom {
 
     fn collect_text_from(&self, style: &StyleEngine, el: NodeId, detached: bool) -> DomResult<String> {
         let idx = self.check(el)?;
+        let starts_in_word = style.computed(self, el).is_some_and(|c| c.box_kind == BoxKind::Inline) && {
+            let prev = self.n(idx).prev;
+            prev != NIL
+                && matches!(
+                    &self.n(prev).kind,
+                    NodeKind::Text(t) if t.chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_' || c == '\'' || c == '\u{2019}')
+                )
+        };
         let mut state = State {
             detached,
             hidden_text: false,
@@ -390,6 +415,7 @@ impl Dom {
             trim_left: true,
             white_space: style.computed(self, el).map_or(WhiteSpace::Collapse, |c| c.white_space),
             transform: style.text_transform(self, el),
+            in_word: starts_in_word,
             clip: None,
             range_started: false,
             pending_selected: false,
@@ -424,6 +450,7 @@ impl Dom {
             trim_left: true,
             white_space: style.computed(self, root).map_or(WhiteSpace::Collapse, |c| c.white_space),
             transform: style.text_transform(self, root),
+            in_word: false,
             clip: Some(pieces),
             range_started: false,
             pending_selected: false,
@@ -836,15 +863,23 @@ fn write_text(s: &str, state: &mut State<'_>) {
             return;
         }
     }
-    // `capitalize` is recognized but not applied: it needs word-boundary
-    // tracking across text runs.
-    if state.transform != TextTransform::Uppercase && state.transform != TextTransform::Lowercase {
+    if !matches!(state.transform, TextTransform::Uppercase | TextTransform::Lowercase | TextTransform::Capitalize) {
+        let mark = state.out.len();
         write_rendered_text(s, state);
+        for c in state.out[mark..].chars() {
+            if c.is_alphanumeric() {
+                state.in_word = true;
+            } else if c != '_' && c != '\'' && c != '\u{2019}' {
+                state.in_word = false;
+            }
+        }
         return;
     }
     let mark = state.out.len();
     write_rendered_text(s, state);
-    let mapped = apply_text_transform(&state.out[mark..], state.transform);
+    let mut in_word = state.in_word;
+    let mapped = apply_text_transform(&state.out[mark..], state.transform, &mut in_word);
+    state.in_word = in_word;
     state.out.truncate(mark);
     state.out.push_str(&mapped);
 }

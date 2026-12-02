@@ -747,7 +747,7 @@ impl Browser {
         layout_key: Option<pyro_dom::layout::LayoutBodyKey>,
     ) {
         let ok = result.as_ref().is_ok_and(|r| (200..300).contains(&r.status));
-        {
+        let css_mime_ok = {
             let Some(mut doc) = self.doc_mut(page).filter(|p| &p.main_frame.loader_id == loader) else { return };
             let quirks = doc.main_frame.page_dom.as_ref().is_some_and(|b| b.dom.borrow().is_quirks_mode(b.document()));
             let document_url = doc.main_frame.url.clone();
@@ -764,8 +764,9 @@ impl Browser {
             let css = result.as_ref().is_ok_and(|r| stylesheet_mime_ok(r, quirks, &document_url));
             // A `<style>`'s own import also fails on a type that is not CSS (a text/plain sheet).
             entry.failed |= if entry.link { !ok || !css } else { (!ok || !css) && depth == 1 };
-        }
-        if let Some(r) = result.as_ref().ok().filter(|r| ok && r.mime.eq_ignore_ascii_case("text/css")) {
+            css
+        };
+        if let Some(r) = result.as_ref().ok().filter(|_| ok && css_mime_ok) {
             let (text, encoding) = pyro_dom::cssom::decode_stylesheet(&r.body, r.charset.as_deref(), &[environment]);
             // CSSOM: `CSSImportRule.styleSheet` lists the imported rules.
             if let Some(bindings) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
@@ -871,6 +872,9 @@ fn resolve_imports(
     imports
         .into_iter()
         .filter_map(|mut import| {
+            if import.url.trim().is_empty() {
+                return None;
+            }
             import.url = base?.join(&import.url).ok()?.to_string();
             Some(import)
         })

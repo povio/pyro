@@ -828,6 +828,12 @@ pub(crate) struct Cascade<'a> {
     references_from_non_custom_properties: NonCustomReferenceMap<Vec<Arc<UnparsedValue>>>,
     /// Set of prioritary properties that have already been applied.
     ensured_prioritary: PrioritaryPropertyIdSet,
+    /// Winning priority of each custom property declaration that had references,
+    /// so we can roll back if substitution yields `revert`/`revert-layer`/`revert-rule`.
+    custom_winning_priority: PrecomputedHashMap<&'a Name, CascadePriority>,
+    /// Lower-priority custom declarations deferred in case the winning declaration
+    /// substitutes to a revert keyword.
+    deferred_custom_fallbacks: PrecomputedHashMap<&'a Name, Vec<(&'a CustomDeclaration, CascadePriority)>>,
 }
 
 impl<'a> Cascade<'a> {
@@ -847,6 +853,8 @@ impl<'a> Cascade<'a> {
             may_have_custom_property_cycles: false,
             ensured_prioritary: PrioritaryPropertyIdSet::default(),
             references_from_non_custom_properties: Default::default(),
+            custom_winning_priority: Default::default(),
+            deferred_custom_fallbacks: Default::default(),
         }
     }
 
@@ -864,6 +872,8 @@ impl<'a> Cascade<'a> {
             may_have_custom_property_cycles: false,
             ensured_prioritary: PrioritaryPropertyIdSet::default(),
             references_from_non_custom_properties: Default::default(),
+            custom_winning_priority: Default::default(),
+            deferred_custom_fallbacks: Default::default(),
         }
     }
 
@@ -1787,11 +1797,14 @@ impl<'a> Cascade<'a> {
         shorthand_cache: &mut ShorthandsWithPropertyReferencesCache,
         attribute_tracker: &mut AttributeTracker,
     ) {
-        if self.may_have_custom_property_cycles {
+        let references = std::mem::take(&mut self.references_from_non_custom_properties);
+        for _ in 0..16 {
+            if !self.may_have_custom_property_cycles {
+                break;
+            }
             let stylist = self.stylist;
             let seen = std::mem::take(&mut self.seen.custom);
-            let references = std::mem::take(&mut self.references_from_non_custom_properties);
-            substitute_all(
+            let reverted = substitute_all(
                 &seen,
                 &references,
                 stylist,
@@ -1801,6 +1814,21 @@ impl<'a> Cascade<'a> {
                 shorthand_cache,
                 attribute_tracker,
             );
+            if reverted.is_empty() {
+                break;
+            }
+            self.may_have_custom_property_cycles = false;
+            for (name, revert_kind) in reverted {
+                let Some(winning_priority) = self.custom_winning_priority.remove(&name) else {
+                    continue;
+                };
+                self.reverted.custom.insert(name.clone(), (winning_priority, revert_kind));
+                if let Some(fallbacks) = self.deferred_custom_fallbacks.remove(&name) {
+                    for (decl, priority) in fallbacks {
+                        self.cascade_custom_property(context, decl, priority);
+                    }
+                }
+            }
         }
         // Apply any prioritary property that wasn't applied while resolving custom properties.
         if decls.has_prioritary_properties {
@@ -1862,7 +1890,15 @@ impl<'a> Cascade<'a> {
         }
 
         let entry = match self.seen.custom.var.entry(name) {
-            Entry::Occupied(..) => return,
+            Entry::Occupied(e) => {
+                if *e.get() {
+                    self.deferred_custom_fallbacks
+                        .entry(name)
+                        .or_default()
+                        .push((declaration, priority));
+                }
+                return;
+            }
             Entry::Vacant(v) => v,
         };
 
@@ -1898,6 +1934,9 @@ impl<'a> Cascade<'a> {
             CustomDeclarationValue::CSSWideKeyword(..) => false,
         };
         self.may_have_custom_property_cycles |= has_references;
+        if has_references {
+            self.custom_winning_priority.insert(name, priority);
+        }
         entry.insert(has_references);
 
         match value {
@@ -2200,7 +2239,7 @@ fn substitute_all(
     decls: &Declarations,
     shorthand_cache: &mut ShorthandsWithPropertyReferencesCache,
     attr_tracker: &mut AttributeTracker,
-) {
+) -> Vec<(Name, RevertKind)> {
     // The cycle dependencies removal in this function is a variant
     // of Tarjan's algorithm. It is mostly based on the pseudo-code
     // listed in
@@ -2274,6 +2313,8 @@ fn substitute_all(
         cache: &'a mut ShorthandsWithPropertyReferencesCache,
         /// Tracks and resolves attributes queried by `attr()`.
         attribute_tracker: &'a mut AttributeTracker<'e>,
+        /// Custom properties whose post-substitution value was a revert keyword.
+        reverted_after_sub: Vec<(Name, RevertKind)>,
     }
 
     impl<'a, 'b: 'a, 'c, 'd, 'e> Context<'a, 'b, 'c, 'd, 'e> {
@@ -2918,14 +2959,18 @@ fn substitute_all(
                     // TODO(emilio): Merge with the cycle detection loop instead?
                     let previous = context.computed_context.for_font_affecting_property;
                     context.computed_context.for_font_affecting_property |= inherited_font_basis;
-                    substitute_references_if_needed_and_apply(
+                    if let Some(revert_kind) = substitute_references_if_needed_and_apply(
                         name,
                         kind,
                         v,
                         context.stylist,
                         context.computed_context,
                         context.attribute_tracker,
-                    );
+                    ) {
+                        if matches!(var, VarType::Custom(..)) {
+                            context.reverted_after_sub.push((name.clone(), revert_kind));
+                        }
+                    }
                     context.computed_context.for_font_affecting_property = previous;
                 }
             },
@@ -2950,6 +2995,7 @@ fn substitute_all(
         decls,
         cache: &mut *shorthand_cache,
         attribute_tracker: attr_tracker,
+        reverted_after_sub: Vec::new(),
     };
     let mut first = true;
     let mut reset = |context: &mut Context| {
@@ -3034,6 +3080,7 @@ fn substitute_all(
             &mut 0,
         );
     }
+    context.reverted_after_sub
 }
 
 /// pyro: the font-size scale factor for a `math-depth` change from `parent_math_depth` to

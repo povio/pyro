@@ -7534,12 +7534,15 @@ impl Layout {
             _ => {}
         }
         if custom {
-            // A registered property no declaration sets has its initial value.
-            return self
-                .style
-                .custom_property_value(dom, el, name)
-                .or_else(|| self.style.registered_property(name)?.initial_value.clone())
-                .unwrap_or_default();
+            if let Some(v) = self.style.custom_property_value(dom, el, name) {
+                return v;
+            }
+            // When Stylo styled this element and the property is absent, it is guaranteed-invalid
+            // (e.g. syntax: '*' with an undefined var() or cycle), not unset to initial_value.
+            if self.style.stylo_style(dom, el).is_some() {
+                return String::new();
+            }
+            return self.style.registered_property(name).and_then(|r| r.initial_value.clone()).unwrap_or_default();
         }
         if name == "font-size" {
             // The cascade (stylesheets, em/%/rem, keywords) when any author value applies; else the inline/attribute walk.
@@ -7652,6 +7655,26 @@ impl Layout {
                 && dom.parent(el).ok().flatten().and_then(|p| dom.element(p).ok()).is_some_and(|p| p.namespace() == &markup5ever::ns!(svg))
             {
                 return declared.unwrap_or_else(|| "auto".into());
+            }
+            // `display: contents` generates no box: the computed value stands (CSSOM resolved value).
+            if self.computed(dom, el).display_contents {
+                return declared.unwrap_or_else(|| "auto".into());
+            }
+            // Descendants of an element replaced via CSS `content: <image>` generate no box (css-content-3).
+            {
+                use style::values::generics::counters::{Content, ContentItem};
+                let mut cur = dom.parent_element(el).ok().flatten();
+                while let Some(anc) = cur {
+                    if let Some(anc_style) = self.style.stylo_style(dom, anc) {
+                        if matches!(
+                            &anc_style.get_counters().content,
+                            Content::Items(items) if matches!(&items.items[..items.alt_start.min(items.items.len())], [ContentItem::Image(_)])
+                        ) {
+                            return declared.unwrap_or_else(|| "auto".into());
+                        }
+                    }
+                    cur = dom.parent_element(anc).ok().flatten();
+                }
             }
             // A non-replaced inline box has no used width or height: the computed value stands (CSSOM
             // resolved value: the property does not apply; WPT cssom `getComputedStyle-resolved-min-max-clamping`).

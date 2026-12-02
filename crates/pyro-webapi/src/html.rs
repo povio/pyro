@@ -5250,6 +5250,7 @@ impl JsClass for SvgUnitTypes {
 simple_class!(SvgClipPathElement, "SVGClipPathElement", SvgElement, |def| {
     unit_type_constants(def);
     svg_enum!(def, "clipPathUnits", CLIP_PATH_UNITS);
+    def.getter("transform", |s, n| Ok(collections::animated_transform_list(s, n.page(), n.id, "transform")?.value()));
 });
 simple_class!(SvgMaskElement, "SVGMaskElement", SvgElement, |def| {
     def.getter("x", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_312)?.value()));
