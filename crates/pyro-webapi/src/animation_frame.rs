@@ -1014,6 +1014,9 @@ fn generation_stamp(page: &PageDom) -> u64 {
         if let Some(layout) = page.try_layout() {
             generation ^= layout.timeline_scroll_generation().wrapping_mul(0xD6E8_FEB8_6659_FD93).rotate_left(7);
         }
+        if let Ok(dom) = page.dom.try_borrow() {
+            generation ^= dom.version().wrapping_mul(0x517C_C1B7_2722_0A95).rotate_left(13);
+        }
     }
     generation
 }

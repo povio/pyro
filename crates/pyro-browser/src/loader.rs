@@ -3523,7 +3523,12 @@ impl Browser {
         // CSP Embedded Enforcement: a child frame's required policy, taken once here. The loader
         // sends it; the response is judged against it at commit (whatever loader answered), and
         // the committed document keeps it to bound its own frames' requirements.
-        let requirement = crate::csp_embedded::requirement(self, page, &opts.url);
+        // For history traversal back to a local-scheme document (`blob:`, `data:`, `about:`),
+        // reload the required CSP stored with its history entry rather than re-reading `iframe.csp`.
+        let requirement = match self.traverse_local_required_csp.remove(&page) {
+            Some(policy) => Some(crate::csp_embedded::Requirement { policy, parent_origin: String::new() }),
+            None => crate::csp_embedded::requirement(self, page, &opts.url),
+        };
         // Connection-Allowlist embedded enforcement: a child frame's required allowlist, likewise.
         let required_allowlist = crate::ca_embedded::requirement(self, page);
         // Connection-Allowlist: a top-level navigation a script, a link or a form started is a

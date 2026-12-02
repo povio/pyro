@@ -1078,6 +1078,8 @@ pub struct Browser {
     /// Cross-origin child frames whose initial navigation was delayed by `prerender_gate` and
     /// must still send `Sec-Purpose: prefetch;prerender` once released on activation.
     delayed_prerender_frames: std::collections::HashSet<frames::FrameKey>,
+    /// Required CSP restored from a local-scheme session history entry during traversal.
+    traverse_local_required_csp: std::collections::HashMap<frames::FrameKey, String>,
     /// `(P, E)`: the page `P` a prerender was made as is the tab `E` now (`prerender.rs`): every
     /// lookup of `P` (the closures and tasks of its documents) finds `E`'s page.
     aliases: Vec<(PageId, PageId)>,
@@ -1475,6 +1477,7 @@ impl BrowserThread {
             prerenders: Default::default(),
             early_hints: std::collections::HashMap::new(),
             delayed_prerender_frames: std::collections::HashSet::new(),
+            traverse_local_required_csp: std::collections::HashMap::new(),
             aliases: Vec::new(),
             pageswap_fired: None,
         };
@@ -3179,6 +3182,9 @@ impl Browser {
                     .then_some(unload_span),
             );
             p.nav.commit_document_at(&opts.url, entry_url, history, None);
+            if entry_url.starts_with("blob:") || entry_url.starts_with("data:") || entry_url.starts_with("about:") {
+                p.nav.set_current_local_required_csp(p.required_csp.clone());
+            }
             p.nav.set_document(Some((page_dom.dom.clone(), page_dom.document())));
             p.nav.set_page_dom(&page_dom);
             (p.main_frame.id.clone(), old, scripts.clone(), p.nav.clone(), (old_dom, replaced), initial_same_origin)
