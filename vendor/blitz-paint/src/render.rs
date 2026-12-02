@@ -1350,7 +1350,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if let Some(state) = self.dom.transition_paint.as_deref() && state.suppressed.contains(&node_id) {
             let node = &self.dom.tree()[node_id];
             if !node.is_root_element() && let Some(root) = state.roots.get(&node_id) {
-                self.render_element(scene, *root, self.node_transform(node,parent_style_transform), clip_rect);
+                let border = node.final_layout().border;
+                let vt_transform = self.node_transform(node, parent_style_transform)
+                    * Affine::translate((border.left as f64 * self.scale, border.top as f64 * self.scale));
+                self.render_element(scene, *root, vt_transform, clip_rect);
             }
             return;
         }

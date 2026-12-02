@@ -50,8 +50,25 @@ fn with_doc(doc: &mut BaseDocument, path: &[NodeId], action: impl FnOnce(&mut Ba
 }
 
 impl Resolved {
-    pub(super) fn depth(&self) -> usize {
-        self.path.len()
+    pub(super) fn depth(&self, doc: &BaseDocument) -> (usize, usize) {
+        fn origin_depth(doc: &BaseDocument, path: &[NodeId], origin: NodeId) -> usize {
+            match path.split_last() {
+                None => {
+                    let mut d = 0usize;
+                    let mut cur = doc.get_node(origin).and_then(|n| n.parent);
+                    while let Some(id) = cur {
+                        d += 1;
+                        if d > 1024 { break; }
+                        cur = doc.get_node(id).and_then(|n| n.parent);
+                    }
+                    d
+                }
+                Some((owner, rest)) => doc
+                    .subdoc(*owner)
+                    .map_or(0, |child| origin_depth(&child.inner(), rest, origin)),
+            }
+        }
+        (self.path.len(), origin_depth(doc, &self.path, self.origin))
     }
 
     pub(super) fn capture_with_allowance(
@@ -167,17 +184,21 @@ pub(super) fn apply_transitions(
     recordings: &mut usize,
     threshold: Option<u8>,
 ) {
-    let Some(max_depth) = transitions.iter().map(Resolved::depth).max() else {
+    if transitions.is_empty() {
         return;
-    };
-    for depth in (0..=max_depth).rev() {
-        for transition in transitions.iter_mut() {
-            if transition.depth() == depth {
+    }
+    let depths: Vec<(usize, usize)> = transitions.iter().map(|t| t.depth(doc)).collect();
+    let mut levels = depths.clone();
+    levels.sort_unstable();
+    levels.dedup();
+    for &level in levels.iter().rev() {
+        for (transition, &d) in transitions.iter_mut().zip(&depths) {
+            if d == level {
                 transition.capture(doc, recordings, threshold);
             }
         }
-        for transition in transitions.iter_mut() {
-            if transition.depth() == depth {
+        for (transition, &d) in transitions.iter_mut().zip(&depths) {
+            if d == level {
                 transition.install(doc);
             }
         }
@@ -194,17 +215,21 @@ pub(super) fn apply_transitions_with_allowance(
     recordings: &mut usize,
     threshold: Option<u8>,
 ) {
-    let Some(max_depth) = transitions.iter().map(Resolved::depth).max() else {
+    if transitions.is_empty() {
         return;
-    };
-    for depth in (0..=max_depth).rev() {
-        for transition in transitions.iter_mut() {
-            if transition.depth() == depth {
+    }
+    let depths: Vec<(usize, usize)> = transitions.iter().map(|t| t.depth(doc)).collect();
+    let mut levels = depths.clone();
+    levels.sort_unstable();
+    levels.dedup();
+    for &level in levels.iter().rev() {
+        for (transition, &d) in transitions.iter_mut().zip(&depths) {
+            if d == level {
                 transition.capture_with_allowance(doc, allowance, recordings, threshold);
             }
         }
-        for transition in transitions.iter_mut() {
-            if transition.depth() == depth {
+        for (transition, &d) in transitions.iter_mut().zip(&depths) {
+            if d == level {
                 transition.install(doc);
             }
         }
