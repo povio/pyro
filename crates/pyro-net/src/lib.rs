@@ -25,6 +25,7 @@ pub mod request;
 pub mod secure_context;
 pub mod static_files;
 mod subscription;
+mod sxg;
 pub mod timing;
 mod ws_deflate;
 mod zstd;
@@ -43,7 +44,7 @@ pub use client::{
 };
 pub use cookies::CookieJar;
 pub use dbsc::{KeyFactory, SessionKey};
-pub use nel::{NelBody, NelReport, ReportingSink};
+pub use nel::{NelBody, NelReport, NelSxgBody, ReportingSink};
 /// HTTP types used by Request/ResponseHead for native consumers.
 pub use http;
 pub use proxy::ProxyConfig;
