@@ -2294,6 +2294,12 @@ impl LayoutPassState<'_> {
                 let painted = snap(fragment.offset.y);
                 fragment.block_rounding_error = fragment.offset.y - painted;
                 fragment.offset.y = painted;
+                if fragment.start.is_finite() {
+                    fragment.start = snap(fragment.start);
+                }
+                if fragment.end.is_finite() {
+                    fragment.end = snap(fragment.end);
+                }
             }
         }
         let right = fragments.iter().map(|f| f.x + f.width).fold(width - border.right, f32::max);
