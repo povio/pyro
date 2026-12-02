@@ -607,12 +607,14 @@ fn before_edit(
         "insertLineBreak" | "insertParagraph" => Some("\n"),
         _ => None,
     };
-    if let Some(text) = text_data {
-        if !crate::input::fire_text_input(page, host, text)
-            || page.document() != doc
-            || !connected(page, host)
-        {
-            return false;
+    if !SCRIPT_COMMANDS.with(|c| c.get() != 0) {
+        if let Some(text) = text_data {
+            if !crate::input::fire_text_input(page, host, text)
+                || page.document() != doc
+                || !connected(page, host)
+            {
+                return false;
+            }
         }
     }
     true

@@ -35784,7 +35784,7 @@ new file mode 100644
 +                        .take(run.columns.len().saturating_sub(1))
 +                        .map(|&(_, end)| end)
 +                        .find(|&col_end| {
-+                            gap_start < col_end - EPSILON
++                            gap_start - EPSILON <= col_end
 +                                && col_end < child_top - EPSILON
 +                                && !breaks.forced.iter().any(|&f| (f - col_end).abs() <= EPSILON)
 +                        });
@@ -75684,7 +75684,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          // `<input type=image>` is the only input type that is replaced
          // content, and it is the only one that takes the embedded-content
          // presentational attributes. The type attribute is matched ASCII
-@@ -1092,58 +2489,499 @@
+@@ -1092,58 +2489,479 @@
                  attr.name.local == local_name!("type") && attr.value.eq_ignore_ascii_case("image")
              });
  
@@ -76003,37 +76003,17 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
 +            }
 +
 +            // SVG 2 (coords.html#TransformProperty, struct.html#SVGElement): the `transform`
-+            // attribute of SVGGraphicsElements (and outermost `<svg>`) is a presentation attribute.
-+            // A nested `<svg>` takes none.
++            // attribute of the outermost `<svg>` is a presentation attribute of its CSS box,
++            // like `style="transform: ..."` (which overrides it); a nested `<svg>` takes none.
 +            #[cfg(feature = "svg")]
 +            {
-+                let takes_transform = (*tag == local_name!("svg")
-+                    && !self.parent.is_some_and(|parent| {
-+                        self.tree()[parent].element_data().is_some_and(|data| data.name.ns == ns!(svg))
-+                    }))
-+                    || matches!(
-+                        &**tag,
-+                        "g" | "symbol"
-+                            | "rect"
-+                            | "circle"
-+                            | "ellipse"
-+                            | "line"
-+                            | "polygon"
-+                            | "polyline"
-+                            | "path"
-+                            | "text"
-+                            | "use"
-+                            | "image"
-+                            | "foreignObject"
-+                            | "a"
-+                            | "switch"
-+                            | "defs"
-+                            | "clipPath"
-+                    );
 +                if elem.name.ns == ns!(svg)
++                    && *tag == local_name!("svg")
 +                    && attr.name.ns == ns!()
 +                    && *name == local_name!("transform")
-+                    && takes_transform
++                    && !self.parent.is_some_and(|parent| {
++                        self.tree()[parent].element_data().is_some_and(|data| data.name.ns == ns!(svg))
++                    })
 +                    && let Some(matrix) = crate::node::svg_css::transform_attribute_as_css(value)
 +                {
 +                    for declaration in parse_svg_presentation_attr("transform", &matrix) {
@@ -76225,7 +76205,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              if *name == local_name!("valign")
                  && elem.name.ns == ns!(html)
                  && matches!(
-@@ -1164,7 +3002,7 @@
+@@ -1164,7 +2982,7 @@
                          BaselineShift::Keyword(BaselineShiftKeyword::Top),
                      ))
                  } else if value.eq_ignore_ascii_case("middle") {
@@ -76234,7 +76214,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  } else if value.eq_ignore_ascii_case("bottom") {
                      Some((
                          AlignmentBaseline::Baseline,
-@@ -1270,7 +3108,9 @@
+@@ -1270,7 +3088,9 @@
              // presentation attributes that map to the CSS `width`/`height`
              // properties, so e.g. `width="1em"` must resolve against the
              // element's font-size like any other CSS length.
@@ -76245,7 +76225,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
                  && (*name == local_name!("width") || *name == local_name!("height"))
              {
                  if let Some(size) = parse_svg_size_attr(value) {
-@@ -1307,45 +3147,54 @@
+@@ -1307,45 +3127,54 @@
                  }
              }
  
@@ -76336,7 +76316,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
              if *name == local_name!("cellspacing") && *tag == local_name!("table") {
                  if let Ok(px) = style::servo::attr::parse_unsigned_integer(value.chars()) {
-@@ -1358,163 +3207,200 @@
+@@ -1358,163 +3187,200 @@
                  }
              }
  
@@ -76669,7 +76649,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
          None
      }
  }
-@@ -1527,6 +3413,65 @@
+@@ -1527,6 +3393,65 @@
      /// dedicated storage on the node (see `flush_image_layers_from_style`)
      /// because their style changed during this traversal.
      nodes_needing_style_image_flush: Mutex<Vec<NodeId>>,
@@ -76735,7 +76715,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  }
  
  impl<'a> RecalcStyle<'a> {
-@@ -1534,11 +3479,213 @@
+@@ -1534,11 +3459,213 @@
          RecalcStyle {
              context,
              nodes_needing_style_image_flush: Mutex::new(Vec::new()),
@@ -76949,7 +76929,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
      fn process_preorder<F: FnMut(BlitzNode<'dom>)>(
          &self,
-@@ -1546,14 +3693,315 @@
+@@ -1546,14 +3673,315 @@
          node: BlitzNode<'dom>,
          note_child: F,
      ) {
@@ -77267,7 +77247,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
              }
  
              if !data.damage.is_empty() {
-@@ -1597,6 +4045,28 @@
+@@ -1597,6 +4025,28 @@
      }
  }
  
@@ -77296,7 +77276,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Flush updated pseudo-element (`::before`/`::after`) styles from the owning
  /// element's freshly-computed stylo data to the pseudo-element's anonymous node.
  ///
-@@ -1623,6 +4093,9 @@
+@@ -1623,6 +4073,9 @@
      el: &Node,
      data: &style::data::ElementData,
      nodes_needing_style_image_flush: &Mutex<Vec<NodeId>>,
@@ -77306,7 +77286,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  ) {
      let before_node_id = el.before();
      let after_node_id = el.after();
-@@ -1669,12 +4142,50 @@
+@@ -1669,12 +4122,50 @@
                      .push(pe_node_id);
              }
          }
@@ -77357,7 +77337,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
  /// Whether a node's `background-image`/`mask-image` layers need flushing to
  /// dedicated storage on the node: the URLs referenced by the new style differ
  /// from the image data currently stored on the node.
-@@ -1689,24 +4200,46 @@
+@@ -1689,24 +4180,46 @@
              // (a style list of `none` layers and empty storage are in sync).
              return style_images
                  .iter()
@@ -77412,7 +77392,7 @@ diff --git a/packages/blitz-dom/src/stylo.rs b/packages/blitz-dom/src/stylo.rs
      })
  }
  
-@@ -1737,3 +4270,842 @@
+@@ -1737,3 +4250,842 @@
  
      // let val = CSSInlineStyleDeclaration();
  }

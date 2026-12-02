@@ -2144,13 +2144,34 @@ impl Renderer {
             let dpr = snap.device_scale_factor.clamp(0.1, 16.0) as f32;
             let font_ctx = self.font_ctx.as_ref().expect("fonts initialized").clone();
             for (node_id, json) in video_cue_nodes {
-                let (w, h) = doc
+                let (w, h, container_css) = doc
                     .get_node(node_id)
                     .map(|n| {
                         let s = n.final_layout().content_box_size();
-                        (s.width.round().max(0.0) as u32, s.height.round().max(0.0) as u32)
+                        let mut c_css = String::new();
+                        if let Some(st) = n.primary_styles() {
+                            use style::values::specified::box_::ContainerType;
+                            let ct = st.get_box().container_type;
+                            if ct.contains(ContainerType::SIZE) {
+                                c_css.push_str("container-type:size;");
+                            } else if ct.contains(ContainerType::INLINE_SIZE) {
+                                c_css.push_str("container-type:inline-size;");
+                            }
+                            let names = &st.get_box().container_name.0;
+                            if !names.is_empty() {
+                                c_css.push_str("container-name:");
+                                for (i, name) in names.iter().enumerate() {
+                                    if i > 0 {
+                                        c_css.push(' ');
+                                    }
+                                    c_css.push_str(name.0.as_ref());
+                                }
+                                c_css.push(';');
+                            }
+                        }
+                        (s.width.round().max(0.0) as u32, s.height.round().max(0.0) as u32, c_css)
                     })
-                    .unwrap_or((300, 150));
+                    .unwrap_or((300, 150, String::new()));
                 let overlay = vtt::build_overlay(
                     json,
                     w,
@@ -2158,6 +2179,7 @@ impl Renderer {
                     dpr,
                     snap,
                     &doc_css,
+                    &container_css,
                     font_ctx.clone(),
                     fetcher,
                     &mut self.resources,

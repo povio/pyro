@@ -217,9 +217,24 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                         }
                     }
                     usvg::ImageKind::SVG(svg) => {
+                        fn is_single_raster_wrap(group: &usvg::Group) -> bool {
+                            match group.children() {
+                                [usvg::Node::Image(img)] => !matches!(img.kind(), usvg::ImageKind::SVG(_)),
+                                [usvg::Node::Group(g)] => is_single_raster_wrap(g),
+                                _ => false,
+                            }
+                        }
                         let size = svg.size();
-                        let clip = Rect::new(0.0, 0.0, size.width() as f64, size.height() as f64);
-                        scene.push_clip_layer(Fill::NonZero, global_transform * transform, &clip);
+                        let bbox = svg.root().abs_bounding_box();
+                        let needs_clip = !is_single_raster_wrap(svg.root())
+                            && (bbox.left() < -1e-3
+                                || bbox.top() < -1e-3
+                                || bbox.right() > size.width() + 1e-3
+                                || bbox.bottom() > size.height() + 1e-3);
+                        if needs_clip {
+                            let clip = Rect::new(0.0, 0.0, size.width() as f64, size.height() as f64);
+                            scene.push_clip_layer(Fill::NonZero, global_transform * transform, &clip);
+                        }
                         render_group(
                             scene,
                             svg.root(),
@@ -228,7 +243,9 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                             error_handler,
                             ctx,
                         );
-                        scene.pop_layer();
+                        if needs_clip {
+                            scene.pop_layer();
+                        }
                     }
                 }
             }
@@ -287,9 +304,8 @@ fn render_group_node<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
             render_group_node(scene, g, base, transform, global_transform, error_handler, ctx)
         });
     }
-    let nss = g.id().starts_with("__pyro_nss_");
-    if nss != NON_SCALING_STROKE.with(|flag| flag.get()) {
-        return with_non_scaling_stroke(nss, || {
+    if g.id().starts_with("__pyro_nss_") && !NON_SCALING_STROKE.with(|flag| flag.get()) {
+        return with_non_scaling_stroke(true, || {
             render_group_node(scene, g, base, transform, global_transform, error_handler, ctx)
         });
     }
@@ -1415,14 +1431,8 @@ fn stroke<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                 // transforms / `zoom` / DPR in `host_transform`).
                 let (stroke_transform, path_to_viewport) = match NSS_VIEWPORT.with(|cell| cell.get())
                 {
-                    Some((host, vp))
-                        if (host * vp)
-                            .as_coeffs()
-                            .iter()
-                            .zip(global_transform.as_coeffs().iter())
-                            .all(|(a, b)| (a - b).abs() < 1e-4) =>
-                    {
-                        (host, vp * local_transform)
+                    Some((host, _)) if host.determinant().abs() > 1e-12 => {
+                        (host, host.inverse() * global_transform * local_transform)
                     }
                     _ => (global_transform, local_transform),
                 };

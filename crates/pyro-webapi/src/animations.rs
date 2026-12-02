@@ -129,9 +129,13 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     natives.set_atom("now", now.value())?;
     let req_render = s.function("requestRenderingUpdate", |s, _this, _a| {
         if let Ok(page) = page_of(s) {
+            if let Some(hooks) = page.hooks() {
+                hooks.request_animation_frame();
+                return Ok(s.boolean(true));
+            }
             page.request_rendering_update();
         }
-        Ok(s.undefined())
+        Ok(s.boolean(false))
     })?;
     natives.set_atom("requestRenderingUpdate", req_render.value())?;
     // Capture the native endpoints once when constructing the transition's script object.

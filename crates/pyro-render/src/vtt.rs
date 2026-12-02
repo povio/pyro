@@ -83,6 +83,7 @@ pub(crate) fn build_overlay(
     dpr: f32,
     snap: &crate::Snapshot,
     doc_css: &[String],
+    container_css: &str,
     font_ctx: parley::FontContext,
     fetcher: &std::sync::Arc<dyn crate::Fetcher>,
     resources: &mut crate::net::ResourceCache,
@@ -276,6 +277,7 @@ pub(crate) fn build_overlay(
         "<!DOCTYPE html><html><head><style>\
         {font_faces}\
         html,body{{margin:0;padding:0;width:{video_width}px;height:{video_height}px;background:transparent;position:relative;overflow:hidden;}}\
+        body{{{container_css}}}\
         .vtt-cue-box{{position:absolute;unicode-bidi:plaintext;overflow-wrap:break-word;text-wrap:balance;font-family:sans-serif;font-size:{font_size_px:.4}px;white-space:pre-line;}}\
         .vtt-cue{{color:rgba(255,255,255,1);background-color:rgba(0,0,0,0.8);white-space:pre-line;}}\
         .vtt-region{{position:absolute;writing-mode:horizontal-tb;overflow-wrap:break-word;font-family:sans-serif;font-size:{font_size_px:.4}px;color:rgba(255,255,255,1);overflow:hidden;min-height:0;display:inline-flex;flex-flow:column;justify-content:flex-end;}}\
@@ -577,7 +579,7 @@ fn rewrite_block(css: &str, embedded: bool, out: &mut String) {
                         out.push_str(&sub);
                     }
                 }
-            } else if lower.starts_with("@media") || lower.starts_with("@supports") {
+            } else if lower.starts_with("@media") || lower.starts_with("@supports") || lower.starts_with("@container") {
                 let mut sub = String::new();
                 rewrite_block(inner, embedded, &mut sub);
                 if !sub.is_empty() {

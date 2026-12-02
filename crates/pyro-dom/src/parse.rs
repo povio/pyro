@@ -2092,7 +2092,7 @@ fn parse_fragment_with(
             mode,
             FragmentMode::Setter | FragmentMode::Insertion | FragmentMode::Range | FragmentMode::Modern { run_scripts: false }
         ) && filter.is_none()
-            && !scripts
+            && (!scripts || mode == FragmentMode::Range)
             && html.contains("<?")
             && !dom.is_xml_document(owner_id);
         let document_registry = dom.registry_idx(owner);

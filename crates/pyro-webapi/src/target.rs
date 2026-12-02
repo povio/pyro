@@ -682,7 +682,7 @@ impl ListenerInvoker for Invoker<'_> {
                         if let Some(doc_page) = crate::custom::sibling_document_page(self.page, doc) {
                             doc_page.is_fully_active()
                         } else {
-                            self.page.dom.borrow().document_data(doc).is_ok_and(|d| d.active)
+                            self.page.is_fully_active()
                         }
                     }
                     _ => self.page.is_fully_active(),

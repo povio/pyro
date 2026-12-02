@@ -6366,8 +6366,8 @@ impl Layout {
                 continue;
             }
             let limit = |layout: &Self, axis: Axis, v: i32| {
-                if v == 0 || !layout.axis_scrolls(dom, el, axis) {
-                    return v;
+                if v == 0 {
+                    return 0;
                 }
                 layout.clamp_scroll(dom, el, axis, v as i64)
             };

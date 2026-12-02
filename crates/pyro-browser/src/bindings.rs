@@ -1617,11 +1617,10 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
 /// The script of a `javascript:` URL (HTML "evaluate a javascript: URL": the
 /// percent-decoded rest of the URL), or `None` for any other URL.
 pub(crate) fn javascript_url_source(url: &str) -> Option<String> {
-    let mut parsed = url::Url::parse(url).ok()?;
+    let parsed = url::Url::parse(url).ok()?;
     if parsed.scheme() != "javascript" {
         return None;
     }
-    parsed.set_fragment(None);
     let s = parsed.as_str();
     let rest = s.strip_prefix("javascript:")?;
     Some(percent_encoding::percent_decode_str(rest).decode_utf8_lossy().into_owned())

@@ -5201,7 +5201,7 @@ impl Browser {
                 // `<base href>` aware; the inline-script URL stays `base`. HTML prepare step 31.3: a `src` that is
                 // the empty string is no URL at all (it would resolve to the document's own): `error` in a
                 // task, nothing fetched and no inline text run (as `prepare_inserted_script`'s path).
-                let empty = s.trim_matches(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ')).is_empty();
+                let empty = s.is_empty();
                 let resolved = if empty {
                     None
                 } else {
@@ -6026,7 +6026,7 @@ impl Browser {
         };
         let src_url = match info.src.as_deref() {
             None => None,
-            Some(s) if s.trim_matches(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ')).is_empty() => {
+            Some(s) if s.is_empty() => {
                 self.script_loaded(page, &element, false);
                 return;
             }
@@ -6685,7 +6685,7 @@ impl Browser {
         let module = info.kind == ScriptKind::Module;
         let external = info.src.is_some();
         let url = match info.src.as_deref() {
-            Some(src) => (!src.trim_matches(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ')).is_empty()).then(|| resolve_url(node_base_str(&element.dom.borrow(), node).unwrap_or(&base), src)).flatten(),
+            Some(src) => (!src.is_empty()).then(|| resolve_url(node_base_str(&element.dom.borrow(), node).unwrap_or(&base), src)).flatten(),
             None if module => {
                 let script_base = node_base_url(&element.dom.borrow(), node).unwrap_or_else(|| base.clone());
                 Some(self.dynamic_inline_module_identity(page, &script_base))
@@ -6753,7 +6753,7 @@ impl Browser {
         let src_url = info
             .src
             .as_deref()
-            .filter(|s| !s.trim_matches(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ')).is_empty())
+            .filter(|s| !s.is_empty())
             .and_then(|s| resolve_url(node_base_str(&dom.borrow(), node).unwrap_or(&base), s));
         let blocking = bindings.written_script_pending() == Some(node);
         let Some(url) = src_url else {
@@ -7328,7 +7328,7 @@ pub(crate) fn prepare_inserted_script(
             let empty_src = info
                 .src
                 .as_deref()
-                .is_some_and(|s| s.trim_matches(|c: char| matches!(c, '\t' | '\n' | '\x0C' | '\r' | ' ')).is_empty());
+                .is_some_and(|s| s.is_empty());
             if empty_src
                 && matches!(info.kind, ScriptKind::Classic | ScriptKind::Module | ScriptKind::ImportMap)
                 && !info.nomodule

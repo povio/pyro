@@ -3089,10 +3089,7 @@ impl<'s> Scope<'s> {
         if hooks.is_none() && reporter.is_none() {
             return;
         }
-        let mut details = error.details(self);
-        if details.name.as_deref() == Some("SyntaxError") && !details.message.contains(root_url) {
-            details.message = format!("{} ({root_url})", details.message);
-        }
+        let details = error.details(self);
         if let Some(reporter) = reporter {
             if reporter(self, &details) {
                 return;

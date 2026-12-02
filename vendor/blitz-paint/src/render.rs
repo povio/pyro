@@ -1930,7 +1930,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             self.backdrop_ancestors.contains(&node_id)
                 && (crate::layers::backdrop_root(has_clip_path, cx.has_css_mask() || cx.has_mask_border(), &styles.get_box().will_change)
                     || self.dom.animates_backdrop_root(node_id)
-                    || &**styles.get_view_transition_name().value.as_atom() != "none"
+                    || (&**styles.get_view_transition_name().value.as_atom() != "none"
+                        && !(Some(node_id) == self.dom.try_root_element().map(|n| n.id)
+                            && &**styles.get_view_transition_name().value.as_atom() == "root"))
                     || node.flags.contains(blitz_dom::node::NodeFlags::IN_VIEW_TRANSITION)),
             BlendMode::default(),
             1.0,

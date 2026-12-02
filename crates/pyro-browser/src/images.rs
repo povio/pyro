@@ -1855,7 +1855,7 @@ impl Browser {
                 } else if essence.is_empty() {
                     bindings.dom.borrow().element(node).is_ok_and(pyro_dom::iframe::object_hosts_document)
                 } else {
-                    matches!(essence.as_str(), "text/html" | "application/xhtml+xml" | "image/svg+xml")
+                    matches!(essence.as_str(), "text/html" | "application/xhtml+xml")
                 };
                 if document {
                     // A later fetch of the same URL (after a `type` change) runs again.

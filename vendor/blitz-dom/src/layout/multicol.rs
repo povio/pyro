@@ -1548,7 +1548,7 @@ impl LayoutPassState<'_> {
                         .take(run.columns.len().saturating_sub(1))
                         .map(|&(_, end)| end)
                         .find(|&col_end| {
-                            gap_start < col_end - EPSILON
+                            gap_start - EPSILON <= col_end
                                 && col_end < child_top - EPSILON
                                 && !breaks.forced.iter().any(|&f| (f - col_end).abs() <= EPSILON)
                         });

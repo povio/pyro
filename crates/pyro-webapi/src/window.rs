@@ -320,7 +320,11 @@ where
         }
         crate::navigator_extras::member(s, w.page(), "crashReport")
     });
-    def.global_getter("viewport", |s, w| crate::navigator_extras::member(s, w.page(), "viewport"));
+    def.accessor(
+        "viewport",
+        |s, w| crate::navigator_extras::member(s, w.page(), "viewport"),
+        |s, w, value| replace_window_attribute(s, w.page(), "viewport", value),
+    );
     def.promise_method("showOpenFilePicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), true));
     def.promise_method("showSaveFilePicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), true));
     def.promise_method("showDirectoryPicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), false));

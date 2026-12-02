@@ -286,12 +286,39 @@ impl ElementCx<'_, '_> {
                 && layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01
                 && layout.border.bottom + layout.padding.bottom > 0.0;
             if !cloned {
+                // pyro: an auto-height grid breaking cleanly between rows (no in-flow item
+                // straddling `at`) does not extend its border/background over the unused space
+                // below the last row in the fragmentainer (WPT css-grid `grid-item-mixed-baseline-004`).
+                let skip_grid_box = display.inside() == style::values::specified::box_::DisplayInside::Grid
+                    && style.get_position().height.is_auto()
+                    && {
+                        let kids = node.layout_children.borrow();
+                        let mut has_in_flow = false;
+                        let mut any_straddles = false;
+                        for &cid in kids.iter().flatten() {
+                            let child = &tree[cid];
+                            if child.is_out_of_flow() {
+                                continue;
+                            }
+                            has_in_flow = true;
+                            let cl = child.final_layout();
+                            let ctop = at_box.y as f32 + cl.location.y;
+                            let cbot = ctop + cl.size.height;
+                            if ctop < at - 0.01 && cbot > at + 0.01 {
+                                any_straddles = true;
+                                break;
+                            }
+                        }
+                        has_in_flow && !any_straddles
+                    };
                 let mut taller = layout;
                 taller.size.height += free;
                 let box_transform = transform.pre_translate(at_box * self.scale);
                 let cx = self.context.element_cx(node, taller, box_transform, None);
-                cx.draw_background(scene);
-                cx.draw_border(scene);
+                if !skip_grid_box {
+                    cx.draw_background(scene);
+                    cx.draw_border(scene);
+                }
                 if matches!(
                     display.inside(),
                     style::values::specified::box_::DisplayInside::Grid

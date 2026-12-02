@@ -804,11 +804,7 @@
   function stateOf(st) {
     const [[sk, sv], [ek, ev]] = st.inset;
     if (st.subject === null && st.source === null) return null;
-    const epoch = timelineEpoch();
-    if (st.snap !== undefined && st.snap.epoch === epoch) return st.snap.state;
-    const state = timelineState(st.subject === null ? st.source : null, st.subject, AXES.indexOf(st.axis) + (st.nearest ? 4 : 0), sk, sv, ek, ev, st.subjectPseudo || 0);
-    st.snap = { epoch, state };
-    return state;
+    return timelineState(st.subject === null ? st.source : null, st.subject, AXES.indexOf(st.axis) + (st.nearest ? 4 : 0), sk, sv, ek, ev, st.subjectPseudo || 0);
   }
   // ----- animation ranges (rangeStart / rangeEnd) -------------------------
 
@@ -1635,9 +1631,9 @@
     if (unconstrained !== null && a.startTime !== null && a.pending === null) {
       const end = endOf(a);
       if (a.rate > 0 && unconstrained >= end) {
-        a.holdTime = didSeek ? unconstrained : (progressBased(a) || a.previousTime === null ? end : Math.max(a.previousTime, end));
+        a.holdTime = didSeek ? unconstrained : (a.previousTime === null ? end : Math.max(a.previousTime, end));
       } else if (a.rate < 0 && unconstrained <= 0) {
-        a.holdTime = (didSeek ? unconstrained : (progressBased(a) || a.previousTime === null ? 0 : Math.min(a.previousTime, 0))) + 0;
+        a.holdTime = (didSeek ? unconstrained : (a.previousTime === null ? 0 : Math.min(a.previousTime, 0))) + 0;
       } else if (a.rate !== 0 && timelineTime(a.timeline) !== null) {
         if (didSeek && a.holdTime !== null) a.startTime = timelineTime(a.timeline) - a.holdTime / a.rate;
         a.holdTime = null;
@@ -1809,8 +1805,15 @@
     if (!(ms >= 0) || ms === Infinity) return;
     schedule(ms, () => {
       if (a.timerGen !== gen) return;
-      dueFinished.add({ a, gen, target });
-      native.requestRenderingUpdate();
+      if (native.requestRenderingUpdate()) {
+        dueFinished.add({ a, gen, target });
+      } else {
+        updateFinished(a, false, false);
+        if (a.timerGen === gen + 1 && playStateOf(a) === 'running') {
+          const left = (target - currentTimeOf(a)) / a.rate;
+          if (left >= 0 && left < 1) schedule(1, () => { if (a.timerGen === gen + 1) updateFinished(a, false, false); });
+        }
+      }
     });
   }
 
@@ -2009,13 +2012,6 @@
     }
     get currentTime() {
       const a = brand(animations, this, 'an Animation');
-      if (progressBased(a) && a.holdTime === null && a.startTime !== null && a.pending === null) {
-        const t = timelineTime(a.timeline);
-        if (t !== null) {
-          const u = (t - a.startTime) * a.rate;
-          if ((a.rate > 0 && u >= endOf(a)) || (a.rate < 0 && u <= 0)) updateFinished(a, false, false);
-        }
-      }
       const ct = currentTimeOf(a);
       return progressBased(a) && ct !== null ? percent(ct) : ct;
     }
@@ -2432,7 +2428,7 @@
         settle(a.ready, object, false);
       } else if (a.startTime !== null) settle(a.ready, object, false); else { a.pending = null; schedulePending(a, 'play'); a.autoAlign = true; }
       track(a);
-      updateFinished(a, false, false);
+      updateFinished(a, true, false);
       return object;
     }
     // As the engine's timeline: started then, or held by
@@ -3053,10 +3049,41 @@
     const state = playStateOf(a);
     if (held !== null) {
       if (state !== 'paused' && state !== 'idle' && a.pending !== 'pause') {
-        if (a.scrollDriven) a.cssHeld = true;
+        if (a.scrollDriven) {
+          a.cssHeld = true;
+          if (a.startTime === null && a.holdTime === null) {
+            const timelineNow = timelineTime(a.timeline);
+            if (timelineNow !== null) {
+              const range = rangeOffsets(a) || [0, 100];
+              const aligned = a.rate >= 0 ? range[0] : range[1];
+              a.holdTime = (timelineNow - aligned) * a.rate;
+              a.startTime = null;
+              a.pending = null;
+              a.autoAlign = false;
+              settle(a.ready, a.self, false);
+              track(a);
+              updateFinished(a, false, false);
+              return;
+            }
+          }
+        }
         pause(a);
       }
     } else if (state === 'paused' && a.pending !== 'play') {
+      if (a.scrollDriven && a.cssHeld && a.holdTime !== null) {
+        const timelineNow = timelineTime(a.timeline);
+        if (timelineNow !== null && a.rate !== 0) {
+          a.cssHeld = false;
+          a.startTime = timelineNow - a.holdTime / a.rate;
+          a.holdTime = null;
+          a.pending = null;
+          a.autoAlign = true;
+          settle(a.ready, a.self, false);
+          track(a);
+          updateFinished(a, false, false);
+          return;
+        }
+      }
       play(a, false);
     }
   }
@@ -3084,13 +3111,8 @@
     } else if (progress !== null) {
       a.autoAlign = false;
       a.alignedStart = false;
-      if (a.pending === 'pause') {
-        a.holdTime = progress * endOf(a);
-        a.startTime = null;
-      } else {
-        if (a.startTime !== null) a.holdTime = null;
-        silentlySetCurrentTime(a, progress * endOf(a));
-      }
+      if (a.startTime !== null) a.holdTime = null;
+      silentlySetCurrentTime(a, progress * endOf(a));
     }
     track(a);
     updateFinished(a, false, false);

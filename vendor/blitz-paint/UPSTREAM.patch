@@ -5568,7 +5568,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          // Render debug overlay
          if self.dom.devtools().highlight_hover {
              if let Some(node_id) = self.dom.as_ref().get_hover_node_id() {
-@@ -288,938 +577,7565 @@
+@@ -288,938 +577,7567 @@
          }
      }
  
@@ -7436,7 +7436,9 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            self.backdrop_ancestors.contains(&node_id)
 +                && (crate::layers::backdrop_root(has_clip_path, cx.has_css_mask() || cx.has_mask_border(), &styles.get_box().will_change)
 +                    || self.dom.animates_backdrop_root(node_id)
-+                    || &**styles.get_view_transition_name().value.as_atom() != "none"
++                    || (&**styles.get_view_transition_name().value.as_atom() != "none"
++                        && !(Some(node_id) == self.dom.try_root_element().map(|n| n.id)
++                            && &**styles.get_view_transition_name().value.as_atom() == "root"))
 +                    || node.flags.contains(blitz_dom::node::NodeFlags::IN_VIEW_TRANSITION)),
 +            BlendMode::default(),
 +            1.0,
@@ -13991,7 +13993,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      }
  
      #[cfg(feature = "svg")]
-@@ -1229,9 +8145,101 @@
+@@ -1229,9 +8147,101 @@
          let Some(svg) = self.svg else {
              return;
          };
@@ -14095,7 +14097,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          let svg_size = svg.tree.size();
  
          let x = self.frame.content_box.origin().x;
-@@ -1253,9 +8261,20 @@
+@@ -1253,9 +8263,20 @@
  
          // Apply object-fit algorithm
          let container_size = taffy::Size { width, height };
@@ -14119,7 +14121,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          };
          let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1266,26 +8285,262 @@
+@@ -1266,26 +8287,262 @@
          let y_offset = object_position.vertical.resolve(
              CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
          ) * self.scale as f32;
@@ -14384,7 +14386,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      fn with_replaced_content_clip<S: PaintScene>(
          &self,
          scene: &mut S,
-@@ -1293,15 +8548,38 @@
+@@ -1293,15 +8550,38 @@
          paint_size: taffy::Size<f32>,
          x_offset: f32,
          y_offset: f32,
@@ -14424,7 +14426,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              BlendMode::default(),
              1.0,
              self.transform,
-@@ -1310,9 +8588,320 @@
+@@ -1310,9 +8590,320 @@
              None,
              paint,
          );
@@ -14745,7 +14747,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if let Some(image) = self.element.raster_image_data() {
              let width = self.frame.content_box.width() as u32;
              let height = self.frame.content_box.height() as u32;
-@@ -1329,9 +8918,22 @@
+@@ -1329,9 +8920,22 @@
                  width: width as f32,
                  height: height as f32,
              };
@@ -14771,7 +14773,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              };
              let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1347,10 +8949,28 @@
+@@ -1347,10 +8951,28 @@
  
              let x_scale = paint_size.width as f64 / object_size.width as f64;
              let y_scale = paint_size.height as f64 / object_size.height as f64;
@@ -14800,7 +14802,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
              self.with_replaced_content_clip(
                  scene,
-@@ -1358,13 +8978,68 @@
+@@ -1358,13 +8980,68 @@
                  paint_size,
                  x_offset.px(),
                  y_offset.px(),
@@ -14870,7 +14872,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      #[cfg(feature = "custom-widget")]
      fn draw_custom_widget(&self, scene: &mut impl PaintScene) {
          if let Some(widget_scene) = self.custom_widget_scene {
-@@ -1379,26 +9054,52 @@
+@@ -1379,26 +9056,52 @@
  
      fn draw_sub_document(&self, scene: &mut impl PaintScene) {
          if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
@@ -14934,7 +14936,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          }
      }
  
-@@ -1427,6 +9128,32 @@
+@@ -1427,6 +9130,32 @@
      }
  }
  
@@ -14967,7 +14969,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
      Insets {
          x0: input.left,
-@@ -1438,6 +9165,29 @@
+@@ -1438,6 +9167,29 @@
  
  /// Convert Stylo and Taffy types into Kurbo types
  fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
@@ -14997,7 +14999,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      // Resolve and rescale
      // We have to scale since document pixels are not same same as rendered pixels
      let width: f64 = layout.size.width as f64;
-@@ -1457,12 +9207,486 @@
+@@ -1457,12 +9209,486 @@
          }
      };
      let s_border = style.get_border();
@@ -25892,7 +25894,7 @@ diff --git a/packages/blitz-paint/src/render/multicol.rs b/packages/blitz-paint/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-paint/src/render/multicol.rs
-@@ -0,0 +1,500 @@
+@@ -0,0 +1,527 @@
 +//! pyro: multi-column containers (blitz-dom `layout/multicol.rs`).
 +//!
 +//! A multi-column container's content is laid out in one strip a column wide; each column shows
@@ -26181,12 +26183,39 @@ new file mode 100644
 +                && layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01
 +                && layout.border.bottom + layout.padding.bottom > 0.0;
 +            if !cloned {
++                // pyro: an auto-height grid breaking cleanly between rows (no in-flow item
++                // straddling `at`) does not extend its border/background over the unused space
++                // below the last row in the fragmentainer (WPT css-grid `grid-item-mixed-baseline-004`).
++                let skip_grid_box = display.inside() == style::values::specified::box_::DisplayInside::Grid
++                    && style.get_position().height.is_auto()
++                    && {
++                        let kids = node.layout_children.borrow();
++                        let mut has_in_flow = false;
++                        let mut any_straddles = false;
++                        for &cid in kids.iter().flatten() {
++                            let child = &tree[cid];
++                            if child.is_out_of_flow() {
++                                continue;
++                            }
++                            has_in_flow = true;
++                            let cl = child.final_layout();
++                            let ctop = at_box.y as f32 + cl.location.y;
++                            let cbot = ctop + cl.size.height;
++                            if ctop < at - 0.01 && cbot > at + 0.01 {
++                                any_straddles = true;
++                                break;
++                            }
++                        }
++                        has_in_flow && !any_straddles
++                    };
 +                let mut taller = layout;
 +                taller.size.height += free;
 +                let box_transform = transform.pre_translate(at_box * self.scale);
 +                let cx = self.context.element_cx(node, taller, box_transform, None);
-+                cx.draw_background(scene);
-+                cx.draw_border(scene);
++                if !skip_grid_box {
++                    cx.draw_background(scene);
++                    cx.draw_border(scene);
++                }
 +                if matches!(
 +                    display.inside(),
 +                    style::values::specified::box_::DisplayInside::Grid

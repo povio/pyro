@@ -2763,37 +2763,17 @@ impl Node {
             }
 
             // SVG 2 (coords.html#TransformProperty, struct.html#SVGElement): the `transform`
-            // attribute of SVGGraphicsElements (and outermost `<svg>`) is a presentation attribute.
-            // A nested `<svg>` takes none.
+            // attribute of the outermost `<svg>` is a presentation attribute of its CSS box,
+            // like `style="transform: ..."` (which overrides it); a nested `<svg>` takes none.
             #[cfg(feature = "svg")]
             {
-                let takes_transform = (*tag == local_name!("svg")
-                    && !self.parent.is_some_and(|parent| {
-                        self.tree()[parent].element_data().is_some_and(|data| data.name.ns == ns!(svg))
-                    }))
-                    || matches!(
-                        &**tag,
-                        "g" | "symbol"
-                            | "rect"
-                            | "circle"
-                            | "ellipse"
-                            | "line"
-                            | "polygon"
-                            | "polyline"
-                            | "path"
-                            | "text"
-                            | "use"
-                            | "image"
-                            | "foreignObject"
-                            | "a"
-                            | "switch"
-                            | "defs"
-                            | "clipPath"
-                    );
                 if elem.name.ns == ns!(svg)
+                    && *tag == local_name!("svg")
                     && attr.name.ns == ns!()
                     && *name == local_name!("transform")
-                    && takes_transform
+                    && !self.parent.is_some_and(|parent| {
+                        self.tree()[parent].element_data().is_some_and(|data| data.name.ns == ns!(svg))
+                    })
                     && let Some(matrix) = crate::node::svg_css::transform_attribute_as_css(value)
                 {
                     for declaration in parse_svg_presentation_attr("transform", &matrix) {

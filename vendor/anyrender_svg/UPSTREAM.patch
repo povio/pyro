@@ -1420,7 +1420,7 @@ index 3370fa2..9a384b1 100644
      fn fill_rule_does_not_control_clipping() {
          assert_eq!(clip_rule("", r#"fill-rule="evenodd""#), Fill::NonZero);
 diff --git a/src/render.rs b/src/render.rs
-index 2e9e1c4..64a68db 100644
+index 2e9e1c4..ae8b5ce 100644
 --- a/src/render.rs
 +++ b/src/render.rs
 @@ -2,108 +2,176 @@
@@ -1714,13 +1714,28 @@ index 2e9e1c4..64a68db 100644
                              scene.draw_image(image.as_ref(), image_ts);
                          }
  
-@@ -135,30 +217,1139 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+@@ -135,30 +217,1155 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                          }
                      }
                      usvg::ImageKind::SVG(svg) => {
++                        fn is_single_raster_wrap(group: &usvg::Group) -> bool {
++                            match group.children() {
++                                [usvg::Node::Image(img)] => !matches!(img.kind(), usvg::ImageKind::SVG(_)),
++                                [usvg::Node::Group(g)] => is_single_raster_wrap(g),
++                                _ => false,
++                            }
++                        }
 +                        let size = svg.size();
-+                        let clip = Rect::new(0.0, 0.0, size.width() as f64, size.height() as f64);
-+                        scene.push_clip_layer(Fill::NonZero, global_transform * transform, &clip);
++                        let bbox = svg.root().abs_bounding_box();
++                        let needs_clip = !is_single_raster_wrap(svg.root())
++                            && (bbox.left() < -1e-3
++                                || bbox.top() < -1e-3
++                                || bbox.right() > size.width() + 1e-3
++                                || bbox.bottom() > size.height() + 1e-3);
++                        if needs_clip {
++                            let clip = Rect::new(0.0, 0.0, size.width() as f64, size.height() as f64);
++                            scene.push_clip_layer(Fill::NonZero, global_transform * transform, &clip);
++                        }
                          render_group(
                              scene,
                              svg.root(),
@@ -1729,7 +1744,9 @@ index 2e9e1c4..64a68db 100644
                              error_handler,
 +                            ctx,
                          );
-+                        scene.pop_layer();
++                        if needs_clip {
++                            scene.pop_layer();
++                        }
                      }
                  }
              }
@@ -1749,7 +1766,7 @@ index 2e9e1c4..64a68db 100644
                      global_transform,
                      error_handler,
 +                    ctx,
-                 );
++                );
 +                scene.pop_layer();
 +            }
 +        }
@@ -1791,9 +1808,8 @@ index 2e9e1c4..64a68db 100644
 +            render_group_node(scene, g, base, transform, global_transform, error_handler, ctx)
 +        });
 +    }
-+    let nss = g.id().starts_with("__pyro_nss_");
-+    if nss != NON_SCALING_STROKE.with(|flag| flag.get()) {
-+        return with_non_scaling_stroke(nss, || {
++    if g.id().starts_with("__pyro_nss_") && !NON_SCALING_STROKE.with(|flag| flag.get()) {
++        return with_non_scaling_stroke(true, || {
 +            render_group_node(scene, g, base, transform, global_transform, error_handler, ctx)
 +        });
 +    }
@@ -1877,9 +1893,9 @@ index 2e9e1c4..64a68db 100644
 +            if !(layer_rect.width() > 0.0 && layer_rect.height() > 0.0) {
 +                // Clipped or masked out entirely.
 +                return;
-             }
-         }
-     }
++            }
++        }
++    }
 +
 +    // One filled rectangle clipped by one shape (a reftest's usual subject, a
 +    // background cut to a shape): the shape is filled with the rectangle's
@@ -2436,8 +2452,8 @@ index 2e9e1c4..64a68db 100644
 +                    Color::BLACK,
 +                    None,
 +                    &util::to_bez_path(path),
-+                );
-+            }
+                 );
+             }
 +            Node::Text(text) => draw_clip_shapes(scene, text.flattened(), clip_ts, rect),
 +            Node::Group(g) => match g.clip_path() {
 +                // A shape clipped by its own clip path is drawn in a layer of
@@ -2492,8 +2508,8 @@ index 2e9e1c4..64a68db 100644
 +    if !(box_reference && fill_mask_shapes(scene, mask, ts, rect)) {
 +        if let Some((image, image_ts)) = mask_image(mask, ts, rect) {
 +            scene.draw_image(image.as_ref(), image_ts);
-+        }
-+    }
+         }
+     }
 +    scene.pop_layer();
 +}
 +
@@ -2857,7 +2873,7 @@ index 2e9e1c4..64a68db 100644
  }
  
  fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
-@@ -168,9 +1359,13 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+@@ -168,9 +1375,13 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
      transform: Affine,
      local_path: &BezPath,
      node: &Node,
@@ -2872,7 +2888,7 @@ index 2e9e1c4..64a68db 100644
              scene.fill(
                  match fill.rule() {
                      usvg::FillRule::NonZero => Fill::NonZero,
-@@ -181,31 +1376,75 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+@@ -181,31 +1392,69 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                  Some(brush_transform),
                  local_path,
              );
@@ -2926,14 +2942,8 @@ index 2e9e1c4..64a68db 100644
 +                // transforms / `zoom` / DPR in `host_transform`).
 +                let (stroke_transform, path_to_viewport) = match NSS_VIEWPORT.with(|cell| cell.get())
 +                {
-+                    Some((host, vp))
-+                        if (host * vp)
-+                            .as_coeffs()
-+                            .iter()
-+                            .zip(global_transform.as_coeffs().iter())
-+                            .all(|(a, b)| (a - b).abs() < 1e-4) =>
-+                    {
-+                        (host, vp * local_transform)
++                    Some((host, _)) if host.determinant().abs() > 1e-12 => {
++                        (host, host.inverse() * global_transform * local_transform)
 +                    }
 +                    _ => (global_transform, local_transform),
 +                };
