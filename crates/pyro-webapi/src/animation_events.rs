@@ -77,6 +77,10 @@ pub(crate) struct Timeline {
     /// A CSS animation driven by a scroll or view progress timeline: no time-based events, and the
     /// layout engine takes its progress from the scroll position.
     pub(crate) driven: bool,
+    /// pyro: a newly created scroll/view-timeline CSS animation does not take effect until the
+    /// next rendering update snapshots its timeline (WPT scroll-animations `scroll-timeline-inactive`,
+    /// `view-timeline-used-values`).
+    pub(crate) snapshotted: Cell<bool>,
     /// The animation's name, or the transitioning longhand.
     name: String,
     /// Cleared to cancel the events not fired yet.
@@ -845,6 +849,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 el,
                 pseudo,
                 driven: timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index),
+                snapshotted: Cell::new(false),
                 name: animation.name.clone(),
                 live: Rc::new(Cell::new(true)),
                 ended: Rc::new(Cell::new(false)),
@@ -1027,6 +1032,17 @@ pub(crate) fn before_render(page: &Rc<PageDom>) {
     if page.is_disposed() || page.scripting_disabled() {
         return;
     }
+    let mut newly_snapshotted = false;
+    if let Ok(animations) = state.animations.try_borrow() {
+        for t in animations.iter() {
+            if t.driven && t.live.get() && !t.snapshotted.replace(true) {
+                newly_snapshotted = true;
+            }
+        }
+    }
+    if newly_snapshotted {
+        state.bump();
+    }
     {
         let Ok(dom) = page.dom.try_borrow() else { return };
         let Some(layout) = page.try_layout() else { return };
@@ -1036,6 +1052,19 @@ pub(crate) fn before_render(page: &Rc<PageDom>) {
         }
     }
     update(page, true);
+    // Any newly created scroll-driven animation discovered during this rendering frame's own
+    // pre-rAF update is also snapshotted for this frame.
+    let mut post_snapshotted = false;
+    if let Ok(animations) = state.animations.try_borrow() {
+        for t in animations.iter() {
+            if t.driven && t.live.get() && !t.snapshotted.replace(true) {
+                post_snapshotted = true;
+            }
+        }
+    }
+    if post_snapshotted {
+        state.bump();
+    }
 }
 
 /// `getAnimations()`: the CSS animations and transitions of the document,
@@ -1366,9 +1395,8 @@ fn transitions_from_changes(
     let mut starting = Starting::default();
     let mut hidden = FxHashSet::default();
     for (el, pseudo, before, now) in changes {
-        // The document's own tree only: the rules are the document's (a
-        // document rule does not style a shadow tree's elements).
-        if !dom.in_document_tree(el) {
+        // Connected elements only (includes shadow trees whose rules `TimingRules` indexes).
+        if !dom.is_connected(el).unwrap_or(false) {
             continue;
         }
         // A `::before`/`::after` whose style changed while both styles generate a box (its
@@ -1439,7 +1467,7 @@ fn transitions_from_changes(
     // moved or resized, another element took the anchor name): its computed values changed, as
     // Chrome computes them to px (WPT css-anchor-position `anchor-transition-eval`, `-name`).
     for (el, (px_before, px_now)) in evals {
-        if !dom.in_document_tree(el) || hidden.contains(&el) {
+        if !dom.is_connected(el).unwrap_or(false) || hidden.contains(&el) {
             continue;
         }
         let Some(now) = style.stylo_style(dom, el) else { continue };
@@ -1452,7 +1480,7 @@ fn transitions_from_changes(
     if has_marker_rules {
         let generates = pyro_dom::timing::generates_pseudo_box_for;
         for el in rules.marker_candidates(dom, style.document()) {
-            if !dom.in_document_tree(el) || hidden.contains(&el) || displays_none_or_hidden(dom, style, el) {
+            if !dom.is_connected(el).unwrap_or(false) || hidden.contains(&el) || displays_none_or_hidden(dom, style, el) {
                 state.marker_before.borrow_mut().remove(&el);
                 continue;
             }
@@ -2021,6 +2049,7 @@ fn start_transitions_of(
                 el,
                 pseudo,
                 driven: false,
+                snapshotted: Cell::new(true),
                 name: longhand.to_owned(),
                 live: Rc::new(Cell::new(true)),
                 ended: Rc::new(Cell::new(false)),

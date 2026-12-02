@@ -1121,6 +1121,7 @@ impl StyleEngine {
     pub fn sampled_font_style(
         &self, dom: &Dom, el: NodeId, pseudo: Option<PseudoElement>, property: &str,
         size: Option<&style::properties::ComputedValues>, line_height: Option<&style::properties::ComputedValues>,
+        root_size: Option<&style::properties::ComputedValues>,
     ) -> Option<crate::timing::StyleSnapshot> {
         let base = match pseudo {
             Some(p) => self.pseudo_style(dom, el, p, true)?,
@@ -1135,7 +1136,7 @@ impl StyleEngine {
             PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
         });
         let sampled = self.external.borrow().as_ref()?.0.sampled_font_style(
-            crate::snapshot::render_key(el), pseudo.as_ref(), size, line_height,
+            crate::snapshot::render_key(el), pseudo.as_ref(), size, line_height, root_size,
         )?;
         // An unrelated property must keep its normal used-value path (e.g. a flex
         // item's used width). Apply the transient style only for a changed value.

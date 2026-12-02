@@ -453,6 +453,7 @@ impl crate::document::BaseDocument {
     pub fn sampled_font_style(
         &self, id: NodeId, pseudo: Option<&PseudoElement>,
         size: Option<&ComputedValues>, line_height: Option<&ComputedValues>,
+        root_size: Option<&ComputedValues>,
     ) -> Option<Arc<ComputedValues>> {
         use style::computed_value_flags::ComputedValueFlags;
         use style::context::CascadeInputs;
@@ -503,10 +504,20 @@ impl crate::document::BaseDocument {
                 *path = new_path;
             }
         }
-        Some(self.stylist.cascade_style_and_visited(
+        let prev_root = root_size.map(|rs| {
+            let prev = self.stylist.device().root_font_size().px();
+            let next = rs.effective_zoom.unzoom(rs.get_font().font_size.computed_size().px());
+            self.stylist.device().set_root_font_size(next);
+            prev
+        });
+        let result = self.stylist.cascade_style_and_visited(
             Some(node), pseudo, &inputs, &guards, parent.as_deref(), layout_parent.as_deref(),
             FirstLineReparenting::No, &Default::default(), None, &mut Default::default(), &mut Default::default(),
-        ))
+        );
+        if let Some(prev) = prev_root {
+            self.stylist.device().set_root_font_size(prev);
+        }
+        Some(result)
     }
 
     /// A read-only cascade without a single-rule embedder stylesheet. The normal

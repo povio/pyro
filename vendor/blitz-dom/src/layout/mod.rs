@@ -3646,7 +3646,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         wm.logical_rect(insets)
     }
 
-    fn oof_anchor_area(&self, node: NodeId, container: NodeId, size: taffy::Size<f32>, offset: taffy::Point<f32>, trial: bool) -> Option<(taffy::Size<f32>, taffy::Point<f32>, taffy::Point<taffy::AlignSelf>)> {
+    fn oof_anchor_area(&self, node: NodeId, container: NodeId, size: taffy::Size<f32>, offset: taffy::Point<f32>, trial: bool) -> Option<(taffy::Size<f32>, taffy::Point<f32>, taffy::Point<taffy::AlignSelf>, taffy::Point<f32>)> {
         use style::values::specified::position::PositionAreaTrack;
         let node = self.node_from_id(node);
         if node.anchor_scroll_axes.get() != (None,None) { node.anchor_scroll_axes.set((None,None)); }
@@ -3688,20 +3688,35 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         let axes = (tracks.0 != PositionAreaTrack::SpanAll, tracks.1 != PositionAreaTrack::SpanAll);
         node.anchor_scroll_axes.set((axes.0.then_some(anchor), axes.1.then_some(anchor)));
         let live = || self.position_try_scroll_offset(taffy_node_id(node.id), taffy_node_id(container.id));
-        let shift = if trial { live() } else {
-            let key = (anchor, container.id, area, self.anchor_flush_choices.get(&node.id).copied().flatten());
-            let mut snapshots = self.anchor_area_snapshots.borrow_mut();
-            let entry = snapshots.entry(node.id).or_insert_with(|| (key, live()));
-            if entry.0 != key { *entry = (key, live()); }
-            entry.1
-        };
-        point.x -= shift.x;
-        point.y -= shift.y;
         let reverse = wm.swaps_axes() && !wm.is_vertical_lr();
         let size = wm.logical_size(size);
         let mut offset = wm.logical_point(offset);
         let mirror = if reverse { self.anchor_physical_size(container).width } else { 0.0 };
         if reverse { offset.x = mirror - offset.x - size.width; }
+        let shift = if trial { live() } else {
+            let key = (anchor, container.id, area, self.anchor_flush_choices.get(&node.id).copied().flatten());
+            let live_shift = live();
+            let fits_at_live = || {
+                let prev = node.final_layout();
+                let vx = prev.location.x - if axes.0 { live_shift.x } else { 0.0 };
+                let vy = prev.location.y - if axes.1 { live_shift.y } else { 0.0 };
+                let (lx, rx, _) = anchor::area_axis(tracks.0, point.x - live_shift.x, point.x - live_shift.x + extent.width, offset.x, offset.x + size.width);
+                let (ty, by, _) = anchor::area_axis(tracks.1, point.y - live_shift.y, point.y - live_shift.y + extent.height, offset.y, offset.y + size.height);
+                let eps = 0.5;
+                vx >= lx.max(offset.x) - eps
+                    && vy >= ty.max(offset.y) - eps
+                    && vx + prev.size.width <= rx.min(offset.x + size.width) + eps
+                    && vy + prev.size.height <= by.min(offset.y + size.height) + eps
+            };
+            let mut snapshots = self.anchor_area_snapshots.borrow_mut();
+            let entry = snapshots.entry(node.id).or_insert_with(|| (key, live_shift));
+            if entry.0 != key || (entry.1 != live_shift && !fits_at_live()) {
+                *entry = (key, live_shift);
+            }
+            entry.1
+        };
+        point.x -= shift.x;
+        point.y -= shift.y;
         let (left,right,horizontal) = anchor::area_axis(area.first.track()?, point.x, point.x + extent.width, offset.x, offset.x + size.width);
         let (top,bottom,vertical) = anchor::area_axis(area.second.track()?, point.y, point.y + extent.height, offset.y, offset.y + size.height);
         let horizontal = if reverse { match horizontal { taffy::AlignSelf::START => taffy::AlignSelf::END, taffy::AlignSelf::END => taffy::AlignSelf::START, other => other } } else { horizontal };
@@ -3715,7 +3730,12 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         let alignment = if stylo_taffy::WritingModeExt::direction(wm) == taffy::Direction::Rtl {
             taffy::Point { x: match alignment.x { taffy::AlignSelf::START => taffy::AlignSelf::END, taffy::AlignSelf::END => taffy::AlignSelf::START, other => other }, y: alignment.y }
         } else { alignment };
-        Some((wm.logical_size(taffy::Size { width: right-left, height: bottom-top }), wm.logical_point(taffy::Point { x:if reverse {mirror-right-dx} else {left+dx}, y:top+dy }), alignment))
+        Some((
+            wm.logical_size(taffy::Size { width: right - left, height: bottom - top }),
+            wm.logical_point(taffy::Point { x: if reverse { mirror - right - dx } else { left + dx }, y: top + dy }),
+            alignment,
+            wm.logical_point(taffy::Point { x: if reverse { -dx } else { dx }, y: dy }),
+        ))
     }
 
     fn clear_anchor_geometry_dependencies(&mut self, node_id: NodeId) {

@@ -916,6 +916,9 @@ fn walk_motion(page: &PageDom, clock: Clock, transitions: bool, visit: &mut dyn 
         // Driven by a scroll or view progress timeline: the layout engine places it at the scroll
         // position (`TimelineDriven`); its time does not matter.
         if t.driven && !overrides.contains_key(&t.id()) {
+            if !t.snapshotted.get() {
+                continue;
+            }
             let pseudo = Pseudo::of(t.pseudo());
             let index = t.timing().map_or(0, |timing| timing.index);
             let effect = Effect {
@@ -1239,30 +1242,41 @@ impl Source {
         if transitions.is_empty() { return None }
         let mut font_size = None;
         let mut line_height = None;
-        for t in transitions.iter().rev().filter(|t| t.is_live() && t.el() == el && t.pseudo() == pseudo) {
-            if components.is_none() && (t.name() == longhand || t.styles.as_ref().is_some_and(|(_, after)|
-                pyro_dom::animation::physical_property(longhand, after) == Some(t.name()))) {
-                return self.sample_timeline(&page, t);
-            }
-            if include_font_dependencies {
-                match t.name() {
-                    "font-size" => { font_size.get_or_insert(t); }
-                    "line-height" => { line_height.get_or_insert(t); }
-                    _ => {}
+        let mut root_font_size = None;
+        let root_el = if include_font_dependencies {
+            page.dom.try_borrow().ok().and_then(|dom| dom.document_element(page.document()).ok().flatten())
+        } else {
+            None
+        };
+        for t in transitions.iter().rev().filter(|t| t.is_live()) {
+            if t.el() == el && t.pseudo() == pseudo {
+                if components.is_none() && (t.name() == longhand || t.styles.as_ref().is_some_and(|(_, after)|
+                    pyro_dom::animation::physical_property(longhand, after) == Some(t.name()))) {
+                    return self.sample_timeline(&page, t);
                 }
+                if include_font_dependencies {
+                    match t.name() {
+                        "font-size" => { font_size.get_or_insert(t); }
+                        "line-height" => { line_height.get_or_insert(t); }
+                        _ => {}
+                    }
+                }
+            } else if include_font_dependencies && root_el == Some(t.el()) && t.pseudo().is_none() && t.name() == "font-size" {
+                root_font_size.get_or_insert(t);
             }
         }
-        let mut out = if font_size.is_some() || line_height.is_some() {
+        let mut out = if font_size.is_some() || line_height.is_some() || root_font_size.is_some() {
             let sampled = |timeline| match self.sample_timeline(&page, timeline) {
                 Some(pyro_dom::animation::TransitionValue::Style(style)) => Some(style),
                 _ => None,
             };
             let size = font_size.and_then(sampled);
             let line = line_height.and_then(sampled);
-            if size.is_some() || line.is_some() {
+            let root_size = root_font_size.and_then(sampled);
+            if size.is_some() || line.is_some() || root_size.is_some() {
                 let layout = page.try_layout()?;
                 let dom = page.dom.try_borrow().ok()?;
-                layout.style().sampled_font_style(&dom, el, pseudo, longhand, size.as_deref(), line.as_deref())
+                layout.style().sampled_font_style(&dom, el, pseudo, longhand, size.as_deref(), line.as_deref(), root_size.as_deref())
             } else { None }
         } else { None };
         if let Some(components) = components {

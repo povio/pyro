@@ -1434,8 +1434,9 @@ impl GeometrySource for BlitzGeometry {
     fn sampled_font_style(
         &self, key: u64, pseudo: Option<&style::selector_parser::PseudoElement>,
         size: Option<&style::properties::ComputedValues>, line_height: Option<&style::properties::ComputedValues>,
+        root_size: Option<&style::properties::ComputedValues>,
     ) -> Option<pyro_dom::timing::StyleSnapshot> {
-        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.sampled_font_style(self.page, key, pseudo, size, line_height))
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.sampled_font_style(self.page, key, pseudo, size, line_height, root_size))
     }
 
     fn element_timing_style(

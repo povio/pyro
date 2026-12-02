@@ -271,7 +271,7 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
     fn oof_scrollable_area(&self, _node: NodeId, _container: NodeId, _area: Size<f32>) -> Option<Size<f32>> { None }
 
     /// Resolve the position-area rectangle and its normal alignment in the containing block.
-    fn oof_anchor_area(&self, _node: NodeId, _container: NodeId, _size: Size<f32>, _offset: crate::Point<f32>, _trial: bool) -> Option<(Size<f32>, crate::Point<f32>, crate::Point<crate::AlignSelf>)> {
+    fn oof_anchor_area(&self, _node: NodeId, _container: NodeId, _size: Size<f32>, _offset: crate::Point<f32>, _trial: bool) -> Option<(Size<f32>, crate::Point<f32>, crate::Point<crate::AlignSelf>, crate::Point<f32>)> {
         None
     }
 

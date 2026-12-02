@@ -1718,43 +1718,129 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
                     let body_end = n.position().byte_index();
                     let body = src.get(body_start..body_end).unwrap_or("");
                     if mentions(body) {
-                        let declarations = declarations(body);
-                        if !declarations.is_empty() {
-                            // `::part()` selectors become rules of their own on the host.
-                            let mut plain = Vec::new();
-                            // `::before`/`::after` selectors too, by pseudo-element.
-                            let mut pseudos: [Vec<String>; 3] = Default::default();
-                            for selector in split_selectors(prelude) {
-                                if let Some((host, pseudo)) = pseudo_selector(selector) {
-                                    pseudos[pseudo as usize].push(host);
-                                    continue;
-                                }
-                                match part_selector(selector) {
-                                    Some((host, part)) => {
-                                        if let Some(selectors) = crate::stylo::select::parse(&host) {
-                                            out.rules.push(Rule {
-                                                selectors,
-                                                declarations: declarations.clone(),
-                                                scope: None,
-                                                part,
-                                                pseudo: None,
-                                                shadow: Shadow::Own,
-                                            });
-                                        }
-                                    }
-                                    None => plain.push(selector),
-                                }
-                            }
-                            for (pseudo, hosts) in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker].into_iter().zip(&pseudos) {
-                                let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
-                                push_selector_rules(out, &hosts, &declarations, Some(pseudo));
-                            }
-                            push_selector_rules(out, &plain, &declarations, None);
-                        }
+                        push_style_rule(prelude, body, viewport, out);
                     }
                 }
             }
             while n.next_including_whitespace_and_comments().is_ok() {}
+            Ok(())
+        });
+    }
+}
+
+fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut TimingRules) {
+    let declarations = declarations(body);
+    if !declarations.is_empty() {
+        // `::part()` selectors become rules of their own on the host.
+        let mut plain = Vec::new();
+        // `::before`/`::after` selectors too, by pseudo-element.
+        let mut pseudos: [Vec<String>; 3] = Default::default();
+        for selector in split_selectors(prelude) {
+            if let Some((host, pseudo)) = pseudo_selector(selector) {
+                pseudos[pseudo as usize].push(host);
+                continue;
+            }
+            match part_selector(selector) {
+                Some((host, part)) => {
+                    if let Some(selectors) = crate::stylo::select::parse(&host) {
+                        out.rules.push(Rule {
+                            selectors,
+                            declarations: declarations.clone(),
+                            scope: None,
+                            part,
+                            pseudo: None,
+                            shadow: Shadow::Own,
+                        });
+                    }
+                }
+                None => plain.push(selector),
+            }
+        }
+        for (pseudo, hosts) in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker].into_iter().zip(&pseudos) {
+            let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
+            push_selector_rules(out, &hosts, &declarations, Some(pseudo));
+        }
+        push_selector_rules(out, &plain, &declarations, None);
+    }
+    if !body.contains('{') {
+        return;
+    }
+    // CSS Nesting: scan `body` for nested style rules (`&.foo { ... }`) and nested
+    // conditional at-rules (`@media`, `@supports`, `@layer`, `@container`, `@scope`).
+    let mut p = Parser::new(body);
+    loop {
+        let start = p.position().byte_index();
+        let Some(first) = next_tok(&mut p) else { break };
+        if matches!(first, Token::Semicolon) {
+            continue;
+        }
+        let at = match &first {
+            Token::AtKeyword(name) => Some(name.to_ascii_lowercase()),
+            _ => None,
+        };
+        let prelude_start = if at.is_some() { p.position().byte_index() } else { start };
+        let mut prelude_end = prelude_start;
+        let mut block = matches!(first, Token::CurlyBracketBlock);
+        if !block {
+            if at.is_none() {
+                skip_block(&mut p, &first);
+            }
+            loop {
+                let before = p.position().byte_index();
+                match next_tok(&mut p) {
+                    None => return,
+                    Some(Token::CurlyBracketBlock) => {
+                        prelude_end = before;
+                        block = true;
+                        break;
+                    }
+                    Some(Token::Semicolon) => break,
+                    Some(t) => skip_block(&mut p, &t),
+                }
+            }
+        }
+        if !block {
+            continue;
+        }
+        let sub_prelude = body.get(prelude_start..prelude_end).unwrap_or("").trim();
+        let _: Result<(), ParseError<()>> = p.parse_nested_block(|n| {
+            let inner_start = n.position().byte_index();
+            while n.next_including_whitespace_and_comments().is_ok() {}
+            let inner_end = n.position().byte_index();
+            let inner_body = body.get(inner_start..inner_end).unwrap_or("");
+            if mentions(inner_body) {
+                match at.as_deref() {
+                    Some("media") if crate::media::matches(sub_prelude, viewport) => {
+                        push_style_rule(prelude, inner_body, viewport, out);
+                    }
+                    Some("supports") if crate::stylo::supports_condition(sub_prelude) => {
+                        push_style_rule(prelude, inner_body, viewport, out);
+                    }
+                    Some("layer" | "container" | "scope") => {
+                        push_style_rule(prelude, inner_body, viewport, out);
+                    }
+                    Some(_) => {}
+                    None => {
+                        let parent_sel = if prelude.contains(',') {
+                            format!(":is({prelude})")
+                        } else {
+                            prelude.to_owned()
+                        };
+                        let combined: Vec<String> = split_selectors(sub_prelude)
+                            .into_iter()
+                            .map(|s| {
+                                let s = s.trim();
+                                if s.contains('&') {
+                                    s.replace('&', &parent_sel)
+                                } else {
+                                    format!("{parent_sel} {s}")
+                                }
+                            })
+                            .collect();
+                        push_style_rule(&combined.join(", "), inner_body, viewport, out);
+                    }
+                }
+            }
             Ok(())
         });
     }

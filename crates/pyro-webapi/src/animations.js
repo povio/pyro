@@ -2443,7 +2443,7 @@
         settle(a.ready, object, false);
       } else if (a.startTime !== null) settle(a.ready, object, false); else { a.pending = null; schedulePending(a, 'play'); a.autoAlign = true; }
       track(a);
-      updateFinished(a, true, false);
+      updateFinished(a, false, false);
       return object;
     }
     // As the engine's timeline: started then, or held by
