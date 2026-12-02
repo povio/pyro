@@ -1161,8 +1161,11 @@ pub(crate) fn style_flush(page: &Rc<PageDom>, read: Option<NodeId>) {
             return;
         }
         track_style_changes(state, &dom, style);
-        // The flush itself: syncing styles registers new `<style>` sheets.
-        style.engine_styled(&dom);
+        // The flush itself: syncing styles registers new `<style>` sheets and
+        // detects transitions started by DOM/style changes. Paint-only
+        // animation ticks (e.g. `animate-pulse` opacity) cannot start a
+        // transition, so avoid re-syncing styles on every geometry read.
+        style.engine_styled_for_layout(&dom);
         let now_ms = state.task_now(page);
         transitions_from_changes(state, &dom, style, now_ms, &mut planned);
         if let Some(el) = read {

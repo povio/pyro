@@ -10128,6 +10128,79 @@ fn a_running_animation_is_sampled_once_per_task() {
     assert_ne!(xs[0], xs[2], "a later task samples again: {r}");
 }
 
+/// A direct CDP `eval` (outside an event-loop task, where `task_seq()` is
+/// `None`) also keeps the document timeline's sample frozen for the whole
+/// evaluation so reading geometry/text across many elements never re-syncs
+/// layout every 16 ms mid-eval.
+#[test]
+fn a_running_animation_is_sampled_once_per_direct_eval() {
+    let mut h = Harness::new();
+    load_html(
+        &mut h,
+        "<!doctype html><style>@keyframes move{from{transform:translateX(0)}to{transform:translateX(1000px)}}#box{width:10px;height:10px;animation:move 1s linear infinite}</style><div id=box></div>",
+    );
+    let r = h.page("Pyro.run", json!({"timeout": 2000, "steps": [
+        {"eval": {"expression": "new Promise(resolve => setTimeout(resolve, 25))"}},
+        {"eval": {"expression": "(() => { const b = document.querySelector('#box'); const a = b.getBoundingClientRect().x; const end = performance.now() + 60; while (performance.now() < end) {} return [a, b.getBoundingClientRect().x]; })()", "as": "same_eval"}},
+        {"eval": {"expression": "new Promise(resolve => setTimeout(resolve, 60))"}},
+        {"eval": {"expression": "document.querySelector('#box').getBoundingClientRect().x", "as": "later"}}
+    ]}));
+    assert!(r.get("error").is_none(), "{r}");
+    let same = r["result"]["reads"]["same_eval"].as_array().cloned().unwrap_or_default();
+    assert_eq!(same.len(), 2, "{r}");
+    assert_eq!(same[0], same[1], "direct eval must freeze animation sample: {r}");
+    assert_ne!(same[0], r["result"]["reads"]["later"], "a later eval samples again: {r}");
+}
+
+/// Paint-only infinite CSS animations (e.g. Tailwind `animate-pulse` on 40
+/// loading skeleton rows) must not invalidate layout geometry every 16 ms or
+/// trigger repeated layout syncs on geometry reads.
+#[test]
+fn paint_only_pulse_animation_does_not_retrigger_layout_syncs() {
+    let mut h = Harness::new();
+    let rows: String = (0..40)
+        .map(|i| format!(r#"<tr class="pulse"><td>Row {i}</td><td>Loading...</td></tr>"#))
+        .collect();
+    load_html(
+        &mut h,
+        &format!(
+            r#"<!doctype html><style>
+  @keyframes pulse {{ 0%, 100% {{ opacity: 1 }} 50% {{ opacity: .5 }} }}
+  .pulse {{ animation: pulse 2s cubic-bezier(0.4, 0, 0.6, 1) infinite }}
+</style>
+<table><tbody id="skel">{rows}</tbody></table>
+<div id="obs" style="width:120px;height:24px"></div>
+<script>
+  window.roCount = 0;
+  new ResizeObserver(() => window.roCount++).observe(document.getElementById('obs'));
+</script>"#
+        ),
+    );
+    // Let initial layout, ResizeObserver, and pulse animation start.
+    let init = h.page("Pyro.run", json!({"timeout": 2000, "steps": [
+        {"eval": {"expression": "new Promise(resolve => setTimeout(() => { document.getElementById('obs').getBoundingClientRect(); resolve(true); }, 50))"}}
+    ]}));
+    assert!(init.get("error").is_none(), "{init}");
+    let syncs_of = |h: &Harness| -> u64 {
+        h.browser
+            .host()
+            .thread
+            .browser
+            .pages
+            .iter()
+            .filter_map(|p| p.main_frame.page_dom.as_ref())
+            .map(|dom| dom.layout().sync_count())
+            .sum()
+    };
+    let before = syncs_of(&h);
+    let r = h.page("Pyro.run", json!({"timeout": 2000, "steps": [
+        {"eval": {"expression": "new Promise(resolve => setTimeout(() => { const w1 = document.getElementById('obs').getBoundingClientRect().width; setTimeout(() => { const w2 = document.getElementById('obs').getBoundingClientRect().width; resolve([w1, w2, window.roCount]); }, 60); }, 60))", "as": "out"}}
+    ]}));
+    assert!(r.get("error").is_none(), "{r}");
+    let after = syncs_of(&h);
+    assert_eq!(after, before, "opacity-only pulse animation should not trigger layout syncs (before={before}, after={after})");
+}
+
 #[test]
 fn click_waits_for_pending_resize_observer_popover_position() {
     let mut h = Harness::new();

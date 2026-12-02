@@ -1627,9 +1627,10 @@ impl Sequence {
             };
             let bounds = visible_box(&self.page, target).ok_or("element is not visible")?;
             let now = Instant::now();
-            // Only a moving animation or transition can move the box between
-            // frames with no DOM change; without one, two frames alike suffice.
-            let span = if stability.span.is_zero() || self.page.moving_animation_frame_interval().is_none() {
+            // Only a moving geometry animation or transition can move the box
+            // between frames with no DOM change; paint-only animations (e.g.
+            // `animate-pulse` opacity) cannot, so two frames alike suffice.
+            let span = if stability.span.is_zero() || self.page.geometry_animation_frame_interval().is_none() {
                 Duration::ZERO
             } else {
                 stability.span
@@ -7319,13 +7320,19 @@ impl EngineHost {
                         self.next_step(&mut w);
                         continue;
                     };
+                    let hop_done = done.get();
                     let advanced = if now >= w.step_deadline {
                         let reason = "input action did not become ready before its deadline";
-                        Err(if std::env::var_os("PYRO_POINTER_WAIT_DIAGNOSTICS").is_some() {
-                            format!("{reason}: {}", seq.wait_diagnostics())
-                        } else {
-                            reason.into()
-                        })
+                        let work = self.thread.browser.page_work(pid).map_or_else(
+                            || "page=gone".to_owned(),
+                            |w| {
+                                format!(
+                                    "tasks={}, timers={}, frames={}, observers={}, scrolls={}, requests={}",
+                                    w.tasks, w.timers, w.frames, w.observers, w.scrolls, w.requests
+                                )
+                            },
+                        );
+                        Err(format!("{reason} (hop_done={hop_done}, {work}, {})", seq.wait_diagnostics()))
                     } else {
                         let page_quiet = self.thread.browser.page_work(pid).is_none_or(|w| w.quiet());
                         seq.advance(page_quiet, &mut self.waiters.quiet_handles)

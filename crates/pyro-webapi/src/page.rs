@@ -3556,8 +3556,8 @@ impl PageDom {
             && self.pending_release.borrow().is_empty()
             && self.pending_port_reconcile.borrow().is_empty()
             && self.new_property_pins.borrow().is_empty()
-            && !self.intersections.has_observers()
-            && !self.resizes.has_observers()
+            && self.intersections.is_quiet(self, &dom)
+            && self.resizes.is_quiet(self, &dom)
     }
 
     pub fn set_hooks(&self, hooks: Option<Rc<dyn PageHooks>>) {
