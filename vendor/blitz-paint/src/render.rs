@@ -8232,11 +8232,14 @@ impl ElementCx<'_, '_> {
         let y = y + y_offset.px() as f64;
 
         let viewport = svg_viewport_affine(svg, paint_size.width, paint_size.height);
-        let transform = self.transform
+        let zoom_scale = self.scale * self.style.effective_zoom.value() as f64;
+        let host_transform = self.transform
             * Affine::translate((origin_x, origin_y))
             * stretch
             * Affine::translate((x - origin_x, y - origin_y))
-            * viewport;
+            * Affine::scale(zoom_scale);
+        let viewport_css = Affine::scale(1.0 / zoom_scale) * viewport;
+        let transform = host_transform * viewport_css;
 
         // pyro: the viewport clip, as Chromium has it (`LayoutSVGRoot::ShouldApplyViewportClip`,
         // `ReplacedPainter`): an inline `<svg>` clips its content unless its `overflow` is
@@ -8397,10 +8400,12 @@ impl ElementCx<'_, '_> {
                         }
                         None => anyrender_svg::draw_error_box(scene, node),
                     };
-                    match crate::filters::svg_filter_notes(self.context.dom, self.node, &svg.tree) {
-                        Some(notes) => anyrender_svg::render_svg_tree_with_notes_and(&mut recording, &svg.tree, transform, notes, &mut handler),
-                        None => anyrender_svg::render_svg_tree_with(&mut recording, &svg.tree, transform, &mut handler),
-                    }
+                    anyrender_svg::with_non_scaling_stroke_viewport(host_transform, viewport_css, || {
+                        match crate::filters::svg_filter_notes(self.context.dom, self.node, &svg.tree) {
+                            Some(notes) => anyrender_svg::render_svg_tree_with_notes_and(&mut recording, &svg.tree, transform, notes, &mut handler),
+                            None => anyrender_svg::render_svg_tree_with(&mut recording, &svg.tree, transform, &mut handler),
+                        }
+                    });
                     {
                         use anyrender::recording::RenderCommand;
                         let mut allowed = privacy.allowed.borrow_mut();
@@ -8427,12 +8432,14 @@ impl ElementCx<'_, '_> {
                     Some(fo) => self.draw_foreign_object(scene, fo),
                     None => anyrender_svg::draw_error_box(scene, node),
                 };
-                match crate::filters::svg_filter_notes(self.context.dom, self.node, &svg.tree) {
-                    Some(notes) => {
-                        anyrender_svg::render_svg_tree_with_notes_and(scene, &svg.tree, transform, notes, &mut handler)
+                anyrender_svg::with_non_scaling_stroke_viewport(host_transform, viewport_css, || {
+                    match crate::filters::svg_filter_notes(self.context.dom, self.node, &svg.tree) {
+                        Some(notes) => {
+                            anyrender_svg::render_svg_tree_with_notes_and(scene, &svg.tree, transform, notes, &mut handler)
+                        }
+                        None => anyrender_svg::render_svg_tree_with(scene, &svg.tree, transform, &mut handler),
                     }
-                    None => anyrender_svg::render_svg_tree_with(scene, &svg.tree, transform, &mut handler),
-                }
+                });
                 }
                 if isolate {
                     scene.pop_layer();

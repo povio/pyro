@@ -26,6 +26,12 @@ std::thread_local! {
     /// outside the offscreen rasters drawn for it ([`rasterize`]). Not a field of [`Ctx`], so
     /// that code building a `Ctx` from its `cull` alone stays as it is.
     static IN_BOX_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// pyro: whether the direct paths of the current group use SVG 2 `vector-effect:
+    /// non-scaling-stroke` (marked by a `<g id="__pyro_nss_...">` wrapper from blitz-dom `svg_css`).
+    static NON_SCALING_STROKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// pyro: optional `(host_transform, viewport_css)` decomposition of the outer SVG
+    /// `global_transform` for `vector-effect: non-scaling-stroke`.
+    static NSS_VIEWPORT: std::cell::Cell<Option<(Affine, Affine)>> = const { std::cell::Cell::new(None) };
 }
 
 pub fn with_text_threshold<R>(threshold: Option<u8>, draw: impl FnOnce() -> R) -> R {
@@ -39,6 +45,26 @@ pub fn with_text_threshold<R>(threshold: Option<u8>, draw: impl FnOnce() -> R) -
     draw()
 }
 
+/// pyro: splits the SVG render's `global_transform` into `(host_transform, viewport_css)` for
+/// `vector-effect: non-scaling-stroke`, where `viewport_css` maps `usvg::Tree` user space to
+/// the `<svg>`'s CSS viewport (e.g. `viewBox` / `preserveAspectRatio`) and `host_transform` maps
+/// the CSS viewport to scene device space (outer CSS transforms, `zoom`, DPR).
+pub fn with_non_scaling_stroke_viewport<R>(
+    host_transform: Affine,
+    viewport_css: Affine,
+    draw: impl FnOnce() -> R,
+) -> R {
+    struct Restore(Option<(Affine, Affine)>);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NSS_VIEWPORT.with(|cell| cell.set(self.0));
+        }
+    }
+    let _restore =
+        Restore(NSS_VIEWPORT.with(|cell| cell.replace(Some((host_transform, viewport_css)))));
+    draw()
+}
+
 /// pyro: runs `f` with [`IN_BOX_REFERENCE`] set to `value`, restoring it after (on unwind too).
 fn with_box_reference<R>(value: bool, f: impl FnOnce() -> R) -> R {
     struct Restore(bool);
@@ -48,6 +74,18 @@ fn with_box_reference<R>(value: bool, f: impl FnOnce() -> R) -> R {
         }
     }
     let _restore = Restore(IN_BOX_REFERENCE.with(|flag| flag.replace(value)));
+    f()
+}
+
+/// pyro: runs `f` with [`NON_SCALING_STROKE`] set to `value`, restoring it after (on unwind too).
+fn with_non_scaling_stroke<R>(value: bool, f: impl FnOnce() -> R) -> R {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            NON_SCALING_STROKE.with(|flag| flag.set(self.0));
+        }
+    }
+    let _restore = Restore(NON_SCALING_STROKE.with(|flag| flag.replace(value)));
     f()
 }
 
@@ -90,7 +128,8 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                 if !pyro_raster::capture::charge(path.data().len()) { return; }
                 let local_path = util::to_bez_path(path);
 
-                let transform = global_transform * transform;
+                let local_transform = transform;
+                let transform = global_transform * local_transform;
                 match path.paint_order() {
                     usvg::PaintOrder::FillAndStroke => {
                         fill(
@@ -106,7 +145,8 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                             scene,
                             error_handler,
                             path,
-                            transform,
+                            local_transform,
+                            global_transform,
                             &local_path,
                             node,
                             ctx,
@@ -117,7 +157,8 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                             scene,
                             error_handler,
                             path,
-                            transform,
+                            local_transform,
+                            global_transform,
                             &local_path,
                             node,
                             ctx,
@@ -176,6 +217,9 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                         }
                     }
                     usvg::ImageKind::SVG(svg) => {
+                        let size = svg.size();
+                        let clip = Rect::new(0.0, 0.0, size.width() as f64, size.height() as f64);
+                        scene.push_clip_layer(Fill::NonZero, global_transform * transform, &clip);
                         render_group(
                             scene,
                             svg.root(),
@@ -184,6 +228,7 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                             error_handler,
                             ctx,
                         );
+                        scene.pop_layer();
                     }
                 }
             }
@@ -239,6 +284,12 @@ fn render_group_node<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
 ) {
     if g.id() == BOX_REFERENCE && !IN_BOX_REFERENCE.with(|flag| flag.get()) {
         return with_box_reference(true, || {
+            render_group_node(scene, g, base, transform, global_transform, error_handler, ctx)
+        });
+    }
+    let nss = g.id().starts_with("__pyro_nss_");
+    if nss != NON_SCALING_STROKE.with(|flag| flag.get()) {
+        return with_non_scaling_stroke(nss, || {
             render_group_node(scene, g, base, transform, global_transform, error_handler, ctx)
         });
     }
@@ -1331,29 +1382,68 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn stroke<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
     scene: &mut S,
     error_handler: &mut F,
     path: &Path,
-    transform: Affine,
+    local_transform: Affine,
+    global_transform: Affine,
     local_path: &BezPath,
     node: &Node,
     ctx: &Ctx,
 ) {
     if let Some(stroke) = &path.stroke() {
+        let nss = NON_SCALING_STROKE.with(|flag| flag.get());
+        let transform = global_transform * local_transform;
         let width = stroke.width().get() as f64;
-        let bounds = transform.transform_rect_bbox(local_path.bounding_box().inflate(width, width));
+        let bounds = if nss {
+            global_transform.transform_rect_bbox(
+                local_transform.transform_rect_bbox(local_path.bounding_box()).inflate(width, width),
+            )
+        } else {
+            transform.transform_rect_bbox(local_path.bounding_box().inflate(width, width))
+        };
         if let Some((paint, brush_transform)) =
             brush(stroke.paint(), stroke.opacity(), transform, bounds, ctx)
         {
             let conv_stroke = util::to_stroke(stroke);
-            scene.stroke(
-                &conv_stroke,
-                transform,
-                paint.as_ref(),
-                Some(brush_transform),
-                local_path,
-            );
+            if nss {
+                // pyro: SVG 2 `vector-effect: non-scaling-stroke` computes the
+                // stroke outline in the `<svg>`'s CSS viewport coordinate system
+                // (after `viewport_css * local_transform`, before outer CSS
+                // transforms / `zoom` / DPR in `host_transform`).
+                let (stroke_transform, path_to_viewport) = match NSS_VIEWPORT.with(|cell| cell.get())
+                {
+                    Some((host, vp))
+                        if (host * vp)
+                            .as_coeffs()
+                            .iter()
+                            .zip(global_transform.as_coeffs().iter())
+                            .all(|(a, b)| (a - b).abs() < 1e-4) =>
+                    {
+                        (host, vp * local_transform)
+                    }
+                    _ => (global_transform, local_transform),
+                };
+                let mut viewport_path = local_path.clone();
+                viewport_path.apply_affine(path_to_viewport);
+                scene.stroke(
+                    &conv_stroke,
+                    stroke_transform,
+                    paint.as_ref(),
+                    Some(path_to_viewport * brush_transform),
+                    &viewport_path,
+                );
+            } else {
+                scene.stroke(
+                    &conv_stroke,
+                    transform,
+                    paint.as_ref(),
+                    Some(brush_transform),
+                    local_path,
+                );
+            }
         } else if !matches!(stroke.paint(), usvg::Paint::Pattern(_)) {
             error_handler(scene, node);
         }

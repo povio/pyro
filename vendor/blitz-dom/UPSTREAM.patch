@@ -61942,7 +61942,7 @@ diff --git a/packages/blitz-dom/src/node/svg_css.rs b/packages/blitz-dom/src/nod
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/node/svg_css.rs
-@@ -0,0 +1,3778 @@
+@@ -0,0 +1,3798 @@
 +//! pyro: an inline `<svg>` subtree as a standalone SVG document for usvg, with
 +//! the page's CSS applied.
 +//!
@@ -63401,10 +63401,13 @@ new file mode 100644
 +                }
 +            }
 +            // pyro: `vector-effect: non-scaling-stroke` (SVG 2 § 13.3), which usvg does not read:
-+            // the stroke is as wide in the `<svg>`'s coordinates as `stroke-width` says, so in the
-+            // element's own it is that over the scale of its transforms (when they scale alike in
-+            // every direction).
-+            if !is_root && let Some(width) = self.non_scaling_stroke_width(node, tag, style) {
++            // shapes in a group container are wrapped in `<g id="__pyro_nss_...">` so anyrender_svg
++            // strokes their screen-space path directly (handling non-uniform scales and
++            // `preserveAspectRatio="none"`). Outside a group container, fall back to uniform scaling.
++            if !is_root
++                && !in_group_container(node)
++                && let Some(width) = self.non_scaling_stroke_width(node, tag, style)
++            {
 +                let _ = write!(declarations, "stroke-width:{};", num(width));
 +            }
 +            if let (Some(shadow), false) = (self.shadow_copy, is_root) {
@@ -63528,12 +63531,26 @@ new file mode 100644
 +            && styles.as_ref().is_some_and(|style| {
 +                style.get_effects().mix_blend_mode == style::computed_values::mix_blend_mode::T::PlusLighter
 +            });
++        let non_scaling_stroke = is_svg
++            && !is_root
++            && in_group_container(node)
++            && matches!(tag, "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon")
++            && styles.as_ref().is_some_and(|style| {
++                style
++                    .get_svg()
++                    .vector_effect
++                    .contains(style::values::specified::svg::VectorEffect::NON_SCALING_STROKE)
++            });
 +        if let Some(clip) = &marker_clip {
 +            let _ = write!(self.out, "<g clip-path=\"url(#{clip})\">");
 +        }
 +        if plus_lighter {
 +            let id = self.new_id("compose");
 +            let _ = write!(self.out, "<g id=\"__pyro_compose_pluslighter_{}\">", &id["__pyro_compose_".len()..]);
++        }
++        if non_scaling_stroke {
++            let id = self.new_id("nss");
++            let _ = write!(self.out, "<g id=\"{id}\">");
 +        }
 +        self.out.push('<');
 +        self.out.push_str(tag);
@@ -63759,6 +63776,9 @@ new file mode 100644
 +            self.out.push_str("</");
 +            self.out.push_str(tag);
 +            self.out.push('>');
++        }
++        if non_scaling_stroke {
++            self.out.push_str("</g>");
 +        }
 +        if plus_lighter {
 +            self.out.push_str("</g>");
@@ -79911,7 +79931,7 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
  // Debug print an RcDom
  pub fn walk_tree(indent: usize, node: &Node) {
      // Skip all-whitespace text nodes entirely
-@@ -154,13 +481,508 @@
+@@ -154,13 +481,575 @@
  }
  
  /// Parse an SVG image.
@@ -79928,8 +79948,7 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
 +#[cfg(feature = "svg")]
 +type RasterConstructor = fn(Arc<Vec<u8>>) -> usvg::ImageKind;
 +
- #[cfg(feature = "svg")]
--pub(crate) fn parse_svg_image(source: &[u8]) -> Result<crate::node::SvgImageData, usvg::Error> {
++#[cfg(feature = "svg")]
 +pub(crate) fn bounded_svgz(data: &[u8], page: &pyro_raster::PageRasters) -> Result<(Vec<u8>, pyro_raster::Reservation), usvg::Error> {
 +    use std::io::Read;
 +    let footer = data.last_chunk::<4>().ok_or(usvg::Error::MalformedGZip)?;
@@ -79950,7 +79969,8 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
 +    Ok((bytes, charge))
 +}
 +
-+#[cfg(feature = "svg")]
+ #[cfg(feature = "svg")]
+-pub(crate) fn parse_svg_image(source: &[u8]) -> Result<crate::node::SvgImageData, usvg::Error> {
 +fn parse_svg_dim(val: &str, basis: f32) -> Option<f32> {
 +    let s = val.trim();
 +    if let Some(pct) = s.strip_suffix('%') {
@@ -80124,6 +80144,60 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
 +    Some(out)
 +}
 +
++/// pyro: wraps SVG shapes with `vector-effect: non-scaling-stroke` (attribute or inline `style`)
++/// in `<g id="__pyro_nss_N">...</g>` for nested/standalone SVGs parsed directly by `usvg` (outside
++/// `svg_css.rs`), so `anyrender_svg` strokes their screen-space path directly.
++#[cfg(feature = "svg")]
++fn wrap_non_scaling_stroke_elements(svg: &str) -> Option<String> {
++    if !svg.contains("non-scaling-stroke") {
++        return None;
++    }
++    let doc = usvg::roxmltree::Document::parse_with_options(
++        svg,
++        usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
++    )
++    .ok()?;
++    let mut ranges: Vec<std::ops::Range<usize>> = Vec::new();
++    for node in doc.descendants().filter(|n| {
++        n.is_element()
++            && n.tag_name().namespace() == Some("http://www.w3.org/2000/svg")
++            && matches!(
++                n.tag_name().name(),
++                "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"
++            )
++    }) {
++        let has_nss = node
++            .attribute("vector-effect")
++            .is_some_and(|v| v.split_ascii_whitespace().any(|t| t == "non-scaling-stroke"))
++            || node.attribute("style").is_some_and(|s| s.contains("non-scaling-stroke"));
++        if has_nss
++            && !node
++                .parent()
++                .and_then(|p| p.attribute("id"))
++                .is_some_and(|id| id.starts_with("__pyro_nss_"))
++        {
++            ranges.push(node.range());
++        }
++    }
++    if ranges.is_empty() {
++        return None;
++    }
++    ranges.sort_by_key(|r| r.start);
++    let mut out = String::with_capacity(svg.len() + ranges.len() * 32);
++    let mut pos = 0usize;
++    for (i, r) in ranges.into_iter().enumerate() {
++        if r.start < pos {
++            continue;
++        }
++        use std::fmt::Write;
++        out.push_str(&svg[pos..r.start]);
++        let _ = write!(out, "<g id=\"__pyro_nss_{i}\">{}</g>", &svg[r.start..r.end]);
++        pos = r.end;
++    }
++    out.push_str(&svg[pos..]);
++    Some(out)
++}
++
 +#[cfg(feature = "svg")]
 +fn bind_inline_svg_images(source: &[u8], fallback: usvg::Size) -> Option<(String, String, Vec<(Arc<Vec<u8>>, usvg::Size)>)> {
 +    if !source.windows(18).any(|w| w.eq_ignore_ascii_case(b"data:image/svg+xml")) {
@@ -80170,6 +80244,9 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
 +                }
 +                if let Some(sized_svg) = inject_svg_viewport_size(&current, size.width(), size.height()) {
 +                    current = std::borrow::Cow::Owned(sized_svg);
++                }
++                if let Some(wrapped) = wrap_non_scaling_stroke_elements(&current) {
++                    current = std::borrow::Cow::Owned(wrapped);
 +                }
 +                if let std::borrow::Cow::Owned(s) = current {
 +                    decoded = s.into_bytes();
@@ -80236,7 +80313,9 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
 +    };
 +    let text = inline_svgs.as_ref().map_or(after_rasters, |entry| entry.0.as_bytes());
 +    let checked = crate::svg_refs::break_reference_cycles(text);
-+    let tree = usvg::Tree::from_str(std::str::from_utf8(&checked).ok()?, &nested_options).ok()?;
++    let checked_str = std::str::from_utf8(&checked).ok()?;
++    let wrapped = wrap_non_scaling_stroke_elements(checked_str);
++    let tree = usvg::Tree::from_str(wrapped.as_deref().unwrap_or(checked_str), &nested_options).ok()?;
 +    drop(nested_options);
 +    if let Some((_, _, handles, _)) = inline { owners.lock().ok()?.extend(handles.into_iter().map(|entry| entry.0)); }
 +    Some(usvg::ImageKind::SVG(tree))
@@ -80403,7 +80482,15 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
 +    let media = crate::svg_refs::resolve_scheme_media(defaulted, false);
 +    let defaulted = media.as_deref().unwrap_or(defaulted);
 +    let schemed = crate::svg_refs::resolve_light_dark(defaulted, false);
-+    let mut svg = crate::node::SvgImageData::from_xml_bytes(schemed.as_deref().unwrap_or(defaulted), &options, page)?;
++    let final_bytes = schemed.as_deref().unwrap_or(defaulted);
++    let wrapped_nss = std::str::from_utf8(final_bytes)
++        .ok()
++        .and_then(wrap_non_scaling_stroke_elements);
++    let mut svg = crate::node::SvgImageData::from_xml_bytes(
++        wrapped_nss.as_deref().map_or(final_bytes, str::as_bytes),
++        &options,
++        page,
++    )?;
 +    drop(options);
 +    let tree = Arc::get_mut(&mut svg.tree).unwrap();
 +    tree.external_images = external_images.into_inner().unwrap();
@@ -80423,7 +80510,7 @@ diff --git a/packages/blitz-dom/src/util.rs b/packages/blitz-dom/src/util.rs
  }
  
  pub trait ToColorColor {
-@@ -254,3 +1076,108 @@
+@@ -254,3 +1143,108 @@
          }
      };
  }

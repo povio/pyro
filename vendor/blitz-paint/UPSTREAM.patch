@@ -13650,7 +13650,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          };
          let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1266,26 +8213,255 @@
+@@ -1266,26 +8213,262 @@
          let y_offset = object_position.vertical.resolve(
              CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
          ) * self.scale as f32;
@@ -13683,11 +13683,14 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -            y_offset.px(),
 -            |scene| {
 -                anyrender_svg::render_svg_tree(scene, &svg.tree, transform);
-+        let transform = self.transform
++        let zoom_scale = self.scale * self.style.effective_zoom.value() as f64;
++        let host_transform = self.transform
 +            * Affine::translate((origin_x, origin_y))
 +            * stretch
 +            * Affine::translate((x - origin_x, y - origin_y))
-+            * viewport;
++            * Affine::scale(zoom_scale);
++        let viewport_css = Affine::scale(1.0 / zoom_scale) * viewport;
++        let transform = host_transform * viewport_css;
 +
 +        // pyro: the viewport clip, as Chromium has it (`LayoutSVGRoot::ShouldApplyViewportClip`,
 +        // `ReplacedPainter`): an inline `<svg>` clips its content unless its `overflow` is
@@ -13848,10 +13851,12 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                        }
 +                        None => anyrender_svg::draw_error_box(scene, node),
 +                    };
-+                    match crate::filters::svg_filter_notes(self.context.dom, self.node, &svg.tree) {
-+                        Some(notes) => anyrender_svg::render_svg_tree_with_notes_and(&mut recording, &svg.tree, transform, notes, &mut handler),
-+                        None => anyrender_svg::render_svg_tree_with(&mut recording, &svg.tree, transform, &mut handler),
-+                    }
++                    anyrender_svg::with_non_scaling_stroke_viewport(host_transform, viewport_css, || {
++                        match crate::filters::svg_filter_notes(self.context.dom, self.node, &svg.tree) {
++                            Some(notes) => anyrender_svg::render_svg_tree_with_notes_and(&mut recording, &svg.tree, transform, notes, &mut handler),
++                            None => anyrender_svg::render_svg_tree_with(&mut recording, &svg.tree, transform, &mut handler),
++                        }
++                    });
 +                    {
 +                        use anyrender::recording::RenderCommand;
 +                        let mut allowed = privacy.allowed.borrow_mut();
@@ -13878,12 +13883,14 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                    Some(fo) => self.draw_foreign_object(scene, fo),
 +                    None => anyrender_svg::draw_error_box(scene, node),
 +                };
-+                match crate::filters::svg_filter_notes(self.context.dom, self.node, &svg.tree) {
-+                    Some(notes) => {
-+                        anyrender_svg::render_svg_tree_with_notes_and(scene, &svg.tree, transform, notes, &mut handler)
++                anyrender_svg::with_non_scaling_stroke_viewport(host_transform, viewport_css, || {
++                    match crate::filters::svg_filter_notes(self.context.dom, self.node, &svg.tree) {
++                        Some(notes) => {
++                            anyrender_svg::render_svg_tree_with_notes_and(scene, &svg.tree, transform, notes, &mut handler)
++                        }
++                        None => anyrender_svg::render_svg_tree_with(scene, &svg.tree, transform, &mut handler),
 +                    }
-+                    None => anyrender_svg::render_svg_tree_with(scene, &svg.tree, transform, &mut handler),
-+                }
++                });
 +                }
 +                if isolate {
 +                    scene.pop_layer();
@@ -13916,7 +13923,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      fn with_replaced_content_clip<S: PaintScene>(
          &self,
          scene: &mut S,
-@@ -1293,15 +8469,38 @@
+@@ -1293,15 +8476,38 @@
          paint_size: taffy::Size<f32>,
          x_offset: f32,
          y_offset: f32,
@@ -13956,7 +13963,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              BlendMode::default(),
              1.0,
              self.transform,
-@@ -1310,9 +8509,320 @@
+@@ -1310,9 +8516,320 @@
              None,
              paint,
          );
@@ -14277,7 +14284,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if let Some(image) = self.element.raster_image_data() {
              let width = self.frame.content_box.width() as u32;
              let height = self.frame.content_box.height() as u32;
-@@ -1329,9 +8839,22 @@
+@@ -1329,9 +8846,22 @@
                  width: width as f32,
                  height: height as f32,
              };
@@ -14303,7 +14310,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              };
              let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1347,10 +8870,28 @@
+@@ -1347,10 +8877,28 @@
  
              let x_scale = paint_size.width as f64 / object_size.width as f64;
              let y_scale = paint_size.height as f64 / object_size.height as f64;
@@ -14332,7 +14339,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
              self.with_replaced_content_clip(
                  scene,
-@@ -1358,13 +8899,68 @@
+@@ -1358,13 +8906,68 @@
                  paint_size,
                  x_offset.px(),
                  y_offset.px(),
@@ -14402,7 +14409,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      #[cfg(feature = "custom-widget")]
      fn draw_custom_widget(&self, scene: &mut impl PaintScene) {
          if let Some(widget_scene) = self.custom_widget_scene {
-@@ -1379,26 +8975,52 @@
+@@ -1379,26 +8982,52 @@
  
      fn draw_sub_document(&self, scene: &mut impl PaintScene) {
          if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
@@ -14466,7 +14473,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          }
      }
  
-@@ -1427,6 +9049,32 @@
+@@ -1427,6 +9056,32 @@
      }
  }
  
@@ -14499,7 +14506,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
      Insets {
          x0: input.left,
-@@ -1438,6 +9086,29 @@
+@@ -1438,6 +9093,29 @@
  
  /// Convert Stylo and Taffy types into Kurbo types
  fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
@@ -14529,7 +14536,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      // Resolve and rescale
      // We have to scale since document pixels are not same same as rendered pixels
      let width: f64 = layout.size.width as f64;
-@@ -1457,12 +9128,445 @@
+@@ -1457,12 +9135,445 @@
          }
      };
      let s_border = style.get_border();
