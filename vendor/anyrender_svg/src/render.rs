@@ -176,11 +176,10 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                 }
             }
             usvg::Node::Image(img) => {
-                if !img.is_visible() {
-                    continue;
-                }
                 // pyro: a `<foreignObject>`'s stand-in (blitz-dom `svg_css`): its painter draws
-                // its content in the image's place, through the error handler.
+                // its content in the image's place, through the error handler. Even when the
+                // `<foreignObject>` itself has `visibility: hidden`, descendants with
+                // `visibility: visible` must still paint (SVG 2 / CSS Display).
                 if let Some(id) = crate::foreign_object_id(img.kind()) {
                     let size = img.size();
                     crate::FOREIGN_OBJECT.with(|f| {
@@ -192,6 +191,9 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                     });
                     error_handler(scene, node);
                     crate::FOREIGN_OBJECT.with(|f| f.set(None));
+                    continue;
+                }
+                if !img.is_visible() {
                     continue;
                 }
                 match img.kind() {

@@ -1317,16 +1317,25 @@ impl<'a> Writer<'a> {
         let tag = data.name.local.as_ref();
         // pyro: SVG 2 § 5.6: a `<use>` referencing a `<symbol>` with `display: none` renders
         // nothing (usvg ignores `display="none"` on `<symbol>` when expanding `<use>`).
+        // Also inherit the `<symbol>`'s `width`/`height` attributes when `<use>` omits them,
+        // since usvg otherwise sizes `<use>` to 100% of the viewport instead of the symbol's box.
+        let mut use_symbol_size: (Option<String>, Option<String>) = (None, None);
         if is_svg && !is_root && tag == "use" {
             let href = data.attr(local_name!("href")).or_else(|| {
                 data.attrs().iter().find(|a| &*a.name.local == "href").map(|a| a.value.as_str())
             });
             if let Some(fragment) = href.and_then(|h| h.trim().strip_prefix('#')) {
                 if let Some(target) = self.element_node(fragment) {
-                    if target.element_data().is_some_and(|e| e.name.ns == ns!(svg) && &*e.name.local == "symbol")
-                        && target.primary_styles().is_some_and(|s| s.clone_display().is_none())
-                    {
-                        return;
+                    if let Some(sym) = target.element_data().filter(|e| e.name.ns == ns!(svg) && &*e.name.local == "symbol") {
+                        if target.primary_styles().is_some_and(|s| s.clone_display().is_none()) {
+                            return;
+                        }
+                        if data.attr(local_name!("width")).is_none() {
+                            use_symbol_size.0 = sym.attr(local_name!("width")).map(str::to_owned);
+                        }
+                        if data.attr(local_name!("height")).is_none() {
+                            use_symbol_size.1 = sym.attr(local_name!("height")).map(str::to_owned);
+                        }
                     }
                 }
             }
@@ -1388,6 +1397,12 @@ impl<'a> Writer<'a> {
         }
 
         let mut rewrites: Vec<Rewrite> = Vec::new();
+        if let Some(w) = use_symbol_size.0 {
+            rewrites.push(Rewrite { name: "width", value: Some(w), in_style: false });
+        }
+        if let Some(h) = use_symbol_size.1 {
+            rewrites.push(Rewrite { name: "height", value: Some(h), in_style: false });
+        }
         let mut declarations = String::new();
         let mut temp_id = None;
         // pyro: a clip path that must clip the element's markers too: a group around it.
@@ -1510,14 +1525,65 @@ impl<'a> Writer<'a> {
                     let _ = write!(declarations, "{name}:{value};");
                 }
             }
-            // pyro: usvg does not recognize CSS `overflow: clip`; map it to `overflow: hidden`
-            // on nested `<svg>` elements so viewport clipping applies.
+            // pyro: usvg does not recognize CSS `overflow: clip` on nested `<svg>` elements;
+            // clip to the nested `<svg>`'s viewport box via a synthetic `<clipPath>`.
             if !is_root && tag == "svg" {
                 use style::values::computed::Overflow;
                 let bx = style.get_box();
                 if matches!(bx.overflow_x, Overflow::Clip) || matches!(bx.overflow_y, Overflow::Clip) {
-                    declarations.push_str("overflow:hidden;");
+                    let (vw, vh) = self.view_box_size();
+                    let clip_id = format!("__pyro_ov_{}", node.id);
+                    let _ = write!(
+                        self.defs,
+                        "<clipPath id=\"{clip_id}\"><rect x=\"0\" y=\"0\" width=\"{}\" height=\"{}\"/></clipPath>",
+                        num(vw),
+                        num(vh),
+                    );
+                    marker_clip = Some(clip_id);
                     rewrites.push(Rewrite { name: "overflow", value: None, in_style: true });
+                }
+            }
+            // pyro: usvg ignores `opacity` on `<tspan>`, `<textPath>`, and `<a>` inside `<text>`.
+            // Fold their effective `opacity` into `fill-opacity` and `stroke-opacity`.
+            if !is_root && matches!(tag, "tspan" | "textPath" | "a") {
+                let op = style.get_effects().opacity;
+                if op < 1.0 {
+                    let mut in_text = false;
+                    let mut cur = node.parent;
+                    let mut extra_op = 1.0f32;
+                    while let Some(pid) = cur {
+                        let p = &node.tree()[pid];
+                        let Some(pe) = p.element_data() else { break };
+                        if pe.name.ns != ns!(svg) {
+                            break;
+                        }
+                        if &*pe.name.local == "text" {
+                            in_text = true;
+                            break;
+                        }
+                        if matches!(&*pe.name.local, "tspan" | "textPath" | "a")
+                            && let Some(ps) = p.primary_styles()
+                        {
+                            extra_op *= ps.get_effects().opacity;
+                        }
+                        cur = p.parent;
+                    }
+                    if in_text {
+                        use style::values::generics::svg::GenericSVGOpacity;
+                        let eff_op = (op * extra_op).clamp(0.0, 1.0);
+                        let svg_s = style.get_inherited_svg();
+                        let base_fo = match svg_s.fill_opacity {
+                            GenericSVGOpacity::Opacity(o) => o,
+                            _ => 1.0,
+                        };
+                        let base_so = match svg_s.stroke_opacity {
+                            GenericSVGOpacity::Opacity(o) => o,
+                            _ => 1.0,
+                        };
+                        let fo = base_fo.clamp(0.0, 1.0) * eff_op;
+                        let so = base_so.clamp(0.0, 1.0) * eff_op;
+                        let _ = write!(declarations, "fill-opacity:{};stroke-opacity:{};", num(f64::from(fo)), num(f64::from(so)));
+                    }
                 }
             }
             // pyro: SVG 2 paint server fallback with `currentColor` inherited from an ancestor
@@ -2441,7 +2507,23 @@ impl<'a> Writer<'a> {
             if !author.contains(&id) && !function {
                 continue;
             }
-            let value = computed_value(style, id);
+            let mut value = computed_value(style, id);
+            // pyro: SVG presentation attributes with `var(--prop)` whose custom property holds a
+            // unitless number (valid in SVG user units / quirks mode, rejected by CSS property
+            // substitution): fall back to the custom property's unitless number when computed is 0px.
+            if function && (value == "0px" || value == "auto")
+                && let Some(raw) = data.attr(markup5ever::LocalName::from(name))
+                && let Some(inner) = raw.trim().strip_prefix("var(").and_then(|s| s.strip_suffix(')'))
+                && let Some(prop_name) = inner.split(',').next().map(str::trim).and_then(|s| s.strip_prefix("--"))
+            {
+                let atom = style::custom_properties::Name::from(prop_name);
+                let cv = style.computed_value_to_string(PropertyDeclarationId::Custom(&atom));
+                if let Ok(n) = cv.trim().parse::<f64>()
+                    && n.is_finite()
+                {
+                    value = num(n);
+                }
+            }
             // A `calc()` that mixes a percentage with a length is the viewport's share and the
             // length, which usvg cannot add (SVG 2: percentages are of the nearest viewport).
             let value = match self.resolve_calc(id, &value) {

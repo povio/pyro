@@ -38,7 +38,10 @@ impl SvgIntrinsicDimensions {
         let root = doc.root_element();
 
         let parse_length = |name: &str| -> Option<svgtypes::Length> {
-            root.attribute(name)?.parse::<svgtypes::Length>().ok()
+            root.attribute(name)?
+                .parse::<svgtypes::Length>()
+                .ok()
+                .filter(|l| l.number >= 0.0 && l.number.is_finite())
         };
         // Parsed manually rather than via `svgtypes::ViewBox`, which rejects
         // zero sizes: a zero `viewBox` width/height is distinguished from an
@@ -227,11 +230,32 @@ impl SvgImageData {
             // `grid-item-aspect-ratio-stretch-3`, `grid-item-no-aspect-ratio-stretch-4..6`).
             Err(usvg::Error::InvalidSize) => {
                 let zero = |length: Option<svgtypes::Length>| length.is_some_and(|length| length.number == 0.0);
-                if !zero(intrinsic_dimensions.width) && !zero(intrinsic_dimensions.height) {
+                let root_el = doc.root_element();
+                let neg_or_zero = |name: &str| {
+                    root_el
+                        .attribute(name)
+                        .and_then(|s| s.parse::<svgtypes::Length>().ok())
+                        .is_some_and(|l| l.number <= 0.0)
+                };
+                if !zero(intrinsic_dimensions.width)
+                    && !zero(intrinsic_dimensions.height)
+                    && !neg_or_zero("width")
+                    && !neg_or_zero("height")
+                {
                     return Err(usvg::Error::InvalidSize);
                 }
+                let mut drop_attrs: Vec<&str> = Vec::new();
+                if zero(intrinsic_dimensions.width) || neg_or_zero("width") {
+                    drop_attrs.push("width");
+                }
+                if zero(intrinsic_dimensions.height) || neg_or_zero("height") {
+                    drop_attrs.push("height");
+                }
+                if drop_attrs.is_empty() {
+                    drop_attrs.extend(["width", "height"]);
+                }
                 let without =
-                    root_attrs_replaced(text, &[], &["width", "height"]).ok_or(usvg::Error::InvalidSize)?;
+                    root_attrs_replaced(text, &[], &drop_attrs).ok_or(usvg::Error::InvalidSize)?;
                 let xml_options = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
                 let doc = roxmltree::Document::parse_with_options(&without, xml_options)
                     .map_err(usvg::Error::ParsingFailed)?;
