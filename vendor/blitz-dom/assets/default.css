@@ -1315,6 +1315,7 @@ canvas {
    matches. */
 canvas[content="drawable" i] {
     contain: paint;
+    user-select: auto;
 }
 
 canvas[content="drawable" i] > * {

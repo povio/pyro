@@ -849,7 +849,10 @@ impl LayoutPassState<'_> {
                 if display.outside() == DisplayOutside::Inline
                     && display.inside() == DisplayInside::Flow
                 {
-                    let claims = stylo_taffy::convert::inline_containing_block_claims(&style);
+                    let mut claims = stylo_taffy::convert::inline_containing_block_claims(&style);
+                    if ancestor.element_data().is_some_and(|e| e.attrs().iter().any(|a| &*a.name.local == "drawable")) {
+                        claims.fixed = true;
+                    }
                     // pyro: not a split inline's: its parent lays its boxes out
                     // (`split_inline_containing_block`).
                     if claims.absolute && !(ancestor.is_split_inline() && self.split_inline_claims(id).absolute) {
@@ -880,7 +883,10 @@ impl LayoutPassState<'_> {
             if let Some(style) = ancestor.primary_styles() {
                 let display = style.clone_display();
                 if display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow {
-                    let claims = stylo_taffy::convert::inline_containing_block_claims(&style);
+                    let mut claims = stylo_taffy::convert::inline_containing_block_claims(&style);
+                    if ancestor.element_data().is_some_and(|e| e.attrs().iter().any(|a| &*a.name.local == "drawable")) {
+                        claims.fixed = true;
+                    }
                     if claims.for_position(position) {
                         return Some(id);
                     }

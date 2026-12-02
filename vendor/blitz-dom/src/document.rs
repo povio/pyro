@@ -783,6 +783,10 @@ pub struct BaseDocument {
     pub(crate) focused_scroll_group: Option<(NodeId, bool)>,
     pub(crate) named_anchor_nodes: HashMap<(Option<NodeId>, style::values::DashedIdent), HashSet<NodeId>>,
     pub(crate) popover_anchors: HashMap<NodeId, NodeId>,
+    /// pyro: HTML-in-Canvas `drawElementImage` transforms: `element -> (canvas, [a, b, c, d, e, f])`
+    /// in CSS px relative to `canvas`'s content box, so out-of-canvas CSS anchor-positioned
+    /// elements anchor to where the drawable element was drawn.
+    pub(crate) canvas_drawn_transforms: HashMap<NodeId, (NodeId, [f64; 6])>,
     anchor_node_names: HashMap<NodeId, (Option<NodeId>, style::values::specified::position::AnchorNameIdent)>,
     anchor_rule_users: HashMap<Atom, HashSet<usize>>,
     anchor_list_users: HashMap<usize, HashSet<NodeId>>,
@@ -1196,6 +1200,7 @@ impl BaseDocument {
             focused_scroll_group: None,
             named_anchor_nodes: HashMap::new(),
             popover_anchors: HashMap::new(),
+            canvas_drawn_transforms: HashMap::new(),
             anchor_node_names: HashMap::new(),
             anchor_rule_users: HashMap::new(),
             anchor_list_users: HashMap::new(),
@@ -1841,6 +1846,15 @@ impl BaseDocument {
                 node.insert_damage(crate::layout::damage::ONLY_RELAYOUT);
                 if let Some(block) = block.and_then(|id| self.nodes.get_mut(id)) { block.insert_damage(crate::layout::damage::ONLY_RELAYOUT); }
             }
+        }
+    }
+
+    pub fn set_canvas_drawn_transforms(&mut self, transforms: HashMap<NodeId, (NodeId, [f64; 6])>) {
+        if self.canvas_drawn_transforms == transforms { return; }
+        self.canvas_drawn_transforms = transforms;
+        let root_id = self.root_element().id;
+        if let Some(node) = self.nodes.get_mut(root_id) {
+            node.insert_damage(crate::layout::damage::ONLY_RELAYOUT);
         }
     }
     pub fn anchor_try_visits(&self) -> u64 { self.anchor_try_visits.get() }
@@ -3286,7 +3300,7 @@ impl BaseDocument {
             }
             Resource::Image(_kind, width, height, image_data, orientation, animation, density) => {
                 // Create the ImageData and cache it
-                let raster = RasterImageData { width, height, data: image_data, orientation, tainting: false, animation, density };
+                let raster = RasterImageData { width, height, data: image_data, orientation, tainting: false, animation, density, premultiplied: false };
                 let image = ImageData::Raster(raster);
 
                 let Some(url) = res.resolved_url.as_ref() else {

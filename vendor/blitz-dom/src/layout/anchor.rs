@@ -541,6 +541,16 @@ impl BaseDocument {
             }
         }
         let mut matrix = Transform3D::identity();
+        if let Some(&(canvas_id, [a, b, c, d, e, f])) = self.canvas_drawn_transforms.get(&id) {
+            if let Some(canvas) = self.nodes.get(canvas_id) {
+                let cl = canvas.unrounded_layout();
+                let cx = (cl.border.left + cl.padding.left) as f64;
+                let cy = (cl.border.top + cl.padding.top) as f64;
+                matrix = Transform3D::new(a, b, 0., 0., c, d, 0., 0., 0., 0., 1., 0., e + cx, f + cy, 0., 1.);
+                cursor = canvas_id;
+                point = taffy::Point::ZERO;
+            }
+        }
         let mut strip = point;
         let mut own_anchor_transform: Option<taffy::Point<f32>> = None;
         for _ in 0..self.nodes.len() {

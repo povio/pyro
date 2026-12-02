@@ -2516,6 +2516,7 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     engine.register::<crate::user_activation::UserActivation>();
     crate::performance::register_for_worker(engine);
     crate::canvas::register_worker(engine);
+    crate::html_in_canvas::register(engine);
     engine.register::<WorkerGlobalScope>();
     if service {
         return engine.register::<ServiceWorkerGlobalScope>();

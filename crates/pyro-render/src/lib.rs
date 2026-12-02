@@ -252,6 +252,7 @@ pub struct Snapshot {
     /// `None` leaves the document's.
     pub scroll_targets: Option<Vec<(u64, u64)>>,
     pub popover_anchors: Vec<(u64, u64)>,
+    pub canvas_drawn_transforms: Vec<(u64, u64, [f64; 6])>,
     /// Straight RGBA painted under the document where it has no background
     /// (CDP `Emulation.setDefaultBackgroundColorOverride`); `None`: white.
     pub background: Option<[u8; 4]>,
@@ -355,6 +356,8 @@ pub struct CanvasImage {
     /// HTML-in-Canvas privacy paint draws it and taints the canvas
     /// (`blitz_dom::node::RasterImageData::tainting`).
     pub tainting: bool,
+    /// Whether `rgba` is already premultiplied (sRGB `<canvas>` bitmaps).
+    pub premultiplied: bool,
 }
 
 /// A snapshot of a page whose Blitz document the renderer keeps between
@@ -995,6 +998,7 @@ struct CachedFramebuffer {
     sticky_offsets: Option<Vec<(u64, (f64, f64))>>,
     scroll_targets: Option<Vec<(u64, u64)>>,
     popover_anchors: Vec<(u64, u64)>,
+    canvas_drawn_transforms: Vec<(u64, u64, [f64; 6])>,
     content_visibility: Option<Vec<(u64, bool, [Option<f32>; 2])>>,
     scene_hash: u64,
     pixels: Vec<u8>,
@@ -1951,6 +1955,7 @@ impl Renderer {
                         m.set_canvases(&snap.canvases);
                         m.set_paint_worklets(&snap.paint_worklets);
                         m.set_popover_anchors(&snap.popover_anchors);
+                        m.set_canvas_drawn_transforms(&snap.canvas_drawn_transforms);
                         // The selection's text nodes, both in the document.
                         let selection_paint = selection;
                         let selection = snap.selection.filter(|_| selection).and_then(|s| {
@@ -4104,6 +4109,45 @@ impl Renderer {
         }
     }
 
+    /// pyro: HTML-in-Canvas `drawElementImage`: syncs the document's selection and custom
+    /// highlights into `page`'s live mirror so `paint_element_subtree` paints `::selection`
+    /// and `::highlight()` overlays.
+    pub fn set_page_selection_and_highlights(
+        &mut self,
+        page: u64,
+        selection: Option<((u64, u32), (u64, u32))>,
+        highlights: &[(Option<String>, Vec<((u64, u32), (u64, u32))>)],
+    ) {
+        let Some(m) = self.mirrors.get_mut(&page) else { return };
+        let dom_sel = selection.and_then(|((sk, so), (ek, eo))| {
+            Some(blitz_dom::DomSelection {
+                start: (m.node(sk)?, so as usize),
+                end: (m.node(ek)?, eo as usize),
+            })
+        });
+        m.doc.set_dom_selection(dom_sel);
+        let dom_hl = highlights
+            .iter()
+            .map(|(name, ranges)| {
+                let hname = match name {
+                    Some(n) => blitz_dom::HighlightName::Custom(n.clone()),
+                    None => blitz_dom::HighlightName::TargetText,
+                };
+                let mapped = ranges
+                    .iter()
+                    .filter_map(|&((sk, so), (ek, eo))| {
+                        Some(blitz_dom::DomSelection {
+                            start: (m.node(sk)?, so as usize),
+                            end: (m.node(ek)?, eo as usize),
+                        })
+                    })
+                    .collect();
+                (hname, mapped)
+            })
+            .collect();
+        m.doc.set_dom_highlights(dom_hl);
+    }
+
     /// pyro: HTML-in-Canvas `drawElementImage`: the element with render key `key` in page `page`'s
     /// live document, painted alone (blitz-paint `paint_element_subtree`: its subtree only, its
     /// layout position cancelled with its border box's top left at the origin and its own CSS
@@ -4168,7 +4212,10 @@ impl Renderer {
         } else {
             scene
         };
-        let painted = Painted { scene, opaque: false, hash: 0, width, height, timings: Timings::default() };
+        // Keep premultiplied RGBA (opaque: true skips unpremultiply) so `drawElementImage`
+        // can hand the pixels straight to `pixmap_from_premultiplied` without a lossy
+        // premul -> straight -> premul 1/255 roundtrip on semi-transparent ink overflow.
+        let painted = Painted { scene, opaque: true, hash: 0, width, height, timings: Timings::default() };
         Some((
             self.raster(painted, Backend::Cpu).0,
             taints,
@@ -4304,6 +4351,7 @@ impl Renderer {
                 || fb.sticky_offsets != snap.sticky_offsets
                 || fb.scroll_targets != snap.scroll_targets
                 || fb.popover_anchors != snap.popover_anchors
+                || fb.canvas_drawn_transforms != snap.canvas_drawn_transforms
                 || fb.content_visibility != snap.content_visibility
             {
                 return None;
@@ -4626,6 +4674,7 @@ impl Renderer {
             sticky_offsets: snap.sticky_offsets.clone(),
             scroll_targets: snap.scroll_targets.clone(),
             popover_anchors: snap.popover_anchors.clone(),
+            canvas_drawn_transforms: snap.canvas_drawn_transforms.clone(),
             content_visibility: snap.content_visibility.clone(),
             scene_hash,
             pixels,

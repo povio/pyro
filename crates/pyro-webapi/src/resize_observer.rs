@@ -657,7 +657,8 @@ pub(crate) fn after_task(page: &PageDom) {
                 // (A rendering update that delivered these records already ran `notify`: nothing is queued
                 // then, and a second round is not owed to this task.)
                 if let Some(page) = weak.upgrade().filter(|p| p.resizes.queued.get()) {
-                    notify(&page)
+                    notify(&page);
+                    crate::html_in_canvas::run_paint_step(&page);
                 }
             });
             // Animation frame callbacks run before the observers' step of the update (HTML "update

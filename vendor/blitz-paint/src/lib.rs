@@ -232,7 +232,7 @@ pub fn paint_element_subtree(doc: &mut BaseDocument, id: NodeId, scale: f64) -> 
     let mut scene = Scene::new();
     if let Some((root_id, _, _, _, _)) = inline_info {
         painter.draw_text_context.borrow_mut().drawable_filter = Some((id, true));
-        painter.render_inline_drawable(&mut scene, root_id, parent);
+        painter.render_inline_drawable(&mut scene, root_id, id, parent);
         painter.draw_text_context.borrow_mut().drawable_filter = None;
     } else {
         painter.draw_text_context.borrow_mut().drawable_filter = Some((id, false));

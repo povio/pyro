@@ -602,6 +602,19 @@ impl Surface {
         Some(data)
     }
 
+    /// Premultiplied-alpha RGBA rows of the whole bitmap, `None` while nothing
+    /// was drawn. Avoids a lossy premul -> straight -> premul roundtrip when
+    /// compositing an sRGB `<canvas>` onto the page.
+    pub fn premultiplied_rgba(&mut self) -> Option<Arc<Vec<u8>>> {
+        self.flush();
+        self.materialize_opaque();
+        if let Some((base, _)) = self.layers.first() {
+            return Some(Arc::new(base.as_ref()?.data_as_u8_slice().to_vec()));
+        }
+        let pixmap = self.pixmap.as_ref()?;
+        Some(Arc::new(pixmap.data_as_u8_slice().to_vec()))
+    }
+
     /// Fills `path` (device coordinates).
     pub fn fill(&mut self, path: &BezPath, evenodd: bool, paint: &Paint, state: &DrawState<'_>) {
         let path = fine_flatten(guard_path(path, self.width, self.height), self.width, self.height);
@@ -660,10 +673,32 @@ impl Surface {
             }
         }
         let union = if stroke.dash_pattern.is_empty() { overlapping_polyline_stroke(&user, &stroke) } else { None };
+        let curved_fill = if union.is_none()
+            && stroke.dash_pattern.is_empty()
+            && stroke.width > 0.0
+            && user.elements().iter().any(|el| matches!(el, PathEl::QuadTo(..) | PathEl::CurveTo(..)))
+        {
+            let bounds = user.bounding_box();
+            let max_dim = 16.0 * f64::from(self.width.max(self.height)).max(256.0) / scale.max(1e-3);
+            if bounds.width() <= max_dim && bounds.height() <= max_dim {
+                let tol = (0.01 / scale.max(1e-3)).min(0.01);
+                let expanded = kurbo::stroke(user.elements().iter().copied(), &stroke, &kurbo::StrokeOpts::default(), tol);
+                let mut flat = BezPath::new();
+                kurbo::flatten(expanded.elements().iter().copied(), tol, |el| flat.push(el));
+                Some(flat)
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         self.draw(paint, state, t, &mut |ctx, _| {
             if let Some(union) = &union {
                 ctx.set_fill_rule(Fill::NonZero);
                 ctx.fill_path(union);
+            } else if let Some(expanded) = &curved_fill {
+                ctx.set_fill_rule(Fill::NonZero);
+                ctx.fill_path(expanded);
             } else {
                 ctx.set_stroke(stroke.clone());
                 ctx.stroke_path(&user);
