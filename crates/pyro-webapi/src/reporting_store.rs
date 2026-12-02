@@ -369,6 +369,18 @@ pub fn send_network_error(services: &crate::ContextServices, net: &pyro_net::Net
     body.insert("elapsed_time".to_owned(), b.elapsed_time.into());
     body.insert("phase".to_owned(), b.phase.into());
     body.insert("type".to_owned(), b.kind.clone().into());
+    if let Some(sxg) = &b.sxg {
+        let mut sxg_obj = Map::new();
+        sxg_obj.insert("outer_url".to_owned(), sxg.outer_url.clone().into());
+        if let Some(inner_url) = &sxg.inner_url {
+            sxg_obj.insert("inner_url".to_owned(), inner_url.clone().into());
+        }
+        sxg_obj.insert(
+            "cert_url".to_owned(),
+            Json::Array(sxg.cert_url.iter().cloned().map(Json::String).collect()),
+        );
+        body.insert("sxg".to_owned(), Json::Object(sxg_obj));
+    }
     let mut entry = Map::new();
     entry.insert("age".to_owned(), 0.into());
     entry.insert("type".to_owned(), "network-error".into());
