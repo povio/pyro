@@ -602,14 +602,22 @@ impl TimingRules {
         self.rules.iter().any(|rule| rule.pseudo.is_some())
     }
 
+    fn is_ua_keyframes(name: &str) -> bool {
+        // CSS View Transitions 1 § UA Stylesheet: UA keyframes are accessible to author sheets.
+        matches!(name, "-ua-view-transition-fade-in" | "-ua-view-transition-fade-out")
+    }
+
     pub fn has_keyframes(&self, name: &str) -> bool {
-        self.keyframes.contains(name)
+        Self::is_ua_keyframes(name) || self.keyframes.contains(name)
     }
 
     /// Whether `@keyframes` `name` is visible to `el`: defined in the tree `el` is in or in a tree
     /// that tree is inside (a shadow tree's own names do not reach the document, the document's
     /// reach its shadow trees).
     fn keyframes_visible(&self, dom: &Dom, el: NodeId, name: &str, name_tree: Option<NodeId>) -> bool {
+        if Self::is_ua_keyframes(name) {
+            return true;
+        }
         if !self.keyframes.contains(name) {
             return false;
         }
@@ -669,7 +677,16 @@ impl TimingRules {
     /// are checked again, instead of querying every rule over the document
     /// on each style flush.
     pub fn animation_candidates(&self, dom: &Dom, doc: NodeId) -> Vec<NodeId> {
-        if self.keyframes.is_empty() {
+        let has_ua_rule = self.rules.iter().any(|rule| {
+            rule.declarations.iter().any(|(l, v, _)| {
+                *l == Longhand::AnimationName
+                    && match v {
+                        Value::List(items) => items.iter().any(|s| Self::is_ua_keyframes(s.trim_matches('"'))),
+                        _ => false,
+                    }
+            })
+        });
+        if self.keyframes.is_empty() && !has_ua_rule {
             return Vec::new();
         }
         let now = (dom.uid(), dom.version(), doc);

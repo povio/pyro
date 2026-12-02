@@ -2490,7 +2490,7 @@ diff -ruN a/properties/counted_unknown_properties.py b/properties/counted_unknow
      "-webkit-app-region",
 diff -ruN a/properties/data.py b/properties/data.py
 --- a/properties/data.py	2026-11-11 19:55:57
-+++ b/properties/data.py	2026-11-29 16:23:34
++++ b/properties/data.py	2026-12-02 01:52:48
 @@ -246,6 +246,21 @@
  
  def to_phys(name, logical, physical):
@@ -2662,7 +2662,23 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TextBoxEdge",
                  "TextBoxTrim",
                  "TextDecorationLine",
-@@ -1323,8 +1405,17 @@
+@@ -1226,6 +1308,7 @@
+                 "baseline-shift",
+                 "baseline-source",
+                 "line-height",
++                "ruby-position",
+                 # Kinda like css-backgrounds?
+                 "background-blend-mode",
+                 # Not yet in css-text spec, but coming
+@@ -1261,6 +1344,7 @@
+                 "baseline-shift",
+                 "baseline-source",
+                 "line-height",
++                "ruby-position",
+                 # Kinda like css-backgrounds?
+                 "background-blend-mode",
+                 # Not yet in css-text spec, but coming
+@@ -1323,8 +1407,17 @@
                  "cursor",
                  "direction",
                  "hyphens",

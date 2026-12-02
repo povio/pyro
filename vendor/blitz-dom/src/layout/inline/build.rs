@@ -947,6 +947,8 @@ fn build_inline_layout_with(
         if !changes.is_empty() {
             builder.set_first_line(text_layout.first_line_end.unwrap_or(usize::MAX), &changes);
             text_layout.first_line_layout = true;
+        } else if !text_layout.first_line_styles.is_empty() {
+            text_layout.first_line_layout = true;
         }
     }
 
@@ -986,7 +988,11 @@ fn build_inline_layout_with(
     let built: Vec<(TextAnnotation, NodeId)> = std::mem::take(&mut annotations.found)
         .into_iter()
         .filter_map(|(node_id, kind, holder)| {
-            Some((build_annotation(nodes, layout_ctx, font_ctx, scale, node_id, kind)?, holder))
+            let fl_holder = match &kind {
+                TextAnnotationKind::Ruby { base } => annotations.first_line_style(holder, base.start),
+                _ => None,
+            };
+            Some((build_annotation(nodes, layout_ctx, font_ctx, scale, node_id, kind, fl_holder.as_deref())?, holder))
         })
         .collect();
     let space = annotation_room(nodes, &built, scale);
@@ -1066,6 +1072,7 @@ fn build_inline_layout_with(
         scale: f32,
         node_id: NodeId,
         kind: TextAnnotationKind,
+        first_line_holder: Option<&style::properties::ComputedValues>,
     ) -> Option<TextAnnotation> {
         use style::values::computed::text::TextEmphasisPosition;
         use style::values::specified::text::RubyPosition;
@@ -1102,10 +1109,14 @@ fn build_inline_layout_with(
                 // pyro: `ruby-position` applies to the annotation container, which inherits it from
                 // the `<ruby>` (or is the `<rtc>`): an `<rt>`'s own value does not move it, as in
                 // Chromium (WPT css-inline `text-box-trim-ruby-start-001`).
-                let position = node
-                    .parent
-                    .and_then(|parent| nodes[parent].primary_styles())
-                    .map_or(itext.ruby_position, |parent| parent.get_inherited_text().ruby_position);
+                let position = first_line_holder
+                    .map(|s| s.get_inherited_text().ruby_position)
+                    .or_else(|| {
+                        node.parent
+                            .and_then(|parent| nodes[parent].primary_styles())
+                            .map(|parent| parent.get_inherited_text().ruby_position)
+                    })
+                    .unwrap_or(itext.ruby_position);
                 let under = matches!(position, RubyPosition::Under | RubyPosition::AlternateUnder);
                 (builder.build().0, under)
             }
@@ -1991,7 +2002,10 @@ fn ruby_inline_room(
         if base.is_empty() {
             continue;
         }
-        let rt_width = annotation.layout.full_width() / scale;
+        let (_, _, rt_inline_start, rt_inline_end) = nodes[annotation.node_id]
+            .primary_styles()
+            .map_or((0.0, 0.0, 0.0, 0.0), |s| ruby_box_edges(&s));
+        let rt_width = annotation.layout.full_width() / scale + rt_inline_start + rt_inline_end;
         if rt_width <= 0.0 {
             continue;
         }
@@ -2090,6 +2104,39 @@ fn ruby_inline_room(
     out
 }
 
+/// pyro: returns `(over, under, inline_start, inline_end)` margin+padding+border (CSS px) for a
+/// ruby annotation box, respecting its writing mode.
+fn ruby_box_edges(style: &style::properties::ComputedValues) -> (f32, f32, f32, f32) {
+    let m = style.get_margin();
+    let p = style.get_padding();
+    let b = style.get_border();
+    let margin = |v: &style::values::generics::length::GenericMargin<style::values::computed::LengthPercentage>| match v {
+        style::values::generics::length::GenericMargin::LengthPercentage(lp) => lp.to_length().map_or(0.0, |l| l.px()),
+        _ => 0.0,
+    };
+    let border = |s: style::values::specified::BorderStyle, w: f32| {
+        if matches!(s, style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden) {
+            0.0
+        } else {
+            w
+        }
+    };
+    let top = margin(&m.margin_top) + p.padding_top.0.to_length().map_or(0.0, |l| l.px()) + border(b.border_top_style, b.border_top_width.0.to_f32_px());
+    let bottom = margin(&m.margin_bottom) + p.padding_bottom.0.to_length().map_or(0.0, |l| l.px()) + border(b.border_bottom_style, b.border_bottom_width.0.to_f32_px());
+    let left = margin(&m.margin_left) + p.padding_left.0.to_length().map_or(0.0, |l| l.px()) + border(b.border_left_style, b.border_left_width.0.to_f32_px());
+    let right = margin(&m.margin_right) + p.padding_right.0.to_length().map_or(0.0, |l| l.px()) + border(b.border_right_style, b.border_right_width.0.to_f32_px());
+    let wm = style.writing_mode;
+    if !wm.is_vertical() {
+        if wm.is_bidi_ltr() { (top, bottom, left, right) } else { (top, bottom, right, left) }
+    } else if wm.is_sideways() && wm.is_vertical_lr() {
+        if wm.is_bidi_ltr() { (left, right, bottom, top) } else { (left, right, top, bottom) }
+    } else if wm.is_bidi_ltr() {
+        (right, left, top, bottom)
+    } else {
+        (right, left, bottom, top)
+    }
+}
+
 /// pyro: the room the annotations each span holds take beyond its content area (CSS px): the
 /// content area of each annotation (laid out at `scale`), over or under the text as it is drawn, on
 /// top of those of the annotations before it whose bases overlap its own on the same side (nested
@@ -2104,40 +2151,8 @@ fn annotation_room(nodes: &crate::NodeTree, built: &[(TextAnnotation, NodeId)], 
         });
         if matches!(annotation.kind, TextAnnotationKind::Ruby { .. }) {
             if let Some(style) = nodes[annotation.node_id].primary_styles() {
-                let m = style.get_margin();
-                let p = style.get_padding();
-                let b = style.get_border();
-                let mt = match &m.margin_top {
-                    style::values::generics::length::GenericMargin::LengthPercentage(lp) => {
-                        lp.to_length().map_or(0.0, |l| l.px())
-                    }
-                    _ => 0.0,
-                };
-                let mb = match &m.margin_bottom {
-                    style::values::generics::length::GenericMargin::LengthPercentage(lp) => {
-                        lp.to_length().map_or(0.0, |l| l.px())
-                    }
-                    _ => 0.0,
-                };
-                let pt = p.padding_top.0.to_length().map_or(0.0, |l| l.px());
-                let pb = p.padding_bottom.0.to_length().map_or(0.0, |l| l.px());
-                let bt = if matches!(
-                    b.border_top_style,
-                    style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden
-                ) {
-                    0.0
-                } else {
-                    b.border_top_width.0.to_f32_px()
-                };
-                let bb = if matches!(
-                    b.border_bottom_style,
-                    style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden
-                ) {
-                    0.0
-                } else {
-                    b.border_bottom_width.0.to_f32_px()
-                };
-                height += mt + mb + pt + pb + bt + bb;
+                let (over, under, _, _) = ruby_box_edges(&style);
+                height += over + under;
             }
         }
         let inside = built[..index]

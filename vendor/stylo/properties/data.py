@@ -1308,6 +1308,7 @@ class PropertyRestrictions:
                 "baseline-shift",
                 "baseline-source",
                 "line-height",
+                "ruby-position",
                 # Kinda like css-backgrounds?
                 "background-blend-mode",
                 # Not yet in css-text spec, but coming
@@ -1343,6 +1344,7 @@ class PropertyRestrictions:
                 "baseline-shift",
                 "baseline-source",
                 "line-height",
+                "ruby-position",
                 # Kinda like css-backgrounds?
                 "background-blend-mode",
                 # Not yet in css-text spec, but coming
