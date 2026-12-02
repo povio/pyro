@@ -1027,7 +1027,7 @@ impl Layout {
     fn sticky_map(&self, dom: &Dom) -> Rc<FxHashMap<NodeId, ExternalSticky>> {
         let styled_without_sticky = self.external.as_ref().filter(|s| s.active()).is_some_and(|source| {
             // (`None`: no styles to tell by now; the sync below decides.)
-            self.style.engine_styled(dom).is_some() && !source.has_sticky()
+            self.style.engine_styled_for_layout(dom).is_some() && !source.has_sticky()
         });
         if styled_without_sticky {
             return Rc::default();
@@ -2766,7 +2766,7 @@ impl Layout {
 
     fn sticky_only_shift_lazy(&self, dom: &Dom, node: NodeId) -> (f64, f64) {
         let styled_without_sticky = self.external.as_ref().filter(|s| s.active()).is_some_and(|source| {
-            self.style.engine_styled(dom).is_some() && !source.has_sticky()
+            self.style.engine_styled_for_layout(dom).is_some() && !source.has_sticky()
         });
         if styled_without_sticky {
             return (0.0, 0.0);

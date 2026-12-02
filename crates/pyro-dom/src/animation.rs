@@ -148,6 +148,13 @@ pub trait AnimationSource {
     /// the effects in effect and their state, and, while an effect's value
     /// moves with time, the clock (one value per frame).
     fn stamp(&self) -> u64;
+    /// [`AnimationSource::stamp`] for layout and geometry queries: moves with
+    /// the clock only while an effect animates a property that can change
+    /// layout, bounding-box geometry, or hit-testing (not paint-only
+    /// animations like `opacity` or colors such as `animate-pulse`).
+    fn layout_stamp(&self) -> u64 {
+        self.stamp()
+    }
     /// The effects in effect now, for layout queries and computed styles.
     fn frame(&self) -> AnimationFrame;
     /// The value a running CSS transition of `longhand` gives `el` now, serialized
