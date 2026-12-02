@@ -683,6 +683,9 @@ pub struct TransitionBox {
     pub image: Option<RgbaImage>,
     pub group_styles: String,
     pub group_classes: Vec<String>,
+    pub containing_group: Option<String>,
+    pub children_border: String,
+    pub children_border_insets: [f64; 2],
 }
 
 /// Stages 1 and 2: the display list, not rasterized yet.
@@ -2745,16 +2748,36 @@ impl Renderer {
                 let auto = item.name == "match-element";
                 let index = *indices.entry((item.name.as_str(), auto.then_some(item.key))).or_insert_with(|| {
                     let index = groups.len();
-                    groups.push(Participant { name: if auto { format!("-ua-vt-{}",item.key) } else { item.name.clone() }, target: None, old: None, new: None });
+                    groups.push(Participant {
+                        name: if auto { format!("-ua-vt-{}", item.key) } else { item.name.clone() },
+                        target: None,
+                        old: None,
+                        new: None,
+                        containing_group: None,
+                        children_border: String::new(),
+                        children_border_insets: [0.0, 0.0],
+                    });
                     index
                 });
                 let group = &mut groups[index];
                 let geometry = Some(Geometry { size: item.size, transform: item.transform });
                 if before {
                     group.old = geometry;
+                    if group.containing_group.is_none() {
+                        group.containing_group = item.containing_group.clone();
+                    }
+                    if group.children_border.is_empty() && !item.children_border.is_empty() {
+                        group.children_border = item.children_border.clone();
+                        group.children_border_insets = item.children_border_insets;
+                    }
                 } else {
                     group.target = mirror.node(item.key);
                     group.new = geometry;
+                    group.containing_group = item.containing_group.clone();
+                    if !item.children_border.is_empty() {
+                        group.children_border = item.children_border.clone();
+                        group.children_border_insets = item.children_border_insets;
+                    }
                 }
             }
         }
@@ -2972,12 +2995,65 @@ impl Renderer {
             } else {
                 (String::new(), Vec::new())
             };
-            boxes.push(TransitionBox { key, name: name.to_owned(), size, transform: transform.as_coeffs(), ink: [0.0, 0.0, size.0, size.1], image: None, group_styles: box_styles, group_classes: box_classes });
+            let (children_border, children_border_insets) = doc.children_border_declarations(id);
+            boxes.push(TransitionBox {
+                key,
+                name: name.to_owned(),
+                size,
+                transform: transform.as_coeffs(),
+                ink: [0.0, 0.0, size.0, size.1],
+                image: None,
+                group_styles: box_styles,
+                group_classes: box_classes,
+                containing_group: None,
+                children_border,
+                children_border_insets,
+            });
             ids.push(id);
             inline_rects.push(inline_rect);
             true
         });
         if !valid { return None; }
+        // pyro: CSS View Transitions 2: compute each participant's containing group name from
+        // `view-transition-group` (`normal` | `contain` | `nearest` | `<custom-ident>`).
+        if ids.len() > 1 {
+            use style::values::computed::ViewTransitionGroup;
+            let mut by_node: rustc_hash::FxHashMap<blitz_dom::NodeId, (String, ViewTransitionGroup)> = rustc_hash::FxHashMap::default();
+            for (&id, bx) in ids.iter().zip(&boxes) {
+                let effective = if bx.name == "match-element" { format!("-ua-vt-{}", bx.key) } else { bx.name.clone() };
+                let vtg = doc
+                    .get_node(id)
+                    .and_then(|n| n.primary_styles())
+                    .map(|s| s.get_ui().view_transition_group.clone())
+                    .unwrap_or_default();
+                by_node.insert(id, (effective, vtg));
+            }
+            for (&id, bx) in ids.iter().zip(&mut boxes) {
+                let vtg = by_node.get(&id).map(|(_, g)| g.clone()).unwrap_or_default();
+                let mut cur = doc.get_node(id).and_then(|n| n.parent);
+                let mut found = None;
+                while let Some(anc) = cur {
+                    if let Some((anc_name, anc_vtg)) = by_node.get(&anc) {
+                        let matched = match &vtg {
+                            ViewTransitionGroup::Nearest => true,
+                            ViewTransitionGroup::CustomIdent(ident) => anc_name.as_str() == &*ident.0,
+                            ViewTransitionGroup::Normal | ViewTransitionGroup::Contain => {
+                                !matches!(anc_vtg, ViewTransitionGroup::Normal)
+                            }
+                        };
+                        if matched {
+                            found = Some(anc_name.clone());
+                            break;
+                        }
+                    }
+                    if scope.is_some_and(|s| s == anc) {
+                        break;
+                    }
+                    cur = doc.get_node(anc).and_then(|n| n.parent);
+                }
+                bx.containing_group = found;
+            }
+        }
         if old && !ids.is_empty() {
             let initial_work = *work;
             let initial_pixels = remaining;
@@ -6350,7 +6426,7 @@ mod settle_resolution_tests {
         let fetcher: Arc<dyn Fetcher> = Arc::new(NoFetch);
         let mut renderer = Renderer::new();
         renderer.sync_layout(&snap, &fetcher).unwrap();
-        let tile = TransitionBox { key, name: "t".into(), size: (50.0, 20.0), transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], ink: [0.0; 4], image: None, group_styles: String::new(), group_classes: Vec::new() };
+        let tile = TransitionBox { key, name: "t".into(), size: (50.0, 20.0), transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], ink: [0.0; 4], image: None, group_styles: String::new(), group_classes: Vec::new(), containing_group: None, children_border: String::new(), children_border_insets: [0.0, 0.0] };
         assert!(renderer.set_transition_boxes(1, key, &[tile.clone()], &[tile]).is_some());
         renderer.sync_layout(&snap, &fetcher).unwrap();
         let doc = &renderer.mirrors[&1].doc;

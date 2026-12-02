@@ -2621,6 +2621,38 @@ pub enum ViewTransitionScope {
     All,
 }
 
+/// pyro: CSS View Transitions 2 `view-transition-group`: `normal | contain | nearest | <custom-ident>`.
+#[allow(missing_docs)]
+#[derive(Clone, Debug, Default, Eq, Hash, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
+pub enum ViewTransitionGroup {
+    #[default]
+    Normal,
+    Contain,
+    Nearest,
+    CustomIdent(crate::values::CustomIdent),
+}
+
+impl Parse for ViewTransitionGroup {
+    fn parse(
+        _: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Self, ParseError> {
+        if input.try_parse(|i| i.expect_ident_matching("normal")).is_ok() {
+            return Ok(Self::Normal);
+        }
+        if input.try_parse(|i| i.expect_ident_matching("contain")).is_ok() {
+            return Ok(Self::Contain);
+        }
+        if input.try_parse(|i| i.expect_ident_matching("nearest")).is_ok() {
+            return Ok(Self::Nearest);
+        }
+        Ok(Self::CustomIdent(crate::values::CustomIdent::parse(
+            input,
+            &["normal", "contain", "nearest"],
+        )?))
+    }
+}
+
 /// https://drafts.csswg.org/css-transforms/#backface-visibility-property
 #[allow(missing_docs)]
 #[derive(

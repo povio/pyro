@@ -21,6 +21,7 @@
     position: absolute; top: 0; left: 0;
     animation-duration: 0.25s; animation-fill-mode: both;
 }
+*|*::view-transition-group-children(*) { position: absolute; inset: 0; }
 *|*::view-transition-image-pair(*) { position: absolute; inset: 0; }
 *|*::view-transition-old(*), *|*::view-transition-new(*) {
     display: block; position: absolute; inset-block-start: 0; inline-size: 100%; block-size: auto;

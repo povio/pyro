@@ -35,7 +35,7 @@ fn selector(text: &str) -> Option<(String, Option<String>)> {
                 if !matches!(lower.as_str(), "up" | "right" | "down" | "left" | "block-start" | "block-end" | "inline-start" | "inline-end") { return None; }
                 lower
             } else {
-                if !matches!(name.as_str(), "view-transition-group" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new")
+                if !matches!(name.as_str(), "view-transition-group" | "view-transition-group-children" | "view-transition-image-pair" | "view-transition-old" | "view-transition-new")
                     || matches!(lower.as_str(), "initial" | "inherit" | "unset" | "revert" | "revert-layer" | "default") { return None; }
                 let mut serialized = String::new();
                 cssparser::serialize_identifier(&arg, &mut serialized).ok()?;

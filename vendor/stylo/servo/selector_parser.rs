@@ -79,6 +79,7 @@ pub enum PseudoElement {
     Highlight(u16),
     ViewTransition,
     ViewTransitionGroup(#[ignore_malloc_size_of = "Arc"] crate::ArcSlice<Atom>),
+    ViewTransitionGroupChildren(#[ignore_malloc_size_of = "Arc"] crate::ArcSlice<Atom>),
     ViewTransitionPair(#[ignore_malloc_size_of = "Arc"] crate::ArcSlice<Atom>),
     ViewTransitionOld(#[ignore_malloc_size_of = "Arc"] crate::ArcSlice<Atom>),
     ViewTransitionNew(#[ignore_malloc_size_of = "Arc"] crate::ArcSlice<Atom>),
@@ -155,6 +156,7 @@ pub fn transition_selector(kind: &str, input: &mut CssParser) -> Result<PseudoEl
     let bad = || ParseError::custom(StyleParseErrorKind::UnspecifiedError);
     let ctor: fn(crate::ArcSlice<Atom>) -> PseudoElement = match kind {
         "view-transition-group" => PseudoElement::ViewTransitionGroup,
+        "view-transition-group-children" => PseudoElement::ViewTransitionGroupChildren,
         "view-transition-image-pair" => PseudoElement::ViewTransitionPair,
         "view-transition-old" => PseudoElement::ViewTransitionOld,
         "view-transition-new" => PseudoElement::ViewTransitionNew,
@@ -230,8 +232,14 @@ impl ToCss for PseudoElement {
             SearchText => "::search-text",
             Checkmark => "::checkmark",
             ViewTransition => "::view-transition",
-            ViewTransitionGroup(ref parts) | ViewTransitionPair(ref parts) | ViewTransitionOld(ref parts) | ViewTransitionNew(ref parts) => {
-                dest.write_str(match self { ViewTransitionGroup(_) => "::view-transition-group(", ViewTransitionPair(_) => "::view-transition-image-pair(", ViewTransitionOld(_) => "::view-transition-old(", _ => "::view-transition-new(" })?;
+            ViewTransitionGroup(ref parts) | ViewTransitionGroupChildren(ref parts) | ViewTransitionPair(ref parts) | ViewTransitionOld(ref parts) | ViewTransitionNew(ref parts) => {
+                dest.write_str(match self {
+                    ViewTransitionGroup(_) => "::view-transition-group(",
+                    ViewTransitionGroupChildren(_) => "::view-transition-group-children(",
+                    ViewTransitionPair(_) => "::view-transition-image-pair(",
+                    ViewTransitionOld(_) => "::view-transition-old(",
+                    _ => "::view-transition-new(",
+                })?;
                 if parts.is_empty() { dest.write_char('*')?; } else {
                     for (index, part) in parts.iter().enumerate() {
                         if index > 0 { dest.write_char('.')?; }
@@ -373,7 +381,7 @@ impl PseudoElement {
     /// Name and classes for a named transition pseudo; empty for the universal selector.
     pub fn transition_argument(&self) -> Option<&crate::ArcSlice<Atom>> {
         use PseudoElement::*;
-        match self { ViewTransitionGroup(parts) | ViewTransitionPair(parts) | ViewTransitionOld(parts) | ViewTransitionNew(parts) => Some(parts), _ => None }
+        match self { ViewTransitionGroup(parts) | ViewTransitionGroupChildren(parts) | ViewTransitionPair(parts) | ViewTransitionOld(parts) | ViewTransitionNew(parts) => Some(parts), _ => None }
     }
 
     /// Matches a transition pseudo box against a rule within its kind's rule map.
@@ -477,7 +485,14 @@ impl PseudoElement {
     #[inline]
     pub fn rule_map_key(&self) -> PseudoElement {
         use PseudoElement::*;
-        match self { ViewTransitionGroup(_) => return ViewTransitionGroup(Default::default()), ViewTransitionPair(_) => return ViewTransitionPair(Default::default()), ViewTransitionOld(_) => return ViewTransitionOld(Default::default()), ViewTransitionNew(_) => return ViewTransitionNew(Default::default()), _ => () }
+        match self {
+            ViewTransitionGroup(_) => return ViewTransitionGroup(Default::default()),
+            ViewTransitionGroupChildren(_) => return ViewTransitionGroupChildren(Default::default()),
+            ViewTransitionPair(_) => return ViewTransitionPair(Default::default()),
+            ViewTransitionOld(_) => return ViewTransitionOld(Default::default()),
+            ViewTransitionNew(_) => return ViewTransitionNew(Default::default()),
+            _ => (),
+        }
         if self.scrollbar_orientation().is_some() {
             PseudoElement::WebkitScrollbar
         } else if self.is_scroll_button() {
@@ -610,7 +625,7 @@ impl PseudoElement {
             | PseudoElement::TargetText
             | PseudoElement::SpellingError | PseudoElement::GrammarError
             | PseudoElement::SearchText | PseudoElement::Checkmark
-            | PseudoElement::ViewTransition | PseudoElement::ViewTransitionGroup(_) | PseudoElement::ViewTransitionPair(_) | PseudoElement::ViewTransitionOld(_) | PseudoElement::ViewTransitionNew(_)
+            | PseudoElement::ViewTransition | PseudoElement::ViewTransitionGroup(_) | PseudoElement::ViewTransitionGroupChildren(_) | PseudoElement::ViewTransitionPair(_) | PseudoElement::ViewTransitionOld(_) | PseudoElement::ViewTransitionNew(_)
             | PseudoElement::PickerSelect
             | PseudoElement::PickerIcon
             | PseudoElement::PermissionIcon

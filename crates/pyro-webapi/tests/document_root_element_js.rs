@@ -210,7 +210,7 @@ fn view_transition_capture_bytes_and_recording_work_shared_across_frame_realms()
             assert!(old);
             self.0.borrow_mut().push((pixels, *work));
             *work -= 137;
-            Some(vec![TransitionBox { key, name: "root".into(), size: (3., 1.), transform: [0.; 6], ink: [0.; 4], rgba: Some(std::sync::Arc::new(vec![0; 12])), group_styles: String::new(), group_classes: Vec::new() }])
+            Some(vec![TransitionBox { key, name: "root".into(), size: (3., 1.), transform: [0.; 6], ink: [0.; 4], rgba: Some(std::sync::Arc::new(vec![0; 12])), group_styles: String::new(), group_classes: Vec::new(), containing_group: None, children_border: String::new(), children_border_insets: [0.0, 0.0] }])
         }
     }
     let parent = env("<!doctype html><body></body>");
