@@ -1134,6 +1134,18 @@ fn create(dom: &mut Dom, kind: NodeKind, owner: u32) -> (u32, u32) {
         NodeKind::Element(e) if e.is_html() => {
             // `<base>` elements make `document_base_url` look for one.
             dom.base_seen |= &*e.name.local == "base";
+            if !dom.inline_url_seen || !dom.inline_transitions_seen {
+                for a in &e.attrs {
+                    if &*a.name.local == "style" {
+                        if !dom.inline_transitions_seen && a.value.contains("transition") {
+                            dom.inline_transitions_seen = true;
+                        }
+                        if !dom.inline_url_seen && Dom::contains_css_url_icase(&a.value) {
+                            dom.inline_url_seen = true;
+                        }
+                    }
+                }
+            }
             match &*e.name.local {
                 "select" => dom.select_seen = true,
                 "iframe" | "frame" | "object" | "embed" => dom.iframe_seen = true,

@@ -846,10 +846,17 @@ impl<A: DomAccess> Sink<A> {
             _ if name.ns == markup5ever::ns!(svg) && matches!(&*name.local, "animateTransform" | "set" | "animateMotion") => d.smil_seen = true,
             _ => {}
         }
-        if !d.inline_transitions_seen
-            && attrs.iter().any(|a| a.name.local == local_name!("style") && a.value.contains("transition"))
-        {
-            d.inline_transitions_seen = true;
+        if !d.inline_transitions_seen || !d.inline_url_seen {
+            for a in &attrs {
+                if a.name.local == local_name!("style") {
+                    if !d.inline_transitions_seen && a.value.contains("transition") {
+                        d.inline_transitions_seen = true;
+                    }
+                    if !d.inline_url_seen && Dom::contains_css_url_icase(&a.value) {
+                        d.inline_url_seen = true;
+                    }
+                }
+            }
         }
         let mut el = ElementData::new(name);
         if el.is_html() {

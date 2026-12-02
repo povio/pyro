@@ -280,6 +280,10 @@ pub struct Dom {
     /// A `style` attribute that mentions `transition` was set or parsed: inline transitions to
     /// track (`Dom::inline_transitions_seen`).
     pub(crate) inline_transitions_seen: bool,
+    /// True once any element carried a `style` attribute containing `url(` or
+    /// `image-set(` (case-insensitive): used to skip eager pre-load layout when
+    /// no CSS image or font can possibly delay `load`.
+    pub(crate) inline_url_seen: bool,
     pub(crate) media: crate::media_element::MediaQueue,
     live: u32,
     /// Bumped whenever a node is removed from its parent.
@@ -502,6 +506,7 @@ impl Dom {
             drawable_canvas_seen: false,
             smil_seen: false,
             inline_transitions_seen: false,
+            inline_url_seen: false,
             media: Default::default(),
             mutation: MutationState::default(),
             live_ranges: Vec::new(),
@@ -640,6 +645,9 @@ impl Dom {
     /// `transition` inline).
     pub fn inline_transitions_seen(&self) -> bool {
         self.inline_transitions_seen
+    }
+    pub fn inline_url_seen(&self) -> bool {
+        self.inline_url_seen
     }
     /// Natural (intrinsic) size of a loaded image element, in CSS px.
     pub fn natural_size(&self, el: NodeId) -> Option<(f64, f64)> {

@@ -2159,6 +2159,59 @@ impl StyleEngine {
 
     /// StyleManager.zig:648-650.
     pub fn has_display_none(&self, dom: &Dom, el: NodeId) -> bool {
+        // Fast path when no author stylesheets exist and Blitz layout isn't already
+        // materialized: avoid booting Blitz/Stylo/Parley just to check `display: none`
+        // during semantic locator queries (`getByRole`, `getByLabel`, `getByTestId`).
+        if self.sheets.is_empty()
+            && self.adopted.is_empty()
+            && self.style_override.borrow().is_none()
+            && !self.engine_current(dom)
+        {
+            if let Ok(e) = dom.element(el) {
+                if e.is_html() {
+                    if let Some(inline) = e.attr("style") {
+                        let parsed = InlineStyle::parse(inline);
+                        if let Some((val, _)) = parsed.get("display") {
+                            let v = val.trim();
+                            if v.eq_ignore_ascii_case("none") {
+                                return true;
+                            }
+                            if !v.eq_ignore_ascii_case("revert") && !v.eq_ignore_ascii_case("revert-layer") && !v.eq_ignore_ascii_case("unset") && !v.eq_ignore_ascii_case("initial") && !v.eq_ignore_ascii_case("inherit") {
+                                return false;
+                            }
+                        }
+                    }
+                    let local = &*e.name.local;
+                    if matches!(
+                        local,
+                        "head" | "style" | "script" | "noscript" | "template" | "title" | "meta" | "link" | "base" | "param" | "source" | "track" | "datalist" | "area"
+                    ) {
+                        return true;
+                    }
+                    if local == "dialog" && e.attr("open").is_none() {
+                        return true;
+                    }
+                    if local == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")) {
+                        return true;
+                    }
+                    if let Some(h) = e.attr("hidden") {
+                        if !h.eq_ignore_ascii_case("until-found") {
+                            return true;
+                        }
+                    }
+                    if e.attr("popover").is_none()
+                        && !dom
+                            .parent(el)
+                            .ok()
+                            .flatten()
+                            .and_then(|p| dom.element(p).ok())
+                            .is_some_and(|pe| pe.is_html() && &*pe.name.local == "details" && pe.attr("open").is_none())
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
         self.display(dom, el) == Display::None
     }
 
