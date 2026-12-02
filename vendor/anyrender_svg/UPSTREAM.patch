@@ -23,10 +23,10 @@ index 14aded4..a32eae1 100644
  
 diff --git b/src/filter.rs b/src/filter.rs
 new file mode 100644
-index 0000000..8f826b0
+index 0000000..eef5d0a
 --- /dev/null
 +++ b/src/filter.rs
-@@ -0,0 +1,1117 @@
+@@ -0,0 +1,1129 @@
 +// Copyright 2024 the Vello Authors
 +// SPDX-License-Identifier: Apache-2.0 OR MIT
 +
@@ -246,6 +246,10 @@ index 0000000..8f826b0
 +    /// Pushes the filter's layer under `transform` (the filter's user space to the scene's) and
 +    /// draws what its `feImage`s show, each in a layer of its own that only the graph reads (see
 +    /// anyrender_vello_cpu's `FILTER_IMAGE_SOURCE`). The content to filter follows, then a pop.
++    pub fn has_images(&self) -> bool {
++        !self.images.is_empty()
++    }
++
 +    pub fn push_layer<S: PaintScene>(&self, scene: &mut S, transform: Affine) {
 +        #[cfg(feature = "image")]
 +        let _resources = crate::util::RasterScope::enter();
@@ -258,6 +262,14 @@ index 0000000..8f826b0
 +            Some(self.filter.clone()),
 +            None,
 +        );
++        self.push_images(scene, transform);
++    }
++
++    /// pyro: pushes the graph's `feImage` content sub-layers (`IMAGE_SOURCE`) inside an open
++    /// filter or backdrop-filter layer.
++    pub fn push_images<S: PaintScene>(&self, scene: &mut S, transform: Affine) {
++        #[cfg(feature = "image")]
++        let _resources = crate::util::RasterScope::enter();
 +        for (k, &index) in self.images.iter().enumerate() {
 +            let primitive = &self.source.primitives()[index];
 +            let Kind::Image(image) = primitive.kind() else { continue };

@@ -6543,7 +6543,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -            clip_rect
 +            source_rect
          };
-+
+ 
 +        // pyro: a flex or grid container painted in its painter's phases (`items_in_phases`): its box
 +        // with the block backgrounds, its items whole with the inline content, as inline blocks.
 +        if phase != FlowPhase::All && node.items_paint_in_ancestor_phases() {
@@ -6568,7 +6568,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            }
 +            return;
 +        }
- 
++
 +        // pyro: a scroll container painted in its painter's phases (`scroller_in_phases`): its own
 +        // box unclipped, its content clipped by its overflow clip and scrolled, its overlay
 +        // scrollbars over its inline content, its classic ones with its box.
@@ -6668,7 +6668,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
          // CSS 2 `clip` property (absolutely positioned elements only). Applies to the whole of
          // the element's rendering (including outlines and shadows), so it is the outermost layer.
-@@ -552,6 +1779,44 @@
+@@ -552,6 +1779,75 @@
          if css_clip_rect.is_some_and(|rect| rect.is_zero_area()) {
              return;
          }
@@ -6689,18 +6689,22 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        )
 +        .as_deref()
 +        {
-+            Some([crate::filters::FilterStep::Graph(graph)]) => Some(graph.filter.clone()),
++            Some([crate::filters::FilterStep::Graph(graph)]) => Some(graph.clone()),
 +            _ => None,
 +        };
 +        #[cfg(not(feature = "svg"))]
-+        let backdrop_graph: Option<Arc<anyrender::Filter>> = None;
++        let backdrop_graph: Option<()> = None;
 +        let backdrop_space = match backdrop_graph {
 +            Some(_) => Affine::translate(cx.frame.border_box.origin().to_vec2()) * Affine::scale(self.scale),
 +            None => Affine::IDENTITY,
 +        };
-+        let backdrop_filter = backdrop_graph.or_else(|| {
-+            convert_filters(&effects.backdrop_filter.0, self.scale, &current_color, self.dom).map(Arc::new)
-+        });
++        #[cfg(feature = "svg")]
++        let backdrop_filter = backdrop_graph
++            .as_ref()
++            .map(|graph| graph.filter.clone())
++            .or_else(|| convert_filters(&effects.backdrop_filter.0, self.scale, &current_color, self.dom).map(Arc::new));
++        #[cfg(not(feature = "svg"))]
++        let backdrop_filter = convert_filters(&effects.backdrop_filter.0, self.scale, &current_color, self.dom).map(Arc::new);
 +        // pyro: `backdrop-filter`: the backdrop is captured here, before the element's own layers
 +        // (its clip-path, mask and blend mode are no backdrop root for it), and drawn first in its
 +        // effect group (`paint_effect_group`). See anyrender_vello_cpu's `backdrop`.
@@ -6708,12 +6712,39 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        let backdrop_clip = backdrop_filter.as_ref().map(|_| (backdrop_space.inverse() * cx.frame.border_box_path(), backdrop_space));
 +        if let (Some(backdrop), Some((clip, space))) = (&backdrop_filter, &backdrop_clip) {
 +            scene.push_layer(Fill::NonZero, BlendMode::default(), 0.0, cx.transform * *space, clip, None, Some(backdrop.clone()));
++            #[cfg(feature = "svg")]
++            if let Some(graph) = backdrop_graph.as_ref().filter(|g| g.has_images()) {
++                if let Some(privacy) = self.privacy.as_ref() {
++                    use anyrender::recording::RenderCommand;
++                    let mut recorded = Scene::new();
++                    graph.push_images(&mut recorded, cx.transform * *space);
++                    let mut allowed = privacy.allowed.borrow_mut();
++                    for cmd in &recorded.commands {
++                        match cmd {
++                            RenderCommand::Fill(f) => {
++                                if let anyrender::Paint::Image(brush) = &f.brush {
++                                    allowed.push(brush.image.data.id());
++                                }
++                            }
++                            RenderCommand::Stroke(s) => {
++                                if let anyrender::Paint::Image(brush) = &s.brush {
++                                    allowed.push(brush.image.data.id());
++                                }
++                            }
++                            _ => {}
++                        }
++                    }
++                    scene.append_scene(recorded, Affine::IDENTITY);
++                } else {
++                    graph.push_images(scene, cx.transform * *space);
++                }
++            }
 +            scene.pop_layer();
 +        }
          let css_clip_layer_pushed = self.layer_manager.maybe_push_layer(
              scene,
              css_clip_rect.is_some(),
-@@ -566,40 +1831,126 @@
+@@ -566,40 +1862,126 @@
          // Use the viewport in scene coordinates so outlines, shadows and overflowing
          // descendants are not clipped to the element's border box.
          let blend = convert_blend_mode(effects.mix_blend_mode);
@@ -6861,7 +6892,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              |scene| {
                  // If the element has a CSS `mask`, then push an isolation layer for the
                  // masked content. The mask is applied when the layer is popped below.
-@@ -608,618 +1959,6122 @@
+@@ -608,618 +1990,6122 @@
                  // Save it so that the mask can be drawn untransformed by scroll offsets.
                  let unscrolled_transform = cx.transform;
  
@@ -7371,42 +7402,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                        cx.draw_hoisted_children(scene, std::iter::once(child), transform, child_clip_rect_for(clipped, clip_rect, child_clip_rect));
 +                    });
 +                }
-             }
--
--            let this = ScrollbarRef { node_id, axis };
--            let is_active = drag_target == Some(this);
--            let is_hovered = hovered_thumb == Some(this);
--            let color = match custom_thumb {
--                Some(base) if is_active => crate::color::blend_for_contrast(base, ACTIVE_CONTRAST),
--                Some(base) if is_hovered => crate::color::blend_for_contrast(base, HOVER_CONTRAST),
--                Some(base) => base,
--                None if is_active => thumb_active,
--                None if is_hovered => thumb_hover,
--                None => thumb_rest,
--            };
--            let radius = match axis {
--                AbsoluteAxis::Horizontal => rect.height() / 2.0,
--                AbsoluteAxis::Vertical => rect.width() / 2.0,
--            };
--            scene.fill(
--                Fill::NonZero,
--                self.transform,
--                color.multiply_alpha(opacity),
--                None,
--                &rect.to_rounded_rect(radius),
--            );
--            // Contrast stroke, default thumbs only: an author-specified
--            // scrollbar-color is rendered exactly as given.
--            if custom_thumb.is_none() {
--                let stroke_width = self.scale;
--                let stroke_rect = rect.inset(-stroke_width / 2.0);
--                scene.stroke(
--                    &Stroke::new(stroke_width),
--                    self.transform,
--                    stroke_color.multiply_alpha(opacity),
--                    None,
--                    &stroke_rect.to_rounded_rect(radius - stroke_width / 2.0),
--                );
++            }
 +        }
 +        // Clip layer if box requires clipping. Opacity set to 1.0
 +        let content_layer = self.layer_manager.maybe_push_layer(
@@ -12846,24 +12842,44 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                    }
 +                }
              }
-         }
++        }
 +        self.draw_pos_z_children(scene, parent_style_transform, clip_rect);
-     }
++    }
  
--    fn draw_inline_layout(&self, scene: &mut impl PaintScene, pos: Point) {
--        if self.node.flags.is_inline_root() {
--            let text_layout = self.element
--                .inline_layout_data
--                .as_ref()
--                .unwrap_or_else(|| {
--                    panic!("Tried to render node marked as inline root that does not have an inline layout: {:?}", self.node);
--                });
--
--            // Text keeps its unrounded position; only box edges are snapped to whole pixels.
--            let subpixel_offset = text_layout.content_box_subpixel_offset;
--            let pos = Point {
--                x: pos.x + subpixel_offset.x as f64,
--                y: pos.y + subpixel_offset.y as f64 + text_layout.block_offset as f64,
+-            let this = ScrollbarRef { node_id, axis };
+-            let is_active = drag_target == Some(this);
+-            let is_hovered = hovered_thumb == Some(this);
+-            let color = match custom_thumb {
+-                Some(base) if is_active => crate::color::blend_for_contrast(base, ACTIVE_CONTRAST),
+-                Some(base) if is_hovered => crate::color::blend_for_contrast(base, HOVER_CONTRAST),
+-                Some(base) => base,
+-                None if is_active => thumb_active,
+-                None if is_hovered => thumb_hover,
+-                None => thumb_rest,
+-            };
+-            let radius = match axis {
+-                AbsoluteAxis::Horizontal => rect.height() / 2.0,
+-                AbsoluteAxis::Vertical => rect.width() / 2.0,
+-            };
+-            scene.fill(
+-                Fill::NonZero,
+-                self.transform,
+-                color.multiply_alpha(opacity),
+-                None,
+-                &rect.to_rounded_rect(radius),
+-            );
+-            // Contrast stroke, default thumbs only: an author-specified
+-            // scrollbar-color is rendered exactly as given.
+-            if custom_thumb.is_none() {
+-                let stroke_width = self.scale;
+-                let stroke_rect = rect.inset(-stroke_width / 2.0);
+-                scene.stroke(
+-                    &Stroke::new(stroke_width),
+-                    self.transform,
+-                    stroke_color.multiply_alpha(opacity),
+-                    None,
+-                    &stroke_rect.to_rounded_rect(radius - stroke_width / 2.0),
+-                );
 +    /// pyro: one phase (`FlowPhase::Background` or `Foreground`) of the in-flow `paint_children`
 +    /// of a node painted in phases: a block box of the normal flow
 +    /// (`Node::paints_in_ancestor_phases`) in that phase, any other block-level box whole with
@@ -12884,7 +12900,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            let child = &tree[child_id];
 +            if self.paint_level(child) != 0 {
 +                continue;
-+            }
+             }
 +            let child_phase = if child.paints_in_ancestor_phases()
 +                || child.paints_in_table_phases()
 +                || block_level_frame_in_phases(child)
@@ -12899,24 +12915,21 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                FlowPhase::All
 +            } else {
 +                continue;
-             };
--            let transform =
--                self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
++            };
 +            self.context.flow_phase.set(child_phase);
 +            self.draw_paint_child(scene, child_id, parent_style_transform, clip_rect);
 +            self.context.flow_phase.set(FlowPhase::All);
-+        }
-+    }
+         }
+     }
  
--            // Render inline element backgrounds (e.g. `<span style="background: ...">`)
--            // behind the text and selection highlight.
--            crate::text::draw_inline_backgrounds(
--                scene,
--                text_layout.layout.lines(),
--                self.context.dom,
--                transform,
--                self.node.id,
--            );
+-    fn draw_inline_layout(&self, scene: &mut impl PaintScene, pos: Point) {
+-        if self.node.flags.is_inline_root() {
+-            let text_layout = self.element
+-                .inline_layout_data
+-                .as_ref()
+-                .unwrap_or_else(|| {
+-                    panic!("Tried to render node marked as inline root that does not have an inline layout: {:?}", self.node);
+-                });
 +    /// The overflow clips a box hoisted to this stacking context (a positioned descendant with a
 +    /// `z-index`) is painted in, outermost first: those of the boxes between it and this one
 +    /// that are its containing-block ancestors. pyro: such a box makes no stacking context, so
@@ -12932,6 +12945,25 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        self.hoisted_child_clips_to(hoisted_child, position, parent_style_transform, false)
 +    }
  
+-            // Text keeps its unrounded position; only box edges are snapped to whole pixels.
+-            let subpixel_offset = text_layout.content_box_subpixel_offset;
+-            let pos = Point {
+-                x: pos.x + subpixel_offset.x as f64,
+-                y: pos.y + subpixel_offset.y as f64 + text_layout.block_offset as f64,
+-            };
+-            let transform =
+-                self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
+-
+-            // Render inline element backgrounds (e.g. `<span style="background: ...">`)
+-            // behind the text and selection highlight.
+-            crate::text::draw_inline_backgrounds(
+-                scene,
+-                text_layout.layout.lines(),
+-                self.context.dom,
+-                transform,
+-                self.node.id,
+-            );
+-
 -            // Render text selection highlight (if any) using cached selection ranges
 -            if let Some(&(sel_start, sel_end)) = self.context.selection_ranges.get(&self.node.id) {
 -                crate::text::draw_text_selection(
@@ -13534,7 +13566,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      }
  
      #[cfg(feature = "svg")]
-@@ -1229,9 +8084,101 @@
+@@ -1229,9 +8115,101 @@
          let Some(svg) = self.svg else {
              return;
          };
@@ -13638,7 +13670,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          let svg_size = svg.tree.size();
  
          let x = self.frame.content_box.origin().x;
-@@ -1253,9 +8200,20 @@
+@@ -1253,9 +8231,20 @@
  
          // Apply object-fit algorithm
          let container_size = taffy::Size { width, height };
@@ -13662,7 +13694,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          };
          let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1266,26 +8224,262 @@
+@@ -1266,26 +8255,262 @@
          let y_offset = object_position.vertical.resolve(
              CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
          ) * self.scale as f32;
@@ -13935,7 +13967,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      fn with_replaced_content_clip<S: PaintScene>(
          &self,
          scene: &mut S,
-@@ -1293,15 +8487,38 @@
+@@ -1293,15 +8518,38 @@
          paint_size: taffy::Size<f32>,
          x_offset: f32,
          y_offset: f32,
@@ -13975,7 +14007,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              BlendMode::default(),
              1.0,
              self.transform,
-@@ -1310,9 +8527,320 @@
+@@ -1310,9 +8558,320 @@
              None,
              paint,
          );
@@ -14296,7 +14328,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if let Some(image) = self.element.raster_image_data() {
              let width = self.frame.content_box.width() as u32;
              let height = self.frame.content_box.height() as u32;
-@@ -1329,9 +8857,22 @@
+@@ -1329,9 +8888,22 @@
                  width: width as f32,
                  height: height as f32,
              };
@@ -14322,7 +14354,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              };
              let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1347,10 +8888,28 @@
+@@ -1347,10 +8919,28 @@
  
              let x_scale = paint_size.width as f64 / object_size.width as f64;
              let y_scale = paint_size.height as f64 / object_size.height as f64;
@@ -14351,7 +14383,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
              self.with_replaced_content_clip(
                  scene,
-@@ -1358,13 +8917,68 @@
+@@ -1358,13 +8948,68 @@
                  paint_size,
                  x_offset.px(),
                  y_offset.px(),
@@ -14421,7 +14453,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      #[cfg(feature = "custom-widget")]
      fn draw_custom_widget(&self, scene: &mut impl PaintScene) {
          if let Some(widget_scene) = self.custom_widget_scene {
-@@ -1379,26 +8993,52 @@
+@@ -1379,26 +9024,52 @@
  
      fn draw_sub_document(&self, scene: &mut impl PaintScene) {
          if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
@@ -14485,7 +14517,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          }
      }
  
-@@ -1427,6 +9067,32 @@
+@@ -1427,6 +9098,32 @@
      }
  }
  
@@ -14518,7 +14550,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
      Insets {
          x0: input.left,
-@@ -1438,6 +9104,29 @@
+@@ -1438,6 +9135,29 @@
  
  /// Convert Stylo and Taffy types into Kurbo types
  fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
@@ -14548,7 +14580,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      // Resolve and rescale
      // We have to scale since document pixels are not same same as rendered pixels
      let width: f64 = layout.size.width as f64;
-@@ -1457,12 +9146,445 @@
+@@ -1457,12 +9177,445 @@
          }
      };
      let s_border = style.get_border();

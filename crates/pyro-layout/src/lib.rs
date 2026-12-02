@@ -1212,8 +1212,21 @@ impl GeometrySource for BlitzGeometry {
     }
 
     fn element_image(&self, key: u64, scale: f64) -> Option<pyro_dom::geometry::ElementImage> {
-        let (image, taints, (width, height), (offset_x, offset_y)) =
-            RENDERER.with(|r| r.try_borrow_mut().ok()?.as_mut()?.paint_element(self.page, key, scale))?;
+        self.element_image_with_backdrop(key, scale, None)
+    }
+
+    fn element_image_with_backdrop(
+        &self,
+        key: u64,
+        scale: f64,
+        backdrop: Option<(u32, u32, &[u8], f64, f64)>,
+    ) -> Option<pyro_dom::geometry::ElementImage> {
+        let (image, taints, (width, height), (offset_x, offset_y)) = RENDERER.with(|r| {
+            r.try_borrow_mut()
+                .ok()?
+                .as_mut()?
+                .paint_element_with_backdrop(self.page, key, scale, backdrop)
+        })?;
         Some(pyro_dom::geometry::ElementImage {
             width,
             height,

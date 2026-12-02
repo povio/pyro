@@ -2341,7 +2341,33 @@ fn draw_element_image<'s>(s: &Scope<'s>, c: &ContextData, a: Args<'s>) -> JsResu
     let v = finite_args_from(&a, 1, if n >= 9 { 8 } else { n - 1 })?;
     let image = match (snapshot, element, canvas) {
         (Some(image), _, _) => image,
-        (None, Some(element), Some(canvas)) => crate::html_in_canvas::element_image(&c.page, canvas, element)?,
+        (None, Some(element), Some(canvas)) => {
+            let needs_backdrop = v.as_ref().is_some() && {
+                let layout = c.page.layout();
+                let dom = c.page.dom.borrow();
+                layout
+                    .style()
+                    .computed_value(&dom, element, "backdrop-filter")
+                    .is_some_and(|val| val != "none")
+            };
+            let canvas_backdrop = if needs_backdrop {
+                let v = v.as_ref().unwrap();
+                let (dx, dy) = if v.len() >= 6 { (v[4], v[5]) } else { (v[0], v[1]) };
+                let state = c.state.borrow();
+                let pt = state.transform * kurbo::Point::new(dx, dy);
+                let mut surface = c.surface.borrow_mut();
+                let (bw, bh) = (surface.width(), surface.height());
+                surface.straight_rgba().map(|rgba| (bw, bh, rgba, pt.x, pt.y))
+            } else {
+                None
+            };
+            crate::html_in_canvas::element_image_with_backdrop(
+                &c.page,
+                canvas,
+                element,
+                canvas_backdrop.as_ref().map(|(w, h, rgba, dx, dy)| (*w, *h, rgba.as_slice(), *dx, *dy)),
+            )?
+        }
         _ => return Ok(s.undefined()),
     };
     let Some(v) = v else { return Ok(s.undefined()) };

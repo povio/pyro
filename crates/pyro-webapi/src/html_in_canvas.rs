@@ -397,6 +397,15 @@ fn invalid_state(message: &str) -> pyro_js::JsError {
 /// or is in the top layer below it, or when either is not rendered
 /// (`display: none`).
 pub(crate) fn element_image(page: &Rc<PageDom>, canvas: NodeId, element: NodeId) -> pyro_js::JsResult<ElementImage> {
+    element_image_with_backdrop(page, canvas, element, None)
+}
+
+pub(crate) fn element_image_with_backdrop(
+    page: &Rc<PageDom>,
+    canvas: NodeId,
+    element: NodeId,
+    backdrop: Option<(u32, u32, &[u8], f64, f64)>,
+) -> pyro_js::JsResult<ElementImage> {
     // An element holding a frame (`<iframe>`, `<object>`, `<embed>`) is painted with the document
     // the frame shows, which the renderer's snapshot has only once the embedder gave it: that is
     // asked first, with no borrow of the DOM held.
@@ -435,7 +444,7 @@ pub(crate) fn element_image(page: &Rc<PageDom>, canvas: NodeId, element: NodeId)
                 source.set_canvases(&canvases);
             }
         }
-        source.element_image(key, 1.0)
+        source.element_image_with_backdrop(key, 1.0, backdrop)
     });
     let blend_mode = layout
         .style()

@@ -3647,6 +3647,16 @@ impl Renderer {
     /// Text is drawn as screenshots draw it (the same text threshold and glyph grid). `None` for an
     /// unknown page or element, or one without an area to paint.
     pub fn paint_element(&mut self, page: u64, key: u64, scale: f64) -> Option<(RgbaImage, bool, (f64, f64), (f64, f64))> {
+        self.paint_element_with_backdrop(page, key, scale, None)
+    }
+
+    pub fn paint_element_with_backdrop(
+        &mut self,
+        page: u64,
+        key: u64,
+        scale: f64,
+        backdrop: Option<(u32, u32, &[u8], f64, f64)>,
+    ) -> Option<(RgbaImage, bool, (f64, f64), (f64, f64))> {
         let scale = scale.clamp(0.1, 16.0);
         let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
         let subpixel = self.subpixel_text_positioning;
@@ -3669,7 +3679,22 @@ impl Renderer {
         } else {
             (0.0, 0.0, border_w, border_h)
         };
-        let scene = if ox != 0.0 || oy != 0.0 {
+        let scene = if let Some((bw, bh, rgba, dx, dy)) = backdrop {
+            let mut combined = Scene::new();
+            let img = peniko::ImageData {
+                data: peniko::Blob::new(std::sync::Arc::new(rgba.to_vec())),
+                format: peniko::ImageFormat::Rgba8,
+                alpha_type: peniko::ImageAlphaType::Alpha,
+                width: bw,
+                height: bh,
+            };
+            combined.draw_image(
+                peniko::ImageBrush::new(img).as_ref(),
+                Affine::translate((-dx * scale - ox, -dy * scale - oy)) * Affine::scale(scale),
+            );
+            combined.append_scene(scene, Affine::translate((-ox, -oy)));
+            combined
+        } else if ox != 0.0 || oy != 0.0 {
             let mut shifted = Scene::new();
             shifted.append_scene(scene, Affine::translate((-ox, -oy)));
             shifted
