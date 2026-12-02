@@ -5269,7 +5269,7 @@ index 037a2d1c..aab051a4 100644
      tracks.first_mut().unwrap().collapse();
      tracks.last_mut().unwrap().collapse();
 diff --git a/src/compute/grid/mod.rs b/src/compute/grid/mod.rs
-index f0109c6e..6724dcc9 100644
+index f0109c6e..94ee69c0 100644
 --- a/src/compute/grid/mod.rs
 +++ b/src/compute/grid/mod.rs
 @@ -36,15 +36,22 @@ pub(crate) use types::{GridCoordinate, GridLine, OriginZeroLine, MAX_GRID_TRACKS
@@ -6431,7 +6431,7 @@ index f0109c6e..6724dcc9 100644
              } else {
                  item_overflow_rect
                      .union(Rect { right: if direction.is_rtl() { client_width } else { 0.0 }, ..Rect::ZERO })
-@@ -926,25 +1495,102 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -926,25 +1495,130 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
          return output;
      }
  
@@ -6460,9 +6460,8 @@ index f0109c6e..6724dcc9 100644
 -            first_row_items.find(|item| item.participates_in_baseline_alignment()).unwrap_or(first_item)
 +            first_row_items.find(|item| first_group(item)).unwrap_or(first_item)
          };
--
--        Some(item.y_position + item.baseline.unwrap_or(item.height))
 +        let mut first = item.y_position + item.baseline.unwrap_or(item.height);
++        let mut dominant = item.dominant_baseline.map(|baseline| item.y_position + baseline);
 +        // pyro: when no item of the first row is in a first-baseline group but some are in a last-baseline group,
 +        // the container's first baseline is their shared (last) baseline, as in Blink (WPT css-flexbox
 +        // `flex-align-baseline-grid-001`): the row's baseline-aligned items generate the set, whatever their side.
@@ -6474,6 +6473,14 @@ index f0109c6e..6724dcc9 100644
 +                .reduce(f32::max)
 +            {
 +                first = shared;
++            }
++            if let Some(shared) = items
++                .iter()
++                .filter(|item| item.row_indexes.start == first_row && item.participates_in_baseline_alignment())
++                .filter_map(|item| item.dominant_last_baseline.map(|baseline| item.y_position + baseline))
++                .reduce(f32::max)
++            {
++                dominant = Some(shared);
 +            }
 +        }
 +        // pyro: a table's is its first row's: the lowest baseline of its baseline-aligned cells that have one,
@@ -6489,11 +6496,17 @@ index f0109c6e..6724dcc9 100644
 +            if let Some(baseline) = aligned.or_else(|| lowest(&mut row_cells().map(|item| item.y_position + item.content_bottom))) {
 +                first = baseline;
 +            }
++            let aligned_dom = lowest(&mut row_cells()
++                .filter(|item| item.table_baseline)
++                .filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline)));
++            if let Some(baseline) = aligned_dom
++                .or_else(|| lowest(&mut row_cells().filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline))))
++            {
++                dominant = Some(baseline);
++            }
 +        }
-+        // pyro: and in the item's dominant baseline, where it has one (a cell of a vertical table).
-+        // (A grid keeps its alphabetic baseline, as in Blink; a table exports its cells'.)
-+        let dominant = item.dominant_baseline.filter(|_| table_rows).map(|baseline| item.y_position + baseline);
-+
+ 
+-        Some(item.y_position + item.baseline.unwrap_or(item.height))
 +        // pyro: the last baseline from the last row (css-grid-1 §10.1): its items in a last-baseline group, else
 +        // its last item in grid order
 +        let last_row = items.iter().map(|item| item.row_indexes.end).max().unwrap();
@@ -6503,6 +6516,7 @@ index f0109c6e..6724dcc9 100644
 +        let last_row_items = || items.iter().filter(|item| item.row_indexes.end == last_row);
 +        let item = last_row_items().find(|item| last_group(item)).or_else(|| last_row_items().last()).unwrap();
 +        let mut last = item.y_position + item.last_baseline.unwrap_or(item.height);
++        let mut dominant_last = item.dominant_last_baseline.map(|baseline| item.y_position + baseline);
 +        // pyro: when no item of the last row is in a last-baseline group but some are in a first-baseline group,
 +        // the container's last baseline is their shared (first) baseline, as in Blink: the last row's
 +        // baseline-aligned items generate the set, whatever their side (probe: flex parent `align-items: last
@@ -6514,6 +6528,13 @@ index f0109c6e..6724dcc9 100644
 +                .reduce(f32::max)
 +            {
 +                last = shared;
++            }
++            if let Some(shared) = last_row_items()
++                .filter(|item| item.participates_in_baseline_alignment())
++                .filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline))
++                .reduce(f32::max)
++            {
++                dominant_last = Some(shared);
 +            }
 +        }
 +        // pyro: a table's last baseline is its LAST row's, found as the first one is in its first row: the lowest
@@ -6534,14 +6555,20 @@ index f0109c6e..6724dcc9 100644
 +            if let Some(baseline) = aligned.or_else(|| lowest(&mut row_cells().map(|item| item.y_position + item.content_bottom))) {
 +                last = baseline;
 +            }
++            let aligned_dom = lowest(&mut row_cells()
++                .filter(|item| item.table_baseline)
++                .filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline)));
++            if let Some(baseline) = aligned_dom
++                .or_else(|| lowest(&mut row_cells().filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline))))
++            {
++                dominant_last = Some(baseline);
++            }
 +        }
-+        // pyro: and its last one, from the item the last baseline came from (a cell of a vertical table)
-+        let dominant_last = item.dominant_last_baseline.filter(|_| table_rows).map(|baseline| item.y_position + baseline);
 +        (Some(first), Some(last), dominant, dominant_last)
      };
  
      // A scroll container's own padding at the end of the content is part of its scrollable
-@@ -954,12 +1600,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -954,12 +1628,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
      let scrollable_overflow_rect = {
          let client_width = (container_border_box.width - border.horizontal_axis_sum() - scrollbar_gutter.x).max(0.0);
          let overflow_rect = if is_scroll_container {
@@ -6562,7 +6589,7 @@ index f0109c6e..6724dcc9 100644
          } else {
              item_overflow_rect.union(Rect { right: if direction.is_rtl() { client_width } else { 0.0 }, ..Rect::ZERO })
          };
-@@ -976,13 +1624,86 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -976,13 +1652,86 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
      let mut output = LayoutOutput::from_sizes_and_baselines(
          container_border_box,
          scrollable_overflow_rect,
@@ -6650,7 +6677,7 @@ index f0109c6e..6724dcc9 100644
  /// Resolve the static-position rectangle (the grid area determined by the grid-placement
  /// properties) for an out-of-flow child of a positioned grid container.
  ///
-@@ -1298,6 +2019,10 @@ pub struct DetailedGridTracksInfo<S: CheapCloneStr = DefaultCheapStr> {
+@@ -1298,6 +2047,10 @@ pub struct DetailedGridTracksInfo<S: CheapCloneStr = DefaultCheapStr> {
      /// [`DetailedGridTracksInfo::iter_line_names`] for indices relative to the full grid
      /// (including implicit tracks). Empty if the grid has no named lines.
      pub line_names: GridLineNames<S>,
@@ -6661,7 +6688,7 @@ index f0109c6e..6724dcc9 100644
  }
  
  impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
-@@ -1337,6 +2062,7 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
+@@ -1337,6 +2090,7 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
              collapsed_tracks,
              empty_axis_line,
              line_names,
@@ -6669,7 +6696,7 @@ index f0109c6e..6724dcc9 100644
          }
      }
  
-@@ -1380,6 +2106,16 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
+@@ -1380,6 +2134,16 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
              out.write_char(']')
          }
  
@@ -6686,7 +6713,7 @@ index f0109c6e..6724dcc9 100644
          if self.positions.is_empty() {
              return out.write_str("none");
          }
-@@ -1425,6 +2161,8 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
+@@ -1425,6 +2189,8 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
  /// This matches the Chrome and Firefox's format as of 2nd Jan 2024.
  #[derive(Debug, Clone, PartialEq)]
  pub struct DetailedGridItemsInfo {
@@ -6695,7 +6722,7 @@ index f0109c6e..6724dcc9 100644
      /// row-start with 1-indexed grid line numbers
      pub row_start: u16,
      /// row-end with 1-indexed grid line numbers
-@@ -1447,6 +2185,7 @@ impl DetailedGridItemsInfo {
+@@ -1447,6 +2213,7 @@ impl DetailedGridItemsInfo {
          }
  
          DetailedGridItemsInfo {
@@ -6703,7 +6730,7 @@ index f0109c6e..6724dcc9 100644
              row_start: to_one_indexed_grid_line(grid_item.row_indexes.start),
              row_end: to_one_indexed_grid_line(grid_item.row_indexes.end),
              column_start: to_one_indexed_grid_line(grid_item.column_indexes.start),
-@@ -1454,3 +2193,187 @@ impl DetailedGridItemsInfo {
+@@ -1454,3 +2221,187 @@ impl DetailedGridItemsInfo {
          }
      }
  }
