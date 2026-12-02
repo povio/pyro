@@ -135,7 +135,7 @@ impl ElementCx<'_, '_> {
             // below; a box a break goes through is sliced; a box another column holds is left to
             // it (`PaintContext::column_range`, `draw_paint_child`). (Vertical writing modes keep
             // the clip.)
-            let unclipped = !single && (vertical.is_none() || !columns.first_after_spanner.is_empty());
+            let unclipped = !single;
             if unclipped {
                 self.context.layer_manager.maybe_pop_layer(scene, pushed);
             }
@@ -274,7 +274,7 @@ impl ElementCx<'_, '_> {
             let layout = *node.final_layout();
             let top = origin.y as f32 + layout.location.y;
             let bottom = top + layout.size.height;
-            if !(top < at - 0.01 && bottom > at + 0.01) {
+            if !(top < at - 0.01 && bottom - layout.border.bottom > at + 0.01) {
                 continue;
             }
             let at_box = origin + Vec2::new(layout.location.x as f64, layout.location.y as f64);
@@ -391,7 +391,7 @@ impl ElementCx<'_, '_> {
             let layout = *node.final_layout();
             let top = origin.y as f32 + layout.location.y;
             let bottom = top + layout.size.height;
-            if !(top < at - 0.01 && bottom > at + 0.01) {
+            if !(top < at - 0.01 && bottom - layout.border.bottom > at + 0.01) {
                 continue;
             }
             let at_box = origin + Vec2::new(layout.location.x as f64, layout.location.y as f64);
