@@ -2083,6 +2083,47 @@ pub mod animation_range {
     }
 }
 
+// pyro: helper for `timeline-trigger-*-range` shorthands: a simplified pure-percentage `calc()`
+// equal to 0% (start) or 100% (end) is omitted just like a bare percentage.
+fn trigger_range_lp_equals_percentage(
+    lp: &crate::values::specified::LengthPercentage,
+    v: f32,
+) -> bool {
+    use crate::values::generics::calc::GenericCalcNode;
+    use crate::values::specified::{calc::Leaf, LengthPercentage};
+    match lp {
+        LengthPercentage::Percentage(p) => p.get() == v,
+        LengthPercentage::Calc(c) => matches!(
+            &c.0.node,
+            GenericCalcNode::Leaf(Leaf::Percentage(p)) if p.value.get() == v
+        ),
+        _ => false,
+    }
+}
+
+fn serialize_trigger_range_value<W: fmt::Write>(
+    value: &crate::values::specified::animation::AnimationRangeValue,
+    dest: &mut CssWriter<W>,
+    default: f32,
+) -> fmt::Result {
+    use crate::values::specified::animation::TimelineRangeName;
+    if matches!(value.name, TimelineRangeName::Normal) {
+        return dest.write_str("normal");
+    }
+    if matches!(value.name, TimelineRangeName::Auto) {
+        return dest.write_str("auto");
+    }
+    if matches!(value.name, TimelineRangeName::None) {
+        return value.lp.to_css(dest);
+    }
+    value.name.to_css(dest)?;
+    if !trigger_range_lp_equals_percentage(&value.lp, default) {
+        dest.write_char(' ')?;
+        value.lp.to_css(dest)?;
+    }
+    Ok(())
+}
+
 // pyro: timeline triggers (css-animations-2): `timeline-trigger-activation-range`, the same
 // shape as `animation-range` (an omitted end is the start's range name at 100%, else `normal`).
 pub mod timeline_trigger_activation_range {
@@ -2137,7 +2178,6 @@ pub mod timeline_trigger_activation_range {
         where
             W: fmt::Write,
         {
-            use crate::values::specified::length::EqualsPercentage;
             let starts = &self.timeline_trigger_activation_range_start.0;
             let ends = &self.timeline_trigger_activation_range_end.0;
             if starts.len() != ends.len() {
@@ -2148,12 +2188,13 @@ pub mod timeline_trigger_activation_range {
                 if i != 0 {
                     dest.write_str(", ")?;
                 }
-                start.to_css(dest)?;
-                let can_omit_end = (start.0.name == end.0.name && end.0.lp.equals_percentage(1.0))
+                super::serialize_trigger_range_value(&start.0, dest, 0.0)?;
+                let can_omit_end = (start.0.name == end.0.name
+                    && super::trigger_range_lp_equals_percentage(&end.0.lp, 1.0))
                     || (start.0.name.is_none() && end.0.name.is_normal());
                 if !can_omit_end {
                     dest.write_char(' ')?;
-                    end.to_css(dest)?;
+                    super::serialize_trigger_range_value(&end.0, dest, 1.0)?;
                 }
             }
             Ok(())
@@ -2218,7 +2259,6 @@ pub mod timeline_trigger_active_range {
             W: fmt::Write,
         {
             use crate::values::specified::animation::TimelineRangeName;
-            use crate::values::specified::length::EqualsPercentage;
             let starts = &self.timeline_trigger_active_range_start.0;
             let ends = &self.timeline_trigger_active_range_end.0;
             if starts.len() != ends.len() {
@@ -2229,16 +2269,16 @@ pub mod timeline_trigger_active_range {
                 if i != 0 {
                     dest.write_str(", ")?;
                 }
-                start.to_css(dest)?;
+                super::serialize_trigger_range_value(&start.0, dest, 0.0)?;
                 // pyro: Chrome leaves out a trailing `auto` end whatever the start (WPT
                 // timeline-trigger-active-range-shorthand), and the end a named start implies.
                 let can_omit_end = end.0.name == TimelineRangeName::Auto
                     || (!matches!(start.0.name, TimelineRangeName::Normal | TimelineRangeName::None)
                         && start.0.name == end.0.name
-                        && end.0.lp.equals_percentage(1.0));
+                        && super::trigger_range_lp_equals_percentage(&end.0.lp, 1.0));
                 if !can_omit_end {
                     dest.write_char(' ')?;
-                    end.to_css(dest)?;
+                    super::serialize_trigger_range_value(&end.0, dest, 1.0)?;
                 }
             }
             Ok(())

@@ -373,6 +373,10 @@ pub struct Layout {
     /// origin is at its end (right-to-left, `row-reverse`, `column-reverse`, ...), as CSSOM View
     /// and Blitz's scroll offsets have them.
     element_scroll: FxHashMap<NodeId, (i32, i32)>,
+    /// Saved element scroll offsets while an axis temporarily stops being a scroll container
+    /// (e.g. `overflow: visible`), restored when it becomes scrollable again (matches Blink's
+    /// `SavedScrollOffset`).
+    saved_element_scroll: FxHashMap<NodeId, (i32, i32)>,
     /// The direction of each scroll container's last scroll on each axis (the viewport under
     /// `None`): -1 when the offset decreased (towards the top or left), 1 when it increased, 0
     /// before the first move on that axis. `scroll-state(scrolled)` queries it (CSS Conditional 5
@@ -726,6 +730,7 @@ impl Layout {
             scroll_pushed_at: std::cell::Cell::new(f64::NEG_INFINITY),
             timeline_epoch: std::cell::Cell::new(0),
             element_scroll: FxHashMap::default(),
+            saved_element_scroll: FxHashMap::default(),
             scroll_directions: FxHashMap::default(),
             scroll_targets: FxHashMap::default(),
             scroll_anchors: FxHashMap::default(),
@@ -4955,6 +4960,7 @@ impl Layout {
             return false;
         }
         self.element_scroll.insert(el, (x, y));
+        self.saved_element_scroll.remove(&el);
         // (As the viewport's: a relative scroll's direction only.)
         if matches!(write, ScrollWrite::By { .. }) {
             self.note_scroll_direction(Some(el), current, (x, y));
@@ -5681,6 +5687,7 @@ impl Layout {
             let y = ty.map_or(current.1, |t| self.clamp_scroll(dom, el, Axis::Height, t));
             if (x, y) != current {
                 self.element_scroll.insert(el, (x, y));
+        self.saved_element_scroll.remove(&el);
                 self.scroll_generation = self.scroll_generation.wrapping_add(1);
                 if !moved.contains(&ScrollTarget::Container(el)) {
                     moved.push(ScrollTarget::Container(el));
@@ -6195,6 +6202,7 @@ impl Layout {
             let y = ty.map_or(0, |t| self.clamp_scroll(dom, el, Axis::Height, t));
             if (x, y) != (0, 0) {
                 self.element_scroll.insert(el, (x, y));
+        self.saved_element_scroll.remove(&el);
                 self.scroll_generation = self.scroll_generation.wrapping_add(1);
                 if !self.initial_target_moves.contains(&ScrollTarget::Container(el)) {
                     self.initial_target_moves.push(ScrollTarget::Container(el));
@@ -6339,6 +6347,7 @@ impl Layout {
     pub fn has_scroll_offsets(&self) -> bool {
         self.window_scroll != (0, 0)
             || self.element_scroll.values().any(|&o| o != (0, 0))
+            || !self.saved_element_scroll.is_empty()
             || !self.snapped.is_empty()
             || self.pseudo_scroll.values().any(|&o| o != (0, 0))
     }
@@ -6359,12 +6368,47 @@ impl Layout {
         if !self.snapped.is_empty() {
             self.resnap(dom, &mut moved);
         }
+        // Restore saved scroll offsets for elements that became scrollable again.
+        if !self.saved_element_scroll.is_empty() {
+            let saved: Vec<(NodeId, (i32, i32))> = self.saved_element_scroll.iter().map(|(&k, &v)| (k, v)).collect();
+            for (el, (sx, sy)) in saved {
+                if !dom.is_connected(el).unwrap_or(false) || !self.is_visible(dom, el) || self.contents_skipped(dom, el) {
+                    continue;
+                }
+                let can_x = sx != 0 && self.axis_scrolls(dom, el, Axis::Width);
+                let can_y = sy != 0 && self.axis_scrolls(dom, el, Axis::Height);
+                if can_x || can_y {
+                    let cur = self.element_scroll.get(&el).copied().unwrap_or((0, 0));
+                    let nx = if can_x { self.clamp_scroll(dom, el, Axis::Width, sx as i64) } else { cur.0 };
+                    let ny = if can_y { self.clamp_scroll(dom, el, Axis::Height, sy as i64) } else { cur.1 };
+                    let rem = (if can_x { 0 } else { sx }, if can_y { 0 } else { sy });
+                    if rem == (0, 0) {
+                        self.saved_element_scroll.remove(&el);
+                    } else {
+                        self.saved_element_scroll.insert(el, rem);
+                    }
+                    if (nx, ny) != cur {
+                        self.element_scroll.insert(el, (nx, ny));
+                        self.scroll_generation = self.scroll_generation.wrapping_add(1);
+                        if !moved.contains(&ScrollTarget::Container(el)) {
+                            moved.push(ScrollTarget::Container(el));
+                        }
+                    }
+                }
+            }
+        }
         let mut scrolled: Vec<(NodeId, (i32, i32))> =
             self.element_scroll.iter().filter(|(_, &o)| o != (0, 0)).map(|(&k, &v)| (k, v)).collect();
         scrolled.sort_by_key(|(k, _)| (k.idx, k.gen));
         for (el, (x, y)) in scrolled {
             if !dom.is_connected(el).unwrap_or(false) || !self.is_visible(dom, el) || self.contents_skipped(dom, el) {
                 continue;
+            }
+            if x != 0 && !self.axis_scrolls(dom, el, Axis::Width) {
+                self.saved_element_scroll.entry(el).or_insert((0, 0)).0 = x;
+            }
+            if y != 0 && !self.axis_scrolls(dom, el, Axis::Height) {
+                self.saved_element_scroll.entry(el).or_insert((0, 0)).1 = y;
             }
             let limit = |layout: &Self, axis: Axis, v: i32| {
                 if v == 0 {
@@ -7065,7 +7109,18 @@ impl Layout {
     /// `scroll-margin` (CSS Scroll Snap 1 § 4.1, the scroll snap area, which CSSOM View's
     /// "scroll an element into view" aligns).
     fn scroll_margin_rect(&self, dom: &Dom, el: NodeId) -> Rect {
-        let r = self.bounding_client_rect(dom, el);
+        self.scroll_margin_rect_clipped(dom, el, None)
+    }
+
+    fn scroll_margin_rect_clipped(&self, dom: &Dom, el: NodeId, clip: Option<Rect>) -> Rect {
+        let mut r = self.bounding_client_rect(dom, el);
+        if let Some(c) = clip {
+            let left = r.left().max(c.left());
+            let top = r.top().max(c.top());
+            let right = r.right().min(c.right()).max(left);
+            let bottom = r.bottom().min(c.bottom()).max(top);
+            r = Rect { x: left, y: top, width: right - left, height: bottom - top };
+        }
         // (`getComputedStyle` gives the length unzoomed; the rect is in zoomed px.)
         let zoom = self.style.stylo_style(dom, el).map_or(1.0, |style| f64::from(style.effective_zoom.value()));
         let margin = |side: &str| {
@@ -7197,6 +7252,7 @@ impl Layout {
         // containing block chain scroll it (an absolutely positioned box is not moved by a scroller
         // between it and its containing block: the chain `for_each_clip` follows for clips).
         let mut escape = self.clip_escape(dom, el);
+        let mut clip_box: Option<Rect> = None;
         while let Some(node) = cur {
             if self.is_root_container(dom, node) {
                 break;
@@ -7220,7 +7276,7 @@ impl Layout {
             let any = self.is_scroll_container(dom, node);
             let mut axes = ScrollAxes { x: any, y: any };
             let explicit = !script && self.element_scroll.contains_key(&node);
-            let target = self.scroll_margin_rect(dom, el);
+            let target = self.scroll_margin_rect_clipped(dom, el, clip_box);
             // From the scrollport (the padding box) in the container's own px, as
             // Blink's scroll into view measures for script and for an action's reveal alike.
             let (x, width, y, height) = self.rect_in_scrollport(dom, node, target);
@@ -7257,6 +7313,25 @@ impl Layout {
                 if nearest {
                     return moved;
                 }
+                if any {
+                    let c = self.bounding_client_rect(dom, node);
+                    let port = Rect {
+                        x: c.left() + self.client_left(dom, node),
+                        y: c.top() + self.client_top(dom, node),
+                        width: self.client_width(dom, node),
+                        height: self.client_height(dom, node),
+                    };
+                    clip_box = Some(match clip_box {
+                        Some(prev) => {
+                            let left = prev.left().max(port.left());
+                            let top = prev.top().max(port.top());
+                            let right = prev.right().min(port.right()).max(left);
+                            let bottom = prev.bottom().min(port.bottom()).max(top);
+                            Rect { x: left, y: top, width: right - left, height: bottom - top }
+                        }
+                        None => port,
+                    });
+                }
             }
             escape = self.clip_escape(dom, node);
             cur = flat_parent(node);
@@ -7265,7 +7340,7 @@ impl Layout {
         if self.layout_box(dom, el).is_some_and(|b| b.fixed) {
             return moved;
         }
-        let target = self.scroll_margin_rect(dom, el);
+        let target = self.scroll_margin_rect_clipped(dom, el, clip_box);
         // pyro: into the viewport's scrollport: less its classic scrollbar gutters (Chrome: WPT
         // css-overflow `scrollbar-gutter-scroll-into-view`).
         let [gl, gt, gr, gb] =

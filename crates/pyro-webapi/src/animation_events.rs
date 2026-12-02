@@ -238,6 +238,9 @@ pub(crate) struct State {
     /// A style change event canceled a running transition: the `CSSTransition` objects script
     /// holds are told ([`sync_canceled_runs`]), so that their `ready` rejects and they go idle.
     runs_canceled: Cell<bool>,
+    /// Last computed `::marker` style of `display: list-item` elements (since `::marker` is not an
+    /// eager pseudo in Stylo, we diff it here when the host element's style changes).
+    marker_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
 }
 
 /// A CSS animation or transition `getAnimations()` lists.
@@ -360,6 +363,7 @@ impl State {
         self.rules.borrow_mut().take();
         self.hidden_roots.borrow_mut().clear();
         self.hidden_content.borrow_mut().clear();
+        self.marker_before.borrow_mut().clear();
         self.scripted.borrow_mut().clear();
         self.smil.clear();
         self.bump();
@@ -1354,10 +1358,11 @@ fn transitions_from_changes(
     // event, with their px then and now.
     let mut evals: FxHashMap<NodeId, ([Option<f32>; 10], [Option<f32>; 10])> =
         style.take_anchor_evals(dom).into_iter().map(|(el, before, after)| (el, (before, after))).collect();
-    if changes.is_empty() && evals.is_empty() {
+    let rules = state.rules(dom, style);
+    let has_marker_rules = rules.has_marker_rules();
+    if changes.is_empty() && evals.is_empty() && !has_marker_rules {
         return;
     }
-    let rules = state.rules(dom, style);
     let mut starting = Starting::default();
     let mut hidden = FxHashSet::default();
     for (el, pseudo, before, now) in changes {
@@ -1370,8 +1375,8 @@ fn transitions_from_changes(
         // element's style change event is its own; one that comes or goes has no before-change
         // style, css-transitions-1 §3).
         if let Some(pseudo) = pseudo {
-            let generates = pyro_dom::timing::generates_pseudo_box;
-            if generates(&before) && generates(&now) && !displays_none_or_hidden(dom, style, el) {
+            let generates = pyro_dom::timing::generates_pseudo_box_for;
+            if generates(pseudo, &before) && generates(pseudo, &now) && !displays_none_or_hidden(dom, style, el) {
                 start_transitions_of(state, dom, style, &rules, el, Some(pseudo), &before, &now, now_ms, &mut starting);
             }
             continue;
@@ -1418,12 +1423,12 @@ fn transitions_from_changes(
             // (Its `::before` and `::after` too: their own starting styles, as they come to
             // generate a box with it.)
             if !is_none {
-                for pseudo in [PseudoElement::Before, PseudoElement::After] {
+                for pseudo in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker] {
                     let (Some(start), Some(now)) = (style.pseudo_starting_style(dom, el, pseudo), style.pseudo_style(dom, el, pseudo, false)) else {
                         continue;
                     };
-                    let generates = pyro_dom::timing::generates_pseudo_box;
-                    if generates(&start) && generates(&now) && !displays_none_or_hidden(dom, style, el) {
+                    let generates = pyro_dom::timing::generates_pseudo_box_for;
+                    if generates(pseudo, &start) && generates(pseudo, &now) && !displays_none_or_hidden(dom, style, el) {
                         start_transitions_of(state, dom, style, &rules, el, Some(pseudo), &start, &now, now_ms, &mut starting);
                     }
                 }
@@ -1443,6 +1448,27 @@ fn transitions_from_changes(
         }
         let (before, now) = anchor_px_pair(&now, &now, &px_before, &px_now);
         start_transitions(state, dom, style, &rules, el, &before, &now, now_ms, &mut starting);
+    }
+    if has_marker_rules {
+        let generates = pyro_dom::timing::generates_pseudo_box_for;
+        for el in rules.marker_candidates(dom, style.document()) {
+            if !dom.in_document_tree(el) || hidden.contains(&el) || displays_none_or_hidden(dom, style, el) {
+                state.marker_before.borrow_mut().remove(&el);
+                continue;
+            }
+            let Some(m_now) = style.pseudo_style(dom, el, PseudoElement::Marker, false) else {
+                state.marker_before.borrow_mut().remove(&el);
+                continue;
+            };
+            let prev = state.marker_before.borrow_mut().insert(el, m_now.clone());
+            if let Some(m_before) = prev {
+                if generates(PseudoElement::Marker, &m_before) && generates(PseudoElement::Marker, &m_now) {
+                    start_transitions_of(
+                        state, dom, style, &rules, el, Some(PseudoElement::Marker), &m_before, &m_now, now_ms, &mut starting,
+                    );
+                }
+            }
+        }
     }
     starting.commit(state, planned);
     if !hidden.is_empty() {
@@ -1557,7 +1583,7 @@ fn cancel_orphaned_transitions(
                 dom.is_alive(transition.el)
                     && style
                         .pseudo_style(dom, transition.el, pseudo, false)
-                        .is_none_or(|s| !pyro_dom::timing::generates_pseudo_box(&s))
+                        .is_none_or(|s| !pyro_dom::timing::generates_pseudo_box_for(pseudo, &s))
             });
         if !gone && !pseudo_gone {
             return true;

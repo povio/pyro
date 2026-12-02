@@ -81,21 +81,13 @@ impl TimingFunction {
             })
             .unwrap_or(StepPosition::End);
 
-        // TODO(Bug 2037743) - Enable calc()-expressions that can only be resolved at
-        // computed value time (due to relative lengths, sibling-index(), etc.).
-        let num_steps = match steps.resolve() {
-            Some(v) => v,
-            None => return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
-        };
-
-        // jump-none accepts a positive integer greater than 1.
-        // FIXME(emilio): The spec asks us to avoid rejecting it at parse
-        // time except until computed value time.
-        //
-        // It's not totally clear it's worth it though, and no other browser
-        // does this.
-        if position == StepPosition::JumpNone && num_steps <= 1 {
-            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        // pyro: allow calc() expressions that resolve at computed-value time
+        // (e.g., sibling-index(), relative lengths in sign()); clamp at computed-value time.
+        if let Some(num_steps) = steps.resolve() {
+            // jump-none accepts a positive integer greater than 1.
+            if position == StepPosition::JumpNone && num_steps <= 1 {
+                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+            }
         }
         Ok(GenericTimingFunction::Steps(steps, position))
     }
@@ -203,8 +195,15 @@ impl TimingFunction {
 
 impl ToComputedValue for TimingFunction {
     type ComputedValue = ComputedTimingFunction;
-    fn to_computed_value(&self, _: &Context) -> Self::ComputedValue {
-        self.to_computed_value_without_context()
+    fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
+        match self {
+            GenericTimingFunction::Steps(steps, pos) => {
+                let n = steps.to_computed_value(context);
+                let min = if *pos == StepPosition::JumpNone { 2 } else { 1 };
+                GenericTimingFunction::Steps(n.max(min), *pos)
+            },
+            _ => self.to_computed_value_without_context(),
+        }
     }
 
     fn from_computed_value(computed: &Self::ComputedValue) -> Self {
