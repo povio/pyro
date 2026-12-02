@@ -1644,6 +1644,7 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
                                             let destination = match ty {
                                                 pyro_js::ModuleType::Json => Destination::Json,
                                                 pyro_js::ModuleType::Text => Destination::Text,
+                                                _ if s.global_data::<ServiceWorkerGlobalScope>().is_some() => Destination::ServiceWorker,
                                                 _ => Destination::Script,
                                             };
                                             let policy = match graph_request {

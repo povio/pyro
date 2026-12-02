@@ -392,6 +392,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
             },
             "getNotifications" => QueryKind::GetNotifications { tag: a.get(1).to_string()? },
             "closeNotification" => QueryKind::CloseNotification(a.get(1).to_number()? as u64),
+            "navigate" => QueryKind::Navigate { client_id: a.get(1).to_string()?, url: a.get(2).to_string()? },
             other => return Err(JsError::Type(format!("unknown query {other}").into())),
         };
         QUERIES.with(|q| q.set(q.get() + 1));

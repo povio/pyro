@@ -92,9 +92,18 @@ const KEY: &str = "lpServiceWorker";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+struct PendingNavigate {
+    frame_id: String,
+    version_id: u64,
+    query_id: u64,
+    sw_origin: String,
+}
+
 thread_local! {
     /// This browser thread's live versions, for tasks their threads post back.
     static VERSIONS: RefCell<FxHashMap<u64, Weak<Version>>> = RefCell::default();
+    /// Pending `WindowClient.navigate(url)` calls awaiting frame commit.
+    static PENDING_NAVIGATES: RefCell<Vec<PendingNavigate>> = RefCell::default();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,6 +127,7 @@ pub(crate) enum QueryKind {
     ShowNotification { title: String, tag: String, options_json: String },
     GetNotifications { tag: String },
     CloseNotification(u64),
+    Navigate { client_id: String, url: String },
 }
 
 /// What a worker's thread tells the browser thread.
@@ -850,6 +860,27 @@ fn client_made(page: &Rc<PageDom>, reserved: Option<String>, created: Option<&py
     if inherited.is_some() {
         set_controller(&client, inherited);
     }
+    if let Some(frame_id) = page.request_context().frame_id {
+        let matched: Vec<PendingNavigate> = PENDING_NAVIGATES.with(|list| {
+            let mut list = list.borrow_mut();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < list.len() {
+                if list[i].frame_id == frame_id {
+                    out.push(list.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            out
+        });
+        for nav in matched {
+            if let Some(version) = VERSIONS.with(|v| v.borrow().get(&nav.version_id).and_then(Weak::upgrade)) {
+                let json = if client.origin == nav.sw_origin { client_json(&client) } else { "null".to_owned() };
+                version.run(move |s, _| crate::service_worker_scope::reply(s, nav.query_id, Ok(json)));
+            }
+        }
+    }
     Some(client)
 }
 
@@ -1072,6 +1103,12 @@ impl LoadRoute {
                     }
                     inner(ResponseEvent::Finished { encoded_len, decoded_len });
                 }
+                ResponseEvent::Failed(error) => {
+                    if let Some((version_id, poster)) = soft_update_info.take() {
+                        poster(Box::new(move || trigger_soft_update(version_id)));
+                    }
+                    inner(ResponseEvent::Failed(error));
+                }
                 other => inner(other),
             })
         };
@@ -1256,6 +1293,12 @@ pub(crate) fn deliver(version: u64, up: SwUp) {
         }
         SwUp::Done { kind, ok } => lifecycle_done(&version, kind, ok),
         SwUp::Query { id, kind } => {
+            if let QueryKind::Navigate { client_id, url } = kind {
+                if let Err(err) = start_client_navigate(&version, id, &client_id, url) {
+                    version.run(move |s, _| crate::service_worker_scope::reply(s, id, Err(err)));
+                }
+                return;
+            }
             let result = query(&version, kind);
             version.run(move |s, _| crate::service_worker_scope::reply(s, id, result));
         }
@@ -1507,7 +1550,64 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
             registration.notifications.borrow_mut().retain(|n| n.id != nid);
             Ok(String::new())
         }
+        QueryKind::Navigate { .. } => reply_error("TypeError", "Navigation is not supported."),
     }
+}
+
+fn start_client_navigate(
+    version: &Rc<Version>,
+    query_id: u64,
+    client_id: &str,
+    url: String,
+) -> Result<(), (String, String)> {
+    let Some(registration) = version.registration.upgrade() else {
+        return Err(("TypeError".into(), "The service worker is gone.".into()));
+    };
+    let is_active = registration.active.borrow().as_ref().is_some_and(|a| Rc::ptr_eq(a, version));
+    if !is_active || !matches!(version.state.get(), State::Activating | State::Activated) {
+        return Err(("TypeError".into(), "Only the active service worker can navigate clients.".into()));
+    }
+    let Some(context) = registration.context.upgrade() else {
+        return Err(("TypeError".into(), "The browser context is gone.".into()));
+    };
+    let registry = &context.service_workers;
+    let Some(client) = registry.live_clients().into_iter().find(|c| c.id == client_id && registration.shares_storage(c)) else {
+        return Err(("TypeError".into(), "Could not locate window client.".into()));
+    };
+    let controlled = client.controller.borrow().as_ref().is_some_and(|c| Rc::ptr_eq(c, version));
+    if !controlled {
+        return Err(("TypeError".into(), "This client is not controlled by the active service worker.".into()));
+    }
+    let Some(page) = client.page.upgrade().filter(|p| !p.is_disposed()) else {
+        return Err(("TypeError".into(), "The window client is closed.".into()));
+    };
+    let Some(frame_id) = page.request_context().frame_id else {
+        return Err(("TypeError".into(), "The window client has no frame.".into()));
+    };
+    PENDING_NAVIGATES.with(|list| {
+        list.borrow_mut().push(PendingNavigate {
+            frame_id,
+            version_id: version.id,
+            query_id,
+            sw_origin: registration.origin.clone(),
+        });
+    });
+    page.navigate(crate::page::NavigationRequest {
+        url,
+        target: None,
+        method: "GET".into(),
+        body: None,
+        content_type: None,
+        opener: false,
+        popup: None,
+        window_features: Default::default(),
+        referrer_policy: None,
+        source: None,
+        form_entries: None,
+        replace: false,
+        user_initiated: false,
+    });
+    Ok(())
 }
 
 /// `NavigationPreloadManager` of `registration` (https://w3c.github.io/ServiceWorker/#navigation-preload-manager):
@@ -2278,7 +2378,7 @@ fn trigger_soft_update(version_id: u64) {
 }
 
 thread_local! {
-    static IMPORT_FINISHERS: RefCell<FxHashMap<u64, Box<dyn FnOnce(bool)>>> = RefCell::default();
+    static IMPORT_FINISHERS: RefCell<FxHashMap<u64, Box<dyn FnOnce(bool, bool)>>> = RefCell::default();
 }
 
 fn check_imported_scripts(
@@ -2293,12 +2393,17 @@ fn check_imported_scripts(
     settle: Settle,
 ) {
     let total = imports.len();
-    let shared = Arc::new(Mutex::new((total, false)));
+    let shared = Arc::new(Mutex::new((total, false, false)));
     let (page_weak, reg_weak) = (Rc::downgrade(page), Rc::downgrade(registration));
-    let on_done: Box<dyn FnOnce(bool)> = Box::new(move |changed| {
+    let on_done: Box<dyn FnOnce(bool, bool)> = Box::new(move |changed, any_failed| {
         let Some(registration) = reg_weak.upgrade() else { return };
         if !changed {
             settle.registration(&registration);
+            end_update(&registration);
+            return;
+        }
+        if any_failed {
+            settle.done(reply_error("TypeError", "An imported script failed to load during service worker update."));
             end_update(&registration);
             return;
         }
@@ -2325,20 +2430,22 @@ fn check_imported_scripts(
     for (import_url_str, old_bytes, is_module) in imports {
         let Ok(import_url) = pyro_net::Url::parse(&import_url_str) else {
             let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.2 = true;
             g.0 -= 1;
             if g.0 == 0 {
-                let changed = g.1;
+                let (changed, failed) = (g.1, g.2);
                 drop(g);
                 let poster = poster.clone();
                 poster(Box::new(move || {
                     if let Some(cb) = IMPORT_FINISHERS.with(|m| m.borrow_mut().remove(&token)) {
-                        cb(changed);
+                        cb(changed, failed);
                     }
                 }));
             }
             continue;
         };
-        let mut req = Request::get(import_url, Destination::Script);
+        let dest = if is_module { Destination::ServiceWorker } else { Destination::Script };
+        let mut req = Request::get(import_url, dest);
         req.mode = if is_module { RequestMode::Cors } else { RequestMode::NoCors };
         req.credentials = if is_module { pyro_net::Credentials::Omit } else { pyro_net::Credentials::SameOrigin };
         req.origin = Some(origin.clone());
@@ -2369,18 +2476,22 @@ fn check_imported_scripts(
                     }
                     ResponseEvent::Finished { .. } | ResponseEvent::Failed(_) => {
                         finished = true;
+                        let failed = !ok_status;
                         let is_diff = ok_status && buf.as_slice() != old_bytes.as_ref();
                         let mut g = shared_c.lock().unwrap_or_else(|e| e.into_inner());
                         if is_diff {
                             g.1 = true;
                         }
+                        if failed {
+                            g.2 = true;
+                        }
                         g.0 -= 1;
                         if g.0 == 0 {
-                            let changed = g.1;
+                            let (changed, any_failed) = (g.1, g.2);
                             drop(g);
                             poster_c(Box::new(move || {
                                 if let Some(cb) = IMPORT_FINISHERS.with(|m| m.borrow_mut().remove(&token)) {
-                                    cb(changed);
+                                    cb(changed, any_failed);
                                 }
                             }));
                         }
