@@ -398,6 +398,8 @@ fn caret_point(
             forward
         } else if is_text(dom, backward.0) {
             backward
+        } else if start.0 == backward.0 {
+            start
         } else {
             (backward.0, 0)
         }

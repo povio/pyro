@@ -583,7 +583,7 @@ fn custom_counter_marker(doc: &BaseDocument, item: NodeId, list_style_type: &Lis
     let CounterStyle::Name(name) = &list_style_type.0 else {
         return None;
     };
-    super::counters::Lookup::new(doc, item).marker(&name.0, number).map(Marker::String)
+    super::counters::Lookup::for_list_style_type(doc, item).marker(&name.0, number).map(Marker::String)
 }
 
 // Determine the marker to render for a given list style type
