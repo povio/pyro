@@ -1293,6 +1293,7 @@ pub(crate) fn layout_flush(page: &Rc<PageDom>, el: NodeId) {
         if state.idle_layout_stamp.get() == Some(stamp)
             && !dom.smil_seen()
             && !state.listed.get()
+            && layout.style().engine_current(&dom)
         {
             return;
         }

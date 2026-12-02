@@ -111,7 +111,7 @@ impl BaseDocument {
     }
 
     fn has_queried_container_units(&self) -> bool {
-        !self.container_unit_nodes.is_empty()
+        (!self.container_unit_nodes.is_empty() || !self.sampled_animations.is_empty())
             && !self.nodes.container_query_sizes.lock().unwrap().is_empty()
     }
 
@@ -274,10 +274,13 @@ impl BaseDocument {
             if pass == 0
                 && self.incremental_layout
                 && self.nodes.geometry_generation() > 0
-                && !self.has_layout_damage
+                && !self.has_layout_damage()
                 && !self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS)
                 && !self.scroll_markers_dirty
-                && (root_damage.is_empty() || root_damage == style::selector_parser::RestyleDamage::REPAINT)
+                && !self.marker_counters_pending
+                && root_damage == style::selector_parser::RestyleDamage::REPAINT
+                && self.nodes.scroll_state_queries.lock().unwrap().is_empty()
+                && self.nodes.container_query_sizes.lock().unwrap().is_empty()
             {
                 self.resolve_deferred_tasks();
                 self.flush_pending_style_images();

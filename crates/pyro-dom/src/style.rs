@@ -2427,12 +2427,16 @@ impl StyleEngine {
     pub fn computed_color(&self, dom: &Dom, el: NodeId) -> Option<String> {
         let style = self.stylo_style(dom, el)?;
         let c = style.get_inherited_text().color;
-        if c.is_legacy_syntax() && c.alpha() == Some(1.0) {
-            let srgb = c.to_color_space(style::color::ColorSpace::Srgb);
-            let r = (srgb.c0().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8;
-            let g = (srgb.c1().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8;
-            let b = (srgb.c2().unwrap_or(0.0).clamp(0.0, 1.0) * 255.0).round() as u8;
-            return Some(format!("rgb({r}, {g}, {b})"));
+        if c.color_space == style::color::ColorSpace::Srgb
+            && c.is_legacy_syntax()
+            && c.alpha() == Some(1.0)
+        {
+            if let (Some(c0), Some(c1), Some(c2)) = (c.c0(), c.c1(), c.c2()) {
+                let r = (c0.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let g = (c1.clamp(0.0, 1.0) * 255.0).round() as u8;
+                let b = (c2.clamp(0.0, 1.0) * 255.0).round() as u8;
+                return Some(format!("rgb({r}, {g}, {b})"));
+            }
         }
         crate::stylo::serialize(&style, "color")
     }

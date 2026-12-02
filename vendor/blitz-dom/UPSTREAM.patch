@@ -7243,7 +7243,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                      ..Default::default()
                  };
  
-@@ -1489,22 +3344,38 @@
+@@ -1489,23 +3344,40 @@
                  global_font_ctx
                      .collection
                      .register_fonts(font.clone(), Some(info_override));
@@ -7293,9 +7293,11 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
 -
 -                // TODO: see if we can only invalidate if resolved fonts may have changed
                  self.invalidate_inline_contexts();
++                self.mark_all_damaged();
              }
              Resource::None => {
-@@ -1513,6 +3384,49 @@
+                 // Do nothing
+@@ -1513,6 +3385,49 @@
          }
      }
  
@@ -7345,7 +7347,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Cache a loaded image and apply it to all nodes waiting on it
      /// (`<img>` elements, `background-image` layers and `mask-image` layers).
      fn apply_loaded_image(&mut self, url: &str, image: ImageData) {
-@@ -1541,25 +3455,97 @@
+@@ -1541,25 +3456,97 @@
                      if element.custom_widget_data().is_some() {
                          continue;
                      }
@@ -7448,7 +7450,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                  }
              }
          }
-@@ -1580,7 +3566,75 @@
+@@ -1580,7 +3567,75 @@
          self.snapshot_node_impl(node_id, None)
      }
  
@@ -7524,7 +7526,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let node = &mut self.nodes[node_id];
  
          // Do not snapshot nodes that have never been styled. A snapshot records an element's
-@@ -1700,14 +3754,24 @@
+@@ -1700,14 +3755,24 @@
          state: ElementState,
          cb: impl FnOnce(&mut Node),
      ) {
@@ -7552,7 +7554,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          self.hit_with_scrollbar(x, y).0
      }
  
-@@ -1718,7 +3782,7 @@
+@@ -1718,7 +3783,7 @@
      /// This implements the hit-testing semantics of `document.elementFromPoint()`.
      /// Hit testing consults layout, so [`resolve`](Self::resolve) should be called
      /// before this method to ensure layout is up to date.
@@ -7561,7 +7563,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let viewport = self.viewport();
          let scale = viewport.scale();
          let (viewport_width, viewport_height) = (
-@@ -1753,7 +3817,7 @@
+@@ -1753,7 +3818,7 @@
      /// by its ancestor elements (which is correct for non-overlapping content).
      /// As with [`element_from_point`](Self::element_from_point), layout should be
      /// resolved before calling this method.
@@ -7570,7 +7572,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let mut element_ids = Vec::new();
          let mut current = self.element_from_point(x, y);
          while let Some(node_id) = current {
-@@ -1813,9 +3877,36 @@
+@@ -1813,9 +3878,36 @@
          Some(id)
      }
  
@@ -7607,7 +7609,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              let shell_provider = self.shell_provider.clone();
              self.snapshot_node_and(id, ElementState::FOCUS | ElementState::FOCUSRING, |node| {
                  node.blur(shell_provider)
-@@ -1853,17 +3944,25 @@
+@@ -1853,17 +3945,25 @@
  
          // Remove focus from the old node
          if let Some(id) = self.focus_node_id {
@@ -7634,7 +7636,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          // Update :focus-within on the ancestor chains (shared prefix stays)
          let old_node_path = self.maybe_node_element_ancestors(self.focus_node_id);
-@@ -1895,6 +3994,38 @@
+@@ -1895,6 +3995,38 @@
          true
      }
  
@@ -7673,7 +7675,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn active_node(&mut self) -> bool {
          let Some(hover_node_id) = self.get_hover_node_id() else {
              return false;
-@@ -1991,10 +4122,14 @@
+@@ -1991,10 +4123,14 @@
      /// thumb under the point (shares the traversal, so it costs nothing
      /// extra).
      pub(crate) fn hit_with_scrollbar(
@@ -7689,7 +7691,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          if TDocument::as_node(&self.root_node())
              .first_element_child()
              .is_none()
-@@ -2078,6 +4213,64 @@
+@@ -2078,6 +4214,64 @@
          true
      }
  
@@ -7754,7 +7756,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn clear_hover(&mut self) -> bool {
          // The pointer is no longer over the document, so stop re-resolving
          // hover state against it.
-@@ -2147,10 +4340,327 @@
+@@ -2147,10 +4341,327 @@
          self.mousedown_node_id
      }
  
@@ -8082,7 +8084,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      }
  
      /// Returns the current CSS media type used to evaluate `@media` rules.
-@@ -2168,6 +4678,13 @@
+@@ -2168,6 +4679,13 @@
          self.queue_device_changes(DeviceChanges::MEDIA_TYPE);
      }
  
@@ -8096,7 +8098,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn viewport(&self) -> &Viewport {
          &self.viewport
      }
-@@ -2188,6 +4705,12 @@
+@@ -2188,6 +4706,12 @@
          self.viewport.clone()
      }
  
@@ -8109,7 +8111,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Returns whether incremental layout is currently enabled for this document.
      ///
      /// Both modes run the same style → damage → box construction → layout
-@@ -2248,6 +4771,111 @@
+@@ -2248,6 +4772,111 @@
  
      /// Record pending [`DeviceChanges`] and request a redraw so that they are
      /// flushed (via [`Self::flush_pending_device_changes`]) on the next resolve.
@@ -8221,7 +8223,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub(crate) fn queue_device_changes(&mut self, changes: DeviceChanges) {
          if changes.is_empty() {
              return;
-@@ -2264,12 +4892,15 @@
+@@ -2264,12 +4893,15 @@
              return;
          }
  
@@ -8242,7 +8244,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          // Text is shaped at a specific scale factor, so cached inline layouts
          // must be invalidated when the scale changes, as must every node's
-@@ -2314,9 +4945,26 @@
+@@ -2314,9 +4946,26 @@
          drop(root_styles);
  
          let old_device = self.stylist.device();
@@ -8270,7 +8272,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let origins = {
              let guard = &self.guard;
              let guards = StylesheetGuards {
-@@ -2338,7 +4986,9 @@
+@@ -2338,7 +4987,9 @@
          // when the viewport size changes, even if no media query results
          // changed. Invalidate just the elements whose styles use viewport
          // units (tracked via per-element computed value flags).
@@ -8281,7 +8283,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
              if self
                  .stylist
                  .get_custom_property_initial_values_flags()
-@@ -2460,10 +5110,19 @@
+@@ -2460,10 +5111,19 @@
              pos.x += node.unrounded_layout().location.x - node.scroll_offset().x as f32;
              pos.y += node.unrounded_layout().location.y - node.scroll_offset().y as f32;
              current = node.containing_block();
@@ -8301,7 +8303,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      /// Computes the size and position of the `Node` relative to the viewport
      pub fn get_client_bounding_rect(&self, node_id: NodeId) -> Option<BoundingRect> {
          // Non-atomic inline elements have no layout box of their own: return
-@@ -2620,6 +5279,35 @@
+@@ -2620,6 +5280,35 @@
          self.find_element_by_tag_name(&local_name!("title"))
      }
  
@@ -8337,7 +8339,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
      pub fn with_text_input(
          &mut self,
          node_id: NodeId,
-@@ -2643,12 +5331,22 @@
+@@ -2643,12 +5332,22 @@
      /// Recompute the scroll offset of the text input at `node_id` (if any) so that its caret
      /// remains visible within the input's content box.
      pub(crate) fn clamp_text_input_scroll(&mut self, node_id: NodeId) {
@@ -8365,7 +8367,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  
          if let Some(text_input) = node
              .element_data_mut()
-@@ -2677,7 +5375,7 @@
+@@ -2677,7 +5376,7 @@
      /// Find the text position (inline_root_id, byte_offset) at a given point.
      /// Uses hit() for proper coordinate transformation, then finds the inline root
      /// and byte offset.
@@ -8374,7 +8376,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let hit = self.hit(x, y)?;
          let hit_node = self.get_node(hit.node_id)?;
          let inline_root = hit_node.inline_root_ancestor()?;
-@@ -2835,6 +5533,10 @@
+@@ -2835,6 +5534,10 @@
      /// Get all selection ranges as Vec<(node_id, start_offset, end_offset)>.
      /// Returns empty vec if no selection.
      pub fn get_text_selection_ranges(&self) -> Vec<(NodeId, usize, usize)> {
@@ -8385,7 +8387,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
          let lookup = |parent_id, idx| self.find_anonymous_block_by_index(parent_id, idx);
  
          let anchor_node = match self.text_selection.anchor.resolve_node_id(lookup) {
-@@ -3782,6 +6484,7 @@
+@@ -3782,6 +6485,7 @@
                      family_name: Some(String::from(ALIAS)),
                      weight: Some(800.0),
                      style: Some(parley::fontique::FontStyle::Italic),
@@ -8393,7 +8395,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
                  },
              )),
          };
-@@ -3804,6 +6507,52 @@
+@@ -3804,6 +6508,52 @@
               not the font file's internal `name` table entry",
          );
      }
@@ -8446,7 +8448,7 @@ diff --git a/packages/blitz-dom/src/document.rs b/packages/blitz-dom/src/documen
  }
  
  #[cfg(test)]
-@@ -3846,3 +6595,154 @@
+@@ -3846,3 +6596,154 @@
          assert!(doc.has_changes());
      }
  }
@@ -67220,7 +67222,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +    }
 +
 +    fn has_queried_container_units(&self) -> bool {
-+        !self.container_unit_nodes.is_empty()
++        (!self.container_unit_nodes.is_empty() || !self.sampled_animations.is_empty())
 +            && !self.nodes.container_query_sizes.lock().unwrap().is_empty()
 +    }
 +
@@ -67280,7 +67282,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
              #[cfg(feature = "tracing")]
              tracing::warn!("No DOM - not resolving");
              return;
-@@ -63,74 +185,240 @@
+@@ -63,74 +185,243 @@
              return;
          }
  
@@ -67393,10 +67395,13 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            if pass == 0
 +                && self.incremental_layout
 +                && self.nodes.geometry_generation() > 0
-+                && !self.has_layout_damage
++                && !self.has_layout_damage()
 +                && !self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS)
 +                && !self.scroll_markers_dirty
-+                && (root_damage.is_empty() || root_damage == style::selector_parser::RestyleDamage::REPAINT)
++                && !self.marker_counters_pending
++                && root_damage == style::selector_parser::RestyleDamage::REPAINT
++                && self.nodes.scroll_state_queries.lock().unwrap().is_empty()
++                && self.nodes.container_query_sizes.lock().unwrap().is_empty()
 +            {
 +                self.resolve_deferred_tasks();
 +                self.flush_pending_style_images();
@@ -67558,7 +67563,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
  
          // Re-resolve the hover node from the pointer position against the fresh
          // layout. This must run *after* the damage/dirty flags are cleared
-@@ -143,286 +431,2693 @@
+@@ -143,286 +434,2693 @@
  
          let mut subdoc_is_animating = false;
          for &node_id in &self.sub_document_nodes {
@@ -70462,7 +70467,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
                  }
              }
          }
-@@ -430,39 +3125,1252 @@
+@@ -430,39 +3128,1252 @@
          self.deferred_construction_nodes.clear();
      }
  

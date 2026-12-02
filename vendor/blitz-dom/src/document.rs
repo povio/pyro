@@ -3377,6 +3377,7 @@ impl BaseDocument {
                     self.sampled_animations.invalidate_bases();
                 }
                 self.invalidate_inline_contexts();
+                self.mark_all_damaged();
             }
             Resource::None => {
                 // Do nothing
