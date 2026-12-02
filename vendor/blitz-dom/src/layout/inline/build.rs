@@ -126,6 +126,30 @@ pub(crate) fn span_edge_widths_in(
     }
 }
 
+/// pyro: whether an inline box has non-zero inline-axis border or padding (Quirks Mode §3.3:
+/// such an empty inline box counts as content and contributes its strut to the line).
+fn span_has_inline_border_or_padding(style: &style::properties::ComputedValues) -> bool {
+    use style::values::computed::Length;
+    let (b, p) = (style.get_border(), style.get_padding());
+    let has_border = |w: &style::values::computed::BorderSideWidth, s: style::values::computed::BorderStyle| {
+        !s.none_or_hidden() && w.0.to_f32_px() > 0.0
+    };
+    let has_padding = |v: &style::values::computed::LengthPercentage| {
+        v.resolve(Length::new(0.0)).px() > 0.0 || v.has_percentage()
+    };
+    if style.writing_mode.is_vertical() {
+        has_border(&b.border_top_width, b.border_top_style)
+            || has_border(&b.border_bottom_width, b.border_bottom_style)
+            || has_padding(&p.padding_top.0)
+            || has_padding(&p.padding_bottom.0)
+    } else {
+        has_border(&b.border_left_width, b.border_left_style)
+            || has_border(&b.border_right_width, b.border_right_style)
+            || has_padding(&p.padding_left.0)
+            || has_padding(&p.padding_right.0)
+    }
+}
+
 /// pyro: the margins of an inline box on its inline-start and inline-end sides (CSS px,
 /// percentages against `basis`, `auto` 0): left and right (right and left when right-to-left), or
 /// in a vertical writing mode top and bottom (bottom and top when the inline direction is reversed).
@@ -1482,11 +1506,20 @@ fn build_inline_layout_with(
                             // pyro: the span's inline-axis margin, border and padding take space
                             // at its start and its end (CSS 2.1 9.4.2): an edge box at each, inside
                             // the span's style, when there is any.
-                            let (start_edge, end_edge, percent) =
+                            let (start_edge, end_edge, percent, has_inline_bp) =
                                 // pyro: on the first line, with its `::first-line` style there.
                                 match annotations.first_line_style(node_id, builder.text().len()) {
-                                    Some(s) => span_edge_widths_in(&s, 0.0),
-                                    None => node.primary_styles().map(|s| span_edge_widths_in(&s, 0.0)).unwrap_or_default(),
+                                    Some(s) => {
+                                        let (st, en, pct) = span_edge_widths_in(&s, 0.0);
+                                        (st, en, pct, span_has_inline_border_or_padding(&s))
+                                    }
+                                    None => node
+                                        .primary_styles()
+                                        .map(|s| {
+                                            let (st, en, pct) = span_edge_widths_in(&s, 0.0);
+                                            (st, en, pct, span_has_inline_border_or_padding(&s))
+                                        })
+                                        .unwrap_or((None, None, false, false)),
                                 };
                             let (ruby_lead, ruby_trail) = if is_ruby {
                                 ruby_extra_of(&annotations.ruby_extra, node_id)
@@ -1530,7 +1563,14 @@ fn build_inline_layout_with(
                                 builder.push_inline_box(edge(InlineBoxKind::SpanStart, start_edge.unwrap_or(0.0)));
                             }
                             // A span with such an edge is not empty: its line has the strut.
-                            if (start_edge.is_some() || end_edge.is_some()) && std::mem::take(strut) {
+                            // In quirks mode (Quirks Mode §3.3), non-zero inline border or padding
+                            // makes an inline box count as content (even if empty), while margin alone does not.
+                            if nodes.line_height_quirk {
+                                if has_inline_bp {
+                                    *strut = false;
+                                    builder.push_text("\u{2060}");
+                                }
+                            } else if (start_edge.is_some() || end_edge.is_some()) && std::mem::take(strut) {
                                 builder.push_text("\u{2060}");
                             }
 
@@ -1589,7 +1629,7 @@ fn build_inline_layout_with(
                             if trim.contains(WhiteSpaceTrim::DISCARD_INNER) {
                                 builder.discard_pending_whitespace();
                             }
-                            if held == (builder.text().len(), bidi_scan.atomic_boxes) {
+                            if held == (builder.text().len(), bidi_scan.atomic_boxes) && !nodes.line_height_quirk {
                                 builder.push_empty_box_strut();
                                 bidi_scan.empty_box_struts = true;
                             }

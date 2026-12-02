@@ -1914,12 +1914,14 @@ impl<'a> TElement for BlitzNode<'a> {
             return false;
         }
 
-        // If it is then check if it is a child of the root (<html>) element
+        // If it is then check if it is the first <body> child of the root (<html>) element
         let root_node = TNode::owner_doc(self);
         let root_element = TDocument::as_node(&root_node)
             .first_element_child()
             .unwrap();
-        root_element.children.contains(&self.id)
+        root_element.children.iter().find(|&&cid| {
+            self.tree().get(cid).is_some_and(|n| n.data.is_element_with_tag_name(&local_name!("body")))
+        }) == Some(&self.id)
     }
 
     fn synthesize_presentational_hints_for_legacy_attributes<'h, V>(

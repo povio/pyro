@@ -55,6 +55,9 @@ impl BaseDocument {
         let device_changed = !self.pending_device_changes.is_empty();
         self.flush_pending_device_changes();
         self.resolve_stylist(current_time_for_animations);
+        if self.nodes.quirks_mode && self.sync_quirks_body_text_color() {
+            self.resolve_stylist(current_time_for_animations);
+        }
         // pyro: sampled animations of elements styled anew resolve against that style.
         if self.resolve_sampled_animations() {
             self.resolve_stylist(current_time_for_animations);
@@ -194,6 +197,9 @@ impl BaseDocument {
         for pass in 0..MAX_CONTAINER_PASSES {
             // we need to resolve stylist first since it will need to drive our layout bits
             self.resolve_stylist(current_time_for_animations);
+            if self.nodes.quirks_mode && self.sync_quirks_body_text_color() {
+                self.resolve_stylist(current_time_for_animations);
+            }
             // pyro: a new `content-visibility: auto` element is skipped until its relevance is
             // determined after a layout (as in Chromium).
             if pass == 0 {
@@ -1348,6 +1354,43 @@ impl BaseDocument {
         drop(choices);
         for id in &changed { self.nodes[*id].set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree()); }
         !changed.is_empty()
+    }
+
+    /// pyro: Quirks Mode "tables inherit color from body": keep `device.body_text_color()`
+    /// synced to the first `<body>` child of `<html>`, and restyle `<table>` subtrees when it
+    /// changes (e.g. after the first `<body>` is removed and a second `<body>` becomes `document.body`).
+    fn sync_quirks_body_text_color(&mut self) -> bool {
+        use markup5ever::local_name;
+        use style::color::AbsoluteColor;
+        let Some(root_el) = TDocument::as_node(&self.root_node()).first_element_child() else {
+            return false;
+        };
+        let body_id = root_el.children.iter().copied().find(|&cid| {
+            self.nodes.get(cid).is_some_and(|n| n.data.is_element_with_tag_name(&local_name!("body")))
+        });
+        let color = body_id
+            .and_then(|id| self.nodes.get(id)?.primary_styles().map(|s| *s.get_inherited_text().get_color()))
+            .unwrap_or(AbsoluteColor::BLACK);
+        if self.stylist.device().body_text_color() == color {
+            return false;
+        }
+        self.stylist.device().set_body_text_color(color);
+        let mut tables = Vec::new();
+        for (id, node) in self.nodes.iter() {
+            if node.flags.contains(NodeFlags::IS_IN_DOCUMENT)
+                && node.data.is_element_with_tag_name(&local_name!("table"))
+            {
+                tables.push(id);
+            }
+        }
+        if tables.is_empty() {
+            return false;
+        }
+        for id in tables {
+            use style::invalidation::element::restyle_hints::RestyleHint;
+            self.nodes[id].set_restyle_hint(RestyleHint::RECASCADE_SELF | RestyleHint::restyle_subtree());
+        }
+        true
     }
 
     /// pyro: the edges each queried scroll-state container can be scrolled towards at this
