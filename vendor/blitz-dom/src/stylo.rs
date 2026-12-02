@@ -2770,18 +2770,28 @@ impl Node {
                 }
             }
 
-            // SVG 2 (coords.html#TransformProperty, struct.html#SVGElement): the `transform`
-            // attribute of the outermost `<svg>` is a presentation attribute of its CSS box,
-            // like `style="transform: ..."` (which overrides it); a nested `<svg>` takes none.
+            // SVG 2 (coords.html#TransformProperty, struct.html#SVGElement): `transform` is a
+            // presentation attribute on SVGGraphicsElements (and `<defs>`/`<clipPath>`),
+            // `patternTransform` on `<pattern>`, and `gradientTransform` on `<linearGradient>`/`<radialGradient>`.
             #[cfg(feature = "svg")]
             {
-                if elem.name.ns == ns!(svg)
-                    && *tag == local_name!("svg")
+                let is_transform_attr = elem.name.ns == ns!(svg)
                     && attr.name.ns == ns!()
-                    && *name == local_name!("transform")
-                    && !self.parent.is_some_and(|parent| {
-                        self.tree()[parent].element_data().is_some_and(|data| data.name.ns == ns!(svg))
-                    })
+                    && ((*name == local_name!("transform")
+                        && (matches!(
+                            &**tag,
+                            "g" | "symbol" | "rect" | "circle" | "ellipse" | "line"
+                                | "polyline" | "polygon" | "path" | "text" | "use"
+                                | "image" | "foreignObject" | "switch" | "a"
+                                | "defs" | "clipPath"
+                        ) || (*tag == local_name!("svg")
+                            && !self.parent.is_some_and(|parent| {
+                                self.tree()[parent].element_data().is_some_and(|data| data.name.ns == ns!(svg))
+                            }))))
+                        || (*name == local_name!("patternTransform") && *tag == local_name!("pattern"))
+                        || (*name == local_name!("gradientTransform")
+                            && matches!(&**tag, "linearGradient" | "radialGradient")));
+                if is_transform_attr
                     && let Some(matrix) = crate::node::svg_css::transform_attribute_as_css(value)
                 {
                     for declaration in parse_svg_presentation_attr("transform", &matrix) {
@@ -3098,7 +3108,11 @@ impl Node {
             // element's font-size like any other CSS length.
             // pyro: so are those of a `<foreignObject>` (SVG 2 geometry properties), whose
             // HTML content is laid out in a box of that size (`BaseDocument::svg_foreign_objects`).
-            if (*tag == local_name!("svg") || (*tag == local_name!("foreignObject") && elem.name.ns == ns!(svg)))
+            let is_outer_svg = *tag == local_name!("svg")
+                && !self.parent.is_some_and(|parent| {
+                    self.tree()[parent].element_data().is_some_and(|data| data.name.ns == ns!(svg))
+                });
+            if (is_outer_svg || (*tag == local_name!("foreignObject") && elem.name.ns == ns!(svg)))
                 && (*name == local_name!("width") || *name == local_name!("height"))
             {
                 if let Some(size) = parse_svg_size_attr(value) {

@@ -7646,6 +7646,13 @@ impl Layout {
             if let Some(value) = crate::svg_geometry::resolved_geometry_value(dom, self, el, name, declared.as_deref()) {
                 return value;
             }
+            // Inner SVG elements other than `rect`/`image`/`foreignObject` (e.g. `<g>`, `<text>`,
+            // nested `<svg>`) have no CSS layout box for `width`/`height`: the computed value stands.
+            if dom.element(el).ok().is_some_and(|e| e.namespace() == &markup5ever::ns!(svg))
+                && dom.parent(el).ok().flatten().and_then(|p| dom.element(p).ok()).is_some_and(|p| p.namespace() == &markup5ever::ns!(svg))
+            {
+                return declared.unwrap_or_else(|| "auto".into());
+            }
             // A non-replaced inline box has no used width or height: the computed value stands (CSSOM
             // resolved value: the property does not apply; WPT cssom `getComputedStyle-resolved-min-max-clamping`).
             if self.style.computed_display(dom, el).as_deref() == Some("inline") {
