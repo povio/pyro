@@ -1105,19 +1105,23 @@ impl LayoutPassState<'_> {
     /// expressed in that node's writing mode (see `layout::writing_mode`).
     #[inline]
     pub(crate) fn child_layout_style<'a>(
-        &self,
+        &'a self,
         node: &'a Node,
     ) -> stylo_taffy::TaffyStyloStyle<ComputedStyleRef<'a>> {
         #[cfg(feature = "writing-mode")]
-        {
+        let mut style = {
             let mut style = node.layout_style_in(self.layout_wm);
             style.align_axis_is_inline = self.current_align_axis_is_inline;
             style
-        }
+        };
         #[cfg(not(feature = "writing-mode"))]
-        {
-            node.layout_style()
+        let mut style = node.layout_style();
+        if !self.try_styles.is_empty() {
+            if let Some(value) = self.try_styles.get(&taffy_node_id(node.id)) {
+                style.style.use_fallback(value);
+            }
         }
+        style
     }
 
     /// pyro: the layout algorithms recurse through here once per tree level, so this
@@ -3243,18 +3247,22 @@ impl LayoutPartialTree for LayoutPassState<'_> {
 
     fn get_core_container_style(&self, node_id: NodeId) -> Self::CoreContainerStyle<'_> {
         #[cfg(feature = "writing-mode")]
-        {
+        let mut style = {
             // Container styles are read by the node's own algorithm (or, for the containing block
             // of an out-of-flow box, by that box's algorithm) and are expressed in the node's writing mode.
             let dom_id = dom_node_id(node_id);
             let mut style = self.nodes[dom_id].layout_style_in(self.layout_wm_of(dom_id));
             style.set_percent_basis(self.orthogonal_percent_basis_of(dom_id));
             style
-        }
+        };
         #[cfg(not(feature = "writing-mode"))]
-        {
-            self.node_from_id(node_id).layout_style()
+        let mut style = self.node_from_id(node_id).layout_style();
+        if !self.try_styles.is_empty() {
+            if let Some(value) = self.try_styles.get(&node_id) {
+                style.style.use_fallback(value);
+            }
         }
+        style
     }
 
     fn set_unrounded_layout(&mut self, node_id: NodeId, layout: &Layout) {
@@ -3488,6 +3496,18 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     }
 
     fn set_position_try_option(&mut self, id: NodeId, index: Option<usize>) -> bool {
+        let dom_id = dom_node_id(id);
+        // Clear any previously inherited child fallback styles for this anchored element.
+        let prev_children: Vec<crate::NodeId> = self
+            .nodes
+            .get(dom_id)
+            .map(|n| n.children.to_vec())
+            .unwrap_or_default();
+        for &cid in &prev_children {
+            if self.try_styles.remove(&taffy_node_id(cid)).is_some() {
+                self.nodes[cid].clear_layout_cache();
+            }
+        }
         let Some(index) = index else { self.try_styles.remove(&id); return true };
         let computed = {
             let node = self.node_from_id(id);
@@ -3498,7 +3518,51 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
             let Some(item) = list.value.0.get(index) else { return false };
             self.stylist.resolve_position_try(&style, &style::shared_lock::StylesheetGuards::same(&guard), list.scope, node, item)
         };
-        if let Some(value) = computed { self.try_styles.insert(id,value); true } else { false }
+        if let Some(value) = computed {
+            // pyro: CSS Anchor Positioning 1: children with `inherit` on reset properties (e.g.
+            // `height: inherit`) must inherit from the active `@position-try` fallback style
+            // (WPT `inherit-height-from-fallback`).
+            let mut inherited_children = Vec::new();
+            {
+                let guard = self.guard.read();
+                let guards = style::shared_lock::StylesheetGuards::same(&guard);
+                for &cid in &prev_children {
+                    let Some(child) = self.nodes.get(cid) else { continue };
+                    let Some(child_style) = child.primary_styles() else { continue };
+                    if !child_style.flags.contains(style::computed_value_flags::ComputedValueFlags::INHERITS_RESET_STYLE) {
+                        continue;
+                    }
+                    let inputs = style::context::CascadeInputs {
+                        rules: child_style.rules.clone(),
+                        visited_rules: None,
+                        flags: Default::default(),
+                        included_cascade_flags: Default::default(),
+                    };
+                    let child_computed = self.stylist.cascade_style_and_visited(
+                        Some(child),
+                        None,
+                        &inputs,
+                        &guards,
+                        Some(&value),
+                        Some(&value),
+                        style::properties::FirstLineReparenting::No,
+                        &Default::default(),
+                        None,
+                        &mut Default::default(),
+                        &mut Default::default(),
+                    );
+                    inherited_children.push((cid, child_computed));
+                }
+            }
+            for (cid, child_computed) in inherited_children {
+                self.try_styles.insert(taffy_node_id(cid), child_computed);
+                self.nodes[cid].clear_layout_cache();
+            }
+            self.try_styles.insert(id, value);
+            true
+        } else {
+            false
+        }
     }
 
     fn oof_anchor_sizes(&self, node: NodeId, container: NodeId, basis: taffy::Size<f32>) -> Option<([taffy::Size<Option<f32>>;3],taffy::Rect<Option<f32>>)> {
