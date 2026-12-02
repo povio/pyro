@@ -340,7 +340,7 @@ impl ContextServices {
     /// document's own entry decides first, then the embedding's, then the every-origin one.
     pub(crate) fn storage_access_state(&self, own: Option<&str>, top: Option<&str>) -> PermissionSetting {
         let table = self.permissions.0.read().unwrap_or_else(|e| e.into_inner());
-        let keys = [own.map(|o| Some(o.to_owned())), top.map(|t| Some(t.to_owned())), Some(None)];
+        let keys = [top.map(|t| Some(t.to_owned())), own.map(|o| Some(o.to_owned())), Some(None)];
         for entry in keys.iter().flatten().filter_map(|k| table.get(k)) {
             if let Some(setting) = entry.settings.get("storage-access") {
                 return *setting;

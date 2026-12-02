@@ -433,6 +433,69 @@
     get paymentManager() { if (this !== registration) throw illegal('ServiceWorkerRegistration.paymentManager'); return null; }
     update() { return query('update').then(() => registration); }
     unregister() { return query('unregister'); }
+    showNotification(title, options = undefined) {
+      if (this !== registration) return PromiseC.reject(illegal('ServiceWorkerRegistration.showNotification'));
+      if (arguments.length < 1) {
+        return PromiseC.reject(new TypeErrorC("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': 1 argument required, but only 0 present."));
+      }
+      const t = String(title);
+      const o = options == null ? {} : options;
+      const opts = {
+        dir: o.dir === undefined ? 'auto' : String(o.dir),
+        lang: o.lang === undefined ? '' : String(o.lang),
+        body: o.body === undefined ? '' : String(o.body),
+        tag: o.tag === undefined ? '' : String(o.tag),
+        timestamp: o.timestamp === undefined ? Date.now() : +o.timestamp,
+        renotify: !!o.renotify,
+        silent: o.silent == null ? null : !!o.silent,
+        requireInteraction: !!o.requireInteraction,
+      };
+      if (o.image !== undefined) opts.image = String(o.image);
+      if (o.icon !== undefined) opts.icon = String(o.icon);
+      if (o.badge !== undefined) opts.badge = String(o.badge);
+      if (o.data !== undefined) {
+        try { opts.data = JSON.parse(JSON.stringify(o.data)); } catch (_) {}
+      }
+      return query('showNotification', t, opts.tag, JSON.stringify(opts)).then(() => undefined);
+    }
+    getNotifications(filter = undefined) {
+      if (this !== registration) return PromiseC.reject(illegal('ServiceWorkerRegistration.getNotifications'));
+      const tag = filter != null && filter.tag !== undefined ? String(filter.tag) : '';
+      return query('getNotifications', tag).then((result) => {
+        const stored = Array.isArray(result) ? result : [];
+        const proto = globalThis.Notification ? globalThis.Notification.prototype : O.prototype;
+        return stored.map((item) => {
+          const opts = item.options || {};
+          const n = O.create(proto);
+          const props = {
+            title: item.title,
+            dir: opts.dir ?? 'auto',
+            lang: opts.lang ?? '',
+            body: opts.body ?? '',
+            tag: opts.tag ?? '',
+            image: opts.image ?? '',
+            icon: opts.icon ?? '',
+            badge: opts.badge ?? '',
+            vibrate: O.freeze(Array.isArray(opts.vibrate) ? opts.vibrate : []),
+            timestamp: opts.timestamp ?? 0,
+            renotify: !!opts.renotify,
+            silent: opts.silent ?? null,
+            requireInteraction: !!opts.requireInteraction,
+            data: opts.data === undefined ? null : opts.data,
+            actions: O.freeze([]),
+          };
+          for (const k of O.keys(props)) {
+            defineProperty(n, k, { value: props[k], enumerable: true, configurable: true });
+          }
+          defineProperty(n, 'close', {
+            value: function close() { query('closeNotification', item.id).catch(() => {}); },
+            configurable: true,
+            writable: true,
+          });
+          return n;
+        });
+      });
+    }
   }
   for (const k of ['cookies', 'backgroundFetch', 'sync', 'periodicSync', 'pushManager', 'paymentManager']) {
     defineProperty(ServiceWorkerRegistration.prototype, k, { enumerable: true });
