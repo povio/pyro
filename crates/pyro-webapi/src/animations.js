@@ -732,7 +732,7 @@
   // (`timelineState`). Animations do not run on these timelines yet (their time stays
   // unresolved, as on an inactive timeline); CSS animations with `animation-timeline` are
   // driven by the engine.
-  const { timelineState, pushScroll } = native;
+  const { timelineState, pushScroll, timelineEpoch } = native;
   const AXES = ['block', 'inline', 'x', 'y'];
   const percent = v => new CSSUnitValue(v, 'percent');
   const pxValue = v => new CSSUnitValue(v, 'px');
@@ -793,7 +793,11 @@
   function stateOf(st) {
     const [[sk, sv], [ek, ev]] = st.inset;
     if (st.subject === null && st.source === null) return null;
-    return timelineState(st.subject === null ? st.source : null, st.subject, AXES.indexOf(st.axis) + (st.nearest ? 4 : 0), sk, sv, ek, ev, st.subjectPseudo || 0);
+    const epoch = timelineEpoch();
+    if (st.snap !== undefined && st.snap.epoch === epoch) return st.snap.state;
+    const state = timelineState(st.subject === null ? st.source : null, st.subject, AXES.indexOf(st.axis) + (st.nearest ? 4 : 0), sk, sv, ek, ev, st.subjectPseudo || 0);
+    st.snap = { epoch, state };
+    return state;
   }
   // ----- animation ranges (rangeStart / rangeEnd) -------------------------
 
@@ -2753,6 +2757,7 @@
         else if (gone.css === CSS_ANIMATION || playStateOf(gone) !== 'finished') cancel(gone);
       }
     }
+    if (triggerUnits.size > 0) evaluateTriggers();
   }
   // A transition the engine dropped at its end (its time passed: the engine's clock is this one)
   // while its object still waited for its pending play (a busy task, then a style change event

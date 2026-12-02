@@ -1013,6 +1013,8 @@ fn generation_stamp(page: &PageDom) -> u64 {
     if driven {
         if let Some(layout) = page.try_layout() {
             generation ^= layout.timeline_scroll_generation().wrapping_mul(0xD6E8_FEB8_6659_FD93).rotate_left(7);
+            generation ^= layout.sync_count().wrapping_mul(0x94D0_49BB_1331_11EB).rotate_left(19);
+            generation ^= layout.timeline_epoch().wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(23);
         }
         if let Ok(dom) = page.dom.try_borrow() {
             generation ^= dom.version().wrapping_mul(0x517C_C1B7_2722_0A95).rotate_left(13);
@@ -1269,9 +1271,9 @@ impl PageDom {
     pub fn update_animations(self: &Rc<Self>) {
         // Scroll timelines take the frame's scroll position (their times hold still until a frame).
         if let Some(layout) = self.try_layout() {
-            if layout.push_scroll() {
-                layout.set_scroll_pushed_at(crate::event::page_now_ms(self));
-            }
+            layout.push_scroll();
+            layout.set_scroll_pushed_at(crate::event::page_now_ms(self));
+            layout.bump_timeline_epoch();
             // (`scroll-state(stuck)`: the boxes sticky offsets hold at an edge now.)
             if let Ok(dom) = self.dom.try_borrow() {
                 layout.push_stuck(&dom);
@@ -1286,9 +1288,9 @@ impl PageDom {
     /// animations first, as at a rendering opportunity.
     pub fn animation_frame(self: &Rc<Self>) -> AnimationFrame {
         if let Some(layout) = self.try_layout() {
-            if layout.push_scroll() {
-                layout.set_scroll_pushed_at(crate::event::page_now_ms(self));
-            }
+            layout.push_scroll();
+            layout.set_scroll_pushed_at(crate::event::page_now_ms(self));
+            layout.bump_timeline_epoch();
             // (`scroll-state(stuck)`: the boxes sticky offsets hold at an edge now.)
             if let Ok(dom) = self.dom.try_borrow() {
                 layout.push_stuck(&dom);

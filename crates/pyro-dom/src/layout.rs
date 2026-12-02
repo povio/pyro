@@ -352,6 +352,7 @@ pub struct Layout {
     /// (page clock, ms) ([`Self::push_scroll`]).
     scroll_pushed: std::cell::Cell<Option<u64>>,
     scroll_pushed_at: std::cell::Cell<f64>,
+    timeline_epoch: std::cell::Cell<u64>,
     /// The snapped elements last told to the geometry source ([`Self::snapped_keys`]).
     snapped_pushed: std::cell::RefCell<Vec<(u64, (bool, bool))>>,
     /// Counts the changes of `snapped`; `snapped_pushed_at` is the count `snapped_pushed` was built at.
@@ -723,6 +724,7 @@ impl Layout {
             scroll_pushed: std::cell::Cell::new(None),
             snapped_pushed: Default::default(),
             scroll_pushed_at: std::cell::Cell::new(f64::NEG_INFINITY),
+            timeline_epoch: std::cell::Cell::new(0),
             element_scroll: FxHashMap::default(),
             scroll_directions: FxHashMap::default(),
             scroll_targets: FxHashMap::default(),
@@ -4719,10 +4721,20 @@ impl Layout {
     pub fn push_scroll_if_due(&self, now_ms: f64) {
         let last = self.scroll_pushed_at.get();
         if now_ms - last >= 16.0 {
-            if self.push_scroll() {
-                self.scroll_pushed_at.set(now_ms);
-            }
+            self.push_scroll();
+            self.scroll_pushed_at.set(now_ms);
+            self.bump_timeline_epoch();
         }
+    }
+
+    /// Monotonic frame epoch for scroll/view timeline snapshotting.
+    pub fn timeline_epoch(&self) -> u64 {
+        self.timeline_epoch.get()
+    }
+
+    /// Advances the scroll/view timeline snapshot epoch (called on animation frames and scroll pushes).
+    pub fn bump_timeline_epoch(&self) {
+        self.timeline_epoch.set(self.timeline_epoch.get().wrapping_add(1));
     }
 
     /// Records when the scroll offsets were last told ([`Self::push_scroll`]).
