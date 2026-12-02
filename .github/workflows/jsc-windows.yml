@@ -1,0 +1,86 @@
+name: Patched JavaScriptCore (Windows)
+
+# Reusable producer for Windows x64 patched JavaScriptCore. Called by
+# publish-npm.yml on final releases (not RCs).
+on:
+  workflow_call:
+    outputs:
+      dir:
+        description: Directory name of the patched JavaScriptCore build
+        value: ${{ jobs.jsc.outputs.dir }}
+
+permissions:
+  contents: read
+
+jobs:
+  jsc:
+    runs-on: windows-2022
+    timeout-minutes: 360
+    outputs:
+      dir: ${{ steps.key.outputs.dir }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+      - name: Cache key
+        id: key
+        shell: pwsh
+        run: |
+          $rev = (Get-Content crates/pyro-jsc-sys/webkit/REVISION -Raw).Trim()
+          $patchFiles = Get-ChildItem crates/pyro-jsc-sys/webkit/patches/*.patch | Sort-Object Name
+          $sha = [System.Security.Cryptography.SHA256]::Create()
+          $ms = New-Object System.IO.MemoryStream
+          foreach ($p in $patchFiles) {
+            $b = [System.IO.File]::ReadAllBytes($p.FullName)
+            $ms.Write($b, 0, $b.Length)
+          }
+          $patchHash = ([System.BitConverter]::ToString($sha.ComputeHash($ms.ToArray())) -replace '-', '').ToLowerInvariant().Substring(0, 12)
+          $scriptHash = (Get-FileHash scripts/jsc/build-windows.ps1 -Algorithm SHA256).Hash.ToLowerInvariant().Substring(0, 8)
+          "dir=$($rev.Substring(0, 12))-$patchHash" >> $env:GITHUB_OUTPUT
+          "script=$scriptHash" >> $env:GITHUB_OUTPUT
+      - uses: actions/cache/restore@v4
+        id: cache
+        with:
+          path: ${{ env.LOCALAPPDATA }}\pyro\jsc\${{ steps.key.outputs.dir }}
+          key: patched-jsc-static-windows-x64-${{ steps.key.outputs.dir }}-${{ steps.key.outputs.script }}
+      - name: Install build tools and ICU
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: |
+          choco install -y --no-progress ninja strawberryperl
+          if (-not (Get-Command clang-cl -ErrorAction SilentlyContinue)) {
+            choco install -y --no-progress llvm
+          }
+          $env:VCPKG_ROOT = if ($env:VCPKG_ROOT) { $env:VCPKG_ROOT } else { 'C:\vcpkg' }
+          & "$env:VCPKG_ROOT\vcpkg.exe" install icu:x64-windows
+          "ICU_ROOT=$env:VCPKG_ROOT\installed\x64-windows" >> $env:GITHUB_ENV
+      - name: Build patched JavaScriptCore
+        if: steps.cache.outputs.cache-hit != 'true'
+        shell: pwsh
+        env:
+          JOBS: '4'
+        run: |
+          # Ensure choco-installed tools (perl, ninja, clang-cl) are on PATH.
+          $env:PATH = "C:\Program Files\LLVM\bin;C:\Strawberry\perl\bin;C:\ProgramData\chocolatey\bin;$env:PATH"
+          scripts/jsc/build-windows.ps1
+      - uses: actions/cache/save@v4
+        if: steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: ${{ env.LOCALAPPDATA }}\pyro\jsc\${{ steps.key.outputs.dir }}
+          key: patched-jsc-static-windows-x64-${{ steps.key.outputs.dir }}-${{ steps.key.outputs.script }}
+      - name: Check the build
+        shell: pwsh
+        env:
+          DIR: ${{ steps.key.outputs.dir }}
+        run: |
+          $lib = Join-Path $env:LOCALAPPDATA "pyro\jsc\$env:DIR\lib\JavaScriptCore.lib"
+          if (-not (Test-Path $lib)) { throw "missing $lib" }
+          $size = (Get-Item $lib).Length
+          Write-Host "JavaScriptCore.lib: $([math]::Round($size / 1MB, 1)) MiB"
+          if ($size -lt 10MB) { throw "JavaScriptCore.lib unexpectedly small: $size bytes" }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: patched-jsc-windows-x64
+          path: ${{ env.LOCALAPPDATA }}\pyro\jsc\${{ steps.key.outputs.dir }}
+          if-no-files-found: error

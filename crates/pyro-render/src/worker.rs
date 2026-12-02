@@ -350,6 +350,7 @@ pub fn capture(
 }
 
 /// User and system CPU time of this process so far.
+#[cfg(unix)]
 pub fn process_cpu() -> Duration {
     // SAFETY: getrusage fills the struct it is given.
     let usage = unsafe {
@@ -361,13 +362,49 @@ pub fn process_cpu() -> Duration {
     time(usage.ru_utime) + time(usage.ru_stime)
 }
 
+#[cfg(windows)]
+pub fn process_cpu() -> Duration {
+    #[repr(C)]
+    #[derive(Default)]
+    struct FileTime {
+        low: u32,
+        high: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn GetProcessTimes(
+            process: *mut std::ffi::c_void,
+            creation: *mut FileTime,
+            exit: *mut FileTime,
+            kernel: *mut FileTime,
+            user: *mut FileTime,
+        ) -> i32;
+    }
+    let (mut c, mut e, mut k, mut u) = (FileTime::default(), FileTime::default(), FileTime::default(), FileTime::default());
+    // SAFETY: valid out-pointers for the current process pseudo-handle.
+    if unsafe { GetProcessTimes(GetCurrentProcess(), &mut c, &mut e, &mut k, &mut u) } == 0 {
+        return Duration::ZERO;
+    }
+    let to_100ns = |ft: FileTime| ((u64::from(ft.high)) << 32) | u64::from(ft.low);
+    let total_100ns = to_100ns(k).saturating_add(to_100ns(u));
+    Duration::from_nanos(total_100ns.saturating_mul(100))
+}
+
+#[cfg(not(any(unix, windows)))]
+pub fn process_cpu() -> Duration {
+    Duration::ZERO
+}
+
 /// Longest a write to a capture's file may make no progress (a FIFO whose
 /// reader stopped reading) before the capture fails.
+#[cfg(unix)]
 const WRITE_STALL: Duration = Duration::from_secs(30);
 
 /// Appends `bytes` to `path`, created if missing. A FIFO must have a reader
 /// (else this fails at once, rather than wait for one); while it does not
 /// read, the write waits up to [`WRITE_STALL`].
+#[cfg(unix)]
 fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
     use std::os::fd::AsRawFd;
@@ -395,6 +432,13 @@ fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(not(unix))]
+fn append(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+    let mut file = std::fs::OpenOptions::new().append(true).create(true).open(path)?;
+    file.write_all(bytes)
 }
 
 /// [`capture`] on the CPU, or `None` without raster or encoding when the

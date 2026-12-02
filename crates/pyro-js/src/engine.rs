@@ -1111,6 +1111,7 @@ fn frame_pointer() -> usize {
 }
 
 /// `symbol+offset` of the code address `pc`.
+#[cfg(unix)]
 fn symbolize(pc: usize) -> Option<String> {
     // SAFETY: `dladdr` only reads the loaded images' tables.
     unsafe {
@@ -1124,6 +1125,11 @@ fn symbolize(pc: usize) -> Option<String> {
         let name = std::ffi::CStr::from_ptr(info.dli_sname).to_string_lossy();
         Some(format!("{name}+{:#x}", pc.wrapping_sub(info.dli_saddr as usize)))
     }
+}
+
+#[cfg(not(unix))]
+fn symbolize(_pc: usize) -> Option<String> {
+    None
 }
 
 /// The words of this thread's stack from `from` (an address in a frame of the caller) to the stack's

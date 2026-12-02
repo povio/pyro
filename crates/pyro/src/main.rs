@@ -18,15 +18,15 @@ use std::time::{Duration, Instant};
 /// for 3 MB of live blocks. mimalloc returns them (when a later allocation
 /// finds the purge delay over, at once on [`pyro_js::Engine::settle`]; how,
 /// on macOS: `allocator_region`).
-#[cfg(not(feature = "heap-profile"))]
+#[cfg(not(all(feature = "heap-profile", unix)))]
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
-#[cfg(feature = "heap-profile")]
+#[cfg(all(feature = "heap-profile", unix))]
 mod heap_profile;
 
 /// The same heap, sampled (`heap_profile`).
-#[cfg(feature = "heap-profile")]
+#[cfg(all(feature = "heap-profile", unix))]
 #[global_allocator]
 static GLOBAL: heap_profile::Profiled = heap_profile::Profiled(mimalloc::MiMalloc);
 
@@ -202,7 +202,7 @@ commands:
 /// `.profraw`; the default disposition would kill the process without it. `serve`
 /// has no shutdown command, so this is how the training harness stops it.
 /// Not compiled into other builds.
-#[cfg(pyro_pgo_training)]
+#[cfg(all(pyro_pgo_training, unix))]
 fn exit_on_termination_signals() {
     extern "C" fn exit_now(_signal: libc::c_int) {
         std::process::exit(0);
@@ -238,9 +238,9 @@ fn raise_fd_limit() {
 fn main() -> ExitCode {
     #[cfg(unix)]
     raise_fd_limit();
-    #[cfg(pyro_pgo_training)]
+    #[cfg(all(pyro_pgo_training, unix))]
     exit_on_termination_signals();
-    #[cfg(feature = "heap-profile")]
+    #[cfg(all(feature = "heap-profile", unix))]
     heap_profile::init();
     pyro_js::set_allocator_release(release_allocator);
     pyro_js::set_allocator_trim(trim_allocator);

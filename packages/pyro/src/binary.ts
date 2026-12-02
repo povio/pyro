@@ -49,20 +49,24 @@ export function resolveBinary({
   from = import.meta.url,
 }: { platform?: string; arch?: string; root?: string; env?: NodeJS.ProcessEnv; from?: string } = {}): string {
   if (env.PYRO_BIN) return env.PYRO_BIN;
+  const exe = platform === 'win32' ? 'pyro.exe' : 'pyro';
   // A release archive unpacks the client beside the browser it ships (the
   // standard or the fork build); that one wins over the package's own.
-  const sibling = join(root, '..', 'pyro');
+  const sibling = join(root, '..', exe);
   if (isFile(sibling)) return sibling;
-  const bundled = join(root, 'native', `${platform}-${arch}`, 'pyro');
+  const bundled = join(root, 'native', `${platform}-${arch}`, exe);
   if (isFile(bundled)) return bundled;
-  if (!['darwin', 'linux'].includes(platform) || !['arm64', 'x64'].includes(arch)) {
-    throw new Error(`Pyro has no bundled browser for ${platform}-${arch}. The browser supports macOS 14+ and Linux (glibc 2.39+) on arm64 and x64. Use Pyro.connect() for a remote browser, or set PYRO_BIN.`);
+  const supported =
+    (['darwin', 'linux'].includes(platform) && ['arm64', 'x64'].includes(arch)) ||
+    (platform === 'win32' && arch === 'x64');
+  if (!supported) {
+    throw new Error(`Pyro has no bundled browser for ${platform}-${arch}. The browser supports macOS 14+ and Linux (glibc 2.39+) on arm64 and x64, and Windows on x64 (stable releases only). Use Pyro.connect() for a remote browser, or set PYRO_BIN.`);
   }
   const name = `@povio/pyro-${platform}-${arch}`;
-  // The platform package keeps the layout of native/<platform>-<arch>/: `pyro`, and on Linux `lib/` beside it.
+  // The platform package keeps the layout of native/<platform>-<arch>/: `pyro` (or `pyro.exe` on Windows), and on Linux `lib/` beside it.
   const packageDir = platformPackageDir(name, from);
   if (packageDir) {
-    const packaged = join(packageDir, 'pyro');
+    const packaged = join(packageDir, exe);
     if (!isFile(packaged)) {
       throw new Error(`${name} is installed (${packageDir}) but holds no browser (missing ${packaged}). Reinstall it at the same version as @povio/pyro, or set PYRO_BIN to a built browser.`);
     }
@@ -80,7 +84,7 @@ export function resolveBinary({
     `The platform package ${name} is not installed either. In the platform layout @povio/pyro has no browser of its own: it is an optional dependency, and npm, pnpm, yarn and bun install only the one that matches the machine they run on. Usual causes:`,
     `  - the install used --omit=optional, --no-optional or --ignore-optional (or NPM_CONFIG_OPTIONAL=false);`,
     `  - the lockfile or node_modules was created on another platform (a macOS lockfile used on Linux, or node_modules copied between Docker stages or machines);`,
-    `  - the platform is unsupported: the browser needs macOS 14+ or Linux with glibc 2.39+ (not musl/Alpine) on arm64 or x64;`,
+    `  - the platform is unsupported: the browser needs macOS 14+ or Linux with glibc 2.39+ (not musl/Alpine) on arm64 or x64, or Windows x64 on stable releases (Windows binaries are not built for RCs);`,
     `  - the package was installed from a checkout, which has no browser.`,
     `Fix: reinstall on the machine that runs Pyro without omitting optional dependencies (e.g. delete node_modules and run npm install), or install for the target explicitly (npm install --os=${platform} --cpu=${arch}${platform === 'linux' ? ' --libc=glibc' : ''}), or set PYRO_BIN to a built browser, or use Pyro.connect() for a remote one.`,
   ].join('\n'));

@@ -88,12 +88,25 @@ fn fork_safe_collection() -> Collection {
     let mut c = Collection::new(CollectionOptions { shared: false, system_fonts: false });
     let mut dirs: Vec<std::path::PathBuf> = if cfg!(target_os = "macos") {
         ["/System/Library/Fonts", "/Library/Fonts"].iter().map(Into::into).collect()
+    } else if cfg!(target_os = "windows") {
+        let mut d = Vec::new();
+        if let Some(windir) = std::env::var_os("WINDIR") {
+            d.push(std::path::PathBuf::from(windir).join("Fonts"));
+        } else {
+            d.push(std::path::PathBuf::from(r"C:\Windows\Fonts"));
+        }
+        if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+            d.push(std::path::PathBuf::from(local).join("Microsoft").join("Windows").join("Fonts"));
+        }
+        d
     } else {
         ["/usr/share/fonts", "/usr/local/share/fonts"].iter().map(Into::into).collect()
     };
-    if let Some(home) = std::env::var_os("HOME") {
-        let home = std::path::PathBuf::from(home);
-        dirs.push(if cfg!(target_os = "macos") { home.join("Library/Fonts") } else { home.join(".local/share/fonts") });
+    if !cfg!(target_os = "windows") {
+        if let Some(home) = std::env::var_os("HOME") {
+            let home = std::path::PathBuf::from(home);
+            dirs.push(if cfg!(target_os = "macos") { home.join("Library/Fonts") } else { home.join(".local/share/fonts") });
+        }
     }
     c.load_fonts_from_paths(dirs.iter().filter(|d| d.is_dir()));
     let ids = |c: &mut Collection, names: &[&str]| -> Vec<parley::fontique::FamilyId> {

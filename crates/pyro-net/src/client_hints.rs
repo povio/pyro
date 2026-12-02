@@ -65,6 +65,8 @@ const FULL_BRANDS: &str = "\"Not.A/Brand\";v=\"99.0.0.0\", \"Chromium\";v=\"141.
 fn platform() -> &'static str {
     if cfg!(target_os = "macos") {
         "\"macOS\""
+    } else if cfg!(target_os = "windows") {
+        "\"Windows\""
     } else {
         "\"Linux\""
     }

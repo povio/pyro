@@ -21,6 +21,7 @@ jobs:
       dist-tag: ${{ steps.release.outputs.dist-tag }}
       layout: ${{ steps.layout.outputs.layout }}
       pgo: ${{ steps.pgo.outputs.pgo }}
+      windows: ${{ steps.windows.outputs.windows }}
     steps:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
@@ -67,6 +68,33 @@ jobs:
           fi
           echo "pgo: $pgo (dist-tag=$DIST_TAG)"
           echo "pgo=$pgo" >> "$GITHUB_OUTPUT"
+      # Windows x64 builds run only on final releases (`latest`), not RCs (`next`).
+      # Set PYRO_RC_WINDOWS=true to force a Windows build on an RC tag for testing.
+      - name: Choose Windows build mode
+        id: windows
+        env:
+          DIST_TAG: ${{ steps.release.outputs.dist-tag }}
+          FORCE_RC_WINDOWS: ${{ vars.PYRO_RC_WINDOWS }}
+        run: |
+          if [ "$DIST_TAG" = latest ] || [ "$FORCE_RC_WINDOWS" = true ]; then
+            windows=true
+          else
+            windows=false
+          fi
+          echo "windows: $windows (dist-tag=$DIST_TAG)"
+          echo "windows=$windows" >> "$GITHUB_OUTPUT"
+      - name: Stamp Windows platform package version
+        if: steps.windows.outputs.windows == 'true'
+        env:
+          VERSION: ${{ steps.release.outputs.version }}
+        run: |
+          bun --eval '
+            import { readFileSync, writeFileSync } from "node:fs";
+            const p = "packages/pyro-platforms/win32-x64/package.json";
+            const pkg = JSON.parse(readFileSync(p, "utf8"));
+            pkg.version = process.env.VERSION;
+            writeFileSync(p, JSON.stringify(pkg, null, 2) + "\n");
+          '
       - name: Update workspace versions in the Rust lockfile
         run: cargo update --workspace
       - name: Write the artifact manifest
@@ -332,6 +360,14 @@ jobs:
       version: ${{ needs.release.outputs.version }}
       pgo: ${{ needs.release.outputs.pgo == 'true' }}
 
+  # Windows x64: built on final releases only (not RCs).
+  windows-x64:
+    needs: release
+    if: needs.release.outputs.windows == 'true'
+    uses: ./.github/workflows/windows-build.yml
+    with:
+      version: ${{ needs.release.outputs.version }}
+
   # The JavaScriptCore source asset and the notices the fork archive ships.
   jsc-source:
     needs: release
@@ -576,7 +612,19 @@ jobs:
   # JavaScriptCore source and checksums (docs/RELEASING.md), assembled from the
   # builds above and tested from their extracted form before upload.
   github-release:
-    needs: [release, build, fork, linux-x64, linux-arm64, jsc, jsc-source, package, smoke]
+    needs: [release, build, fork, linux-x64, linux-arm64, windows-x64, jsc, jsc-source, package, smoke]
+    if: >-
+      always() && !failure() && !cancelled() &&
+      needs.release.result == 'success' &&
+      needs.build.result == 'success' &&
+      needs.fork.result == 'success' &&
+      needs.linux-x64.result == 'success' &&
+      needs.linux-arm64.result == 'success' &&
+      (needs.windows-x64.result == 'success' || needs.windows-x64.result == 'skipped') &&
+      needs.jsc.result == 'success' &&
+      needs.jsc-source.result == 'success' &&
+      needs.package.result == 'success' &&
+      needs.smoke.result == 'success'
     runs-on: lp-m1
     timeout-minutes: 45
     permissions:
@@ -614,6 +662,11 @@ jobs:
           name: archive-linux-arm64
           path: release-in/linux-arm64
       - uses: actions/download-artifact@v4
+        if: needs.release.outputs.windows == 'true'
+        with:
+          name: archive-windows-x64
+          path: release-in/windows-x64
+      - uses: actions/download-artifact@v4
         with:
           name: patched-jsc
           path: release-in/jsc
@@ -628,13 +681,20 @@ jobs:
       # A download that ends early does not fail by itself: check each against the manifest its producing job wrote.
       # npm-package shares release-in with the others and release-manifests is the checkout: extra files are not checked there.
       - name: Verify the downloaded artifacts
+        env:
+          WINDOWS: ${{ needs.release.outputs.windows }}
         run: |
+          extra=()
+          if [ "$WINDOWS" = true ]; then
+            extra+=(archive-windows-x64=release-in/windows-x64)
+          fi
           scripts/release/artifact-manifest.sh verify \
             archive-arm64=release-in/arm64 \
             archive-x64=release-in/x64 \
             archive-fork=release-in/fork \
             archive-linux-x64=release-in/linux-x64 \
             archive-linux-arm64=release-in/linux-arm64 \
+            "${extra[@]}" \
             patched-jsc=release-in/jsc \
             jsc-source=jsc-source \
             --shared \
@@ -664,7 +724,8 @@ jobs:
           TAG: ${{ github.ref_name }}
           DIST_TAG: ${{ needs.release.outputs.dist-tag }}
         run: |
-          assets=(release-out/*.tar.gz release-out/*.tgz release-out/SHA256SUMS.txt)
+          shopt -s nullglob
+          assets=(release-out/*.tar.gz release-out/*.zip release-out/*.tgz release-out/SHA256SUMS.txt)
           if gh release view "$TAG" >/dev/null 2>&1; then
             # A re-run: replace the assets, keep the notes.
             gh release upload "$TAG" --clobber "${assets[@]}"
@@ -828,3 +889,51 @@ jobs:
           DIST_TAG: ${{ needs.release.outputs.dist-tag }}
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
         run: scripts/npm/publish-platform-packages.sh platform-packages optional
+
+  # Final releases only (not RCs): packs and publishes @povio/pyro-win32-x64 as an
+  # additive platform package once publish succeeds (never bloats the bundled tarball
+  # and never fails the release if the npm package is not set up yet).
+  windows-platform-package:
+    needs: [release, windows-x64, publish]
+    if: needs.release.outputs.windows == 'true'
+    continue-on-error: true
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-manifests
+          path: .
+      - uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+          registry-url: https://registry.npmjs.org
+          package-manager-cache: false
+      - run: npm install --global npm@11
+      - uses: actions/download-artifact@v4
+        with:
+          name: native-windows-x64
+          path: native
+      - name: Pack and publish @povio/pyro-win32-x64
+        env:
+          VERSION: ${{ needs.release.outputs.version }}
+          DIST_TAG: ${{ needs.release.outputs.dist-tag }}
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -euo pipefail
+          pkg_dir=packages/pyro-platforms/win32-x64
+          cp native/win32-x64/pyro.exe "$pkg_dir/"
+          shopt -s nullglob
+          for dll in native/win32-x64/icu*.dll; do cp "$dll" "$pkg_dir/"; done
+          cp LICENSE NOTICE "$pkg_dir/"
+          mkdir -p win-out
+          (cd "$pkg_dir" && npm pack --pack-destination "$GITHUB_WORKSPACE/win-out")
+          if [ "$(npm view "@povio/pyro-win32-x64@$VERSION" version 2>/dev/null)" = "$VERSION" ]; then
+            echo "@povio/pyro-win32-x64@$VERSION is already published"
+            exit 0
+          fi
+          npm publish ./win-out/*.tgz --access public --tag "$DIST_TAG"

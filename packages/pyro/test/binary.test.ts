@@ -21,17 +21,19 @@ function project({ version = '1.0.0' } = {}) {
   writeFileSync(join(root, 'package.json'), JSON.stringify({ name: '@povio/pyro', version }));
   const from = join(root, 'dist', 'binary.js');
   const install = (platform: string, arch: string, { binary = true, version: installed = version } = {}) => {
+    const exe = platform === 'win32' ? 'pyro.exe' : 'pyro';
     const pkg = join(dir, 'node_modules', '@povio', `pyro-${platform}-${arch}`);
     mkdirSync(pkg, { recursive: true });
     writeFileSync(join(pkg, 'package.json'), JSON.stringify({ name: `@povio/pyro-${platform}-${arch}`, version: installed }));
-    if (binary) writeFileSync(join(pkg, 'pyro'), 'fixture');
-    return join(pkg, 'pyro');
+    if (binary) writeFileSync(join(pkg, exe), 'fixture');
+    return join(pkg, exe);
   };
   const bundle = (platform: string, arch: string) => {
+    const exe = platform === 'win32' ? 'pyro.exe' : 'pyro';
     const bundled = join(root, 'native', `${platform}-${arch}`);
     mkdirSync(bundled, { recursive: true });
-    writeFileSync(join(bundled, 'pyro'), 'fixture');
-    return join(bundled, 'pyro');
+    writeFileSync(join(bundled, exe), 'fixture');
+    return join(bundled, exe);
   };
   const resolve = (platform: string, arch: string, env: NodeJS.ProcessEnv = {}) => resolveBinary({ root, from, platform, arch, env });
   return { dir, root, from, install, bundle, resolve, clean: () => rmSync(dir, { recursive: true, force: true }) };
@@ -50,8 +52,11 @@ test('the bundled browser of each architecture is resolved, and PYRO_BIN takes p
       expect(p.resolve(platform, arch)).toBe(binary);
       expect(p.resolve(platform, arch, { PYRO_BIN: '/custom/browser' })).toBe('/custom/browser');
     }
-    expect(() => p.resolve('win32', 'x64')).toThrow('connect()');
+    expect(() => p.resolve('win32', 'arm64')).toThrow('connect()');
     expect(() => p.resolve('darwin', 'unknown')).toThrow('no bundled browser');
+    // Windows x64 resolves pyro.exe from its platform package when installed.
+    const winBin = p.install('win32', 'x64');
+    expect(p.resolve('win32', 'x64')).toBe(winBin);
   } finally { p.clean(); }
 });
 

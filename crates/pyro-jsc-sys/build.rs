@@ -29,15 +29,15 @@ use std::{env, fs};
 
 fn main() {
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap();
-    if target_os != "macos" && target_os != "linux" {
-        panic!("pyro-jsc-sys: only macOS and Linux are supported so far");
+    if target_os != "macos" && target_os != "linux" && target_os != "windows" {
+        panic!("pyro-jsc-sys: only macOS, Linux, and Windows are supported so far");
     }
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let inputs = manifest.join("webkit");
     for f in ["shim/modules.m", "shim/modules_source.c", "shim/fork_foundation.m", "webkit"] {
         println!("cargo:rerun-if-changed={f}");
     }
-    for v in ["PYRO_JSC", "PYRO_JSC_DIR", "PYRO_JSC_CACHE", "HOME", "XDG_CACHE_HOME"] {
+    for v in ["PYRO_JSC", "PYRO_JSC_DIR", "PYRO_JSC_CACHE", "HOME", "XDG_CACHE_HOME", "LOCALAPPDATA"] {
         println!("cargo:rerun-if-env-changed={v}");
     }
     println!("cargo:rustc-env=PYRO_JSC_INPUTS_HASH={:016x}", inputs_hash(&inputs));
@@ -52,6 +52,24 @@ fn main() {
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_refuse_delete)");
     println!("cargo::rustc-check-cfg=cfg(pyro_jsc_immutable_prototype_wrappers)");
 
+    if target_os == "windows" {
+        let Some(dir) = source_jsc(&inputs, &["JavaScriptCore.lib"], &windows_cache, false) else {
+            panic!(
+                "pyro-jsc-sys: no patched JavaScriptCore build for webkit/REVISION + patches in {}. \
+                 Run scripts/jsc/build-windows.ps1 or point PYRO_JSC_DIR at one (Windows has no system fallback).",
+                windows_cache().map(|c| c.display().to_string()).unwrap_or_default()
+            );
+        };
+        link_static(&dir.join("lib"), "JavaScriptCore.lib");
+        // ICU import libraries staged in <dir>/lib by scripts/jsc/build-windows.ps1,
+        // plus the Win32 system libraries WebKit/WTF/JavaScriptCore reference.
+        for lib in ["icuuc", "icuin", "icudt", "ws2_32", "winmm", "advapi32", "bcrypt", "user32", "shell32", "ole32", "dbghelp", "Synchronization"] {
+            println!("cargo:rustc-link-lib={lib}");
+        }
+        source_shim(&dir.join("lib"));
+        return;
+    }
+
     if target_os == "linux" {
         let Some(dir) = source_jsc(&inputs, &["libJavaScriptCore.a"], &linux_cache, false) else {
             panic!(
@@ -60,7 +78,7 @@ fn main() {
                 linux_cache().map(|c| c.display().to_string()).unwrap_or_default()
             );
         };
-        link_static(&dir.join("lib"));
+        link_static(&dir.join("lib"), "libJavaScriptCore.a");
         // What the archive needs from the system, after it on the link line:
         // ICU (the distribution's, which JSCOnly was configured against) and
         // the C++ runtime it was compiled with (clang's default on Linux).
@@ -91,7 +109,7 @@ fn main() {
         Some(dir) => {
             let lib = dir.join("lib");
             if lib.join("libJavaScriptCore.a").is_file() {
-                link_static(&lib);
+                link_static(&lib, "libJavaScriptCore.a");
                 // The system's ICU and C++ runtime; both are in the shared cache.
                 println!("cargo:rustc-link-lib=dylib=icucore");
                 println!("cargo:rustc-link-lib=dylib=c++");
@@ -118,7 +136,10 @@ fn main() {
 /// of an older patch set still links (the shim then reports them missing).
 fn source_shim(lib: &Path) {
     let mut build = cc::Build::new();
-    build.file("shim/modules_source.c").flag("-Wall").flag("-Werror");
+    build.file("shim/modules_source.c");
+    if !build.get_compiler().is_like_msvc() {
+        build.flag("-Wall").flag("-Werror");
+    }
     if lib.parent().is_some_and(|dir| dir.join("inputs/patches/0037-module-graph-phases.patch").is_file()) {
         build.define("PYRO_JSC_MODULE_PHASES", None);
     }
@@ -133,12 +154,12 @@ fn source_shim(lib: &Path) {
     build.compile("pyro_jsc_shim");
 }
 
-/// Links `lib/libJavaScriptCore.a` (JavaScriptCore, WTF and bmalloc in one
-/// archive, see scripts/jsc/build.sh) into every executable that uses this
-/// crate. `-bundle`: the archive is named on the final link line instead of
-/// being copied into this crate's rlib.
-fn link_static(lib: &Path) {
-    println!("cargo:rerun-if-changed={}", lib.join("libJavaScriptCore.a").display());
+/// Links `lib/<archive>` (JavaScriptCore, WTF and bmalloc on Unix, or
+/// JavaScriptCore and WTF on Windows, in one archive) into every executable
+/// that uses this crate. `-bundle`: the archive is named on the final link
+/// line instead of being copied into this crate's rlib.
+fn link_static(lib: &Path, archive: &str) {
+    println!("cargo:rerun-if-changed={}", lib.join(archive).display());
     println!("cargo:rustc-link-search=native={}", lib.display());
     println!("cargo:rustc-link-lib=static:-bundle=JavaScriptCore");
     println!("cargo:rustc-cfg=pyro_jsc_source");
@@ -190,6 +211,10 @@ fn linux_cache() -> Option<PathBuf> {
         _ => PathBuf::from(env::var_os("HOME")?).join(".cache"),
     };
     Some(base.join("pyro/jsc"))
+}
+
+fn windows_cache() -> Option<PathBuf> {
+    Some(PathBuf::from(env::var_os("LOCALAPPDATA")?).join("pyro").join("jsc"))
 }
 
 /// The build directory to link: `PYRO_JSC_DIR`, or the cached build that holds

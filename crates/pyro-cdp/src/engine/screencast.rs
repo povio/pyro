@@ -30,8 +30,11 @@
 //! the client acks each with a byte on the socket. No `Page.screencastFrame`
 //! events.
 
+#[cfg(unix)]
 use std::io::Write;
+#[cfg(unix)]
 use std::os::unix::net::UnixStream;
+#[cfg(unix)]
 use std::sync::mpsc::{channel, Sender};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -50,11 +53,13 @@ use crate::target::{PageCommand, PageKey};
 /// BT.601 limited range), then width and height (u32), then the timestamp
 /// (f64, seconds since the epoch, as `Page.screencastFrame`'s), little-endian.
 /// The frame follows; the reader acks it with one byte.
+#[cfg(unix)]
 const RAW_MAGIC: &[u8; 4] = b"PYF1";
 
 /// The raw socket's send buffer. macOS gives a Unix socket 8 KB: a 3840x2160
 /// frame (12 MB) then took 1,500 reads, and Bun read 280 MB/s; with 4 MB
 /// Bun reads it in 25 (3.6 GB/s).
+#[cfg(unix)]
 const RAW_SEND_BUFFER: libc::c_int = 4 << 20;
 
 /// A raw screencast's output: a Unix socket the client listens on, written
@@ -63,11 +68,13 @@ const RAW_SEND_BUFFER: libc::c_int = 4 << 20;
 /// acks it, so frames come no faster than the client takes them. Dropped:
 /// the socket is shut down, which also ends a write or a wait for an ack
 /// (a frame cut short is the reader's to drop).
+#[cfg(unix)]
 pub(super) struct RawSink {
     frames: Option<Sender<(f64, Vec<u8>)>>,
     socket: UnixStream,
 }
 
+#[cfg(unix)]
 impl RawSink {
     fn connect(
         path: &str,
@@ -116,11 +123,31 @@ impl RawSink {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RawSink {
     fn drop(&mut self) {
         self.frames = None;
         let _ = self.socket.shutdown(std::net::Shutdown::Both);
     }
+}
+
+#[cfg(not(unix))]
+pub(super) struct RawSink;
+
+#[cfg(not(unix))]
+impl RawSink {
+    fn connect(
+        _path: &str,
+        _size: (u32, u32),
+        _done: impl Fn(Result<(), String>) + Send + 'static,
+    ) -> std::io::Result<RawSink> {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Unsupported,
+            "raw Unix-socket screencast is not supported on Windows",
+        ))
+    }
+
+    fn send(&self, _timestamp: f64, _frame: Vec<u8>) {}
 }
 
 /// Shortest time between the starts of two frames of a screencast.

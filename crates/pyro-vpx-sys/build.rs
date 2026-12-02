@@ -51,6 +51,8 @@ fn libvpx_target(arch: &str, os: &str) -> &'static str {
         ("x86_64", "macos") => "x86_64-darwin23-gcc",
         ("x86_64", "linux") => "x86_64-linux-gcc",
         ("aarch64", "linux") => "arm64-linux-gcc",
+        ("x86_64", "windows") => "x86_64-win64-vs17",
+        ("aarch64", "windows") => "arm64-win64-vs17",
         // Portable C, no SIMD.
         _ => "generic-gnu",
     }
@@ -111,9 +113,14 @@ fn main() {
 
     let mut last_error = String::new();
     let mut built = None;
+    let is_windows = os == "windows";
     for assembler in attempts {
         let dir = out.join("libvpx");
-        let mut args: Vec<String> = FLAGS.iter().map(|f| (*f).to_owned()).collect();
+        let mut args: Vec<String> = FLAGS
+            .iter()
+            .filter(|f| !is_windows || **f != "--enable-pic")
+            .map(|f| (*f).to_owned())
+            .collect();
         args.push(format!("--target={}", libvpx_target(&arch, &os)));
         if x86 {
             match assembler {
@@ -136,7 +143,12 @@ fn main() {
             args.push(format!("--extra-cflags={}", cflags.join(" ")));
         }
         let stamp = format!("{pin}\n{args:?}\n{}\n{}", compiler.path().display(), archiver.get_program().to_string_lossy());
-        match build(&src, &dir, &args, &stamp, &compiler, &archiver) {
+        let res = if is_windows {
+            build_windows(&src, &dir, &args, &stamp, &arch)
+        } else {
+            build(&src, &dir, &args, &stamp, &compiler, &archiver)
+        };
+        match res {
             Ok(()) => {
                 built = Some(dir);
                 break;
@@ -157,7 +169,7 @@ fn main() {
 
     println!("cargo:rustc-link-search=native={}", dir.display());
     println!("cargo:rustc-link-lib=static=vpx");
-    if os != "macos" {
+    if os != "macos" && os != "windows" {
         println!("cargo:rustc-link-lib=m");
     }
 
@@ -233,6 +245,52 @@ fn build(
     if !dir.join("libvpx.a").is_file() {
         return Err("make produced no libvpx.a".into());
     }
+    fs::write(&stamp_file, stamp).map_err(|e| e.to_string())
+}
+
+/// Configures via POSIX `sh` + `make` to generate `vpx.vcxproj`, then builds `vpx.lib` with `msbuild` on Windows MSVC.
+fn build_windows(src: &Path, dir: &Path, args: &[String], stamp: &str, arch: &str) -> Result<(), String> {
+    let stamp_file = dir.join("pyro-vpx.stamp");
+    let platform = if arch == "aarch64" { "ARM64" } else { "x64" };
+    if fs::read_to_string(&stamp_file).ok().as_deref() != Some(stamp) {
+        let _ = fs::remove_dir_all(dir);
+        fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let sh = env::var("SH").unwrap_or_else(|_| "sh".into());
+        // Strip Windows verbatim prefix (\\?\) and convert backslashes for POSIX sh.
+        let src_str = src.to_string_lossy().replace('\\', "/");
+        let src_posix = src_str.strip_prefix("//?/").unwrap_or(&src_str);
+        let mut configure = Command::new(&sh);
+        configure.current_dir(dir).arg(format!("{src_posix}/configure")).args(args);
+        run(&mut configure, dir, "configure")?;
+
+        let jobs = env::var("NUM_JOBS").unwrap_or_else(|_| "4".into());
+        let mut make = Command::new(env::var("MAKE").unwrap_or_else(|_| "make".into()));
+        make.current_dir(dir).arg(format!("-j{jobs}"));
+        make.env_remove("MAKEFLAGS").env_remove("MFLAGS").env_remove("MAKELEVEL");
+        run(&mut make, dir, "make")?;
+    }
+    let vcxproj = dir.join("vpx.vcxproj");
+    if !vcxproj.is_file() {
+        return Err(format!("make produced no {}", vcxproj.display()));
+    }
+    let mut msbuild = Command::new(env::var("MSBUILD").unwrap_or_else(|_| "msbuild".into()));
+    msbuild
+        .current_dir(dir)
+        .arg(&vcxproj)
+        .arg("/p:Configuration=Release")
+        .arg(format!("/p:Platform={platform}"))
+        .arg("/m")
+        .arg("/nologo");
+    run(&mut msbuild, dir, "msbuild")?;
+    // libvpx names the /MD static library `vpxmd.lib` under `<Platform>/Release/`.
+    let produced = [
+        dir.join(platform).join("Release").join("vpxmd.lib"),
+        dir.join(platform).join("Release").join("vpx.lib"),
+    ]
+    .into_iter()
+    .find(|p| p.is_file())
+    .ok_or_else(|| format!("msbuild produced no vpxmd.lib or vpx.lib under {platform}/Release"))?;
+    fs::copy(&produced, dir.join("vpx.lib")).map_err(|e| e.to_string())?;
     fs::write(&stamp_file, stamp).map_err(|e| e.to_string())
 }
 
