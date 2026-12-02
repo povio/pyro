@@ -618,7 +618,11 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
     };
     let anchor_area = anchor_container.and_then(|container| tree.oof_anchor_area(candidate.node, container, area_size, area_offset, trial));
     let anchor_center = anchor_container.map(|container| tree.oof_anchor_center(candidate.node, container));
-    let (area_size, area_offset) = anchor_area.map_or((area_size, area_offset), |(size, offset, _)| (size, offset));
+    let (area_size, area_offset, area_shift) = anchor_area.map_or(
+        (area_size, area_offset, Point::ZERO),
+        |(size, offset, _, shift)| (size, offset, shift),
+    );
+    let original_offset = Point { x: original_offset.x + area_shift.x, y: original_offset.y + area_shift.y };
     let overflow_limit = |original_offset: f32, original_size: f32, cell_offset: f32| {
         let start = original_offset - cell_offset;
         Line { start, end: start + original_size }

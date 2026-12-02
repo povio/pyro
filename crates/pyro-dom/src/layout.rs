@@ -416,6 +416,9 @@ pub struct Layout {
     /// pyro: the DOM version the unsnapped mandatory snap containers were last snapped at
     /// ([`Self::snap_unsnapped`]).
     unsnapped_checked: Option<u64>,
+    /// pyro: the scrollers moved by [`Self::snap_unsnapped`] (dynamically enabled snap) so
+    /// `clamp_scrolls` can animate them smoothly when `scroll-behavior: smooth`.
+    unsnapped_moves: Vec<ScrollTarget>,
     /// pyro: the mandatory snap containers whose initial scroll position snapped
     /// ([`Self::snap_initial_positions`]), and the DOM version they were last looked for at.
     initially_snapped: rustc_hash::FxHashSet<NodeId>,
@@ -431,9 +434,9 @@ pub struct Layout {
     /// pyro: the scrollers a `scroll-initial-target` scrolled and no `scroll` event was queued for
     /// yet ([`Self::take_initial_target_moves`]).
     initial_target_moves: Vec<ScrollTarget>,
-    /// pyro: each `scroll-initial-target` element as the last pass saw it: `None` without a box, else
-    /// its `scroll-snap-align`. A target that gets a box again, or another alignment, scrolls again.
-    initial_target_state: FxHashMap<NodeId, Option<String>>,
+    /// pyro: the winning `scroll-initial-target` element and its `scroll-snap-align` per scroll
+    /// container as the last pass saw it (`None` when the container currently has no boxed target).
+    initial_target_state: FxHashMap<Option<NodeId>, Option<(NodeId, String)>>,
     /// pyro: the scroll offset script last gave an element on each axis in its CSS px (x, y), with
     /// the whole layout px it was kept as: read back while the offset is still that one, as a
     /// zoomed element's fractional offset ([`Self::css_scroll`]).
@@ -751,6 +754,7 @@ impl Layout {
             smooth_targets: Default::default(),
             reported_snaps: FxHashMap::default(),
             unsnapped_checked: None,
+            unsnapped_moves: Vec::new(),
             initially_snapped: Default::default(),
             pseudo_scroll: FxHashMap::default(),
             viewport_initially_snapped: false,
@@ -2718,10 +2722,12 @@ impl Layout {
                 }
             };
             if held {
-                if let Some(&(x, y)) = self.element_scroll.get(&parent_id) {
-                    let (kx, ky) = self.scroller_scale(dom, parent_id, (x, y));
-                    dx += x as f64 * kx;
-                    dy += y as f64 * ky;
+                if self.is_scroll_container(dom, parent_id) {
+                    if let Some(&(x, y)) = self.element_scroll.get(&parent_id) {
+                        let (kx, ky) = self.scroller_scale(dom, parent_id, (x, y));
+                        dx += x as f64 * kx;
+                        dy += y as f64 * ky;
+                    }
                 }
                 if escaping.is_some() {
                     // (The containing block, itself out of flow: its own is looked for next.)
@@ -5329,7 +5335,7 @@ impl Layout {
                         continue;
                     }
                 }
-                if covering[axis] && t >= spans[axis].0 && t <= spans[axis].1 {
+                if covering[axis] && t >= spans[axis].0 - 1.0 && t <= spans[axis].1 + 1.0 {
                     let other = 1 - axis;
                     let (start, end) = bounds[axis];
                     let mut occupied: Vec<_> = areas.iter().filter_map(|(_, points, _, _, rect, _, _)| {
@@ -5743,6 +5749,9 @@ impl Layout {
                 if !moved.contains(&ScrollTarget::Container(el)) {
                     moved.push(ScrollTarget::Container(el));
                 }
+                if !self.unsnapped_moves.contains(&ScrollTarget::Container(el)) {
+                    self.unsnapped_moves.push(ScrollTarget::Container(el));
+                }
             }
         }
         // The viewport, when the root's `scroll-snap-type` snaps (mandatory or proximity).
@@ -5759,12 +5768,19 @@ impl Layout {
                     if !moved.contains(&ScrollTarget::Viewport) {
                         moved.push(ScrollTarget::Viewport);
                     }
+                    if !self.unsnapped_moves.contains(&ScrollTarget::Viewport) {
+                        self.unsnapped_moves.push(ScrollTarget::Viewport);
+                    }
                 } else if let Some(target) = target {
                     self.scroll_targets.insert(None, target);
                     self.scroll_targets_generation += 1;
                 }
             }
         }
+    }
+
+    pub fn take_unsnapped_moves(&mut self) -> Vec<ScrollTarget> {
+        std::mem::take(&mut self.unsnapped_moves)
     }
 
     /// pyro: CSS Scroll Snap 2 § 5.1: the scrollers (`None`: the viewport) whose snap targets
@@ -6292,17 +6308,10 @@ impl Layout {
     /// (a script or user scroll before it keeps its own offset). Whether a scroll offset changed.
     fn scroll_to_initial_targets(&mut self, dom: &Dom, source: &Rc<dyn GeometrySource>) -> bool {
         let mut moved = false;
-        let mut targeted_now: Vec<Option<NodeId>> = Vec::new();
-        let mut seen: Vec<NodeId> = Vec::new();
+        let mut winners: Vec<(Option<NodeId>, NodeId, String)> = Vec::new();
         for key in source.initial_scroll_targets() {
             let Some(el) = crate::geometry::node_of(dom, key) else { continue };
-            seen.push(el);
             let boxed = dom.is_connected(el).unwrap_or(false) && self.is_visible(dom, el) && self.layout_box(dom, el).is_some();
-            // A target that had no box (`display: none`) and has one again, or that got another
-            // `scroll-snap-align`, is scrolled to once more (CSS Scroll Snap 2 § 3; WPT css-scroll-snap
-            // `scroll-initial-target-display-toggled`, `-aligns-with-snap-align`).
-            let state = boxed.then(|| self.style.computed_value(dom, el, "scroll-snap-align").unwrap_or_default());
-            let again = self.initial_target_state.insert(el, state.clone()).is_some_and(|before| before != state);
             if !boxed {
                 continue;
             }
@@ -6318,10 +6327,28 @@ impl Layout {
                 }
                 cur = flat_parent_element(dom, node);
             }
-            if targeted_now.contains(&container) || (!again && self.initially_targeted.contains(&container)) {
+            if winners.iter().any(|(c, _, _)| *c == container) {
                 continue;
             }
-            targeted_now.push(container);
+            let align = self.style.computed_value(dom, el, "scroll-snap-align").unwrap_or_default();
+            winners.push((container, el, align));
+        }
+        // Any previously targeted container that currently has no boxed target records `None`
+        // so that when a target returns to it (display toggled, intermediate scroller removed,
+        // or a new target added), it scrolls again.
+        self.initial_target_state.retain(|container, state| {
+            if !winners.iter().any(|(c, _, _)| c == container) {
+                *state = None;
+            }
+            container.is_none_or(|el| dom.is_connected(el).unwrap_or(false))
+        });
+        for (container, el, align) in winners {
+            let next_state = Some((el, align));
+            let prev_state = self.initial_target_state.get(&container).cloned();
+            let again = prev_state.as_ref().is_some_and(|before| *before != next_state);
+            if !again && self.initially_targeted.contains(&container) {
+                continue;
+            }
             let alignment = RevealAlignment::Logical { block: ScrollAlign::Start, inline: ScrollAlign::Start };
             let target = self.scroll_margin_rect(dom, el);
             match container {
@@ -6341,6 +6368,7 @@ impl Layout {
                     let left = offset_x(x - pl, width, (port_width - pl - pr).max(0.0), self.scroll_left(node) as i64);
                     let top = offset_y(y - pt, height, (port_height - pt - pb).max(0.0), self.scroll_top(node) as i64);
                     self.initially_targeted.insert(container);
+                    self.initial_target_state.insert(container, next_state);
                     // (It snaps from there: `element_scroll_to` lands on a snap position.)
                     if self.element_scroll_to(dom, node, left, top) {
                         self.initially_snapped.insert(node);
@@ -6367,6 +6395,7 @@ impl Layout {
                     let left = offset_x(target.left() - gl - pl, target.width, (width - pl - pr).max(0.0), self.window_scroll.0 as i64);
                     let top = offset_y(target.top() - gt - pt, target.height, (height - pt - pb).max(0.0), self.window_scroll.1 as i64);
                     self.initially_targeted.insert(None);
+                    self.initial_target_state.insert(None, next_state);
                     // (It snaps from there: `window_scroll_to` lands on a snap position.)
                     if self.window_scroll_to(dom, left, top) {
                         self.viewport_initially_snapped = true;
@@ -6376,13 +6405,6 @@ impl Layout {
                 }
             }
         }
-        // (One the style no longer lists, or without a box now, is absent: it scrolls again when it returns.)
-        self.initial_target_state.retain(|el, state| {
-            if !seen.contains(el) {
-                *state = None;
-            }
-            dom.is_connected(*el).unwrap_or(false)
-        });
         moved
     }
 
@@ -8177,9 +8199,9 @@ impl Layout {
                         || !s.get_effects().filter.0.is_empty();
                     transformed || (position == Position::Absolute && b.position != PositionProperty::Static)
                 };
-                let mut ancestor = dom.parent_element(el).ok().flatten();
+                let mut ancestor = flat_parent_element(dom, el);
                 while let Some(a) = ancestor.filter(|&a| !establishes(a)) {
-                    ancestor = dom.parent_element(a).ok().flatten();
+                    ancestor = flat_parent_element(dom, a);
                 }
                 let block = match ancestor {
                     Some(a) => {

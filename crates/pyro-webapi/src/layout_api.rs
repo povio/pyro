@@ -847,11 +847,14 @@ pub(crate) fn clamp_scrolls(page: &Rc<PageDom>, now: bool) {
     if !page.layout.borrow().has_scroll_offsets() && !page.layout.borrow().snap_owed() {
         return;
     }
-    let moved = {
+    let before = page.layout.borrow().scroll_positions();
+    let (moved, unsnapped) = {
         let dom = page.dom.borrow();
-        let moved = page.layout.borrow_mut().clamp_scroll_offsets(&dom);
+        let mut layout = page.layout.borrow_mut();
+        let moved = layout.clamp_scroll_offsets(&dom);
+        let unsnapped = layout.take_unsnapped_moves();
         page.scroll_clamp.set((Some(dom.version()), page.scroll_clamp.get().1));
-        moved
+        (moved, unsnapped)
     };
     let doc = page.document();
     // A clamp or re-snap is a scroll that finished: `scroll` is followed by `scrollend` (Chromium;
@@ -863,6 +866,23 @@ pub(crate) fn clamp_scrolls(page: &Rc<PageDom>, now: bool) {
             pyro_dom::layout::ScrollTarget::Container(node) => Some(node),
             pyro_dom::layout::ScrollTarget::Viewport => None,
         };
+        if unsnapped.contains(&target) && crate::smooth_scroll::css_smooth(page, node) {
+            let from = before.iter().find(|(t, _)| *t == node).map_or((0, 0), |&(_, pos)| pos);
+            let to = {
+                let dom = page.dom.borrow();
+                let mut layout = page.layout.borrow_mut();
+                let to = layout.scroll_position(node);
+                if to != from {
+                    layout.set_scroll_position(&dom, node, from);
+                }
+                to
+            };
+            if to != from {
+                let w = crate::smooth_scroll::Waiter::new();
+                crate::smooth_scroll::start(page, node, from, to, &w);
+                continue;
+            }
+        }
         if !now {
             queue_layout_scroll(page, node, true);
         } else if scroll_back_where_reported(page, doc, node) {
