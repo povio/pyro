@@ -1064,7 +1064,12 @@ impl BaseDocument {
     /// pyro: whether some element may remember a size (`contain-intrinsic-size: auto` in an axis,
     /// or `content-visibility: auto`), as of the last style traversal.
     pub fn has_remembered_size_candidates(&self) -> bool {
-        !self.cis_auto.is_empty()
+        if !self.cis_auto.is_empty() {
+            return true;
+        }
+        self.nodes.iter().any(|(_, node)| {
+            node.subdoc().is_some_and(|doc| doc.inner().has_remembered_size_candidates())
+        })
     }
 
     /// pyro: after a style traversal (`stylo.rs`), each element that may remember a size forgets
@@ -1118,6 +1123,16 @@ impl BaseDocument {
             work += self.record_remembered_size(id);
         }
         self.remembered_size_work.set(self.remembered_size_work.get() + work);
+        let iframe_ids: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| node.subdoc().map(|_| id))
+            .collect();
+        for id in iframe_ids {
+            if let Some(mut sub_doc) = self.nodes.get_mut(id).and_then(|n| n.subdoc_mut()).map(|d| d.inner_mut()) {
+                sub_doc.record_remembered_sizes();
+            }
+        }
     }
 
     /// pyro: the rendering update's ResizeObserver step found this document's layout stale: the
@@ -1126,6 +1141,16 @@ impl BaseDocument {
     pub fn request_remembered_sizes(&mut self) {
         if !self.cis_auto.is_empty() {
             self.remembered_pending = true;
+        }
+        let iframe_ids: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| node.subdoc().map(|_| id))
+            .collect();
+        for id in iframe_ids {
+            if let Some(mut sub_doc) = self.nodes.get_mut(id).and_then(|n| n.subdoc_mut()).map(|d| d.inner_mut()) {
+                sub_doc.request_remembered_sizes();
+            }
         }
     }
 

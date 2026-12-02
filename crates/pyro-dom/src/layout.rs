@@ -7650,6 +7650,22 @@ impl Layout {
             if self.computed(dom, el).display_contents {
                 return declared.unwrap_or_else(|| "auto".into());
             }
+            // Descendants of an element replaced via CSS `content: <image>` generate no box (css-content-3).
+            {
+                use style::values::generics::counters::{Content, ContentItem};
+                let mut cur = dom.parent_element(el).ok().flatten();
+                while let Some(anc) = cur {
+                    if let Some(anc_style) = self.style.stylo_style(dom, anc) {
+                        if matches!(
+                            &anc_style.get_counters().content,
+                            Content::Items(items) if matches!(&items.items[..items.alt_start.min(items.items.len())], [ContentItem::Image(_)])
+                        ) {
+                            return declared.unwrap_or_else(|| "auto".into());
+                        }
+                    }
+                    cur = dom.parent_element(anc).ok().flatten();
+                }
+            }
             // A non-replaced inline box has no used width or height: the computed value stands (CSSOM
             // resolved value: the property does not apply; WPT cssom `getComputedStyle-resolved-min-max-clamping`).
             if self.style.computed_display(dom, el).as_deref() == Some("inline") {
