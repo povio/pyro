@@ -2059,7 +2059,11 @@ impl Dom {
             local_name!("iframe") | local_name!("frame") | local_name!("object") | local_name!("embed") => {
                 self.iframe_seen = true;
             }
-            local_name!("style") | local_name!("link") | local_name!("script") => {
+            local_name!("script") => {
+                self.iframe_seen = true;
+                self.removal_resource_seen = true;
+            }
+            local_name!("style") | local_name!("link") => {
                 self.removal_resource_seen = true;
             }
             local_name!("animate") if name.ns == ns!(svg) => self.smil_seen = true,
@@ -2187,6 +2191,9 @@ impl Dom {
             return Err(DomError::new(DomErrorKind::InvalidCharacter, "processing instruction data contains '?>'"));
         }
         let owner = self.owner_for(doc)?;
+        if target == "xml-stylesheet" {
+            self.removal_resource_seen = true;
+        }
         let kind = NodeKind::ProcessingInstruction(Box::new(PiData { target: target.into(), data: data.to_owned() }));
         Ok(self.alloc_id(kind, owner))
     }
@@ -3499,7 +3506,7 @@ impl Dom {
                 self.announce_named_items(k);
             }
         }
-        if !suppress && self.mutation.any_registration() {
+        if !suppress && (self.mutation.any_registration() || self.touch_watch_on()) {
             self.queue_child_list(parent, nodes, &[], prev, child);
         }
         if connected {

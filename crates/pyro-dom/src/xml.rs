@@ -1134,13 +1134,37 @@ fn create(dom: &mut Dom, kind: NodeKind, owner: u32) -> (u32, u32) {
         NodeKind::Element(e) if e.is_html() => {
             // `<base>` elements make `document_base_url` look for one.
             dom.base_seen |= &*e.name.local == "base";
+            match &*e.name.local {
+                "select" => dom.select_seen = true,
+                "iframe" | "frame" | "object" | "embed" => dom.iframe_seen = true,
+                "script" => {
+                    dom.iframe_seen = true;
+                    dom.removal_resource_seen = true;
+                }
+                "style" | "link" => dom.removal_resource_seen = true,
+                _ => {}
+            }
             &*e.name.local == "template"
         }
         // pyro: SMIL animations to look for (`Dom::smil_seen`, which the HTML parser and
         // `create_element_raw` set): without it a standalone `.svg` document's timeline never ran.
         NodeKind::Element(e) => {
-            if e.name.ns == markup5ever::ns!(svg) && matches!(&*e.name.local, "animate" | "animateTransform" | "set" | "animateMotion") {
-                dom.smil_seen = true;
+            if e.name.ns == markup5ever::ns!(svg) {
+                match &*e.name.local {
+                    "animate" | "animateTransform" | "set" | "animateMotion" => dom.smil_seen = true,
+                    "script" => {
+                        dom.iframe_seen = true;
+                        dom.removal_resource_seen = true;
+                    }
+                    "style" => dom.removal_resource_seen = true,
+                    _ => {}
+                }
+            }
+            false
+        }
+        NodeKind::ProcessingInstruction(pi) => {
+            if &*pi.target == "xml-stylesheet" {
+                dom.removal_resource_seen = true;
             }
             false
         }
