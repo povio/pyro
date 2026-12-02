@@ -261,6 +261,7 @@ pub fn fetch_dest(destination: Destination) -> &'static str {
         Destination::Track => "track",
         Destination::WebSocket => "websocket",
         Destination::SpeculationRules => "speculationrules",
+        Destination::WebBundle => "webbundle",
         Destination::Object => "object",
         Destination::Embed => "embed",
         Destination::Report => "report",

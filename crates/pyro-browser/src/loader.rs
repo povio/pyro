@@ -105,6 +105,8 @@ pub enum ResourceKind {
     /// A `Speculation-Rules` header's rule set: destination "speculationrules"
     /// (`Sec-Fetch-Dest: speculationrules`), CORS mode, same-origin credentials, never speculated.
     SpeculationRules,
+    /// A `<script type="webbundle">` bundle fetch (`Sec-Fetch-Dest: webbundle`, CORS mode).
+    WebBundle,
 }
 
 /// What a request is for beyond its kind: a request that says so in `Sec-Purpose`.
@@ -594,6 +596,7 @@ impl ResourceLoader for NetLoader {
             ResourceKind::Prefetch => pyro_net::Destination::Prefetch,
             ResourceKind::Dictionary => pyro_net::Destination::CompressionDictionary,
             ResourceKind::SpeculationRules => pyro_net::Destination::SpeculationRules,
+            ResourceKind::WebBundle => pyro_net::Destination::WebBundle,
         };
         // Resource Timing: the document that gets this fetch's entry.
         let document = requesting_document(browser, &request);
@@ -645,6 +648,9 @@ impl ResourceLoader for NetLoader {
                     let vp = d.device_viewport();
                     req.defaults.ch_viewport = Some((vp.width, vp.height));
                     req.defaults.ch_width = request.ch_width;
+                    if request.kind != ResourceKind::WebBundle {
+                        req.defaults.web_bundles = d.web_bundles();
+                    }
                 }
                 // A credentialless document's requests (and its frames' navigations) use the
                 // cookie jar of its anonymous partition, never the normal one. Taken from the frame
@@ -684,7 +690,7 @@ impl ResourceLoader for NetLoader {
                 req.cross_site_ancestor = document.is_none_or(|d| d.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite);
             }
         }
-        if matches!(request.kind, ResourceKind::ModuleScript | ResourceKind::Dictionary | ResourceKind::SpeculationRules) || request.crossorigin.is_some() {
+        if matches!(request.kind, ResourceKind::ModuleScript | ResourceKind::Dictionary | ResourceKind::SpeculationRules | ResourceKind::WebBundle) || request.crossorigin.is_some() {
             req.mode = pyro_net::RequestMode::Cors;
         } else if request.kind == ResourceKind::Track {
             req.mode = pyro_net::RequestMode::SameOrigin;
@@ -2094,6 +2100,11 @@ pub(crate) fn service_worker_route(
     document: bool,
 ) -> Option<pyro_webapi::LoadRoute> {
     let page = browser.page(page)?;
+    if req.destination == pyro_net::Destination::WebBundle
+        || req.defaults.web_bundles.as_ref().is_some_and(|wb| wb.matches_any(&req.url))
+    {
+        return None;
+    }
     let settings = page.frames.settings.borrow();
     if !settings.services.may_route_loads() {
         return None;
@@ -2141,7 +2152,7 @@ pub(crate) fn csp_dest(request: &FetchRequest) -> Option<pyro_net::csp::RequestD
         ResourceKind::Document | ResourceKind::Download => return None,
         // A header-supplied rule set is exempt from the document's CSP (WPT's
         // `out-of-document-rule-set` CSPExemption case).
-        ResourceKind::SpeculationRules => return None,
+        ResourceKind::SpeculationRules | ResourceKind::WebBundle => return None,
     })
 }
 
@@ -5157,6 +5168,14 @@ impl Browser {
             }
             info
         };
+        if info.kind == ScriptKind::WebBundle {
+            let wb_base = {
+                let d = dom.borrow();
+                d.node_document(node).ok().and_then(|doc| d.document_base_url(doc).ok().map(str::to_owned))
+            };
+            self.add_web_bundle(page, &dom, node, &info, wb_base.as_deref().unwrap_or(&base));
+            return;
+        }
         if info.kind == ScriptKind::SpeculationRules {
             let rules_base = {
                 let d = dom.borrow();
@@ -5987,6 +6006,14 @@ impl Browser {
             let _ = d.mark_script_started(node);
             info
         };
+        if info.kind == ScriptKind::WebBundle {
+            let wb_base = {
+                let d = dom.borrow();
+                d.node_document(node).ok().and_then(|doc| d.document_base_url(doc).ok().map(str::to_owned))
+            };
+            self.add_web_bundle(page, &dom, node, &info, wb_base.as_deref().unwrap_or(&base));
+            return;
+        }
         if info.kind == ScriptKind::SpeculationRules {
             let rules_base = {
                 let d = dom.borrow();

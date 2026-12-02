@@ -17,6 +17,8 @@ pub enum ScriptKind {
     /// `type="speculationrules"`: a speculation rule set (WICG Speculation Rules). Not executed:
     /// the loader parses its text and registers the rule set with the document.
     SpeculationRules,
+    /// `type="webbundle"`: a subresource WebBundle rule set (WICG Web Packages).
+    WebBundle,
     /// Unknown type: a data block, never executed.
     Data,
 }
@@ -248,6 +250,26 @@ impl Dom {
         }
     }
 
+    /// Peeks pending `<script type="webbundle">` resource events for `document` in order,
+    /// returning `(node, is_removed)` without draining the queue.
+    pub fn peek_web_bundle_events(&self, document: NodeId) -> Vec<(NodeId, bool)> {
+        let mut out = Vec::new();
+        for ev in &self.resources.events {
+            if ev.kind != ResourceKind::Script {
+                continue;
+            }
+            let Ok(idx) = self.check(ev.node) else { continue };
+            if !self.is_web_bundle_script(idx) {
+                continue;
+            }
+            if self.owner_document(ev.node).ok().flatten() != Some(document) {
+                continue;
+            }
+            out.push((ev.node, ev.reason == ResourceReason::Removed));
+        }
+        out
+    }
+
     /// Drains pending resource events. Node ids stay valid until the next
     /// `collect_garbage`.
     pub fn take_resource_events(&mut self) -> Vec<ResourceEvent> {
@@ -464,8 +486,8 @@ impl Dom {
                 Some(k @ (ResourceKind::Stylesheet | ResourceKind::StyleText)) => {
                     self.push_resource(i, k, ResourceReason::Removed);
                 }
-                // A speculation rule set leaves the document's list with its element.
-                Some(ResourceKind::Script) if self.is_speculation_rules_script(i) => {
+                // A speculation rule set or web bundle leaves the document's list with its element.
+                Some(ResourceKind::Script) if self.is_speculation_rules_script(i) || self.is_web_bundle_script(i) => {
                     self.push_resource(i, ResourceKind::Script, ResourceReason::Removed);
                 }
                 _ => {}
@@ -480,6 +502,13 @@ impl Dom {
         self.n(idx).element().is_some_and(|e| {
             e.is_html()
                 && e.attr_local(&local_name!("type")).is_some_and(|t| t.eq_ignore_ascii_case("speculationrules"))
+        })
+    }
+
+    fn is_web_bundle_script(&self, idx: u32) -> bool {
+        self.n(idx).element().is_some_and(|e| {
+            e.is_html()
+                && e.attr_local(&local_name!("type")).is_some_and(|t| t.eq_ignore_ascii_case("webbundle"))
         })
     }
 
@@ -763,6 +792,8 @@ impl Dom {
                     ScriptKind::ImportMap
                 } else if raw == "speculationrules" {
                     ScriptKind::SpeculationRules
+                } else if raw == "webbundle" {
+                    ScriptKind::WebBundle
                 } else {
                     ScriptKind::Data
                 }

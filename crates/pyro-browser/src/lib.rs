@@ -31,6 +31,7 @@ mod speculation_rules;
 mod speculation_tags;
 mod stylesheets;
 mod viewport;
+mod web_bundle;
 mod window;
 
 use pyro_js::{Engine, EngineHooks, JsError, Realm, RealmId, RealmOptions};

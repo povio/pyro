@@ -542,7 +542,12 @@ impl PageDom {
     /// Adds the entry of a finished fetch of this document (Resource Timing
     /// "mark resource timing"). Only HTTP(S) fetches have one.
     pub fn add_resource_timing(self: &Rc<Self>, report: &FetchReport) {
-        if self.is_disposed() || !(report.url.starts_with("http:") || report.url.starts_with("https:")) {
+        if self.is_disposed()
+            || !(report.url.starts_with("http:")
+                || report.url.starts_with("https:")
+                || report.url.starts_with("uuid-in-package:")
+                || report.url.starts_with("urn:uuid:"))
+        {
             return;
         }
         let Some(clock) = self.clock_for_entries() else { return };
@@ -652,7 +657,7 @@ fn timed_sink_with(
     post: bool,
     mut sink: ResponseSink,
 ) -> ResponseSink {
-    if !matches!(url.scheme(), "http" | "https") || page.is_disposed() {
+    if !matches!(url.scheme(), "http" | "https" | "uuid-in-package" | "urn") || page.is_disposed() {
         return sink;
     }
     let Some(poster) = page.remote_poster() else { return sink };

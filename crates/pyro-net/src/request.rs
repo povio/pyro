@@ -50,6 +50,8 @@ pub enum Destination {
     CompressionDictionary,
     /// A `Speculation-Rules` header's rule set (`Sec-Fetch-Dest: speculationrules`, CORS mode).
     SpeculationRules,
+    /// A `<script type="webbundle">` bundle fetch (`Sec-Fetch-Dest: webbundle`, CORS mode).
+    WebBundle,
     /// `<link rel=prefetch>` (sends the navigation `Accept` header).
     Prefetch,
     /// An `<object>` element's resource, or the document it shows (`Sec-Fetch-Dest: object`, and
@@ -120,6 +122,7 @@ impl Destination {
             Destination::WebIdentity => "FedCM",
             Destination::CompressionDictionary
             | Destination::SpeculationRules
+            | Destination::WebBundle
             | Destination::Object
             | Destination::Embed
             | Destination::AudioWorklet
@@ -285,6 +288,8 @@ pub struct RequestDefaults {
     pub ch_viewport: Option<(u32, u32)>,
     /// Resource width hint in physical pixels (`ceil(source_size * dpr)`), for `Sec-CH-Width`/`Width`.
     pub ch_width: Option<u32>,
+    /// Active `<script type="webbundle">` rules on the requesting document.
+    pub web_bundles: Option<std::sync::Arc<crate::web_bundle::WebBundleStore>>,
 }
 
 #[derive(Clone, Debug)]

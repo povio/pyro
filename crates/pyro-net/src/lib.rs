@@ -26,6 +26,7 @@ pub mod secure_context;
 pub mod static_files;
 mod subscription;
 pub mod timing;
+pub mod web_bundle;
 mod ws_deflate;
 mod zstd;
 pub use subscription::{NetSubscription, NetWake, SubscriptionError, SubscriptionLimits};
