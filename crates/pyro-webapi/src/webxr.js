@@ -681,26 +681,81 @@
     if (G.HTMLVideoElement && v instanceof G.HTMLVideoElement) return true;
     if (G.ImageBitmap && v instanceof G.ImageBitmap) return true;
     if (G.OffscreenCanvas && v instanceof G.OffscreenCanvas) return true;
+    if (G.VideoFrame && v instanceof G.VideoFrame) return true;
     return false;
   };
+  const isClosedVideoFrame = (v) => !!(globalThis.VideoFrame && v instanceof globalThis.VideoFrame && (v.format === null || v.displayWidth === 0 || v.displayHeight === 0));
   const boundTexFor = (st, target) => {
     if (target === GL_CONSTS.TEXTURE_3D) return st.boundTex3D;
     if (target === GL_CONSTS.TEXTURE_2D_ARRAY) return st.boundTex2DArray;
     if (target === GL_CONSTS.TEXTURE_CUBE_MAP) return st.boundTexCube;
     return st.boundTex2D;
   };
-  const uploadTexSource = (st, tex, src, reqW, reqH) => {
-    if (!tex || !src || !globalThis.HTMLCanvasElement || !(src instanceof globalThis.HTMLCanvasElement)) return;
-    const ctx2d = src.getContext('2d');
-    if (!ctx2d || typeof ctx2d.getImageData !== 'function') return;
-    const w = reqW || src.width || 0;
-    const h = reqH || src.height || 0;
-    if (w <= 0 || h <= 0) return;
-    const img = ctx2d.getImageData(0, 0, w, h);
+  const ensureDefaultFb = (st) => {
+    const c = st.canvas;
+    const w = (c && c.width) || 300;
+    const h = (c && c.height) || 150;
+    if (!st.defaultRgba || st.defaultW !== w || st.defaultH !== h) {
+      st.defaultW = w;
+      st.defaultH = h;
+      st.defaultRgba = new Uint8Array(w * h * 4);
+    }
+    return st.defaultRgba;
+  };
+  const uploadTexSource = (st, tex, src, reqW, reqH, isSub = false, xoff = 0, yoff = 0) => {
+    if (!tex || !src) return;
+    let imgData = null;
+    let w = 0, h = 0;
+    if (globalThis.VideoFrame && src instanceof globalThis.VideoFrame) {
+      if (isClosedVideoFrame(src)) { st.error = GL_CONSTS.INVALID_OPERATION; return; }
+      w = reqW || src.displayWidth || 0;
+      h = reqH || src.displayHeight || 0;
+      if (w <= 0 || h <= 0) return;
+      let scratch = null;
+      if (typeof globalThis.OffscreenCanvas === 'function') {
+        scratch = new globalThis.OffscreenCanvas(w, h);
+      } else if (globalThis.document && typeof globalThis.document.createElement === 'function') {
+        scratch = globalThis.document.createElement('canvas');
+        scratch.width = w;
+        scratch.height = h;
+      }
+      if (!scratch) return;
+      const ctx2d = scratch.getContext('2d');
+      if (!ctx2d || typeof ctx2d.drawImage !== 'function' || typeof ctx2d.getImageData !== 'function') return;
+      ctx2d.drawImage(src, 0, 0, w, h);
+      imgData = ctx2d.getImageData(0, 0, w, h).data;
+    } else if (globalThis.HTMLCanvasElement && src instanceof globalThis.HTMLCanvasElement) {
+      const ctx2d = src.getContext('2d');
+      if (!ctx2d || typeof ctx2d.getImageData !== 'function') return;
+      w = reqW || src.width || 0;
+      h = reqH || src.height || 0;
+      if (w <= 0 || h <= 0) return;
+      imgData = ctx2d.getImageData(0, 0, w, h).data;
+    } else {
+      return;
+    }
+    if (isSub && tex._info.rgba && tex._info.width > 0 && tex._info.height > 0) {
+      const tw = tex._info.width;
+      const th = tex._info.height;
+      const dst = tex._info.rgba;
+      for (let y = 0; y < h; y++) {
+        const dy = yoff + y;
+        if (dy < 0 || dy >= th) continue;
+        const srcY = st.unpackFlipY ? (h - 1 - y) : y;
+        for (let x = 0; x < w; x++) {
+          const dx = xoff + x;
+          if (dx < 0 || dx >= tw) continue;
+          const si = (srcY * w + x) * 4;
+          const di = (dy * tw + dx) * 4;
+          dst[di] = imgData[si]; dst[di + 1] = imgData[si + 1]; dst[di + 2] = imgData[si + 2]; dst[di + 3] = imgData[si + 3];
+        }
+      }
+      return;
+    }
     const out = new Uint8Array(w * h * 4);
     for (let y = 0; y < h; y++) {
       const srcY = st.unpackFlipY ? (h - 1 - y) : y;
-      out.set(img.data.subarray(srcY * w * 4, (srcY + 1) * w * 4), y * w * 4);
+      out.set(imgData.subarray(srcY * w * 4, (srcY + 1) * w * 4), y * w * 4);
     }
     tex._info.width = w;
     tex._info.height = h;
@@ -722,6 +777,7 @@
         stencilFail: GL_CONSTS.KEEP, stencilZFail: GL_CONSTS.KEEP, stencilZPass: GL_CONSTS.KEEP,
         stencilBackFail: GL_CONSTS.KEEP, stencilBackZFail: GL_CONSTS.KEEP, stencilBackZPass: GL_CONSTS.KEEP,
         clearColor: [0, 0, 0, 0], clearDepth: 1.0, clearStencil: 0,
+        colorMask: [true, true, true, true], defaultRgba: null, defaultW: 0, defaultH: 0,
         depthTest: false, stencilTest: false, depthFunc: GL_CONSTS.LESS, depthMask: true,
         unpackAlignment: 4, packAlignment: 4, unpackFlipY: false, unpackPremultiplyAlpha: false,
         enabledExts: new SetC(), vertexAttribs: new MapC(),
@@ -883,19 +939,21 @@
       if (args.length === 6) {
         const [target, level, _internalformat, _format, type, source] = args;
         if (!isTexImageSource(source)) throw new TypeErrorC("Failed to execute 'texImage2D': parameter 6 is not of type 'TexImageSource'.");
+        if (isClosedVideoFrame(source)) { st.error = GL_CONSTS.INVALID_OPERATION; return; }
         if ((st.isV2 && type === 0x8D61) || (!st.isV2 && type === 0x140B)) { st.error = GL_CONSTS.INVALID_ENUM; return; }
         const tex = boundTexFor(st, target);
-        if (tex) { tex._info.levels.set(level, { compressed: false }); uploadTexSource(st, tex, source, 0, 0); }
+        if (tex) { tex._info.levels.set(level, { compressed: false }); uploadTexSource(st, tex, source, 0, 0, false, 0, 0); }
         return;
       }
       if (args.length >= 9) {
         const [target, level, _internalformat, width, height, _border, _format, type, pixels] = args;
         if ((st.isV2 && type === 0x8D61) || (!st.isV2 && type === 0x140B)) { st.error = GL_CONSTS.INVALID_ENUM; return; }
+        if (isClosedVideoFrame(pixels)) { st.error = GL_CONSTS.INVALID_OPERATION; return; }
         const tex = boundTexFor(st, target);
         if (tex) {
           tex._info.levels.set(level, { width, height, compressed: false });
           if (isTexImageSource(pixels)) {
-            uploadTexSource(st, tex, pixels, width, height);
+            uploadTexSource(st, tex, pixels, width, height, false, 0, 0);
           } else if (level === 0 && width > 0 && height > 0) {
             tex._info.width = width | 0;
             tex._info.height = height | 0;
@@ -910,8 +968,11 @@
     texSubImage2D(...args) {
       const st = glContexts.get(this);
       if (args.length === 7) {
-        const source = args[6];
+        const [target, _level, xoffset, yoffset, _format, _type, source] = args;
         if (!isTexImageSource(source)) throw new TypeErrorC("Failed to execute 'texSubImage2D': parameter 7 is not of type 'TexImageSource'.");
+        if (isClosedVideoFrame(source)) { st.error = GL_CONSTS.INVALID_OPERATION; return; }
+        const tex = boundTexFor(st, target);
+        if (tex) uploadTexSource(st, tex, source, 0, 0, true, xoffset | 0, yoffset | 0);
       }
     }
     compressedTexImage2D(target, level, internalformat, width, height, border, data) {
@@ -1003,6 +1064,7 @@
       return u ? new WebGLActiveInfo(token, u.name, u.size, u.type) : null;
     }
     getAttribLocation() { return 0; }
+    bindAttribLocation() {}
     getUniformLocation(p, name) {
       const n = String(name);
       if (p instanceof WebGLProgram && p._shaders.size > 0) {
@@ -1109,8 +1171,22 @@
             }
           }
         }
-      } else if (st.canvas && native.markDrawn) {
-        native.markDrawn(st.canvas);
+      } else {
+        if (mask & GL_CONSTS.COLOR_BUFFER_BIT) {
+          const dst = ensureDefaultFb(st);
+          const cm = st.colorMask;
+          const r = Math.round(st.clearColor[0] * 255);
+          const g = Math.round(st.clearColor[1] * 255);
+          const b = Math.round(st.clearColor[2] * 255);
+          const a = Math.round(st.clearColor[3] * 255);
+          for (let i = 0; i < dst.length; i += 4) {
+            if (cm[0]) dst[i] = r;
+            if (cm[1]) dst[i + 1] = g;
+            if (cm[2]) dst[i + 2] = b;
+            if (cm[3]) dst[i + 3] = a;
+          }
+        }
+        if (st.canvas && native.markDrawn) native.markDrawn(st.canvas);
       }
     }
     enable(cap) {
@@ -1126,7 +1202,8 @@
     blendFunc() {}
     depthFunc(func) { glContexts.get(this).depthFunc = func; }
     depthMask(flag) { glContexts.get(this).depthMask = !!flag; }
-    colorMask() {} cullFace() {}
+    colorMask(r, g, b, a) { glContexts.get(this).colorMask = [!!r, !!g, !!b, !!a]; }
+    cullFace() {}
     stencilMask(mask) {
       const st = glContexts.get(this);
       const m = mask >>> 0;
@@ -1257,6 +1334,34 @@
             dst[o] = rgba[0]; dst[o + 1] = rgba[1]; dst[o + 2] = rgba[2]; dst[o + 3] = rgba[3];
           }
         }
+      } else if ((count === undefined || count > 0) && st.program instanceof WebGLProgram) {
+        let usesTex = false;
+        for (const sh of st.program._shaders) {
+          if (sh._type === GL_CONSTS.FRAGMENT_SHADER && sh._source && sh._source.includes('texture2D')) {
+            usesTex = true;
+            break;
+          }
+        }
+        if (usesTex && st.boundTex2D && st.boundTex2D._info.rgba && st.boundTex2D._info.width > 0 && st.boundTex2D._info.height > 0) {
+          const dst = ensureDefaultFb(st);
+          const dw = st.defaultW, dh = st.defaultH;
+          const src = st.boundTex2D._info.rgba;
+          const tw = st.boundTex2D._info.width, th = st.boundTex2D._info.height;
+          const cm = st.colorMask;
+          for (let y = 0; y < dh; y++) {
+            const sy = Math.min(th - 1, Math.floor((y + 0.5) * th / dh));
+            for (let x = 0; x < dw; x++) {
+              const sx = Math.min(tw - 1, Math.floor((x + 0.5) * tw / dw));
+              const si = (sy * tw + sx) * 4;
+              const di = (y * dw + x) * 4;
+              if (cm[0]) dst[di] = src[si];
+              if (cm[1]) dst[di + 1] = src[si + 1];
+              if (cm[2]) dst[di + 2] = src[si + 2];
+              if (cm[3]) dst[di + 3] = src[si + 3];
+            }
+          }
+        }
+        if (st.canvas && native.markDrawn) native.markDrawn(st.canvas);
       }
     }
     drawElements() { this.drawArrays(); }
@@ -1270,6 +1375,25 @@
     }
     readPixels(x, y, width, height, format, type, pixels) {
       const st = glContexts.get(this);
+      const copyRect = (src, tw, th) => {
+        if (!src || !pixels || !pixels.length) return;
+        for (let row = 0; row < height; row++) {
+          const sy = y + row;
+          if (sy < 0 || sy >= th) continue;
+          for (let col = 0; col < width; col++) {
+            const sx = x + col;
+            if (sx < 0 || sx >= tw) continue;
+            const si = (sy * tw + sx) * 4;
+            const di = (row * width + col) * 4;
+            if (di + 3 < pixels.length) {
+              pixels[di] = src[si];
+              pixels[di + 1] = src[si + 1];
+              pixels[di + 2] = src[si + 2];
+              pixels[di + 3] = src[si + 3];
+            }
+          }
+        }
+      };
       if (st.boundFb) {
         const fi = glFramebuffers.get(st.boundFb);
         if (fi && !fi.opaque) {
@@ -1278,28 +1402,13 @@
             st.error = GL_CONSTS.INVALID_OPERATION;
             return;
           }
-          if (colorAtt instanceof WebGLTexture && colorAtt._info.rgba && pixels && pixels.length) {
-            const tw = colorAtt._info.width;
-            const th = colorAtt._info.height;
-            const src = colorAtt._info.rgba;
-            for (let row = 0; row < height; row++) {
-              const sy = y + row;
-              if (sy < 0 || sy >= th) continue;
-              for (let col = 0; col < width; col++) {
-                const sx = x + col;
-                if (sx < 0 || sx >= tw) continue;
-                const si = (sy * tw + sx) * 4;
-                const di = (row * width + col) * 4;
-                if (di + 3 < pixels.length) {
-                  pixels[di] = src[si];
-                  pixels[di + 1] = src[si + 1];
-                  pixels[di + 2] = src[si + 2];
-                  pixels[di + 3] = src[si + 3];
-                }
-              }
-            }
+          if (colorAtt instanceof WebGLTexture && colorAtt._info.rgba) {
+            copyRect(colorAtt._info.rgba, colorAtt._info.width, colorAtt._info.height);
           }
         }
+      } else {
+        const src = ensureDefaultFb(st);
+        copyRect(src, st.defaultW, st.defaultH);
       }
     }
     getFramebufferAttachmentParameter(target, attachment, pname) {
