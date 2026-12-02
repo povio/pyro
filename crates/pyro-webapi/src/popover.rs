@@ -1087,6 +1087,9 @@ pub(crate) fn listens_for_close_request(page: &PageDom, w: NodeId) -> bool {
     dom.is_popover_showing(w)
         || dom.is_select_picker_open(w)
         || dom.is_modal(w)
+        || (is_html(&dom, w, "dialog")
+            && is_open(&dom, w)
+            && dom.get_attribute(w, "closedby").ok().flatten().is_some_and(|v| v.eq_ignore_ascii_case("none")))
         || closed_by(&dom, w) != ClosedBy::None
 }
 

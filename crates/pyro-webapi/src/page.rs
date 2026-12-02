@@ -463,6 +463,9 @@ pub struct PageDom {
     pub(crate) autofocus_candidates: RefCell<Vec<NodeId>>,
     /// HTML: the top-level document's "autofocus processed flag".
     pub(crate) autofocus_processed: Cell<bool>,
+    /// HTML: whether the document has ever resolved a non-null target element for its URL fragment
+    /// (removing that element from the DOM does not clear the document's target element for autofocus).
+    pub(crate) had_url_target: Cell<bool>,
     /// Encoded bytes of loaded `<img>`s the embedder kept for canvas use
     /// ([`PageDom::set_image_bytes`]), decoded on first use.
     image_bytes: RefCell<FxHashMap<NodeId, ImageBytes>>,
@@ -477,7 +480,7 @@ pub struct PageDom {
     /// With the color space each bitmap is in, and its last conversion to sRGB (source rows, held
     /// weakly, and converted rows) for one that is not.
     #[allow(clippy::type_complexity)]
-    pub(crate) canvas_surfaces: RefCell<Vec<(NodeId, std::rc::Weak<RefCell<pyro_canvas::Surface>>, pyro_dom::canvas_color::Space, RefCell<Option<(std::sync::Weak<Vec<u8>>, std::sync::Arc<Vec<u8>>)>>)>>,
+    pub(crate) canvas_surfaces: RefCell<Vec<(NodeId, std::rc::Weak<RefCell<pyro_canvas::Surface>>, pyro_dom::canvas_color::Space, Rc<Cell<bool>>, RefCell<Option<(std::sync::Weak<Vec<u8>>, std::sync::Arc<Vec<u8>>)>>)>>,
     /// `<canvas>` elements whose WebGL/WebGL2 default framebuffer has been drawn to (for Paint Timing FCP).
     pub(crate) webgl_drawn_canvases: RefCell<FxHashSet<NodeId>>,
     /// Canvas elements whose control went to an `OffscreenCanvas`
@@ -1454,6 +1457,7 @@ impl PageDom {
             image_decodes: RefCell::new(FxHashMap::default()),
             autofocus_candidates: RefCell::new(Vec::new()),
             autofocus_processed: Cell::new(false),
+            had_url_target: Cell::new(false),
             image_bytes: RefCell::new(FxHashMap::default()),
             image_bytes_kept: Cell::new((0, 0)),
             image_bytes_refused: Cell::new(0),

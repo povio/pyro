@@ -172,7 +172,7 @@ impl PageDom {
             layout.snap_initial_positions(&dom);
         }
         let mut canvases = self.canvas_bitmaps();
-        let mut tainting_canvases = Vec::new();
+        let mut tainting_canvases = self.tainted_canvases();
         for (bitmap, clean) in self.video_frames() {
             if !clean {
                 tainting_canvases.push(bitmap.0);

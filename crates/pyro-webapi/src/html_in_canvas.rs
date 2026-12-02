@@ -436,13 +436,11 @@ pub(crate) fn element_image_with_backdrop(
     let painted = layout.synced_geometry_source(&dom).and_then(|source| {
         if has_nested_canvas {
             let canvases: Vec<_> = page
-                .canvas_bitmaps()
+                .clean_canvas_bitmaps()
                 .into_iter()
                 .map(|(node, w, h, rgba)| (pyro_dom::snapshot::render_key(node), w, h, rgba))
                 .collect();
-            if !canvases.is_empty() {
-                source.set_canvases(&canvases);
-            }
+            source.set_canvases(&canvases);
         }
         source.element_image_with_backdrop(key, 1.0, backdrop)
     });

@@ -770,7 +770,7 @@ fn canvas_drawn(page: &PageDom, el: NodeId) -> bool {
         return true;
     }
     let list = page.canvas_surfaces.borrow();
-    for (canvas, surface, _, _) in list.iter() {
+    for (canvas, surface, _, _, _) in list.iter() {
         if *canvas != el {
             continue;
         }

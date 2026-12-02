@@ -8898,7 +8898,14 @@ impl ElementCx<'_, '_> {
         if let Some(privacy) = &self.context.privacy
             && let Some(image) = self.element.image_data()
         {
-            if !matches!(&*self.element.name.local, "img" | "input" | "image" | "video" | "embed" | "object" | "svg") {
+            if &*self.element.name.local == "canvas" {
+                match image {
+                    blitz_dom::node::ImageData::Raster(raster) if !raster.tainting => {
+                        privacy.allowed.borrow_mut().push(raster.data.id());
+                    }
+                    _ => return,
+                }
+            } else if !matches!(&*self.element.name.local, "img" | "input" | "image" | "video" | "embed" | "object" | "svg") {
                 privacy.unclassified.set(true);
             } else if !privacy.admit(image) {
                 return;

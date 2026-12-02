@@ -919,7 +919,7 @@ fn new_context<'s>(
     };
     match target {
         Target::Element(canvas) => {
-            page.register_canvas(canvas, Rc::downgrade(&data.surface), data.pixel_space(Space::Srgb));
+            page.register_canvas(canvas, Rc::downgrade(&data.surface), data.pixel_space(Space::Srgb), data.clean.clone());
             s.wrap::<CanvasRenderingContext2D>(data, None)
         }
         Target::Offscreen => s.wrap::<OffscreenCanvasRenderingContext2D>(data, None),
@@ -996,7 +996,8 @@ pub fn get_context<'s>(
         let context = MODULE.helper(s, page, "bitmapRenderer", &[element.value()])?;
         let (w, h) = canvas_size(page, canvas);
         let surface = Rc::new(RefCell::new(Surface::new(w, h)));
-        page.register_canvas(canvas, Rc::downgrade(&surface), Space::Srgb);
+        let clean = Rc::new(Cell::new(true));
+        page.register_canvas(canvas, Rc::downgrade(&surface), Space::Srgb, clean);
         let updater = s.function("", move |s, _this, a| {
             if a.get(0).is_null() || a.get(0).is_undefined() {
                 let mut surf = surface.borrow_mut();
@@ -3814,10 +3815,10 @@ pub type CanvasBitmap = (NodeId, u32, u32, Arc<Vec<u8>>);
 impl PageDom {
     /// `space`: the color space the bitmap's values are in ([`ContextData::pixel_space`] of sRGB:
     /// the context's, none for a float16 canvas, which keeps the values it is given).
-    pub(crate) fn register_canvas(&self, canvas: NodeId, surface: Weak<RefCell<Surface>>, space: Space) {
+    pub(crate) fn register_canvas(&self, canvas: NodeId, surface: Weak<RefCell<Surface>>, space: Space, clean: Rc<Cell<bool>>) {
         let mut list = self.canvas_surfaces.borrow_mut();
-        list.retain(|(_, s, _, _)| s.strong_count() > 0);
-        list.push((canvas, surface, space, RefCell::new(None)));
+        list.retain(|(_, s, _, _, _)| s.strong_count() > 0);
+        list.push((canvas, surface, space, clean, RefCell::new(None)));
     }
 
     /// Whether the 2D surface of `canvas` has a bitmap (something was drawn on it or written to it): reading a
@@ -3826,7 +3827,7 @@ impl PageDom {
         if self.canvas_placeholders.borrow().iter().any(|(c, _)| *c == canvas) {
             return true;
         }
-        self.canvas_surfaces.borrow().iter().any(|(c, surface, _, _)| {
+        self.canvas_surfaces.borrow().iter().any(|(c, surface, _, _, _)| {
             *c == canvas && surface.upgrade().is_some_and(|s| s.try_borrow().is_ok_and(|s| s.is_allocated()))
         })
     }
@@ -3837,9 +3838,32 @@ impl PageDom {
     /// does (WPT css/filter-effects `fecolormatrix-display-p3`). Empty, at the
     /// cost of a borrow, on a page that never made a 2D context.
     pub fn canvas_bitmaps(&self) -> Vec<CanvasBitmap> {
+        self.canvas_bitmaps_filtered(false)
+    }
+
+    /// Origin-clean canvas bitmaps only (HTML-in-Canvas privacy: tainted nested canvases are not drawn).
+    pub(crate) fn clean_canvas_bitmaps(&self) -> Vec<CanvasBitmap> {
+        self.canvas_bitmaps_filtered(true)
+    }
+
+    /// Canvas elements whose 2D context is not origin-clean.
+    pub(crate) fn tainted_canvases(&self) -> Vec<NodeId> {
+        self.canvas_surfaces
+            .borrow()
+            .iter()
+            .filter_map(|(canvas, surface, _, clean, _)| {
+                (surface.strong_count() > 0 && !clean.get()).then_some(*canvas)
+            })
+            .collect()
+    }
+
+    fn canvas_bitmaps_filtered(&self, clean_only: bool) -> Vec<CanvasBitmap> {
         let list = self.canvas_surfaces.borrow();
         let mut out = Vec::new();
-        for (canvas, surface, space, converted) in list.iter() {
+        for (canvas, surface, space, clean, converted) in list.iter() {
+            if clean_only && !clean.get() {
+                continue;
+            }
             let Some(surface) = surface.upgrade() else {
                 converted.borrow_mut().take();
                 continue;
