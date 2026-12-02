@@ -701,7 +701,7 @@
     urlSearchParams,
     fontFeatureMap,
     mediaSourceStatics(_prototype, constructor) {
-      const descriptor = getOwnPropertyDescriptor({ get canConstructInDedicatedWorker() { return false; } }, 'canConstructInDedicatedWorker');
+      const descriptor = getOwnPropertyDescriptor({ get canConstructInDedicatedWorker() { return true; } }, 'canConstructInDedicatedWorker');
       defineProperty(constructor, 'canConstructInDedicatedWorker', descriptor);
     },
     structuredClone: (guard, fail, domException) => structuredCloneFactory(guard, fail, domException, tracker),

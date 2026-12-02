@@ -1708,6 +1708,7 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
 
 /// The VM goes last: everything holding handles into it is released first.
 fn tear_down(event_loop: EventLoop<WorkerLoop>, state: WorkerLoop) {
+    crate::media_source::worker_gone();
     state.events.release();
     crate::service_worker_scope::tear_down();
     // Ends the nested workers this worker started (`worker::dispose`).
@@ -2529,6 +2530,7 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     crate::worker::register(engine);
     crate::audio_data::register(engine);
     crate::encoded_chunks::register(engine);
+    crate::media_source::register(engine);
     engine.register::<DedicatedWorkerGlobalScope>()
 }
 
@@ -2603,6 +2605,9 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     }
     crate::reporting::install_worker(s)?;
     install_permission_interfaces(s)?;
+    if s.global_data::<DedicatedWorkerGlobalScope>().is_some() {
+        crate::media_source::install_worker_handle(s)?;
+    }
     if secure_worker(s) == Some(true) {
         crate::storage_manager::install_worker_file_system_globals(s)?;
         install_lock_interfaces(s)?;

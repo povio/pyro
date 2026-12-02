@@ -1,7 +1,7 @@
 //! Coded frame processing for fragmented MP4 SourceBuffers. Packets retain
 //! the decoder configuration in effect when they were appended.
 use std::mem::size_of;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::mse::{Encrypted, Error, Event, Mp4Parser, MpegAudioParser, Sample, Track, WebmParser};
 
@@ -160,11 +160,11 @@ impl MediaType {
 #[derive(Clone)]
 pub struct BufferedSample {
     pub sample: Sample,
-    pub config: Rc<Track>,
+    pub config: Arc<Track>,
 }
 
 pub struct TrackBuffer {
-    config: Rc<Track>,
+    config: Arc<Track>,
     samples: Vec<BufferedSample>,
     need_key: bool,
     last_decode: Option<(f64, f64)>,
@@ -179,7 +179,7 @@ pub struct TrackBuffer {
 impl TrackBuffer {
     fn new(config: Track) -> Self {
         Self {
-            config: Rc::new(config),
+            config: Arc::new(config),
             samples: Vec::new(),
             need_key: true,
             last_decode: None,
@@ -366,7 +366,7 @@ pub struct CodedBuffer {
     window: (f64, f64),
     group_start: Option<f64>,
     group_end: f64,
-    configs: Vec<Rc<Track>>,
+    configs: Vec<Arc<Track>>,
     pending_init: bool,
     first_init_duration: Option<f64>,
     /// Initialization data of the init segments appended, not yet reported (EME `encrypted`).
@@ -554,7 +554,7 @@ impl CodedBuffer {
             }
             for cfg in tracks {
                 let track = self.tracks.iter_mut().find(|t| (t.config.width > 0) == (cfg.width > 0)).unwrap();
-                track.config = Rc::new(cfg);
+                track.config = Arc::new(cfg);
                 track.need_key = true;
                 self.configs.push(track.config.clone());
             }
@@ -568,7 +568,7 @@ impl CodedBuffer {
         Ok(())
     }
     fn prune_configs(&mut self) {
-        self.configs.retain(|c| Rc::strong_count(c) > 1);
+        self.configs.retain(|c| Arc::strong_count(c) > 1);
     }
 
     fn process_sample(&mut self, mut s: Sample) -> Result<(), BufferError> {
