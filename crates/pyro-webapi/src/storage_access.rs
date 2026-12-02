@@ -303,7 +303,7 @@ fn grant(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
     }
     let same_site_as_top = own_site(page).is_some() && own_site(page) == page.cookie_partition_key();
     if page.storage_access_granted() {
-        if same_site_as_top || permission(page) != PermissionSetting::Denied {
+        if permission(page) != PermissionSetting::Denied {
             return Ok(());
         }
         page.set_storage_access_granted(false);
@@ -315,28 +315,26 @@ fn grant(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
     if !crate::permissions_policy::check_feature(s, page, "storage-access") {
         return not_allowed("requestStorageAccess() is disabled by the storage-access permissions policy.");
     }
-    // Chrome grants a frame at the top-level site (below a cross-site one) without asking: cookies, and the
-    // first-party storage of a handle too (Chrome 158 headless: an A-B-A frame's `requestStorageAccess({localStorage: true})`
-    // resolves with no gesture or permission and its handle reads the first-party `localStorage`).
-    if !same_site_as_top {
-        match permission(page) {
-            PermissionSetting::Granted => {}
-            PermissionSetting::Denied => return not_allowed("The storage-access permission was denied."),
-            PermissionSetting::Prompt => {
-                // FedCM / Storage Access API autogrant: if the embedded origin is a connected FedCM IdP
-                // for the top-level RP origin and the frame has `identity-credentials-get` permission policy,
-                // grant storage access without requiring a user gesture or changing the permission state.
-                let fedcm_ok = crate::permissions_policy::check_feature(s, page, "identity-credentials-get")
-                    && match (page.hooks().and_then(|h| h.top_level_origin()), own_site(page)) {
-                        (Some(top), Some(site)) => page.context_services().fedcm.borrow().approved_site(&top, &site),
-                        _ => false,
-                    };
-                if !fedcm_ok {
-                    if !page.has_transient_activation() {
-                        return not_allowed("requestStorageAccess() needs a user gesture or a granted storage-access permission.");
-                    }
-                    return not_allowed("The storage-access permission prompt cannot be answered.");
+    // Chrome grants a frame at the top-level site (below a cross-site one) without asking when the
+    // permission is `prompt`, while still rejecting if `storage-access` was explicitly `denied`.
+    match permission(page) {
+        PermissionSetting::Granted => {}
+        PermissionSetting::Denied => return not_allowed("The storage-access permission was denied."),
+        PermissionSetting::Prompt if same_site_as_top => {}
+        PermissionSetting::Prompt => {
+            // FedCM / Storage Access API autogrant: if the embedded origin is a connected FedCM IdP
+            // for the top-level RP origin and the frame has `identity-credentials-get` permission policy,
+            // grant storage access without requiring a user gesture or changing the permission state.
+            let fedcm_ok = crate::permissions_policy::check_feature(s, page, "identity-credentials-get")
+                && match (page.hooks().and_then(|h| h.top_level_origin()), own_site(page)) {
+                    (Some(top), Some(site)) => page.context_services().fedcm.borrow().approved_site(&top, &site),
+                    _ => false,
+                };
+            if !fedcm_ok {
+                if !page.has_transient_activation() {
+                    return not_allowed("requestStorageAccess() needs a user gesture or a granted storage-access permission.");
                 }
+                return not_allowed("The storage-access permission prompt cannot be answered.");
             }
         }
     }

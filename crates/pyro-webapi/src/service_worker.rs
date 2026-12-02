@@ -114,6 +114,10 @@ pub(crate) enum QueryKind {
     /// The registration's `NavigationPreloadManager`: `enable`, `disable`, `setHeaderValue` (with
     /// `value`) or `getState`.
     Preload { op: String, value: String },
+    /// Persistent notifications on this registration (`showNotification`, `getNotifications`, `close`).
+    ShowNotification { title: String, tag: String, options_json: String },
+    GetNotifications { tag: String },
+    CloseNotification(u64),
 }
 
 /// What a worker's thread tells the browser thread.
@@ -1393,6 +1397,40 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
             Ok(String::new())
         }
         QueryKind::Preload { op, value } => preload_op(&registration, &op, &value),
+        QueryKind::ShowNotification { title, tag, options_json } => {
+            if registration.site == SiteContext::CrossSite {
+                return Err(("TypeError".into(), "No notification permission has been granted for this origin.".into()));
+            }
+            let granted = registration
+                .context
+                .upgrade()
+                .is_some_and(|ctx| ctx.state(Some(&registration.origin), "notifications") == crate::navigator_extras::PermissionSetting::Granted);
+            if !granted {
+                return Err(("TypeError".into(), "No notification permission has been granted for this origin.".into()));
+            }
+            let nid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let mut list = registration.notifications.borrow_mut();
+            if !tag.is_empty() {
+                list.retain(|n| n.tag != tag);
+            }
+            list.push(StoredNotification { id: nid, title, tag, options_json });
+            Ok(String::new())
+        }
+        QueryKind::GetNotifications { tag } => {
+            let mut out = Vec::new();
+            for n in registration.notifications.borrow().iter() {
+                if !tag.is_empty() && n.tag != tag {
+                    continue;
+                }
+                let opts = serde_json::from_str::<serde_json::Value>(&n.options_json).unwrap_or_else(|_| serde_json::json!({}));
+                out.push(serde_json::json!({ "id": n.id, "title": n.title, "options": opts }));
+            }
+            Ok(serde_json::Value::Array(out).to_string())
+        }
+        QueryKind::CloseNotification(nid) => {
+            registration.notifications.borrow_mut().retain(|n| n.id != nid);
+            Ok(String::new())
+        }
     }
 }
 

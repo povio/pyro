@@ -342,6 +342,13 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
             "unregister" => QueryKind::Unregister,
             "update" => QueryKind::Update,
             "preload" => QueryKind::Preload { op: a.get(1).to_string()?, value: a.get(2).to_string()? },
+            "showNotification" => QueryKind::ShowNotification {
+                title: a.get(1).to_string()?,
+                tag: a.get(2).to_string()?,
+                options_json: a.get(3).to_string()?,
+            },
+            "getNotifications" => QueryKind::GetNotifications { tag: a.get(1).to_string()? },
+            "closeNotification" => QueryKind::CloseNotification(a.get(1).to_number()? as u64),
             other => return Err(JsError::Type(format!("unknown query {other}").into())),
         };
         QUERIES.with(|q| q.set(q.get() + 1));
