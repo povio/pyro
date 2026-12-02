@@ -50,6 +50,8 @@ pub enum Destination {
     CompressionDictionary,
     /// A `Speculation-Rules` header's rule set (`Sec-Fetch-Dest: speculationrules`, CORS mode).
     SpeculationRules,
+    /// A `<script type="webbundle">` bundle fetch (`Sec-Fetch-Dest: webbundle`, CORS mode).
+    WebBundle,
     /// `<link rel=prefetch>` (sends the navigation `Accept` header).
     Prefetch,
     /// An `<object>` element's resource, or the document it shows (`Sec-Fetch-Dest: object`, and
@@ -120,6 +122,7 @@ impl Destination {
             Destination::WebIdentity => "FedCM",
             Destination::CompressionDictionary
             | Destination::SpeculationRules
+            | Destination::WebBundle
             | Destination::Object
             | Destination::Embed
             | Destination::AudioWorklet
@@ -285,6 +288,8 @@ pub struct RequestDefaults {
     pub ch_viewport: Option<(u32, u32)>,
     /// Resource width hint in physical pixels (`ceil(source_size * dpr)`), for `Sec-CH-Width`/`Width`.
     pub ch_width: Option<u32>,
+    /// Active `<script type="webbundle">` rules on the requesting document.
+    pub web_bundles: Option<std::sync::Arc<crate::web_bundle::WebBundleStore>>,
 }
 
 #[derive(Clone, Debug)]
@@ -459,8 +464,14 @@ impl PrefetchRedirectStop {
 
     /// Whether a navigation to `target` would go through a worker of one of the scopes.
     pub fn stops_at(&self, target: &Url) -> bool {
-        let partition = crate::cookies::partition_key(target);
         let text = target.as_str().split('#').next().unwrap_or("");
+        if self.navigation {
+            // Navigation hops return to the browser thread where `service_worker_route`
+            // performs the exact partition/site/scope match (cross-site iframes use the
+            // top-level partition, which differs from `partition_key(target)`).
+            return self.scopes.iter().any(|(_, scope)| text.starts_with(scope.as_str()));
+        }
+        let partition = crate::cookies::partition_key(target);
         self.scopes.iter().any(|(p, scope)| *p == partition && text.starts_with(scope.as_str()))
     }
 }

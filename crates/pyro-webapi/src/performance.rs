@@ -165,6 +165,10 @@ fn entry_json<'s>(s: &Scope<'s>, e: &PerformanceEntryData, detail: bool) -> JsRe
         o.set("renderBlockingStatus", s.string(render_blocking_status(e)))?;
         o.set("contentType", s.string(f.map_or("", |f| &f.content_type)))?;
         o.set("contentEncoding", s.string(f.map_or("", |f| f.content_encoding)))?;
+        o.set("workerRouterEvaluationStart", s.number(f.map_or(0.0, |f| f.worker_router_evaluation_start)))?;
+        o.set("workerCacheLookupStart", s.number(f.map_or(0.0, |f| f.worker_cache_lookup_start)))?;
+        o.set("workerMatchedRouterSource", s.string(f.map_or("", |f| f.worker_matched_router_source)))?;
+        o.set("workerFinalRouterSource", s.string(f.map_or("", |f| f.worker_final_router_source)))?;
         for (key, value) in RESOURCE_TIMES.iter().chain(&RESOURCE_SIZES) {
             o.set(key, s.number(f.map_or(0.0, value)))?;
         }
@@ -328,6 +332,10 @@ impl JsClass for PerformanceResourceTiming {
         def.getter("renderBlockingStatus", |s, e| Ok(s.string(render_blocking_status(e))));
         def.getter("contentType", |s, e| Ok(s.string(e.fetch().map_or("", |f| &f.content_type))));
         def.getter("contentEncoding", |s, e| Ok(s.string(e.fetch().map_or("", |f| f.content_encoding))));
+        def.getter("workerRouterEvaluationStart", |s, e| Ok(s.number(e.fetch().map_or(0.0, |f| f.worker_router_evaluation_start))));
+        def.getter("workerCacheLookupStart", |s, e| Ok(s.number(e.fetch().map_or(0.0, |f| f.worker_cache_lookup_start))));
+        def.getter("workerMatchedRouterSource", |s, e| Ok(s.string(e.fetch().map_or("", |f| f.worker_matched_router_source))));
+        def.getter("workerFinalRouterSource", |s, e| Ok(s.string(e.fetch().map_or("", |f| f.worker_final_router_source))));
         def.getter("serverTiming", server_metrics);
         def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
     }

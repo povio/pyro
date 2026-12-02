@@ -101,8 +101,7 @@
       return native.snapshot(self);
     }
     async createWritable(options = undefined) {
-      const entry = handle(this, 'file');
-      return streams.createWritable(entry, options, () => emitFsChange('modified', this));
+      return streams.createWritable(handle(this, 'file'), options);
     }
     async createSyncAccessHandle(options = undefined) {
       return streams.createSync(handle(this, 'file'), options);
@@ -159,13 +158,7 @@
       const key = string(name);
       const createEntry = !!dictionary(options)?.create;
       await undefined;
-      let existed = false;
-      if (createEntry && observers.size > 0) {
-        try { native.find(dir, key, 'directory', false); existed = true; } catch {}
-      }
-      const wrapped = wrap(native.find(dir, key, 'directory', createEntry));
-      if (createEntry && !existed) emitFsChange('appeared', wrapped);
-      return wrapped;
+      return wrap(native.find(dir, key, 'directory', createEntry));
     }
     async getFileHandle(name, options = undefined) {
       const dir = handle(this, 'directory');
@@ -173,13 +166,7 @@
       const key = string(name);
       const createEntry = !!dictionary(options)?.create;
       await undefined;
-      let existed = false;
-      if (createEntry && observers.size > 0) {
-        try { native.find(dir, key, 'file', false); existed = true; } catch {}
-      }
-      const wrapped = wrap(native.find(dir, key, 'file', createEntry));
-      if (createEntry && !existed) emitFsChange('appeared', wrapped);
-      return wrapped;
+      return wrap(native.find(dir, key, 'file', createEntry));
     }
     async resolve(possibleDescendant) {
       const dir = handle(this, 'directory');
@@ -204,76 +191,55 @@
     value: FileSystemDirectoryHandle.prototype.entries, configurable: true, writable: true,
   });
 
-  const observers = new Set();
-  function emitFsChange(type, changedHandle) {
-    if (observers.size === 0) return;
-    const changedEntry = entryOf(changedHandle);
-    if (!changedEntry) return;
-    for (const obs of observers) {
-      const records = [];
-      for (const target of obs._targets) {
-        const rootEntry = entryOf(target.root);
-        if (!rootEntry) continue;
-        if (native.same(rootEntry, changedEntry)) {
-          records.push({
-            root: target.root,
-            changedHandle,
-            relativePathComponents: [],
-            type,
-            relativePathMovedFrom: null,
-          });
-        } else if (native.kind(rootEntry) === 'directory') {
-          let rel = null;
-          try { rel = native.resolve(rootEntry, changedEntry); } catch {}
-          if (rel !== null && (target.recursive || rel.length <= 1)) {
-            records.push({
-              root: target.root,
-              changedHandle,
-              relativePathComponents: rel,
-              type,
-              relativePathMovedFrom: null,
-            });
-          }
-        }
-      }
-      if (records.length > 0) {
-        const delivered = obs;
-        const schedule = typeof setTimeout === 'function' ? fn => setTimeout(fn, 20) : native.nextTask;
-        schedule(() => {
-          if (observers.has(delivered)) {
-            delivered._callback(records, delivered);
-          }
-        });
-      }
-    }
-  }
+  const observers = new WeakMap();
+  const getObserver = observers.get.bind(observers);
+  const setObserver = observers.set.bind(observers);
 
   class FileSystemObserver {
     constructor(callback) {
       if (typeof callback !== 'function') {
-        throw new TypeErrorC("Failed to construct 'FileSystemObserver': parameter 1 is not of type 'Function'.");
+        throw new TypeErrorC('Failed to construct \'FileSystemObserver\': parameter 1 is not of type \'Function\'.');
       }
-      this._callback = callback;
-      this._targets = [];
-    }
-    async observe(root, options = undefined) {
-      handle(root);
-      const recursive = !!dictionary(options)?.recursive;
-      await undefined;
-      this._targets.push({root, recursive});
-      observers.add(this);
-    }
-    unobserve(root) {
-      const targetEntry = handle(root);
-      this._targets = this._targets.filter(t => {
-        const e = entryOf(t.root);
-        return !e || !native.same(e, targetEntry);
+      const self = this;
+      const invoke = records => callback.call(self, records, self);
+      setObserver(this, {
+        invoke,
+        id: null,
+        targets: [],
       });
-      if (this._targets.length === 0) observers.delete(this);
+    }
+    async observe(target, options = undefined) {
+      const state = getObserver(this);
+      if (!state) throw new TypeErrorC('Illegal invocation');
+      required(arguments.length);
+      const entry = handle(target);
+      const recursive = !!dictionary(options)?.recursive;
+      await native.storageTask();
+      if (state.id === null) {
+        state.id = native.createObserver(state.invoke, wrap);
+      }
+      native.observe(state.id, entry, recursive);
+      state.targets.push(entry);
+    }
+    unobserve(target) {
+      const state = getObserver(this);
+      if (!state) throw new TypeErrorC('Illegal invocation');
+      required(arguments.length);
+      const entry = handle(target);
+      if (state.id !== null) {
+        native.unobserve(state.id, entry);
+      }
     }
     disconnect() {
-      this._targets = [];
-      observers.delete(this);
+      const state = getObserver(this);
+      if (!state) throw new TypeErrorC('Illegal invocation');
+      if (state.id !== null) {
+        const id = state.id;
+        const targets = state.targets;
+        state.id = null;
+        state.targets = [];
+        native.disconnectObserver(id, targets);
+      }
     }
   }
 

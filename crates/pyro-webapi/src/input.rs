@@ -790,6 +790,28 @@ pub fn speculation_rules_error(page: &Rc<PageDom>, el: NodeId, message: Option<S
     });
 }
 
+/// Reports a `<script type="webbundle">` JSON parse (`SyntaxError`) or rule validation
+/// (`TypeError`) error at the window without firing `error` on the `<script>` element.
+pub fn web_bundle_rule_error(page: &Rc<PageDom>, syntax: bool, message: String) {
+    as_script(page, "webbundle", move |page| {
+        let Some(realm) = page.main_world_realm() else { return };
+        let Ok(scope) = realm.scope() else { return };
+        let err = if syntax {
+            pyro_js::JsError::Syntax(message.clone().into())
+        } else {
+            pyro_js::JsError::Type(message.clone().into())
+        };
+        scope.report_exception(&err);
+    });
+}
+
+/// Fires `load` or `error` on a `<script type="webbundle">` element.
+pub fn web_bundle_event(page: &Rc<PageDom>, el: NodeId, name: &'static str) {
+    as_script(page, "webbundle", move |page| {
+        fire_simple(page, el, name, false, false);
+    });
+}
+
 /// [`focus_element`] as a script's `el.focus()` runs it (see [`as_script`]):
 /// what a client's bare focus is. A user's focus comes with a pointer or key
 /// event, dispatched by the browser, whose listeners each get a microtask

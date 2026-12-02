@@ -117,7 +117,7 @@ process.on('uncaughtException', (e) => { console.error(e); process.exit(1); });
 process.on('unhandledRejection', (e) => { console.error(e); process.exit(1); });
 if (!BASE && WPTSERVE) {
   wptserve = await startWptserve(WPT);
-  proxy = await startProxy({ defaultHttps: wptserve.ports.https });
+  proxy = await startProxy({ defaultHttps: wptserve.ports.https, https2: wptserve.ports.https2 });
   BASE = wptserve.base;
   wptserve.onExit((code) => serverLost(`(wptserve) exited (${code}); log: ${wptserve.logFile}`));
   // Liveness: this run's token over http every 10 s; three misses in a row (about 30 s and more) end the run.

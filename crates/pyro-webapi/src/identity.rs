@@ -37,6 +37,7 @@ impl UserAgentOverride {
             ch_top_origin: None,
             ch_viewport: None,
             ch_width: None,
+            web_bundles: None,
         })
     }
 }
@@ -94,6 +95,8 @@ pub(crate) struct IdentityState {
     no_accept_ch: bool,
     /// [`PageDom::client_hints_meta`]'s parsed result and the stamp of the metas it was made from.
     ch_meta_cache: Option<((usize, usize), Option<std::sync::Arc<pyro_net::ClientHintsMeta>>)>,
+    /// Active `<script type="webbundle">` store for this document.
+    web_bundles: Option<std::sync::Arc<pyro_net::web_bundle::WebBundleStore>>,
 }
 impl PageDom {
     /// Applies atomically to existing navigator wrappers/worlds and future
@@ -252,9 +255,22 @@ impl PageDom {
             ch_top_origin: None,
             ch_viewport: Some((vp.width, vp.height)),
             ch_width: None,
+            web_bundles: identity.web_bundles.clone(),
             ..identity.defaults.clone()
         };
         drop(identity);
         self.apply_embedder_defaults(&mut request.defaults);
+    }
+
+    pub fn web_bundles(&self) -> Option<std::sync::Arc<pyro_net::web_bundle::WebBundleStore>> {
+        self.identity.borrow().web_bundles.clone()
+    }
+
+    pub fn web_bundles_or_init(&self) -> std::sync::Arc<pyro_net::web_bundle::WebBundleStore> {
+        let mut identity = self.identity.borrow_mut();
+        identity
+            .web_bundles
+            .get_or_insert_with(|| std::sync::Arc::new(pyro_net::web_bundle::WebBundleStore::new()))
+            .clone()
     }
 }

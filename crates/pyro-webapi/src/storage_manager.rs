@@ -253,9 +253,7 @@ pub(crate) fn install_worker_file_system_globals(s: &Scope<'_>) -> JsResult<()> 
     install!(FileSystemDirectoryHandle);
     install!(FileSystemFileHandle);
     install!(FileSystemWritableFileStream);
-    if s.global_data::<crate::worker_scope::DedicatedWorkerGlobalScope>().is_some()
-        || s.global_data::<crate::worker_scope::SharedWorkerGlobalScope>().is_some()
-    {
+    if s.global_data::<crate::worker_scope::ServiceWorkerGlobalScope>().is_none() {
         install!(FileSystemObserver);
     }
     // StorageManager is an own property of a worker global (not an accessor of its prototype).

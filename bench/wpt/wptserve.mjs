@@ -200,7 +200,7 @@ async function startOnce(wpt, ports, log) {
 // `defaultHttps`: wptserve's https port, which a tunnel to the default https port (443) reaches. A test that needs
 // what wptrunner gives Chrome with `<meta name=pac content=/fedcm/support/proxy.sub.pac>` (FedCM's well-known file is
 // at the default port of the identity provider's site: https://<site>/.well-known/web-identity) gets it for every page.
-export function startProxy({ defaultHttps } = {}) {
+export function startProxy({ defaultHttps, https2 } = {}) {
   const server = net.createServer((sock) => {
     let mode = 'head'; // 'head' | 'body' | 'chunk-size' | 'chunk-data' | 'chunk-crlf' | 'chunk-trailer' | 'tunnel'
     let buf = Buffer.alloc(0);
@@ -271,7 +271,7 @@ export function startProxy({ defaultHttps } = {}) {
       // error, not wptserve's 404 body (WPT trusted-types/HTMLElement-generic).
       const host = (colon > 0 ? target.slice(0, colon) : target).toLowerCase();
       const ours = /(^|\.)(not-)?web-platform\.test$/.test(host);
-      const port = asked === 443 && defaultHttps && ours ? defaultHttps : asked;
+      const port = asked === 443 && defaultHttps && ours ? defaultHttps : asked === 8444 && https2 && ours ? https2 : asked;
       mode = 'tunnel';
       sock.removeListener('data', onData);
       let open = false;

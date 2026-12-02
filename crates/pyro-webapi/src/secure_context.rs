@@ -44,6 +44,7 @@ const GLOBALS: &[&str] = &[
     "FileSystemDirectoryHandle",
     "FileSystemFileHandle",
     "FileSystemWritableFileStream",
+    "FileSystemObserver",
     "showOpenFilePicker",
     "showSaveFilePicker",
     "showDirectoryPicker",

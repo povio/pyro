@@ -1712,6 +1712,7 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
                                             let destination = match ty {
                                                 pyro_js::ModuleType::Json => Destination::Json,
                                                 pyro_js::ModuleType::Text => Destination::Text,
+                                                _ if s.global_data::<ServiceWorkerGlobalScope>().is_some() => Destination::ServiceWorker,
                                                 _ => Destination::Script,
                                             };
                                             let policy = match graph_request {
@@ -1735,7 +1736,12 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
                                                 guard.clone(),
                                                 None,
                                             )
-                                            .map(|(bytes, mime, _)| (bytes, mime))
+                                            .map(|(bytes, mime, _)| {
+                                                if s.global_data::<ServiceWorkerGlobalScope>().is_some() {
+                                                    crate::service_worker_scope::record_imported_script(url.clone(), bytes.clone(), true);
+                                                }
+                                                (bytes, mime)
+                                            })
                                         }
                                     };
                                     // The guard's findings go where its policy is: the owner's
@@ -2236,6 +2242,7 @@ impl JsClass for WorkerGlobalScope {
                 let text = script_text(&bytes);
                 if sw {
                     g.script_resource_map.borrow_mut().insert(name.clone(), (text.clone(), muted));
+                    crate::service_worker_scope::record_imported_script(name.clone(), bytes.clone(), false);
                 }
                 scripts.push((text, name, eval_url, muted));
             }

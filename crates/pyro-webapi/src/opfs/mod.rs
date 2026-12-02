@@ -5,17 +5,98 @@
 mod store;
 
 use std::cell::RefCell;
+use std::collections::HashMap;
 use std::path::Path;
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use pyro_js::{
     Args, ClassDef, Engine, JsClass, JsError, JsResult, NoParent, Object, Persistent, RootedVec, Scope, Value,
+    WeakRealm,
 };
 
 use crate::file::{BlobData, File};
 use crate::page::PageDom;
 pub(crate) use store::{Handle, Namespace};
-use store::{Error, Kind, Lease, Mode, Mutation};
+use store::{ChangeRecord, Error, Kind, Lease, Mode, Mutation};
+
+static NEXT_OBSERVER_ID: AtomicU64 = AtomicU64::new(1);
+
+struct ObserverSlot {
+    realm: WeakRealm,
+    page: Weak<PageDom>,
+    callback: Persistent,
+    wrap: Persistent,
+}
+
+thread_local! {
+    static OBSERVERS: RefCell<HashMap<u64, ObserverSlot>> = RefCell::new(HashMap::new());
+}
+
+fn deliver_observer_records(id: u64, records: Vec<ChangeRecord>) {
+    let slot = OBSERVERS.with(|m| {
+        let map = m.borrow();
+        let entry = map.get(&id)?;
+        let realm = entry.realm.upgrade()?;
+        let page = entry.page.upgrade()?;
+        if realm.is_disposed() || page.is_disposed() || page.is_detached() {
+            return None;
+        }
+        Some((realm, entry.callback.clone(), entry.wrap.clone()))
+    });
+    let Some((realm, callback, wrap)) = slot else {
+        OBSERVERS.with(|m| { m.borrow_mut().remove(&id); });
+        return;
+    };
+    let Ok(s) = realm.scope() else { return };
+    let Some(cb) = callback.get(&s).as_object() else { return };
+    let Some(wrap_fn) = wrap.get(&s).as_object() else { return };
+    let mut js_records = RootedVec::new();
+    for rec in records {
+        let Ok(root_entry) = wrap_entry(&s, rec.root) else { return };
+        let Ok(root_handle) = wrap_fn.call(None, &[root_entry]) else { return };
+        let changed_handle = match rec.changed_handle {
+            Some(h) => {
+                let Ok(e) = wrap_entry(&s, h) else { return };
+                match wrap_fn.call(None, &[e]) {
+                    Ok(v) => v,
+                    Err(_) => return,
+                }
+            }
+            None => s.null(),
+        };
+        let mut rel_vec = RootedVec::new();
+        for comp in &rec.relative_path_components {
+            rel_vec.push(&s, s.string(comp));
+        }
+        let Ok(rel_arr) = s.array(&rel_vec.iter(&s).collect::<Vec<_>>()) else { return };
+        let moved_from = match &rec.relative_path_moved_from {
+            Some(parts) => {
+                let mut mv = RootedVec::new();
+                for comp in parts {
+                    mv.push(&s, s.string(comp));
+                }
+                match s.array(&mv.iter(&s).collect::<Vec<_>>()) {
+                    Ok(a) => a.value(),
+                    Err(_) => return,
+                }
+            }
+            None => s.null(),
+        };
+        let obj = s.object();
+        let _ = obj.set_atom("root", root_handle);
+        let _ = obj.set_atom("changedHandle", changed_handle);
+        let _ = obj.set_atom("relativePathComponents", rel_arr.value());
+        let _ = obj.set_atom("relativePathMovedFrom", moved_from);
+        let _ = obj.set_atom("type", s.string(rec.kind.as_str()));
+        js_records.push(&s, obj.value());
+    }
+    let Ok(arr) = s.array(&js_records.iter(&s).collect::<Vec<_>>()) else { return };
+    if let Err(e) = cb.call(None, &[arr.value()]) {
+        s.report_exception(&e);
+    }
+}
 
 const MODULE: &str = "lpOriginPrivateFileSystem";
 /// The hidden slot of a `File` made by `getFile()` that holds its entry.
@@ -319,6 +400,62 @@ fn natives<'s>(s: &Scope<'s>, page: &PageDom) -> JsResult<Object<'s>> {
     });
     operation!("abort", |s, _, a| {
         access(s, &a)?.borrow_mut().abort().map_err(js_error)?;
+        Ok(s.undefined())
+    });
+    operation!("createObserver", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let cb = a.get(0).as_object().ok_or_else(|| JsError::Type("Expected a callback function.".into()))?;
+        let wrap = a.get(1).as_object().ok_or_else(invalid_handle)?;
+        let id = NEXT_OBSERVER_ID.fetch_add(1, Ordering::Relaxed);
+        OBSERVERS.with(|m| {
+            m.borrow_mut().insert(
+                id,
+                ObserverSlot {
+                    realm: s.realm().downgrade(),
+                    page: Rc::downgrade(&page),
+                    callback: Persistent::new(s, cb.value()),
+                    wrap: Persistent::new(s, wrap.value()),
+                },
+            );
+        });
+        Ok(s.number(id as f64))
+    });
+    operation!("observe", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let id = unsigned(a.get(0))?;
+        let target = entry(s, &a, 1)?;
+        let recursive = a.get(2).to_bool();
+        let poster = page.remote_poster();
+        let notify: store::ObserverCallback = Arc::new(move |records| {
+            if let Some(poster) = &poster {
+                let poster2 = poster.clone();
+                poster(Box::new(move || {
+                    poster2(Box::new(move || deliver_observer_records(id, records)));
+                }));
+            }
+        });
+        target.observe(id, recursive, notify).map_err(js_error)?;
+        Ok(s.undefined())
+    });
+    operation!("unobserve", |s, _, a| {
+        let id = unsigned(a.get(0))?;
+        let target = entry(s, &a, 1)?;
+        target.unobserve(id);
+        Ok(s.undefined())
+    });
+    operation!("disconnectObserver", |s, _, a| {
+        let id = unsigned(a.get(0))?;
+        if let Some(arr) = a.get(1).as_object() {
+            let len = arr.get_atom("length")?.to_number().unwrap_or(0.0) as u32;
+            for i in 0..len {
+                if let Ok(v) = arr.get_index(i) {
+                    if let Some(h) = s.unwrap::<Entry>(v) {
+                        h.disconnect_observer(id);
+                    }
+                }
+            }
+        }
+        OBSERVERS.with(|m| { m.borrow_mut().remove(&id); });
         Ok(s.undefined())
     });
     operation!("nextTask", |s, _, a| {

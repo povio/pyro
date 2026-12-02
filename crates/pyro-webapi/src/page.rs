@@ -1615,12 +1615,9 @@ impl PageDom {
     /// Also where a new document of a context with service worker
     /// registrations finds its controller (one emptiness test otherwise).
     pub fn set_context_services(&self, services: Rc<crate::navigator_extras::ContextServices>) {
-        let registrations = services.service_workers.has_registrations();
         *self.context_services.borrow_mut() = services;
-        if registrations {
-            if let Some(this) = self.this.upgrade() {
-                crate::service_worker::document_created(&this);
-            }
+        if let Some(this) = self.this.upgrade() {
+            crate::service_worker::document_created(&this);
         }
     }
     /// The document is shown in a child frame (set before the context services).
@@ -2608,6 +2605,39 @@ impl PageDom {
             }
         }
         crate::media::flush(self, &self.this);
+        // Synchronously register/remove `<script type="webbundle">` rules so a `fetch()` in the
+        // same JS turn right after `append()`/`remove()` sees the updated bundle set immediately.
+        if self.dom.try_borrow().is_ok_and(|d| d.has_resource_events()) {
+            let pending = self.dom.borrow().peek_web_bundle_events(self.document());
+            if !pending.is_empty() {
+                let base_str = self
+                    .dom
+                    .borrow()
+                    .document_base_url(self.document())
+                    .ok()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.document_url());
+                let base_url = pyro_net::Url::parse(&base_str)
+                    .unwrap_or_else(|_| pyro_net::Url::parse("about:blank").expect("about:blank"));
+                for (node, removed) in pending {
+                    let entry_id = (u64::from(node.generation()) << 32) | u64::from(node.index());
+                    if removed {
+                        if let Some(store) = self.web_bundles() {
+                            store.remove(entry_id);
+                        }
+                    } else {
+                        let info = self.dom.borrow().script_info(node).ok();
+                        if let Some(info) = info.filter(|i| i.kind == pyro_dom::script::ScriptKind::WebBundle && i.src.is_none()) {
+                            if self.dom.borrow().is_connected(node).unwrap_or(false) {
+                                if let Ok(rule) = pyro_net::web_bundle::parse_rule(&info.inline_text, &base_url) {
+                                    self.web_bundles_or_init().register(entry_id, rule);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if self.is_disposed() || self.flushing_iframes.replace(true) {
             return;
         }

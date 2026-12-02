@@ -54,6 +54,15 @@ pub(crate) struct ServiceStart {
     pub(crate) registration_state: String,
 }
 
+#[derive(Default, Clone, Copy)]
+pub(crate) struct RouterTiming {
+    pub eval_start: Option<std::time::Instant>,
+    pub cache_lookup_start: Option<std::time::Instant>,
+    pub matched_source: Option<&'static str>,
+    pub final_source: Option<&'static str>,
+    pub suppress_worker_start: bool,
+}
+
 /// A request a controlled client made, on its way through the worker.
 pub(crate) struct FetchJob {
     pub id: RequestId,
@@ -77,6 +86,8 @@ pub(crate) struct FetchJob {
     /// A navigation with navigation preload enabled: the `Service-Worker-Navigation-Preload`
     /// header value its preload request carries (`startPreload`).
     pub preload: Option<String>,
+    /// Static routing timing info shared with the response sink wrapper.
+    pub router_timing: Arc<Mutex<RouterTiming>>,
 }
 
 /// What a navigation preload request has delivered so far; the net thread fills it, and the
@@ -102,6 +113,7 @@ struct RaceInner {
     /// The network's events (a redirect, then a non-ok response or a failure) held until the
     /// worker has decided: a non-ok network response only wins when the worker has nothing.
     held: Vec<ResponseEvent>,
+    router_timing: Arc<Mutex<RouterTiming>>,
 }
 
 /// The network and the fetch handler both answer one request; whichever side answers first
@@ -114,8 +126,8 @@ pub(crate) struct Race {
 }
 
 impl Race {
-    fn new(sink: ResponseSink) -> Arc<Race> {
-        Arc::new(Race { inner: Mutex::new(RaceInner { winner: None, sink, held: Vec::new() }) })
+    fn new(sink: ResponseSink, router_timing: Arc<Mutex<RouterTiming>>) -> Arc<Race> {
+        Arc::new(Race { inner: Mutex::new(RaceInner { winner: None, sink, held: Vec::new(), router_timing }) })
     }
 
     /// The sink of the network request.
@@ -130,6 +142,11 @@ impl Race {
                 None => {
                     if matches!(&event, ResponseEvent::Response(head) if head.status.is_success()) {
                         inner.winner = Some(Side::Network);
+                        {
+                            let mut rt = inner.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
+                            rt.final_source = Some("network");
+                            rt.suppress_worker_start = true;
+                        }
                         for held in std::mem::take(&mut inner.held) {
                             (inner.sink)(held);
                         }
@@ -152,12 +169,22 @@ impl Race {
                 // A worker's failure before its response is no answer: the network's stands.
                 if matches!(event, ResponseEvent::Failed(_)) {
                     inner.winner = Some(Side::Network);
+                    {
+                        let mut rt = inner.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
+                        rt.final_source = Some("network");
+                        rt.suppress_worker_start = true;
+                    }
                     for held in std::mem::take(&mut inner.held) {
                         (inner.sink)(held);
                     }
                     return;
                 }
                 inner.winner = Some(Side::Worker);
+                {
+                    let mut rt = inner.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
+                    rt.final_source = Some("fetch-event");
+                    rt.suppress_worker_start = false;
+                }
                 inner.held.clear();
             }
             if inner.winner == Some(Side::Worker) {
@@ -172,6 +199,11 @@ impl Race {
         let inner = &mut *guard;
         if inner.winner.is_none() {
             inner.winner = Some(Side::Network);
+            {
+                let mut rt = inner.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
+                rt.final_source = Some("network");
+                rt.suppress_worker_start = true;
+            }
             for held in std::mem::take(&mut inner.held) {
                 (inner.sink)(held);
             }
@@ -215,6 +247,16 @@ thread_local! {
     static PRELOADS: RefCell<FxHashMap<u64, Arc<Mutex<PreloadBuffer>>>> = RefCell::default();
     /// Queries sent to the browser thread and not answered yet.
     static QUERIES: Cell<usize> = const { Cell::new(0) };
+    static UP: RefCell<Option<(u64, RemotePoster)>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn record_imported_script(url: String, bytes: Bytes, is_module: bool) {
+    UP.with(|up| {
+        if let Some((version, poster)) = up.borrow().as_ref() {
+            let version = *version;
+            poster(Box::new(move || deliver(version, SwUp::ImportedScript { url, bytes, is_module })));
+        }
+    });
 }
 
 /// Queries (`clients.get`, `matchAll`, ...) a worker may have unanswered.
@@ -291,6 +333,7 @@ fn call_event(s: &Scope<'_>, name: &str, args: &[Value<'_>]) {
 /// Makes the glue in a new service worker realm, before its script runs.
 pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster, shared: Arc<Shared>) -> JsResult<()> {
     let version = start.version;
+    UP.with(|up| *up.borrow_mut() = Some((version, poster.clone())));
     let native = s.object();
     let self_post = s.function("postToSelf", |s, _, a| {
         let page = crate::target::page_of(s)?;
@@ -349,10 +392,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
             },
             "getNotifications" => QueryKind::GetNotifications { tag: a.get(1).to_string()? },
             "closeNotification" => QueryKind::CloseNotification(a.get(1).to_number()? as u64),
-            "navigateClient" => QueryKind::NavigateClient {
-                client: a.get(1).to_string()?,
-                url: a.get(2).to_string()?,
-            },
+            "navigate" => QueryKind::Navigate { client_id: a.get(1).to_string()?, url: a.get(2).to_string()? },
             other => return Err(JsError::Type(format!("unknown query {other}").into())),
         };
         QUERIES.with(|q| q.set(q.get() + 1));
@@ -496,6 +536,44 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.undefined())
     })?;
     native.set_atom("respondEnd", end_fn.value())?;
+    let router_fn = s.function("setRouterTiming", |s, _, a| {
+        let key = a.get(0).to_number()? as u64;
+        let matched = a.get(1).to_string()?;
+        let final_src = a.get(2).to_string()?;
+        let cache_lookup = a.get(3).to_bool();
+        let suppress_worker = a.get(4).to_bool();
+        fn intern(v: &str) -> Option<&'static str> {
+            match v {
+                "network" => Some("network"),
+                "cache" => Some("cache"),
+                "fetch-event" => Some("fetch-event"),
+                "race-network-and-fetch-handler" => Some("race-network-and-fetch-handler"),
+                "" => Some(""),
+                _ => None,
+            }
+        }
+        let now = std::time::Instant::now();
+        PENDING.with(|pending| {
+            if let Some(job) = pending.borrow().get(&key) {
+                let mut rt = job.router_timing.lock().unwrap_or_else(PoisonError::into_inner);
+                if rt.eval_start.is_none() {
+                    rt.eval_start = Some(now);
+                }
+                if cache_lookup && rt.cache_lookup_start.is_none() {
+                    rt.cache_lookup_start = Some(now);
+                }
+                if let Some(m) = intern(&matched) {
+                    rt.matched_source = Some(m);
+                }
+                if let Some(f) = intern(&final_src) {
+                    rt.final_source = Some(f);
+                }
+                rt.suppress_worker_start = suppress_worker;
+            }
+        });
+        Ok(s.undefined())
+    })?;
+    native.set_atom("setRouterTiming", router_fn.value())?;
     let race_fn = s.function("startRace", |s, _, a| {
         let key = a.get(0).to_number()? as u64;
         PENDING.with(|pending| {
@@ -503,7 +581,7 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
             let Some(job) = pending.get_mut(&key).filter(|job| job.race.is_none()) else { return };
             let Some(request) = job.request.clone() else { return };
             let Some(sink) = job.sink.take() else { return };
-            let race = Race::new(sink);
+            let race = Race::new(sink, job.router_timing.clone());
             job.net.fetch_with_id(job.id, request, race.network_sink());
             job.sink = Some(race.worker_sink());
             job.race = Some(race);
@@ -555,6 +633,13 @@ pub(crate) fn install(s: &Scope<'_>, start: &ServiceStart, poster: RemotePoster,
         Ok(s.boolean(started))
     })?;
     native.set_atom("startPreload", start_preload.value())?;
+    let p = poster.clone();
+    let activity_fn = s.function("eventActivity", move |s, _, a| {
+        let delta = a.get(0).to_number()? as i32;
+        p(Box::new(move || deliver(version, SwUp::EventActivity(delta))));
+        Ok(s.undefined())
+    })?;
+    native.set_atom("eventActivity", activity_fn.value())?;
     let has_fetch = s.function("hasFetchHandler", |s, _, _| {
         let page = crate::target::page_of(s)?;
         let has = page.window_target().is_some_and(|window| page.dom.try_borrow().is_ok_and(|dom| dom.has_listener_for(window, "fetch")));
@@ -761,13 +846,6 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
     };
     if unsuitable {
         fail(sink, "its type does not suit the request's mode");
-        return false;
-    }
-    if kind == ResponseKind::Opaque
-        && matches!(info.internal_status, 206 | 416)
-        && !request.headers.contains_key(pyro_net::http::header::RANGE)
-    {
-        fail(sink, "an opaque ranged response cannot answer a non-ranged request");
         return false;
     }
     let status = match (StatusCode::from_u16(info.status), kind) {
