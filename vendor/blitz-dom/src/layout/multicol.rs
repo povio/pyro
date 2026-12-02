@@ -827,9 +827,9 @@ impl Breaks {
                     // the 1px columns of a container with no height left
                     // (`multicol-span-all-children-height-003`).
                     loose.unwrap_or_else(|| match containing(&self.loose, limit) {
-                        Some((a, b)) if no_height && a <= start + EPSILON => b,
+                        Some((a, b)) if no_height && a <= start + EPSILON => forced.map_or(b, |f| b.min(f)),
                         _ => match containing(&self.whole, limit) {
-                            Some((a, b)) if a <= start + EPSILON => b,
+                            Some((a, b)) if a <= start + EPSILON => forced.map_or(b, |f| b.min(f)),
                             _ => limit,
                         },
                     })
@@ -2972,6 +2972,13 @@ impl BaseDocument {
             return false;
         }
         let node = &self.nodes[id];
+        if node.primary_styles().is_some_and(|s| {
+            s.get_box()
+                .used_containment()
+                .contains(style::values::specified::box_::Contain::SIZE)
+        }) {
+            return false;
+        }
         if depth > 0 {
             let layout = node.unrounded_layout();
             if first && (layout.border.top > 0.0 || layout.padding.top > 0.0) {
@@ -4020,8 +4027,11 @@ impl BaseDocument {
                     let previous_end = found.parallel_end;
                     let previous_constrained = found.constrained_end;
                     let previous_after = std::mem::take(&mut found.parallel_break_after);
+                    let has_following_parallel = parallel_ends.get(child_index).is_some_and(|&end| end > child_bottom + EPSILON);
                     found.parallel_end = found.parallel_end.max(parallel_ends.get(child_index).copied().unwrap_or(f32::NEG_INFINITY));
-                    found.parallel |= parallel_tail && found.fixed_columns && layout.size.height <= EPSILON;
+                    found.parallel |= (parallel_tail || (has_following_parallel && layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON))
+                        && found.fixed_columns
+                        && layout.size.height <= EPSILON;
                     if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON && layout.size.height > EPSILON {
                         found.constrained_end = Some(found.constrained_end.map_or(child_bottom, |e| e.min(child_bottom)));
                     }
@@ -4066,15 +4076,17 @@ impl BaseDocument {
             } else if child.flags.is_table_root() && !avoids_column_break_inside(&style) {
                 self.collect_table_breaks(child_id, child_top, child_bottom, &style, layout, found, trims);
             } else {
-                found.strict.push((child_top, child_bottom));
-                found.loose.push((child_top, child_bottom));
-                if held_whole(child, &style) {
-                    found.whole.push((child_top, child_bottom));
-                    if let Some(anc_end) = found.constrained_end
-                        && child_top < anc_end - EPSILON
-                        && child_bottom > anc_end + EPSILON
-                    {
-                        found.constrained_whole.push((child_top, child_bottom, anc_end));
+                if !found.parallel {
+                    found.strict.push((child_top, child_bottom));
+                    found.loose.push((child_top, child_bottom));
+                    if held_whole(child, &style) {
+                        found.whole.push((child_top, child_bottom));
+                        if let Some(anc_end) = found.constrained_end
+                            && child_top < anc_end - EPSILON
+                            && child_bottom > anc_end + EPSILON
+                        {
+                            found.constrained_whole.push((child_top, child_bottom, anc_end));
+                        }
                     }
                 }
                 if nested {
@@ -4085,7 +4097,8 @@ impl BaseDocument {
         // pyro: CSS Break 3 § 5.2 — a trailing child's bottom margin contained by an auto-height
         // non-collapsing block container (e.g. `flow-root`, `fieldset`) is truncated when an
         // unforced break falls within it (WPT css-break `trailing-child-margin-000`, `-002`).
-        if found.container != Some(parent)
+        if !found.parallel
+            && found.container != Some(parent)
             && let Some((last_bottom, last_margin)) = previous
             && last_margin > EPSILON
         {
@@ -4152,7 +4165,12 @@ impl BaseDocument {
         let child_bottom = child_top + layout.size.height;
         found.bottom = found.bottom.max(child_bottom);
         if is_frag {
+            let previous_constrained = found.constrained_end;
+            if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON && layout.size.height > EPSILON {
+                found.constrained_end = Some(found.constrained_end.map_or(child_bottom, |e| e.min(child_bottom)));
+            }
             crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, trims));
+            found.constrained_end = previous_constrained;
         } else {
             found.strict.push((child_top, child_bottom));
             found.loose.push((child_top, child_bottom));
