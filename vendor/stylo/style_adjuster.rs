@@ -817,7 +817,6 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             .set_text_align(TextAlign::Start)
     }
 
-    #[cfg(feature = "gecko")]
     fn should_suppress_linebreak<E>(&self, element: Option<E>) -> bool
     where
         E: TElement,
@@ -842,17 +841,17 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
                 return true;
             }
         }
-        match *self_box.get_display() {
+        let self_display = *self_box.get_display();
+        #[cfg(feature = "servo")]
+        if self_display == Display::PyroRubyText {
+            return true;
+        }
+        match self_display {
             // Ruby base and text are always non-breakable.
+            #[cfg(feature = "gecko")]
             Display::RubyBase | Display::RubyText => true,
             // Ruby base container and text container are breakable.
-            // Non-HTML elements may not form ruby base / text container because
-            // they may not respect ruby-internal display values, so we can't
-            // make them escaped from line break suppression.
-            // Note that, when certain HTML tags, e.g. form controls, have ruby
-            // level container display type, they could also escape from the
-            // line break suppression flag while they shouldn't. However, it is
-            // generally fine as far as they can't break the line inside them.
+            #[cfg(feature = "gecko")]
             Display::RubyBaseContainer | Display::RubyTextContainer
                 if element.is_none_or(|e| e.is_html_element()) =>
             {
@@ -870,13 +869,10 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
     /// * inlinify block descendants,
     /// * suppress border and padding for ruby level containers,
     /// * correct unicode-bidi.
-    #[cfg(feature = "gecko")]
     fn adjust_for_ruby<E>(&mut self, element: Option<E>)
     where
         E: TElement,
     {
-        use crate::properties::longhands::unicode_bidi::computed_value::T as UnicodeBidi;
-
         let self_display = *self.style.get_box().get_display();
         // Check whether line break should be suppressed for this element.
         if self.should_suppress_linebreak(element) {
@@ -903,7 +899,10 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
 
         // Force bidi isolation on all internal ruby boxes and ruby container
         // per spec https://drafts.csswg.org/css-ruby-1/#bidi
+        // (pyro: kept gecko-only because Chrome leaves `ruby` and `rt` `unicode-bidi: normal`.)
+        #[cfg(feature = "gecko")]
         if self_display.is_ruby_type() {
+            use crate::properties::longhands::unicode_bidi::computed_value::T as UnicodeBidi;
             let new_value = match *self.style.get_text().get_unicode_bidi() {
                 UnicodeBidi::Normal | UnicodeBidi::Embed => Some(UnicodeBidi::Isolate),
                 UnicodeBidi::BidiOverride => Some(UnicodeBidi::IsolateOverride),
@@ -1584,7 +1583,6 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         #[cfg(feature = "servo")]
         self.adjust_for_text_combine_upright(layout_parent_style);
         self.adjust_for_writing_mode(layout_parent_style);
-        #[cfg(feature = "gecko")]
         self.adjust_for_ruby(element);
         self.adjust_for_appearance(element);
         #[cfg(feature = "gecko")]

@@ -2121,7 +2121,11 @@ fn ruby_inline_room(
                     continue;
                 }
                 if is_fullwidth_closing_punct(ch) {
-                    overhang += if base_font_size > 0.0 { (0.5 * base_font_size).min(*adv) } else { *adv * 0.5 };
+                    overhang += if base_font_size > 0.0 {
+                        if *adv <= 0.55 * base_font_size { 0.0 } else { (0.5 * base_font_size).min(*adv) }
+                    } else {
+                        *adv * 0.5
+                    };
                 } else if is_fullwidth_middle_dot(ch) {
                     overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
                 } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
@@ -2147,7 +2151,11 @@ fn ruby_inline_room(
                     continue;
                 }
                 if is_fullwidth_opening_punct(ch) {
-                    overhang += if base_font_size > 0.0 { (0.5 * base_font_size).min(*adv) } else { *adv * 0.5 };
+                    overhang += if base_font_size > 0.0 {
+                        if *adv <= 0.55 * base_font_size { 0.0 } else { (0.5 * base_font_size).min(*adv) }
+                    } else {
+                        *adv * 0.5
+                    };
                 } else if is_fullwidth_middle_dot(ch) {
                     overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
                 } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {

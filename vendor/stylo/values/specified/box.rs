@@ -440,6 +440,10 @@ impl Display {
 
     /// Returns whether this `display` value is one of the types for ruby.
     pub fn is_ruby_type(&self) -> bool {
+        #[cfg(feature = "servo")]
+        if (self.0 & (Self::RUBY_MASK | Self::RUBY_TEXT_MASK)) != 0 {
+            return true;
+        }
         match self.inside() {
             #[cfg(feature = "gecko")]
             DisplayInside::Ruby
@@ -479,8 +483,9 @@ impl Display {
             return true;
         }
         match *self {
+            Display::Contents => true,
             #[cfg(feature = "gecko")]
-            Display::Contents | Display::Ruby | Display::RubyBaseContainer => true,
+            Display::Ruby | Display::RubyBaseContainer => true,
             _ => false,
         }
     }
@@ -522,8 +527,11 @@ impl Display {
 
     /// Convert this display into an equivalent inline-outside display.
     /// https://drafts.csswg.org/css-display/#inlinify
-    #[cfg(feature = "gecko")]
     pub fn inlinify(&self) -> Self {
+        #[cfg(feature = "servo")]
+        if (self.0 & Self::RUBY_MASK) != 0 && self.outside() == DisplayOutside::Block {
+            return Self::PyroRuby;
+        }
         match self.outside() {
             DisplayOutside::Block => {
                 let inside = match self.inside() {
