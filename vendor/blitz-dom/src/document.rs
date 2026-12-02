@@ -2945,6 +2945,9 @@ impl BaseDocument {
         }
         self.thread_font_contexts.clear();
         self.thread_layout_contexts.clear();
+        if self.nodes.geometry_generation() > 0 {
+            self.mark_all_damaged();
+        }
     }
 
     pub(crate) fn forget_anchor_used(&self, node: NodeId) {

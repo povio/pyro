@@ -818,6 +818,9 @@ impl BlitzGeometry {
         let prev_resources = self.resources.replace(resources);
         let mut rebuild = false;
         if prev_resources != resources {
+            if style_only {
+                self.scroll_layout_stale.set(true);
+            }
             // `u64::MAX` signals that the sub-resource loader itself changed
             // (navigation/swap), which requires a fresh document. For normal
             // image/font arrivals, deliver them incrementally into the existing

@@ -277,6 +277,7 @@ impl BaseDocument {
                 && !self.has_layout_damage()
                 && !self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS)
                 && !self.scroll_markers_dirty
+                && !self.uses_scroll_markers()
                 && !self.marker_counters_pending
                 && root_damage == style::selector_parser::RestyleDamage::REPAINT
                 && self.nodes.scroll_state_queries.lock().unwrap().is_empty()

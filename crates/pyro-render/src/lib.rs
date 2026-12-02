@@ -1882,6 +1882,14 @@ impl Renderer {
                     self.animations.insert(live.page, frame.clone());
                 }
                 self.apply_animations(live.page);
+                if style_only
+                    && self
+                        .mirrors
+                        .get(&live.page)
+                        .is_some_and(|m| m.doc.has_scroll_driven_animations() || m.doc.uses_scroll_markers())
+                {
+                    self.ensure_mirror_fonts(live.page);
+                }
                 if let Some(m) = self.mirrors.get_mut(&live.page) {
                     m.doc.set_frame_animations(snap.frame_animations.iter().cloned().collect());
                     // pyro: the `content-visibility: auto` state the layout engine determined (which
@@ -2067,6 +2075,9 @@ impl Renderer {
                         fetcher,
                         self.fetch_timeout,
                     );
+                }
+                if style_only && (doc.has_scroll_driven_animations() || doc.uses_scroll_markers()) {
+                    doc.replace_font_ctx(self.ensure_fonts());
                 }
                 let (doc, bridge) = fresh.insert((doc, bridge));
                 let clip = doc.engine_nodes(CLIP_ATTRIBUTE).into_iter().next();
@@ -2565,15 +2576,22 @@ impl Renderer {
     }
 
     fn settle_interaction(&mut self, page: u64, changed: bool, style_only: bool) {
+        let (changed, style_only) = {
+            let Some(m) = self.mirrors.get_mut(&page) else { return };
+            // Called on every geometry read: without news a pass would change nothing.
+            let changed = changed || m.doc.needs_resolve();
+            // (As in `sync_delta`: scroll-driven animations need the layout.)
+            let style_only = style_only && !m.doc.has_scroll_driven_animations() && !m.doc.uses_scroll_markers();
+            (changed, style_only)
+        };
+        if changed && !style_only {
+            self.ensure_mirror_fonts(page);
+        }
         let Some(m) = self.mirrors.get_mut(&page) else { return };
-        // Called on every geometry read: without news a pass would change nothing.
-        let changed = changed || m.doc.needs_resolve();
         if changed {
             // Hover, focus or active moved, or something waits to restyle.
             m.undisplayed.get_mut().clear();
         }
-        // (As in `sync_delta`: scroll-driven animations need the layout.)
-        let style_only = style_only && !m.doc.has_scroll_driven_animations() && !m.doc.uses_scroll_markers();
         if changed && style_only {
             let generation = m.doc.root_node().tree().geometry_generation();
             m.doc.resolve_style(0.0);
