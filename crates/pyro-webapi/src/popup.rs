@@ -685,6 +685,12 @@ impl JsClass for PopupWindow {
             // `closed` reads true from here on, before the page is gone.
             // A popup in another browsing context group is a closed window to its former opener.
             if !d.popup.severed.get() && !d.popup.closed.replace(true) {
+                if let Some(popup_page) = d.popup.page() {
+                    if !popup_page.is_window_closed() {
+                        crate::lifecycle::before_unload(&popup_page);
+                        popup_page.set_window_closed(true);
+                    }
+                }
                 d.page.popup_command(d.popup.clone(), PopupCommand::Close);
             }
             Ok(s.undefined())

@@ -2313,6 +2313,9 @@ impl Browser {
         if let Some(p) = self.page_mut(page) {
             p.script_closable = true;
             p.popup_creator = Some(opener);
+            if let Some(dom) = &p.main_frame.page_dom {
+                dom.set_script_closable(true);
+            }
         }
         // Opening a popup transfers top-level window focus away from the opener.
         if let Some(opener_host) = self.page(opener).map(|p| p.frames.clone()) {
@@ -3150,6 +3153,9 @@ impl Browser {
         }
         self.sync_root(page.page);
         let page_dom = self.create_document_bindings(page, &opts.url, &loader_id)?;
+        if page.child.is_none() && self.page(page.page).is_some_and(|p| p.script_closable) {
+            page_dom.set_script_closable(true);
+        }
         // Sub-resources of an external layout engine resolve against the
         // document's base (a srcdoc document inherits its parent's).
         page_dom.set_base_url(&base_url);

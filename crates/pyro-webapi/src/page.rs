@@ -279,6 +279,8 @@ pub struct PageDom {
     /// The document is shown in a child frame (a client's `frameType`).
     nested_frame: Cell<bool>,
     window_chrome: Cell<(bool, i32, i32)>,
+    script_closable: Cell<bool>,
+    window_closed: Cell<bool>,
     /// Each realm's original `Object.defineProperty` ([Replaceable] setters).
     pub(crate) define_properties: RefCell<FxHashMap<RealmId, Persistent>>,
     /// MessagePorts whose peer was collected; their pins are reconciled at
@@ -1253,6 +1255,13 @@ pub trait PageHooks {
     fn frame_window<'s>(&self, _scope: &pyro_js::Scope<'s>, _iframe: NodeId) -> Option<pyro_js::Value<'s>> {
         None
     }
+    /// HTML "document-tree child navigable target name property set" lookup for `name`:
+    /// `Some(Some(window))` if the first document-tree child navigable with target name `name` is
+    /// same-origin, `Some(None)` if it is cross-origin (shadowing any later same-origin child),
+    /// `None` if no document-tree child navigable has target name `name`.
+    fn named_child_window<'s>(&self, _scope: &pyro_js::Scope<'s>, _name: &str) -> Option<Option<pyro_js::Value<'s>>> {
+        None
+    }
     /// A child window of this top-level page by index (`"0"`) or by
     /// document-tree child navigable target name, as the window running in
     /// `scope`, of another page (a popup's opener), sees it: the child's
@@ -1292,6 +1301,8 @@ impl PageDom {
             sw_controller_epoch: Cell::new(0),
             nested_frame: Cell::new(false),
             window_chrome: Cell::default(),
+            script_closable: Cell::new(false),
+            window_closed: Cell::new(false),
             frame_resize_queued: Cell::new(false),
             frame_resize_next: Cell::new(None),
             frame_resize_wake: Cell::new(false),
@@ -1794,6 +1805,18 @@ impl PageDom {
     }
     pub fn set_window_chrome(&self, is_popup: bool, left: i32, top: i32) {
         self.window_chrome.set((is_popup, left, top));
+    }
+    pub fn set_script_closable(&self, closable: bool) {
+        self.script_closable.set(closable);
+    }
+    pub(crate) fn is_script_closable(&self) -> bool {
+        self.script_closable.get() && !self.nested_frame.get()
+    }
+    pub fn set_window_closed(&self, closed: bool) {
+        self.window_closed.set(closed);
+    }
+    pub(crate) fn is_window_closed(&self) -> bool {
+        self.window_closed.get()
     }
 
     pub fn screen_position(&self) -> (i32, i32) {
@@ -3981,6 +4004,13 @@ impl PageDom {
         iframe: NodeId,
     ) -> pyro_js::JsResult<Option<pyro_js::Value<'s>>> {
         Ok(self.hooks().and_then(|h| h.frame_window(s, iframe)))
+    }
+    pub(crate) fn named_child_window<'s>(
+        &self,
+        s: &pyro_js::Scope<'s>,
+        name: &str,
+    ) -> Option<Option<pyro_js::Value<'s>>> {
+        self.hooks().and_then(|h| h.named_child_window(s, name))
     }
 
     /// `document.readyState` maintained by the loader ("loading",

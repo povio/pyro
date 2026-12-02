@@ -2658,6 +2658,19 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     if !page.is_cross_origin_isolated() {
         s.global().delete("SharedArrayBuffer")?;
     }
+    // HTML agent formalism: ServiceWorkerGlobalScope's [[CanBlock]] is false, so Atomics.wait must throw TypeError.
+    if s.global_data::<ServiceWorkerGlobalScope>().is_some() {
+        let _ = s.eval(
+            "if (typeof Atomics === 'object' && Atomics !== null && typeof Atomics.wait === 'function') { \
+             const TE = TypeError; \
+             Object.defineProperty(Atomics, 'wait', { \
+               value: function wait() { throw new TE('Atomics.wait cannot be called in this context'); }, \
+               writable: true, enumerable: false, configurable: true \
+             }); }",
+            Some("pyro://internal/can_block.js"),
+            1,
+        );
+    }
     if secure_worker(s) != Some(true) {
         s.global().delete("StorageBucketManager")?;
         s.global().delete("StorageBucket")?;

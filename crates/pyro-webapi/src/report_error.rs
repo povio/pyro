@@ -32,10 +32,6 @@ pub fn report_error<'s>(
     Ok(s.undefined())
 }
 
-fn report<'s>(s: &Scope<'s>, value: Value<'s>, window: bool) {
-    if window {
-        crate::observable::report_exception(s, value);
-    } else {
-        s.report_exception(&JsError::thrown(Persistent::new(s, value)));
-    }
+fn report<'s>(s: &Scope<'s>, value: Value<'s>, _window: bool) {
+    crate::observable::report_exception(s, value);
 }

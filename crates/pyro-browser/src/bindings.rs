@@ -851,6 +851,25 @@ impl PageHooks for Hooks {
         }
     }
 
+    fn named_child_window<'s>(&self, scope: &pyro_js::Scope<'s>, name: &str) -> Option<Option<pyro_js::Value<'s>>> {
+        if name.is_empty() {
+            return None;
+        }
+        let host = self.frames.upgrade()?;
+        if !host.matches(self.page, &self.loader) {
+            return None;
+        }
+        let child = host
+            .document_tree_child_keys(self.page)
+            .into_iter()
+            .find(|&c| !host.container_removed(c) && host.with_frame(c, |f| f.name == name).unwrap_or(false))?;
+        if host.same_origin_domain(self.page, child) {
+            host.window_value(scope, self.page, child).ok().map(Some)
+        } else {
+            Some(None)
+        }
+    }
+
     fn remote_poster(&self) -> Option<RemotePoster> {
         let handle = self.handle.clone();
         let page = self.page;
