@@ -54,6 +54,10 @@ impl std::fmt::Debug for HistoryState {
 struct DocFacts {
     origin: Option<String>,
     no_referrer: bool,
+    /// Required CSP enforced by this entry when it was a local-scheme document (CSPEE: history
+    /// traversal back to a local-scheme document reloads its stored policies, not the iframe's
+    /// current `csp` attribute).
+    local_required_csp: Option<String>,
 }
 impl PartialEq for DocFacts {
     fn eq(&self, _: &Self) -> bool {
@@ -738,7 +742,8 @@ impl PageNav {
         if let Some((origin, no_referrer)) = leaving {
             let doc = st.doc_seq;
             for e in st.entries.iter_mut().filter(|e| e.doc == doc) {
-                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer };
+                let local_required_csp = e.facts.local_required_csp.take();
+                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp };
             }
         }
         // The entry this navigation leaves (HTML `navigation.activation.from`): a traversal's is
@@ -988,7 +993,8 @@ impl PageNav {
             if !entries.is_empty() {
                 let doc = old_st.doc_seq;
                 for e in entries.iter_mut().filter(|e| e.doc == doc) {
-                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer };
+                    let local_required_csp = e.facts.local_required_csp.take();
+                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp };
                 }
             }
             let left = entries.get(index).cloned().filter(|_| !initial);
@@ -1097,6 +1103,14 @@ impl PageNav {
 
     pub(crate) fn set_document(&self, document: Option<(DomRef, NodeId)>) {
         *self.document.borrow_mut() = document;
+    }
+
+    pub(crate) fn set_current_local_required_csp(&self, policy: Option<String>) {
+        let mut st = self.state.borrow_mut();
+        let idx = st.index;
+        if let Some(entry) = st.entries.get_mut(idx) {
+            entry.facts.local_required_csp = policy;
+        }
     }
 
     /// The bindings of the document [`PageNav::commit_document`] recorded.
@@ -2582,6 +2596,9 @@ fn apply_traversal(
             initiator_document: None,
             initiator_csp: None,
         };
+        if let Some(policy) = entry.facts.local_required_csp.clone() {
+            b.set_traverse_local_required_csp(page, policy);
+        }
         if let Err(e) = b.navigate_frame_with_handling(page, opts, HistoryHandling::Traverse) {
             nav.abandon_traversal();
             b.report_navigation_error(page, &e);

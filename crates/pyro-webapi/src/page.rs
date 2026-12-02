@@ -214,6 +214,9 @@ pub struct PageDom {
     /// the owner of the setting if the script is moved to another document meanwhile.
     current_script_document: Cell<Option<NodeId>>,
     pub(crate) realms: RefCell<FxHashMap<RealmId, WeakRealm>>,
+    /// Incumbent realm (HTML "callback context") captured at `addEventListener` time when it
+    /// differs from the target's realm, keyed by `(target, handle)`.
+    pub(crate) listener_incumbents: RefCell<FxHashMap<(pyro_dom::events::TargetKey, u64), WeakRealm>>,
     /// The main-world realm (`main_world_realm`): of `realms`, the earliest
     /// without a world name, kept as realms register (`register_realm`) and
     /// found again among them when it is gone.
@@ -1342,6 +1345,7 @@ impl PageDom {
             current_script: Cell::new(None),
             current_script_document: Cell::new(None),
             realms: RefCell::new(FxHashMap::default()),
+            listener_incumbents: RefCell::new(FxHashMap::default()),
             main_world: RefCell::new(None),
             encoding_helpers: RefCell::new(FxHashMap::default()),
             blob_parts: RefCell::new(FxHashMap::default()),

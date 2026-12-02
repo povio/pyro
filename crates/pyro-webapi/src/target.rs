@@ -430,6 +430,9 @@ fn add_listener<'s>(s: &Scope<'s>, t: &EventTargetData, obj: Object<'s>, a: Args
     t.page.register_realm(&realm);
     let added = t.page.dom.borrow_mut().add_listener(t.key, &ty, handle, opts);
     if added {
+        if let Some(inc) = pyro_js::entry_realm().filter(|r| r.id() != realm.id() && !r.is_disposed()) {
+            t.page.listener_incumbents.borrow_mut().insert((t.key, handle.0), inc.downgrade());
+        }
         crate::smil::listener_added(&t.page, &ty);
         crate::sensors::listener_added(s, &t.page, t.key, &ty);
         maybe_pin(s, &t.page, t.key, obj);
@@ -761,14 +764,26 @@ impl ListenerInvoker for Invoker<'_> {
                 fo.call(Some(this), &[ev.value()])?;
                 return Ok(());
             }
-            let (Some(fo), ev) = (cs.rehome(fo.value()).as_object(), cs.rehome(ev.value())) else { return Ok(()) };
-            let this = cs.rehome(this.value()).as_object();
+            // HTML "callback context": if `addEventListener` was called from a different incumbent
+            // realm (e.g. a parent frame registering a child's bound function or listener object),
+            // invoke the callback through that incumbent realm's scope so `entry_realm()` sees it.
+            let incumbent_realm = self
+                .page
+                .listener_incumbents
+                .borrow()
+                .get(&(current, callback.0))
+                .and_then(|w| w.upgrade())
+                .filter(|r| !r.is_disposed() && r.id() != cs.realm().id());
+            let incumbent_scope = incumbent_realm.as_ref().and_then(|r| r.scope().ok());
+            let call_s = incumbent_scope.as_ref().unwrap_or(cs);
+            let (Some(fo), ev) = (call_s.rehome(fo.value()).as_object(), call_s.rehome(ev.value())) else { return Ok(()) };
+            let this = call_s.rehome(this.value()).as_object();
             if fo.is_function() {
                 fo.call(this, &[ev])?;
             } else {
-                let handle = fo.get_atom("handleEvent")?;
-                match handle.as_object().filter(|h| h.is_function()) {
-                    Some(h) if is_revoked_proxy(cs, handle) => {
+                let handle_fn = fo.get_atom("handleEvent")?;
+                match handle_fn.as_object().filter(|h| h.is_function()) {
+                    Some(h) if is_revoked_proxy(call_s, handle_fn) => {
                         let _ = h;
                         return Err(JsError::Type("The 'handleEvent' callback is a revoked Proxy.".into()));
                     }
