@@ -384,7 +384,8 @@ fn an_external_sheets_requests_have_its_own_policy_or_the_default() {
             if url.ends_with("/imp.css") {
                 // (No `Referrer-Policy` of its own.)
                 done(Ok(Fetched {
-                    body: b"#m { width: 10px; height: 10px; background-image: url(http://test/m.png) }".to_vec().into(),
+                    body: b"#m { width: 10px; height: 10px; background-image: url(http://test/m.png)     content_dpr: None,
+}".to_vec().into(),
                     url,
                     opaque: false,
                     referrer_policy: None,
@@ -392,7 +393,8 @@ fn an_external_sheets_requests_have_its_own_policy_or_the_default() {
             } else if url.ends_with("/impc.css") {
                 // (Its own `Referrer-Policy`, which its `url()`s follow; its request followed its parent's.)
                 done(Ok(Fetched {
-                    body: b"#cc { width: 10px; height: 10px; background-image: url(http://test/cc.png) }".to_vec().into(),
+                    body: b"#cc { width: 10px; height: 10px; background-image: url(http://test/cc.png)     content_dpr: None,
+}".to_vec().into(),
                     url,
                     opaque: false,
                     referrer_policy: Some("no-referrer".into()),
@@ -527,9 +529,10 @@ impl Fetcher for RedirectingFetcher {
                 url: "http://elsewhere.test/dir/a.css".into(),
                 opaque: false,
                 referrer_policy: None,
-            }));
+                content_dpr: None,
+}));
         } else {
-            done(Ok(Fetched { body: Default::default(), url, opaque: false, referrer_policy: None }));
+            done(Ok(Fetched { body: Default::default(), url, opaque: false, referrer_policy: None , content_dpr: None }));
         }
     }
 }
@@ -632,7 +635,8 @@ fn a_urls_policy_is_its_sheet_objects() {
             self.0 .0.lock().unwrap().push((url.clone(), options.referrer_policy.clone()));
             if url.ends_with("/imp.css") {
                 done(Ok(Fetched {
-                    body: b"#i { width: 10px; height: 10px; background-image: url(http://test/i.png) }".to_vec().into(),
+                    body: b"#i { width: 10px; height: 10px; background-image: url(http://test/i.png)     content_dpr: None,
+}".to_vec().into(),
                     url,
                     opaque: false,
                     referrer_policy: Some("no-referrer".into()),
@@ -789,7 +793,8 @@ fn a_redirected_linked_sheet_resolves_against_its_final_url_on_the_network() {
             self.0 .0.lock().unwrap().push(url.clone());
             if url.ends_with("/old/a.css") {
                 done(Ok(Fetched {
-                    body: b"#x { width: 10px; height: 10px; background-image: url(img.png) }".to_vec().into(),
+                    body: b"#x { width: 10px; height: 10px; background-image: url(img.png)     content_dpr: None,
+}".to_vec().into(),
                     url: "http://test/new/a.css".into(),
                     opaque: false,
                     referrer_policy: None,
@@ -918,7 +923,8 @@ fn a_warm_render_keeps_the_cached_responses_metadata() {
             self.0 .0.lock().unwrap().push(url.clone());
             if url.ends_with("/old/a.css") {
                 done(Ok(Fetched {
-                    body: b"#x { width: 10px; height: 10px; background-image: url(img.png) }".to_vec().into(),
+                    body: b"#x { width: 10px; height: 10px; background-image: url(img.png)     content_dpr: None,
+}".to_vec().into(),
                     url: "http://test/new/a.css".into(),
                     opaque: false,
                     referrer_policy: None,

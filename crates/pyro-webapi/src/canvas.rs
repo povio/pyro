@@ -301,7 +301,8 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                 height: surface.height(),
                 clean: c.clean.get(),
                 space: c.space,
-            };
+                unoriented: None,
+};
             let (w, h) = (surface.width(), surface.height());
             surface.resize(w, h);
             handle
@@ -331,7 +332,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     // bitmaprenderer OffscreenCanvas without a bitmap gives transferToImageBitmap).
     let blank = s.function("blankBitmap", |s, _this, a| {
         let (w, h) = (size_u32(a.get(0).to_number()?), size_u32(a.get(1).to_number()?));
-        bitmap_triple(s, ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb })
+        bitmap_triple(s, ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb , unoriented: None })
     })?;
     natives.set_atom("blankBitmap", blank.value())?;
     // encodeImage(handle or null, width, height, type, quality): a bitmaprenderer OffscreenCanvas
@@ -1341,6 +1342,9 @@ struct ImageHandle {
     /// The color space of `pixmap`'s values (a canvas's, an ImageData's;
     /// decoded images are sRGB).
     space: Space,
+    /// Unoriented pixels when created from an EXIF-oriented `<img>` via `createImageBitmap`,
+    /// used when drawn onto a `<canvas style="image-orientation: none">`.
+    unoriented: Option<Bitmap>,
 }
 
 thread_local! {
@@ -1538,12 +1542,18 @@ fn image_source(
                         Some([12, 8, 0, 1]) => Space::DisplayP3Linear,
                         _ => Space::Srgb,
                     };
+                    let unoriented = if image_data && natural.is_none() {
+                        source_page.image_pixmap_with_cicp(n.id, false).map(|(p, _, _)| p)
+                    } else {
+                        None
+                    };
                     ImageHandle {
                         width: natural.map_or(u32::from(pixmap.width()), |(w, _)| w.round() as u32),
                         height: natural.map_or(u32::from(pixmap.height()), |(_, h)| h.round() as u32),
                         pixmap: Some(pixmap),
                         clean,
                         space,
+                        unoriented,
                     }
                 }))
             }
@@ -1566,7 +1576,7 @@ fn image_source(
                         c.no_open_layer("Using the canvas as an image")?;
                         c.sync_size();
                         let pixmap = c.surface.borrow_mut().snapshot();
-                        ImageHandle { pixmap, width: w, height: h, clean: c.clean.get(), space: c.space }
+                        ImageHandle { pixmap, width: w, height: h, clean: c.clean.get(), space: c.space , unoriented: None }
                     }
                     None => {
                         let renderer = match value.as_object() {
@@ -1577,7 +1587,7 @@ fn image_source(
                             // A bitmaprenderer canvas is its bitmap, at the bitmap's size.
                             Some(Some(bitmap)) => bitmap,
                             Some(None) => {
-                                ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb }
+                                ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb , unoriented: None }
                             }
                             // A placeholder shows its OffscreenCanvas's last frame.
                             None => match placeholder_frame(&source_page, n.id) {
@@ -1587,9 +1597,10 @@ fn image_source(
                                     height: frame.height,
                                     clean: frame.clean,
                                     space: Space::Srgb,
-                                },
+                                    unoriented: None,
+},
                                 None => {
-                                    ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb }
+                                    ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb , unoriented: None }
                                 }
                             },
                         }
@@ -1607,7 +1618,8 @@ fn image_source(
                     height: frame.height,
                     clean,
                     space: Space::Srgb,
-                })
+                    unoriented: None,
+})
             })),
             // pyro: an SVG `<image>`: the image of its `href` from the list of available images
             // (nothing while it is not loaded), shown as the element's `image-orientation` says
@@ -1649,7 +1661,7 @@ fn image_source(
                     return Ok(None);
                 };
                 let (w, h) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
-                Ok(Some(ImageHandle { pixmap: Some(pixmap), width: w, height: h, clean, space: Space::Srgb }))
+                Ok(Some(ImageHandle { pixmap: Some(pixmap), width: w, height: h, clean, space: Space::Srgb , unoriented: None }))
             }
             _ => Err(not_source()),
         };
@@ -1674,7 +1686,21 @@ fn image_source(
     let Some(desc) = source.as_object().filter(|_| source.is_array()) else { return Err(not_source()) };
     let kind = desc.get_index(0)?.to_number()? as u32;
     match kind {
-        0 => handle_of(desc.get_index(1)?),
+        0 => {
+            let mut handle = handle_of(desc.get_index(1)?)?;
+            if !image_data {
+                if let (Some(h), Some(Target::Element(canvas))) = (handle.as_mut(), draw_target) {
+                    if page.layout().computed_style_value(&page.dom.borrow(), canvas, "image-orientation") == "none" {
+                        if let Some(unoriented) = h.unoriented.clone() {
+                            h.width = u32::from(unoriented.width());
+                            h.height = u32::from(unoriented.height());
+                            h.pixmap = Some(unoriented);
+                        }
+                    }
+                }
+            }
+            Ok(handle)
+        }
         1 => {
             let (w, h) = (size_u32(desc.get_index(2)?.to_number()?), size_u32(desc.get_index(3)?.to_number()?));
             if w == 0 || h == 0 {
@@ -1687,9 +1713,9 @@ fn image_source(
                 Some(c) => {
                     c.no_open_layer("Using the OffscreenCanvas as an image")?;
                     let pixmap = c.surface.borrow_mut().snapshot();
-                    ImageHandle { pixmap, width: w, height: h, clean: c.clean.get(), space: c.space }
+                    ImageHandle { pixmap, width: w, height: h, clean: c.clean.get(), space: c.space , unoriented: None }
                 }
-                None => ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb },
+                None => ImageHandle { pixmap: None, width: w, height: h, clean: true, space: Space::Srgb , unoriented: None },
             }))
         }
         // An ImageData or a buffer-backed VideoFrame, both with straight RGBA
@@ -1706,7 +1732,7 @@ fn image_source(
                 let space = if space.is_string() { Space::parse(&space.to_string()?) } else { None };
                 (w, h, space.unwrap_or_default())
             };
-            Ok(Some(ImageHandle { pixmap, width, height, clean: true, space }))
+            Ok(Some(ImageHandle { pixmap, width, height, clean: true, space , unoriented: None }))
         }
         3 => {
             let blob = s.unwrap::<crate::file::Blob>(desc.get_index(1)?).ok_or_else(not_source)?;
@@ -1736,7 +1762,7 @@ fn image_source(
                 ),
             };
             let (w, h) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
-            Ok(Some(ImageHandle { pixmap: Some(pixmap), width: w, height: h, clean: true, space }))
+            Ok(Some(ImageHandle { pixmap: Some(pixmap), width: w, height: h, clean: true, space , unoriented: None }))
         }
         // pyro: a CSSImageValue: the image of its `url()` from the list of available images
         // (nothing while it is not loaded), shown as its EXIF orientation says.
@@ -1750,7 +1776,7 @@ fn image_source(
                 return Ok(None);
             };
             let (w, h) = (u32::from(pixmap.width()), u32::from(pixmap.height()));
-            Ok(Some(ImageHandle { pixmap: Some(pixmap), width: w, height: h, clean, space: Space::Srgb }))
+            Ok(Some(ImageHandle { pixmap: Some(pixmap), width: w, height: h, clean, space: Space::Srgb , unoriented: None }))
         }
         _ => Err(not_source()),
     }
@@ -1805,7 +1831,8 @@ fn make_bitmap<'s>(s: &Scope<'s>, a: Args<'s>) -> JsResult<Value<'s>> {
         return Err(JsError::dom("InvalidStateError", "The ImageBitmap could not be allocated."));
     }
     let whole = crop == Rect::new(0.0, 0.0, f64::from(source.width), f64::from(source.height));
-    let pixmap = if whole && (w, h) == (source.width, source.height) && !flip {
+    let passthrough = whole && (w, h) == (source.width, source.height) && !flip;
+    let pixmap = if passthrough {
         source.pixmap
     } else if let Some(image) = source.pixmap {
         let mut surface = Surface::new(w, h);
@@ -1819,7 +1846,8 @@ fn make_bitmap<'s>(s: &Scope<'s>, a: Args<'s>) -> JsResult<Value<'s>> {
     } else {
         None
     };
-    bitmap_triple(s, ImageHandle { pixmap, width: w, height: h, clean: source.clean, space: source.space })
+    let unoriented = if passthrough { source.unoriented } else { None };
+    bitmap_triple(s, ImageHandle { pixmap, width: w, height: h, clean: source.clean, space: source.space, unoriented })
 }
 
 /// A copy of the bytes of a typed array (an `ImageData`'s data).
@@ -3856,7 +3884,7 @@ pub(crate) fn make_canvas_object<'s>(s: &Scope<'s>, object: &CanvasObject) -> Js
     match object {
         CanvasObject::Bitmap { pixmap, width, height } => {
             let handle =
-                ImageHandle { pixmap: pixmap.clone(), width: *width, height: *height, clean: true, space: Space::Srgb };
+                ImageHandle { pixmap: pixmap.clone(), width: *width, height: *height, clean: true, space: Space::Srgb , unoriented: None };
             let made = bitmap_triple(s, handle)?;
             MODULE.helper(s, &page, "bitmapOf", &[made])
         }

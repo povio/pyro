@@ -2752,6 +2752,17 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// pyro: paints the content of the positioned inline box `span_id` that its inline root left for
     /// its entry in the paint tree (`inline_pass_entries`): its fragments and text, as the root paints
     /// them. Nothing when the root painted it itself (or was not painted).
+    pub(crate) fn render_inline_drawable(&self, scene: &mut impl PaintScene, root_id: NodeId, transform: Affine) {
+        let Some(root) = self.dom.get_node(root_id) else { return };
+        let layout = root.final_layout().clone();
+        let cx = self.element_cx(root, layout.clone(), transform, None);
+        let pos = Point::new(
+            (layout.border.left + layout.padding.left) as f64,
+            (layout.border.top + layout.padding.top) as f64,
+        );
+        cx.draw_inline_layout(scene, pos);
+    }
+
     fn draw_inline_pass_entry(&self, scene: &mut impl PaintScene, span_id: NodeId) {
         let Some(entries) = self.inline_pass_entries.borrow_mut().remove(&span_id) else { return };
         for (root_id, transform, pos, column) in entries {
@@ -4745,6 +4756,13 @@ impl ElementCx<'_, '_> {
         if self.context.is_inline_transition_excluded(fragment.node, self.node.id) {
             return;
         }
+        if crate::text::is_drawable_filtered(
+            self.context.dom,
+            fragment.node,
+            self.context.draw_text_context.borrow().drawable_filter,
+        ) {
+            return;
+        }
         let Some(node) = self.context.dom.get_node(fragment.node) else {
             return;
         };
@@ -6185,7 +6203,7 @@ impl ElementCx<'_, '_> {
                     f64::from(height) * self.scale / f64::from(shown_height),
                 );
                 let unturn = if unoriented { Affine::new(raster.unturn()) } else { Affine::IDENTITY };
-                scene.draw_image(to_peniko_image(raster, quality, self.context.dom.image_time_ms()).as_ref(), self.transform * origin * size * unturn);
+                scene.draw_image(to_peniko_image(raster, quality, self.image_time_ms()).as_ref(), self.transform * origin * size * unturn);
             }
             #[cfg(feature = "svg")]
             blitz_dom::node::ImageData::Svg(svg) => {
@@ -6630,7 +6648,7 @@ impl ElementCx<'_, '_> {
                     f64::from(height) * self.scale / f64::from(shown_height),
                 );
                 let unturn = if unoriented { Affine::new(raster.unturn()) } else { Affine::IDENTITY };
-                scene.draw_image(to_peniko_image(raster, quality, self.context.dom.image_time_ms()).as_ref(), self.transform * origin * size * unturn);
+                scene.draw_image(to_peniko_image(raster, quality, self.image_time_ms()).as_ref(), self.transform * origin * size * unturn);
             }
             #[cfg(feature = "svg")]
             blitz_dom::node::ImageData::Svg(svg) => {
@@ -8903,6 +8921,21 @@ impl ElementCx<'_, '_> {
         crate::filters::image_filter(image, self.scale, &self.style.clone_color(), self.context.dom).1
     }
 
+    /// pyro: animated raster image sample time in milliseconds for this element, honoring CSS
+    /// `image-animation: normal | running | paused | stopped`.
+    pub(super) fn image_time_ms(&self) -> f64 {
+        use style::values::computed::ImageAnimation;
+        match self.style.get_inherited_box().image_animation {
+            ImageAnimation::Stopped => 0.0,
+            ImageAnimation::Paused => self.context.dom.node_image_time_ms(self.node.id).unwrap_or(0.0),
+            ImageAnimation::Normal | ImageAnimation::Running => self
+                .context
+                .dom
+                .node_image_time_ms(self.node.id)
+                .unwrap_or_else(|| self.context.dom.image_time_ms()),
+        }
+    }
+
     fn draw_image(&self, scene: &mut impl PaintScene) {
         // pyro: the icon box before a broken image's alt text (`BaseDocument::show_image_alt_text`).
         if self.element.attrs().iter().any(|a| &*a.name.local == "pyro-broken-image-icon") {
@@ -8970,14 +9003,16 @@ impl ElementCx<'_, '_> {
             // decoded pixels' space).
             let unoriented = blitz_dom::util::image_unoriented(&self.style) && image.orientation != 1;
             let (shown_width, shown_height) = image.shown_size(unoriented);
+            let (dx, dy) = image.shown_density(unoriented);
             let (shown_width, shown_height) = (shown_width as f32, shown_height as f32);
+            let (natural_width, natural_height) = (shown_width / dx, shown_height / dy);
             let unturn = unoriented.then(|| Affine::new(image.unturn()));
-            let view = blitz_dom::util::object_view_box(&self.style, shown_width, shown_height);
+            let view = blitz_dom::util::object_view_box(&self.style, natural_width, natural_height);
             let object_size = match view {
                 Some((_, _, width, height)) => taffy::Size { width, height },
                 None => taffy::Size {
-                    width: shown_width,
-                    height: shown_height,
+                    width: natural_width,
+                    height: natural_height,
                 },
             };
             let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
@@ -8992,15 +9027,17 @@ impl ElementCx<'_, '_> {
             let x = x + x_offset.px() as f64;
             let y = y + y_offset.px() as f64;
 
-            let x_scale = paint_size.width as f64 / object_size.width as f64;
-            let y_scale = paint_size.height as f64 / object_size.height as f64;
+            let css_x_scale = paint_size.width as f64 / object_size.width as f64;
+            let css_y_scale = paint_size.height as f64 / object_size.height as f64;
+            let x_scale = css_x_scale / dx as f64;
+            let y_scale = css_y_scale / dy as f64;
             // The whole image's place (its part outside the view box too).
             let (view_x, view_y) = view.map_or((0.0, 0.0), |(left, top, _, _)| (left as f64, top as f64));
-            let (x, y) = (x - view_x * x_scale, y - view_y * y_scale);
+            let (x, y) = (x - view_x * css_x_scale, y - view_y * css_y_scale);
             let (x_offset, y_offset, paint_size) = match view {
                 Some(_) => (
-                    CSSPixelLength::new(x_offset.px() - (view_x * x_scale) as f32),
-                    CSSPixelLength::new(y_offset.px() - (view_y * y_scale) as f32),
+                    CSSPixelLength::new(x_offset.px() - (view_x * css_x_scale) as f32),
+                    CSSPixelLength::new(y_offset.px() - (view_y * css_y_scale) as f32),
                     taffy::Size {
                         width: (shown_width as f64 * x_scale) as f32,
                         height: (shown_height as f64 * y_scale) as f32,
@@ -9034,7 +9071,7 @@ impl ElementCx<'_, '_> {
                     // blending its edge with the opposite one, as a repeating background's
                     // tiles do across their seams (WPT `background-repeat-round`,
                     // `background-size-cover`, whose references are scaled `<img>`s).
-                    let mut brush = to_peniko_image(image, quality, self.context.dom.image_time_ms());
+                    let mut brush = to_peniko_image(image, quality, self.image_time_ms());
                     if quality == peniko::ImageQuality::Low {
                         brush.sampler.x_extend = peniko::Extend::Pad;
                         brush.sampler.y_extend = peniko::Extend::Pad;

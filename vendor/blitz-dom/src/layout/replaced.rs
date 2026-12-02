@@ -168,7 +168,10 @@ pub(crate) fn natural_ratio(element: &ElementData) -> Option<f32> {
     }
     match &element.special_data {
         SpecialElementData::Image(image) => match &**image {
-            ImageData::Raster(image) => usable(image.width as f32 / image.height as f32),
+            ImageData::Raster(image) => {
+                let (dx, dy) = image.shown_density(false);
+                usable((image.width as f32 / dx) / (image.height as f32 / dy))
+            }
             #[cfg(feature = "svg")]
             ImageData::Svg(svg) => match (svg.intrinsic_width(), svg.intrinsic_height()) {
                 (Some(width), Some(height)) if width > 0.0 && height > 0.0 => usable(width / height),

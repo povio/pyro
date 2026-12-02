@@ -2016,8 +2016,9 @@ impl Browser {
                                     bindings.note_web_font_loaded();
                                 }
                             }
+                            let content_dpr_bits = r.content_dpr.map(|d| (d as f32).to_bits());
                             let bytes = if kind == ResourceKind::Image { r.body } else { std::sync::Arc::new(r.render_body(environment.as_slice())) };
-                            Ok(pyro_dom::layout::LayoutBody { image_lease: None, bytes, final_url, opaque, status, referrer_policy })
+                            Ok(pyro_dom::layout::LayoutBody { image_lease: None, bytes, final_url, opaque, status, referrer_policy, content_dpr_bits })
                         }
                         status => Err(format!("HTTP {status}")),
                     }

@@ -428,6 +428,7 @@ fn serve_capture(b: &mut Browser, request: CaptureRequest, done: Box<dyn FnOnce(
             url: body.final_url.clone(),
             opaque,
             referrer_policy: body.referrer_policy.clone(),
+            content_dpr: body.content_dpr(),
         }));
         return;
     }
@@ -450,8 +451,9 @@ fn serve_capture(b: &mut Browser, request: CaptureRequest, done: Box<dyn FnOnce(
                     // (`r.opaque` is the final origin's tainting: `fetch_subresource_options`, `loader::is_opaque`.)
                     let (url, opaque) = (r.url.clone(), r.opaque);
                     let referrer_policy = r.referrer_policy.map(|p| p.as_str().to_owned());
+                    let content_dpr = r.content_dpr.map(|d| d as f32);
                     let body = if kind == ResourceKind::Image { r.body } else { r.render_body(environment.as_slice()).into() };
-                    Ok(pyro_render::Fetched { body, url, opaque, referrer_policy })
+                    Ok(pyro_render::Fetched { body, url, opaque, referrer_policy, content_dpr })
                 } else {
                     Err(format!("HTTP {}", r.status))
                 }
@@ -863,6 +865,11 @@ impl EngineHost {
             caret: s.caret,
             url_target: s.url_target,
             image_time_ms: dom.document_now_ms(),
+            image_anim_times: dom
+                .image_anim_times()
+                .into_iter()
+                .map(|(node, ms)| (pyro_dom::snapshot::render_key(node), ms))
+                .collect(),
             video_cues: dom
                 .video_cues()
                 .into_iter()

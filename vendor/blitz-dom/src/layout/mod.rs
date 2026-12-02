@@ -2134,7 +2134,8 @@ impl LayoutPassState<'_> {
                     let (intrinsic_sizes, default_object_size) = match &element_data.special_data {
                         SpecialElementData::Image(image_data) => match &**image_data {
                             ImageData::Raster(image) => {
-                                let (width, height) = (image.width as f32, image.height as f32);
+                                let (dx, dy) = image.shown_density(false);
+                                let (width, height) = (image.width as f32 / dx, image.height as f32 / dy);
                                 (
                                     IntrinsicSizes {
                                         width: Some(width),
@@ -2153,8 +2154,9 @@ impl LayoutPassState<'_> {
                                 // resolved size of an SVG without them stood in before). Not for
                                 // the root `<svg>` of an SVG document, which fills the viewport in
                                 // browsers: it keeps usvg's size until that is done.
-                                let mut width = svg.intrinsic_width();
-                                let mut height = svg.intrinsic_height();
+                                let dpr = if svg.density > 0.0 { svg.density } else { 1.0 };
+                                let mut width = svg.intrinsic_width().map(|w| w / dpr);
+                                let mut height = svg.intrinsic_height().map(|h| h / dpr);
                                 let ratio = if is_root_element {
                                     // pyro: a root `<svg>` with neither an absolute `width` nor an
                                     // absolute `height` (100% by default) fills the viewport, the

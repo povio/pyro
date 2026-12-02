@@ -77,7 +77,7 @@ pub use self::font::{FontVariantAlternates, FontWeight};
 pub use self::font::{FontVariantEastAsian, FontVariationSettings, LineHeight};
 pub use self::font::{MathDepth, MozScriptMinSize, MozScriptSizeMultiplier, XLang, XTextScale};
 pub use self::image::{
-    EndingShape as GradientEndingShape, Gradient, Image, ImageDecoding, ImageRendering,
+    EndingShape as GradientEndingShape, Gradient, Image, ImageAnimation, ImageDecoding, ImageRendering,
 };
 pub use self::length::{Length, LengthOrNumber, LengthUnit, NonNegativeLengthOrNumber};
 pub use self::length::{LengthOrAuto, LengthPercentage, LengthPercentageOrAuto};

@@ -951,7 +951,7 @@ pub fn parse_svg_resources(source: &[u8], resources: Option<&SvgResources>, page
         let tree = tree.upgrade()?;
         (*at == generation && tree.page.same_page(page)).then_some((tree, *dimensions))
     }) {
-        return Ok(crate::node::SvgImageData { tree, intrinsic_dimensions, resources: None, inline_source: None, source: None, foreign_source: None, viewport_dependent: false });
+        return Ok(crate::node::SvgImageData { tree, intrinsic_dimensions, resources: None, inline_source: None, source: None, foreign_source: None, viewport_dependent: false, density: 1.0 });
     }
     let external_images = std::sync::Mutex::new(Vec::new());
     let embedded = std::sync::Mutex::new(Vec::new());

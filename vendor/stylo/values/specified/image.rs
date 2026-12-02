@@ -1430,6 +1430,35 @@ pub enum ImageRendering {
     Optimizequality,
 }
 
+/// Specified/computed value for `image-animation` (CSS Image Animation 1).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    FromPrimitive,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum ImageAnimation {
+    /// Default UA animation behavior (animates normally).
+    Normal,
+    /// Animated images run.
+    Running,
+    /// Animated images are paused at their current frame.
+    Paused,
+    /// Animated images are stopped and reset to their first frame.
+    Stopped,
+}
+
 /// Internal -moz-image-decoding property. This allows images to be forcefully sync-decoded.
 ///
 /// We use different defaults for sync vs. async decoding, which sometimes cause site issues.

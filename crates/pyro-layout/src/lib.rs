@@ -545,6 +545,7 @@ impl BlitzGeometry {
             // `:target` for computed styles too.
             url_target: dom.url_target_element(style.document()).map(pyro_dom::snapshot::render_key),
             image_time_ms: 0.0,
+            image_anim_times: Vec::new(),
             video_cues: Vec::new(),
             delta: None,
         };

@@ -120,6 +120,8 @@ pub struct SvgImageData {
     /// sized in percentages or not at all): painted from a source serialized again at that size
     /// (`BaseDocument::inline_svg_at_viewport`).
     pub viewport_dependent: bool,
+    /// pyro: `Content-DPR` density for an SVG image response (default `1.0`).
+    pub density: f32,
 }
 
 /// pyro: an SVG image's source with its root `<svg>`'s CSS background colour (the last `background`
@@ -271,6 +273,7 @@ impl SvgImageData {
             source: None,
             foreign_source: None,
             viewport_dependent: false,
+            density: 1.0,
         })
     }
 

@@ -254,6 +254,7 @@ pub(crate) fn decode_apng(
         blob: first_blob,
         orientation: 1,
         animation,
+        density: (1.0, 1.0),
     }))
 }
 

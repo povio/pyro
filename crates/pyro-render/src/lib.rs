@@ -307,6 +307,8 @@ pub struct Snapshot {
     pub url_target: Option<u64>,
     /// Document timeline time in milliseconds for sampling animated raster images (e.g. APNG).
     pub image_time_ms: f64,
+    /// Per-element animated image elapsed times (by render key) for `image-animation` transitions.
+    pub image_anim_times: Vec<(u64, f64)>,
     /// Active WebVTT cues JSON per `<video>` element (by render key).
     pub video_cues: Vec<(u64, String)>,
     /// Optional incremental delta against the page's existing [`Live`] mirror.
@@ -1993,6 +1995,12 @@ impl Renderer {
                         let target = snap.url_target.and_then(|key| m.node(key));
                         m.doc.set_url_target(target);
                         m.doc.set_image_time_ms(snap.image_time_ms);
+                        let anim_times = snap
+                            .image_anim_times
+                            .iter()
+                            .filter_map(|&(key, ms)| Some((m.node(key)?, ms)))
+                            .collect();
+                        m.doc.set_image_anim_times(anim_times);
                         {
                             let mut stack = vec![m.doc.root_node().id];
                             while let Some(id) = stack.pop() {

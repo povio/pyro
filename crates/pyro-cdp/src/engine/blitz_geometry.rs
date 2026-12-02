@@ -220,6 +220,7 @@ impl LocalFiles {
                 // pyro: the stored tainting, as it is (a CORS response's is not opaque anyway).
                 opaque: body.opaque,
                 referrer_policy: body.referrer_policy.clone(),
+                content_dpr: body.content_dpr(),
             })
             .ok_or_else(|| format!("{url}: not a local resource")),
         );
@@ -364,7 +365,7 @@ mod document_bodies_tests {
             self.kinds.lock().unwrap().push(kind);
             self.log.lock().unwrap().push((document.to_owned(), url.clone()));
             let final_url = self.final_url.map_or(url, str::to_owned);
-            done(Ok(LayoutBody { image_lease: None, bytes: Arc::new(b"ok".to_vec()), final_url, opaque: self.opaque, status: 200, referrer_policy: None }));
+            done(Ok(LayoutBody { image_lease: None, bytes: Arc::new(b"ok".to_vec()), final_url, opaque: self.opaque, status: 200, referrer_policy: None, content_dpr_bits: None }));
         }
         fn bodies(&self) -> &Arc<SubresourceBodies> {
             &self.bodies

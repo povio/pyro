@@ -235,7 +235,7 @@ pub struct FontFaceOverrides {
 
 #[derive(Clone, Debug)]
 pub enum Resource {
-    /// pyro: the last fields are the EXIF orientation (1 to 8) and optional animation frames.
+    /// pyro: the last fields are the EXIF orientation (1 to 8), optional animation frames, and pixel density `(dx, dy)`.
     Image(
         ImageType,
         u32,
@@ -243,6 +243,7 @@ pub enum Resource {
         linebender_resource_handle::Blob<u8>,
         u8,
         Option<Arc<pyro_raster::AnimatedRaster>>,
+        (f32, f32),
     ),
     #[cfg(feature = "svg")]
     Svg(ImageType, crate::node::SvgImageData),
@@ -1139,14 +1140,38 @@ impl NetHandler for ResourceHandler<ImageHandler> {
     /// redirect chain through another origin is opaque though it ends at the document's); the
     /// final URL's origin decides for a provider that does not report it.
     fn bytes_from(self: Box<Self>, resolved_url: String, final_url: String, tainted: bool, bytes: Bytes) {
+        self.bytes_meta_dpr(resolved_url, final_url, tainted, None, None, bytes)
+    }
+
+    fn bytes_meta_dpr(
+        self: Box<Self>,
+        resolved_url: String,
+        final_url: String,
+        tainted: bool,
+        _referrer_policy: Option<String>,
+        content_dpr: Option<f32>,
+        bytes: Bytes,
+    ) {
         let mut result = self.data.parse(&resolved_url, bytes);
+        if let Some(dpr) = content_dpr.filter(|d| d.is_finite() && *d > 0.0) {
+            match &mut result {
+                Ok(Resource::Image(_, _, _, _, _, _, density)) => {
+                    *density = (density.0 * dpr, density.1 * dpr);
+                }
+                #[cfg(feature = "svg")]
+                Ok(Resource::Svg(_, svg)) => {
+                    svg.density = dpr;
+                }
+                _ => {}
+            }
+        }
         // pyro: an opaque response's pixels stay as its EXIF orientation turned them: as
         // orientation 1, which `image-orientation: none` has nothing to undo of.
         // pyro: the tainting the provider reports with the response (the stored value's) decides
         // the orientation, never inferred from the final URL.
         let opaque = self.data.options.cors.is_none() && tainted;
         if opaque {
-            if let Ok(Resource::Image(_, _, _, _, orientation, _)) = &mut result {
+            if let Ok(Resource::Image(_, _, _, _, orientation, _, _)) = &mut result {
                 *orientation = 1;
             }
         }
@@ -1160,7 +1185,7 @@ impl NetHandler for ResourceHandler<ImageHandler> {
             };
         if opaque || redirected {
             match &result {
-                Ok(Resource::Image(_, _, _, pixels, _, _)) => {
+                Ok(Resource::Image(_, _, _, pixels, _, _, _)) => {
                     let weak = pixels.downgrade();
                     note_opaque_image(image_key(pixels), Box::new(move || weak.upgrade().is_some()));
                 }
@@ -1238,7 +1263,7 @@ impl ImageHandler {
     fn parse(&self, url: &str, bytes: Bytes) -> Result<Resource, String> {
         let prepared = self.prepared.as_ref().and_then(|slot| slot.lock().unwrap_or_else(|err| err.into_inner()).take());
         let image_err = match self.budget.decode_prepared(&bytes, prepared) {
-            Ok(image) => return Ok(Resource::Image(self.kind, image.width, image.height, image.blob, image.orientation, image.animation)),
+            Ok(image) => return Ok(Resource::Image(self.kind, image.width, image.height, image.blob, image.orientation, image.animation, image.density)),
             Err(error) => error.to_string(),
         };
 

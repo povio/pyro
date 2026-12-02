@@ -785,6 +785,7 @@ impl Browser {
                     opaque: r.opaque,
                     status: r.status,
                     referrer_policy: r.referrer_policy.map(|p| p.as_str().to_owned()),
+                    content_dpr_bits: None,
                 });
             }
             if depth < MAX_IMPORT_DEPTH {

@@ -718,6 +718,7 @@ class Longhand(Property):
                 "FontVariantNumeric",
                 "GridAutoFlow",
                 "ImageDecoding",
+                "ImageAnimation",
                 "ImageRendering",
                 "Inert",
                 "Interactivity",
