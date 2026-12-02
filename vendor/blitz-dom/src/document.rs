@@ -4535,26 +4535,37 @@ impl BaseDocument {
         }
         let mut defs = String::new();
         const MAX_EXPANDED: usize = 8 << 20;
-        for (href, sprite) in &self.svg_sprites {
-            let attr = format!("href=\"{}\"", href.replace('&', "&amp;").replace('"', "&quot;"));
-            let count = svg.matches(&attr).count();
-            if count == 0 { continue; }
-            let replacement = format!("href=\"#{}\"", sprite.local);
-            let needed = svg.len().saturating_add(replacement.len().saturating_sub(attr.len()).saturating_mul(count))
-                .saturating_add(defs.len()).saturating_add(sprite.prefix.len()).saturating_add(sprite.suffix.len())
-                .saturating_add(sprite.local.len()).saturating_add(13);
-            if needed > MAX_EXPANDED { continue; }
-            let Ok(text) = std::str::from_utf8(&sprite.source.bytes) else { continue };
-            svg = svg.replace(&attr, &replacement);
-            defs.push_str(&text[sprite.prefix.clone()]);
-            if text[sprite.prefix.clone()].ends_with(['"', '\'']) {
-                defs.push_str(&sprite.local);
-            } else {
-                defs.push_str(" id=\"");
-                defs.push_str(&sprite.local);
-                defs.push('"');
+        let mut emitted: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let mut added = false;
+            for (href, sprite) in &self.svg_sprites {
+                if emitted.contains(sprite.local.as_str()) { continue; }
+                let attr = format!("href=\"{}\"", href.replace('&', "&amp;").replace('"', "&quot;"));
+                let local_ref = format!("href=\"#{}\"", sprite.local);
+                let in_svg = svg.matches(&attr).count();
+                let in_defs = defs.contains(&local_ref);
+                if in_svg == 0 && !in_defs { continue; }
+                let needed = svg.len().saturating_add(local_ref.len().saturating_sub(attr.len()).saturating_mul(in_svg))
+                    .saturating_add(defs.len()).saturating_add(sprite.prefix.len()).saturating_add(sprite.suffix.len())
+                    .saturating_add(sprite.local.len()).saturating_add(13);
+                if needed > MAX_EXPANDED { continue; }
+                let Ok(text) = std::str::from_utf8(&sprite.source.bytes) else { continue };
+                if in_svg > 0 {
+                    svg = svg.replace(&attr, &local_ref);
+                }
+                defs.push_str(&text[sprite.prefix.clone()]);
+                if text[sprite.prefix.clone()].ends_with(['"', '\'']) {
+                    defs.push_str(&sprite.local);
+                } else {
+                    defs.push_str(" id=\"");
+                    defs.push_str(&sprite.local);
+                    defs.push('"');
+                }
+                defs.push_str(&text[sprite.suffix.clone()]);
+                emitted.insert(sprite.local.as_str());
+                added = true;
             }
-            defs.push_str(&text[sprite.suffix.clone()]);
+            if !added { break; }
         }
         if let (false, Some(end)) = (defs.is_empty(), svg.find('>')) {
             svg.insert_str(end + 1, &format!("<defs>{defs}</defs>"));
