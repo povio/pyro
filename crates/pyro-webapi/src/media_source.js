@@ -135,6 +135,7 @@
       if (mode !== 'segments' && mode !== 'sequence') return;
       idle(b); reopen(b.source);
       if (b.model('partial')) invalid();
+      if (b.genTs && mode === 'segments') throw new TypeError("Cannot set mode to 'segments' when generate timestamps flag is true.");
       b.model('mode',mode);
       b.mode = mode;
     }
@@ -198,6 +199,8 @@
       reopen(b.source);
       b.model('change',type);
       b.kinds = tracks || kinds;
+      b.genTs = native.generatesTimestamps(type);
+      if (b.genTs) b.mode = 'sequence';
     }
     remove(start,end) {
       const b = slot(buffers,this), a = finite(start), z = +end;
@@ -284,7 +287,8 @@
           if (overlaps(s,kinds))
             throw quotaExceeded('A SourceBuffer already uses this decoder kind.');
           if (s.readyState !== 'open') invalid();
-          const b = {model:native.makeBuffer(target,type),source:s,kinds,mode:'segments',
+          const genTs = native.generatesTimestamps(type);
+          const b = {model:native.makeBuffer(target,type),source:s,kinds,mode:genTs ? 'sequence' : 'segments',genTs,
             start:0,end:Infinity,updating:false,removing:false,generation:0};
           const buffer = new SourceBuffer(secret,b);
           listAdd(s.sourceBuffers,buffer);
