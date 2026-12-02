@@ -377,6 +377,34 @@ impl DocumentMutator<'_> {
     /// drop-down (no boxes for its options) and a list box (options laid
     /// out): its boxes are built again.
     fn rebuild_select_for_attribute(&mut self, node_id: NodeId, name: &QualName) {
+        if name.local == local_name!("selected") {
+            let select_to_damage = {
+                let node = &self.doc.nodes[node_id];
+                if node.data.downcast_element().is_some_and(|el| el.name.local == local_name!("option")) {
+                    let mut cur = node.parent;
+                    let mut found = None;
+                    while let Some(pid) = cur {
+                        let p = &self.doc.nodes[pid];
+                        if p.data.downcast_element().is_some_and(|el| el.name.local == local_name!("select")) {
+                            found = Some(pid);
+                            break;
+                        }
+                        cur = p.parent;
+                    }
+                    found
+                } else {
+                    None
+                }
+            };
+            if let Some(target) = select_to_damage {
+                let node = &mut self.doc.nodes[target];
+                node.clear_layout_cache();
+                node.insert_damage(ALL_DAMAGE);
+                node.mark_damaged();
+                node.mark_ancestors_dirty();
+            }
+            return;
+        }
         if !matches!(name.local.as_ref() as &str, "multiple" | "size") {
             return;
         }

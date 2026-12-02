@@ -607,8 +607,16 @@ pub(crate) fn show_popover(page: &Rc<PageDom>, el: NodeId, throw: bool, invoker:
     if !nested {
         page.popover.busy.borrow_mut().remove(&el);
     }
-    // Popover focusing steps.
-    if let Some(control) = autofocus_delegate(page, el) {
+    // Popover focusing steps (HTML § 6.12.2): a `<dialog>` shown as a popover uses the dialog
+    // focusing steps (focusing the dialog itself if it has `autofocus`).
+    let is_dialog_el = page.dom.borrow().element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "dialog");
+    if is_dialog_el {
+        if page.dom.borrow().get_attribute(el, "autofocus").ok().flatten().is_some() {
+            focus_forced(page, el);
+        } else {
+            dialog_focusing_steps(page, el);
+        }
+    } else if let Some(control) = autofocus_delegate(page, el) {
         crate::input::focus_element(page, control);
     }
     if let Some(prev) = previous.filter(|_| stack.is_some() && page.dom.borrow().is_popover_showing(el)) {

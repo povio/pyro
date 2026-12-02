@@ -156,11 +156,23 @@ fn request_focus(page: &Rc<PageDom>, target: FocusTarget, prevent_scroll: bool) 
     (apply && live_document(page, doc, &token)).then_some(token)
 }
 
+/// An open `<dialog>` (via `[open]` or `:popover-open`) is programmatically focusable
+/// via `.focus()`, without being a sequential (Tab) focus stop unless it has `tabindex`.
+fn is_focusable_dialog(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> bool {
+    dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "dialog")
+        && dom.is_connected(el).unwrap_or(false)
+        && (dom.has_attribute(el, "open").unwrap_or(false) || dom.is_popover_showing(el))
+        && layout.is_visible(dom, el)
+}
+
 /// Recheck effective inertness after focus listeners have had a chance to change styles.
 fn can_focus(page: &PageDom, el: NodeId) -> bool {
     let dom = page.dom.borrow();
     let layout = page.layout();
-    (node_focusable(&layout, &dom, el) || page.popover.forced_focus(el) || is_keyboard_focusable_scroller(&layout, &dom, el))
+    (node_focusable(&layout, &dom, el)
+        || page.popover.forced_focus(el)
+        || is_focusable_dialog(&layout, &dom, el)
+        || is_keyboard_focusable_scroller(&layout, &dom, el))
         && !layout.style().is_inert(&dom, el)
 }
 
@@ -300,7 +312,11 @@ pub fn focus_element_with_options(page: &Rc<PageDom>, el: NodeId, prevent_scroll
                 Some(d) => d,
                 None => return,
             }
-        } else if is_focusable_area(&layout, &dom, el) || page.popover.forced_focus(el) || is_keyboard_focusable_scroller(&layout, &dom, el) {
+        } else if is_focusable_area(&layout, &dom, el)
+            || page.popover.forced_focus(el)
+            || is_focusable_dialog(&layout, &dom, el)
+            || is_keyboard_focusable_scroller(&layout, &dom, el)
+        {
             el
         } else {
             return;

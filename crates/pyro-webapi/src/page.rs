@@ -2610,10 +2610,14 @@ impl PageDom {
                             hooks.iframe_connected(event.node);
                         }
                     }
-                    IframeChange::Disconnected => {
+                    IframeChange::Disconnected | IframeChange::DisconnectedInPatch => {
                         let removed = self.connected_iframes.borrow_mut().remove(&event.node);
                         if removed {
-                            hooks.iframe_disconnected(event.node);
+                            if event.change == IframeChange::DisconnectedInPatch {
+                                crate::custom::with_dynamic_markup_guard(self, || hooks.iframe_disconnected(event.node));
+                            } else {
+                                hooks.iframe_disconnected(event.node);
+                            }
                         }
                     }
                     IframeChange::AttributeChanged(attribute) if connected => {
