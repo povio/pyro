@@ -257,33 +257,7 @@ select[size]:not([size="0"], [size="1"], [size=""]) {
     vertical-align: text-bottom;
 }
 
-/* pyro: Chromium's base appearance of a customizable select (html.css, `appearance:
-   base-select`). Stylo applies an `@appearance-base` block to a select whose computed appearance
-   is base-select and to its subtree (not to a nested select of auto appearance). */
-@appearance-base {
-    select {
-        display: inline-flex;
-        align-items: center;
-        box-sizing: border-box;
-        border: 1px solid currentColor;
-        border-radius: 0.5em;
-        background-color: transparent;
-        color: inherit;
-        font: inherit;
-        padding-block: 0.25em;
-        padding-inline: 0.5em;
-        min-inline-size: 24px;
-        min-block-size: max(24px, calc(1lh + 0.5em));
-    }
-
-    /* A select's first child button is its button: it takes no box of its own. */
-    select > button:first-child {
-        all: unset;
-        display: contents;
-    }
-
-    /* (The base appearance of `option` is below the generic `option` rule it must follow.) */
-}
+/* (Base appearance of `select` follows the generic `select` reset rules below so it overrides them.) */
 
 textarea {
     font-family: monospace;
@@ -356,6 +330,58 @@ select {
     letter-spacing: initial;
     word-spacing: initial;
     line-height: initial;
+}
+
+/* pyro: Chromium's base appearance of a customizable select (html.css, `appearance:
+   base-select`). Follows the generic `select` reset rules above so it overrides
+   `text-align: initial`, `line-height: initial`, etc. on equal specificity. */
+@appearance-base {
+    select:not([multiple]):not([size]),
+    select[size="0"]:not([multiple]),
+    select[size="1"]:not([multiple]),
+    select[size=""]:not([multiple]) {
+        display: inline-flex;
+        gap: 0.5em;
+        box-sizing: border-box;
+        border: 1px solid currentColor;
+        border-radius: 0.5em;
+        background-color: transparent;
+        color: inherit;
+        font: inherit;
+        text-align: inherit;
+        line-height: inherit;
+        letter-spacing: inherit;
+        word-spacing: inherit;
+        padding-block: 0.25em;
+        padding-inline: 0.5em;
+        min-inline-size: calc-size(auto, max(size, 24px));
+        min-block-size: calc-size(auto, max(size, 24px, 1lh));
+        cursor: default;
+    }
+
+    select:disabled {
+        color: color-mix(in oklab, currentcolor 50%, transparent);
+    }
+
+    select:hover:not(:disabled) {
+        background-color: color-mix(in oklab, currentcolor 10%, transparent);
+    }
+
+    select:active:not(:disabled) {
+        background-color: color-mix(in oklab, currentcolor 20%, transparent);
+    }
+
+    /* A select's first child button is its button: it takes no box of its own. */
+    select > button:first-child {
+        all: unset;
+        display: contents;
+    }
+
+    select::picker-icon {
+        content: counter(fake-counter-name, disclosure-open);
+        display: block;
+        margin-inline-start: auto;
+    }
 }
 
 input:focus-visible,
@@ -500,6 +526,15 @@ option {
         padding-inline: 0.5em;
         min-inline-size: 24px;
         min-block-size: max(24px, 1lh);
+        white-space: nowrap;
+    }
+
+    option::checkmark {
+        content: '\2713' / '';
+    }
+
+    option:not(:checked)::checkmark {
+        visibility: hidden;
     }
 
     option:hover:not(:disabled) {
@@ -508,6 +543,12 @@ option {
 
     option:disabled {
         color: color-mix(in oklab, currentcolor 50%, transparent);
+    }
+
+    optgroup legend {
+        font-weight: bolder;
+        padding-inline: 0.5em;
+        min-block-size: 1lh;
     }
 }
 

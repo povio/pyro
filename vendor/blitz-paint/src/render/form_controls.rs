@@ -134,7 +134,9 @@ impl ElementCx<'_, '_> {
     /// (CSS UI 4). In a vertical writing mode the inline end is the bottom where the inline axis runs
     /// downward, else the top.
     fn draw_select_arrow(&self, scene: &mut impl PaintScene) {
-        if self.native_appearance_none() {
+        if self.native_appearance_none()
+            || *self.style.get_box().get_appearance() == style::computed_values::appearance::T::BaseSelect
+        {
             return;
         }
         let listbox = self.node.attr(local_name!("multiple")).is_some()

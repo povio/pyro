@@ -1827,7 +1827,11 @@ fn build_inline_layout_with(
                             push_word_spaces(builder, &text, wst, newlines, before_break);
                         } else if text.chars().any(|c| matches!(c, '\u{25B8}' | '\u{25C2}' | '\u{25BE}' | '\u{25B4}'))
                             && node.parent.and_then(|p| nodes.get(p)).is_some_and(|p| {
-                                p.parent.and_then(|gp| nodes.get(gp)).is_some_and(|gp| gp.before() == Some(p.id) || gp.after() == Some(p.id))
+                                p.parent.and_then(|gp| nodes.get(gp)).is_some_and(|gp| {
+                                    gp.before() == Some(p.id)
+                                        || gp.after() == Some(p.id)
+                                        || gp.picker_icon() == Some(p.id)
+                                })
                             })
                         {
                             // pyro: disclosure triangle glyphs emitted by `counter(..., disclosure-*)`

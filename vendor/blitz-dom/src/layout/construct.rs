@@ -237,17 +237,31 @@ fn clear_svg_construct_damage(doc: &mut BaseDocument, svg: NodeId) {
 }
 
 fn push_children_and_pseudos(layout_children: &mut ThinVec<NodeId>, node: &Node) {
+    if let Some(checkmark) = node.checkmark() {
+        layout_children.push(checkmark);
+    }
     if let Some(before) = node.before() {
         layout_children.push(before);
     }
-    // pyro: with the scroll pseudo-element boxes around each child (`scroll_markers`).
-    let children = node.children.iter().copied().filter(|child_id| {
-        let child_node = node.with(*child_id);
-        child_node.data.kind() != NodeKind::Comment && !child_node.flags.contains(NodeFlags::RUNS_IN)
-    });
-    layout_children.extend(scroll_markers::with_box_siblings(node.tree(), node.id, children));
+    if is_base_select_dropdown(node) {
+        if let Some(btn) = base_select_invoker_button_node(node) {
+            layout_children.push(btn);
+        } else if let Some(label) = node.select_label() {
+            layout_children.push(label);
+        }
+    } else {
+        // pyro: with the scroll pseudo-element boxes around each child (`scroll_markers`).
+        let children = node.children.iter().copied().filter(|child_id| {
+            let child_node = node.with(*child_id);
+            child_node.data.kind() != NodeKind::Comment && !child_node.flags.contains(NodeFlags::RUNS_IN)
+        });
+        layout_children.extend(scroll_markers::with_box_siblings(node.tree(), node.id, children));
+    }
     if let Some(after) = node.after() {
         layout_children.push(after);
+    }
+    if let Some(picker_icon) = node.picker_icon() {
+        layout_children.push(picker_icon);
     }
 }
 
@@ -352,19 +366,33 @@ fn push_hoisted_children_and_pseudos(
 }
 
 fn push_non_whitespace_children_and_pseudos(layout_children: &mut ThinVec<NodeId>, node: &Node) {
+    if let Some(checkmark) = node.checkmark() {
+        layout_children.push(checkmark);
+    }
     if let Some(before) = node.before() {
         layout_children.push(before);
     }
-    // pyro: with the scroll pseudo-element boxes around each child (`scroll_markers`).
-    let children = node.children.iter().copied().filter(|child_id| {
-        let child_node = node.with(*child_id);
-        !child_node.is_whitespace_node()
-            && child_node.data.kind() != NodeKind::Comment
-            && !child_node.flags.contains(NodeFlags::RUNS_IN)
-    });
-    layout_children.extend(scroll_markers::with_box_siblings(node.tree(), node.id, children));
+    if is_base_select_dropdown(node) {
+        if let Some(btn) = base_select_invoker_button_node(node) {
+            layout_children.push(btn);
+        } else if let Some(label) = node.select_label() {
+            layout_children.push(label);
+        }
+    } else {
+        // pyro: with the scroll pseudo-element boxes around each child (`scroll_markers`).
+        let children = node.children.iter().copied().filter(|child_id| {
+            let child_node = node.with(*child_id);
+            !child_node.is_whitespace_node()
+                && child_node.data.kind() != NodeKind::Comment
+                && !child_node.flags.contains(NodeFlags::RUNS_IN)
+        });
+        layout_children.extend(scroll_markers::with_box_siblings(node.tree(), node.id, children));
+    }
     if let Some(after) = node.after() {
         layout_children.push(after);
+    }
+    if let Some(picker_icon) = node.picker_icon() {
+        layout_children.push(picker_icon);
     }
 }
 
@@ -811,17 +839,47 @@ pub fn select_is_listbox(el: &crate::node::ElementData) -> bool {
     size > 1
 }
 
+/// pyro: whether `node` is a drop-down `<select>` of base appearance (`appearance: base-select`):
+/// its button box is laid out as a normal CSS container (typically `inline-flex`) holding its
+/// custom invoker `<button>` or default selected-option label plus `::picker-icon`.
+pub fn is_base_select_dropdown(node: &crate::node::Node) -> bool {
+    node.element_data().is_some_and(|el| {
+        el.name.local == local_name!("select") && !select_is_listbox(el)
+    }) && node
+        .primary_styles()
+        .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::BaseSelect)
+}
+
+/// pyro: the custom invoker `<button>` child of a `base-select` drop-down, if any:
+/// the first non-whitespace, non-comment child when that child is an HTML `<button>`.
+pub(crate) fn base_select_invoker_button_node(node: &crate::node::Node) -> Option<NodeId> {
+    node.children
+        .iter()
+        .copied()
+        .find(|&c| {
+            let child = node.with(c);
+            child.data.kind() != NodeKind::Comment && !child.is_whitespace_node()
+        })
+        .filter(|&c| {
+            node.with(c)
+                .data
+                .downcast_element()
+                .is_some_and(|e| e.name.local == local_name!("button"))
+        })
+}
+
+pub(crate) fn base_select_invoker_button(doc: &BaseDocument, select_id: NodeId) -> Option<NodeId> {
+    base_select_invoker_button_node(&doc.nodes[select_id])
+}
+
 /// pyro: whether `node` is a drop-down select of base appearance (`appearance: base-select`,
 /// a customizable select) whose picker is open (`:open`, from pyro-dom's state tokens): its
 /// options, groups and separators have boxes, laid out below the select.
 pub fn is_open_base_select(node: &crate::node::Node) -> bool {
-    node.element_data().is_some_and(|el| {
-        el.name.local == local_name!("select")
-            && el.element_state.contains(style_dom::ElementState::OPEN)
-            && !select_is_listbox(el)
-    }) && node
-        .primary_styles()
-        .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::BaseSelect)
+    is_base_select_dropdown(node)
+        && node
+            .element_data()
+            .is_some_and(|el| el.element_state.contains(style_dom::ElementState::OPEN))
 }
 
 fn collect_layout_children_with_wrap(
@@ -952,6 +1010,22 @@ fn collect_layout_children_with_wrap(
         });
     }
 
+    if is_base_select_dropdown(&doc.nodes[container_node_id]) && !is_open_base_select(&doc.nodes[container_node_id]) {
+        // pyro: a closed `base-select` drop-down lays out its button box through the normal
+        // CSS display path below (`Flex`/`Grid`/`Flow`), using only its invoker button
+        // (or `select_label`) and `::picker-icon` / `::before` / `::after`. Clear construction
+        // damage on its non-button children.
+        let invoker = base_select_invoker_button(doc, container_node_id);
+        let children: Vec<NodeId> = doc.nodes[container_node_id].children.iter().copied().collect();
+        for child in children {
+            if Some(child) != invoker {
+                doc.iter_subtree_mut(child, |id: NodeId, doc: &mut BaseDocument| {
+                    doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
+                });
+            }
+        }
+    }
+
     if let Some(el) = doc.nodes[container_node_id].data.downcast_element() {
         // Handle text inputs
         let tag_name = el.name.local.as_ref();
@@ -1007,33 +1081,14 @@ fn collect_layout_children_with_wrap(
         // options (layout/mod.rs); as in Chromium's menu list, its children
         // generate no boxes (their computed `display` stays `block`). A list
         // box (`multiple`, or `size` above 1) lays its options out.
-        if tag_name == "select" {
+        if tag_name == "select" && !is_base_select_dropdown(&doc.nodes[container_node_id]) {
             let listbox = select_is_listbox(el);
-            let open_base = is_open_base_select(&doc.nodes[container_node_id]);
-            // pyro: an open customizable select's picker shows its options as a list box does
-            // (laid out below the select: `BaseDocument::lay_out_select_picker`).
-            if !listbox && !open_base {
+            if !listbox {
                 doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
                     doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
                 });
                 return;
             }
-            // For an open base-select picker, the first child `<button>` is the invoker button
-            // (not inside the picker); all other element children (options, optgroups, hr, buttons,
-            // inputs, divs, etc.) are laid out inside the picker.
-            let invoker_button = open_base.then(|| {
-                doc.nodes[container_node_id]
-                    .children
-                    .iter()
-                    .copied()
-                    .find(|&c| doc.nodes[c].data.downcast_element().is_some())
-                    .filter(|&c| {
-                        doc.nodes[c]
-                            .data
-                            .downcast_element()
-                            .is_some_and(|e| e.name.local == local_name!("button"))
-                    })
-            }).flatten();
             let mut stack: Vec<NodeId> = doc.nodes[container_node_id].children.iter().rev().copied().collect();
             while let Some(child) = stack.pop() {
                 let is_oof = doc.nodes[child].primary_styles().is_some_and(|s| {
@@ -1042,22 +1097,17 @@ fn collect_layout_children_with_wrap(
                         style::computed_values::position::T::Absolute | style::computed_values::position::T::Fixed
                     )
                 });
-                let keep = if open_base {
-                    Some(child) != invoker_button && doc.nodes[child].data.downcast_element().is_some()
-                } else {
-                    doc.nodes[child].data.downcast_element().is_some_and(|el| {
-                        matches!(el.name.local, local_name!("option") | local_name!("optgroup") | local_name!("hr"))
-                            || is_oof
-                    })
-                };
+                let keep = doc.nodes[child].data.downcast_element().is_some_and(|el| {
+                    matches!(el.name.local, local_name!("option") | local_name!("optgroup") | local_name!("hr"))
+                        || is_oof
+                });
                 let display = doc.nodes[child].display_style();
                 if keep && display.is_some_and(|d| d.is_contents()) {
                     doc.nodes[child].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
                     stack.extend(doc.nodes[child].children.iter().rev().copied());
                 } else if keep && !display.is_some_and(|d| d.is_none()) {
                     out.children.push(child);
-                } else if !open_base
-                    && !display.is_some_and(|d| d.is_none())
+                } else if !display.is_some_and(|d| d.is_none())
                     && doc.nodes[child]
                         .data
                         .downcast_element()
@@ -1075,7 +1125,6 @@ fn collect_layout_children_with_wrap(
                 }
             }
             return;
-
         }
 
         // pyro: an `<object>` showing an image or a document is replaced content (`replaced::is_image_object`,
@@ -1236,20 +1285,38 @@ fn collect_layout_children_with_wrap(
             // ::before/::after pseudos must be checked too: a pseudo with
             // display:contents hoists its text content into the container.
             let container = &doc.nodes[container_node_id];
-            let has_text_node_or_contents = container
-                .children
-                .iter()
-                .copied()
-                .chain(container.before())
-                .chain(container.after())
-                .map(|child_id| &doc.nodes[child_id])
-                .any(|child| {
-                    let display = child.display_style().unwrap_or(Display::inline());
-                    let node_kind = child.data.kind();
-                    display.inside() == DisplayInside::Contents
-                        || node_kind == NodeKind::Text
-                        || child.is_line_break()
-                });
+            let has_text_node_or_contents = if is_base_select_dropdown(container) {
+                base_select_invoker_button_node(container)
+                    .into_iter()
+                    .chain(container.select_label())
+                    .chain(container.before())
+                    .chain(container.after())
+                    .chain(container.picker_icon())
+                    .map(|child_id| &doc.nodes[child_id])
+                    .any(|child| {
+                        let display = child.display_style().unwrap_or(Display::inline());
+                        let node_kind = child.data.kind();
+                        display.inside() == DisplayInside::Contents
+                            || node_kind == NodeKind::Text
+                            || child.is_line_break()
+                    })
+            } else {
+                container
+                    .children
+                    .iter()
+                    .copied()
+                    .chain(container.checkmark())
+                    .chain(container.before())
+                    .chain(container.after())
+                    .map(|child_id| &doc.nodes[child_id])
+                    .any(|child| {
+                        let display = child.display_style().unwrap_or(Display::inline());
+                        let node_kind = child.data.kind();
+                        display.inside() == DisplayInside::Contents
+                            || node_kind == NodeKind::Text
+                            || child.is_line_break()
+                    })
+            };
 
             if !has_text_node_or_contents {
                 push_non_whitespace_children_and_pseudos(
@@ -1811,6 +1878,220 @@ pub(crate) fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
                 doc.refresh_anchor_state(pe_node_id);
             }
         }
+    }
+    sync_base_select_pseudos(doc, node_id);
+}
+
+/// pyro: syncs `::picker-icon`, `select_label`, and `option::checkmark` for `appearance: base-select`.
+fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
+    use style::selector_parser::PseudoElement;
+    use style::stylist::RuleInclusion;
+    use style::values::generics::counters::Content;
+
+    let is_select = is_base_select_dropdown(&doc.nodes[node_id]);
+    let is_option = !is_select
+        && doc.nodes[node_id]
+            .element_data()
+            .is_some_and(|el| el.name.local == local_name!("option"))
+        && {
+            let mut p = doc.nodes[node_id].parent;
+            let mut found = false;
+            while let Some(pid) = p {
+                let n = &doc.nodes[pid];
+                if n.element_data().is_some_and(|el| el.name.local == local_name!("select")) {
+                    found = n
+                        .primary_styles()
+                        .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::BaseSelect);
+                    break;
+                }
+                p = n.parent;
+            }
+            found
+        };
+
+    // 1. `select::picker-icon`
+    let existing_icon = doc.nodes[node_id].picker_icon();
+    let icon_spec = if is_select {
+        let node = &doc.nodes[node_id];
+        let parent_style = node.primary_styles();
+        parent_style.and_then(|ps| {
+            let read_guard = doc.guard.read();
+            let guards = StylesheetGuards::same(&read_guard);
+            let style = doc.stylist.lazily_compute_pseudo_element_style::<&Node>(
+                &guards,
+                node,
+                &PseudoElement::PickerIcon,
+                RuleInclusion::All,
+                &ps,
+                false,
+                None,
+            )?;
+            if matches!(style.get_counters().content, Content::None) || style.get_box().display.is_none() {
+                return None;
+            }
+            let pieces = super::counters::plain_content(doc, &style, node_id).unwrap_or_default();
+            Some((style, pieces))
+        })
+    } else {
+        None
+    };
+    sync_extra_pseudo(doc, node_id, existing_icon, icon_spec, |el, v| el.picker_icon = v);
+
+    // 2. Default-button selected option label on `base-select` (when no custom first-child `<button>`).
+    let existing_label = doc.nodes[node_id].select_label();
+    let label_spec = if is_select && base_select_invoker_button(doc, node_id).is_none() {
+        base_select_selected_label(doc, node_id).and_then(|text| {
+            let parent_style = doc.nodes[node_id].primary_styles()?;
+            let read_guard = doc.guard.read();
+            let guards = StylesheetGuards::same(&read_guard);
+            let style = doc.stylist.style_for_anonymous::<&Node>(
+                &guards,
+                &PseudoElement::ServoAnonymousBox,
+                &parent_style,
+            );
+            Some((style, vec![Piece::Text(text)]))
+        })
+    } else {
+        None
+    };
+    sync_extra_pseudo(doc, node_id, existing_label, label_spec, |el, v| el.select_label = v);
+
+    // 3. `option::checkmark`
+    let existing_check = doc.nodes[node_id].checkmark();
+    let check_spec = if is_option {
+        let node = &doc.nodes[node_id];
+        let parent_style = node.primary_styles();
+        parent_style.and_then(|ps| {
+            let read_guard = doc.guard.read();
+            let guards = StylesheetGuards::same(&read_guard);
+            let style = doc.stylist.lazily_compute_pseudo_element_style::<&Node>(
+                &guards,
+                node,
+                &PseudoElement::Checkmark,
+                RuleInclusion::All,
+                &ps,
+                false,
+                None,
+            )?;
+            if matches!(style.get_counters().content, Content::Normal | Content::None)
+                || style.get_box().display.is_none()
+            {
+                return None;
+            }
+            let pieces = super::counters::plain_content(doc, &style, node_id).unwrap_or_default();
+            Some((style, pieces))
+        })
+    } else {
+        None
+    };
+    sync_extra_pseudo(doc, node_id, existing_check, check_spec, |el, v| el.checkmark = v);
+}
+
+fn base_select_selected_label(doc: &BaseDocument, select_id: NodeId) -> Option<String> {
+    let mut first_opt: Option<NodeId> = None;
+    let mut selected_opt: Option<NodeId> = None;
+    let mut stack: Vec<NodeId> = doc.nodes[select_id].children.iter().rev().copied().collect();
+    while let Some(id) = stack.pop() {
+        let node = &doc.nodes[id];
+        if let Some(el) = node.element_data() {
+            if el.name.local == local_name!("select") {
+                continue;
+            }
+            if el.name.local == local_name!("option") {
+                if first_opt.is_none() {
+                    first_opt = Some(id);
+                }
+                if el.element_state.contains(style_dom::ElementState::CHECKED)
+                    || el.attr(local_name!("selected")).is_some()
+                {
+                    selected_opt = Some(id);
+                }
+                continue;
+            }
+            stack.extend(node.children.iter().rev().copied());
+        }
+    }
+    let opt = selected_opt.or(first_opt)?;
+    let el = doc.nodes[opt].element_data()?;
+    if let Some(label) = el.attr(local_name!("label")).filter(|v| !v.is_empty()) {
+        return Some(label.to_string());
+    }
+    let mut text = String::new();
+    let mut s: Vec<NodeId> = doc.nodes[opt].children.iter().rev().copied().collect();
+    while let Some(cid) = s.pop() {
+        let cn = &doc.nodes[cid];
+        if let Some(t) = cn.text_data() {
+            text.push_str(&t.content);
+        } else if cn.element_data().is_some() {
+            s.extend(cn.children.iter().rev().copied());
+        }
+    }
+    let trimmed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    if trimmed.is_empty() { None } else { Some(trimmed) }
+}
+
+fn sync_extra_pseudo(
+    doc: &mut BaseDocument,
+    owner_id: NodeId,
+    existing: Option<NodeId>,
+    spec: Option<(style::servo_arc::Arc<style::properties::ComputedValues>, Vec<Piece>)>,
+    set_slot: impl FnOnce(&mut ElementData, Option<NodeId>),
+) {
+    match (existing, spec) {
+        (Some(pe_id), None) => {
+            doc.remove_and_drop_pe(pe_id);
+            if let Some(el) = doc.nodes[owner_id].element_data_mut() {
+                set_slot(el, None);
+            }
+            doc.nodes[owner_id].insert_damage(ALL_DAMAGE);
+        }
+        (None, Some((pe_style, pieces))) => {
+            let new_id = doc.create_node(NodeData::AnonymousBlock(Box::new(ElementData::new(DUMMY_NAME, Vec::new()))));
+            doc.nodes[new_id].parent = Some(owner_id);
+            doc.nodes[new_id].layout_parent.set(Some(owner_id));
+            if doc.nodes[owner_id].flags.contains(NodeFlags::IS_IN_DOCUMENT) {
+                doc.nodes[new_id].flags.insert(NodeFlags::IS_IN_DOCUMENT);
+            }
+            doc.note_tracked_style(new_id, &pe_style);
+            doc.nodes[new_id].record_out_of_flow(&pe_style);
+            let mut element_data = StyloElementData::default();
+            element_data.styles.primary = Some(pe_style.clone());
+            element_data.set_restyled();
+            element_data.damage = ALL_DAMAGE;
+            *doc.nodes[new_id].stylo_element_data_mut().ensure_init_mut() = element_data;
+            doc.nodes[new_id].update_layout_styles();
+            doc.nodes[new_id].mark_damaged();
+            doc.refresh_anchor_state(new_id);
+            sync_generated_children(doc, new_id, &pe_style, &pieces);
+            if let Some(el) = doc.nodes[owner_id].element_data_mut() {
+                set_slot(el, Some(new_id));
+            }
+            doc.nodes[owner_id].insert_damage(ALL_DAMAGE);
+        }
+        (Some(pe_id), Some((pe_style, pieces))) => {
+            if sync_generated_children(doc, pe_id, &pe_style, &pieces) {
+                doc.nodes[owner_id].insert_damage(ALL_DAMAGE);
+            }
+            doc.nodes[pe_id].record_out_of_flow(&pe_style);
+            let replaced = {
+                let mut node_styles = doc.nodes[pe_id].try_stylo_element_data_mut().and_then(|s| s.get_mut());
+                let node_styles = node_styles.as_mut().unwrap();
+                node_styles.damage.insert(ALL_DAMAGE);
+                let primary = &mut node_styles.styles.primary;
+                let replaced = !std::ptr::eq(&**primary.as_ref().unwrap(), &*pe_style);
+                if replaced {
+                    *primary = Some(pe_style);
+                    node_styles.set_restyled();
+                }
+                replaced
+            };
+            doc.nodes[pe_id].mark_damaged();
+            if replaced {
+                doc.nodes[pe_id].update_layout_styles();
+                doc.refresh_anchor_state(pe_id);
+            }
+        }
+        (None, None) => {}
     }
 }
 

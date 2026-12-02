@@ -1418,7 +1418,10 @@ impl LayoutPassState<'_> {
         // control's intrinsic width; its options are not laid out).
         let select_label_chars = {
             let n = &self.nodes[dom_node_id(node_id)];
-            n.data.downcast_element().filter(|el| el.name.local == local_name!("select")).map(|el| {
+            n.data
+                .downcast_element()
+                .filter(|el| el.name.local == local_name!("select") && !construct::is_base_select_dropdown(n))
+                .map(|el| {
                 let listbox = construct::select_is_listbox(el);
                 // pyro: a size-contained select is sized as if it had no options (css-contain-2
                 // § 3.1; `size_contained_size` leaves a drop-down to this).

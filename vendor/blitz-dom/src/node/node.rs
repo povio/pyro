@@ -1475,6 +1475,18 @@ impl Node {
         }
     }
 
+    pub fn picker_icon(&self) -> Option<NodeId> {
+        self.element_data().and_then(|el| el.picker_icon)
+    }
+
+    pub fn select_label(&self) -> Option<NodeId> {
+        self.element_data().and_then(|el| el.select_label)
+    }
+
+    pub fn checkmark(&self) -> Option<NodeId> {
+        self.element_data().and_then(|el| el.checkmark)
+    }
+
     pub fn set_pe_by_index(&mut self, index: usize, value: Option<NodeId>) {
         let Some(data) = self.element_data_mut() else {
             return;

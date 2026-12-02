@@ -676,12 +676,21 @@ impl BaseDocument {
         while let Some(id) = stack.pop() {
             order.insert(id, order.len());
             let node = &self.nodes[id];
+            if let Some(picker_icon) = node.picker_icon() {
+                stack.push(picker_icon);
+            }
             if let Some(after) = node.after() {
                 stack.push(after);
             }
             stack.extend(node.children.iter().rev().copied());
+            if let Some(select_label) = node.select_label() {
+                stack.push(select_label);
+            }
             if let Some(before) = node.before() {
                 stack.push(before);
+            }
+            if let Some(checkmark) = node.checkmark() {
+                stack.push(checkmark);
             }
         }
         #[cfg(test)]
@@ -1696,7 +1705,14 @@ struct PaintTreeEntry {
 /// pyro: a node's children in tree order with its `::before` and `::after` boxes (kept apart from
 /// `Node::children`), for the walks that order positioned inline boxes (`positioned_inline_spans`).
 fn tree_order_children(node: &Node) -> Vec<NodeId> {
-    node.before().into_iter().chain(node.children.iter().copied()).chain(node.after()).collect()
+    node.checkmark()
+        .into_iter()
+        .chain(node.before())
+        .chain(node.select_label())
+        .chain(node.children.iter().copied())
+        .chain(node.after())
+        .chain(node.picker_icon())
+        .collect()
 }
 
 #[inline(always)]

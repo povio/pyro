@@ -190,11 +190,17 @@ impl BaseDocument {
             }
             damage_from_children |= crate::util::ensure_stack(|| self.propagate_damage_flags(*child));
         }
-        if let Some(before_id) = self.nodes[node_id].before() {
-            damage_from_children |= crate::util::ensure_stack(|| self.propagate_damage_flags(before_id));
-        }
-        if let Some(after_id) = self.nodes[node_id].after() {
-            damage_from_children |= crate::util::ensure_stack(|| self.propagate_damage_flags(after_id));
+        for pseudo_id in [
+            self.nodes[node_id].checkmark(),
+            self.nodes[node_id].before(),
+            self.nodes[node_id].select_label(),
+            self.nodes[node_id].after(),
+            self.nodes[node_id].picker_icon(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            damage_from_children |= crate::util::ensure_stack(|| self.propagate_damage_flags(pseudo_id));
         }
         // pyro: its scroll pseudo-element boxes (a group, with its markers, and buttons), which
         // only it reaches (`scroll_markers`).
@@ -603,7 +609,13 @@ impl BaseDocument {
         }
         let anonymous_blocks = std::mem::take(&mut node.anonymous_blocks);
         let children = std::mem::take(&mut node.children);
-        let (before, after) = (node.before(), node.after());
+        let (checkmark, before, select_label, after, picker_icon) = (
+            node.checkmark(),
+            node.before(),
+            node.select_label(),
+            node.after(),
+            node.picker_icon(),
+        );
         // pyro: its scroll pseudo-element boxes, and a group's markers (`scroll_markers`).
         let scroll_pseudos = super::scroll_markers::owned_pseudo_nodes(node);
         let is_scroll_group = node
@@ -623,7 +635,7 @@ impl BaseDocument {
                 crate::util::ensure_stack(|| self.clear_damage_and_dirty_flags(*child));
             }
         }
-        for pseudo_id in [before, after].into_iter().flatten() {
+        for pseudo_id in [checkmark, before, select_label, after, picker_icon].into_iter().flatten() {
             crate::util::ensure_stack(|| self.clear_damage_and_dirty_flags(pseudo_id));
             // pyro: a pseudo-element's children are what its content generates (text, the box
             // of a `content: url()` image), which no other walk reaches: an image's flags are
