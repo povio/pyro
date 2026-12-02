@@ -1031,7 +1031,7 @@ fn new_context<'s>(
     };
     match target {
         Target::Element(canvas) => {
-            page.register_canvas(canvas, Rc::downgrade(&data.surface), data.pixel_space(Space::Srgb));
+            page.register_canvas(canvas, Rc::downgrade(&data.surface), data.pixel_space(Space::Srgb), data.clean.clone());
             page.canvas_clean_flags.borrow_mut().insert(canvas, data.clean.clone());
             s.wrap::<CanvasRenderingContext2D>(data, None)
         }
@@ -1582,6 +1582,7 @@ fn image_source(
                         pixmap: Some(pixmap),
                         clean,
                         space: Space::Srgb,
+                        unoriented: None,
                         float_pixels: None,
                     }));
                 }

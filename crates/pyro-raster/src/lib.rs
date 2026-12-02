@@ -822,7 +822,7 @@ fn decode_reserved(
         (decoded, profile, orientation)
     };
     let raw_dims = (image.width(), image.height());
-    let density = if format == image::ImageFormat::Jpeg {
+    let density = if format == RasterFormat::Image(image::ImageFormat::Jpeg) {
         exif_density_for_dims(bytes, raw_dims.0, raw_dims.1, orientation.to_exif())
     } else {
         (1.0, 1.0)

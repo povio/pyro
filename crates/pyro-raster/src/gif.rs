@@ -87,6 +87,7 @@ pub(crate) fn decode_animated_gif(
         height: canvas_h,
         blob: first_blob,
         orientation: 1,
+        density: (1.0, 1.0),
         animation,
     }))
 }
@@ -130,6 +131,7 @@ fn decode_animated_gif_fallback(
         height: canvas_h,
         blob: first_blob,
         orientation: 1,
+        density: (1.0, 1.0),
         animation,
     }))
 }

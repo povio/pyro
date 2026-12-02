@@ -484,7 +484,7 @@ pub struct PageDom {
     /// With the color space each bitmap is in, and its last conversion to sRGB (source rows, held
     /// weakly, and converted rows) for one that is not.
     #[allow(clippy::type_complexity)]
-    pub(crate) canvas_surfaces: RefCell<Vec<(NodeId, std::rc::Weak<RefCell<pyro_canvas::Surface>>, pyro_dom::canvas_color::Space, RefCell<Option<(std::sync::Weak<Vec<u8>>, std::sync::Arc<Vec<u8>>)>>)>>,
+    pub(crate) canvas_surfaces: RefCell<Vec<(NodeId, std::rc::Weak<RefCell<pyro_canvas::Surface>>, pyro_dom::canvas_color::Space, Rc<Cell<bool>>, RefCell<Option<(std::sync::Weak<Vec<u8>>, std::sync::Arc<Vec<u8>>)>>)>>,
     /// Origin-clean flags of registered `<canvas>` 2D contexts (for HTML-in-Canvas privacy).
     pub(crate) canvas_clean_flags: RefCell<FxHashMap<NodeId, Rc<Cell<bool>>>>,
     /// `<canvas>` elements whose WebGL/WebGL2 default framebuffer has been drawn to (for Paint Timing FCP).
