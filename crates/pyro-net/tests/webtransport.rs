@@ -99,7 +99,7 @@ fn fetch_outcome(client: &NetClient, url: &Url) -> Result<u16, NetError> {
     loop {
         match rx.recv_timeout(Duration::from_secs(10)).unwrap() {
             ResponseEvent::Response(head) => status = Some(head.status.as_u16()),
-            ResponseEvent::Data(_) | ResponseEvent::Redirect { .. } => {}
+            ResponseEvent::Data(_) | ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => {}
             ResponseEvent::Finished { .. } => return Ok(status.unwrap()),
             ResponseEvent::Failed(error) => return Err(error),
         }
