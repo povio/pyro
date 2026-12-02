@@ -1116,6 +1116,19 @@ impl<'a> Cascade<'a> {
     ) {
         debug_assert!(!longhand_id.is_logical());
         if self.seen.longhands.contains(longhand_id) {
+            // pyro: an Animation/Transition declaration shadows an Author/User declaration in
+            // `seen.longhands`, but CSS UI 4 § 7.1.1 still counts the shadowed Author/User
+            // declaration as disabling native appearance (WPT appearance-animation-001).
+            let origin = priority.cascade_level().origin();
+            if (priority.flags() - context.included_cascade_flags).is_empty()
+                && !matches!(origin, CascadeOrigin::UA | CascadeOrigin::Animations | CascadeOrigin::Transitions)
+                && declaration
+                    .get_css_wide_keyword()
+                    .and_then(|kw| kw.revert_kind())
+                    .is_none()
+            {
+                self.author_or_user_specified.insert(longhand_id);
+            }
             return;
         }
 
@@ -1175,7 +1188,10 @@ impl<'a> Cascade<'a> {
         };
 
         self.seen.longhands.insert(longhand_id);
-        if origin != CascadeOrigin::UA {
+        // pyro: CSS UI 4 § 7.1.1: animation and transition origins do not count as author/user
+        // specified for disabling native widget appearance (WPT appearance-animation-002,
+        // appearance-transition-003).
+        if !matches!(origin, CascadeOrigin::UA | CascadeOrigin::Animations | CascadeOrigin::Transitions) {
             self.author_or_user_specified.insert(longhand_id);
         }
 

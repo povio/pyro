@@ -1481,10 +1481,21 @@ impl Node {
         }
     }
 
+    /// pyro: whether this is an HTML `<br>` or `<wbr>` element, which always lays out as an
+    /// inline non-floating break opportunity unless `display` is `none` or `contents`
+    /// (HTML § 15.3.6; WPT `br-and-wbr-with-non-inline-display`).
+    pub(crate) fn is_br_or_wbr(&self) -> bool {
+        self.element_data().is_some_and(|el| {
+            el.name.ns == markup5ever::ns!(html) && matches!(&*el.name.local, "br" | "wbr")
+        })
+    }
+
     pub(crate) fn display_style(&self) -> Option<StyloDisplay> {
         let display = self.primary_styles().as_ref()?.clone_display();
         Some(
-            if self.element_data().is_some_and(|el| el.is_button_input()) {
+            if self.is_br_or_wbr() && !matches!(display.inside(), DisplayInside::None | DisplayInside::Contents) {
+                StyloDisplay::inline()
+            } else if self.element_data().is_some_and(|el| el.is_button_input()) {
                 stylo_taffy::convert::button_input_display(display)
             } else if self.is_fieldset() || crate::layout::multicol::uses_anonymous_content_box(self) {
                 stylo_taffy::convert::fieldset_display(display)
