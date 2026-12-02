@@ -39,8 +39,8 @@ permissions:
   actions: read # main's WPT run and its cache entry
 
 concurrency:
-  group: paint-report
-  cancel-in-progress: false
+  group: paint-report-${{ github.event.pull_request.number || 'main' }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   report:

@@ -25,21 +25,18 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: native-tests-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   jsc-linux-x64:
-    # Never cancel a cold JavaScriptCore build before it saves its cache (as wpt.yml).
-    concurrency:
-      group: native-tests-jsc-linux-x64-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
     uses: ./.github/workflows/jsc-linux.yml
     with:
       arch: x64
 
   test:
     needs: jsc-linux-x64
-    concurrency:
-      group: native-tests-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: true
     # Ubuntu 24.04, as jsc-linux.yml: the JavaScriptCore archive is built against its ICU 74.
     runs-on: ubuntu-24.04
     timeout-minutes: 90

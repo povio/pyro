@@ -1,0 +1,68 @@
+name: Cancel closed PR runs
+
+# Frees self-hosted and hosted runners immediately when a pull request is merged or closed.
+# Uses pull_request_target without checking out PR code so fork PRs are cancelled too.
+
+on:
+  pull_request_target:
+    types: [closed]
+
+permissions:
+  actions: write
+
+concurrency:
+  group: cancel-closed-pr-${{ github.event.pull_request.number }}
+  cancel-in-progress: false
+
+jobs:
+  cancel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Cancel active pull_request runs
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          HEAD_REF: ${{ github.event.pull_request.head.ref }}
+          HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+          CURRENT_RUN_ID: ${{ github.run_id }}
+        run: |
+          set -euo pipefail
+
+          matches=$(
+            for status in queued in_progress waiting pending requested; do
+              gh api --paginate \
+                "repos/$GITHUB_REPOSITORY/actions/runs?event=pull_request&status=$status&per_page=100" \
+                | jq -r \
+                    --arg pr "$PR_NUMBER" \
+                    --arg head_ref "$HEAD_REF" \
+                    --arg head_repo "$HEAD_REPO" \
+                    --arg current_run "$CURRENT_RUN_ID" \
+                    '
+                      .workflow_runs[]
+                      | select(.id != ($current_run | tonumber))
+                      | select(
+                          ((.pull_requests // []) | any(.number == ($pr | tonumber)))
+                          or ($head_repo != "" and .head_branch == $head_ref and (.head_repository.full_name // "") == $head_repo)
+                        )
+                      | "\(.id)\t\(.name)\t\(.status)"
+                    '
+            done | sort -u -t $'\t' -k1,1
+          )
+
+          if [ -z "$matches" ]; then
+            echo "No active pull_request runs for #$PR_NUMBER."
+            exit 0
+          fi
+
+          cancelled=0
+          while IFS=$'\t' read -r run_id name run_status; do
+            echo "Cancelling run $run_id ($name, $run_status) for closed PR #$PR_NUMBER"
+            if gh api --method POST "repos/$GITHUB_REPOSITORY/actions/runs/$run_id/cancel" >/dev/null 2>&1; then
+              cancelled=$((cancelled + 1))
+            else
+              echo "  (already completed or cancelled)"
+            fi
+          done <<< "$matches"
+
+          echo "Cancelled $cancelled run(s) for closed PR #$PR_NUMBER."
