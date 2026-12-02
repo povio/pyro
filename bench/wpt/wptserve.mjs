@@ -191,188 +191,236 @@ async function startOnce(wpt, ports, log) {
   };
 }
 
-// A forward proxy (absolute-URI requests and CONNECT tunnels) that sends every request to 127.0.0.1 on the port it
-// names: the browser's host mapping. Resolves { port, close }.
-// Hop-by-hop headers (RFC 9110 7.6.1) stay on their own connection: wptserve's `Connection: close` is not the
-// browser's business, and the proxy keeps its own connections to wptserve alive.
-const HOP = new Set(['connection', 'keep-alive', 'proxy-connection', 'proxy-authenticate', 'proxy-authorization', 'te', 'trailer', 'transfer-encoding', 'upgrade']);
-const endToEnd = (raw) => {
-  const out = [];
-  for (let i = 0; i < raw.length; i += 2) if (!HOP.has(raw[i].toLowerCase())) out.push(raw[i], raw[i + 1]);
-  return out;
-};
-
-// The header pairs Node accepts (a name that is a token, a value without control characters).
-const writable = (raw) => {
-  const out = [];
-  for (let i = 0; i < raw.length; i += 2) {
-    try { http.validateHeaderName(raw[i]); http.validateHeaderValue(raw[i], raw[i + 1]); out.push(raw[i], raw[i + 1]); } catch { /* dropped */ }
-  }
-  return out;
-};
-
-// Raw forwarding for what Node's HTTP layer cannot carry: `.asis` responses (wptserve writes them verbatim: bare-LF
-// heads, no blank line after the last header, then the connection closes; Node's client parser fails on them) and
-// requests with a method llhttp does not know (`TESTING`). The request goes out as `head` (request line + header
-// lines, written here) plus `body`, with `Connection: close`; the response bytes reach the browser unchanged, and a
-// head the upstream left without its terminating blank line gets one (a chunk-less, close-delimited response).
-function rawForward(sock, port, head, body, { closeAfter = false } = {}) {
-  const up = net.connect(port, '127.0.0.1', () => { up.write(head); if (body?.length) up.write(body); });
-  let seen = Buffer.alloc(0); // the response head so far, until its blank line
-  let headDone = false;
-  let remaining = Infinity; // closeAfter: body bytes still to come (wptserve keeps the connection open for methods it does not know)
-  const finish = () => { if (sock.writable) sock.end(); up.destroy(); };
-  up.on('data', (c) => {
-    if (!headDone) {
-      seen = Buffer.concat([seen, c]);
-      const m = /\r?\n\r?\n/.exec(seen.latin1Slice(0, Math.min(seen.length, 65536)));
-      if (!m) return;
-      headDone = true;
-      let out = seen;
-      if (closeAfter) {
-        // The browser's connection ends with this response: it is told so, and it ends once Content-Length is read.
-        const text = seen.latin1Slice(0, m.index);
-        const length = /^content-length:[ \t]*(\d+)/im.exec(text);
-        remaining = length ? Number(length[1]) - (seen.length - (m.index + m[0].length)) : Infinity;
-        const eol = text.indexOf('\n');
-        if (!/^connection:/im.test(text) && /\r$/.test(text.slice(0, eol))) out = Buffer.concat([seen.subarray(0, eol + 1), Buffer.from('Connection: close\r\n'), seen.subarray(eol + 1)]);
-      }
-      if (sock.writable) sock.write(out);
-      seen = Buffer.alloc(0);
-      if (remaining <= 0) finish();
-      return;
-    }
-    if (sock.writable) sock.write(c);
-    remaining -= c.length;
-    if (remaining <= 0) finish();
-  });
-  up.on('end', () => {
-    if (!headDone && seen.length && sock.writable) sock.write(Buffer.concat([seen, Buffer.from(seen[seen.length - 1] === 0x0a ? '\n' : '\r\n\r\n')]));
-    sock.end();
-  });
-  up.on('error', () => { if (!headDone && sock.writable) sock.end('HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n'); else sock.destroy(); });
-  sock.on('error', () => up.destroy());
-  sock.on('close', () => up.destroy());
-  return up;
-}
-
-const rawHead = (method, target, raw) => {
-  const lines = [`${method} ${target} HTTP/1.1`];
-  for (let i = 0; i < raw.length; i += 2) lines.push(`${raw[i]}: ${raw[i + 1]}`);
-  lines.push('Connection: close');
-  return Buffer.from(lines.join('\r\n') + '\r\n\r\n', 'latin1');
-};
-
+// A raw TCP forward proxy (absolute-URI HTTP requests, WebSocket upgrades, and CONNECT tunnels) that sends every
+// request to 127.0.0.1 on the port it names: the browser's host mapping. Resolves { port, close }.
+// Every request and response byte (header case, control characters, `.asis` bare-LF heads, duplicate Content-Length,
+// unknown methods, 0x00 header bytes) reaches wptserve and the browser verbatim, and each browser TCP connection maps
+// 1:1 to an upstream TCP connection so connection-pool and 421-retry tests observe the browser's real connections.
+//
 // `defaultHttps`: wptserve's https port, which a tunnel to the default https port (443) reaches. A test that needs
 // what wptrunner gives Chrome with `<meta name=pac content=/fedcm/support/proxy.sub.pac>` (FedCM's well-known file is
 // at the default port of the identity provider's site: https://<site>/.well-known/web-identity) gets it for every page.
 export function startProxy({ defaultHttps } = {}) {
-  const agent = new http.Agent({ keepAlive: true, maxSockets: 256 });
-  // insecureHTTPParser for the browser's side only: header values with control characters, and header names as the
-  // browser spelled them (rawHeaders; req.headers lowercases), go through to wptserve, which echoes both
-  // (echo-headers.py, inspect-headers.py read the raw headers). The upstream's responses keep the strict parser: a
-  // response with a NUL in a header must stay a network error (fetch/h1-parsing/resources-with-0x00-in-header).
-  const server = http.createServer({ insecureHTTPParser: true }, (req, res) => {
-    let u;
-    try { u = new URL(req.url); } catch { res.writeHead(400); res.end(); return; }
-    const raw = endToEnd(req.rawHeaders);
-    // With a header array Node writes the head at once and so cannot tell an empty body from a chunked one: a POST
-    // the browser sent with neither Content-Length nor Transfer-Encoding is a body-less one, and wptserve (Python)
-    // cannot read a chunked request body.
-    if (req.headers['content-length'] === undefined && req.headers['transfer-encoding'] === undefined && !/^(GET|HEAD|DELETE|OPTIONS|TRACE|CONNECT)$/.test(req.method)) raw.push('Content-Length', '0');
-    const port = Number(u.port) || 80;
-    const target = u.pathname + u.search;
-    const viaRaw = () => {
-      const chunks = [];
-      req.on('data', (c) => chunks.push(c));
-      req.on('end', () => rawForward(req.socket, port, rawHead(req.method, target, raw), Buffer.concat(chunks)));
-    };
-    // `.asis` files (WPT's "send these bytes as they are"): see rawForward.
-    if (u.pathname.endsWith('.asis')) { viaRaw(); return; }
-    let up;
-    try {
-      up = http.request({ host: '127.0.0.1', port, method: req.method, path: target, headers: raw, agent },
-      (r) => {
-        // WPT pages send status texts and header values Node refuses to write (control characters): such a response
-        // goes on with the standard status text, and without the offending headers, never as a throw (an exception
-        // here ends the whole run).
-        const raw = endToEnd(r.rawHeaders);
-        const text = /^[\t\x20-\x7e\x80-\xff]*$/.test(r.statusMessage) ? r.statusMessage : (http.STATUS_CODES[r.statusCode] ?? '');
-        try { res.writeHead(r.statusCode, text, raw); } catch {
-          try { res.writeHead(r.statusCode, text, writable(raw)); } catch { res.statusMessage = ''; res.writeHead(502); res.end(); r.destroy(); return; }
+  const server = net.createServer((sock) => {
+    let mode = 'head'; // 'head' | 'body' | 'chunk-size' | 'chunk-data' | 'chunk-crlf' | 'chunk-trailer' | 'tunnel'
+    let buf = Buffer.alloc(0);
+    let remaining = 0;
+    let up = null;
+    let upPort = null;
+    let upGotData = false;
+    let asisPending = false;
+    let asisSeen = Buffer.alloc(0);
+
+    const destroyAll = () => { if (up) up.destroy(); sock.destroy(); };
+    sock.on('error', destroyAll);
+    sock.on('close', () => { if (up) up.destroy(); });
+
+    const connectUpstream = (port) => {
+      if (up && upPort === port && !up.destroyed && up.writable) return up;
+      if (up) {
+        const old = up;
+        up = null;
+        old.removeAllListeners();
+        old.on('error', () => {});
+        old.destroy();
+      }
+      upPort = port;
+      upGotData = false;
+      const conn = net.connect(port, '127.0.0.1');
+      up = conn;
+      conn.on('data', (c) => {
+        if (conn !== up) return;
+        upGotData = true;
+        if (asisPending) {
+          asisSeen = Buffer.concat([asisSeen, c]);
+          if (/\r?\n\r?\n/.test(asisSeen.latin1Slice(0, Math.min(asisSeen.length, 65536)))) {
+            asisPending = false;
+            if (sock.writable) sock.write(asisSeen);
+            asisSeen = Buffer.alloc(0);
+          }
+          return;
         }
-        pipeline(r, res, () => {});
+        if (sock.writable) sock.write(c);
       });
-    } catch {
-      // Node's client refuses a header value with a control character (the strict parser's rule, and the response
-      // parser is the one that must stay strict): those requests (fetch/api/headers/header-values*) go as bytes.
-      viaRaw();
-      return;
-    }
-    // After the head went out the response cannot be ended cleanly while the upstream may still be piped into it.
-    // An upstream response Node's strict parser refuses (a NUL or another control character in a header value: HPE_*)
-    // is the browser's network error too (fetch/api/basic/header-value-null-byte, which a 502 answer would resolve).
-    up.on('error', (e) => { if (res.headersSent || String(e && e.code).startsWith('HPE_')) res.destroy(); else { res.writeHead(502); res.end(); } });
-    // A response that ended (the upstream failed, the browser left) while the upstream still sends: without a
-    // listener the "write after end" is an uncaught exception.
-    res.on('error', () => up.destroy());
-    res.on('close', () => up.destroy());
-    req.pipe(up);
-  });
-  // A method llhttp does not know (`TESTING`, redirect-method.any.js) never reaches the request handler: the parser
-  // fails with HPE_INVALID_METHOD and the head it read is in rawPacket. The request is rewritten from absolute-URI
-  // form and forwarded as bytes; what the browser sends after the head (a body) follows on the same socket.
-  server.on('clientError', (err, sock) => {
-    const packet = err.code === 'HPE_INVALID_METHOD' && err.rawPacket ? err.rawPacket : null;
-    const end = packet ? packet.indexOf('\r\n\r\n') : -1;
-    const m = end > 0 ? /^([!#$%&'*+.^_`|~0-9A-Za-z-]+) (\S+) HTTP\/1\.1\r\n/.exec(packet.latin1Slice(0, end + 2)) : null;
-    let u;
-    try { u = m && new URL(m[2]); } catch { u = null; }
-    if (!u || !sock.writable) { if (sock.writable) sock.end('HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n'); else sock.destroy(); return; }
-    // Header lines as sent, minus the hop-by-hop ones.
-    const raw = [];
-    for (const line of packet.latin1Slice(m[0].length, end).split('\r\n')) {
-      const c = line.indexOf(':');
-      if (c > 0) raw.push(line.slice(0, c), line.slice(c + 1).trim());
-    }
-    const body = packet.subarray(end + 4);
-    const up = rawForward(sock, Number(u.port) || 80, rawHead(m[1], u.pathname + u.search, endToEnd(raw)), body, { closeAfter: true });
-    sock.on('data', (c) => up.write(c));
-  });
-  server.on('connect', (req, sock, head) => {
-    const asked = Number(req.url.split(':').pop()) || 443;
-    // The default https port reaches wptserve only for the test server's own host names, which is what wptrunner's
-    // FedCM PAC is for (the well-known file of web-platform.test). Any other host at 443 stays unreachable, as it is
-    // for a page without that PAC: a page that points a script or frame at https://example.test/ must get a network
-    // error, not wptserve's 404 body (WPT trusted-types/HTMLElement-generic).
-    const host = req.url.slice(0, req.url.lastIndexOf(':')).toLowerCase();
-    const ours = /(^|\.)(not-)?web-platform\.test$/.test(host);
-    const port = asked === 443 && defaultHttps && ours ? defaultHttps : asked;
-    let open = false;
-    const up = net.connect(port, '127.0.0.1', () => {
-      open = true;
-      sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
-      if (head.length) up.write(head);
-      up.pipe(sock); sock.pipe(up);
-    });
-    const end = () => { up.destroy(); sock.destroy(); };
-    // A refused tunnel is answered (the browser reports a tunnel failure rather than waiting).
-    up.on('error', () => { if (!open && sock.writable) sock.end('HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n'); else end(); });
-    sock.on('error', end);
-  });
-  // WebSocket upgrades over plain http (ws://) arrive as absolute-URI requests with Upgrade.
-  server.on('upgrade', (req, sock, head) => {
-    let u;
-    try { u = new URL(req.url); } catch { sock.destroy(); return; }
-    const up = net.connect(Number(u.port) || 80, '127.0.0.1', () => {
-      const lines = [`${req.method} ${u.pathname + u.search} HTTP/1.1`];
-      for (let i = 0; i < req.rawHeaders.length; i += 2) lines.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
-      up.write(lines.join('\r\n') + '\r\n\r\n');
-      if (head.length) up.write(head);
-      up.pipe(sock); sock.pipe(up);
-    });
-    const end = () => { up.destroy(); sock.destroy(); };
-    up.on('error', end); sock.on('error', end);
+      conn.on('end', () => {
+        if (conn !== up) return;
+        if (asisPending && asisSeen.length && sock.writable) {
+          asisPending = false;
+          sock.write(Buffer.concat([asisSeen, Buffer.from(asisSeen[asisSeen.length - 1] === 0x0a ? '\n' : '\r\n\r\n')]));
+          asisSeen = Buffer.alloc(0);
+        }
+        sock.end();
+      });
+      conn.on('error', () => {
+        if (conn !== up) return;
+        if (!upGotData && sock.writable) {
+          sock.end('HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\nconnection: close\r\n\r\n');
+        } else {
+          sock.destroy();
+        }
+      });
+      return conn;
+    };
+
+    const startConnect = (target) => {
+      const colon = target.lastIndexOf(':');
+      const asked = colon > 0 ? (Number(target.slice(colon + 1)) || 443) : 443;
+      // The default https port reaches wptserve only for the test server's own host names, which is what wptrunner's
+      // FedCM PAC is for (the well-known file of web-platform.test). Any other host at 443 stays unreachable, as it is
+      // for a page without that PAC: a page that points a script or frame at https://example.test/ must get a network
+      // error, not wptserve's 404 body (WPT trusted-types/HTMLElement-generic).
+      const host = (colon > 0 ? target.slice(0, colon) : target).toLowerCase();
+      const ours = /(^|\.)(not-)?web-platform\.test$/.test(host);
+      const port = asked === 443 && defaultHttps && ours ? defaultHttps : asked;
+      mode = 'tunnel';
+      sock.removeListener('data', onData);
+      let open = false;
+      const conn = net.connect(port, '127.0.0.1', () => {
+        open = true;
+        if (!sock.writable) { conn.destroy(); return; }
+        sock.write('HTTP/1.1 200 Connection Established\r\n\r\n');
+        if (buf.length) { conn.write(buf); buf = Buffer.alloc(0); }
+        conn.pipe(sock);
+        sock.pipe(conn);
+      });
+      up = conn;
+      conn.on('error', () => {
+        if (!open && sock.writable) sock.end('HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n');
+        else destroyAll();
+      });
+    };
+
+    const onData = (chunk) => {
+      buf = buf.length ? Buffer.concat([buf, chunk]) : chunk;
+      for (;;) {
+        if (mode === 'tunnel') {
+          if (buf.length && up && up.writable) { up.write(buf); buf = Buffer.alloc(0); }
+          return;
+        }
+        if (mode === 'head') {
+          const end = buf.indexOf('\r\n\r\n');
+          if (end < 0) return;
+          const headStr = buf.latin1Slice(0, end);
+          buf = buf.subarray(end + 4);
+          const firstNl = headStr.indexOf('\r\n');
+          const reqLine = firstNl < 0 ? headStr : headStr.slice(0, firstNl);
+          const m = /^([!#$%&'*+.^_`|~0-9A-Za-z-]+) (\S+) (HTTP\/\d+\.\d+)$/.exec(reqLine);
+          if (!m) {
+            if (sock.writable) sock.end('HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n');
+            else sock.destroy();
+            return;
+          }
+          const [, method, target, version] = m;
+          if (method === 'CONNECT') { startConnect(target); return; }
+
+          const rawLines = firstNl < 0 ? [] : headStr.slice(firstNl + 2).split('\r\n');
+          let hostHdr = '';
+          let isUpgrade = false;
+          let isChunked = false;
+          let contentLength = 0;
+          const outLines = [];
+          for (const line of rawLines) {
+            const c = line.indexOf(':');
+            if (c <= 0) { outLines.push(line); continue; }
+            const name = line.slice(0, c);
+            const lower = name.toLowerCase();
+            if (lower === 'proxy-connection' || lower === 'proxy-authorization') continue;
+            const rest = line.slice(c + 1);
+            const trimmed = rest.trim();
+            if (lower === 'host') hostHdr = trimmed;
+            else if (lower === 'upgrade') isUpgrade = true;
+            else if (lower === 'transfer-encoding' && /chunked/i.test(trimmed)) isChunked = true;
+            else if (lower === 'content-length') { const n = Number(trimmed); if (Number.isFinite(n) && n > 0) contentLength = n; }
+            outLines.push(rest.length === 0 ? `${name}: ` : line);
+          }
+
+          let u;
+          try {
+            u = target.startsWith('/') ? new URL(target, `http://${hostHdr || 'localhost'}`) : new URL(target);
+          } catch {
+            if (sock.writable) sock.end('HTTP/1.1 400 Bad Request\r\nconnection: close\r\ncontent-length: 0\r\n\r\n');
+            else sock.destroy();
+            return;
+          }
+          const port = Number(u.port) || 80;
+          const originTarget = u.pathname + u.search;
+          asisPending = u.pathname.endsWith('.asis');
+          asisSeen = Buffer.alloc(0);
+
+          const conn = connectUpstream(port);
+          const rewritten = `${method} ${originTarget} ${version}\r\n${outLines.join('\r\n')}\r\n\r\n`;
+          conn.write(Buffer.from(rewritten, 'latin1'));
+
+          if (isUpgrade) {
+            mode = 'tunnel';
+            sock.removeListener('data', onData);
+            if (buf.length) { conn.write(buf); buf = Buffer.alloc(0); }
+            sock.pipe(conn);
+            return;
+          }
+          if (isChunked) {
+            mode = 'chunk-size';
+            continue;
+          }
+          if (contentLength > 0) {
+            remaining = contentLength;
+            mode = 'body';
+            continue;
+          }
+          continue;
+        }
+        if (mode === 'body') {
+          if (!buf.length) return;
+          const take = Math.min(buf.length, remaining);
+          if (up && up.writable) up.write(buf.subarray(0, take));
+          buf = buf.subarray(take);
+          remaining -= take;
+          if (remaining === 0) mode = 'head';
+          continue;
+        }
+        if (mode === 'chunk-size') {
+          const nl = buf.indexOf('\r\n');
+          if (nl < 0) return;
+          const line = buf.latin1Slice(0, nl);
+          const size = parseInt(line.split(';')[0].trim(), 16);
+          if (up && up.writable) up.write(buf.subarray(0, nl + 2));
+          buf = buf.subarray(nl + 2);
+          if (!Number.isFinite(size) || size === 0) {
+            mode = 'chunk-trailer';
+          } else {
+            remaining = size;
+            mode = 'chunk-data';
+          }
+          continue;
+        }
+        if (mode === 'chunk-data') {
+          if (!buf.length) return;
+          const take = Math.min(buf.length, remaining);
+          if (up && up.writable) up.write(buf.subarray(0, take));
+          buf = buf.subarray(take);
+          remaining -= take;
+          if (remaining === 0) mode = 'chunk-crlf';
+          continue;
+        }
+        if (mode === 'chunk-crlf') {
+          if (buf.length < 2) return;
+          if (up && up.writable) up.write(buf.subarray(0, 2));
+          buf = buf.subarray(2);
+          mode = 'chunk-size';
+          continue;
+        }
+        if (mode === 'chunk-trailer') {
+          const nl = buf.indexOf('\r\n');
+          if (nl < 0) return;
+          if (up && up.writable) up.write(buf.subarray(0, nl + 2));
+          buf = buf.subarray(nl + 2);
+          if (nl === 0) mode = 'head';
+          continue;
+        }
+      }
+    };
+
+    sock.on('data', onData);
   });
   return new Promise((resolve) => server.listen(0, '127.0.0.1', () => resolve({ port: server.address().port, close: () => server.close() })));
 }
