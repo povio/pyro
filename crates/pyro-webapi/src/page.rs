@@ -642,6 +642,8 @@ pub struct PageDom {
     pub(crate) audio_worklets: RefCell<Vec<Rc<crate::audio_worklet::AudioWorkletGlobal>>>,
     /// A range slider being dragged (`crate::input`): the element and its value at the press.
     pub(crate) range_drag: RefCell<Option<(NodeId, String)>>,
+    /// An element being resized via its CSS `resize` handle (`crate::input`).
+    pub(crate) resize_drag: RefCell<Option<crate::input::ResizeDrag>>,
     /// The window's `load` event is being dispatched (`lifecycle::load`).
     pub(crate) dispatching_load: Cell<bool>,
     /// The identity of the document's origin when it is opaque (the embedder's token, which an
@@ -1527,6 +1529,7 @@ impl PageDom {
             paint_worklet_modules: Default::default(),
             audio_worklets: RefCell::new(Vec::new()),
             range_drag: RefCell::new(None),
+            resize_drag: RefCell::new(None),
             dispatching_load: Cell::new(false),
             opaque_origin_token: Cell::new(None),
             origin_key_override: RefCell::new(None),
