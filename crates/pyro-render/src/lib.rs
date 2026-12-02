@@ -2237,7 +2237,7 @@ impl Renderer {
             // CSS View Transitions 1: `view-transition-name` is tree-scoped, and elements with
             // `visibility: hidden` still have a layout box and participate in the transition.
             let in_scope = vtn.scope.get_shadow_root_for_scoped(node).map(|s| s.id) == root_scope;
-            if !display.is_contents() && &**name != "none" && in_scope {
+            if !display.is_contents() && &**name != "none" && in_scope && !is_fragmented_in_multicol(&mirror.doc, id) {
                 count += 1;
                 if count > MAX_NAMES || (&**name != "match-element" && !names.insert(name.clone())) {
                     return (false, visited);
@@ -3804,6 +3804,28 @@ impl Renderer {
 /// UA may clip a massive image; Chrome keeps what can show). The image is drawn at its ink's
 /// offset, so a part of the element shows where that part is (`object-fit: none`). An ink that fits is
 /// kept whole.
+/// Whether `id` is split across more than one column fragment of an ancestor multicol container
+/// (CSS View Transitions 1 § 4.4: fragmented elements are skipped when capturing participants).
+fn is_fragmented_in_multicol(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId) -> bool {
+    let Some(mut node) = doc.get_node(id) else { return false };
+    let height = node.final_layout().size.height;
+    let mut top = 0.0f32;
+    for _ in 0..1024 {
+        let Some(parent) = node.layout_parent.get() else { break };
+        top += node.final_layout().location.y;
+        let Some(pnode) = doc.get_node(parent) else { break };
+        node = pnode;
+        if let Some(columns) = doc.column_fragments(parent) {
+            let first = columns.fragments.partition_point(|fragment| fragment.end <= top);
+            let last = columns.fragments.partition_point(|fragment| fragment.start < top + height);
+            if last > first + 1 {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub(crate) fn clamp_transition_ink(ink: Rect, phase: (f64, f64), transform: [f64; 6], viewport: (f64, f64)) -> Rect {
     let (width, height) = (ink.width(), ink.height());
     if !(width.is_finite() && height.is_finite()) || width < 1.0 || height < 1.0

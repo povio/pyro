@@ -6262,7 +6262,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              }
          }
          if let Some(children) = &*node.layout_children.borrow() {
-@@ -405,20 +1339,82 @@
+@@ -405,20 +1339,85 @@
      ///
      /// Approaching rendering this way guarantees we have all the styles we need when rendering text with not having
      /// to traverse back to the parent for its styles, or needing to pass down styles
@@ -6278,7 +6278,10 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        if let Some(state) = self.dom.transition_paint.as_deref() && state.suppressed.contains(&node_id) {
 +            let node = &self.dom.tree()[node_id];
 +            if !node.is_root_element() && let Some(root) = state.roots.get(&node_id) {
-+                self.render_element(scene, *root, self.node_transform(node,parent_style_transform), clip_rect);
++                let border = node.final_layout().border;
++                let vt_transform = self.node_transform(node, parent_style_transform)
++                    * Affine::translate((border.left as f64 * self.scale, border.top as f64 * self.scale));
++                self.render_element(scene, *root, vt_transform, clip_rect);
 +            }
 +            return;
 +        }
@@ -6346,7 +6349,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          // Only draw elements with a style
          let Some(styles) = node.primary_styles() else {
              return;
-@@ -429,19 +1425,52 @@
+@@ -429,19 +1428,52 @@
          if node.local_name() == "input" && node.attr(local_name!("type")) == Some("hidden") {
              return;
          }
@@ -6402,7 +6405,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          let should_clip = self.should_clip_node(node, &styles);
          let is_text_input = node
              .element_data()
-@@ -460,7 +1489,8 @@
+@@ -460,7 +1492,8 @@
              size.height as f64 * self.scale,
          );
          let border_box = Rect::from_origin_size(Point::ORIGIN, box_size);
@@ -6412,7 +6415,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          let content_position = kurbo::Point {
              x: scaled_pb.left,
              y: scaled_pb.top,
-@@ -482,10 +1512,72 @@
+@@ -482,10 +1515,72 @@
          // Cull elements that fall entirely outside the current clip rectangle. In addition to
          // the viewport, `clip_rect` is narrowed by any ancestor scrollport (see below), so this
          // also culls elements scrolled out of view inside a clipping/scrolling container.
@@ -6489,7 +6492,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          {
              return;
          }
-@@ -508,10 +1600,23 @@
+@@ -508,10 +1603,23 @@
          }
  
          // Optimise zero-area (/very small area) clips by not rendering at all
@@ -6514,7 +6517,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              return;
          }
  
-@@ -528,23 +1633,145 @@
+@@ -528,23 +1636,145 @@
          // rectangle passed to descendants to the visible (clipped) region so that content
          // scrolled out of view is culled rather than drawn and clipped away. The box used
          // here matches the clip applied to the content below.
@@ -6668,7 +6671,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
          // CSS 2 `clip` property (absolutely positioned elements only). Applies to the whole of
          // the element's rendering (including outlines and shadows), so it is the outermost layer.
-@@ -552,6 +1779,75 @@
+@@ -552,6 +1782,75 @@
          if css_clip_rect.is_some_and(|rect| rect.is_zero_area()) {
              return;
          }
@@ -6744,7 +6747,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          let css_clip_layer_pushed = self.layer_manager.maybe_push_layer(
              scene,
              css_clip_rect.is_some(),
-@@ -566,40 +1862,126 @@
+@@ -566,40 +1865,126 @@
          // Use the viewport in scene coordinates so outlines, shadows and overflowing
          // descendants are not clipped to the element's border box.
          let blend = convert_blend_mode(effects.mix_blend_mode);
@@ -6892,7 +6895,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              |scene| {
                  // If the element has a CSS `mask`, then push an isolation layer for the
                  // masked content. The mask is applied when the layer is popped below.
-@@ -608,618 +1990,6122 @@
+@@ -608,618 +1993,6122 @@
                  // Save it so that the mask can be drawn untransformed by scroll offsets.
                  let unscrolled_transform = cx.transform;
  
@@ -7113,14 +7116,15 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -                // Text nodes should never be rendered directly
 -                // (they should always be rendered as part of an inline layout)
 -                // unreachable!()
+-            }
+-            NodeData::Document(_) => {}
+-            // NodeData::Doctype => {}
+-            NodeData::Comment { .. } => {} // NodeData::ProcessingInstruction { .. } => {}
 +            cx.draw_outset_box_shadow(scene);
 +            // pyro: a cell of a positioned row or row group paints their backgrounds first.
 +            if cx.context.backgrounds && !hidden {
 +                cx.draw_positioned_table_part_backgrounds(scene);
-             }
--            NodeData::Document(_) => {}
--            // NodeData::Doctype => {}
--            NodeData::Comment { .. } => {} // NodeData::ProcessingInstruction { .. } => {}
++            }
 +            if cx.context.backgrounds && !is_root && self.canvas_background != Some(node.id) {
 +                if should_clip && handed.is_none() && wrapper_clip.is_none() && !is_text_input {
 +                    shared_background = cx.background_inside_overflow(&own_clip);
@@ -13566,7 +13570,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      }
  
      #[cfg(feature = "svg")]
-@@ -1229,9 +8115,101 @@
+@@ -1229,9 +8118,101 @@
          let Some(svg) = self.svg else {
              return;
          };
@@ -13670,7 +13674,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          let svg_size = svg.tree.size();
  
          let x = self.frame.content_box.origin().x;
-@@ -1253,9 +8231,20 @@
+@@ -1253,9 +8234,20 @@
  
          // Apply object-fit algorithm
          let container_size = taffy::Size { width, height };
@@ -13694,7 +13698,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          };
          let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1266,26 +8255,262 @@
+@@ -1266,26 +8258,262 @@
          let y_offset = object_position.vertical.resolve(
              CSSPixelLength::new(container_size.height - paint_size.height) / self.scale as f32,
          ) * self.scale as f32;
@@ -13967,7 +13971,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      fn with_replaced_content_clip<S: PaintScene>(
          &self,
          scene: &mut S,
-@@ -1293,15 +8518,38 @@
+@@ -1293,15 +8521,38 @@
          paint_size: taffy::Size<f32>,
          x_offset: f32,
          y_offset: f32,
@@ -14007,7 +14011,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              BlendMode::default(),
              1.0,
              self.transform,
-@@ -1310,9 +8558,320 @@
+@@ -1310,9 +8561,320 @@
              None,
              paint,
          );
@@ -14328,7 +14332,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if let Some(image) = self.element.raster_image_data() {
              let width = self.frame.content_box.width() as u32;
              let height = self.frame.content_box.height() as u32;
-@@ -1329,9 +8888,22 @@
+@@ -1329,9 +8891,22 @@
                  width: width as f32,
                  height: height as f32,
              };
@@ -14354,7 +14358,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              };
              let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1347,10 +8919,28 @@
+@@ -1347,10 +8922,28 @@
  
              let x_scale = paint_size.width as f64 / object_size.width as f64;
              let y_scale = paint_size.height as f64 / object_size.height as f64;
@@ -14383,7 +14387,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
              self.with_replaced_content_clip(
                  scene,
-@@ -1358,13 +8948,68 @@
+@@ -1358,13 +8951,68 @@
                  paint_size,
                  x_offset.px(),
                  y_offset.px(),
@@ -14453,7 +14457,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      #[cfg(feature = "custom-widget")]
      fn draw_custom_widget(&self, scene: &mut impl PaintScene) {
          if let Some(widget_scene) = self.custom_widget_scene {
-@@ -1379,26 +9024,52 @@
+@@ -1379,26 +9027,52 @@
  
      fn draw_sub_document(&self, scene: &mut impl PaintScene) {
          if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
@@ -14517,7 +14521,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          }
      }
  
-@@ -1427,6 +9098,32 @@
+@@ -1427,6 +9101,32 @@
      }
  }
  
@@ -14550,7 +14554,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
      Insets {
          x0: input.left,
-@@ -1438,6 +9135,29 @@
+@@ -1438,6 +9138,29 @@
  
  /// Convert Stylo and Taffy types into Kurbo types
  fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
@@ -14580,7 +14584,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      // Resolve and rescale
      // We have to scale since document pixels are not same same as rendered pixels
      let width: f64 = layout.size.width as f64;
-@@ -1457,12 +9177,445 @@
+@@ -1457,12 +9180,445 @@
          }
      };
      let s_border = style.get_border();
