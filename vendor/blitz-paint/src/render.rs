@@ -7350,6 +7350,16 @@ impl ElementCx<'_, '_> {
                                 }
                             }
                             if end.is_finite()
+                                && matches!(share, ColumnShare::Inside)
+                                && child_border_end <= end + 0.5
+                                && child_overflow_end <= end + 0.5
+                                && tree[child_id].column_fragments().is_none()
+                            {
+                                // A box wholly contained in this column (with no layout overflow
+                                // continuing into the next column) paints its ink overflow
+                                // (e.g. box-shadow, outline) unclipped below the column's end.
+                                range.y1 = 1e9;
+                            } else if end.is_finite()
                                 && (child_border_end - end).abs() <= 0.5
                                 && child_overflow_end > end + 0.01
                             {
