@@ -1317,7 +1317,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "-webkit-scrollbar-button" => WebkitScrollbarButton,
             "-webkit-scrollbar-corner" => WebkitScrollbarCorner,
             "-webkit-resizer" => WebkitResizer,
-            "placeholder" => Placeholder,
+            "placeholder" | "-webkit-input-placeholder" => Placeholder,
             "-servo-text-control-inner-container" => {
                 if !self.in_user_agent_stylesheet() {
                     return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))

@@ -17,7 +17,7 @@ use style::{
             color::GenericColor,
             image::{
                 EndingShape, GenericCircle, GenericEllipse, GenericEndingShape, GenericGradient,
-                GenericGradientItem, GradientFlags, ShapeExtent,
+                GenericGradientItem, GradientCompatMode, GradientFlags, ShapeExtent,
             },
             position::GenericPosition,
         },
@@ -33,6 +33,7 @@ type LinearGradient<'a> = (
     &'a LineDirection,
     &'a [GradientItem<LengthPercentage>],
     GradientFlags,
+    GradientCompatMode,
 );
 type RadialGradient<'a> = (
     &'a EndingShape<NonNegative<CSSPixelLength>, NonNegative<LengthPercentage>>,
@@ -63,10 +64,10 @@ pub(crate) fn to_peniko_gradient(
             direction,
             items,
             flags,
+            compat_mode,
             color_interpolation_method,
-            ..
         } => linear_gradient(
-            (direction, items, *flags),
+            (direction, items, *flags, *compat_mode),
             *color_interpolation_method,
             origin_rect,
             bounding_box,
@@ -130,7 +131,8 @@ fn linear_gradient(
     scale: f64,
     current_color: &AbsoluteColor,
 ) -> (peniko::Gradient, Option<Affine>) {
-    let (direction, items, flags) = gradient;
+    let (direction, items, flags, compat_mode) = gradient;
+    let legacy = compat_mode != GradientCompatMode::Modern;
 
     // pyro: the line goes through the centre of the gradient's box (its tile), not of the
     // element's border box: a tile larger than the box (`background-size: 230px 50px` on a
@@ -139,7 +141,13 @@ fn linear_gradient(
     let center = rect.center();
     let (start, end) = match direction {
         LineDirection::Angle(angle) => {
-            let angle = -angle.radians64() + std::f64::consts::PI;
+            // Legacy `-webkit-`/`-moz-linear-gradient` angles have 0deg pointing east and
+            // increase counter-clockwise (modern = 90deg - legacy).
+            let angle = if legacy {
+                angle.radians64() + std::f64::consts::FRAC_PI_2
+            } else {
+                -angle.radians64() + std::f64::consts::PI
+            };
             let offset_length =
                 rect.width() / 2.0 * angle.sin().abs() + rect.height() / 2.0 * angle.cos().abs();
             let offset_vec = Vec2::new(angle.sin(), angle.cos()) * offset_length;
@@ -148,18 +156,20 @@ fn linear_gradient(
         LineDirection::Horizontal(horizontal) => {
             let start = Point::new(rect.x0, rect.y0 + rect.height() / 2.0);
             let end = Point::new(rect.x1, rect.y0 + rect.height() / 2.0);
-            match horizontal {
+            let (s, e) = match horizontal {
                 HorizontalPositionKeyword::Right => (start, end),
                 HorizontalPositionKeyword::Left => (end, start),
-            }
+            };
+            if legacy { (e, s) } else { (s, e) }
         }
         LineDirection::Vertical(vertical) => {
             let start = Point::new(rect.x0 + rect.width() / 2.0, rect.y0);
             let end = Point::new(rect.x0 + rect.width() / 2.0, rect.y1);
-            match vertical {
+            let (s, e) = match vertical {
                 VerticalPositionKeyword::Top => (end, start),
                 VerticalPositionKeyword::Bottom => (start, end),
-            }
+            };
+            if legacy { (e, s) } else { (s, e) }
         }
         LineDirection::Corner(horizontal, vertical) => {
             // pyro: "to <corner>" (CSS Images 3 §3.1.1): the line through the centre whose
@@ -181,7 +191,8 @@ fn linear_gradient(
                 let dir = Vec2::new(sign_x * h / norm, sign_y * w / norm);
                 let half = (w / 2.0) * dir.x.abs() + (h / 2.0) * dir.y.abs();
                 let mid = rect.center();
-                (mid - dir * half, mid + dir * half)
+                let (s, e) = (mid - dir * half, mid + dir * half);
+                if legacy { (e, s) } else { (s, e) }
             } else {
                 (rect.center(), rect.center())
             }
