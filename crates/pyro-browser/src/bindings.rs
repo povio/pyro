@@ -1918,6 +1918,14 @@ pub(crate) fn create(
     bindings.set_popups_sandboxed(frame.sandbox.popups_blocked);
     bindings.set_navigation_sandboxed(frame.sandbox.navigation_blocked);
     bindings.set_document_domain_sandboxed(frame.sandbox.document_domain_blocked);
+    // HTML: `about:blank` / `about:srcdoc` inherits its initiator/parent's origin including
+    // its `document.domain` (when not sandboxed with an opaque origin).
+    if page.child.is_some() && !frame.sandbox.opaque && (url == "about:blank" || url == "about:srcdoc") {
+        let parent_key = host.parent_key(page);
+        if let Some(domain) = host.page_dom(parent_key).and_then(|p| p.document_domain()) {
+            bindings.set_document_domain(domain);
+        }
+    }
     bindings.set_forms_sandboxed(frame.sandbox.forms_blocked);
     bindings.set_storage_access_sandboxed(frame.sandbox.storage_access_blocked);
     bindings.set_presentation_sandboxed(frame.sandbox.presentation_blocked);
