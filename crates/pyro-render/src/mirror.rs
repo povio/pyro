@@ -512,20 +512,44 @@ impl Mirror {
         self.keys.get(slot).filter(|(at, _)| *at == id && id != NodeId::default()).map(|&(_, key)| key)
     }
 
-    /// pyro: the key of `id`, or its parent's key tagged with `::before` / `::after` bits.
+    /// pyro: the key of `id`, or its originating element's key tagged with `::before` / `::after` / `::first-letter` bits.
     pub(crate) fn key_or_pseudo(&self, id: NodeId) -> Option<u64> {
         if let Some(key) = self.key_of(id) {
             return Some(key);
         }
         let parent_id = self.doc.get_node(id)?.parent?;
-        let parent_key = self.key_of(parent_id)?;
-        let parent = self.doc.get_node(parent_id)?;
-        if parent.before() == Some(id) {
-            Some(parent_key | (1 << 62))
-        } else if parent.after() == Some(id) {
-            Some(parent_key | (2 << 62))
-        } else {
-            None
+        if let Some(parent_key) = self.key_of(parent_id) {
+            let parent = self.doc.get_node(parent_id)?;
+            if parent.before() == Some(id) {
+                return Some(parent_key | (1 << 62));
+            } else if parent.after() == Some(id) {
+                return Some(parent_key | (2 << 62));
+            } else if parent.element_data().is_some_and(|e| e.first_letter == Some(id)) {
+                return Some(parent_key | (3 << 62));
+            }
+        }
+        // `::first-letter` may have an inline child as `node.parent` while living on an ancestor block's `first_letter`.
+        let mut cur = Some(parent_id);
+        while let Some(anc_id) = cur {
+            let anc = self.doc.get_node(anc_id)?;
+            if anc.element_data().is_some_and(|e| e.first_letter == Some(id)) {
+                return Some(self.key_of(anc_id)? | (3 << 62));
+            }
+            cur = anc.parent;
+        }
+        None
+    }
+
+    /// pyro: resolves a key returned by [`Self::key_or_pseudo`] back to its Blitz `NodeId`.
+    pub(crate) fn node_or_pseudo(&self, key: u64) -> Option<NodeId> {
+        let tag = key >> 62;
+        let base = self.node(key & !(3 << 62))?;
+        match tag {
+            0 => Some(base),
+            1 => self.doc.get_node(base)?.before(),
+            2 => self.doc.get_node(base)?.after(),
+            3 => self.doc.get_node(base)?.element_data()?.first_letter,
+            _ => None,
         }
     }
 
@@ -537,7 +561,7 @@ impl Mirror {
         }
         self.doc.paint_worklet_images.clear();
         for img in images {
-            let Some(node_id) = self.node(img.key) else { continue };
+            let Some(node_id) = self.node_or_pseudo(img.key) else { continue };
             if img.rgba.len() != img.width as usize * img.height as usize * 4 {
                 continue;
             }

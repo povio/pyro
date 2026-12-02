@@ -1861,6 +1861,7 @@ impl Renderer {
         let mut control = None;
         let mut transitions = Vec::new();
         let mut pseudo_scrolls: Vec<(blitz_dom::NodeId, u8, (f64, f64))> = Vec::new();
+        let mut pseudo_paint_worklets: Vec<(blitz_dom::NodeId, u8, blitz_dom::PaintWorkletSlot, Arc<blitz_dom::node::RasterImageData>)> = Vec::new();
         let mut video_cue_nodes: Vec<(blitz_dom::NodeId, &str)> = Vec::new();
         if !snap.video_cues.is_empty() {
             let _ = self.ensure_fonts();
@@ -1948,6 +1949,22 @@ impl Renderer {
                         }
                         m.set_canvases(&snap.canvases);
                         m.set_paint_worklets(&snap.paint_worklets);
+                        // pyro: `::before` / `::after` / `::first-letter` boxes may be created
+                        // anew by the settle below; install their paint worklet images again after.
+                        for img in &snap.paint_worklets {
+                            let tag = (img.key >> 62) as u8;
+                            if tag == 0 || img.rgba.len() != img.width as usize * img.height as usize * 4 {
+                                continue;
+                            }
+                            let Some(owner) = m.node(img.key & !(3 << 62)) else { continue };
+                            let slot = match img.slot {
+                                pyro_dom::geometry::PaintWorkletSlot::Background(i) => blitz_dom::PaintWorkletSlot::Background(i),
+                                pyro_dom::geometry::PaintWorkletSlot::BorderImage => blitz_dom::PaintWorkletSlot::BorderImage,
+                                pyro_dom::geometry::PaintWorkletSlot::Mask(i) => blitz_dom::PaintWorkletSlot::Mask(i),
+                            };
+                            let raster = Arc::new(blitz_dom::node::RasterImageData::new(img.width, img.height, img.rgba.clone()));
+                            pseudo_paint_worklets.push((owner, tag, slot, raster));
+                        }
                         m.set_popover_anchors(&snap.popover_anchors);
                         // The selection's text nodes, both in the document.
                         let selection_paint = selection;
@@ -2113,6 +2130,18 @@ impl Renderer {
                     *node.scroll_offset_mut() = offset;
                     node.scroll_offset_changed();
                 }
+            }
+        }
+        for (owner, tag, slot, raster) in pseudo_paint_worklets {
+            let Some(node) = doc.get_node(owner) else { continue };
+            let id = match tag {
+                1 => node.before(),
+                2 => node.after(),
+                3 => node.element_data().and_then(|e| e.first_letter),
+                _ => None,
+            };
+            if let Some(id) = id {
+                doc.paint_worklet_images.insert((id, slot), raster);
             }
         }
         if let (Some(mirrored), Some(resolving)) = (mirrored, resolving) {
