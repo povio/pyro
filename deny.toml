@@ -71,6 +71,7 @@ exceptions = [
     { allow = ["AGPL-3.0-only"], crate = "pyro-runtime" },
     { allow = ["AGPL-3.0-only"], crate = "pyro-vpx-sys" },
     { allow = ["AGPL-3.0-only"], crate = "pyro-webapi" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-webapi-crypto" },
 ]
 
 [bans]
