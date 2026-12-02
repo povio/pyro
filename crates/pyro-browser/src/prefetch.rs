@@ -879,6 +879,7 @@ mod tests {
                 context: ContextId(0),
                 page: PageId(1),
                 initiator_loader: String::new(),
+                initiator_doc: None,
                 initiator: Url::parse("https://a.test/").unwrap(),
                 cross_site: false,
                 via_worker: false,

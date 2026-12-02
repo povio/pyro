@@ -1138,7 +1138,7 @@ fn image_bitmaps_and_offscreen_canvases_cross_to_a_worker_and_back() {
     let r = t.run_until(Some(Instant::now() + Duration::from_secs(5)), |_| dom.canvas_bitmaps().len() == 2);
     assert_eq!(r, pyro_runtime::RunOutcome::Done);
     let snapshot = dom.render_snapshot("about:blank", None);
-    let (_, w, h, rgba) = snapshot.canvases.iter().find(|(_, w, _, _)| *w == 6).expect("placeholder frame");
+    let (_, w, h, rgba, _) = snapshot.canvases.iter().find(|(_, w, _, _, _)| *w == 6).expect("placeholder frame");
     assert_eq!((*w, *h), (6, 3));
     assert_eq!(&rgba[..4], &[0, 0, 255, 255]);
     assert_eq!(&rgba[2 * 4..3 * 4], &[0, 0, 0, 0]);
