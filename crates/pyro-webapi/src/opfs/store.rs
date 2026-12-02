@@ -23,6 +23,46 @@ impl From<BucketError> for Error {
 /// outstanding transactional write buffers. A sparse extension is charged
 /// for its zero-filled bytes before memory is allocated.
 pub(crate) const QUOTA: u64 = 64 * 1024 * 1024;
+/// Per-file metadata overhead charged to named storage buckets so tight
+/// bucket quotas account for directory/file entry metadata like Chromium's OPFS.
+const FILE_ENTRY_OVERHEAD: u64 = 64;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ChangeType {
+    Appeared,
+    Disappeared,
+    Modified,
+    Moved,
+}
+
+impl ChangeType {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Appeared => "appeared",
+            Self::Disappeared => "disappeared",
+            Self::Modified => "modified",
+            Self::Moved => "moved",
+        }
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct ChangeRecord {
+    pub(crate) root: Handle,
+    pub(crate) changed_handle: Option<Handle>,
+    pub(crate) relative_path_components: Vec<String>,
+    pub(crate) relative_path_moved_from: Option<Vec<String>>,
+    pub(crate) kind: ChangeType,
+}
+
+pub(crate) type ObserverCallback = Arc<dyn Fn(Vec<ChangeRecord>) + Send + Sync>;
+
+struct Watch {
+    observer_id: u64,
+    root: Handle,
+    recursive: bool,
+    notify: ObserverCallback,
+}
 
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(|e| e.into_inner())
@@ -148,6 +188,7 @@ struct Tree {
     reserved: BTreeSet<Path>,
     used: u64,
     staged: u64,
+    watches: Vec<Watch>,
 }
 
 impl Default for Tree {
@@ -158,11 +199,106 @@ impl Default for Tree {
             reserved: BTreeSet::new(),
             used: 0,
             staged: 0,
+            watches: Vec::new(),
+        }
+    }
+}
+
+fn match_watch(watch_path: &[String], watch_kind: Kind, recursive: bool, target: &[String]) -> Option<Vec<String>> {
+    match watch_kind {
+        Kind::File => (target == watch_path).then(Vec::new),
+        Kind::Directory => {
+            let rel = target.strip_prefix(watch_path)?;
+            if recursive || rel.len() <= 1 {
+                Some(rel.to_vec())
+            } else {
+                None
+            }
         }
     }
 }
 
 impl Tree {
+    fn collect_simple_notifications(
+        &self,
+        tree_arc: &Arc<Mutex<Tree>>,
+        origin: &Arc<str>,
+        path: &[String],
+        entry_kind: Kind,
+        change: ChangeType,
+    ) -> Vec<(ObserverCallback, ChangeRecord)> {
+        if self.watches.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for w in &self.watches {
+            let root_path = lock(&w.root.path).clone();
+            if let Some(rel) = match_watch(&root_path, w.root.kind, w.recursive, path) {
+                let changed_handle = match change {
+                    ChangeType::Disappeared => None,
+                    _ => Some(Handle::new(tree_arc.clone(), path.to_vec(), entry_kind, origin.clone())),
+                };
+                out.push((
+                    w.notify.clone(),
+                    ChangeRecord {
+                        root: w.root.clone(),
+                        changed_handle,
+                        relative_path_components: rel,
+                        relative_path_moved_from: None,
+                        kind: change,
+                    },
+                ));
+            }
+        }
+        out
+    }
+
+    fn collect_move_notifications(
+        &self,
+        tree_arc: &Arc<Mutex<Tree>>,
+        origin: &Arc<str>,
+        from: &[String],
+        to: &[String],
+        entry_kind: Kind,
+    ) -> Vec<(ObserverCallback, ChangeRecord)> {
+        if self.watches.is_empty() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for w in &self.watches {
+            let root_path = lock(&w.root.path).clone();
+            let from_rel = match_watch(&root_path, w.root.kind, w.recursive, from);
+            let to_rel = match_watch(&root_path, w.root.kind, w.recursive, to);
+            let record = match (from_rel, to_rel) {
+                (Some(from_r), Some(to_r)) => Some(ChangeRecord {
+                    root: w.root.clone(),
+                    changed_handle: Some(Handle::new(tree_arc.clone(), to.to_vec(), entry_kind, origin.clone())),
+                    relative_path_components: to_r,
+                    relative_path_moved_from: Some(from_r),
+                    kind: ChangeType::Moved,
+                }),
+                (Some(from_r), None) => Some(ChangeRecord {
+                    root: w.root.clone(),
+                    changed_handle: None,
+                    relative_path_components: from_r,
+                    relative_path_moved_from: None,
+                    kind: ChangeType::Disappeared,
+                }),
+                (None, Some(to_r)) => Some(ChangeRecord {
+                    root: w.root.clone(),
+                    changed_handle: Some(Handle::new(tree_arc.clone(), to.to_vec(), entry_kind, origin.clone())),
+                    relative_path_components: to_r,
+                    relative_path_moved_from: None,
+                    kind: ChangeType::Appeared,
+                }),
+                (None, None) => None,
+            };
+            if let Some(rec) = record {
+                out.push((w.notify.clone(), rec));
+            }
+        }
+        out
+    }
     fn active(&self) -> Result<()> {
         if let Some(bucket) = &self.bucket {
             bucket.check()?;
@@ -376,18 +512,61 @@ impl Handle {
         }
         tree.dir_mut(&path)?;
         path.push(name.to_owned());
+        let mut notifications = Vec::new();
         if let Some(entry) = tree.entries.get(&path) {
             if entry.kind() != kind {
                 return Err(Error::WrongKind);
             }
         } else if create {
             tree.check_reservation(&path)?;
+            if kind == Kind::File {
+                tree.charge(0, FILE_ENTRY_OVERHEAD)?;
+            }
             tree.dir_mut(&path[..path.len() - 1])?.insert(name.to_owned());
             tree.entries.insert(path.clone(), Entry::new(kind));
+            notifications = tree.collect_simple_notifications(
+                &self.tree,
+                &self.origin,
+                &path,
+                kind,
+                ChangeType::Appeared,
+            );
         } else {
             return Err(Error::Missing);
         }
+        drop(tree);
+        for (cb, rec) in notifications {
+            cb(vec![rec]);
+        }
         Ok(Self::new(self.tree.clone(), path, kind, self.origin.clone()))
+    }
+
+    pub(crate) fn observe(&self, observer_id: u64, recursive: bool, notify: ObserverCallback) -> Result<()> {
+        let mut tree = lock(&self.tree);
+        tree.active()?;
+        let path = lock(&self.path).clone();
+        if !tree.entries.contains_key(&path) {
+            return Err(Error::Missing);
+        }
+        // Replace existing watch for same observer + handle if present.
+        tree.watches.retain(|w| !(w.observer_id == observer_id && w.root.is_same_entry_unlocked(&self.tree, self.kind, &path)));
+        tree.watches.push(Watch { observer_id, root: self.clone(), recursive, notify });
+        Ok(())
+    }
+
+    pub(crate) fn unobserve(&self, observer_id: u64) {
+        let mut tree = lock(&self.tree);
+        let path = lock(&self.path).clone();
+        tree.watches.retain(|w| !(w.observer_id == observer_id && w.root.is_same_entry_unlocked(&self.tree, self.kind, &path)));
+    }
+
+    pub(crate) fn disconnect_observer(&self, observer_id: u64) {
+        let mut tree = lock(&self.tree);
+        tree.watches.retain(|w| w.observer_id != observer_id);
+    }
+
+    fn is_same_entry_unlocked(&self, tree: &Arc<Mutex<Tree>>, kind: Kind, path: &[String]) -> bool {
+        Arc::ptr_eq(&self.tree, tree) && self.kind == kind && *lock(&self.path) == path
     }
 
     pub(crate) fn next(&self, after: Option<&str>) -> Result<Option<(String, Self)>> {
@@ -489,7 +668,7 @@ impl Handle {
         if let Some(path) = second {
             tree.reserved.insert(path.clone());
         }
-        Mutation { tree: self.tree.clone(), plan: Some(plan) }
+        Mutation { tree: self.tree.clone(), origin: self.origin.clone(), plan: Some(plan) }
     }
 
     pub(crate) fn snapshot(&self) -> Result<(Vec<u8>, i64)> {
@@ -540,7 +719,17 @@ impl Handle {
         file.acquire(mode)?;
         let pending = keep.map(|copy| if copy { file.bytes.clone() } else { Vec::new() });
         tree.staged += size as u64;
-        Ok(Lease { tree: self.tree.clone(), path, mode, pending, reservation, cursor: 0, closed: false })
+        Ok(Lease {
+            tree: self.tree.clone(),
+            origin: self.origin.clone(),
+            path,
+            mode,
+            pending,
+            reservation,
+            cursor: 0,
+            closed: false,
+            dirty: false,
+        })
     }
 }
 
@@ -570,6 +759,7 @@ impl Plan {
 /// task commits them together. Dropping the task releases its reservations.
 pub(crate) struct Mutation {
     tree: Arc<Mutex<Tree>>,
+    origin: Arc<str>,
     plan: Option<Plan>,
 }
 
@@ -579,10 +769,11 @@ impl Mutation {
         let mut tree = lock(&self.tree);
         plan.release(&mut tree);
         tree.active()?;
+        let mut notifications = Vec::new();
         match plan {
             Plan::Remove { path, deleted } => {
                 let removed = deleted.iter().filter_map(|key| match &tree.entries.get(key)?.data {
-                    Data::File(file) => Some(file.bytes.len() as u64),
+                    Data::File(file) => Some(file.bytes.len() as u64 + FILE_ENTRY_OVERHEAD),
                     Data::Directory(_) => None,
                 }).sum();
                 tree.charge(removed, 0)?;
@@ -590,8 +781,20 @@ impl Mutation {
                     tree.dir_mut(parent)?.remove(name);
                 }
                 for key in deleted {
-                    if let Some(Entry { data: Data::File(file), .. }) = tree.entries.remove(&key) {
-                        tree.used -= file.bytes.len() as u64;
+                    if let Some(entry) = tree.entries.remove(&key) {
+                        let kind = entry.kind();
+                        if let Data::File(file) = entry.data {
+                            tree.used -= file.bytes.len() as u64;
+                        }
+                        if !key.is_empty() {
+                            notifications.extend(tree.collect_simple_notifications(
+                                &self.tree,
+                                &self.origin,
+                                &key,
+                                kind,
+                                ChangeType::Disappeared,
+                            ));
+                        }
                     }
                 }
                 if path.is_empty() {
@@ -602,17 +805,23 @@ impl Mutation {
                 let (old_name, old_parent) = source.split_last().expect("files have a parent");
                 let (new_name, new_parent) = target.split_last().expect("files have a parent");
                 if let Some(Entry { data: Data::File(previous), .. }) = tree.entries.get(&target) {
-                    tree.charge(previous.bytes.len() as u64, 0)?;
+                    tree.charge(previous.bytes.len() as u64 + FILE_ENTRY_OVERHEAD, 0)?;
                 }
                 tree.dir_mut(old_parent)?.remove(old_name);
                 tree.dir_mut(new_parent)?.insert(new_name.clone());
                 let file = tree.entries.remove(&source).expect("reserved source exists");
+                let kind = file.kind();
                 if let Some(Entry { data: Data::File(previous), .. }) = tree.entries.insert(target.clone(), file) {
                     tree.used -= previous.bytes.len() as u64;
                 }
-                *lock(&locator) = target;
+                *lock(&locator) = target.clone();
+                notifications = tree.collect_move_notifications(&self.tree, &self.origin, &source, &target, kind);
             }
             Plan::Move { .. } => {}
+        }
+        drop(tree);
+        for (cb, rec) in notifications {
+            cb(vec![rec]);
         }
         Ok(())
     }
@@ -646,12 +855,14 @@ impl std::fmt::Display for Error {
 /// cursor belongs to this handle, including for shared read/write modes.
 pub(crate) struct Lease {
     tree: Arc<Mutex<Tree>>,
+    origin: Arc<str>,
     path: Path,
     mode: LockMode,
     pending: Option<Vec<u8>>,
     reservation: Option<Reservation>,
     cursor: u64,
     closed: bool,
+    dirty: bool,
 }
 
 impl Lease {
@@ -765,11 +976,24 @@ impl Lease {
         }
         if self.pending.is_some() {
             tree.staged = tree.staged - previous as u64 + length as u64;
+            self.dirty = true;
+            Ok(())
         } else {
             tree.used = tree.used - previous as u64 + length as u64;
             tree.file_mut(&self.path)?.mtime = now_ms();
+            let notifications = tree.collect_simple_notifications(
+                &self.tree,
+                &self.origin,
+                &self.path,
+                Kind::File,
+                ChangeType::Modified,
+            );
+            drop(tree);
+            for (cb, rec) in notifications {
+                cb(vec![rec]);
+            }
+            Ok(())
         }
-        Ok(())
     }
 
     pub(crate) fn seek(&mut self, at: u64) -> Result<()> {
@@ -809,6 +1033,7 @@ impl Lease {
             return Ok(());
         }
         tree.active().map_err(|_| Error::Closed)?;
+        let mut notifications = Vec::new();
         if let Some(buffer) = pending {
             let next = buffer.len() as u64;
             let old = tree.file_mut(&self.path)?.bytes.len() as u64;
@@ -820,6 +1045,19 @@ impl Lease {
             file.bytes = buffer;
             file.mtime = now_ms();
             tree.used = tree.used - old + next;
+            if self.dirty {
+                notifications = tree.collect_simple_notifications(
+                    &self.tree,
+                    &self.origin,
+                    &self.path,
+                    Kind::File,
+                    ChangeType::Modified,
+                );
+            }
+        }
+        drop(tree);
+        for (cb, rec) in notifications {
+            cb(vec![rec]);
         }
         Ok(())
     }
@@ -878,24 +1116,26 @@ mod tests {
     #[test]
     fn named_bucket_quota_accounts_for_staging_competing_writers_and_removal() {
         let catalog = Catalog::default();
-        let bucket = catalog.open(&storage_key(), "files", Options { quota: Some(6), ..Options::default() }).unwrap();
+        let bucket = catalog
+            .open(&storage_key(), "files", Options { quota: Some(6 + FILE_ENTRY_OVERHEAD), ..Options::default() })
+            .unwrap();
         let root = bucket.opfs.root(&bucket.origin);
         let file = root.get("f", Kind::File, true).unwrap();
         let mut sync = file.sync(Mode::ReadWrite).unwrap();
         sync.write(b"12345", None).unwrap();
         assert_eq!(sync.write(b"xx", None), Err(Error::Quota));
-        assert_eq!(bucket.estimate().unwrap().file_system, 5);
+        assert_eq!(bucket.estimate().unwrap().file_system, 5 + FILE_ENTRY_OVERHEAD);
         sync.close().unwrap();
         let mut first = file.writable(true, false).unwrap();
         let mut second = file.writable(false, false).unwrap();
         first.write(b"6", Some(5)).unwrap();
-        assert_eq!(bucket.estimate().unwrap().usage, 5);
+        assert_eq!(bucket.estimate().unwrap().usage, 5 + FILE_ENTRY_OVERHEAD);
         assert_eq!(bucket.lease.charge(Endpoint::Caches, 0, 1), Err(BucketError::QuotaExceeded));
         second.close().unwrap();
         bucket.lease.charge(Endpoint::Caches, 0, 5).unwrap();
         assert_eq!(first.close(), Err(Error::Quota));
         assert!(file.snapshot().unwrap().0.is_empty());
-        assert_eq!(bucket.estimate().unwrap().file_system, 0);
+        assert_eq!(bucket.estimate().unwrap().file_system, FILE_ENTRY_OVERHEAD);
 
         let mut abandoned = file.writable(false, true).unwrap();
         abandoned.write(b"x", None).unwrap();
@@ -903,7 +1143,7 @@ mod tests {
         let mut writer = file.writable(false, false).unwrap();
         writer.write(b"y", None).unwrap();
         writer.close().unwrap();
-        assert_eq!(bucket.estimate().unwrap().usage, 6);
+        assert_eq!(bucket.estimate().unwrap().usage, 6 + FILE_ENTRY_OVERHEAD);
         root.reserve_remove_entry("f", false).unwrap().commit().unwrap();
         assert_eq!(bucket.estimate().unwrap().usage, 5);
     }
