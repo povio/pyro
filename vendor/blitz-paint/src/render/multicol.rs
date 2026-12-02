@@ -40,6 +40,13 @@ impl ElementCx<'_, '_> {
         let outer_pass = self.context.multicol_pass.replace(Some((self.node.id, false)));
         let row_spanners = self.context.dom.as_ref().column_spanners_in_order(self.node.id);
         let mut spanner_row = 0usize;
+        // pyro: when any paint child has a relative offset or transform (`subtree_has_post_frag_offset`),
+        // its post-fragmentation offset can move it into `clip_rect` from a column whose pre-offset
+        // `shown` rect lies outside `clip_rect` (WPT css-break `out-of-flow-in-multicolumn-058`, `-062`, `-090`).
+        let has_post_frag = self.node.paint_children.borrow().as_deref().is_some_and(|children| {
+            let tree = self.context.dom.as_ref().tree();
+            children.iter().any(|&c| super::subtree_has_post_frag_offset(tree, c, true))
+        });
         // pyro: and after them the table header and footer groups repeated in some of them
         // (`ColumnFragments::repeated`): each a piece of the strip painted as a column of its own.
         for fragment in columns.fragments.iter().chain(columns.repeated.iter()) {
@@ -94,10 +101,10 @@ impl ElementCx<'_, '_> {
             // The column's part of what is visible, for culling its content; a column out of
             // sight is not painted (`Rect::intersect` never gives a negative size: overlap it is).
             let shown = (screen * transform).transform_rect_bbox(range);
-            if !single && !clip_rect.overlaps(shown) {
+            if !single && !has_post_frag && !clip_rect.overlaps(shown) {
                 continue;
             }
-            let column_clip = clip_rect.intersect(shown);
+            let column_clip = if has_post_frag { clip_rect } else { clip_rect.intersect(shown) };
             let pushed = self.context.layer_manager.maybe_push_layer(
                 scene,
                 !single,
@@ -113,6 +120,10 @@ impl ElementCx<'_, '_> {
                 .context
                 .inline_column_range
                 .replace((!single && vertical.is_none()).then_some((self.node.id, fragment.start, fragment.end)));
+            let outer_transform_range = self
+                .context
+                .transform_column_range
+                .replace((!single).then_some((self.node.id, fragment.start, fragment.end)));
             // (A spanner's row, unclipped in the block axis, shows its spanner alone: not the
             // container's own lines, which are the columns', nor its marker, unless the row is
             // its first fragment: WPT css-multicol `multicol-list-item-005`,
@@ -182,6 +193,7 @@ impl ElementCx<'_, '_> {
             // (Kept while the column's boxes paint too: an inline root below the container
             // records its positioned boxes for the column as the container's own lines do.)
             self.context.inline_column_range.set(outer_inline_range);
+            self.context.transform_column_range.set(outer_transform_range);
             if !unclipped {
                 self.context.layer_manager.maybe_pop_layer(scene, pushed);
             }
