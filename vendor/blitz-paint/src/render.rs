@@ -2886,7 +2886,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
         let legend = self.dom.as_ref().get_node(legend)?.final_layout();
         let outer = legend.size.height + legend.margin.top + legend.margin.bottom;
-        Some(((outer - layout.border.top) / 2.0).max(0.0))
+        Some(((outer - layout.border.top) / 2.0).max(0.0).round())
     }
 
     /// pyro: a fieldset's rendered legend's border box (in the fieldset's border-box space, CSS px),
