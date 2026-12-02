@@ -131,10 +131,7 @@ pub(super) fn resolve_baseline_shims(
             // pyro: an orthogonal item without a baseline in the inline axis synthesizes one at its line-under side:
             // the physical left of a vertical item in a horizontal grid (`synthesis.width`: its start in `ltr`; WPT
             // css-grid `grid-self-baseline-changes-grid-area-size-009/012`, `grid-self-baseline-006`), the bottom of
-            // a horizontal item in a vertical grid (its end; `subgrid/subgrid-baseline-002`).
-            // A parallel item in the inline axis of a vertical non-sideways grid synthesizes a central baseline (`0.5`;
-            // WPT css-grid `grid-justify-baseline-003`, `-004`).
-            (None, _) if axis == AbstractAxis::Inline && synthesis.height == 0.5 => size * 0.5,
+            // a horizontal item in a vertical grid (its end; `subgrid/subgrid-baseline-002`)
             _ => size * synthesis.get(axis),
         };
         let (margin_start, margin_end) = match axis {

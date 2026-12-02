@@ -496,18 +496,11 @@ impl crate::BaseDocument {
         }
         let root = root?;
         let source = self.with_svg_sprites(root.svg_source());
-        // Unwrap the outer `<svg ...>...</svg>` into `<g>...</g>` inside `<defs>`: an outer
-        // `<svg width="0" height="0">` inside `<defs>` is dropped by usvg, which would drop
-        // `<filter>`/`<mask>`/`<clipPath>` elements defined inside hidden 0x0 `<svg>` containers.
-        let inner = source
-            .find('>')
-            .and_then(|open_end| source.rfind("</svg>").filter(|&close| close > open_end).map(|close| &source[open_end + 1..close]))
-            .unwrap_or(&source);
         // pyro: `content` in a group anyrender_svg knows a box's reference by (its masks of
         // opaque shapes are drawn as the shapes).
         let document = format!(
             "<svg xmlns=\"http://www.w3.org/2000/svg\" xmlns:xlink=\"http://www.w3.org/1999/xlink\" \
-             width=\"{width}\" height=\"{height}\"><defs>{inner}</defs><g id=\"__pyro_box_reference\">{content}</g></svg>"
+             width=\"{width}\" height=\"{height}\"><defs>{source}</defs><g id=\"__pyro_box_reference\">{content}</g></svg>"
         );
         crate::util::parse_svg_resources(document.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget).ok()
     }

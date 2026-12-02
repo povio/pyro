@@ -2549,6 +2549,7 @@ impl LayoutPassState<'_> {
                         ),
                         _ if is_image
                             && !loaded
+                            && element_data.content_image.is_none()
                             && (element_data.image_failed || is_image_input(element_data))
                             && element_data.attr(local_name!("alt")).is_none() =>
                         {

@@ -235,7 +235,10 @@ impl LayoutPassState<'_> {
         let style = self.child_layout_style(&self.nodes[node_id]);
         if quirks_percent_height {
             let raw = style.size().height.into_raw();
-            if raw.tag() != taffy::CompactLength::PERCENT_TAG && !raw.is_plain_calc() {
+            if raw.tag() != taffy::CompactLength::PERCENT_TAG
+                && raw.tag() != taffy::CompactLength::STRETCH_TAG
+                && !raw.is_plain_calc()
+            {
                 outer.parent_size.height = None;
             }
         }

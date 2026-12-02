@@ -5205,10 +5205,10 @@ index b84e8751..99ef91ed 100644
  /// The offset applied to an item in a single axis by its `inset` if it is `position: relative`
 diff --git a/src/compute/grid/baseline.rs b/src/compute/grid/baseline.rs
 new file mode 100644
-index 00000000..c8e6e28b
+index 00000000..578aa675
 --- /dev/null
 +++ b/src/compute/grid/baseline.rs
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,184 @@
 +//! pyro: baseline self-alignment of grid items in both axes (css-align-3 §9, css-grid-1 §11.5 step 1).
 +//!
 +//! Items with `align-self` (block axis) or `justify-self` (inline axis) `baseline` / `last baseline` form
@@ -5342,10 +5342,7 @@ index 00000000..c8e6e28b
 +            // pyro: an orthogonal item without a baseline in the inline axis synthesizes one at its line-under side:
 +            // the physical left of a vertical item in a horizontal grid (`synthesis.width`: its start in `ltr`; WPT
 +            // css-grid `grid-self-baseline-changes-grid-area-size-009/012`, `grid-self-baseline-006`), the bottom of
-+            // a horizontal item in a vertical grid (its end; `subgrid/subgrid-baseline-002`).
-+            // A parallel item in the inline axis of a vertical non-sideways grid synthesizes a central baseline (`0.5`;
-+            // WPT css-grid `grid-justify-baseline-003`, `-004`).
-+            (None, _) if axis == AbstractAxis::Inline && synthesis.height == 0.5 => size * 0.5,
++            // a horizontal item in a vertical grid (its end; `subgrid/subgrid-baseline-002`)
 +            _ => size * synthesis.get(axis),
 +        };
 +        let (margin_start, margin_end) = match axis {
@@ -8869,7 +8866,7 @@ index 00000000..9f036648
 +        })
 +}
 diff --git a/src/compute/grid/track_sizing.rs b/src/compute/grid/track_sizing.rs
-index 18063621..2baca3f1 100644
+index 18063621..753845cb 100644
 --- a/src/compute/grid/track_sizing.rs
 +++ b/src/compute/grid/track_sizing.rs
 @@ -1,12 +1,12 @@
@@ -9184,7 +9181,7 @@ index 18063621..2baca3f1 100644
          if !is_flex && batch_span == 1 {
              for item in batch.iter_mut() {
                  let track_index = item.placement_indexes(axis).start + 1;
-@@ -617,28 +629,26 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
+@@ -617,28 +629,12 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                      // If the container size is indefinite and has not yet been resolved then percentage sized
                      // tracks are treated as auto
                      _ if track.min_track_sizing_function.behaves_as_auto(axis_inner_node_size) => {
@@ -9208,31 +9205,18 @@ index 18063621..2baca3f1 100644
 -                                axis_min_content_size.maybe_min(limit).max(axis_minimum_size)
 -                            }
 -                            _ => item_sizer.minimum_contribution(item, axis_tracks),
+-                        };
+-                        f32_max(track.base_size, space)
 +                        // pyro: the spec says that under a min- or max-content constraint the items' limited min-content
 +                        // contributions are used in place of their minimum contributions here; Blink never does (its
 +                        // intrinsic minimums are the minimum contributions alone, "kForIntrinsicMinimums"), so an item
 +                        // with `min-width: 0` (or a scroll container, whose automatic minimum is zero) adds nothing to a
 +                        // min-content sized grid (WPT css-sizing `range-percent-intrinsic-size-1`).
-+                        // Under a max-content constraint, Step 3 ("For max-content minimums") also raises auto
-+                        // tracks (whose max is not min-content) to the item's limited max-content contribution
-+                        // (WPT css-grid `grid-intrinsic-width-minmax-tracks-001`).
-+                        let min_c = item_sizer.minimum_contribution(item, axis_tracks);
-+                        let base = if axis_available_grid_space == AvailableSpace::MaxContent
-+                            && !track.max_track_sizing_function.is_min_content()
-+                        {
-+                            let max_c = item_sizer.max_content_contribution(item, axis_tracks);
-+                            let limit = track.fit_content_limit();
-+                            let limited = if limit.is_finite() { max_c.min(limit) } else { max_c };
-+                            f32_max(min_c, limited)
-+                        } else {
-+                            min_c
-                         };
--                        f32_max(track.base_size, space)
-+                        f32_max(track.base_size, base)
++                        f32_max(track.base_size, item_sizer.minimum_contribution(item, axis_tracks))
                      }
                      // Do nothing as it's not an intrinsic track sizing function
                      _ => track.base_size,
-@@ -723,7 +733,11 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
+@@ -723,7 +719,11 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
              // a scroll container), giving the automatic minimum size of scroll containers (zero) precedence over the min-content contributions.
              let space = match axis_available_grid_space {
                  AvailableSpace::MinContent | AvailableSpace::MaxContent
@@ -9245,7 +9229,7 @@ index 18063621..2baca3f1 100644
                  {
                      let axis_minimum_size = item_sizer.minimum_contribution(item, axis_tracks);
                      let axis_min_content_size = item_sizer.min_content_contribution(item, axis_tracks);
-@@ -740,7 +754,13 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
+@@ -740,7 +740,13 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                      // a definite size still spreads over `0fr` tracks in full. This is what lets a `0fr`
                      // track holding a `min-height: 0` item collapse to zero, which the
                      // `grid-template-rows: 0fr` to `1fr` collapse animation pattern relies on.
@@ -9260,7 +9244,7 @@ index 18063621..2baca3f1 100644
                          let spanned_tracks = &axis_tracks[item.track_range_excluding_lines(axis)];
                          let inflexible_sizes: f32 = spanned_tracks
                              .iter()
-@@ -751,7 +771,8 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
+@@ -751,7 +757,8 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                          let excess = f32_max(limited_min_content - inflexible_sizes, 0.0);
                          f32_max(axis_minimum_size, inflexible_sizes + excess * scale)
                      } else {
@@ -9270,7 +9254,7 @@ index 18063621..2baca3f1 100644
                      }
                  }
                  _ => item_sizer.minimum_contribution(item, axis_tracks),
-@@ -998,6 +1019,56 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
+@@ -998,6 +1005,56 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
          .for_each(|track| track.growth_limit = track.base_size);
  }
  
@@ -9327,7 +9311,7 @@ index 18063621..2baca3f1 100644
  /// The sum of the flex factors of the flexible tracks in an item's spanned track range
  #[inline(always)]
  fn crossed_flex_factor_sum(tracks: &[GridTrack]) -> f32 {
-@@ -1295,7 +1366,7 @@ fn expand_flexible_tracks<Tree: LayoutPartialTree>(
+@@ -1295,7 +1352,7 @@ fn expand_flexible_tracks<Tree: LayoutPartialTree>(
                  // that the item crosses and a space to fill of the item’s max-content contribution.
                  items
                      .iter_mut()
@@ -9336,7 +9320,7 @@ index 18063621..2baca3f1 100644
                      .map(|item| {
                          let max_content_contribution = item_sizer.max_content_contribution(item, axis_tracks);
                          let tracks = &axis_tracks[item.track_range_excluding_lines(axis)];
-@@ -1321,7 +1392,10 @@ fn expand_flexible_tracks<Tree: LayoutPartialTree>(
+@@ -1321,7 +1378,10 @@ fn expand_flexible_tracks<Tree: LayoutPartialTree>(
                  })
                  .sum();
              let axis_min_size = axis_min_size.unwrap_or(0.0);
@@ -9348,7 +9332,7 @@ index 18063621..2baca3f1 100644
              if hypothetical_grid_size < axis_min_size {
                  find_size_of_fr(axis_tracks, axis_min_size)
              } else if hypothetical_grid_size > axis_max_size {
-@@ -1334,9 +1408,20 @@ fn expand_flexible_tracks<Tree: LayoutPartialTree>(
+@@ -1334,9 +1394,20 @@ fn expand_flexible_tracks<Tree: LayoutPartialTree>(
  
      // For each flexible track, if the product of the used flex fraction and the track’s flex factor is greater
      // than the track’s base size, set its base size to that product.
@@ -9370,7 +9354,7 @@ index 18063621..2baca3f1 100644
      }
  }
  
-@@ -1413,6 +1498,7 @@ fn stretch_auto_tracks(
+@@ -1413,6 +1484,7 @@ fn stretch_auto_tracks(
      axis_tracks: &mut [GridTrack],
      axis_min_size: Option<f32>,
      axis_available_space_for_expansion: AvailableSpace,
@@ -9378,7 +9362,7 @@ index 18063621..2baca3f1 100644
  ) {
      let num_auto_tracks = axis_tracks.iter().filter(|track| track.max_track_sizing_function.is_auto()).count();
      if num_auto_tracks > 0 {
-@@ -1429,11 +1515,30 @@ fn stretch_auto_tracks(
+@@ -1429,11 +1501,30 @@ fn stretch_auto_tracks(
              }
          };
          if free_space > 0.0 {
