@@ -2741,6 +2741,9 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                    this._wasVideoReceiver = false;
                    this._readCtrl = null;
                    this._kfWaiters = [];
+                   this._frameSeq = new WeakMap();
+                   this._nextSeq = 0;
+                   this._lastWrittenSeq = 0;
                    this._readable = new ReadableStream({
                      start: (ctrl) => { this._readCtrl = ctrl; },
                    });
@@ -2750,9 +2753,11 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                        if (!fi || (this._kind && fi.kind !== this._kind)) {
                          return Promise.reject(new TypeError('Invalid encoded frame chunk.'));
                        }
-                       if (fi.written) {
+                       const seq = this._frameSeq.get(chunk);
+                       if (seq === undefined || seq <= this._lastWrittenSeq || fi.written) {
                          return Promise.resolve();
                        }
+                       this._lastWrittenSeq = seq;
                        fi.written = true;
                        const outFrame = fi.kind === 'video'
                          ? new RTCEncodedVideoFrame(efTok, { type: fi.type, data: fi.data.slice(0), meta: Object.assign({}, fi.meta) })
@@ -2775,6 +2780,7 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                        const w = this._kfWaiters.shift();
                        if (w) w(m.timestamp);
                      } else if (m.__kind === 'frame' && m.frame && this._readCtrl) {
+                       this._frameSeq.set(m.frame, ++this._nextSeq);
                        try { this._readCtrl.enqueue(m.frame); } catch (_) {}
                      }
                    };
