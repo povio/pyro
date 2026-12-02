@@ -3914,7 +3914,25 @@ impl Renderer {
         let m = self.mirrors.get(&page)?;
         let (g, id) = (self.geometry.get(&page)?, m.node(key)?);
         let node = m.doc.get_node(id)?;
-        if !g.in_layout_tree(&m.doc, id) || (!node.plane_3d().is_some_and(geometry::is_projective_plane) && g.projective(&m.doc, id).is_some()) {
+        if !g.in_layout_tree(&m.doc, id) {
+            let quads = g.element_quads(&m.doc, id)?;
+            if quads.fragments.len() > 1 {
+                let rects = quads
+                    .fragments
+                    .iter()
+                    .map(|q| {
+                        let min_x = q[0].min(q[2]).min(q[4]).min(q[6]);
+                        let max_x = q[0].max(q[2]).max(q[4]).max(q[6]);
+                        let min_y = q[1].min(q[3]).min(q[5]).min(q[7]);
+                        let max_y = q[1].max(q[3]).max(q[5]).max(q[7]);
+                        [min_x, min_y, max_x - min_x, max_y - min_y]
+                    })
+                    .collect();
+                return Some(rects);
+            }
+            return None;
+        }
+        if !node.plane_3d().is_some_and(geometry::is_projective_plane) && g.projective(&m.doc, id).is_some() {
             return None;
         }
         let pieces = g.column_rects(&m.doc, id, true)?;

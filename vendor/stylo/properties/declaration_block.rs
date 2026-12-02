@@ -1117,15 +1117,21 @@ impl PropertyDeclarationBlock {
     /// as 0; inside unresolved math the distinction can still affect the result.
     pub fn css_for_reparse(&self) -> Result<Option<CssString>, fmt::Error> {
         let mut signed = LonghandIdSet::new();
+        let mut has_legacy_var = false;
         let mut scratch = CssString::new();
         for declaration in self.declarations() {
+            if let PropertyDeclaration::WithVariables(d) = declaration {
+                if d.value.from_shorthand.is_some_and(|s| s.is_legacy_shorthand()) {
+                    has_legacy_var = true;
+                }
+            }
             let PropertyDeclarationId::Longhand(id) = declaration.id() else { continue };
             scratch.clear();
             let (result, saw_signed_zero) = crate::values::serialize_for_reparse(|| declaration.to_css(&mut scratch));
             result?;
             if saw_signed_zero { signed.insert(id); }
         }
-        if signed.is_empty() { return Ok(None); }
+        if signed.is_empty() && !has_legacy_var { return Ok(None); }
         scratch.clear();
         crate::values::serialize_for_reparse(|| self.serialize_block(&mut scratch, Some(&signed), &[])).0?;
         Ok(Some(scratch))
@@ -1210,6 +1216,8 @@ impl PropertyDeclarationBlock {
                 if shorthand.is_legacy_shorthand()
                     && !(shorthand.allows_disabled_subproperties()
                         && !NonCustomPropertyId::from(longhand_id).enabled_for_all_content())
+                    && !(signed.is_some()
+                        && declaration.with_variables_from_shorthand(shorthand).is_some())
                 {
                     // TODO(Bug 1540681): Remove when shipping line-clamp.
                     continue;

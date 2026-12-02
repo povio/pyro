@@ -319,6 +319,11 @@ pub struct Baselines {
     pub first: Option<f32>,
     /// The last baseline of the node, if any
     pub last: Option<f32>,
+    /// pyro: the CSS 2.1 §10.8.1 last baseline of a block container for `inline-block` with
+    /// `baseline-source: auto` (where scroll-container block children synthesize their bottom
+    /// margin edge and table children are skipped). Distinct from `last`, which follows CSS Align 3
+    /// (tables contribute their last baseline and scroll-container children clamp to their border box).
+    pub inline_last: Option<f32>,
     /// pyro: the first and last baselines of a node laid out in a writing mode orthogonal to its parent's
     /// (`LayoutOutput::transpose`), measured along the parent's inline axis from the node's own block-start
     /// edge. Only grid baseline alignment in the inline axis (`justify-self: baseline`) reads them.
@@ -339,6 +344,7 @@ impl Baselines {
     pub const NONE: Self = Self {
         first: None,
         last: None,
+        inline_last: None,
         orthogonal_first: None,
         orthogonal_last: None,
         dominant_first: None,
@@ -352,7 +358,7 @@ impl Baselines {
 
     /// pyro: a first and a last baseline
     pub const fn new(first: Option<f32>, last: Option<f32>) -> Self {
-        Self { first, last, ..Self::NONE }
+        Self { first, last, inline_last: last, ..Self::NONE }
     }
 
     /// pyro: the baselines as seen from a parent in an orthogonal writing mode

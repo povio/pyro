@@ -175,6 +175,8 @@ struct ElStyle {
     /// 0 start, 1 middle, 2 end.
     anchor: i8,
     baseline: String,
+    /// Positive moves the glyph toward the line-under side (down in horizontal text).
+    baseline_shift: f64,
 }
 
 struct Builder<'a> {
@@ -376,9 +378,21 @@ impl<'a> Builder<'a> {
         };
         let family = prop("font-family");
         let style = prop("font-style");
+        let font_size = if size.is_finite() { size.max(0.0) } else { 0.0 };
+        let bs_raw = prop("baseline-shift");
+        let bs = bs_raw.trim();
+        let baseline_shift = match bs {
+            "sub" => font_size * 0.2,
+            "super" => -font_size * 0.35,
+            "" | "baseline" | "0px" => 0.0,
+            _ if bs.ends_with('%') => {
+                bs.strip_suffix('%').and_then(|n| n.trim().parse::<f64>().ok()).map_or(0.0, |p| -p / 100.0 * font_size)
+            }
+            _ => -f64::from(px_value(bs)),
+        };
         let s = Rc::new(ElStyle {
             family: if family.trim().is_empty() { "serif".to_string() } else { family },
-            size: if size.is_finite() { size.max(0.0) } else { 0.0 },
+            size: font_size,
             weight: font_weight(&prop("font-weight")),
             italic: style.starts_with("italic") || style.starts_with("oblique"),
             letter_spacing: px_value(&prop("letter-spacing")),
@@ -389,6 +403,7 @@ impl<'a> Builder<'a> {
             mixed: !sideways && orientation.trim() != "sideways",
             anchor,
             baseline: prop("dominant-baseline").trim().to_string(),
+            baseline_shift,
         });
         self.styles.push((el, s.clone()));
         s
@@ -709,7 +724,7 @@ impl<'a> Builder<'a> {
                     "text-before-edge" | "text-top" => ascent[i],
                     "text-after-edge" | "text-bottom" | "ideographic" | "bottom" => -descent[i],
                     _ => 0.0,
-                };
+                } + st.baseline_shift;
                 CharBox {
                     node: entries[i].node,
                     offset: entries[i].offset,

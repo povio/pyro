@@ -634,7 +634,21 @@ fn resolve_intrinsic_track_sizes<Tree: LayoutPartialTree>(
                         // intrinsic minimums are the minimum contributions alone, "kForIntrinsicMinimums"), so an item
                         // with `min-width: 0` (or a scroll container, whose automatic minimum is zero) adds nothing to a
                         // min-content sized grid (WPT css-sizing `range-percent-intrinsic-size-1`).
-                        f32_max(track.base_size, item_sizer.minimum_contribution(item, axis_tracks))
+                        // Under a max-content constraint, Step 3 ("For max-content minimums") also raises auto
+                        // tracks (whose max is not min-content) to the item's limited max-content contribution
+                        // (WPT css-grid `grid-intrinsic-width-minmax-tracks-001`).
+                        let min_c = item_sizer.minimum_contribution(item, axis_tracks);
+                        let base = if axis_available_grid_space == AvailableSpace::MaxContent
+                            && !track.max_track_sizing_function.is_min_content()
+                        {
+                            let max_c = item_sizer.max_content_contribution(item, axis_tracks);
+                            let limit = track.fit_content_limit();
+                            let limited = if limit.is_finite() { max_c.min(limit) } else { max_c };
+                            f32_max(min_c, limited)
+                        } else {
+                            min_c
+                        };
+                        f32_max(track.base_size, base)
                     }
                     // Do nothing as it's not an intrinsic track sizing function
                     _ => track.base_size,

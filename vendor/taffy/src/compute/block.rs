@@ -1155,6 +1155,7 @@ fn compute_inner(
         last_child_bottom_margin_set,
         mut first_baseline,
         mut last_baseline,
+        mut inline_last_baseline,
         mut dominant_baselines,
     ) = perform_final_layout_on_in_flow_children(
         tree,
@@ -1248,6 +1249,7 @@ fn compute_inner(
         let group_offset = compute_block_align_content_offset(align_content, free_space);
         first_baseline = first_baseline.map(|baseline| baseline + group_offset);
         last_baseline = last_baseline.map(|baseline| baseline + group_offset);
+        inline_last_baseline = inline_last_baseline.map(|baseline| baseline + group_offset);
         dominant_baselines = dominant_baselines.map(|b| b.map(|baseline| baseline + group_offset));
         for item in items.iter_mut() {
             if let Some(layout) = item.final_layout.as_mut() {
@@ -1312,6 +1314,7 @@ fn compute_inner(
         #[cfg(feature = "content_size")]
         scrollable_overflow_rect: crate::tree::ScrollableOverflow::ZERO,
         baselines: Baselines {
+            inline_last: inline_last_baseline,
             dominant_first: dominant_baselines[0],
             dominant_last: dominant_baselines[1],
             ..Baselines::new(first_baseline, last_baseline)
@@ -2168,7 +2171,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     margin_trim: Line<bool>,
     #[cfg(feature = "content_size")] is_scroll_container: bool,
     block_ctx: &mut BlockContext<'_>,
-) -> (Rect<f32>, f32, CollapsibleMarginSet, CollapsibleMarginSet, Option<f32>, Option<f32>, [Option<f32>; 2]) {
+) -> (Rect<f32>, f32, CollapsibleMarginSet, CollapsibleMarginSet, Option<f32>, Option<f32>, Option<f32>, [Option<f32>; 2]) {
     // Resolve container_inner_width for sizing child nodes using initial content_box_inset
     let container_inner_width = (container_outer_width - resolved_content_box_inset.horizontal_axis_sum()).max(0.0);
     #[cfg(feature = "content_size")]
@@ -2224,6 +2227,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     let mut first_baseline: Option<f32> = None;
     // pyro: and its last baseline, the last baseline of its last in-flow child that has one.
     let mut last_baseline: Option<f32> = None;
+    let mut inline_last_baseline: Option<f32> = None;
     // pyro: the same two in the dominant baseline (`Baselines::dominant_first`), from the
     // children that give the first and last baselines (none where such a child has none).
     let mut dominant_baselines: [Option<f32>; 2] = [None, None];
@@ -2950,33 +2954,50 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                         item_layout.baselines.dominant_first.map(|baseline| location.y - inset_offset.y + baseline);
                 }
             }
-            // pyro: a block container's last baseline is the last baseline of its last in-flow
-            // child that has one (an inline-block's, CSS 2.1 § 10.8.1, is its last line box's).
-            // A child that is a scroll container gives its bottom margin edge, whatever lines it
-            // holds (as an inline-block that is one does; WPT `baseline-block-with-overflow-001`).
-            // A table gives none: it is skipped, as in Chromium (an inline-block holding only
-            // tables sits on its bottom margin edge whatever their rows hold; WPT
-            // `position-relative-table-*`).
-            // A block container gives its own: none when it holds no line box (but tables).
-            let child_last_baseline = if item.is_table || orthogonal {
+            // pyro: CSS Align 3 last baseline (`baseline-source: last`, flex/grid `last baseline`):
+            // tables contribute their last baseline and scroll-container children clamp to their
+            // border box (`child_first_baseline`).
+            let is_legend = tree.block_child_is_rendered_legend(item.node_id);
+            let child_last_baseline = if orthogonal || is_legend {
                 None
-            } else if item.overflow.y.is_scroll_container() && item.is_block_container {
-                // (A flex or grid scroll container gives its contents' baseline, as Blink: WPT
-                // css-align `baseline-of-scrollable-1b`.)
-                Some(item_layout.size.height + resolved_margin.bottom)
             } else if item.is_block_container {
-                item_layout.baselines.last
+                child_first_baseline(item_layout.baselines.last, item_layout.size.height, item.overflow.y)
             } else {
-                item_layout.baselines.last.or(item_layout.baselines.first)
+                child_first_baseline(
+                    item_layout.baselines.last.or(item_layout.baselines.first),
+                    item_layout.size.height,
+                    item.overflow.y,
+                )
             };
             if let Some(baseline) = child_last_baseline {
                 last_baseline = Some(location.y - inset_offset.y + baseline);
-                let dominant = if item.is_block_container && !item.overflow.y.is_scroll_container() {
-                    item_layout.baselines.dominant_last
-                } else {
-                    None
-                };
+                let dominant = item_layout
+                    .baselines
+                    .dominant_last
+                    .or_else(|| (!item.is_block_container).then_some(item_layout.baselines.dominant_first).flatten())
+                    .map(|b| {
+                        if item.overflow.y.is_scroll_container() {
+                            b.min(item_layout.size.height).max(0.0)
+                        } else {
+                            b
+                        }
+                    });
                 dominant_baselines[1] = dominant.map(|baseline| location.y - inset_offset.y + baseline);
+            }
+            // pyro: CSS 2.1 § 10.8.1 inline-block last baseline (`baseline-source: auto`):
+            // a scroll-container block child gives its bottom margin edge (`baseline-block-with-overflow-001`),
+            // and a table child is skipped (`position-relative-table-*`).
+            let child_inline_last = if item.is_table || orthogonal || is_legend {
+                None
+            } else if item.overflow.y.is_scroll_container() && item.is_block_container {
+                Some(item_layout.size.height + resolved_margin.bottom)
+            } else if item.is_block_container {
+                item_layout.baselines.inline_last
+            } else {
+                item_layout.baselines.inline_last.or(item_layout.baselines.last).or(item_layout.baselines.first)
+            };
+            if let Some(baseline) = child_inline_last {
+                inline_last_baseline = Some(location.y - inset_offset.y + baseline);
             }
 
             // Used auto margins include float-avoidance offsets, unlike the alignment margins above.
@@ -3153,5 +3174,5 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
 
     committed_y_offset += resolved_content_box_inset.bottom + bottom_y_margin_offset;
     let content_height = f32_max(0.0, committed_y_offset);
-    (inflow_overflow_rect, content_height, first_child_top_margin_set, last_child_bottom_margin_set, first_baseline, last_baseline, dominant_baselines)
+    (inflow_overflow_rect, content_height, first_child_top_margin_set, last_child_bottom_margin_set, first_baseline, last_baseline, inline_last_baseline, dominant_baselines)
 }

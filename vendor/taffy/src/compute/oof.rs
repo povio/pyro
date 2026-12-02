@@ -1075,7 +1075,25 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
                     height: known_dimensions.height.map_or(measured_size.height, |height| height.max(measured_size.height)),
                 }
             } else {
-                known_dimensions.unwrap_or(measured_size)
+                let mut size = known_dimensions.unwrap_or(measured_size);
+                // pyro: when both width and height are auto on a non-replaced box (e.g. an abspos
+                // grid with percentage tracks), re-measure height at the resolved width so
+                // percentage tracks resolve against the container's intrinsic width
+                // (WPT css-grid `grid-container-percentage-001`).
+                if !is_replaced && known_dimensions.width.is_none() && known_dimensions.height.is_none() {
+                    let clamped_w = size.width.maybe_clamp(min_size.width, max_size.width);
+                    let h = tree.measure_child_size(
+                        candidate.node,
+                        Size { width: Some(clamped_w), height: None },
+                        area_size.map(Some),
+                        Size { width: AvailableSpace::Definite(clamped_w), height: available_space.height },
+                        SizingMode::ContentSize,
+                        AbsoluteAxis::Vertical,
+                        Line::FALSE,
+                    );
+                    size.height = h;
+                }
+                size
             }
         }
     }

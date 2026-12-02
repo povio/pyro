@@ -722,7 +722,11 @@ impl StyleData {
         }
         let (text, known, typed) = self.text_and_backing();
         if typed.is_some() { self.edit_typed(&text, name, value, important, typed, false)?; return Ok(()) }
-        let may_need_backing = declarations::may_need_signed_zero_backing(value);
+        let may_need_backing = declarations::may_need_signed_zero_backing(value)
+            || ((name.eq_ignore_ascii_case("page-break-before")
+                || name.eq_ignore_ascii_case("page-break-after")
+                || name.eq_ignore_ascii_case("page-break-inside"))
+                && value.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"var(")));
         if let Some(signed) = known {
             if !may_need_backing && text.len() <= 8192 && !unparsed(name)
                 && self.replace_independent(&text, signed, name, value, important)? {
