@@ -214,6 +214,7 @@ pub(crate) fn note_image_loaded(page: &PageDom, el: NodeId, src: &str) {
     let time = crate::event::page_now_ms(page);
     let mut state = page.timeline().scan.borrow_mut();
     state.loaded.insert((el, src.to_owned()), time);
+    state.first.retain(|(node, kind, _), _| *node != el || *kind != Kind::Image);
     state.dirty = true;
 }
 
@@ -642,12 +643,19 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                 for (url, kind) in [(first_url(&content), Kind::Image), (background, Kind::BackgroundImage)] {
                     let Some(url) = url else { continue };
                     let url = crate::html::resolve_url(&dom, el, &url);
-                    let load_time = if url.starts_with("data:") { Some(frame.start.max(0.1)) } else { finished.get(&url).copied() };
+                    let load_time = if url.starts_with("data:") {
+                        Some(frame.start.max(0.1))
+                    } else if page.css_image_dimensions(&url).is_none() {
+                        None
+                    } else {
+                        finished.get(&url).copied()
+                    };
                     if load_time.is_none() {
                         waiting |= !failed.contains(&url);
                         continue;
                     }
-                    candidates.push(Candidate { node: el, kind, url: Some(url), natural: None, border_box: rect, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
+                    let natural = page.css_image_dimensions(&url);
+                    candidates.push(Candidate { node: el, kind, url: Some(url), natural, border_box: rect, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
                 }
             }
             Found::Svg(el) => {
@@ -729,6 +737,11 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
     state.css_image_reads += image_reads;
     state.first.retain(|(node, _, _), _| page.dom.borrow().is_alive(*node));
     state.loaded.retain(|(node, _), _| page.dom.borrow().is_alive(*node));
+    for c in &candidates {
+        if c.kind == Kind::Image {
+            state.first.retain(|(node, kind, url), _| *node != c.node || *kind != Kind::Image || *url == c.url);
+        }
+    }
     for c in &mut candidates {
         let key = (c.node, c.kind, c.url.clone());
         c.first_painted = *state.first.entry(key).or_insert(frame.presented);
