@@ -1794,6 +1794,8 @@ geolocation, install, usermedia, camera, microphone {
     text-align: center;
     white-space: nowrap;
     user-select: none;
+    min-width: fit-content;
+    max-width: calc-size(fit-content, size * 3);
     min-height: 1em;
 }
 /* The icon's fill follows the text color unless the page sets it (`getComputedStyle(el, "::permission-icon")`). */

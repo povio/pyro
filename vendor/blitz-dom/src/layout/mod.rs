@@ -1295,8 +1295,13 @@ impl LayoutPassState<'_> {
             return out;
         }
         let mut clamped_inputs = inputs;
+        clamped_inputs.sizing_mode = taffy::SizingMode::ContentSize;
         clamped_inputs.known_dimensions.width = Some(clamped_w);
         clamped_inputs.known_dimensions_are_definite.width = true;
+        if clamped_inputs.known_dimensions.height.is_none() {
+            clamped_inputs.known_dimensions.height = Some(out.size.height);
+            clamped_inputs.known_dimensions_are_definite.height = true;
+        }
         run(self, clamped_inputs)
     }
 
