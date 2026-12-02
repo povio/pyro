@@ -1912,7 +1912,7 @@ mod tests {
             fn bodies(&self) -> &Arc<SubresourceBodies> { &self.0 }
             fn document(&self) -> String { "doc".into() }
         }
-        let (dom, doc, mut layout) = page("<!doctype html><body></body>");
+        let (dom, doc, layout) = page("<!doctype html><body></body>");
         let bodies = Arc::new(SubresourceBodies::default());
         layout.set_subresource_loader(Arc::new(Network(bodies.clone())));
         assert!(layout.synced_geometry_source(&dom.borrow()).is_some());
@@ -1956,7 +1956,7 @@ mod tests {
             fn bodies(&self) -> &Arc<SubresourceBodies> { &self.0 }
             fn document(&self) -> String { "doc".into() }
         }
-        let (dom, doc, mut layout) = page("<!doctype html><body></body>");
+        let (dom, doc, layout) = page("<!doctype html><body></body>");
         let parent = find(&dom.borrow(), doc, "body");
         let bodies = Arc::new(SubresourceBodies::default());
         layout.set_subresource_loader(Arc::new(Network(bodies.clone())));
@@ -1998,7 +1998,7 @@ mod tests {
             fn bodies(&self) -> &Arc<SubresourceBodies> { &self.0 }
             fn document(&self) -> String { "doc".into() }
         }
-        let (dom, doc, mut layout) = page("<!doctype html><body><p>text</p></body>");
+        let (dom, doc, layout) = page("<!doctype html><body><p>text</p></body>");
         let body = find(&dom.borrow(), doc, "body");
         let bodies = Arc::new(SubresourceBodies::default());
         layout.set_subresource_loader(Arc::new(Network(bodies.clone())));

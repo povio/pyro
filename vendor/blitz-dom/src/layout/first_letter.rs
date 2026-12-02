@@ -119,13 +119,9 @@ pub(crate) enum TextScan {
     Stop,
 }
 
-/// Where the first letter is in `text` (Chromium's `FirstLetterPseudoElement::FirstLetterLength`
-/// for one text node; collapsible white space before it stays outside the letter).
-pub(crate) fn scan_text(text: &str) -> TextScan {
-    scan_text_in(text, false)
-}
-
-/// pyro: [`scan_text`] in Dutch text when `dutch`: the digraph "IJ" (or "ij") is one letter
+/// pyro: where the first letter is in `text` (Chromium's `FirstLetterPseudoElement::FirstLetterLength`
+/// for one text node; collapsible white space before it stays outside the letter), in Dutch text
+/// when `dutch`: the digraph "IJ" (or "ij") is one letter
 /// (CSS Pseudo-Elements 4 § 2.2.2; WPT css-pseudo `first-letter-digraph`).
 pub(crate) fn scan_text_in(text: &str, dutch: bool) -> TextScan {
     let mut chars = text.char_indices().peekable();

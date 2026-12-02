@@ -9,7 +9,7 @@
 //! are plain POSTs outside the fetch machinery: no redirects, no cache, no CDP events.
 
 use super::*;
-use crate::dbsc::{self, Initiator};
+use crate::dbsc;
 
 /// How many sessions one request waits for: each refreshes at most once per request.
 const MAX_REFRESHES: usize = 8;

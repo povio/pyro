@@ -1125,14 +1125,14 @@ fn phrase_breaks(
 pub fn removes_segment_break(before: char, after: char) -> bool {
     use icu_properties::props::EastAsianWidth;
     let east_asian = |ch: char| {
-        let width = icu_properties::CodePointMapData::<EastAsianWidth>::new().get(ch);
+        let width = CodePointMapData::<EastAsianWidth>::new().get(ch);
         matches!(width, EastAsianWidth::Fullwidth | EastAsianWidth::Wide | EastAsianWidth::Halfwidth)
-            && icu_properties::CodePointMapData::<Script>::new().get(ch) != Script::Hangul
+            && CodePointMapData::<Script>::new().get(ch) != Script::Hangul
     };
     let punctuation = |ch: char| {
         east_asian(ch)
             && matches!(
-                icu_properties::CodePointMapData::<GeneralCategory>::new().get(ch),
+                CodePointMapData::<GeneralCategory>::new().get(ch),
                 GeneralCategory::ConnectorPunctuation
                     | GeneralCategory::DashPunctuation
                     | GeneralCategory::OpenPunctuation
@@ -1152,7 +1152,7 @@ pub fn hangs_at_edge(ch: char, opening: bool) -> bool {
     if matches!(ch, '\'' | '"') {
         return true;
     }
-    let category = icu_properties::CodePointMapData::<GeneralCategory>::new().get(ch);
+    let category = CodePointMapData::<GeneralCategory>::new().get(ch);
     match category {
         GeneralCategory::InitialPunctuation | GeneralCategory::FinalPunctuation => true,
         GeneralCategory::OpenPunctuation => opening,

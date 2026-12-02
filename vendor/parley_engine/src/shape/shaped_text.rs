@@ -504,6 +504,7 @@ impl ShapedText {
         }
     }
 
+    /// Sets the advance width of the cluster at `index` and adjusts its trailing glyph.
     pub fn set_cluster_advance(&mut self, index: u32, advance: f32) {
         let Some(cluster) = self.shaped_clusters.get_mut(index as usize) else {
             return;
@@ -599,7 +600,7 @@ impl ShapedText {
         {
             return None;
         }
-        let coords: alloc::vec::Vec<skrifa::instance::NormalizedCoord> = self.normalized_coords
+        let coords: Vec<skrifa::instance::NormalizedCoord> = self.normalized_coords
             [run.normalized_coords_range.clone()]
         .iter()
         .map(|coord| skrifa::instance::NormalizedCoord::from_bits(coord.to_bits()))
@@ -632,7 +633,7 @@ impl ShapedText {
             return Some((glyph.to_u32(), advance));
         }
         // The same coords, in skrifa's type.
-        let coords: alloc::vec::Vec<skrifa::instance::NormalizedCoord> = self.normalized_coords
+        let coords: Vec<skrifa::instance::NormalizedCoord> = self.normalized_coords
             [run.normalized_coords_range.clone()]
         .iter()
         .map(|coord| skrifa::instance::NormalizedCoord::from_bits(coord.to_bits()))
@@ -655,7 +656,7 @@ impl ShapedText {
             flags: cluster.flags.bits(),
             advance: cluster.advance,
         };
-        let mut own = alloc::vec::Vec::new();
+        let mut own = Vec::new();
         if keep {
             if cluster.has_inline_glyph() {
                 own.push(Glyph { id: cluster.glyph_offset, x: 0., y: 0., advance: cluster.advance });
@@ -690,7 +691,7 @@ impl ShapedText {
     pub fn restore_cluster(&mut self, index: u32, saved: ClusterGlyphs) {
         if let Some(cluster) = self.shaped_clusters.get_mut(index as usize) {
             cluster.glyph_offset = saved.glyph_offset;
-            cluster.flags = super::data::ShapedClusterFlags::from_bits(saved.flags);
+            cluster.flags = ShapedClusterFlags::from_bits(saved.flags);
             cluster.advance = saved.advance;
         }
     }

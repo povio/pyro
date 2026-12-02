@@ -1075,10 +1075,6 @@ impl Dom {
         false
     }
 
-    pub(crate) fn user_action_chain_holds(&self, anc: u32, node: u32) -> bool {
-        self.user_action_chain_holds_with(anc, node, false)
-    }
-
     fn user_action_chain_holds_with(&self, anc: u32, node: u32, stop_at_select_picker: bool) -> bool {
         if anc == node {
             return true;

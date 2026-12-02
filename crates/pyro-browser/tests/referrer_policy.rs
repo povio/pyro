@@ -291,7 +291,7 @@ fn meta_sets_the_policy_when_processed_and_keeps_it_when_removed() {
     loader.insert(PAGE, "text/html", "<!doctype html><body><p>page</p></body>", Duration::ZERO);
     thread.browser.navigate(page, NavigateOpts::address_bar(PAGE)).unwrap();
     settle(&mut thread);
-    let mut request = |thread: &mut BrowserThread, step: &str| {
+    let request = |thread: &mut BrowserThread, step: &str| {
         let url = format!("https://other.test/s.js?{}", loader.referers.borrow().len());
         loader.insert(&url, "text/javascript", "", Duration::ZERO);
         eval(thread, page, &format!("{step}; var s = document.createElement('script'); s.src = '{url}'; document.body.append(s); 0"));

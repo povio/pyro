@@ -63,7 +63,6 @@ fn spread_radii(
 ///   clipped axis only, with square corners (CSS Overflow 3 §3.1: no rounding when one axis
 ///   does not clip).
 pub(super) fn overflow_clip_path(frame: &CssBox, style: &style::properties::ComputedValues, scale: f64) -> kurbo::BezPath {
-    use kurbo::Shape as _;
     use style::values::computed::Overflow;
     let box_style = style.get_box();
     let (visible_x, visible_y) = (box_style.overflow_x == Overflow::Visible, box_style.overflow_y == Overflow::Visible);

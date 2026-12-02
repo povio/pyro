@@ -850,6 +850,17 @@ new file mode 100644
 +fn underscore_thickness(caret: &CaretPaint, scale: f64) -> f64 {
 +    (caret.ch / 5.0).max(1.0) * scale
 +}
+diff --git a/packages/blitz-paint/src/color.rs b/packages/blitz-paint/src/color.rs
+--- a/packages/blitz-paint/src/color.rs
++++ b/packages/blitz-paint/src/color.rs
+@@ -26,6 +26,7 @@
+ 
+ /// The WCAG contrast ratio (>= 1) between two colours, matching Chrome's
+ /// `color_utils::GetContrastRatio`.
++#[cfg(feature = "scrollbars")]
+ pub(crate) fn contrast_ratio(a: Color, b: Color) -> f32 {
+     // `relative_luminance` is defined on `OpaqueColor`; discard the alpha (which
+     // it ignores anyway) with `split`.
 diff --git a/packages/blitz-paint/src/debug_overlay.rs b/packages/blitz-paint/src/debug_overlay.rs
 --- a/packages/blitz-paint/src/debug_overlay.rs
 +++ b/packages/blitz-paint/src/debug_overlay.rs
@@ -21592,7 +21603,7 @@ new file mode 100644
 +        // Its contours: the one with the largest bounds is the outer side.
 +        let mut best: Option<(f64, BezPath)> = None;
 +        let mut current = BezPath::new();
-+        let mut take = |path: BezPath, best: &mut Option<(f64, BezPath)>| {
++        let take = |path: BezPath, best: &mut Option<(f64, BezPath)>| {
 +            use kurbo::Shape as _;
 +            let area = path.bounding_box().area();
 +            if path.elements().len() > 1 && best.as_ref().is_none_or(|(a, _)| area > *a) {
@@ -21905,7 +21916,7 @@ new file mode 100644
 diff --git a/packages/blitz-paint/src/render/box_shadow.rs b/packages/blitz-paint/src/render/box_shadow.rs
 --- a/packages/blitz-paint/src/render/box_shadow.rs
 +++ b/packages/blitz-paint/src/render/box_shadow.rs
-@@ -1,17 +1,413 @@
+@@ -1,17 +1,412 @@
  use super::ElementCx;
  use crate::color::{Color, ToColorColor as _};
 +use crate::kurbo_css::{CssBox, NonUniformRoundedRectRadii};
@@ -21972,7 +21983,6 @@ diff --git a/packages/blitz-paint/src/render/box_shadow.rs b/packages/blitz-pain
 +///   clipped axis only, with square corners (CSS Overflow 3 §3.1: no rounding when one axis
 +///   does not clip).
 +pub(super) fn overflow_clip_path(frame: &CssBox, style: &style::properties::ComputedValues, scale: f64) -> kurbo::BezPath {
-+    use kurbo::Shape as _;
 +    use style::values::computed::Overflow;
 +    let box_style = style.get_box();
 +    let (visible_x, visible_y) = (box_style.overflow_x == Overflow::Visible, box_style.overflow_y == Overflow::Visible);
@@ -22320,7 +22330,7 @@ diff --git a/packages/blitz-paint/src/render/box_shadow.rs b/packages/blitz-pain
  
          let current_color = self.style.clone_color();
          let opacity = self.style.get_effects().opacity;
-@@ -21,7 +417,11 @@
+@@ -21,7 +416,11 @@
              .background_color
              .resolve_to_absolute(&current_color)
              .as_srgb_color();
@@ -22333,7 +22343,7 @@ diff --git a/packages/blitz-paint/src/render/box_shadow.rs b/packages/blitz-pain
          let needs_clip = opacity < 1.0 || !bg_is_opaque;
  
          let max_shadow_rect = box_shadow.iter().fold(Rect::ZERO, |prev, shadow| {
-@@ -76,12 +476,51 @@
+@@ -76,12 +475,51 @@
                              continue;
                          }
  
@@ -22389,7 +22399,7 @@ diff --git a/packages/blitz-paint/src/render/box_shadow.rs b/packages/blitz-pain
                      }
                  }
              },
-@@ -95,8 +534,13 @@
+@@ -95,8 +533,13 @@
          if !has_inset_shadow {
              return;
          }
@@ -22403,7 +22413,7 @@ diff --git a/packages/blitz-paint/src/render/box_shadow.rs b/packages/blitz-pain
  
          for shadow in box_shadow.iter().filter(|s| s.inset) {
              let shadow_color = shadow
-@@ -104,17 +548,51 @@
+@@ -104,17 +547,51 @@
                  .color
                  .resolve_to_absolute(&current_color)
                  .as_srgb_color();
@@ -22462,7 +22472,7 @@ diff --git a/packages/blitz-paint/src/render/box_shadow.rs b/packages/blitz-pain
              scene.push_layer(
                  Fill::NonZero,
                  Mix::Normal,
-@@ -141,19 +619,35 @@
+@@ -141,19 +618,35 @@
                  None,
                  None,
              );
@@ -22528,8 +22538,9 @@ diff --git a/packages/blitz-paint/src/render/clip_path.rs b/packages/blitz-paint
 +    FillRule, GenericBasicShape, GenericPathOrShapeFunction, GenericShapeRadius,
      ShapeBox, ShapeGeometryBox,
  };
+-use style::values::generics::position::{GenericPosition, GenericPositionOrAuto};
 +use style::values::generics::border::GenericBorderRadius;
- use style::values::generics::position::{GenericPosition, GenericPositionOrAuto};
++use style::values::generics::position::GenericPositionOrAuto;
  
 +/// pyro: what an element's `clip-path` leaves of everything it paints (its shadows, box, content,
 +/// descendants and outline), in CSS px from its border box's origin.
@@ -23016,6 +23027,9 @@ diff --git a/packages/blitz-paint/src/render/clip_path.rs b/packages/blitz-paint
 -                let y0 = oy + top;
 -                let x1 = ox + w - right;
 -                let y1 = oy + h - bottom;
+-
+-                if x1 <= x0 || y1 <= y0 {
+-                    return None;
 +/// pyro: whether `p` is inside `path` filled with `fill`.
 +pub(super) fn path_contains(path: &BezPath, fill: Fill, p: Point) -> bool {
 +    // A fill closes every subpath, but `BezPath::winding` only counts the segments drawn: the
@@ -23029,7 +23043,7 @@ diff --git a/packages/blitz-paint/src/render/clip_path.rs b/packages/blitz-paint
 +            PathEl::MoveTo(_) => {
 +                if open {
 +                    closed.push(PathEl::ClosePath);
-+                }
+                 }
 +                open = true;
 +            }
 +            PathEl::ClosePath => open = false,
@@ -23047,8 +23061,8 @@ diff --git a/packages/blitz-paint/src/render/clip_path.rs b/packages/blitz-paint
 +    }
 +}
  
--                if x1 <= x0 || y1 <= y0 {
--                    return None;
+-                // TODO: Support border-radius on inset()
+-                Some(kurbo::Rect::new(x0, y0, x1, y1).into_path(0.1))
 +/// pyro: whether `p` (CSS px from the border box's origin) is inside the shapes of the `<clipPath>`
 +/// a clip's document (`ElementClip::Svg`) draws: the union of its visible shapes, each filled by
 +/// its clip rule, in user units that `user` takes to CSS px (a clip path inside a clip path, a
@@ -23068,10 +23082,36 @@ diff --git a/packages/blitz-paint/src/render/clip_path.rs b/packages/blitz-paint
 +                        _ => Fill::NonZero,
 +                    };
 +                    out.push((shape, fill));
-                 }
++                }
 +                usvg::Node::Group(child) => collect(child, clip, out),
 +                _ => {}
-+            }
+             }
+-            GenericBasicShape::PathOrShape(path_or_shape) => match path_or_shape {
+-                GenericPathOrShapeFunction::Path(path) => svg_path_to_bezpath(
+-                    path.commands(),
+-                    |v| *v as f64,
+-                    |v| *v as f64,
+-                    |v| *v as f64,
+-                )
+-                .map(|mut p| {
+-                    p.apply_affine(kurbo::Affine::translate((ox, oy)));
+-                    p
+-                }),
+-                GenericPathOrShapeFunction::Shape(shape) => svg_path_to_bezpath(
+-                    &shape.commands,
+-                    move |v: &LengthPercentage| {
+-                        v.resolve(CSSPixelLength::new(w as f32)).px() as f64
+-                    },
+-                    move |v: &LengthPercentage| {
+-                        v.resolve(CSSPixelLength::new(h as f32)).px() as f64
+-                    },
+-                    move |v: &Angle| v.degrees() as f64,
+-                )
+-                .map(|mut p| {
+-                    p.apply_affine(kurbo::Affine::translate((ox, oy)));
+-                    p
+-                }),
+-            },
 +        }
 +    }
 +    let Some(clip) = clipped_group(tree.root()).and_then(|group| group.clip_path()) else {
@@ -23085,9 +23125,7 @@ diff --git a/packages/blitz-paint/src/render/clip_path.rs b/packages/blitz-paint
 +    collect(clip.root(), to_affine(clip.transform()), &mut shapes);
 +    shapes.iter().any(|(shape, fill)| path_contains(shape, *fill, p))
 +}
- 
--                // TODO: Support border-radius on inset()
--                Some(kurbo::Rect::new(x0, y0, x1, y1).into_path(0.1))
++
 +fn fill_rule(rule: FillRule) -> Fill {
 +    match rule {
 +        FillRule::Nonzero => Fill::NonZero,
@@ -23147,33 +23185,7 @@ diff --git a/packages/blitz-paint/src/render/clip_path.rs b/packages/blitz-paint
 +                if !on_side(p) {
 +                    return false;
 +                }
-             }
--            GenericBasicShape::PathOrShape(path_or_shape) => match path_or_shape {
--                GenericPathOrShapeFunction::Path(path) => svg_path_to_bezpath(
--                    path.commands(),
--                    |v| *v as f64,
--                    |v| *v as f64,
--                    |v| *v as f64,
--                )
--                .map(|mut p| {
--                    p.apply_affine(kurbo::Affine::translate((ox, oy)));
--                    p
--                }),
--                GenericPathOrShapeFunction::Shape(shape) => svg_path_to_bezpath(
--                    &shape.commands,
--                    move |v: &LengthPercentage| {
--                        v.resolve(CSSPixelLength::new(w as f32)).px() as f64
--                    },
--                    move |v: &LengthPercentage| {
--                        v.resolve(CSSPixelLength::new(h as f32)).px() as f64
--                    },
--                    move |v: &Angle| v.degrees() as f64,
--                )
--                .map(|mut p| {
--                    p.apply_affine(kurbo::Affine::translate((ox, oy)));
--                    p
--                }),
--            },
++            }
 +            PathEl::CurveTo(_, _, p) => {
 +                curves += 1;
 +                if !on_side(p) {
@@ -28121,7 +28133,7 @@ new file mode 100644
 diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 --- a/packages/blitz-paint/src/text.rs
 +++ b/packages/blitz-paint/src/text.rs
-@@ -1,19 +1,335 @@
+@@ -1,19 +1,333 @@
  use anyrender::PaintScene;
 +use anyrender::filters::{Filter, FilterEffect};
  use blitz_dom::CopyStyleGetters;
@@ -28158,8 +28170,6 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +    /// pyro: the x-height of the run that sets the central baseline, half of which a
 +    /// `vertical-align: middle` run is centred over it.
 +    central_x_height: f32,
-+    /// `text-orientation: upright`: every glyph stands upright.
-+    all_upright: bool,
 +    /// pyro: the line is turned a quarter counterclockwise (`sideways-lr`).
 +    counterclockwise: bool,
 +    /// pyro: the line's text is sideways (`sideways-*`, `text-orientation: sideways`): it keeps
@@ -28168,7 +28178,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +}
 +
 +impl VerticalLine {
-+    pub(crate) fn new(line: &Line<'_, TextBrush>, sideways: bool, all_upright: bool) -> Self {
++    pub(crate) fn new(line: &Line<'_, TextBrush>, sideways: bool, _all_upright: bool) -> Self {
 +        // A fragment's box is its whole-pixel ascent and descent, around the middle of which the
 +        // tallest fragment in the line (the one that sets its height) has the central baseline.
 +        let mut central_x_height = 0.0;
@@ -28188,7 +28198,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +                central_x_height = metrics.x_height.unwrap_or(run.run().font_size() / 2.0);
 +                run.baseline() - run.central_height()
 +            });
-+        Self { central, central_x_height, all_upright, counterclockwise: false, sideways }
++        Self { central, central_x_height, counterclockwise: false, sideways }
 +    }
 +
 +    /// pyro: for a line turned a quarter counterclockwise (`sideways-lr`).
@@ -28377,10 +28387,10 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +    (y0.min(y1), (y1 - y0).abs())
 +}
 +
-+/// pyro: a glyph origin `x` (device px) on Skia's quarter-pixel grid, taken to a layout unit
-+/// (1/64 px) first: glyphs within a run then bin as those starting a box whose edge a layout unit
-+/// rounds (text in two table cells against the same text in one line), where half-unit advances
-+/// (1/128 px at 16px in a 2048-unit font) would put them on either side of a quarter's edge.
++// pyro: a glyph origin `x` (device px) on Skia's quarter-pixel grid, taken to a layout unit
++// (1/64 px) first: glyphs within a run then bin as those starting a box whose edge a layout unit
++// rounds (text in two table cells against the same text in one line), where half-unit advances
++// (1/128 px at 16px in a 2048-unit font) would put them on either side of a quarter's edge.
 +thread_local! {
 +    static DEVICE_GRID: std::cell::Cell<(Affine, bool)> = const { std::cell::Cell::new((Affine::IDENTITY, true)) };
 +}
@@ -28393,12 +28403,12 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +    let _restore = Restore(DEVICE_GRID.replace((device, subpixel)));
 +    paint()
 +}
- 
++
 +pub(crate) fn with_glyph_grid_device<R>(device: Affine, paint: impl FnOnce() -> R) -> R {
 +    let (_, subpixel) = DEVICE_GRID.get();
 +    with_glyph_grid(device, subpixel, paint)
 +}
-+
+ 
 +fn glyph_grid(transform: Affine, horizontal: bool) -> impl Fn(f32) -> f32 {
 +    let (device, subpixel) = DEVICE_GRID.get();
 +    let [xx, xy, yx, yy, origin, _] = (device * transform).as_coeffs();
@@ -28461,7 +28471,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  /// Draw the backgrounds of inline elements (e.g. `<span style="background: ...">`).
  ///
  /// Each glyph run carries the node id of the innermost inline element it belongs to
-@@ -29,72 +345,81 @@
+@@ -29,72 +343,81 @@
      doc: &BaseDocument,
      transform: Affine,
      inline_root_id: NodeId,
@@ -28584,7 +28594,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  /// Mirrors Blink's `SelectBestDashGap`: choose the gap length (as close as possible to
  /// `gap_length`) that fits a whole number of `dash_length` dashes across `stroke_length`,
  /// so dashes are evenly distributed and a dash lands at each end of the line.
-@@ -126,7 +451,7 @@
+@@ -126,7 +449,7 @@
  /// decorating box. The `text-decoration-inset` and `text-underline-offset` values
  /// depend on the run's advance/font-size and are resolved lazily when drawing.
  #[derive(Clone)]
@@ -28593,7 +28603,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
      line: TextDecorationLine,
      style: TextDecorationStyle,
      color: Color,
-@@ -137,8 +462,25 @@
+@@ -137,8 +460,25 @@
      underline_under: bool,
      /// Whether `text-underline-position: from-font` is in effect.
      underline_from_font: bool,
@@ -28621,7 +28631,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  }
  
  /// An element on the current ancestor path (inline root -> run node), caching the
-@@ -151,8 +493,101 @@
+@@ -151,8 +491,101 @@
      fill_color: Color,
      /// The decoration this node introduces as a decorating box, if any.
      decoration: Option<ResolvedDecoration>,
@@ -28723,7 +28733,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  /// Resolve the cached style values for a single node into a [`DecorationStackEntry`].
  fn resolve_decoration_entry(doc: &BaseDocument, node_id: NodeId) -> DecorationStackEntry {
      let Some(styles) = doc.get_node(node_id).and_then(|node| node.primary_styles()) else {
-@@ -160,56 +595,56 @@
+@@ -160,56 +593,56 @@
              node_id,
              fill_color: Color::BLACK,
              decoration: None,
@@ -28814,7 +28824,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  /// The run-dependent geometry used to position and size a decoration, captured from a
  /// single glyph run. Firefox draws a decoration once for the whole decorating box using
  /// the box's own font, so we prefer the values from a run whose innermost node *is* the
-@@ -219,14 +654,17 @@
+@@ -219,14 +652,17 @@
      /// The baseline the decoration is positioned from (the run's own, `vertical-align`
      /// shifted, baseline).
      baseline: f32,
@@ -28836,7 +28846,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  }
  
  /// A decoration accumulated across the runs of a single line for one decorating box.
-@@ -237,15 +675,60 @@
+@@ -237,15 +673,60 @@
  struct LineDecoration {
      node_id: NodeId,
      deco: ResolvedDecoration,
@@ -28897,7 +28907,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  /// Reusable scratch storage for drawing text across all inline formatting contexts in a
  /// document. The vectors are cleared between uses without releasing their allocations.
  #[derive(Default)]
-@@ -253,507 +736,2132 @@
+@@ -253,187 +734,627 @@
      stack: Vec<DecorationStackEntry>,
      path_scratch: Vec<NodeId>,
      deco_boxes: Vec<LineDecoration>,
@@ -29291,25 +29301,6 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 -                geom
 -            }
 -            (None, None) => continue,
--        };
--        let geom = &geom;
--        let width = acc.max_x - acc.min_x;
--        if width <= 0.0 {
--            continue;
--        }
--        let brush = anyrender::Paint::from(brush_override.unwrap_or(deco.color));
--
--        // `text-decoration-inset` shortens (or, when negative, extends) the line from the
--        // inline-start/end edges. Percentages resolve against the decoration line length
--        // (the box's total advance on this line); `auto` is no inset.
--        let (inset_start, inset_end) = match &deco.inset {
--            GenericTextDecorationInset::LengthPercentage { start, end } => {
--                // The extent is in device pixels; convert to CSS pixels so the resolved
--                // result can be scaled back.
--                let line_length = Length::new((width / scale) as f32);
--                (
--                    start.resolve(line_length).px() as f64 * scale,
--                    end.resolve(line_length).px() as f64 * scale,
 +/// pyro: `text-decoration-inset` of `deco` on a line where its box's runs are `width` long (device
 +/// px), as (left, right) device px. With `box-decoration-break: slice` the insets cut the box's
 +/// fragments laid side by side as one strip ([`DecorationSpan`]): the start inset from the start of
@@ -29682,7 +29673,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +        let transform = match acc.shift {
 +            Some(shift) => transform * Affine::translate(shift),
 +            None => transform,
-+        };
+         };
 +        // Prefer the decorating box's own font; fall back to the first run it covers.
 +        let geom = match (&acc.own, &acc.first) {
 +            (Some(own), _) => own.clone(),
@@ -29703,14 +29694,23 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +            }
 +            (None, None) => continue,
 +        };
-+        let geom = &geom;
-+        let width = acc.max_x - acc.min_x;
-+        if width <= 0.0 {
-+            continue;
-+        }
-+        let brush = anyrender::Paint::from(brush_override.unwrap_or(deco.color));
-+
-+        // `text-decoration-inset` shortens (or, when negative, extends) the line from the
+         let geom = &geom;
+         let width = acc.max_x - acc.min_x;
+         if width <= 0.0 {
+@@ -442,318 +1363,1503 @@
+         let brush = anyrender::Paint::from(brush_override.unwrap_or(deco.color));
+ 
+         // `text-decoration-inset` shortens (or, when negative, extends) the line from the
+-        // inline-start/end edges. Percentages resolve against the decoration line length
+-        // (the box's total advance on this line); `auto` is no inset.
+-        let (inset_start, inset_end) = match &deco.inset {
+-            GenericTextDecorationInset::LengthPercentage { start, end } => {
+-                // The extent is in device pixels; convert to CSS pixels so the resolved
+-                // result can be scaled back.
+-                let line_length = Length::new((width / scale) as f32);
+-                (
+-                    start.resolve(line_length).px() as f64 * scale,
+-                    end.resolve(line_length).px() as f64 * scale,
 +        // left and right ends (pyro: resolved per box in `stroke_text`, see `line_insets`).
 +        let (inset_start, inset_end) = (acc.inset_left, acc.inset_right);
 +        // pyro: the shadow this phase draws over each part of the line: the runs' shadows, in
@@ -31484,7 +31484,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
      selection_start: usize,
      selection_end: usize,
  ) {
-@@ -761,12 +2869,54 @@
+@@ -761,12 +2867,54 @@
      let focus = Cursor::from_byte_index(layout, selection_end, Affinity::Downstream);
      let selection = Selection::new(anchor, focus);
  
@@ -31541,7 +31541,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  /// Approximates macOS font smoothing (stem dilation). CoreGraphics dilates each side by an amount
  /// in device pixels that grows with the device ppem up to 0.3px (fitted to Safari's ink at 9-72px
  /// and 1x-3x scale), and keeps dilating at large sizes, so there is no ppem cutoff. glifo applies
-@@ -804,3 +2954,241 @@
+@@ -804,3 +2952,241 @@
      }
      prev.1
  }

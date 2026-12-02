@@ -1721,7 +1721,6 @@ impl LayoutPassState<'_> {
                         consumed += row_height;
                         top += row_height + clone_bottom + clone_top;
                         available = next_height;
-                        row_top = top;
                         continue;
                     }
                 }
@@ -1747,7 +1746,6 @@ impl LayoutPassState<'_> {
                 consumed += row_height;
                 top += row_height + clone_bottom + clone_top;
                 available = next_height;
-                row_top = top;
             }
             let mut index = 0;
             let mut previous_top = f32::NAN;

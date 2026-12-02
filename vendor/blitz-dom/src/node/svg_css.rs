@@ -252,7 +252,7 @@ pub fn foreign_object_href(id: NodeId) -> String {
     out
 }
 
-/// The source of the `<svg>` subtree at `root` for usvg (see the module docs).
+// The source of the `<svg>` subtree at `root` for usvg (see the module docs).
 thread_local! {
     /// pyro: set while serializing when a `view-box` reference box was the root's CSS box guessed before
     /// layout: the source then depends on the root's laid-out size ([`svg_source_for_viewport`]).
@@ -3187,7 +3187,7 @@ impl<'a> Writer<'a> {
         })?;
         let (start_tag, rest) = written.split_at(end);
         let mut start_tag = start_tag.trim_end_matches('/').trim_end().to_string();
-        let mut take_attr = |tag: &mut String, name: &str| -> Option<String> {
+        let take_attr = |tag: &mut String, name: &str| -> Option<String> {
             let key = format!(" {name}=\"");
             let start = tag.find(&key)?;
             let value_start = start + key.len();

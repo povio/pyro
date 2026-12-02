@@ -758,21 +758,6 @@ pub(crate) fn eval_level(page: &PageDom) -> u8 {
     level
 }
 
-/// CSP3 `'trusted-types-eval'`: whether every policy of `page` whose `script-src` (or
-/// `default-src`) lacks `'unsafe-eval'` has `'trusted-types-eval'`, so that string compilation
-/// needs only enforced Trusted Types (which the caller checked).
-pub(crate) fn trusted_types_eval_allows(page: &PageDom) -> bool {
-    let Some(list) = policy_list(page) else { return true };
-    list.policies.iter().all(|policy| {
-        policy.directive_for("script-src").map_or(true, |directive| {
-            directive
-                .value
-                .iter()
-                .any(|v| v.eq_ignore_ascii_case("'unsafe-eval'") || v.eq_ignore_ascii_case("'trusted-types-eval'"))
-        })
-    })
-}
-
 /// After a request that carried `guard` ended (or failed): reports the violations its redirect
 /// checks found.
 pub fn report_guard(page: &Rc<PageDom>, guard: Option<&Arc<RequestCsp>>, target: Option<NodeId>) {

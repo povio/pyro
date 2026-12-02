@@ -1120,7 +1120,6 @@ fn build_inline_layout_with(
         kind: TextAnnotationKind,
         first_line_holder: Option<&style::properties::ComputedValues>,
     ) -> Option<TextAnnotation> {
-        use style::values::computed::text::TextEmphasisPosition;
         use style::values::specified::text::RubyPosition;
         let node = &nodes[node_id];
         let style = node.primary_styles()?;

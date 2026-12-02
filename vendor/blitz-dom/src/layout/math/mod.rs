@@ -69,13 +69,14 @@ pub(crate) mod table;
 pub(crate) mod types;
 pub(crate) mod underover;
 
-pub(crate) use types::{ChildMetrics, ChildPlacement, MathContext, MathKind, MathLayout, TableKind};
+pub(crate) use types::{ChildMetrics, MathContext, MathKind, TableKind};
 
 /// The MATH table's `MathConstants` (OpenType § MATH). The discriminant indexes
 /// `MathFontParameters::constants`: 0 to 51 are the table's records after its four leading 16-bit
 /// fields, in order (51, the radical degree's raise, is a plain 16-bit percentage that follows
 /// the last record); 52 to 55 are the four leading fields (the two percentages, the two minimum
 /// heights).
+#[allow(dead_code)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MathConstant {
     MathLeading = 0,

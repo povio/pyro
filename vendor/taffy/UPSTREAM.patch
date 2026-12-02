@@ -11417,7 +11417,7 @@ index fb1c7a3b..d9ef108a 100644
      #[cfg(feature = "float_layout")]
      #[inline(always)]
 diff --git a/src/style/flex.rs b/src/style/flex.rs
-index bc9488b3..04d4768a 100644
+index bc9488b3..6d759678 100644
 --- a/src/style/flex.rs
 +++ b/src/style/flex.rs
 @@ -1,9 +1,25 @@
@@ -11447,10 +11447,11 @@ index bc9488b3..04d4768a 100644
      /// Which direction does the main axis flow in?
      #[inline(always)]
      fn flex_direction(&self) -> FlexDirection {
-@@ -56,6 +72,10 @@ pub trait FlexboxItemStyle: CoreStyle {
+@@ -56,6 +72,11 @@ pub trait FlexboxItemStyle: CoreStyle {
      fn flex_basis(&self) -> Dimension {
          Style::<Self::CustomIdent>::DEFAULT.flex_basis
      }
++    /// Optional `calc-size()` calculation for `flex-basis`.
 +    #[inline(always)]
 +    fn flex_basis_calculation(&self) -> Option<super::CalcSizeFunction> {
 +        None
@@ -11458,7 +11459,7 @@ index bc9488b3..04d4768a 100644
      /// The relative rate at which this item grows when it is expanding to fill space
      #[inline(always)]
      fn flex_grow(&self) -> f32 {
-@@ -73,6 +93,42 @@ pub trait FlexboxItemStyle: CoreStyle {
+@@ -73,6 +94,42 @@ pub trait FlexboxItemStyle: CoreStyle {
      fn align_self(&self) -> Option<AlignSelf> {
          Style::<Self::CustomIdent>::DEFAULT.align_self
      }
@@ -12220,7 +12221,7 @@ index 983e40d2..c61cca9e 100644
      }
  }
 diff --git a/src/tree/traits.rs b/src/tree/traits.rs
-index 7d4adf22..5d54b2be 100644
+index 7d4adf22..278cd3f2 100644
 --- a/src/tree/traits.rs
 +++ b/src/tree/traits.rs
 @@ -196,11 +196,25 @@ pub trait LayoutPartialTree: TraversePartialTree {
@@ -12249,26 +12250,37 @@ index 7d4adf22..5d54b2be 100644
  }
  
  /// Extends [`LayoutPartialTree`] with the operations needed by the out-of-flow positioning pass
-@@ -221,6 +235,46 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
+@@ -221,6 +235,57 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
      /// Interpreted in the containing block's axes (see [`LayoutPartialTree::get_core_container_style`]).
      fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_>;
  
++    /// Position-try fallback options for an out-of-flow node.
 +    fn position_try_options(&self, _node: NodeId) -> ([usize; 5], usize, Option<bool>) { ([0; 5],0,None) }
++    /// Preferred scroll-adjusted position-try option index, if any.
 +    fn preferred_scroll_option(&self, _node: NodeId, _container: NodeId) -> Option<usize> { None }
++    /// Position-try option already selected during the current layout flush, if any.
 +    fn selected_option_this_flush(&self, _node: NodeId) -> Option<Option<usize>> { None }
++    /// Records the fitting position-try option selected for `node`.
 +    fn record_fitting_option(&mut self, _node: NodeId, _option: Option<usize>) {}
++    /// Whether `node` uses CSS anchor positioning queries.
 +    fn uses_anchor_queries(&self, _node: NodeId) -> bool { false }
++    /// Whether `node` uses `calc-size()` dimensions.
 +    fn uses_calc_size(&self, _node: NodeId) -> bool { false }
++    /// Whether `node` checks for position overflow.
 +    fn checks_position_overflow(&self, _node: NodeId) -> bool { false }
++    /// Scroll offset applied when evaluating position-try options.
 +    fn position_try_scroll_offset(&self, _node: NodeId, _container: NodeId) -> crate::Point<f32> { crate::Point::ZERO }
 +    /// [`Self::position_try_scroll_offset`] in the axes the out-of-flow pass lays out in (a vertical writing
 +    /// mode of the container swaps them).
 +    fn position_try_scroll_offset_in_layout_axes(&self, node: NodeId, container: NodeId) -> crate::Point<f32> { self.position_try_scroll_offset(node, container) }
 +
++    /// Anchor center coordinates for `node` relative to `container`.
 +    fn oof_anchor_center(&self, _node: NodeId, _container: NodeId) -> crate::Point<Option<f32>> { crate::Point { x:None,y:None } }
 +
++    /// Records whether `node` overflows its position-try containing block.
 +    fn set_position_overflow(&mut self, _node: NodeId, _overflows: bool) {}
 +
++    /// Activates the position-try option at `index` for `node`.
 +    fn set_position_try_option(&mut self, _node: NodeId, _index: Option<usize>) -> bool { false }
 +
 +    /// Anchor-dependent preferred, minimum and maximum dimensions, and margins.
@@ -12296,7 +12308,7 @@ index 7d4adf22..5d54b2be 100644
      /// Clear the list of out-of-flow (absolute/fixed) boxes whose containing block is `node_id`.
      ///
      /// This is called (exactly once) for each node laid out with `RunMode::PerformLayout`, before
-@@ -228,6 +282,9 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
+@@ -228,6 +293,9 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
      /// so that lists recorded by previous layout runs do not persist.
      fn clear_hoisted_children(&mut self, node_id: NodeId);
  
@@ -12306,7 +12318,7 @@ index 7d4adf22..5d54b2be 100644
      /// Append to the list of out-of-flow boxes whose containing block is `node_id`.
      ///
      /// This is called by each containing block for the boxes it lays out, and by
-@@ -239,6 +296,25 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
+@@ -239,6 +307,25 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
      /// implementing paint/hit-testing traversals.
      fn add_hoisted_children(&mut self, node_id: NodeId, hoisted: &[NodeId]);
  
@@ -12332,7 +12344,7 @@ index 7d4adf22..5d54b2be 100644
      /// Read back the detailed layout information most recently recorded for `node_id`
      /// (as stored by [`LayoutGridContainer::set_detailed_grid_info`]).
      ///
-@@ -290,6 +366,16 @@ pub trait RoundTree: TraverseTree {
+@@ -290,6 +377,16 @@ pub trait RoundTree: TraverseTree {
      /// Get the nth out-of-flow box whose containing block is `node_id`
      /// (as recorded by [`LayoutContainingBlock::add_hoisted_children`])
      fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId;
@@ -12349,7 +12361,7 @@ index 7d4adf22..5d54b2be 100644
  }
  
  /// Trait used by the `print_tree` method which prints a debug representation
-@@ -314,6 +400,13 @@ pub trait LayoutFlexboxContainer: LayoutPartialTree {
+@@ -314,6 +411,13 @@ pub trait LayoutFlexboxContainer: LayoutPartialTree {
      where
          Self: 'a;
  
@@ -12363,7 +12375,7 @@ index 7d4adf22..5d54b2be 100644
      /// Get the container's styles
      fn get_flexbox_container_style(&self, node_id: NodeId) -> Self::FlexboxContainerStyle<'_>;
  
-@@ -344,6 +437,76 @@ pub trait LayoutGridContainer: LayoutPartialTree {
+@@ -344,6 +448,76 @@ pub trait LayoutGridContainer: LayoutPartialTree {
      /// Interpreted in the container's axes (see [`LayoutPartialTree::get_core_container_style`]).
      fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_>;
  
@@ -12440,7 +12452,7 @@ index 7d4adf22..5d54b2be 100644
      /// Set the node's detailed grid information
      ///
      /// Implementing this method is optional. Doing so allows you to access details about the the grid such as
-@@ -351,6 +514,22 @@ pub trait LayoutGridContainer: LayoutPartialTree {
+@@ -351,6 +525,22 @@ pub trait LayoutGridContainer: LayoutPartialTree {
      fn set_detailed_grid_info(&mut self, _node_id: NodeId, _detailed_grid_info: DetailedGridInfo<Self::CustomIdent>) {
          debug_log!("LayoutGridContainer::set_detailed_grid_info called");
      }
@@ -12463,7 +12475,7 @@ index 7d4adf22..5d54b2be 100644
  }
  
  #[cfg(feature = "block_layout")]
-@@ -373,6 +552,164 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
+@@ -373,6 +563,164 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
      /// Interpreted in the container's axes (see [`LayoutPartialTree::get_core_container_style`]).
      fn get_block_child_style(&self, child_node_id: NodeId) -> Self::BlockItemStyle<'_>;
  

@@ -675,7 +675,7 @@ fn every_element_closes_in_a_reparse_where_the_dom_does() {
             .into_iter()
             .map(|e| {
                 let attrs = dom.attributes(e).unwrap();
-                let tag = attrs.iter().find(|a| (a.name.local.starts_with("data-pyro-") && a.name.local.ends_with("-tag"))).map(|a| a.value.to_uppercase());
+                let tag = attrs.iter().find(|a| a.name.local.starts_with("data-pyro-") && a.name.local.ends_with("-tag")).map(|a| a.value.to_uppercase());
                 let kept = attrs
                     .iter()
                     .filter(|a| !a.name.local.starts_with("data-pyro-"))
@@ -725,7 +725,7 @@ fn an_end_tag_split_across_text_nodes_stays_text() {
                 .unwrap()
                 .into_iter()
                 .map(|e| {
-                    let own = dom.attributes(e).unwrap().iter().find(|a| (a.name.local.starts_with("data-pyro-") && a.name.local.ends_with("-tag"))).map(|a| a.value.to_uppercase());
+                    let own = dom.attributes(e).unwrap().iter().find(|a| a.name.local.starts_with("data-pyro-") && a.name.local.ends_with("-tag")).map(|a| a.value.to_uppercase());
                     own.unwrap_or_else(|| dom.tag_name(e).unwrap())
                 })
                 .collect()

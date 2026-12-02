@@ -30,8 +30,6 @@ pub(crate) struct VerticalLine {
     /// pyro: the x-height of the run that sets the central baseline, half of which a
     /// `vertical-align: middle` run is centred over it.
     central_x_height: f32,
-    /// `text-orientation: upright`: every glyph stands upright.
-    all_upright: bool,
     /// pyro: the line is turned a quarter counterclockwise (`sideways-lr`).
     counterclockwise: bool,
     /// pyro: the line's text is sideways (`sideways-*`, `text-orientation: sideways`): it keeps
@@ -40,7 +38,7 @@ pub(crate) struct VerticalLine {
 }
 
 impl VerticalLine {
-    pub(crate) fn new(line: &Line<'_, TextBrush>, sideways: bool, all_upright: bool) -> Self {
+    pub(crate) fn new(line: &Line<'_, TextBrush>, sideways: bool, _all_upright: bool) -> Self {
         // A fragment's box is its whole-pixel ascent and descent, around the middle of which the
         // tallest fragment in the line (the one that sets its height) has the central baseline.
         let mut central_x_height = 0.0;
@@ -60,7 +58,7 @@ impl VerticalLine {
                 central_x_height = metrics.x_height.unwrap_or(run.run().font_size() / 2.0);
                 run.baseline() - run.central_height()
             });
-        Self { central, central_x_height, all_upright, counterclockwise: false, sideways }
+        Self { central, central_x_height, counterclockwise: false, sideways }
     }
 
     /// pyro: for a line turned a quarter counterclockwise (`sideways-lr`).
@@ -249,10 +247,10 @@ fn snap_turned_band(transform: Affine, top: f64, size: f64) -> (f64, f64) {
     (y0.min(y1), (y1 - y0).abs())
 }
 
-/// pyro: a glyph origin `x` (device px) on Skia's quarter-pixel grid, taken to a layout unit
-/// (1/64 px) first: glyphs within a run then bin as those starting a box whose edge a layout unit
-/// rounds (text in two table cells against the same text in one line), where half-unit advances
-/// (1/128 px at 16px in a 2048-unit font) would put them on either side of a quarter's edge.
+// pyro: a glyph origin `x` (device px) on Skia's quarter-pixel grid, taken to a layout unit
+// (1/64 px) first: glyphs within a run then bin as those starting a box whose edge a layout unit
+// rounds (text in two table cells against the same text in one line), where half-unit advances
+// (1/128 px at 16px in a 2048-unit font) would put them on either side of a quarter's edge.
 thread_local! {
     static DEVICE_GRID: std::cell::Cell<(Affine, bool)> = const { std::cell::Cell::new((Affine::IDENTITY, true)) };
 }

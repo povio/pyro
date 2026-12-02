@@ -279,7 +279,7 @@ impl LayoutPassState<'_> {
                         })
                 };
                 let bottoms: Vec<f32> = (0..lines).map(|index| line_bottom(index)).collect();
-                drop(line_bottom);
+                let _ = line_bottom;
                 drop(root_style);
                 // pyro: the bottom each line would have as the clamp line laid out again with root
                 // text alone beside the ellipsis (`LineClamp::relaid`), if it would be.

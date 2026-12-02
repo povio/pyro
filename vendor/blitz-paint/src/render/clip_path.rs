@@ -12,7 +12,7 @@ use style::values::generics::basic_shape::{
     ShapeBox, ShapeGeometryBox,
 };
 use style::values::generics::border::GenericBorderRadius;
-use style::values::generics::position::{GenericPosition, GenericPositionOrAuto};
+use style::values::generics::position::GenericPositionOrAuto;
 
 /// pyro: what an element's `clip-path` leaves of everything it paints (its shadows, box, content,
 /// descendants and outline), in CSS px from its border box's origin.

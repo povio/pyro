@@ -83,6 +83,8 @@ struct SharedInner {
     state: RefCell<State>,
     clients: RefCell<Vec<Client>>,
     /// The worker as a service worker client.
+    /// Held for its strong `Rc` so `service_worker`'s `Weak<WorkerClient>` stays live.
+    #[allow(dead_code)]
     sw_client: Option<Rc<crate::service_worker::WorkerClient>>,
 }
 

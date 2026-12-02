@@ -1670,7 +1670,7 @@ impl LayoutPassState<'_> {
             .px();
         inline_layout
             .layout
-            .set_text_indent((resolved_text_indent * scale - hang_first), indent_options);
+            .set_text_indent(resolved_text_indent * scale - hang_first, indent_options);
 
         // pyro: `::first-line` styles that change layout (`TextLayout::first_line_layout`): the
         // build gave them to the text up to where the first line ended last time (all of it at
@@ -1684,7 +1684,7 @@ impl LayoutPassState<'_> {
         // advances in a different order to `calculate_content_widths`. Give the line breaker a
         // few ulps of slack in that case so that the content doesn't wrap.
         let max_advance = {
-            let max_content_width = inline_layout.content_widths((resolved_text_indent * scale - hang_first)).max;
+            let max_content_width = inline_layout.content_widths(resolved_text_indent * scale - hang_first).max;
             let fit_width = width.max(max_content_width);
             let rounding_error = (fit_width + pbw).abs() * 8.0 * f32::EPSILON;
             // pyro: and the layout unit (1/64 px) each atomic inline's width was rounded up to

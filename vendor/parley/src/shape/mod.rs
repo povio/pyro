@@ -835,6 +835,6 @@ fn hidden_default_ignorable(ch: char) -> bool {
 
 /// pyro: whether `style`'s `white-space` preserves segment breaks (`pre`, `pre-wrap`, `pre-line`,
 /// `break-spaces`), where a line or paragraph separator breaks the line.
-fn preserves_breaks<B: Brush>(style: &crate::resolve::ResolvedStyle<B>) -> bool {
+fn preserves_breaks<B: Brush>(style: &ResolvedStyle<B>) -> bool {
     style.white_space_collapse != crate::WhiteSpaceCollapse::Collapse
 }

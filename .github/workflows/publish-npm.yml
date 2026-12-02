@@ -697,6 +697,10 @@ jobs:
           registry-url: https://registry.npmjs.org
           package-manager-cache: false
       - run: npm install --global npm@11
+      # Checkout must happen before downloading artifacts, because actions/checkout
+      # cleans the workspace directory and would otherwise delete ./npm-package.
+      - uses: actions/checkout@v6
+        if: needs.release.outputs.layout == 'platform'
       - uses: actions/download-artifact@v4
         with:
           name: npm-package
@@ -705,8 +709,6 @@ jobs:
       # one that is not on the registry would break every install of it. Strict: a package that does not
       # exist, a publish npm refuses or one that keeps failing fails this step and so the job, and the thin
       # package is not published. A version already on the registry counts as published (re-runs).
-      - uses: actions/checkout@v6
-        if: needs.release.outputs.layout == 'platform'
       - uses: actions/download-artifact@v4
         if: needs.release.outputs.layout == 'platform'
         with:

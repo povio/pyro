@@ -235,22 +235,33 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
     /// Interpreted in the containing block's axes (see [`LayoutPartialTree::get_core_container_style`]).
     fn get_oof_item_style(&self, node_id: NodeId) -> Self::OofItemStyle<'_>;
 
+    /// Position-try fallback options for an out-of-flow node.
     fn position_try_options(&self, _node: NodeId) -> ([usize; 5], usize, Option<bool>) { ([0; 5],0,None) }
+    /// Preferred scroll-adjusted position-try option index, if any.
     fn preferred_scroll_option(&self, _node: NodeId, _container: NodeId) -> Option<usize> { None }
+    /// Position-try option already selected during the current layout flush, if any.
     fn selected_option_this_flush(&self, _node: NodeId) -> Option<Option<usize>> { None }
+    /// Records the fitting position-try option selected for `node`.
     fn record_fitting_option(&mut self, _node: NodeId, _option: Option<usize>) {}
+    /// Whether `node` uses CSS anchor positioning queries.
     fn uses_anchor_queries(&self, _node: NodeId) -> bool { false }
+    /// Whether `node` uses `calc-size()` dimensions.
     fn uses_calc_size(&self, _node: NodeId) -> bool { false }
+    /// Whether `node` checks for position overflow.
     fn checks_position_overflow(&self, _node: NodeId) -> bool { false }
+    /// Scroll offset applied when evaluating position-try options.
     fn position_try_scroll_offset(&self, _node: NodeId, _container: NodeId) -> crate::Point<f32> { crate::Point::ZERO }
     /// [`Self::position_try_scroll_offset`] in the axes the out-of-flow pass lays out in (a vertical writing
     /// mode of the container swaps them).
     fn position_try_scroll_offset_in_layout_axes(&self, node: NodeId, container: NodeId) -> crate::Point<f32> { self.position_try_scroll_offset(node, container) }
 
+    /// Anchor center coordinates for `node` relative to `container`.
     fn oof_anchor_center(&self, _node: NodeId, _container: NodeId) -> crate::Point<Option<f32>> { crate::Point { x:None,y:None } }
 
+    /// Records whether `node` overflows its position-try containing block.
     fn set_position_overflow(&mut self, _node: NodeId, _overflows: bool) {}
 
+    /// Activates the position-try option at `index` for `node`.
     fn set_position_try_option(&mut self, _node: NodeId, _index: Option<usize>) -> bool { false }
 
     /// Anchor-dependent preferred, minimum and maximum dimensions, and margins.

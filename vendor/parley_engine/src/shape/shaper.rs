@@ -379,7 +379,7 @@ fn shape_segment(
         let adjust = if options.face_size_adjust { font.synthesis.size_adjust() } else { 1.0 };
         let face_variations = face.as_ref().is_some_and(|face| !face.variations.is_empty());
         let auto_opsz_scaled = adjust != 1.0 && options.auto_opsz && !options.variations.is_empty();
-        let variations: alloc::vec::Vec<FontVariation>;
+        let variations: Vec<FontVariation>;
         let adjusted;
         let options = if adjust != 1.0 || face_variations {
             let (auto, rest) = if options.auto_opsz && !options.variations.is_empty() {
@@ -420,7 +420,7 @@ fn shape_segment(
         } else {
             options
         };
-        let face_features: alloc::vec::Vec<harfrust::Feature>;
+        let face_features: Vec<harfrust::Feature>;
         let features: &[harfrust::Feature] = match &face {
             Some(face) if !face.features.is_empty() => {
                 face_features = face
@@ -898,7 +898,7 @@ fn vertical_positions(
     language: Option<&harfrust::Language>,
     features: &[harfrust::Feature],
     point_size: f32,
-) -> Option<alloc::vec::Vec<harfrust::GlyphPosition>> {
+) -> Option<Vec<harfrust::GlyphPosition>> {
     use alloc::vec::Vec;
     const POSITIONING: [&[u8; 4]; 4] = [b"vhal", b"vchw", b"vpal", b"vkrn"];
     let vertical_tag = |tag: harfrust::Tag| match &tag.to_be_bytes() {
