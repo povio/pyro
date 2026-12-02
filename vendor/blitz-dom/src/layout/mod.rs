@@ -1314,12 +1314,214 @@ impl LayoutPassState<'_> {
 
     #[inline(never)]
     fn flexbox_layout(&mut self, node_id: NodeId, inputs: taffy::tree::LayoutInput) -> taffy::tree::LayoutOutput {
-        self.quirky_fill_layout(node_id, inputs, |tree, inputs| compute_flexbox_layout(tree, node_id, inputs))
+        self.fieldset_flex_or_grid_layout(node_id, inputs, |tree, inputs| {
+            tree.quirky_fill_layout(node_id, inputs, |tree, inputs| compute_flexbox_layout(tree, node_id, inputs))
+        })
     }
 
     #[inline(never)]
     fn grid_layout(&mut self, node_id: NodeId, inputs: taffy::tree::LayoutInput) -> taffy::tree::LayoutOutput {
-        self.quirky_fill_layout(node_id, inputs, |tree, inputs| compute_grid_layout(tree, node_id, inputs))
+        self.fieldset_flex_or_grid_layout(node_id, inputs, |tree, inputs| {
+            tree.quirky_fill_layout(node_id, inputs, |tree, inputs| compute_grid_layout(tree, node_id, inputs))
+        })
+    }
+
+    /// pyro: HTML § 15.3.13: a `<fieldset>` with `display: flex`/`inline-flex`/`grid`/`inline-grid`
+    /// still renders its rendered `<legend>` outside the anonymous fieldset content box (over the
+    /// block-start border), rather than as a flex/grid item.
+    fn fieldset_flex_or_grid_layout(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::tree::LayoutInput,
+        layout: impl Fn(&mut Self, taffy::tree::LayoutInput) -> taffy::tree::LayoutOutput,
+    ) -> taffy::tree::LayoutOutput {
+        use taffy::{BlockItemStyle, MaybeResolve};
+        let dom_id = dom_node_id(node_id);
+        let Some(legend_id) = self.doc.fieldset_rendered_legend(dom_id) else {
+            return layout(self, inputs);
+        };
+        // Temporarily detach the rendered legend (which `place_rendered_legend` placed at index 0)
+        // so the flex/grid algorithm lays out only the fieldset's content items.
+        let removed = {
+            let mut children = self.nodes[dom_id].layout_children.borrow_mut();
+            let list = children.as_mut().unwrap();
+            let idx = list.iter().position(|&c| c == legend_id);
+            idx.map(|i| (i, list.remove(i)))
+        };
+        let Some((legend_idx, _)) = removed else {
+            return layout(self, inputs);
+        };
+
+        let style = self.get_core_container_style(node_id);
+        let border = style.border().resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+        let padding = style.padding().resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+        let direction = style.direction();
+        drop(style);
+        let legend_taffy_id = taffy_node_id(legend_id);
+        let legend_style = self.get_core_container_style(legend_taffy_id);
+        let legend_margin_raw = legend_style.margin();
+        let legend_border = legend_style.border().resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+        let legend_padding = legend_style.padding().resolve_or_zero(inputs.parent_size.width, resolve_calc_value);
+        let legend_size_raw = legend_style.size();
+        let legend_min_raw = legend_style.min_size();
+        let legend_max_raw = legend_style.max_size();
+        let legend_justify = legend_style.justify_self();
+        drop(legend_style);
+
+        let avail_inner_w = inputs
+            .known_dimensions
+            .width
+            .or_else(|| inputs.available_space.width.into_option())
+            .map(|w| (w - border.horizontal_axis_sum() - padding.horizontal_axis_sum()).max(0.0));
+        let legend_margin = taffy::Rect {
+            left: legend_margin_raw.left.maybe_resolve(avail_inner_w, resolve_calc_value),
+            right: legend_margin_raw.right.maybe_resolve(avail_inner_w, resolve_calc_value),
+            top: legend_margin_raw.top.maybe_resolve(avail_inner_w, resolve_calc_value),
+            bottom: legend_margin_raw.bottom.maybe_resolve(avail_inner_w, resolve_calc_value),
+        };
+        let (ml, mr, mt, mb) = (
+            legend_margin.left.unwrap_or(0.0),
+            legend_margin.right.unwrap_or(0.0),
+            legend_margin.top.unwrap_or(0.0),
+            legend_margin.bottom.unwrap_or(0.0),
+        );
+        let legend_pb_w = legend_border.horizontal_axis_sum() + legend_padding.horizontal_axis_sum();
+        let legend_parent = Size { width: avail_inner_w, height: None };
+        let legend_w = match legend_size_raw.width.maybe_resolve(avail_inner_w, resolve_calc_value) {
+            Some(w) => w,
+            None => {
+                let mut measure = |space: AvailableSpace| {
+                    self.compute_child_layout(
+                        legend_taffy_id,
+                        taffy::LayoutInput {
+                            run_mode: RunMode::ComputeSize,
+                            sizing_mode: taffy::SizingMode::InherentSize,
+                            axis: taffy::RequestedAxis::Horizontal,
+                            known_dimensions: Size::NONE,
+                            known_dimensions_are_definite: Size { width: false, height: false },
+                            parent_size: legend_parent,
+                            available_space: Size { width: space, height: AvailableSpace::MaxContent },
+                            vertical_margins_are_collapsible: taffy::Line::FALSE,
+                        },
+                    )
+                    .size
+                    .width
+                };
+                let min_c = measure(AvailableSpace::MinContent);
+                let max_c = measure(AvailableSpace::MaxContent);
+                match avail_inner_w {
+                    Some(aw) => max_c.min((aw - ml - mr).max(0.0)).max(min_c),
+                    None => max_c,
+                }
+            }
+        }
+        .maybe_clamp(
+            legend_min_raw.width.maybe_resolve(avail_inner_w, resolve_calc_value),
+            legend_max_raw.width.maybe_resolve(avail_inner_w, resolve_calc_value),
+        )
+        .max(legend_pb_w);
+        let legend_known_h = legend_size_raw.height.maybe_resolve(None, resolve_calc_value).maybe_clamp(
+            legend_min_raw.height.maybe_resolve(None, resolve_calc_value),
+            legend_max_raw.height.maybe_resolve(None, resolve_calc_value),
+        );
+        let legend_out = self.compute_child_layout(
+            legend_taffy_id,
+            taffy::LayoutInput {
+                run_mode: inputs.run_mode,
+                sizing_mode: taffy::SizingMode::InherentSize,
+                axis: taffy::RequestedAxis::Both,
+                known_dimensions: Size { width: Some(legend_w), height: legend_known_h },
+                known_dimensions_are_definite: Size { width: true, height: legend_known_h.is_some() },
+                parent_size: legend_parent,
+                available_space: Size { width: AvailableSpace::Definite(legend_w), height: AvailableSpace::MaxContent },
+                vertical_margins_are_collapsible: taffy::Line::FALSE,
+            },
+        );
+        let legend_outer_h = legend_out.size.height + mt + mb;
+        let extra = (legend_outer_h - border.top).max(0.0);
+
+        let mut inner_inputs = inputs;
+        if extra > 0.0 {
+            if let Some(h) = inner_inputs.known_dimensions.height {
+                inner_inputs.known_dimensions.height = Some((h - extra).max(border.vertical_axis_sum() + padding.vertical_axis_sum()));
+            }
+            if let AvailableSpace::Definite(h) = inner_inputs.available_space.height {
+                inner_inputs.available_space.height = AvailableSpace::Definite((h - extra).max(0.0));
+            }
+        }
+        let mut output = layout(self, inner_inputs);
+
+        let legend_min_outer_w = legend_out.size.width + ml + mr + border.horizontal_axis_sum() + padding.horizontal_axis_sum();
+        if inputs.known_dimensions.width.is_none() && output.size.width < legend_min_outer_w {
+            output.size.width = legend_min_outer_w;
+        }
+        if extra > 0.0 {
+            output.size.height = match inputs.known_dimensions.height {
+                Some(h) => h,
+                None => output.size.height + extra,
+            };
+            output.baselines.first = output.baselines.first.map(|b| b + extra);
+            output.baselines.last = output.baselines.last.map(|b| b + extra);
+            output.baselines.inline_last = output.baselines.inline_last.map(|b| b + extra);
+            output.baselines.dominant_first = output.baselines.dominant_first.map(|b| b + extra);
+            output.baselines.dominant_last = output.baselines.dominant_last.map(|b| b + extra);
+            if inputs.run_mode == RunMode::PerformLayout {
+                let child_ids: Vec<crate::NodeId> = self.nodes[dom_id]
+                    .layout_children
+                    .borrow()
+                    .as_ref()
+                    .map(|c| c.to_vec())
+                    .unwrap_or_default();
+                for cid in child_ids {
+                    let mut l = *self.nodes[cid].unrounded_layout();
+                    l.location.y += extra;
+                    self.set_unrounded_layout(taffy_node_id(cid), &l);
+                }
+            }
+        }
+        if inputs.run_mode == RunMode::PerformLayout {
+            let final_inner_w = (output.size.width - border.horizontal_axis_sum() - padding.horizontal_axis_sum()).max(0.0);
+            let free = (final_inner_w - legend_out.size.width - ml - mr).max(0.0);
+            let rtl = direction == taffy::Direction::Rtl;
+            let start_offset = match (legend_justify.map(|j| j.keyword), legend_margin.left.is_none(), legend_margin.right.is_none()) {
+                (Some(taffy::AlignItemsKeyword::Center), _, _) => free / 2.0,
+                (Some(taffy::AlignItemsKeyword::End | taffy::AlignItemsKeyword::FlexEnd | taffy::AlignItemsKeyword::SelfEnd), _, _) => {
+                    if rtl { 0.0 } else { free }
+                }
+                (Some(taffy::AlignItemsKeyword::Start | taffy::AlignItemsKeyword::FlexStart | taffy::AlignItemsKeyword::SelfStart), _, _) => {
+                    if rtl { free } else { 0.0 }
+                }
+                (_, true, true) => free / 2.0,
+                (_, true, false) => free,
+                (_, false, true) => 0.0,
+                (_, false, false) if rtl => free,
+                (_, false, false) => 0.0,
+            };
+            let location = taffy::Point {
+                x: border.left + padding.left + ml + start_offset,
+                y: ((border.top - legend_outer_h) / 2.0).max(0.0) + mt,
+            };
+            self.set_unrounded_layout(
+                legend_taffy_id,
+                &taffy::Layout {
+                    order: 0,
+                    size: legend_out.size,
+                    scrollable_overflow_rect: legend_out.scrollable_overflow_rect,
+                    scrollbar_size: Size::ZERO,
+                    location,
+                    padding: legend_padding,
+                    border: legend_border,
+                    margin: taffy::Rect { left: ml, right: mr, top: mt, bottom: mb },
+                },
+            );
+        }
+
+        // Restore the rendered legend at its original index.
+        if let Some(list) = self.nodes[dom_id].layout_children.borrow_mut().as_mut() {
+            let idx = legend_idx.min(list.len());
+            list.insert(idx, legend_id);
+        }
+        output
     }
 
     /// pyro: a flex or grid container that is the quirky html or body (`quirky_fill_height`): laid out
@@ -1773,20 +1975,39 @@ impl LayoutPassState<'_> {
                             let content_height = (output.size.height - pb.vertical_axis_sum()).max(0.0);
                             // pyro: a textarea's first baseline is its first line's (the placeholder's while
                             // it shows), clamped into its border box as a scroll container's is; it has no
-                            // last baseline (Chrome; WPT css-inline `baseline-source-first-textarea-001`).
-                            // (Horizontal lines: a vertical textarea keeps its synthesized baseline.)
-                            if !suppresses_baseline && style.as_deref().is_some_and(|style| !style.writing_mode.is_vertical()) {
-                                let placeholder_line = input
+                            // last baseline (Chrome; WPT css-inline `baseline-source-first-textarea-001`, `-003`).
+                            if !suppresses_baseline {
+                                let wm = style.as_deref().map(|s| s.writing_mode).unwrap_or(style::logical_geometry::WritingMode::empty());
+                                let placeholder_metrics = input
                                     .placeholder
                                     .as_deref()
                                     .filter(|_| input.editor.raw_text().is_empty())
-                                    .and_then(|placeholder| placeholder.layout.lines().next().map(|line| line.metrics().baseline));
-                                let first_line = placeholder_line.or_else(|| {
-                                    input.editor.try_layout().and_then(|layout| layout.lines().next().map(|line| line.metrics().baseline))
+                                    .and_then(|placeholder| {
+                                        placeholder.layout.lines().next().map(|line| {
+                                            let m = line.metrics();
+                                            (m.baseline, m.block_max_coord - m.block_min_coord)
+                                        })
+                                    });
+                                let first_metrics = placeholder_metrics.or_else(|| {
+                                    input.editor.try_layout().and_then(|layout| {
+                                        layout.lines().next().map(|line| {
+                                            let m = line.metrics();
+                                            (m.baseline, m.block_max_coord - m.block_min_coord)
+                                        })
+                                    })
                                 });
-                                if let Some(baseline) = first_line {
-                                    let baseline = (pb.top + baseline / scale).clamp(0.0, output.size.height);
-                                    output.baselines = taffy::Baselines::new(Some(baseline), None);
+                                if let Some((baseline_px, line_h_px)) = first_metrics {
+                                    if !wm.is_vertical() {
+                                        let baseline = (pb.top + baseline_px / scale).clamp(0.0, output.size.height);
+                                        output.baselines = taffy::Baselines::new(Some(baseline), None);
+                                    } else if !wm.is_sideways() {
+                                        let line_h = line_h_px / scale;
+                                        let dominant = (pb.top + line_h / 2.0).clamp(0.0, output.size.height);
+                                        output.baselines = taffy::Baselines {
+                                            dominant_first: Some(dominant),
+                                            ..taffy::Baselines::new(Some(dominant), None)
+                                        };
+                                    }
                                 }
                             }
                             if text_width > content_width || text_height > content_height + 0.5 {
@@ -3173,6 +3394,7 @@ impl LayoutPassState<'_> {
         output.size.height = top + grid_height + bottom;
         output.baselines.first = output.baselines.first.map(|baseline| baseline + top);
         output.baselines.last = output.baselines.last.map(|baseline| baseline + top);
+        output.baselines.inline_last = output.baselines.inline_last.map(|baseline| baseline + top);
         output.baselines.dominant_first = output.baselines.dominant_first.map(|baseline| baseline + top);
         output.baselines.dominant_last = output.baselines.dominant_last.map(|baseline| baseline + top);
         top

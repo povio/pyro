@@ -1301,7 +1301,9 @@ impl LayoutPassState<'_> {
                 }
                 ibox.width = (margin.left + margin.right + output.size.width) * scale;
                 let alphabetic = if exports_baseline {
-                    let baseline = if uses_last_baseline && own_last_baseline {
+                    let baseline = if baseline_source == BaselineSource::Auto && own_last_baseline {
+                        output.baselines.inline_last
+                    } else if uses_last_baseline && own_last_baseline {
                         output.baselines.last
                     } else if uses_last_baseline {
                         output.baselines.last.or(output.baselines.first)
