@@ -307,6 +307,9 @@ pub struct Dom {
     /// Trusted Types' [[ScriptText]] of the `<script>` elements that have one (`Dom::script_text`),
     /// by slot.
     pub(crate) script_texts: rustc_hash::FxHashMap<u32, Box<str>>,
+    /// Explicitly reflected ARIA element references (e.g. `el.ariaLabelledByElements = [...]`)
+    /// mirrored from `PageDom` so accessibility / `id_refs` can read them with `referenceTarget`.
+    pub(crate) aria_explicit_refs: rustc_hash::FxHashMap<(NodeId, &'static str), Vec<NodeId>>,
     /// The document each iframe shows as the renderer paints it (by slot): its render HTML, URL and
     /// scroll position (`set_frame_documents`, snapshot `srcdoc` + `data-pyro-frame-*`).
     pub(crate) frame_documents: rustc_hash::FxHashMap<u32, FrameDocument>,
@@ -349,6 +352,9 @@ pub struct Dom {
     /// journaled (it tracks such an element: otherwise a selection change costs no sync).
     pub(crate) selection_hint: Option<std::rc::Weak<crate::live_range::LiveRange>>,
     pub(crate) selection_tracked: std::cell::Cell<bool>,
+    /// pyro: `:target-current` (bit 0), `:target-before` (bit 1), `:target-after` (bit 2) states
+    /// synced from the layout engine for `scroll-target-group: auto` links.
+    pub(crate) scroll_target_states: std::cell::RefCell<rustc_hash::FxHashMap<NodeId, u8>>,
     /// Only controls with registered ranges have an entry. Weak references
     /// let unobserved ranges die independently of their control.
     pub(crate) value_ranges: rustc_hash::FxHashMap<u32, Vec<std::rc::Weak<crate::forms::OpaqueRange>>>,
@@ -483,6 +489,7 @@ impl Dom {
             svg_strings: Default::default(),
             svg_pans: Default::default(),
             script_texts: Default::default(),
+            aria_explicit_refs: Default::default(),
             frame_documents: Default::default(),
             snapshot_nonces: Default::default(),
             sheet_policies: Default::default(),
@@ -512,6 +519,7 @@ impl Dom {
             live_ranges: Vec::new(),
             selection_hint: None,
             selection_tracked: std::cell::Cell::new(false),
+            scroll_target_states: std::cell::RefCell::new(rustc_hash::FxHashMap::default()),
             value_ranges: Default::default(),
             pending_input_value_attr: None,
             selectedcontent_seen: false,
@@ -1328,15 +1336,47 @@ impl Dom {
         Ok(d.parsed_url.get_or_init(|| url::Url::parse(&d.url).ok()).as_ref())
     }
     pub fn set_document_url(&mut self, doc: NodeId, url: &str) -> DomResult<()> {
+        self.set_document_url_inner(doc, url, true)
+    }
+
+    /// Updates the document URL without updating its `:target` fragment (used when a Navigation API
+    /// `intercept()` commits a navigation whose scroll behavior has not been processed yet).
+    pub fn set_document_url_preserving_target(&mut self, doc: NodeId, url: &str) -> DomResult<()> {
+        self.set_document_url_inner(doc, url, false)
+    }
+
+    /// Updates the document's `:target` element from `url`'s fragment (HTML "scroll to the fragment").
+    pub fn set_document_url_target(&mut self, doc: NodeId, url: &str) -> DomResult<()> {
+        let i = self.check(doc)?;
+        let retargeted = match &mut self.n_mut(i).kind {
+            NodeKind::Document(d) => {
+                let target = url_target(url);
+                let retargeted = d.url_target != target;
+                d.url_target = target;
+                retargeted
+            }
+            _ => return Err(DomError::Type("not a document")),
+        };
+        if retargeted {
+            self.bump();
+        }
+        Ok(())
+    }
+
+    fn set_document_url_inner(&mut self, doc: NodeId, url: &str, update_target: bool) -> DomResult<()> {
         let i = self.check(doc)?;
         let retargeted = match &mut self.n_mut(i).kind {
             NodeKind::Document(d) => {
                 d.url = url.into();
                 d.parsed_url.take();
-                let target = url_target(url);
-                let retargeted = d.url_target != target;
-                d.url_target = target;
-                retargeted
+                if update_target {
+                    let target = url_target(url);
+                    let retargeted = d.url_target != target;
+                    d.url_target = target;
+                    retargeted
+                } else {
+                    false
+                }
             }
             _ => return Err(DomError::Type("not a document")),
         };
@@ -2580,6 +2620,35 @@ impl Dom {
     pub(crate) fn flat_tree_slot(&self, node: NodeId) -> Option<NodeId> {
         let i = self.check(node).ok()?;
         self.find_slot(i, false).map(|s| self.id_of(s))
+    }
+
+    /// True if `node` participates in the flattened tree rooted at its document.
+    pub fn in_flat_tree(&self, node: NodeId) -> bool {
+        let Ok(mut cur) = self.check(node) else { return false };
+        loop {
+            if let NodeKind::Fragment(f) = &self.n(cur).kind {
+                if f.shadow.is_some() {
+                    if f.host == NIL {
+                        return false;
+                    }
+                    cur = f.host;
+                    continue;
+                }
+            }
+            let parent = self.n(cur).parent;
+            if parent == NIL {
+                return matches!(self.n(cur).kind, NodeKind::Document(_));
+            }
+            if self.n(parent).element().is_some_and(|e| e.shadow_root != NIL) {
+                let Some(slot) = self.find_slot(cur, false) else { return false };
+                cur = slot;
+                continue;
+            }
+            if self.is_slot(parent) && self.in_shadow_tree(parent) && !self.slot_assigned(parent).is_empty() {
+                return false;
+            }
+            cur = parent;
+        }
     }
 
     pub(crate) fn slot_assigned(&self, slot: u32) -> Vec<u32> {
@@ -4258,7 +4327,30 @@ impl Dom {
                 self.append_attr(i, qn, value);
             }
         }
+        if !self.aria_explicit_refs.is_empty() && name.starts_with("aria-") {
+            self.aria_explicit_refs.retain(|&(nid, attr), _| !(nid == id && attr == &*name));
+        }
         Ok(())
+    }
+
+    /// Stores or clears explicitly reflected ARIA element references for `(id, attr)`.
+    pub fn set_aria_explicit_refs(&mut self, id: NodeId, attr: &'static str, elements: Option<Vec<NodeId>>) {
+        match elements {
+            Some(list) => {
+                self.aria_explicit_refs.insert((id, attr), list);
+            }
+            None => {
+                self.aria_explicit_refs.remove(&(id, attr));
+            }
+        }
+    }
+
+    /// Returns explicitly reflected ARIA element references for `(id, attr)`, if any.
+    pub fn aria_explicit_refs(&self, id: NodeId, attr: &str) -> Option<&[NodeId]> {
+        if self.aria_explicit_refs.is_empty() {
+            return None;
+        }
+        self.aria_explicit_refs.iter().find_map(|(&(nid, a), v)| (nid == id && a == attr).then_some(v.as_slice()))
     }
 
     /// Set both the CSSOM serialization and the style parser's backing in one DOM mutation.
@@ -4636,6 +4728,9 @@ impl Dom {
     /// `removeAttribute(qualifiedName)`. Returns whether an attribute was removed.
     pub fn remove_attribute(&mut self, id: NodeId, name: &str) -> DomResult<bool> {
         let (i, _) = self.el(id)?;
+        if !self.aria_explicit_refs.is_empty() && name.starts_with("aria-") {
+            self.aria_explicit_refs.retain(|&(nid, attr), _| !(nid == id && attr == name));
+        }
         match self.find_attr_qualified(i, name) {
             Some(k) => {
                 self.remove_attr_at(i, k);
@@ -5951,6 +6046,9 @@ pub struct FrameDocument {
     /// pyro: the texts of this document's own linked sheets, by URL: served to it alone (never
     /// merged with another document's sheets at the same URL).
     pub sheets: std::collections::BTreeMap<String, String>,
+    /// pyro: custom highlights and target-text ranges inside this frame, addressed by 0-based
+    /// preorder text-node index and UTF-16 code-unit offset.
+    pub highlights: Vec<(Option<String>, Vec<((usize, u32), (usize, u32))>)>,
 }
 
 /// pyro: a document's frame table: its frame elements' documents by index, and the nonce its
@@ -5971,6 +6069,7 @@ impl FrameDocument {
         self.document_url.hash(&mut h);
         self.client.hash(&mut h);
         self.sheets.hash(&mut h);
+        self.highlights.hash(&mut h);
         for (index, frame) in &self.frames.entries {
             index.hash(&mut h);
             frame.version().hash(&mut h);

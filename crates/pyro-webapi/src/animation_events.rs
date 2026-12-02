@@ -789,10 +789,11 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 // (unless script controls it: then its object's state does).
                 // (Its timeline may have changed: `animation-timeline` is not part of the run.)
                 known.driven = timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index);
-                if scripted_ids.contains(&known.id) {
+                if scripted_ids.contains(&known.id) || state.listed.get() {
                     let text = known.driven.then(|| timeline_text_of(style, &dom, el, pseudo, animation.index)).flatten();
                     if text != known.timeline_text {
                         known.timeline_text = text;
+                        changed = true;
                         scripted_changed = true;
                     }
                 }
@@ -1292,6 +1293,7 @@ pub(crate) fn layout_flush(page: &Rc<PageDom>, el: NodeId) {
         if state.idle_layout_stamp.get() == Some(stamp)
             && !dom.smil_seen()
             && !state.listed.get()
+            && layout.style().engine_current(&dom)
         {
             return;
         }
@@ -2128,7 +2130,8 @@ fn schedule(page: &Rc<PageDom>, planned: Vec<Planned>, defer: bool) {
         Err(_) => (true, true),
     };
     for event in planned {
-        if !(if event.transition { transition_heard } else { animation_heard }) {
+        let heard = if event.transition { transition_heard } else { animation_heard };
+        if !heard && !(event.transition && !event.after.is_zero()) {
             continue;
         }
         let delay = event.after;

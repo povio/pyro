@@ -465,6 +465,9 @@ struct BlockItem {
     calc_size_min_width: Option<crate::style::CalcSizeFunction>,
     /// pyro: the item's width is its height's through its preferred aspect ratio.
     width_from_ratio: bool,
+    /// pyro: preferred aspect ratio + ratio box inset for transferring a resolved `height: stretch`
+    /// to an `auto` width (WPT css-sizing/stretch/aspect-ratio-1).
+    stretch_height_ratio: Option<(f32, Size<f32>)>,
     /// pyro: `min-width`/`min-height` and `max-width`/`max-height` that are sizing keywords
     /// (`BlockItemStyle::min_size_keyword`), which `min_size` and `max_size` do not hold.
     min_size_keyword: Size<Dimension>,
@@ -998,18 +1001,21 @@ fn compute_inner(
     // so they cannot serve as the percentage basis for children either
     // (https://drafts.csswg.org/css-flexbox/#min-size-auto: the content size suggestion
     // must not be influenced by the item's specified height).
-    let container_percentage_resolution_height = percentage_basis_dimensions
+    let container_own_resolution_height = percentage_basis_dimensions
         .height
         // pyro
         .or_else(|| ratio_height(container_outer_width))
         .or(if inputs.sizing_mode == SizingMode::InherentSize { size.height.maybe_max(min_size.height) } else { None })
         // pyro: the quirky html and body (their filled height)
         .or(fill_height)
-        // pyro: a box that is no containing block (an inline box laid out around its blocks)
-        // hands its own containing block's height on.
-        .or(if tree.block_container_passes_percentage_height(node_id) { parent_size.height } else { None })
         // pyro: a multi-column container's strip (the column height).
         .or_else(|| tree.block_container_percentage_height(node_id));
+    let container_percentage_resolution_height = container_own_resolution_height
+        // pyro: a box that is no containing block (an inline box laid out around its blocks)
+        // or a quirks-mode auto-height block hands its own containing block's height on.
+        .or(if tree.block_container_passes_percentage_height(node_id) { parent_size.height } else { None });
+    let container_stretch_resolution_height = container_own_resolution_height
+        .or(if tree.block_container_passes_stretch_height(node_id) { parent_size.height } else { None });
 
     // 3. Perform final item layout and return content height
     //
@@ -1156,6 +1162,7 @@ fn compute_inner(
         &mut items,
         container_outer_width,
         container_percentage_resolution_height,
+        container_stretch_resolution_height,
         content_box_inset,
         resolved_content_box_inset,
         resolved_border,
@@ -1166,7 +1173,7 @@ fn compute_inner(
         justify_items,
         direction,
         own_margins_collapse_with_children,
-        children_margins_adjoin_own_edges,
+        tree.block_container_stretch_margins_adjoin(node_id).unwrap_or(children_margins_adjoin_own_edges),
         margin_trim,
         #[cfg(feature = "content_size")]
         is_scroll_container,
@@ -1602,6 +1609,9 @@ fn generate_item_list(
                 min_width_is_content,
                 calc_size_min_width: child_style.calc_size_min().width,
                 width_from_ratio: sizes.width_from_ratio,
+                stretch_height_ratio: aspect_ratio
+                    .filter(|_| child_style.size().width.is_auto() && child_style.size().height.is_stretch())
+                    .map(|ratio| (ratio, box_sizing_adjustment + aspect_ratio_inset(&child_style, pb_sum))),
                 min_size_keyword: child_style.min_size_keyword(),
                 max_size_keyword: child_style.max_size_keyword(),
                 max_size_calculation: child_style.max_size_calculation(),
@@ -1966,7 +1976,16 @@ fn block_item_known_dimensions(
         || item.max_size_keyword.width.is_stretch()
         || item.max_size_calculation.width.is_some_and(|(basis, _)| basis.is_stretch());
     if (item.is_table || item.is_compressible_replaced) && !is_stretch && !stretch_keyword {
-        Size::NONE
+        let keyword_height = resolve_stretch_height(
+            item.size_style.height,
+            container_percentage_resolution_height,
+            item_non_auto_margin,
+            children_margins_adjoin_own_edges,
+        );
+        Size {
+            width: None,
+            height: keyword_height.maybe_clamp(item.min_size.height, item.max_size.height),
+        }
     } else {
         // The automatic width of a block-level box whose `justify-self` is neither `normal` nor `stretch`
         // is equivalent to `fit-content` rather than `stretch`
@@ -2008,12 +2027,21 @@ fn block_item_known_dimensions(
         let ratio_min_width =
             if item.min_width_is_content { Some(ratio_min_content_width(tree, item, parent_size)) } else { None };
 
+        let ratio_width = match (keyword_height, item.stretch_height_ratio) {
+            (Some(height), Some((ratio, inset))) => {
+                let h = height.maybe_clamp(item.min_size.height, item.max_size.height);
+                Some((h - inset.height).max(0.0) * ratio + inset.width)
+            }
+            _ => None,
+        };
+
         let mut known_dimensions = item
             .size
             .map_width(|width| {
                 Some(
                     width
                         .or(keyword_width)
+                        .or(ratio_width)
                         .unwrap_or(stretch_width)
                         .maybe_clamp(item.min_size.width, item.max_size.width)
                         .maybe_max(ratio_min_width),
@@ -2066,7 +2094,9 @@ fn block_item_known_dimensions(
                 }
             };
             let (max, min) = (resolve(max_keyword), resolve(min_keyword));
-            let automatic = if known_dimensions.height.is_none() && (calculation.is_some() || min_keyword.is_stretch()) {
+            let automatic = if known_dimensions.height.is_none()
+                && (calculation.is_some() || min_keyword.is_stretch() || max_keyword.is_stretch())
+            {
                 resolve(Dimension::max_content())
             } else {
                 None
@@ -2079,7 +2109,7 @@ fn block_item_known_dimensions(
                 }
                 None => {
                     if let Some(content) = automatic {
-                        let bounded = if calculation.is_some() {
+                        let bounded = if calculation.is_some() || max_keyword.is_stretch() {
                             content.maybe_min(max).maybe_max(min).maybe_max(item.min_size.height)
                         } else {
                             content.maybe_max(min)
@@ -2124,6 +2154,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     items: &mut [BlockItem],
     container_outer_width: f32,
     container_percentage_resolution_height: Option<f32>,
+    container_stretch_resolution_height: Option<f32>,
     content_box_inset: Rect<f32>,
     resolved_content_box_inset: Rect<f32>,
     resolved_border: Rect<f32>,
@@ -2149,6 +2180,8 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     };
     let container_percentage_resolution_height =
         container_percentage_resolution_height.maybe_sub(resolved_content_box_inset.vertical_axis_sum());
+    let container_stretch_resolution_height =
+        container_stretch_resolution_height.maybe_sub(resolved_content_box_inset.vertical_axis_sum());
     let parent_size = Size { width: Some(container_inner_width), height: container_percentage_resolution_height };
     // Vertical available space in block flow is indefinite, NOT a min-content
     // constraint: MaxContent is taffy's representation of "indefinite".
@@ -2281,7 +2314,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                 };
                 let item_known_height = resolve_stretch_height(
                     item.size_style.height,
-                    container_percentage_resolution_height,
+                    container_stretch_resolution_height,
                     item_non_auto_margin,
                     // The margins of a float never collapse
                     Line::FALSE,
@@ -2306,7 +2339,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                     item_known_width
                 };
                 let item_known_height = if item.min_size_keyword.height.is_stretch() || item.max_size_keyword.height.is_stretch() {
-                    container_percentage_resolution_height.map(|height| {
+                    container_stretch_resolution_height.map(|height| {
                         let stretch = (height - item_non_auto_margin.vertical_axis_sum()).max(0.0);
                         let preferred = item_known_height.or(item.size.height).unwrap_or_else(|| tree.measure_child_size(
                             item.node_id, Size { width: item_known_width, height: None }, parent_size,
@@ -2453,7 +2486,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                     item,
                     stretch_width,
                     container_inner_width,
-                    container_percentage_resolution_height,
+                    container_stretch_resolution_height,
                     item_non_auto_margin,
                     children_margins_adjoin_own_edges,
                     parent_size,

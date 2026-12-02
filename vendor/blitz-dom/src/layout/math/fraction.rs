@@ -98,6 +98,9 @@ pub(crate) fn parse_line_thickness(value: &str, default: f32, font_size: f32, x_
     let mut split = if matches!(bytes.first(), Some(b'+' | b'-')) { 1 } else { 0 };
     split = digits_from(split);
     if bytes.get(split) == Some(&b'.') {
+        if !bytes.get(split + 1).is_some_and(u8::is_ascii_digit) {
+            return None;
+        }
         split = digits_from(split + 1);
     }
     if matches!(bytes.get(split), Some(b'e' | b'E')) {
@@ -250,9 +253,12 @@ impl LayoutPassState<'_> {
 
         // Each child at its max-content size, as an independent formatting context (an `mspace`'s
         // depth lowers its baseline: `measure_math_child`).
-        let num = self.measure_math_child(numerator, Size::NONE);
-        let den = self.measure_math_child(denominator, Size::NONE);
-        let (up, down) = params.shifts((num.ascent, num.descent), (den.ascent, den.descent));
+        // MathML Core § 3.3.2: fraction gap calculations use the numerator's and denominator's ink
+        // ascent/descent (for token elements, their glyph ink bounds).
+        let mut child_oofs: Vec<(NodeId, taffy::OofCandidates)> = Vec::new();
+        let num = self.measure_math_child_with_oofs(numerator, Size::NONE, Some(&mut child_oofs));
+        let den = self.measure_math_child_with_oofs(denominator, Size::NONE, Some(&mut child_oofs));
+        let (up, down) = params.shifts((num.ink_ascent, num.ink_descent), (den.ink_ascent, den.ink_descent));
         let ascent = (up + num.ascent).max(den.ascent - down);
         let descent = (num.descent - up).max(down + den.descent);
         let content_width = num.margin_box_width().max(den.margin_box_width());
@@ -278,12 +284,13 @@ impl LayoutPassState<'_> {
                     style.border().resolve_or_zero(None, resolve_calc_value),
                 )
             };
+            let location = Point {
+                x: inset.left + (content_width - metrics.margin_box_width()) / 2.0 + metrics.margin.left,
+                y: top + metrics.margin.top,
+            };
             let layout = taffy::Layout {
                 order: order as u32,
-                location: Point {
-                    x: inset.left + (content_width - metrics.margin_box_width()) / 2.0 + metrics.margin.left,
-                    y: top + metrics.margin.top,
-                },
+                location,
                 size: metrics.size,
                 scrollable_overflow_rect: metrics.overflow,
                 scrollbar_size: Size::ZERO,
@@ -292,6 +299,12 @@ impl LayoutPassState<'_> {
                 margin: metrics.margin,
             };
             self.set_unrounded_layout(taffy_node_id(child), &layout);
+            for (cid, oofs) in &mut child_oofs {
+                if *cid == child && !oofs.is_empty() {
+                    oofs.translate(location);
+                    output.oof_candidates.append(oofs);
+                }
+            }
         }
         // The bar, centred on the math axis (Chromium's `MathMLPainter::PaintFractionBar`).
         let bar = (params.thickness > 0.0).then(|| [baseline - params.axis_height - params.thickness / 2.0, params.thickness]);
@@ -312,6 +325,8 @@ impl LayoutPassState<'_> {
                     static_position,
                 });
             }
+        }
+        if !output.oof_candidates.is_empty() {
             output.oof_positioning_area = Some(OofPositioningArea {
                 size: output.size - border.sum_axes(),
                 offset: Point { x: border.left, y: border.top },

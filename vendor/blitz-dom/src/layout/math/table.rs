@@ -32,13 +32,13 @@ pub(crate) fn construct(doc: &mut BaseDocument, node_id: NodeId, kind: MathKind,
 
 /// Layout of a box `construct` built (see the module's documentation): the row's until filled.
 pub(crate) fn layout(
-    _state: &mut LayoutPassState<'_>,
+    state: &mut LayoutPassState<'_>,
     _node_id: NodeId,
     _kind: MathKind,
     ctx: &MathContext,
     children: &[ChildMetrics],
 ) -> MathLayout {
-    super::row::layout_row(ctx, children)
+    super::row::layout_row_with_spacing(state, ctx, children)
 }
 
 /// The metrics of the child box `metrics.id` of a math box with a table's baseline: for an `mtable`

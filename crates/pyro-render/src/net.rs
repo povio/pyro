@@ -193,6 +193,7 @@ struct Provider {
     clients: Mutex<HashMap<usize, String>>,
     tx: Sender<Delivery>,
     outstanding: Arc<AtomicUsize>,
+    eager: bool,
     /// When true (`pyro-layout`), failed image/font fetches are retained in
     /// `pending_retries` instead of being permanently failed with empty bytes.
     defer_failed: bool,
@@ -278,13 +279,15 @@ impl NetProvider for Provider {
         let tx = self.tx.clone();
         let cache = self.cache.clone();
         // pyro: a fetch the render need not wait for (`Fetcher::defers`) is not outstanding: its
-        // bytes reach the document at a later settle of it.
-        let counted = inline || !fetcher.defers(&url, &options);
+        // bytes reach the document at a later settle of it. One-shot overlay documents (`eager`)
+        // always wait for every sub-resource since they will not settle again.
+        let counted = self.eager || inline || !fetcher.defers(&url, &options);
         if !counted {
             self.outstanding.fetch_sub(1, Ordering::AcqRel);
         }
         let defer_this = self.defer_failed
             && !inline
+            && !counted
             && matches!(
                 options.destination,
                 blitz_traits::net::Destination::Image | blitz_traits::net::Destination::Font
@@ -361,13 +364,27 @@ pub(crate) struct Bridge {
 
 impl Bridge {
     pub(crate) fn new(snap: &Snapshot, fetcher: Arc<dyn Fetcher>, cache: Cache) -> Bridge {
-        Self::new_with_defer(snap, fetcher, cache, false)
+        Self::new_inner(snap, fetcher, cache, false, false)
+    }
+
+    pub(crate) fn new_eager(snap: &Snapshot, fetcher: Arc<dyn Fetcher>, cache: Cache) -> Bridge {
+        Self::new_inner(snap, fetcher, cache, true, false)
     }
 
     pub(crate) fn new_with_defer(
         snap: &Snapshot,
         fetcher: Arc<dyn Fetcher>,
         cache: Cache,
+        defer_failed: bool,
+    ) -> Bridge {
+        Self::new_inner(snap, fetcher, cache, false, defer_failed)
+    }
+
+    fn new_inner(
+        snap: &Snapshot,
+        fetcher: Arc<dyn Fetcher>,
+        cache: Cache,
+        eager: bool,
         defer_failed: bool,
     ) -> Bridge {
         let (tx, rx) = channel();
@@ -380,6 +397,7 @@ impl Bridge {
             clients: Mutex::default(),
             tx,
             outstanding: outstanding.clone(),
+            eager,
             defer_failed,
             pending_retries: Arc::new(Mutex::new(Vec::new())),
             non_deferred_failure: Arc::new(AtomicBool::new(false)),
@@ -434,7 +452,11 @@ impl Bridge {
                     arrived.push((item.handler, item.url, meta, bytes, false));
                 }
                 _ => {
-                    still_pending.push(item);
+                    if fetcher.defers(&item.url, &item.options) {
+                        still_pending.push(item);
+                    } else {
+                        arrived.push((item.handler, item.url.clone(), Meta::of(&item.url), Bytes::new(), false));
+                    }
                 }
             }
         }

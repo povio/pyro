@@ -655,7 +655,9 @@ pub struct TableContext {
     pub cells: Vec<TableCell>,
     /// Absolutely positioned descendants of the table's row groups and rows (and of the
     /// table itself). They take no part in the table grid.
-    pub oof_children: Vec<(NodeId, taffy::Position)>,
+    /// Out-of-flow (`position: absolute` / `fixed`) direct descendants collected during table
+    /// traversal, with their row index at the point in DOM order where they appeared.
+    pub oof_children: Vec<(NodeId, taffy::Position, u16)>,
     /// pyro: the table's captions, in order: laid out above (`caption-side: top`) or below the
     /// grid, at the table's width (the table's box is then its wrapper box, captions included).
     pub captions: Vec<NodeId>,
@@ -1872,7 +1874,7 @@ pub(crate) struct BuiltTable {
 
 pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: NodeId) -> BuiltTable {
     let mut cells: Vec<TableCell> = Vec::new();
-    let mut oof_children: Vec<(NodeId, taffy::Position)> = Vec::new();
+    let mut oof_children: Vec<(NodeId, taffy::Position, u16)> = Vec::new();
     let mut rows: Vec<TableRow> = Vec::new();
     let mut row = 0u16;
     let mut cursor = ColumnCursor::default();
@@ -2148,17 +2150,21 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
             }
         }
 
-        // When every column has a length width, a table wider than their sum
-        // widens them in proportion to their widths: a track flexing by its own
-        // width (`minmax(W, W fr)`) never goes below W and shares the free space
-        // in that proportion.
-        let lengths: Option<Vec<f32>> = column_sizes
+        // When there are no auto (`fr`) columns, excess table width is distributed
+        // to fixed-length columns in proportion to their widths (CSS Tables 3
+        // § "Distributing width to columns"; WPT `fixed-layout-excess-width-distribution-001`):
+        // a track flexing by its own width (`minmax(W, W fr)`) never goes below W and
+        // shares the free space in that proportion, while percentage columns keep their width.
+        let has_auto = column_sizes.iter().any(|c| c.max.into_raw().tag() == taffy::CompactLength::FR_TAG);
+        let has_positive_length = column_sizes
             .iter()
-            .map(|c| (c.max.into_raw().tag() == taffy::CompactLength::LENGTH_TAG).then(|| c.max.into_raw().value()))
-            .collect();
-        if let Some(lengths) = lengths.filter(|l| l.iter().any(|w| *w > 0.0)) {
-            for (column, width) in column_sizes.iter_mut().zip(lengths) {
-                *column = style_helpers::minmax(style_helpers::length(width), style_helpers::fr(width));
+            .any(|c| c.max.into_raw().tag() == taffy::CompactLength::LENGTH_TAG && c.max.into_raw().value() > 0.0);
+        if !has_auto && has_positive_length {
+            for column in column_sizes.iter_mut() {
+                if column.max.into_raw().tag() == taffy::CompactLength::LENGTH_TAG {
+                    let width = column.max.into_raw().value();
+                    *column = style_helpers::minmax(style_helpers::length(width), style_helpers::fr(width));
+                }
             }
         }
     } else {
@@ -2388,7 +2394,7 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
     let layout_children = cells
         .iter()
         .map(|cell| cell.node_id)
-        .chain(oof_children.iter().map(|(node_id, _)| *node_id))
+        .chain(oof_children.iter().map(|(node_id, _, _)| *node_id))
         .chain(captions.iter().copied())
         .collect();
     crate::resolve::phase_profile::table_built();
@@ -3222,7 +3228,7 @@ fn update_rows(doc: &mut BaseDocument, table: NodeId, ctx: &mut TableContext) ->
         let layout_children = before
             .into_iter()
             .chain(ctx.cells.iter().map(|cell| cell.node_id))
-            .chain(ctx.oof_children.iter().map(|(node_id, _)| *node_id))
+            .chain(ctx.oof_children.iter().map(|(node_id, _, _)| *node_id))
             .chain(after)
             .collect::<thin_vec::ThinVec<NodeId>>();
         // The boxes that left the list leave it in `Node::layout_child_of` too, and the new ones
@@ -3581,7 +3587,7 @@ fn collect_table_cells(
     row: &mut u16,
     cursor: &mut ColumnCursor,
     cells: &mut Vec<TableCell>,
-    oof_children: &mut Vec<(NodeId, taffy::Position)>,
+    oof_children: &mut Vec<(NodeId, taffy::Position, u16)>,
     rows: &mut Vec<TableRow>,
     columns: &mut Vec<TrackSizingFunction>,
     first_cell_border: &mut Option<ServoArc<Border>>,
@@ -3612,7 +3618,7 @@ fn collect_table_cells(
     if position.is_absolutely_positioned() {
         // pyro: a box of its own, laid out and painted with its own borders.
         release_cell(doc, node_id);
-        oof_children.push((node_id, stylo_taffy::convert::position(position)));
+        oof_children.push((node_id, stylo_taffy::convert::position(position), *row));
         return;
     }
 
@@ -3970,8 +3976,11 @@ fn collect_table_cells(
             // pyro: `max-width` does not apply to a table cell (CSS 2.1 leaves it undefined;
             // Chromium ignores it): the cell spans its column, as wide as the column grew.
             style.max_size.width = style_helpers::auto();
-            // pyro: nor does `max-height` (Chromium; WPT css-tables `table-cell-overflow-explicit-height-002`).
+            // pyro: nor does `max-height` or `min-height` (CSS 2.1 §10.7 leaves them undefined on
+            // table cells; Chromium ignores both: WPT css-tables `table-cell-overflow-explicit-height-002`,
+            // css-flexbox `flex-align-baseline-table-001`, css-grid `grid-align-baseline-table-001`).
             style.max_size.height = style_helpers::auto();
+            style.min_size.height = style_helpers::auto();
             crate::resolve::phase_profile::table_cell_collected();
             let length_width = if is_fixed { None } else { length_width };
             let percent_lengths = percent_width

@@ -212,7 +212,7 @@
       name: str(required(user.name, 'user.name')),
       displayName: str(required(user.displayName, 'user.displayName')),
     };
-    if (out.user.id.length < 1 || out.user.id.length > 64) throw typeError('The length of user.id must be between 1 and 64 bytes');
+    if (out.user.id.length > 64) throw typeError('The length of user.id must be between 1 and 64 bytes');
     return out;
   };
 
@@ -342,11 +342,17 @@
       throw notAllowed("The 'publickey-credentials-create' feature is not enabled in this document. Permissions Policy may be used to delegate Web Authentication capabilities to cross-origin child frames.");
     }
     const rpId = rpIdOf(pk.rp.id, f);
-    // WebAuthn 6.3.2 step 18 (Chrome): the entries of type "public-key" whose algorithm the client can
-    // have an authenticator sign with (ES256: the virtual authenticators sign with nothing else); none
-    // is a NotSupportedError at once, not a request that waits for its timeout.
-    let algs = pk.params.filter((p) => p.type === 'public-key' && p.alg === -7).map((p) => p.alg);
-    if (pk.params.length > 0 && algs.length === 0) throw dom('No pubKeyCredParams entry names a public-key algorithm this client supports.', 'NotSupportedError');
+    // WebAuthn 6.3.2 step 18: entries with type !== "public-key" are ignored; if none have
+    // type "public-key", reject with NotSupportedError; if "public-key" entries exist but no
+    // authenticator supports their algorithm, reject with NotAllowedError.
+    const pubKeyParams = pk.params.filter((p) => p.type === 'public-key');
+    if (pk.params.length > 0 && pubKeyParams.length === 0) {
+      throw dom('No pubKeyCredParams entry has type "public-key".', 'NotSupportedError');
+    }
+    let algs = pubKeyParams.filter((p) => p.alg === -7).map((p) => p.alg);
+    if (pubKeyParams.length > 0 && algs.length === 0) {
+      throw notAllowed('No authenticator supports the requested public-key algorithm.');
+    }
     if (pk.params.length === 0) algs = [-7, -257];
     const ext = pk.extensions || {};
     if (ext.appid !== undefined) throw dom("The 'appid' extension is only supported by get().", 'NotSupportedError');
@@ -502,6 +508,16 @@
     get iconURL() { return slotOf(this).iconURL; }
   }
   tag(FederatedCredential, 'FederatedCredential');
+
+  class OTPCredential extends Credential {
+    constructor(...args) {
+      if (args[0] !== token) throw illegal('OTPCredential');
+      super(token);
+      credentialSlots.set(this, { id: '', type: 'otp', code: args[1]?.code ?? '' });
+    }
+    get code() { return slotOf(this).code; }
+  }
+  tag(OTPCredential, 'OTPCredential');
 
   // FedCM (fedcm.js): the credential an identity provider issued. `token` is whatever JSON value the IdP's ID
   // assertion endpoint returned.
@@ -1099,10 +1115,11 @@
   tag(CredentialsContainer, 'CredentialsContainer');
 
   // WebIDL: operations and attributes are enumerable.
-  for (const C of [Credential, PasswordCredential, FederatedCredential, IdentityCredential, DigitalCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse, PublicKeyCredential, CredentialsContainer]) {
+  for (const C of [Credential, PasswordCredential, FederatedCredential, OTPCredential, IdentityCredential, DigitalCredential, AuthenticatorResponse, AuthenticatorAttestationResponse, AuthenticatorAssertionResponse, PublicKeyCredential, CredentialsContainer]) {
     for (const target of [C.prototype, C]) {
       for (const k of O.getOwnPropertyNames(target)) {
-        if (k === 'constructor' || k === 'prototype' || k === 'length' || k === 'name') continue;
+        if (k === 'constructor' || k === 'prototype') continue;
+        if (target === C && (k === 'length' || k === 'name')) continue;
         const d = O.getOwnPropertyDescriptor(target, k);
         d.enumerable = true;
         O.defineProperty(target, k, d);
@@ -1115,6 +1132,7 @@
     CredentialsContainer,
     PasswordCredential,
     FederatedCredential,
+    OTPCredential,
     IdentityCredential,
     DigitalCredential,
     PublicKeyCredential,

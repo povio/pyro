@@ -48,6 +48,7 @@ where
         "CredentialsContainer",
         "PasswordCredential",
         "FederatedCredential",
+        "OTPCredential",
         "IdentityCredential",
         "DigitalCredential",
         "PublicKeyCredential",
@@ -317,10 +318,25 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
                 _ => None,
             });
         let candidate = a.get(0).to_string()?;
-        Ok(match host.and_then(|h| valid_rp_id(&h, &candidate)) {
-            Some(id) => s.string(&id),
-            None => s.null(),
-        })
+        if let Some(id) = host.as_deref().and_then(|h| valid_rp_id(h, &candidate)) {
+            return Ok(s.string(&id));
+        }
+        // WebAuthn Related Origin Requests: remote validation fetches `https://<rpId>/.well-known/webauthn`.
+        // If Connection-Allowlist blocks that fetch, reject with NotAllowedError rather than SecurityError.
+        if !candidate.is_empty() {
+            if let (Some(policy), Ok(well_known)) = (
+                page.connection_allowlist(),
+                pyro_net::Url::parse(&format!("https://{candidate}/.well-known/webauthn")),
+            ) {
+                if policy.check(&well_known, &well_known, false).blocked {
+                    return Err(JsError::dom(
+                        "NotAllowedError",
+                        "Related origin remote validation URL is blocked by Connection-Allowlist.",
+                    ));
+                }
+            }
+        }
+        Ok(s.null())
     })?;
     native.set_atom("rpId", rp_id.value())?;
     // consumeActivation(): HTML "consume user activation".

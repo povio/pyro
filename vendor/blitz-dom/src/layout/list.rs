@@ -102,7 +102,7 @@ pub(super) fn list_numbering(doc: &BaseDocument, node_id: NodeId) -> Option<(usi
     match el.name.local {
         local_name!("ol") => Some((
             el.attr_parsed(local_name!("start")).map(|start: usize| start - 1).unwrap_or(0),
-            el.attr_parsed(local_name!("reversed")).unwrap_or(false),
+            el.has_attr(local_name!("reversed")),
         )),
         local_name!("ul") | local_name!("menu") | local_name!("dir") => Some((0, false)),
         _ => None,
@@ -126,9 +126,12 @@ fn node_list_item_child(
     let node = &doc.nodes[child_id];
 
     // We only care about elements with display: list-item (li's have this automatically)
-    if !node
-        .primary_styles()
-        .is_some_and(|style| style.get_box().display.is_list_item())
+    // pyro: HTML § 15.3.13: a `<fieldset>` with `display: list-item` does not generate a list
+    // marker (WPT `fieldset-list-item`).
+    if node.is_fieldset()
+        || !node
+            .primary_styles()
+            .is_some_and(|style| style.get_box().display.is_list_item())
     {
         return None;
     }

@@ -208,6 +208,9 @@ bitflags! {
         /// pyro: the node is a MathML box with a layout of its own (a row, scripts, ...) whose
         /// element children are its layout children (`layout::math`). Set by its construction.
         const IS_MATH_BOX = 1 << 43;
+        /// pyro: the node is a live participant of an active view transition (remains grouping
+        /// even if `view-transition-name` is removed during the animation).
+        const IN_VIEW_TRANSITION = 1 << 44;
     }
 }
 
@@ -695,7 +698,11 @@ impl Node {
 
     pub(crate) fn nearest_anchor_scrollport(&self, horizontal: bool) -> Option<NodeId> {
         let tree = self.tree();
-        let mut cursor = self.containing_block();
+        let mut cursor = if self.inline_fragment_boxes().is_some() {
+            self.inline_root_ancestor().map(|n| n.id)
+        } else {
+            self.containing_block().or_else(|| self.inline_root_ancestor().map(|n| n.id))
+        };
         for _ in 0..tree.len() {
             let node = tree.get(cursor?)?;
             let (x, y) = node.anchor_scrollable_axes();
@@ -717,6 +724,17 @@ impl Node {
     }
 
     fn anchor_adjustment(&self, container: Option<NodeId>, mut scroll: impl FnMut(Option<NodeId>) -> crate::Point<f64>, mut sticky_of: impl FnMut(&Self) -> crate::Point<f64>) -> crate::Point<f64> {
+        self.anchor_adjustment_depth(container, &mut scroll, &mut sticky_of, 0)
+    }
+
+    fn anchor_adjustment_depth(
+        &self,
+        container: Option<NodeId>,
+        scroll: &mut impl FnMut(Option<NodeId>) -> crate::Point<f64>,
+        sticky_of: &mut impl FnMut(&Self) -> crate::Point<f64>,
+        depth: u8,
+    ) -> crate::Point<f64> {
+        if depth >= 16 { return crate::Point::ZERO; }
         let (anchor_x, anchor_y) = self.anchor_scroll_axes.get();
         if anchor_x.is_none() && anchor_y.is_none() { return crate::Point::ZERO; }
         let tree = self.tree();
@@ -750,8 +768,17 @@ impl Node {
                 let sticky = sticky_of(node);
                 offset.x += sticky.x;
                 offset.y += sticky.y;
+                if node.id != self.id && node.anchor_scroll_axes.get() != (None, None) {
+                    let chained = node.anchor_adjustment_depth(node.containing_block(), scroll, sticky_of, depth + 1);
+                    offset.x += chained.x;
+                    offset.y += chained.y;
+                }
                 if node.taffy_position() == taffy::Position::Fixed && node.containing_block().and_then(|cb| tree.get(cb)).is_some_and(|cb| cb.is_root_element() && !cb.root_contains_fixed()) { break; }
-                cursor = node.containing_block();
+                cursor = if node.id == id && node.inline_fragment_boxes().is_some() {
+                    node.inline_root_ancestor().map(|n| n.id)
+                } else {
+                    node.containing_block().or_else(|| node.inline_root_ancestor().map(|n| n.id))
+                };
             }
             offset
         };
@@ -1055,6 +1082,10 @@ impl Node {
             // `backdrop-filter` and the CSS `clip` of a positioned box group too (css-transforms-2
             // "grouping property values"; WPT css-transforms `preserve-3d-flat-grouping-properties`)
             && s.get_effects().backdrop_filter.0.is_empty()
+            // pyro: `view-transition-name` other than `none`, or an active view transition participant,
+            // is a grouping property (CSS View Transitions 1 § 3.1).
+            && &**s.get_view_transition_name().value.as_atom() == "none"
+            && !self.flags.contains(NodeFlags::IN_VIEW_TRANSITION)
             && !(matches!(s.get_box().position, Position::Absolute | Position::Fixed)
                 && matches!(s.get_effects().clip, style::values::generics::ClipRectOrAuto::Rect(_)))
     }
@@ -1455,10 +1486,21 @@ impl Node {
         }
     }
 
+    /// pyro: whether this is an HTML `<br>` or `<wbr>` element, which always lays out as an
+    /// inline non-floating break opportunity unless `display` is `none` or `contents`
+    /// (HTML § 15.3.6; WPT `br-and-wbr-with-non-inline-display`).
+    pub(crate) fn is_br_or_wbr(&self) -> bool {
+        self.element_data().is_some_and(|el| {
+            el.name.ns == markup5ever::ns!(html) && matches!(&*el.name.local, "br" | "wbr")
+        })
+    }
+
     pub(crate) fn display_style(&self) -> Option<StyloDisplay> {
         let display = self.primary_styles().as_ref()?.clone_display();
         Some(
-            if self.element_data().is_some_and(|el| el.is_button_input()) {
+            if self.is_br_or_wbr() && !matches!(display.inside(), DisplayInside::None | DisplayInside::Contents) {
+                StyloDisplay::inline()
+            } else if self.element_data().is_some_and(|el| el.is_button_input()) {
                 stylo_taffy::convert::button_input_display(display)
             } else if self.is_fieldset() || crate::layout::multicol::uses_anonymous_content_box(self) {
                 stylo_taffy::convert::fieldset_display(display)
@@ -2732,7 +2774,7 @@ impl Node {
                 parent = node.layout_parent.get().or(node.parent);
                 continue;
             }
-            return style.get_box().transform_style == style::computed_values::transform_style::T::Preserve3d;
+            return node.is_preserve_3d();
         }
         false
     }
@@ -2766,7 +2808,10 @@ impl Node {
         let position = style.clone_position();
         let has_z_index = !style.clone_z_index().is_auto();
 
-        if style.clone_opacity() != 1.0 || &**style.get_view_transition_name().value.as_atom() != "none" {
+        if style.clone_opacity() != 1.0
+            || &**style.get_view_transition_name().value.as_atom() != "none"
+            || self.flags.contains(NodeFlags::IN_VIEW_TRANSITION)
+        {
             return true;
         }
 
@@ -3037,9 +3082,11 @@ impl Node {
             None => false,
         };
 
-        // `scrollable_overflow` is stored in device (scaled) pixels, whereas the
-        // coordinates here are in CSS pixels, so unscale it before comparing.
-        let overflow = *self.scrollable_overflow();
+        // `scrollable_overflow` and `hit_overflow` are stored in device (scaled) pixels, whereas
+        // the coordinates here are in CSS pixels, so unscale before comparing. Including
+        // `hit_overflow` ensures ink-overflowing children of `contain: layout` boxes (e.g.
+        // `::scroll-marker` children of a `height: auto` `::scroll-marker-group`) are hit-tested.
+        let overflow = self.scrollable_overflow().union(*self.hit_overflow());
 
         let matches_overflow = x >= (overflow.x0 / scale) as f32
             && x <= (overflow.x1 / scale) as f32
@@ -3438,13 +3485,45 @@ impl Node {
     ///
     /// Returns `None` for nodes that have their own layout box.
     pub fn inline_fragment_boxes(&self) -> Option<impl Iterator<Item = taffy::Rect<f32>> + '_> {
-        use parley::PositionedLayoutItem;
-
         if !self.is_non_atomic_inline() {
             return None;
         }
-
         let inline_root = self.inline_root_ancestor()?;
+        self.inline_fragment_boxes_in(inline_root, false, None)
+    }
+
+    /// pyro: inline fragment border boxes for CSS Anchor Positioning (CSS Anchor 1 § 2.2), using
+    /// each glyph run's `span_box_area` rather than the line box's `line-height` extent and using
+    /// `root_physical_size` (since `final_layout` is not yet populated during layout).
+    pub(crate) fn inline_anchor_fragment_boxes(
+        &self,
+        root_physical_size: taffy::Size<f32>,
+    ) -> Option<impl Iterator<Item = taffy::Rect<f32>> + '_> {
+        if !self.is_non_atomic_inline() {
+            return None;
+        }
+        let inline_root = self.inline_root_ancestor()?;
+        self.inline_fragment_boxes_in(inline_root, true, Some(root_physical_size))
+    }
+
+    /// pyro: inline fragment boxes of `self` inside a specific `inline_root` (used for split
+    /// inlines whose head/tail fragments live in anonymous sibling inline roots).
+    pub(crate) fn inline_anchor_fragment_boxes_in<'a>(
+        &'a self,
+        inline_root: &'a Node,
+        root_physical_size: taffy::Size<f32>,
+    ) -> Option<impl Iterator<Item = taffy::Rect<f32>> + 'a> {
+        self.inline_fragment_boxes_in(inline_root, true, Some(root_physical_size))
+    }
+
+    fn inline_fragment_boxes_in<'a>(
+        &'a self,
+        inline_root: &'a Node,
+        use_span_box: bool,
+        root_physical_size: Option<taffy::Size<f32>>,
+    ) -> Option<impl Iterator<Item = taffy::Rect<f32>> + 'a> {
+        use parley::PositionedLayoutItem;
+
         let inline_layout = inline_root.element_data()?.inline_layout_data.as_ref()?;
         let layout = &inline_layout.layout;
         let scale = layout.scale();
@@ -3475,7 +3554,8 @@ impl Node {
         let line_left_is_bottom = vertical.is_some() && inline_root.layout_data().writing_mode.line_left_is_bottom();
         let inline_extent = line_left_is_bottom.then(|| {
             let layout = inline_root.final_layout();
-            layout.size.height - layout.padding.top - layout.padding.bottom - layout.border.top - layout.border.bottom
+            let h = root_physical_size.map_or(layout.size.height, |s| s.height);
+            h - layout.padding.top - layout.padding.bottom - layout.border.top - layout.border.bottom
         });
         let (origin_x, origin_y) = match vertical {
             None => (content_box_inset.left, content_box_inset.top + inline_layout.block_offset),
@@ -3483,10 +3563,11 @@ impl Node {
                 // Physical: `unrounded_layout` is in the writing mode of the box that placed the root.
                 let root_layout = inline_root.final_layout();
                 let inset = root_layout.padding + root_layout.border;
+                let root_w = root_physical_size.map_or(root_layout.size.width, |s| s.width);
                 let block_start = if block_lr {
                     inset.left + inline_layout.block_offset
                 } else {
-                    root_layout.size.width - inset.right - inline_layout.block_offset
+                    root_w - inset.right - inline_layout.block_offset
                 };
                 (block_start, inset.top)
             }
@@ -3527,8 +3608,11 @@ impl Node {
                         // typographic metrics would otherwise produce rects
                         // that clip the rendered glyphs. This matches the
                         // geometry used for text selection highlights.
-                        let y0 = line_metrics.block_min_coord;
-                        let y1 = line_metrics.block_max_coord;
+                        let (y0, y1) = if use_span_box {
+                            line.span_box_area(glyph_run.style_index())
+                        } else {
+                            (line_metrics.block_min_coord, line_metrics.block_max_coord)
+                        };
                         union(&mut line_rect, x0, y0, x1, y1);
                     }
                     PositionedLayoutItem::InlineBox(inline_box) => {

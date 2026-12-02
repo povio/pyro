@@ -226,6 +226,17 @@ impl UserAgentStylesheet {
         SHEET.clone()
     }
 
+    /// Quirks-mode user-agent stylesheet rules (HTML § 15.3.5: bare `<li>` outside list
+    /// containers defaults to `list-style-position: inside` in quirks mode).
+    pub fn quirks_sheet() -> Self {
+        static SHEET: LazyLock<UserAgentStylesheet> = LazyLock::new(|| {
+            UserAgentStylesheet::parse(
+                "li { list-style-position: inside; }\n:is(ul, ol, menu, dir) li { list-style-position: outside; }\ntable { color: -moz-inherit-from-body; }\n",
+            )
+        });
+        SHEET.clone()
+    }
+
     pub fn sheet(&self) -> &DocumentStyleSheet {
         &self.0
     }
@@ -395,6 +406,14 @@ pub struct StyleChange {
     pub after: style::servo_arc::Arc<style::properties::ComputedValues>,
 }
 
+/// pyro: which CSS image property slot a pre-rendered `paint()` image belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PaintWorkletSlot {
+    Background(usize),
+    BorderImage,
+    Mask(usize),
+}
+
 pub struct BaseDocument {
     /// ID of the document
     id: usize,
@@ -426,6 +445,8 @@ pub struct BaseDocument {
     pub(crate) pending_device_changes: DeviceChanges,
     /// pyro: the page's supported color schemes, from its first valid `<meta name=color-scheme>`.
     pub(crate) page_color_scheme: style::values::specified::color::ColorSchemeFlags,
+    /// pyro: document timeline time in milliseconds for sampling animated images (e.g. APNG).
+    pub(crate) image_time_ms: f64,
     /// pyro: the `<meta>` elements made in this document (removed ones drop out when looked at).
     pub(crate) meta_nodes: Vec<NodeId>,
     /// pyro: the root's available space in the last layout pass.
@@ -797,7 +818,12 @@ pub struct BaseDocument {
     /// transition's old state, by transition root and participant name, for a group whose element is
     /// not in the new state (`view_transition::set_transition_old_styles`).
     pub(crate) transition_group_styles: Option<Box<style::FxHashMap<(NodeId, String), String>>>,
+    /// pyro: the `view-transition-class` list of the elements captured in a transition's old state,
+    /// by transition root and participant name, for an exit group whose element is not in the new state.
+    pub(crate) transition_group_classes: Option<Box<style::FxHashMap<(NodeId, String), Vec<style::Atom>>>>,
     pub transition_paint: Option<Box<crate::view_transition::PaintState>>,
+    /// pyro: pre-rendered CSS Painting API (`paint()`) images, keyed by (node id, slot).
+    pub paint_worklet_images: style::FxHashMap<(NodeId, PaintWorkletSlot), Arc<crate::node::RasterImageData>>,
     /// pyro: each element with `scroll-target-group: auto` and the links in its group.
     pub(crate) scroll_target_groups: Vec<(NodeId, Vec<NodeId>)>,
     /// pyro: each scroll container's current scroll target (CSS Overflow 5 § 2.1; the viewport's
@@ -827,6 +853,8 @@ pub struct BaseDocument {
     pub(crate) url_target: Option<NodeId>,
     /// pyro: the replaced elements the selection holds (painted with its tint).
     pub(crate) selected_replaced: Vec<NodeId>,
+    /// pyro: custom highlights covering replaced elements (`<img>`, `<video>`, `<canvas>`), bottom first.
+    pub(crate) highlighted_replaced: Vec<(crate::HighlightName, Vec<NodeId>)>,
     /// pyro: the embedder's highlights (custom highlights and the target text), bottom first
     /// (`dom_highlights`).
     pub(crate) dom_highlights: Vec<(crate::HighlightName, Vec<crate::DomSelection>)>,
@@ -999,6 +1027,8 @@ impl BaseDocument {
         nodes.quirks_mode = config.quirks_mode;
         nodes.line_height_quirk = config.line_height_quirk;
         nodes.content_language = config.content_language.map(Into::into);
+        nodes.frame_margin_width = config.frame_margin_width;
+        nodes.frame_margin_height = config.frame_margin_height;
         // pyro: one lock for the thread's documents, so a parsed
         // sheet can serve them all (`make_stylesheet`).
         let guard = crate::util::thread_style_lock();
@@ -1012,8 +1042,11 @@ impl BaseDocument {
         device.set_document_url(fragment_document.as_ref().unwrap_or(&base_url).inline_url_data().clone());
         // pyro: a quirks-mode document matches ID and class selectors ASCII case-insensitively
         // (HTML "case-sensitivity of selectors"; WPT css/selectors/invalidation
-        // `quirks-mode-stylesheet-dynamic-add-001`).
-        let stylist = Stylist::new(device, if nodes.quirks_mode { QuirksMode::Quirks } else { QuirksMode::NoQuirks });
+        // `quirks-mode-stylesheet-dynamic-add-001`). Sync the device's quirks_mode too so
+        // `StylesheetInvalidationSet::collect_invalidations_for` reads the right mode.
+        let quirks_mode = if nodes.quirks_mode { QuirksMode::Quirks } else { QuirksMode::NoQuirks };
+        device.media_data_mut().quirks_mode = quirks_mode;
+        let stylist = Stylist::new(device, quirks_mode);
         nodes.base_url = without_fragment(base_url.as_str()).to_owned();
         nodes.inline_url_data = Some(base_url.inline_url_data().clone());
 
@@ -1052,6 +1085,7 @@ impl BaseDocument {
             privacy_svg_images: Default::default(),
             pending_device_changes: DeviceChanges::empty(),
             page_color_scheme: style::values::specified::color::ColorSchemeFlags::empty(),
+            image_time_ms: 0.0,
             meta_nodes: Default::default(),
             last_layout_space: None,
             viewport_scrollbars: ViewportScrollbars::default(),
@@ -1185,7 +1219,9 @@ impl BaseDocument {
             scroll_pseudo_owners: Default::default(),
             transition_trees: None,
             transition_group_styles: None,
+            transition_group_classes: None,
             transition_paint: None,
+            paint_worklet_images: Default::default(),
             scroll_target_groups: Vec::new(),
             scroll_targets: Default::default(),
             scroll_directions: Default::default(),
@@ -1197,6 +1233,7 @@ impl BaseDocument {
             dom_caret: None,
             url_target: None,
             selected_replaced: Vec::new(),
+            highlighted_replaced: Vec::new(),
             dom_highlights: Vec::new(),
             first_line_reparented: Default::default(),
             generated_counters: false,
@@ -1241,6 +1278,9 @@ impl BaseDocument {
 
         for sheet in config.ua_stylesheets {
             doc.add_user_agent_stylesheet(sheet);
+        }
+        if doc.nodes.quirks_mode {
+            doc.add_user_agent_stylesheet(UserAgentStylesheet::quirks_sheet());
         }
 
         // Stylo data on the root node container is needed to render the node
@@ -2905,6 +2945,9 @@ impl BaseDocument {
         }
         self.thread_font_contexts.clear();
         self.thread_layout_contexts.clear();
+        if self.nodes.geometry_generation() > 0 {
+            self.mark_all_damaged();
+        }
     }
 
     pub(crate) fn forget_anchor_used(&self, node: NodeId) {
@@ -3238,9 +3281,9 @@ impl BaseDocument {
                 self.stylist
                     .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
             }
-            Resource::Image(_kind, width, height, image_data, orientation) => {
+            Resource::Image(_kind, width, height, image_data, orientation, animation) => {
                 // Create the ImageData and cache it
-                let raster = RasterImageData { width, height, data: image_data, orientation, tainting: false };
+                let raster = RasterImageData { width, height, data: image_data, orientation, tainting: false, animation };
                 let image = ImageData::Raster(raster);
 
                 let Some(url) = res.resolved_url.as_ref() else {
@@ -3337,6 +3380,7 @@ impl BaseDocument {
                     self.sampled_animations.invalidate_bases();
                 }
                 self.invalidate_inline_contexts();
+                self.mark_all_damaged();
             }
             Resource::None => {
                 // Do nothing
@@ -4086,8 +4130,10 @@ impl BaseDocument {
         x: f32,
         y: f32,
     ) -> (Option<HitResult>, Option<crate::node::ScrollbarRef>) {
-        // Hit testing walks `paint_children` and the stacking contexts.
+        // Hit testing walks `paint_children` and the stacking contexts, and checks `hit_overflow`
+        // (which includes ink overflow of `contain: layout` boxes such as `::scroll-marker-group`).
         self.ensure_paint_tree();
+        self.ensure_hit_overflow();
         if TDocument::as_node(&self.root_node())
             .first_element_child()
             .is_none()
@@ -4176,6 +4222,16 @@ impl BaseDocument {
     /// pointer itself. `None` clears hover.
     /// pyro: the element `:target` matches from now on (the embedder's indicated element, from
     /// the document URL's fragment): its `URLTARGET` state. Whether it changed.
+    /// pyro: sets the document timeline time in milliseconds for animated images (e.g. APNG).
+    pub fn set_image_time_ms(&mut self, ms: f64) {
+        self.image_time_ms = ms;
+    }
+
+    /// pyro: document timeline time in milliseconds for sampling animated images.
+    pub fn image_time_ms(&self) -> f64 {
+        self.image_time_ms
+    }
+
     pub fn set_url_target(&mut self, node: Option<NodeId>) -> bool {
         if node == self.url_target {
             return false;
@@ -4491,7 +4547,13 @@ impl BaseDocument {
             let Ok(text) = std::str::from_utf8(&sprite.source.bytes) else { continue };
             svg = svg.replace(&attr, &replacement);
             defs.push_str(&text[sprite.prefix.clone()]);
-            defs.push_str(&sprite.local);
+            if text[sprite.prefix.clone()].ends_with(['"', '\'']) {
+                defs.push_str(&sprite.local);
+            } else {
+                defs.push_str(" id=\"");
+                defs.push_str(&sprite.local);
+                defs.push('"');
+            }
             defs.push_str(&text[sprite.suffix.clone()]);
         }
         if let (false, Some(end)) = (defs.is_empty(), svg.find('>')) {
@@ -4835,6 +4897,7 @@ impl BaseDocument {
         }
 
         let mut device = make_device(&self.viewport, self.layout_size, self.media_type.clone(), self.media_environment, self.font_ctx.clone());
+        device.media_data_mut().quirks_mode = self.sheet_quirks_mode();
         device.set_document_url(self.fragment_document.as_ref().unwrap_or(&self.url).inline_url_data().clone());
         device.set_page_color_scheme(self.page_color_scheme);
         device.set_viewport_unit_inset(self.viewport_unit_inset);

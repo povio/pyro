@@ -784,11 +784,13 @@ impl EngineHost {
         let frames = pyro_layout::frame_table(table);
         dom.transition_frames(&frames.nonce, &mut transition_frames);
         dom.reserve_transition_job(&frames.nonce, &mut transition_frames);
+        let paint_worklets = dom.render_paint_worklets();
         let raster_budget = dom.dom.borrow().document_data(dom.document())
             .map_err(|_| CdpError::server("page has no document"))?.raster_budget.clone();
         Ok(Snapshot {
             raster_budget,
             transition_frames,
+            paint_worklets,
             html: String::new(),
             frames,
             document_url,
@@ -857,8 +859,15 @@ impl EngineHost {
                 .collect(),
             control_selection: s.control_selection,
             selected_replaced: s.selected_replaced,
+            highlighted_replaced: s.highlighted_replaced,
             caret: s.caret,
             url_target: s.url_target,
+            image_time_ms: dom.document_now_ms(),
+            video_cues: dom
+                .video_cues()
+                .into_iter()
+                .map(|(node, json)| (pyro_dom::snapshot::render_key(node), json))
+                .collect(),
             delta,
         })
     }

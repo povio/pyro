@@ -18,6 +18,10 @@
   let isHighlight = null;
   let entriesOf = null;
 
+  // Shared cross-realm hook so a `Highlight` created in one realm can be registered in another
+  // realm's `CSS.highlights` (WPT `custom-highlight-painting-iframe-002/003/005`).
+  const CROSS_REALM = Symbol.for('__pyro_highlight_v1');
+
   function sync() {
     if (registry === null) return;
     const entries = [];
@@ -55,10 +59,21 @@
     #ranges = P.newSet();
     #priority = 0;
     #type = 'highlight';
+    #listeners = P.newSet();
 
     static {
-      snapshotOf = (highlight) => [highlight.#priority, [...P.setValues(highlight.#ranges)]];
-      isHighlight = (value) => (typeof value === 'object' || typeof value === 'function') && value !== null && #ranges in value;
+      snapshotOf = (highlight) => {
+        if (#ranges in highlight) return [highlight.#priority, [...P.setValues(highlight.#ranges)]];
+        return highlight[CROSS_REALM].snapshot();
+      };
+      isHighlight = (value) => (typeof value === 'object' || typeof value === 'function')
+        && value !== null
+        && (#ranges in value || (typeof value[CROSS_REALM] === 'object' && value[CROSS_REALM] !== null));
+    }
+
+    #notify() {
+      sync();
+      for (const fn of P.setValues(this.#listeners)) fn();
     }
 
     static #of(value) {
@@ -70,12 +85,22 @@
 
     constructor(...initialRanges) {
       for (const r of initialRanges) P.setAdd(this.#ranges, range(r));
+      const self = this;
+      defineProperty(this, CROSS_REALM, {
+        value: {
+          snapshot: () => [self.#priority, [...P.setValues(self.#ranges)]],
+          watch: (fn) => { P.setAdd(self.#listeners, fn); },
+        },
+        enumerable: false,
+        configurable: false,
+        writable: false,
+      });
     }
     get priority() { return Highlight.#of(this).#priority; }
     set priority(value) {
       const self = Highlight.#of(this);
       self.#priority = Number(value) | 0;
-      sync();
+      self.#notify();
     }
     get type() { return Highlight.#of(this).#type; }
     set type(value) {
@@ -88,17 +113,19 @@
     add(value) {
       const self = Highlight.#of(this);
       P.setAdd(self.#ranges, range(value));
-      sync();
+      self.#notify();
       return this;
     }
     delete(value) {
-      const deleted = P.setDelete(Highlight.#of(this).#ranges, value);
-      sync();
+      const self = Highlight.#of(this);
+      const deleted = P.setDelete(self.#ranges, value);
+      self.#notify();
       return deleted;
     }
     clear() {
-      P.setClear(Highlight.#of(this).#ranges);
-      sync();
+      const self = Highlight.#of(this);
+      P.setClear(self.#ranges);
+      self.#notify();
     }
     entries() { return P.setEntries(Highlight.#of(this).#ranges); }
     keys() { return P.setValues(Highlight.#of(this).#ranges); }
@@ -141,6 +168,18 @@
       if (live.startContainer !== sc || live.startOffset !== value.startOffset) return null;
     }
     if (live.collapsed) return null;
+    if (!live.startContainer) {
+      // OpaqueRange (input / textarea value range): geometry comes directly from getClientRects(),
+      // gated on the control's tree root (document or an allowed shadow root).
+      const root = natives.opaqueRangeRoot(live);
+      if (root === null) return null;
+      if (root !== document) {
+        let shown = false;
+        for (const shadow of allowed) if (shadow === root) shown = true;
+        if (!shown) return null;
+      }
+      return live;
+    }
     const root = live.startContainer.getRootNode();
     if (root !== document) {
       let shown = false;
@@ -152,6 +191,12 @@
 
   // Whether the point (`x`, `y`) is on the text `live` covers: in the box of one of its characters.
   function hitsText(live, document, x, y) {
+    if (!live.startContainer) {
+      for (const r of live.getClientRects()) {
+        if (x >= r.left && x <= r.right && y >= r.top && y <= r.bottom) return true;
+      }
+      return false;
+    }
     const holds = (node) => {
       const start = node === live.startContainer ? live.startOffset : 0;
       const end = node === live.endContainer ? live.endOffset : node.length;
@@ -206,6 +251,9 @@
       const self = HighlightRegistry.#of(this);
       if (!isHighlight(highlight)) {
         throw new TypeError("Failed to execute 'set' on 'HighlightRegistry': parameter 2 is not of type 'Highlight'.");
+      }
+      if (highlight[CROSS_REALM] && typeof highlight[CROSS_REALM].watch === 'function') {
+        highlight[CROSS_REALM].watch(sync);
       }
       P.mapSet(self.#map, `${name}`, highlight);
       sync();

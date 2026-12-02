@@ -312,15 +312,23 @@
     }
     const rgba = ctx.getImageData(0, 0, s.width, s.height).data;
     if (s.chunkFirstUs === null) s.chunkFirstUs = at;
+    s.hasVideo = true;
     s.handle('video', rgba, at, false);
   };
+
+  // Whether every active track has produced initial encoded media (or the fallback tick cap elapsed
+  // for non-flowing streams) so `onstart` fires with data ready for an immediate `requestData()`.
+  const startReady = (s) =>
+    ((!s.videoTrack || s.hasVideo) && (!s.audioTrack || s.audioFrames > 0)) || (s.startWaitTicks || 0) >= 8;
 
   // Nothing is being fetched any more: the `start` event waiting for the first picture goes out (its
   // mimeType is the stream's real one by now), then a finished recording's data.
   const settled = (s) => {
-    const announce = s.announce;
-    s.announce = null;
-    if (announce) announce();
+    if (s.announce && startReady(s)) {
+      const announce = s.announce;
+      s.announce = null;
+      announce();
+    }
     const waiting = s.waiters;
     s.waiters = [];
     for (const w of waiting) w();
@@ -421,6 +429,10 @@
         const chunk = takeChunk(s, false);
         s.sliceAt = perfNow() + s.timeslice;
         if (chunk) fireBlob(st, chunk[0], s.mime, now);
+      }
+      if (s.announce) {
+        s.startWaitTicks = (s.startWaitTicks || 0) + 1;
+        if (s.inflight === 0 && startReady(s)) settled(s);
       }
     } catch (e) {
       return finish(st, s, 'EncodingError');

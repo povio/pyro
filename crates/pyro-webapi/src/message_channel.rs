@@ -60,8 +60,9 @@ pub(crate) struct PortInner {
     target: EventTargetData,
     realm: WeakRealm,
     peer: RefCell<Weak<PortInner>>,
-    /// Cluster-bound messages are deserialized in the port's final receiving realm.
-    queue: RefCell<VecDeque<MessagePayload>>,
+    /// Cluster-bound messages are deserialized in the port's final receiving realm, with optional
+    /// `(is_active, has_been_active)` user activation snapshot (`includeUserActivation: true`).
+    queue: RefCell<VecDeque<(MessagePayload, Option<(bool, bool)>)>>,
     started: Cell<bool>,
     closed: Cell<bool>,
     /// Transferred away: this object no longer stands for the port.
@@ -131,11 +132,11 @@ impl PortInner {
         &self.target.page
     }
 
-    fn enqueue(self: &Rc<Self>, payload: MessagePayload) {
+    fn enqueue(self: &Rc<Self>, payload: MessagePayload, activation: Option<(bool, bool)>) {
         if self.closed.get() {
             return;
         }
-        self.queue.borrow_mut().push_back(payload);
+        self.queue.borrow_mut().push_back((payload, activation));
         if self.started.get() {
             self.schedule_one();
         }
@@ -186,10 +187,10 @@ impl PortInner {
             return;
         }
         let local = self.queue.borrow_mut().pop_front();
-        let local = match local {
-            Some(MessagePayload::Local(data, ports)) => Some((Some(data), ports)),
-            Some(MessagePayload::Serialized(message)) => self.read_wire(&message),
-            None => None,
+        let (local, activation) = match local {
+            Some((MessagePayload::Local(data, ports), act)) => (Some((Some(data), ports)), act),
+            Some((MessagePayload::Serialized(message), act)) => (self.read_wire(&message), act),
+            None => (None, None),
         };
         let Some((data, ports)) = local.or_else(|| self.take_remote()) else { return };
         let Some(data) = data else {
@@ -198,11 +199,18 @@ impl PortInner {
             self.update_pin();
             return;
         };
+        let activation_val = activation.and_then(|(is_active, has_been_active)| {
+            let realm = self.realm.upgrade()?;
+            let s = realm.scope().ok()?;
+            let v = crate::user_activation::snapshot(&s, is_active, has_been_active).ok()?;
+            Some(Persistent::new(&s, v))
+        });
         let ev = EventCore::trusted(self.page(), EventInterface::MessageEvent, "message", false, false);
         {
             let mut f = ev.fields.borrow_mut();
             f.message_data = Some(data);
             f.message_ports = ports;
+            f.message_user_activation = activation_val;
             f.origin = String::new();
         }
         fire(self.page(), self.target.key, &ev);
@@ -337,6 +345,15 @@ impl JsClass for MessagePort {
         def.method("postMessage", 1, |s, d, a| {
             a.require(1, "MessagePort.postMessage")?;
             let options = crate::structured_clone::transfer_options(s, a.opt(1))?;
+            let include_activation = a
+                .opt(1)
+                .and_then(|v| v.as_object())
+                .and_then(|o| o.get_atom("includeUserActivation").ok())
+                .is_some_and(|v| v.to_bool());
+            let activation = include_activation.then(|| {
+                let p = d.0.page();
+                (p.has_transient_activation(), p.has_dom_sticky_activation())
+            });
             if lists_port(s, options, &d.0)? {
                 return Err(JsError::dom("DataCloneError", "A port cannot be transferred through itself."));
             }
@@ -375,7 +392,7 @@ impl JsClass for MessagePort {
                 Some(rs) => {
                     let payload = crate::structured_clone::clone_into(s, &rs, a.get(0), options)?;
                     if let Some(peer) = peer.filter(|_| !doomed) {
-                        peer.enqueue(payload);
+                        peer.enqueue(payload, activation);
                     }
                 }
                 None => {
@@ -493,14 +510,14 @@ pub(crate) fn complete_transfer(s: &Scope<'_>, from: pyro_js::Value<'_>, to: pyr
     let queued: Vec<_> = from.queue.borrow_mut().drain(..).collect();
     {
         let mut queue = to.queue.borrow_mut();
-        for message in queued {
+        for (message, activation) in queued {
             match message {
                 MessagePayload::Local(data, ports) if !same_realm => {
                     if let Ok(copy) = crate::structured_clone::clone_value(s, s.rehome(data.get(s)), s.undefined()) {
-                        queue.push_back(MessagePayload::Local(Persistent::new(s, copy), ports));
+                        queue.push_back((MessagePayload::Local(Persistent::new(s, copy), ports), activation));
                     }
                 }
-                other => queue.push_back(other),
+                other => queue.push_back((other, activation)),
             }
         }
     }
@@ -600,7 +617,7 @@ fn serialize_queue(port: &PortInner) -> Vec<crate::structured_clone::WireMessage
     if depth < MAX_EXPORT_DEPTH {
         let realm = port.realm.upgrade();
         if let Some(s) = realm.as_ref().and_then(|r| r.scope().ok()) {
-            for payload in queued {
+            for (payload, _activation) in queued {
                 let (data, ports) = match payload {
                     MessagePayload::Serialized(message) => {
                         out.push(message);
@@ -657,17 +674,7 @@ pub(crate) fn import_port<'s>(s: &Scope<'s>, transit: &TransitEnd) -> JsResult<(
 /// service worker container or global), its `ports` the MessagePorts it
 /// transferred, or `messageerror` if it cannot be deserialized into `s`'s
 /// realm. Nothing fires once the realm is terminating.
-pub(crate) fn fire_wire_message(
-    s: &Scope<'_>,
-    page: &Rc<PageDom>,
-    target: TargetKey,
-    message: &crate::structured_clone::WireMessage,
-    origin: Option<String>,
-) {
-    fire_wire_message_from(s, page, target, message, origin, None);
-}
-
-/// [`fire_wire_message`] with the `source` window the event reports, resolved in the realm
+/// [`fire_wire_message_with_activation`] with the `source` window the event reports, resolved in the realm
 /// reading `event.source` (`None`: null).
 pub(crate) fn fire_wire_message_from(
     s: &Scope<'_>,
@@ -676,6 +683,19 @@ pub(crate) fn fire_wire_message_from(
     message: &crate::structured_clone::WireMessage,
     origin: Option<String>,
     source: Option<crate::event::MessageSource>,
+) {
+    fire_wire_message_with_activation(s, page, target, message, origin, source, None);
+}
+
+/// [`fire_wire_message_from`] with an optional `UserActivation` snapshot (`(is_active, has_been_active)`).
+pub(crate) fn fire_wire_message_with_activation(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    target: TargetKey,
+    message: &crate::structured_clone::WireMessage,
+    origin: Option<String>,
+    source: Option<crate::event::MessageSource>,
+    user_activation: Option<(bool, bool)>,
 ) {
     let (ty, payload) = match crate::structured_clone::decode_with_ports(s, message) {
         Ok(payload) => ("message", Some(payload)),
@@ -693,6 +713,11 @@ pub(crate) fn fire_wire_message_from(
             f.set_sender_origin(origin);
         }
         f.message_source_window = source;
+        if let Some((is_active, has_been_active)) = user_activation {
+            if let Ok(ua) = crate::user_activation::snapshot(s, is_active, has_been_active) {
+                f.message_user_activation = Some(Persistent::new(s, ua));
+            }
+        }
     }
     fire(page, target, &ev);
 }

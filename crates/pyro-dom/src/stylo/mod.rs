@@ -259,6 +259,38 @@ fn shape_outside_with_absolute_path(style: &ComputedValues) -> Option<String> {
 /// Preserve the DOM double carried by a CSSUnitValue across the text bridge to Typed OM.
 pub(crate) fn precise_typed_numeric(style: &ComputedValues, name: &str, css: &str) -> Option<String> {
     use style::typed_om::{NumericValue, TypedValue};
+    if name == "letter-spacing" {
+        let spacing = &style.get_inherited_text().letter_spacing.0;
+        if spacing.has_percentage() {
+            return Some(style_traits::ToCss::to_css_string(spacing));
+        }
+        return None;
+    }
+    if name == "animation-duration" {
+        use style::values::generics::animation::AnimationDuration;
+        let parts: Vec<String> = style
+            .get_ui()
+            .animation_duration_iter()
+            .map(|v| match v {
+                AnimationDuration::Time(t) => format!("{}s", f64::from(t.seconds())),
+                AnimationDuration::Auto => "auto".to_owned(),
+            })
+            .collect();
+        if !parts.is_empty() {
+            return Some(parts.join(", "));
+        }
+        return None;
+    }
+    if name == "offset-rotate" {
+        let rot = &style.get_box().offset_rotate;
+        if !rot.auto {
+            let deg = rot.angle.degrees();
+            if deg.is_finite() {
+                return Some(format!("{}deg", f64::from(deg)));
+            }
+        }
+        return None;
+    }
     let id = property_id(name)?;
     let longhand = id.longhand_id()?;
     let border_width = longhand.logical_group() == Some(style::properties::LogicalGroupId::BorderWidth);

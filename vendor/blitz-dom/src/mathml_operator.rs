@@ -109,10 +109,16 @@ fn mathml(node: &Node) -> Option<&ElementData> {
     node.data.downcast_element().filter(|e| e.name.ns == ns!(mathml))
 }
 
-/// The element children that take part in layout: all of them, but a `semantics` or `maction`
-/// renders only its first (the UA sheet hides the others).
+fn is_in_flow_element(c: &Node) -> bool {
+    matches!(c.data, NodeData::Element(_))
+        && !c.display_style().is_some_and(|d| d.is_none())
+        && !c.is_out_of_flow()
+}
+
+/// The element children that take part in layout: all in-flow element children,
+/// except a `semantics` or `maction` renders only its first in-flow element child.
 fn in_flow<'a>(node: &'a Node, elem: &ElementData) -> Vec<&'a Node> {
-    let mut elements = node.children.iter().map(|c| node.with(*c)).filter(|c| matches!(c.data, NodeData::Element(_)));
+    let mut elements = node.children.iter().map(|c| node.with(*c)).filter(|c| is_in_flow_element(c));
     if matches!(&*elem.name.local, "semantics" | "maction") {
         elements.next().into_iter().collect()
     } else {
@@ -121,18 +127,16 @@ fn in_flow<'a>(node: &'a Node, elem: &ElementData) -> Vec<&'a Node> {
 }
 
 fn kind(node: &Node, elem: &ElementData) -> Kind {
-    let count = || node.children.iter().filter(|c| matches!(node.with(**c).data, NodeData::Element(_))).count();
+    let count = || node.children.iter().filter(|c| is_in_flow_element(node.with(**c))).count();
     match &*elem.name.local {
         "mo" => Kind::Operator,
         "mtext" | "mspace" => Kind::Token { space_like: true },
         "mi" | "mn" | "ms" => Kind::Token { space_like: false },
         "math" | "msqrt" | "mtd" => Kind::Container,
         "semantics" | "maction" => Kind::Semantic,
-        "msub" | "msup" | "munder" | "mover" => if count() == 2 { Kind::Scripts } else { Kind::Row },
-        "msubsup" | "munderover" => if count() == 3 { Kind::Scripts } else { Kind::Row },
-        "mmultiscripts" => if count() >= 1 { Kind::Scripts } else { Kind::Row },
-        // A fraction is embellished through its numerator (MathML Core § 3.2.4.3).
-        "mfrac" => if count() == 2 { Kind::Scripts } else { Kind::Row },
+        "msub" | "msup" | "msubsup" | "munder" | "mover" | "munderover" | "mmultiscripts" | "mfrac" => {
+            if count() >= 1 { Kind::Scripts } else { Kind::Row }
+        }
         "mroot" => if count() == 2 { Kind::Other } else { Kind::Row },
         "mtable" | "mtr" | "mlabeledtr" | "annotation" | "annotation-xml" => Kind::Other,
         _ => Kind::Row,
@@ -247,9 +251,19 @@ pub(crate) fn spacing(node: &Node, elem: &ElementData) -> Option<Spacing> {
         return None;
     }
     let core_elem = core.data.downcast_element()?;
-    let form = explicit_form(core_elem).unwrap_or_else(|| row_form(parent, parent_elem, node.id));
-    let text = core.text_content();
-    let found = entry(text.trim_matches(|c: char| c.is_ascii_whitespace()), form);
+    // MathML Core § 3.2.4: an `<mo>` with any element child uses the default operator properties
+    // rather than looking up the operator dictionary.
+    let has_element_child = core.children.iter().any(|&c| core.with(c).is_element());
+    let found = if has_element_child {
+        Entry { lspace: DEFAULT_SPACING.0, rspace: DEFAULT_SPACING.1, flags: 0 }
+    } else {
+        let text = core.text_content();
+        let trimmed = text.trim_matches(|c: char| c.is_ascii_whitespace());
+        match explicit_form(core_elem) {
+            Some(form) => entry_exact(trimmed, form),
+            None => entry(trimmed, row_form(parent, parent_elem, node.id)),
+        }
+    };
     let side = |attr: &str, default: u8| {
         core_elem
             .attrs()
@@ -260,6 +274,28 @@ pub(crate) fn spacing(node: &Node, elem: &ElementData) -> Option<Spacing> {
             .map_or(Side::Eighteenths(default), |v| Side::Explicit(v.to_string(), default))
     };
     Some(Spacing { start: side("lspace", found.lspace), end: side("rspace", found.rspace) })
+}
+
+/// Resolves the inline-start and inline-end operator spacing (CSS px) of `child_id` in its
+/// parent row (MathML Core § 3.2.4). Returns `(0.0, 0.0)` when `child_id` is not an embellished
+/// operator taking row spacing.
+pub(crate) fn row_spacing(doc: &crate::BaseDocument, child_id: NodeId) -> (f32, f32) {
+    let node = &doc.nodes[child_id];
+    let Some(elem) = node.element_data() else { return (0.0, 0.0) };
+    let Some(sp) = spacing(node, elem) else { return (0.0, 0.0) };
+    let core = core_operator(node, 0).unwrap_or(node);
+    let font_size = core.primary_styles().map(|s| s.slow_clone_font_size().used_size().px()).unwrap_or(16.0);
+    let x_height = font_size * 0.5;
+    let resolve = |side: Side| -> f32 {
+        match side {
+            Side::Eighteenths(n) => (n as f32 / 18.0) * font_size,
+            Side::Explicit(value, n) => {
+                let default = (n as f32 / 18.0) * font_size;
+                crate::layout::math::fraction::parse_line_thickness(&value, default, font_size, x_height).unwrap_or(default)
+            }
+        }
+    };
+    (resolve(sp.start), resolve(sp.end))
 }
 
 fn explicit_form(elem: &ElementData) -> Option<Form> {
@@ -316,6 +352,26 @@ pub(crate) fn operator_form(node: &Node) -> Form {
 /// back to the dictionary).
 fn valid_space(value: &str) -> bool {
     !value.is_empty() && !value.starts_with('-') && !value.contains('%')
+}
+
+/// Like [`entry`], but for an explicit `form` attribute on `<mo>`: MathML Core § 3.2.4.1 looks up
+/// `(content, form)` only and falls back to the default (5/18 em, no properties) if absent rather
+/// than trying other forms.
+pub(crate) fn entry_exact(content: &str, form: Form) -> Entry {
+    let find = |content: &str| {
+        DICTIONARY
+            .binary_search_by(|(c, f, ..)| c.as_bytes().cmp(content.as_bytes()).then(f.cmp(&form)))
+            .ok()
+            .map(|i| Entry { lspace: DICTIONARY[i].2, rspace: DICTIONARY[i].3, flags: DICTIONARY[i].4 })
+    };
+    find(content)
+        .or_else(|| {
+            let mut chars = content.chars();
+            chars.next_back().filter(|c| matches!(c, '\u{338}' | '\u{20D2}'))?;
+            let base = chars.as_str();
+            if base.chars().count() == 1 { find(base) } else { None }
+        })
+        .unwrap_or(Entry { lspace: DEFAULT_SPACING.0, rspace: DEFAULT_SPACING.1, flags: 0 })
 }
 
 /// MathML Core § 3.2.4.1, "Dictionary-based attributes": the entry for (content, form), else for

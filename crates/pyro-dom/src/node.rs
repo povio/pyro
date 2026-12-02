@@ -120,7 +120,7 @@ pub struct DocumentData {
     pub(crate) held: u32,
     /// Set while a browsing context (window) displays this document. Such a
     /// document and its tree are never collected.
-    pub(crate) active: bool,
+    pub active: bool,
     /// HTML "allow declarative shadow roots": documents displayed in a
     /// browsing context and `parseHTMLUnsafe`, not DOMParser or XHR.
     pub(crate) allow_declarative_shadow_roots: bool,

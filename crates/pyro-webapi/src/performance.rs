@@ -232,8 +232,8 @@ pub const RESOURCE_TIMES: [(&str, FetchValue); 14] = [
     ("secureConnectionStart", |f| f.secure_connection_start),
     ("requestStart", |f| f.request_start),
     ("responseStart", |f| f.response_start),
-    ("firstInterimResponseStart", |_| 0.0),
-    ("finalResponseHeadersStart", |f| f.response_start),
+    ("firstInterimResponseStart", |f| f.first_interim_response_start),
+    ("finalResponseHeadersStart", |f| f.final_response_headers_start),
     ("responseEnd", |f| f.response_end),
 ];
 /// Sizes and status.
@@ -278,6 +278,17 @@ impl JsClass for PerformanceEntry {
 
 /// Paint Timing: `first-paint` / `first-contentful-paint`.
 pub struct PerformancePaintTiming;
+
+/// Page Visibility: `visibility-state` (`visible` / `hidden`).
+pub struct VisibilityStateEntry;
+
+impl JsClass for VisibilityStateEntry {
+    const NAME: &'static str = "VisibilityStateEntry";
+    type Data = PerformanceEntryData;
+    type Parent = PerformanceEntry;
+
+    fn define(_def: &mut ClassDef<Self>) {}
+}
 
 impl JsClass for PerformancePaintTiming {
     const NAME: &'static str = "PerformancePaintTiming";
@@ -912,6 +923,54 @@ impl JsClass for WorkerPerformance {
             let o = s.object();
             o.set("timeOrigin", s.number(p.origin_wall_ms))?;
             Ok(o.value())
+        });
+        def.promise_method("measureUserAgentSpecificMemory", 0, |s, p, _a| {
+            if !p.target.page.is_cross_origin_isolated() {
+                return Err(JsError::dom(
+                    "SecurityError",
+                    "performance.measureUserAgentSpecificMemory requires cross-origin isolation.",
+                ));
+            }
+            let url = p
+                .target
+                .page
+                .dom
+                .borrow()
+                .document_data(p.target.page.document())
+                .ok()
+                .map(|d| d.url.to_string())
+                .unwrap_or_default();
+            let scope_name = s
+                .global()
+                .get_atom("constructor")
+                .ok()
+                .and_then(|c| c.as_object())
+                .and_then(|c| c.get_atom("name").ok())
+                .and_then(|n| n.as_string())
+                .unwrap_or_else(|| "DedicatedWorkerGlobalScope".to_owned());
+            let bytes = 65536.0_f64;
+            let result = s.object();
+            result.set_atom("bytes", s.number(bytes))?;
+            let breakdown = s.array(&[])?;
+            let entry = s.object();
+            entry.set_atom("bytes", s.number(bytes))?;
+            entry.set_atom("types", s.array(&[s.string("JavaScript")])?.value())?;
+            let attr = s.object();
+            attr.set_atom("url", s.string(&url))?;
+            attr.set_atom("scope", s.string(&scope_name))?;
+            attr.set_atom("container", s.null())?;
+            entry.set_atom("attribution", s.array(&[attr.value()])?.value())?;
+            breakdown.set_index(0, entry.value())?;
+            let empty = s.object();
+            empty.set_atom("bytes", s.number(0.0))?;
+            empty.set_atom("types", s.array(&[])?.value())?;
+            empty.set_atom("attribution", s.array(&[])?.value())?;
+            breakdown.set_index(1, empty.value())?;
+            result.set_atom("breakdown", breakdown.value())?;
+            let d = s.deferred()?;
+            let promise = d.promise.get(s);
+            d.resolve(s, result.value())?;
+            Ok(promise)
         });
     }
 }

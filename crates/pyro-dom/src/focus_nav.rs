@@ -345,6 +345,12 @@ impl<'a> FocusNavigation<'a> {
 
     /// The elements of `owner`'s scope, tabindex-ordered.
     fn scope_items(&self, owner: u32) -> Vec<u32> {
+        self.scope_items_ordered(owner, true)
+    }
+
+    /// The elements of `owner`'s scope in tree order (or reading-flow order), optionally sorted by
+    /// positive tabindex first. Stepping away from a negative-tabindex element uses tree order.
+    fn scope_items_ordered(&self, owner: u32, sort_tabindex: bool) -> Vec<u32> {
         let flow = self.flow(owner);
         let mut roots = self.roots(owner);
         if flow == ReadingFlow::GridOrder && roots.iter().any(|&i| self.is_slot(i) && self.is_grid_contents(i)) {
@@ -382,10 +388,12 @@ impl<'a> FocusNavigation<'a> {
         }
         // Stable: equal keys keep tree order.
         if flow != ReadingFlow::Normal { return self.place_invoked_popovers(out); }
-        out.sort_by_key(|&i| match self.tabindex_attr(i) {
-            Some(t) if t > 0 => (0, t),
-            _ => (1, 0),
-        });
+        if sort_tabindex {
+            out.sort_by_key(|&i| match self.tabindex_attr(i) {
+                Some(t) if t > 0 => (0, t),
+                _ => (1, 0),
+            });
+        }
         self.place_invoked_popovers(out)
     }
 
@@ -548,7 +556,8 @@ impl<'a> FocusNavigation<'a> {
         }
         loop {
             let owner = self.scope_of(cur)?;
-            let items = self.scope_items(owner);
+            let negative = self.tabindex_attr(cur).is_some_and(|t| t < 0);
+            let items = self.scope_items_ordered(owner, !negative);
             let pos = items.iter().position(|&i| i == cur)?;
             let found = if backward {
                 items[..pos].iter().rev().find_map(|&i| self.enter_backward(i, area))

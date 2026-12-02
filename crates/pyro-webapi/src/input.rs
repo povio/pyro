@@ -59,6 +59,19 @@ fn fire_input_event(
     fire(page, key, &ev)
 }
 
+pub(crate) fn fire_text_input(page: &Rc<PageDom>, node: NodeId, text: &str) -> bool {
+    let Some(key) = key_of(page, node) else { return true };
+    if crate::target::unheard_input(page, "textInput", key, true, None) {
+        return true;
+    }
+    let ev = EventCore::trusted(page, EventInterface::TextEvent, "textInput", true, true);
+    {
+        let mut f = ev.fields.borrow_mut();
+        f.data = Some(text.to_owned());
+    }
+    fire(page, key, &ev)
+}
+
 fn fire_focus_event(page: &Rc<PageDom>, node: NodeId, ty: &str, bubbles: bool, related: Option<NodeId>) {
     let Some(key) = key_of(page, node) else { return };
     if crate::target::unheard(page, ty) {
@@ -177,6 +190,50 @@ fn is_carousel_tab_stop(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId
     layout.has_scroll_marker_group(dom, el) && is_keyboard_focusable_scroller(layout, dom, el) && !layout.style().is_inert(dom, el)
 }
 
+/// Chrome's `KeyboardFocusableScrollers`: a scroll container with something to scroll is a stop
+/// of sequential focus navigation when it has no focusable descendants (in its flat tree).
+fn is_scroller_tab_stop(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> bool {
+    if !is_keyboard_focusable_scroller(layout, dom, el) || layout.style().is_inert(dom, el) {
+        return false;
+    }
+    if layout.has_scroll_marker_group(dom, el) {
+        return true;
+    }
+    !has_focusable_flat_descendant(layout, dom, el)
+}
+
+fn has_focusable_flat_descendant(layout: &pyro_dom::layout::Layout, dom: &Dom, root: NodeId) -> bool {
+    let mut stack = Vec::new();
+    let push_children = |parent: NodeId, stack: &mut Vec<NodeId>| {
+        if let Some(sr) = dom.shadow_root(parent).ok().flatten() {
+            if let Ok(ch) = dom.children(sr) {
+                stack.extend(ch);
+            }
+            return;
+        }
+        if dom.element(parent).is_ok_and(|e| e.is_html() && &*e.name.local == "slot") {
+            let assigned = dom.assigned_nodes(parent, false).unwrap_or_default();
+            if !assigned.is_empty() {
+                stack.extend(assigned);
+                return;
+            }
+        }
+        if let Ok(ch) = dom.children(parent) {
+            stack.extend(ch);
+        }
+    };
+    push_children(root, &mut stack);
+    while let Some(node) = stack.pop() {
+        if dom.element(node).is_ok() {
+            if is_focusable_area(layout, dom, node) || default_summary_stop(layout, dom, node) {
+                return true;
+            }
+            push_children(node, &mut stack);
+        }
+    }
+    false
+}
+
 thread_local! {
     /// The `focusVisible` member of the `focus(options)` being run, if given.
     static FOCUS_VISIBLE_OPTION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -249,6 +306,11 @@ pub fn focus_element_with_options(page: &Rc<PageDom>, el: NodeId, prevent_scroll
             return;
         }
     };
+    let prevent_scroll = prevent_scroll || {
+        let dom = page.dom.borrow();
+        dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "option")
+            && dom.option_nearest_select(el).ok().flatten().is_some_and(|s| dom.is_select_picker_open(s))
+    };
     if let Some(token) = request_focus(page, FocusTarget::Element(el), prevent_scroll) {
         focus_element_with_transition(page, el, &token);
     }
@@ -305,8 +367,10 @@ pub fn focus_element_with_transition(page: &Rc<PageDom>, el: NodeId, token: &Foc
     if is_text_control(&page.dom.borrow(), el) {
         page.editing_target.set(Some(el));
     }
+    page.caret_hidden.set(false);
     crate::editing::caret_on_focus(page, el);
     page.remember_focus_value(el);
+    multifield_on_focus(page, el);
     let scrolled = if token.prevents_scroll() {
         Vec::new()
     } else {
@@ -493,6 +557,12 @@ fn node_focusable(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> b
         let select = dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "select");
         return !(select && !dom.has_attribute(el, "tabindex").unwrap_or(false) && is_base_listbox(layout, dom, el));
     }
+    if dom.is_connected(el).unwrap_or(false)
+        && !dom.is_disabled(el).unwrap_or(true)
+        && crate::edit_context::has_edit_context(el)
+    {
+        return true;
+    }
     dom.is_connected(el).unwrap_or(false)
         && !dom.is_disabled(el).unwrap_or(true)
         && option_base_listbox(layout, dom, el).is_some_and(|s| !dom.is_disabled(s).unwrap_or(true))
@@ -532,10 +602,10 @@ pub(crate) fn is_focusable_area(layout: &pyro_dom::layout::Layout, dom: &Dom, el
         return false;
     }
     if dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "area") {
-        return true;
+        return pyro_dom::image_map::area_has_image(dom, el);
     }
     let opts = pyro_dom::style::CheckVisibilityOptions { check_visibility: true, check_opacity: false };
-    layout.check_visibility(dom, el, opts)
+    layout.check_visibility(dom, el, opts) && !layout.in_hidden_contents(dom, el)
 }
 
 /// A `<details>` with no `<summary>` child, rendered and not inert: Chrome's UA-made default
@@ -547,6 +617,7 @@ fn default_summary_stop(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId
         && dom.is_connected(el).unwrap_or(false)
         && !layout.style().is_inert(dom, el)
         && layout.check_visibility(dom, el, pyro_dom::style::CheckVisibilityOptions { check_visibility: true, check_opacity: false })
+        && !layout.in_hidden_contents(dom, el)
 }
 
 /// Blurs the focused element when it is not a focusable area any more:
@@ -717,6 +788,32 @@ pub fn focus_window_with_transition(page: &Rc<PageDom>, token: &FocusTransition)
     blur_document_with_transition(page, token);
 }
 
+/// Fires element and window `blur`/`focus` events when a top-level browsing context loses or
+/// regains OS/window focus without clearing `document.activeElement` (HTML "focus update steps").
+pub fn fire_window_focus_transition(page: &Rc<PageDom>, focused: bool) {
+    if page.is_disposed() || page.is_detached() {
+        return;
+    }
+    let el = page.dom.borrow().focused(page.document()).ok().flatten();
+    if focused {
+        crate::lifecycle::window_focus(page, true);
+        if let Some(el) = el {
+            if page.dom.borrow().is_connected(el).unwrap_or(false) {
+                fire_focus_event(page, el, "focus", false, None);
+                fire_focus_event(page, el, "focusin", true, None);
+            }
+        }
+    } else {
+        if let Some(el) = el {
+            if page.dom.borrow().is_connected(el).unwrap_or(false) {
+                fire_focus_event(page, el, "blur", false, None);
+                fire_focus_event(page, el, "focusout", true, None);
+            }
+        }
+        crate::lifecycle::window_focus(page, false);
+    }
+}
+
 /// Owner blur of an old document, without recursively invoking the owner hook.
 pub fn blur_document_with_transition(page: &Rc<PageDom>, token: &FocusTransition) {
     if !token.is_current() || !focus_document_is_live(page) {
@@ -726,6 +823,9 @@ pub fn blur_document_with_transition(page: &Rc<PageDom>, token: &FocusTransition
     let doc = page.document();
     let prev = page.dom.borrow().focused(doc).ok().flatten();
     if let Some(prev) = prev {
+        if crate::editing::editing_host(&page.dom.borrow(), prev).is_some() {
+            page.caret_hidden.set(true);
+        }
         run_blur(page, doc, prev, None, token);
         if live_document(page, doc, token) {
             crate::interest::focus_changed(page, Some(prev), None);
@@ -1479,6 +1579,14 @@ fn keyboard_click(page: &Rc<PageDom>, el: NodeId) {
 }
 
 fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
+    let owner = page
+        .dom
+        .borrow()
+        .node_document(el)
+        .ok()
+        .and_then(|d| crate::custom::document_page(page, d))
+        .unwrap_or_else(|| page.clone());
+    let page = &owner;
     let (url, target, noopener, referrer_policy, pings) = {
         let dom = page.dom.borrow();
         // An `<area>` that is not connected is not followed (its activation behavior needs it
@@ -1573,7 +1681,9 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
 /// its base URL) and its document's URL; `None` without any.
 fn hyperlink_pings(dom: &Dom, el: NodeId) -> Option<(Vec<pyro_net::Url>, Option<pyro_net::Url>)> {
     let e = dom.element(el).ok()?;
-    if !e.is_html() || !matches!(&*e.name.local, "a" | "area") {
+    let is_link = (e.is_html() && matches!(&*e.name.local, "a" | "area"))
+        || (e.name.ns == markup5ever::ns!(svg) && &*e.name.local == "a");
+    if !is_link {
         return None;
     }
     let urls: Vec<pyro_net::Url> = e
@@ -1839,17 +1949,24 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
                 page.pointer_modality.set(false);
                 let _ = page.dom.borrow_mut().set_focus_visible(doc, true);
             }
+            let down_target = target;
             let ok = crate::target::unheard_input(page, "keydown", tkey, true, Some(k.code.as_str())) || fire(page, tkey, &key_event(page, "keydown", k, 0));
             if !ok || page.document() != doc || !accepts_keyboard(page) {
                 return;
             }
             let Some(target) = key_target(page) else { return };
+            if accesskey_action(page, doc, k) {
+                return;
+            }
+            if !(k.modifiers.ctrl || k.modifiers.meta || k.modifiers.alt) && multifield_key_action(page, target, k) {
+                return;
+            }
             if !(k.modifiers.ctrl || k.modifiers.meta || k.modifiers.alt)
                 && (select_picker_key(page, target, &k.key) || base_listbox_key(page, target, &k.key))
             {
                 return;
             }
-            if k.key == " " && space_clickable(&page.dom.borrow(), target) {
+            if k.key == " " && target == down_target && space_clickable(&page.dom.borrow(), target) {
                 // Browsers mark the control active on Space keydown and click
                 // it on the matching keyup (Blink KeyboardClickableInputTypeView).
                 page.space_target.set(Some(target));
@@ -1878,6 +1995,21 @@ pub fn dispatch_key(page: &Rc<PageDom>, kind: KeyKind, k: &KeyInput) {
             let extends = k.commands.iter().any(|c| c.to_ascii_lowercase().ends_with("andmodifyselection"));
             if k.text.is_empty() && !k.commands.is_empty() && !extends && space_scrolls(page, target) && keyboard_scroll(page, k) {
                 return;
+            }
+            if crate::edit_context::has_edit_context(target)
+                && !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta)
+            {
+                match k.key.as_str() {
+                    "Backspace" => {
+                        crate::edit_context::handle_delete(page, target, true);
+                        return;
+                    }
+                    "Delete" => {
+                        crate::edit_context::handle_delete(page, target, false);
+                        return;
+                    }
+                    _ => {}
+                }
             }
             if k.text.is_empty()
                 && !k.commands.is_empty()
@@ -1931,6 +2063,9 @@ fn press_char(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
     if k.modifiers.ctrl || k.modifiers.meta {
         return;
     }
+    if crate::edit_context::handle_text_input(page, target, &k.text) {
+        return;
+    }
     if let Some(host) = editing_host_of(page, target) {
         if (k.text == "\r" || k.text == "\n") && k.modifiers.shift {
             crate::editing::insert_line_break(page, host);
@@ -1943,6 +2078,8 @@ fn press_char(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
     }
     if k.text == "\r" || k.text == "\n" {
         enter_key(page, target);
+    } else if is_multifield_input(&page.dom.borrow(), target) {
+        return;
     } else if !select_typeahead(page, target, &k.text) && !(k.key == " " && space_scrolls(page, target) && keyboard_scroll(page, k)) {
         // (Space that activates nothing and is no text scrolls by a page: Chrome's
         // `DefaultSpaceEventHandler`, a keypress default action.)
@@ -1952,6 +2089,11 @@ fn press_char(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
 
 /// The contenteditable host the focused element edits, if any.
 fn editing_host_of(page: &PageDom, target: NodeId) -> Option<NodeId> {
+    // A text control (`<input>` text/password/etc., `<textarea>`) handles typing as a text
+    // control even when it is also an editing host (`contenteditable`).
+    if crate::editing::is_text_entry_control(&page.dom.borrow(), target) {
+        return None;
+    }
     // In a designMode document typing goes where the selection is (the focus stays on the body
     // or the document): the editing host of the selection's start, when it is in the document.
     let design = {
@@ -2025,6 +2167,21 @@ fn default_key_action(page: &Rc<PageDom>, target: NodeId, k: &KeyInput) {
     }
     // Word/line movement and deletion, clipboard and undo shortcuts,
     // Shift+Enter and line keys in editable content.
+    if crate::edit_context::has_edit_context(target) {
+        if !(k.modifiers.alt || k.modifiers.ctrl || k.modifiers.meta) {
+            match k.key.as_str() {
+                "Backspace" => {
+                    crate::edit_context::handle_delete(page, target, true);
+                    return;
+                }
+                "Delete" => {
+                    crate::edit_context::handle_delete(page, target, false);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
     if crate::edit_commands::key_action(page, target, k) {
         return;
     }
@@ -2478,7 +2635,7 @@ fn control_key_action(page: &Rc<PageDom>, el: NodeId, key: &str) -> bool {
 /// user) unless it is disabled, `input` and `change` fire when the selection changed, and the
 /// picker closes with the select focused.
 fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId) {
-    let (select, index) = {
+    let (select, option, index, multiple) = {
         let dom = page.dom.borrow();
         let mut cur = Some(target);
         let mut option = None;
@@ -2501,15 +2658,24 @@ fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId) {
         let Some(index) = dom.select_options(select).ok().and_then(|o| o.iter().position(|&x| x == option)) else {
             return;
         };
-        (select, index)
+        let multiple = dom.has_attribute(select, "multiple").unwrap_or(false);
+        (select, option, index, multiple)
     };
     let changed = {
         let mut dom = page.dom.borrow_mut();
-        let before = dom.selected_index(select).ok();
-        let _ = dom.set_selected_index(select, index as i32);
-        dom.selected_index(select).ok() != before
+        if multiple {
+            let selected = dom.option_selected(option).unwrap_or(false);
+            let _ = dom.set_option_selected(option, !selected);
+            true
+        } else {
+            let before = dom.selected_index(select).ok();
+            let _ = dom.set_selected_index(select, index as i32);
+            dom.selected_index(select).ok() != before
+        }
     };
-    crate::popover::hide_select_picker(page, select, true);
+    if !multiple {
+        crate::popover::hide_select_picker(page, select, true);
+    }
     if changed {
         fire_control_change(page, select);
     }
@@ -2519,8 +2685,8 @@ fn select_picker_option_release(page: &Rc<PageDom>, target: NodeId) {
 /// `multiple` or a display size above 1), or inside one: as Chromium, the option becomes the only
 /// selected option (selectedness set by the user, so dirty) unless it is disabled or the select
 /// is; `input` and `change` fire when the selection changed.
-fn listbox_option_mousedown(page: &Rc<PageDom>, target: NodeId) {
-    let (select, index) = {
+fn listbox_option_mousedown(page: &Rc<PageDom>, target: NodeId, is_touch: bool) {
+    let (select, option, index, multiple) = {
         let dom = page.dom.borrow();
         let mut cur = Some(target);
         let mut option = None;
@@ -2538,8 +2704,14 @@ fn listbox_option_mousedown(page: &Rc<PageDom>, target: NodeId) {
         let Some(option) = option else { return };
         let Some(select) = dom.option_nearest_select(option).ok().flatten() else { return };
         let multiple = dom.has_attribute(select, "multiple").unwrap_or(false);
-        let size = dom.get_attribute(select, "size").ok().flatten().and_then(|s| s.trim().parse::<u32>().ok());
-        if !multiple && size.is_none_or(|s| s <= 1) {
+        let size = dom
+            .get_attribute(select, "size")
+            .ok()
+            .flatten()
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .filter(|&s| s > 0)
+            .unwrap_or(if multiple { 4 } else { 1 });
+        if size <= 1 {
             return;
         }
         if dom.is_disabled(select).unwrap_or(true) || dom.is_disabled(option).unwrap_or(true) {
@@ -2548,13 +2720,19 @@ fn listbox_option_mousedown(page: &Rc<PageDom>, target: NodeId) {
         let Some(index) = dom.select_options(select).ok().and_then(|o| o.iter().position(|&x| x == option)) else {
             return;
         };
-        (select, index)
+        (select, option, index, multiple)
     };
     let changed = {
         let mut dom = page.dom.borrow_mut();
-        let before = dom.selected_options(select).unwrap_or_default();
-        let _ = dom.set_selected_index(select, index as i32);
-        dom.selected_options(select).unwrap_or_default() != before
+        if is_touch && multiple {
+            let selected = dom.option_selected(option).unwrap_or(false);
+            let _ = dom.set_option_selected(option, !selected);
+            true
+        } else {
+            let before = dom.selected_options(select).unwrap_or_default();
+            let _ = dom.set_selected_index(select, index as i32);
+            dom.selected_options(select).unwrap_or_default() != before
+        }
     };
     if changed {
         fire_control_change(page, select);
@@ -2609,16 +2787,25 @@ fn select_picker_key(page: &Rc<PageDom>, target: NodeId, key: &str) -> bool {
     };
     match key {
         "Enter" | " " => {
+            let multiple = page.dom.borrow().has_attribute(select, "multiple").unwrap_or(false);
             let changed = {
                 let mut dom = page.dom.borrow_mut();
-                let before = dom.selected_index(select).ok();
-                let index = dom.select_options(select).ok().and_then(|o| o.iter().position(|&x| x == option));
-                if let Some(index) = index {
-                    let _ = dom.set_selected_index(select, index as i32);
+                if multiple {
+                    let selected = dom.option_selected(option).unwrap_or(false);
+                    let _ = dom.set_option_selected(option, !selected);
+                    true
+                } else {
+                    let before = dom.selected_index(select).ok();
+                    let index = dom.select_options(select).ok().and_then(|o| o.iter().position(|&x| x == option));
+                    if let Some(index) = index {
+                        let _ = dom.set_selected_index(select, index as i32);
+                    }
+                    dom.selected_index(select).ok() != before
                 }
-                dom.selected_index(select).ok() != before
             };
-            crate::popover::hide_select_picker(page, select, true);
+            if !multiple {
+                crate::popover::hide_select_picker(page, select, true);
+            }
             if changed {
                 fire_control_change(page, select);
             }
@@ -2763,12 +2950,13 @@ fn option_typeahead(page: &Rc<PageDom>, option: NodeId, text: &str) -> bool {
     let now = crate::event::page_now_ms(page);
     let search = {
         let mut state = page.option_typeahead.borrow_mut();
-        if now - state.1 > 1000.0 {
-            state.0.clear();
+        if state.0 != Some(select) || now - state.2 > 1000.0 {
+            state.0 = Some(select);
+            state.1.clear();
         }
-        state.0.push_str(&typed);
-        state.1 = now;
-        state.0.clone()
+        state.1.push_str(&typed);
+        state.2 = now;
+        state.1.clone()
     };
     // The same key typed again cycles through the options starting with it.
     let first = search.chars().next().unwrap_or(' ');
@@ -2805,6 +2993,7 @@ fn fire_control_change(page: &Rc<PageDom>, el: NodeId) {
     fire_user_change(page, el);
     if page.focus_values.borrow().contains_key(&el) {
         page.remember_focus_value(el);
+    multifield_on_focus(page, el);
     }
 }
 
@@ -3266,6 +3455,13 @@ fn insert_text_at(page: &Rc<PageDom>, el: NodeId, text: &str) {
     {
         return;
     }
+    if !fire_text_input(page, el, text)
+        || page.document() != doc
+        || !accepts_keyboard(page)
+        || !live_rendered_element(page, doc, el)
+    {
+        return;
+    }
     crate::edit_commands::record_control_edit(page, el, input_type);
     let changed = page.dom.borrow_mut().insert_text(el, text).unwrap_or(false);
     crate::edit_commands::note_control_edited(page, el);
@@ -3283,6 +3479,11 @@ pub fn insert_text(page: &Rc<PageDom>, text: &str) {
         return;
     }
     let target = page.dom.borrow().focused(page.document()).ok().flatten();
+    if let Some(t) = target {
+        if !text.is_empty() && crate::edit_context::handle_text_input(page, t, text) {
+            return;
+        }
+    }
     if let Some(host) = target.and_then(|t| editing_host_of(page, t)) {
         if text.is_empty() {
             if crate::editing::selection_range(page).is_some_and(|(s, e)| s != e) {
@@ -3349,7 +3550,7 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
         let layout = page.layout();
         let dom = page.dom.borrow();
         let doc = page.document();
-        let area = |n: NodeId| is_focusable_area(&layout, &dom, n) || default_summary_stop(&layout, &dom, n) || is_carousel_tab_stop(&layout, &dom, n);
+        let area = |n: NodeId| is_focusable_area(&layout, &dom, n) || default_summary_stop(&layout, &dom, n) || is_scroller_tab_stop(&layout, &dom, n);
         let step = |cur: Option<NodeId>| dom.sequential_focus_target_with_layout(doc, cur, backward, &area, &layout);
         // HTML "sequential focus navigation starting point": with nothing focused, the node a
         // text directive scrolled to (still in the document) is where the Tab starts from.
@@ -3426,15 +3627,24 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
         Some(n) => {
             // The stop on a default summary is no focusable area for `focus()`: Tab focuses the
             // details through the forced path, as the dialog focusing steps do.
-            let default_stop = {
+            let (default_stop, carousel_stop) = {
                 let layout = page.layout();
                 let dom = page.dom.borrow();
-                !is_focusable_area(&layout, &dom, n) && default_summary_stop(&layout, &dom, n)
+                (
+                    !is_focusable_area(&layout, &dom, n) && default_summary_stop(&layout, &dom, n),
+                    is_carousel_tab_stop(&layout, &dom, n),
+                )
             };
             if default_stop {
                 crate::popover::focus_forced(page, n);
             } else {
                 focus_element(page, n);
+            }
+            if carousel_stop {
+                let doc = page.document();
+                if page.dom.borrow().focused(doc).ok().flatten() == Some(n) {
+                    let _ = page.dom.borrow_mut().set_marker_focus(doc, Some(true));
+                }
             }
         }
         // Past the last (or first) focusable area focus moves to the
@@ -4572,16 +4782,34 @@ fn dispatch_mouse_inner(
                 let focus_target = {
                     let layout = page.layout();
                     let dom = page.dom.borrow();
-                    let mut cur = Some(target);
                     let mut found = None;
-                    while let Some(c) = cur {
-                        // A host that delegates focus takes it for a press
-                        // anywhere in it (its delegate, see focus()).
-                        if node_focusable(&layout, &dom, c) || dom.is_delegates_focus_host(c) {
-                            found = Some(c);
-                            break;
+                    // When the hit target is inside an editing host (`contenteditable`), prefer a
+                    // focusable ancestor in its own tree up to and including that editing host
+                    // rather than jumping across a slot into a focusable shadow-DOM wrapper.
+                    if let Some(host) = crate::editing::editing_host(&dom, target) {
+                        let mut cur = Some(target);
+                        while let Some(c) = cur {
+                            if node_focusable(&layout, &dom, c) || dom.is_delegates_focus_host(c) {
+                                found = Some(c);
+                                break;
+                            }
+                            if c == host {
+                                break;
+                            }
+                            cur = dom.parent_element(c).ok().flatten();
                         }
-                        cur = flat_parent_element(&dom, c);
+                    }
+                    if found.is_none() {
+                        let mut cur = Some(target);
+                        while let Some(c) = cur {
+                            // A host that delegates focus takes it for a press
+                            // anywhere in it (its delegate, see focus()).
+                            if node_focusable(&layout, &dom, c) || dom.is_delegates_focus_host(c) {
+                                found = Some(c);
+                                break;
+                            }
+                            cur = flat_parent_element(&dom, c);
+                        }
                     }
                     found
                 };
@@ -4602,24 +4830,21 @@ fn dispatch_mouse_inner(
                     }
                     None => {
                         page.pointer_modality.set(false);
-                        let focused = page.dom.borrow().focused(page.document()).ok().flatten();
-                        if let Some(f) = focused {
-                            blur_element(page, f);
-                        }
-                        // HTML "sequential focus navigation starting point": a press on content
-                        // that cannot take focus moves it there, so Tab goes on from the clicked
-                        // node (after the blur, whose own starting point it replaces).
-                        page.sequential_start.set(Some(target));
-                        // The press still makes this document's frame the focused one (Chrome's
-                        // `FocusController::SetFocusedFrame` on mouse down): an iframe's owner becomes
-                        // the parent's activeElement and keys go to the frame (WPT css-overscroll-behavior
-                        // `overscroll-behavior-keyboard-scroll-child-frame`).
-                        // (Without scrolling the owner into view: a press reveals nothing.)
+                        // The press makes this document's frame the focused one (Chrome's
+                        // `FocusController::SetFocusedFrame` on mouse down): blur descendant
+                        // frames deepest-first via `request_focus` before clearing this
+                        // document's own `activeElement` in `focus_window_with_transition`
+                        // (so `focusout` in a nested iframe still sees the outer iframe as
+                        // `activeElement`: WPT focus/activeelement-after-nested-loses-focus).
                         if !page.is_disposed() {
                             if let Some(token) = request_focus(page, FocusTarget::Window, true) {
                                 focus_window_with_transition(page, &token);
                             }
                         }
+                        // HTML "sequential focus navigation starting point": a press on content
+                        // that cannot take focus moves it there, so Tab goes on from the clicked
+                        // node (after the blur, whose own starting point it replaces).
+                        page.sequential_start.set(Some(target));
                     }
                 }
             }
@@ -4627,7 +4852,7 @@ fn dispatch_mouse_inner(
             // option of a list box picks it.
             if pd && md && m.button == MouseButton::Left && !page.is_disposed() {
                 crate::popover::select_picker_mousedown(page, target);
-                listbox_option_mousedown(page, target);
+                listbox_option_mousedown(page, target, touch.is_some());
             }
             // Chromium on Linux and macOS opens the context menu on the
             // press, whether or not the page canceled it (Windows waits for
@@ -4652,6 +4877,22 @@ fn dispatch_mouse_inner(
             page.text_drag.set(None);
             if place_caret && source.is_none() {
                 text_select_press(page, target, m);
+                // `text_select_press` skips editable content so plain clicks keep `caret_on_press`,
+                // but dragging inside a `contenteditable` host still extends a selection from the
+                // press point (WPT shadow-dom/focus/click-focus-slot-ancestor.html).
+                if page.text_drag.get().is_none() {
+                    if let Some(anchor) = crate::editing::caret_at_point(page, target, m.x, m.y) {
+                        let (parent, index) = {
+                            let dom = page.dom.borrow();
+                            let parent = dom.parent_element(anchor.0).ok().flatten();
+                            let index = parent
+                                .and_then(|p| dom.children(p).ok().and_then(|mut c| c.position(|n| n == anchor.0)))
+                                .unwrap_or(0) as u32;
+                            (parent, index)
+                        };
+                        page.text_drag.set(Some(TextDrag { anchor, parent, index, started: false }));
+                    }
+                }
             }
             // A double press selects a word, a triple one a line or block.
             if place_caret && source.is_none() && m.click_count >= 2 && !page.is_disposed() {
@@ -6245,6 +6486,220 @@ fn common_ancestor(dom: &Dom, a: NodeId, b: NodeId) -> Option<NodeId> {
         cur = dom.parent(c).ok().flatten();
     }
     None
+}
+
+/// HTML `accesskey` keyboard activation (`Ctrl+Alt+<key>` on macOS, `Shift+Alt+<key>` elsewhere).
+fn accesskey_action(page: &Rc<PageDom>, doc: NodeId, k: &KeyInput) -> bool {
+    if !(k.modifiers.alt && (k.modifiers.ctrl || k.modifiers.shift) && !k.modifiers.meta) {
+        return false;
+    }
+    let mut chars = k.key.chars();
+    let (Some(ch), None) = (chars.next(), chars.next()) else {
+        return false;
+    };
+    let found = {
+        let dom = page.dom.borrow();
+        let Ok(nodes) = dom.descendants(doc) else { return false };
+        nodes.into_iter().find(|&id| {
+            let Ok(Some(ak)) = dom.get_attribute(id, "accesskey") else { return false };
+            if dom.is_disabled(id).unwrap_or(false) {
+                return false;
+            }
+            ak.split_ascii_whitespace().any(|tok| {
+                let mut tc = tok.chars();
+                match (tc.next(), tc.next()) {
+                    (Some(c), None) => c == ch || (c.is_ascii() && ch.is_ascii() && c.eq_ignore_ascii_case(&ch)),
+                    _ => false,
+                }
+            })
+        })
+    };
+    let Some(el) = found else { return false };
+    page.pointer_modality.set(false);
+    focus_element(page, el);
+    true
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct MultiFieldState {
+    focused_field: usize,
+    fields: [Option<String>; 6],
+}
+
+fn multifield_kind(dom: &Dom, el: NodeId) -> Option<InputType> {
+    if local(dom, el).as_deref() != Some("input") {
+        return None;
+    }
+    match dom.input_type(el).ok()? {
+        t @ (InputType::Date | InputType::Time | InputType::DateTimeLocal) => Some(t),
+        _ => None,
+    }
+}
+
+fn is_multifield_input(dom: &Dom, el: NodeId) -> bool {
+    multifield_kind(dom, el).is_some()
+}
+
+fn multifield_count(kind: InputType) -> usize {
+    match kind {
+        InputType::Date | InputType::Time => 3,
+        InputType::DateTimeLocal => 6,
+        _ => 0,
+    }
+}
+
+fn multifield_parse_value(kind: InputType, val: &str) -> [Option<String>; 6] {
+    let mut f: [Option<String>; 6] = Default::default();
+    let parse_date = |s: &str, f: &mut [Option<String>; 6]| {
+        let mut parts = s.split('-');
+        if let (Some(y), Some(m), Some(d)) = (parts.next(), parts.next(), parts.next()) {
+            f[0] = Some(m.to_owned());
+            f[1] = Some(d.to_owned());
+            f[2] = Some(y.to_owned());
+        }
+    };
+    let parse_time = |s: &str, f: &mut [Option<String>; 6], base: usize| {
+        let mut parts = s.split(':');
+        if let (Some(hh), Some(mm)) = (parts.next(), parts.next()) {
+            if let Ok(h24) = hh.parse::<u32>() {
+                let (h12, ampm) = match h24 {
+                    0 => (12, "AM"),
+                    1..=11 => (h24, "AM"),
+                    12 => (12, "PM"),
+                    _ => (h24 - 12, "PM"),
+                };
+                f[base] = Some(format!("{h12:02}"));
+                f[base + 1] = Some(mm.to_owned());
+                f[base + 2] = Some(ampm.to_owned());
+            }
+        }
+    };
+    match kind {
+        InputType::Date => parse_date(val, &mut f),
+        InputType::Time => parse_time(val, &mut f, 0),
+        InputType::DateTimeLocal => {
+            if let Some((d, t)) = val.split_once('T') {
+                parse_date(d, &mut f);
+                parse_time(t, &mut f, 3);
+            }
+        }
+        _ => {}
+    }
+    f
+}
+
+fn multifield_format(kind: InputType, f: &[Option<String>; 6]) -> Option<String> {
+    let fmt_date = || -> Option<String> {
+        let m: u32 = f[0].as_deref()?.parse().ok()?;
+        let d: u32 = f[1].as_deref()?.parse().ok()?;
+        let y: u32 = f[2].as_deref()?.parse().ok()?;
+        if !(1..=12).contains(&m) || !(1..=31).contains(&d) || y == 0 {
+            return None;
+        }
+        Some(format!("{y:04}-{m:02}-{d:02}"))
+    };
+    let fmt_time = |base: usize| -> Option<String> {
+        let h: u32 = f[base].as_deref()?.parse().ok()?;
+        let m: u32 = f[base + 1].as_deref()?.parse().ok()?;
+        let ampm = f[base + 2].as_deref()?;
+        if !(1..=12).contains(&h) || m > 59 {
+            return None;
+        }
+        let h24 = match (h, ampm) {
+            (12, "AM") => 0,
+            (1..=11, "AM") => h,
+            (12, "PM") => 12,
+            (1..=11, "PM") => h + 12,
+            _ => return None,
+        };
+        Some(format!("{h24:02}:{m:02}"))
+    };
+    match kind {
+        InputType::Date => fmt_date(),
+        InputType::Time => fmt_time(0),
+        InputType::DateTimeLocal => Some(format!("{}T{}", fmt_date()?, fmt_time(3)?)),
+        _ => None,
+    }
+}
+
+fn multifield_on_focus(page: &PageDom, el: NodeId) {
+    let info = {
+        let dom = page.dom.borrow();
+        multifield_kind(&dom, el).map(|k| (k, dom.value(el).unwrap_or_default()))
+    };
+    if let Some((kind, val)) = info {
+        let fields = if val.is_empty() { Default::default() } else { multifield_parse_value(kind, &val) };
+        page.multifield_inputs.borrow_mut().insert(el, MultiFieldState { focused_field: 0, fields });
+    }
+}
+
+fn multifield_key_action(page: &Rc<PageDom>, el: NodeId, k: &KeyInput) -> bool {
+    let kind = {
+        let dom = page.dom.borrow();
+        let Some(kind) = multifield_kind(&dom, el) else { return false };
+        if dom.is_disabled(el).unwrap_or(false) || dom.has_attribute(el, "readonly").unwrap_or(false) {
+            return false;
+        }
+        kind
+    };
+    let count = multifield_count(kind);
+    let mut map = page.multifield_inputs.borrow_mut();
+    let st = map.entry(el).or_default();
+    if k.key == "Tab" {
+        if k.modifiers.shift {
+            if st.focused_field > 0 {
+                st.focused_field -= 1;
+                return true;
+            }
+            return false;
+        }
+        if st.focused_field + 1 < count {
+            st.focused_field += 1;
+            return true;
+        }
+        return false;
+    }
+    if k.key == "Backspace" || k.key == "Delete" {
+        st.fields[st.focused_field] = None;
+        drop(map);
+        let had_value = page.dom.borrow().value(el).is_ok_and(|v| !v.is_empty());
+        if had_value {
+            let mut dom = page.dom.borrow_mut();
+            let _ = dom.set_value(el, "");
+            let _ = dom.set_user_validity(el, true);
+        }
+        return true;
+    }
+    let idx = st.focused_field;
+    let is_ampm = (kind == InputType::Time && idx == 2) || (kind == InputType::DateTimeLocal && idx == 5);
+    let mut chs = k.key.chars();
+    let (Some(ch), None) = (chs.next(), chs.next()) else {
+        return false;
+    };
+    if is_ampm {
+        match ch.to_ascii_lowercase() {
+            'a' => st.fields[idx] = Some("AM".into()),
+            'p' => st.fields[idx] = Some("PM".into()),
+            _ => return true,
+        }
+    } else if ch.is_ascii_digit() {
+        let max_len = if (kind == InputType::Date || kind == InputType::DateTimeLocal) && idx == 2 { 4 } else { 2 };
+        let entry = st.fields[idx].get_or_insert_with(String::new);
+        if entry.len() >= max_len {
+            entry.clear();
+        }
+        entry.push(ch);
+    } else {
+        return false;
+    }
+    let formatted = multifield_format(kind, &st.fields);
+    drop(map);
+    if let Some(val) = formatted {
+        let mut dom = page.dom.borrow_mut();
+        let _ = dom.set_value(el, &val);
+        let _ = dom.set_user_validity(el, true);
+    }
+    true
 }
 
 /// [`crate::thread_state::reset_thread`]'s part: [`focus_element_from_script`] restores the

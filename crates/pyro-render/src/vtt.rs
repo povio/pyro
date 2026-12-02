@@ -1,0 +1,929 @@
+//! WebVTT cue box layout, positioning, and `::cue` / `::cue(...)` styling (WebVTT 1 § 6 & § 7).
+//!
+//! Renders active cues of a `<video>` element into a transparent overlay `BaseDocument` sized to
+//! the `<video>`'s content box, painted directly on top of the video frame by `blitz-paint`.
+
+use blitz_dom::{BaseDocument, DocumentConfig};
+use blitz_traits::shell::Viewport;
+use serde::Deserialize;
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Payload {
+    current_time: f64,
+    #[serde(default)]
+    styles: Vec<String>,
+    #[serde(default)]
+    cues: Vec<Cue>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Cue {
+    #[serde(default)]
+    #[allow(dead_code)]
+    id: String,
+    #[serde(default)]
+    vertical: String,
+    #[serde(default = "default_true")]
+    snap_to_lines: bool,
+    #[serde(default)]
+    line: serde_json::Value,
+    #[serde(default = "default_start")]
+    line_align: String,
+    #[serde(default)]
+    position: serde_json::Value,
+    #[serde(default = "default_auto")]
+    position_align: String,
+    #[serde(default = "default_100")]
+    size: f64,
+    #[serde(default = "default_center")]
+    align: String,
+    #[serde(default)]
+    text: String,
+    #[serde(default)]
+    region: Option<Region>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Region {
+    #[serde(default)]
+    id: String,
+    #[serde(default = "default_100")]
+    width: f64,
+    #[serde(default = "default_3")]
+    lines: u32,
+    #[serde(default)]
+    region_anchor_x: f64,
+    #[serde(default = "default_100")]
+    region_anchor_y: f64,
+    #[serde(default)]
+    viewport_anchor_x: f64,
+    #[serde(default = "default_100")]
+    viewport_anchor_y: f64,
+    #[serde(default)]
+    #[allow(dead_code)]
+    scroll: String,
+}
+
+fn default_true() -> bool { true }
+fn default_start() -> String { "start".to_owned() }
+fn default_auto() -> String { "auto".to_owned() }
+fn default_center() -> String { "center".to_owned() }
+fn default_100() -> f64 { 100.0 }
+fn default_3() -> u32 { 3 }
+
+/// Builds a laid-out WebVTT overlay `BaseDocument` for a `<video>` element's content box.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_overlay(
+    json: &str,
+    video_width: u32,
+    video_height: u32,
+    dpr: f32,
+    snap: &crate::Snapshot,
+    doc_css: &[String],
+    container_css: &str,
+    font_ctx: parley::FontContext,
+    fetcher: &std::sync::Arc<dyn crate::Fetcher>,
+    resources: &mut crate::net::ResourceCache,
+    fetch_timeout: std::time::Duration,
+) -> Option<Box<BaseDocument>> {
+    if video_width == 0 || video_height == 0 {
+        return None;
+    }
+    let payload: Payload = serde_json::from_str(json).ok()?;
+    if payload.cues.is_empty() {
+        return None;
+    }
+
+    let font_size_px = f64::from(video_height) * 0.05;
+
+    // 1. Collect @font-face rules and translated ::cue / ::cue(...) rules from document CSS.
+    let mut font_faces = String::new();
+    let mut author_cue_css = String::new();
+    for sheet in doc_css {
+        extract_font_faces(sheet, &mut font_faces);
+        rewrite_cue_stylesheet(sheet, false, &mut author_cue_css);
+    }
+
+    // 2. Collect embedded WebVTT STYLE blocks (placed after author stylesheets so they win
+    //    cascade priority per WebVTT § 7.2, with @import blocked).
+    let mut embedded_cue_css = String::new();
+    for block in &payload.styles {
+        rewrite_cue_stylesheet(block, true, &mut embedded_cue_css);
+    }
+
+    // 3. Build cue HTML body (grouping cues by region when a region is attached).
+    let mut body = String::new();
+    let mut region_groups: Vec<(usize, Vec<&Cue>)> = Vec::new();
+    let mut region_defs: Vec<&Region> = Vec::new();
+    let mut free_cues: Vec<&Cue> = Vec::new();
+
+    for cue in &payload.cues {
+        if let Some(region) = &cue.region {
+            if let Some(idx) = region_defs.iter().position(|r| r.id == region.id && !r.id.is_empty()) {
+                region_groups[idx].1.push(cue);
+            } else {
+                let idx = region_defs.len();
+                region_defs.push(region);
+                region_groups.push((idx, vec![cue]));
+            }
+        } else {
+            free_cues.push(cue);
+        }
+    }
+
+    // Render region containers.
+    for (idx, cues) in &region_groups {
+        let r = region_defs[*idx];
+        let left = r.viewport_anchor_x - (r.region_anchor_x * r.width / 100.0);
+        let region_height_px = f64::from(r.lines) * font_size_px;
+        let top_px = (r.viewport_anchor_y / 100.0) * f64::from(video_height)
+            - (r.region_anchor_y / 100.0) * region_height_px;
+        body.push_str(&format!(
+            "<div class=\"vtt-region\" style=\"left:{left:.4}%;top:{top_px:.4}px;width:{:.4}%;height:{region_height_px:.4}px;\">",
+            r.width
+        ));
+        for cue in cues {
+            let align_css = css_text_align(&cue.align);
+            let inner = cue_text_to_html(&cue.text, payload.current_time);
+            body.push_str(&format!(
+                "<div class=\"vtt-region-child\" style=\"text-align:{align_css};\"><span class=\"vtt-cue\" data-vtt-root=\"1\">{inner}</span></div>"
+            ));
+        }
+        body.push_str("</div>");
+    }
+
+    // Render non-region cues with WebVTT § 6.1 positioning and auto-line stacking.
+    let mut auto_bottom_line = 0i32;
+    for cue in &free_cues {
+        let is_vertical = cue.vertical == "rl" || cue.vertical == "lr";
+        let writing_mode = match cue.vertical.as_str() {
+            "rl" => "vertical-rl",
+            "lr" => "vertical-lr",
+            _ => "horizontal-tb",
+        };
+        let align_css = css_text_align(&cue.align);
+
+        // Computed position (WebVTT § 6.1 step 10.4).
+        let position = match cue.position.as_f64() {
+            Some(p) => p.clamp(0.0, 100.0),
+            None => match cue.align.as_str() {
+                "left" => 0.0,
+                "right" => 100.0,
+                _ => 50.0,
+            },
+        };
+        // Computed position alignment (WebVTT § 6.1 step 10.5).
+        let pos_align = match cue.position_align.as_str() {
+            "line-left" => "line-left",
+            "line-right" => "line-right",
+            "center" => "center",
+            _ => match cue.align.as_str() {
+                "left" => "line-left",
+                "right" => "line-right",
+                "start" => "line-left",
+                "end" => "line-right",
+                _ => "center",
+            },
+        };
+        // Maximum size (WebVTT § 6.1 step 10.6).
+        let max_size = match pos_align {
+            "line-left" => (100.0 - position).max(0.0),
+            "line-right" => position.max(0.0),
+            _ => {
+                if position <= 50.0 {
+                    (position * 2.0).max(0.0)
+                } else {
+                    ((100.0 - position) * 2.0).max(0.0)
+                }
+            }
+        };
+        let box_size = cue.size.clamp(0.0, 100.0).min(max_size);
+        let inline_offset = match pos_align {
+            "line-left" => position,
+            "line-right" => (position - box_size).max(0.0),
+            _ => (position - box_size / 2.0).max(0.0),
+        };
+
+        let mut style = format!(
+            "writing-mode:{writing_mode};text-align:{align_css};"
+        );
+        if is_vertical {
+            style.push_str(&format!("top:{inline_offset:.4}%;height:{box_size:.4}%;"));
+        } else {
+            style.push_str(&format!("left:{inline_offset:.4}%;width:{box_size:.4}%;"));
+        }
+
+        // Line positioning (WebVTT § 6.1 step 10.9 & 10.12).
+        if cue.snap_to_lines {
+            let line_num = match cue.line.as_f64() {
+                Some(n) => n,
+                None => {
+                    auto_bottom_line -= 1;
+                    f64::from(auto_bottom_line)
+                }
+            };
+            if is_vertical {
+                let offset_px = if line_num >= 0.0 {
+                    line_num * font_size_px
+                } else {
+                    (-1.0 - line_num) * font_size_px
+                };
+                if cue.vertical == "rl" {
+                    if line_num >= 0.0 {
+                        style.push_str(&format!("right:{offset_px:.4}px;"));
+                    } else {
+                        style.push_str(&format!("left:{offset_px:.4}px;"));
+                    }
+                } else if line_num >= 0.0 {
+                    style.push_str(&format!("left:{offset_px:.4}px;"));
+                } else {
+                    style.push_str(&format!("right:{offset_px:.4}px;"));
+                }
+            } else if line_num >= 0.0 {
+                let top_px = line_num * font_size_px;
+                style.push_str(&format!("top:{top_px:.4}px;"));
+            } else {
+                let bottom_px = (-1.0 - line_num) * font_size_px;
+                style.push_str(&format!("bottom:{bottom_px:.4}px;"));
+            }
+        } else {
+            let pct = cue.line.as_f64().unwrap_or(100.0).clamp(0.0, 100.0);
+            if is_vertical {
+                if cue.vertical == "rl" {
+                    style.push_str(&format!("right:{pct:.4}%;"));
+                } else {
+                    style.push_str(&format!("left:{pct:.4}%;"));
+                }
+            } else {
+                style.push_str(&format!("top:{pct:.4}%;"));
+                match cue.line_align.as_str() {
+                    "center" => style.push_str("transform:translateY(-50%);"),
+                    "end" => style.push_str("transform:translateY(-100%);"),
+                    _ => {}
+                }
+            }
+        }
+
+        let inner = cue_text_to_html(&cue.text, payload.current_time);
+        body.push_str(&format!(
+            "<div class=\"vtt-cue-box\" style=\"{style}\"><span class=\"vtt-cue\" data-vtt-root=\"1\">{inner}</span></div>"
+        ));
+    }
+
+    let html = format!(
+        "<!DOCTYPE html><html><head><style>\
+        {font_faces}\
+        html,body{{margin:0;padding:0;width:{video_width}px;height:{video_height}px;background:transparent;position:relative;overflow:hidden;}}\
+        body{{{container_css}}}\
+        .vtt-cue-box{{position:absolute;unicode-bidi:plaintext;overflow-wrap:break-word;text-wrap:balance;font-family:sans-serif;font-size:{font_size_px:.4}px;white-space:pre-line;}}\
+        .vtt-cue{{color:rgba(255,255,255,1);background-color:rgba(0,0,0,0.8);white-space:pre-line;}}\
+        .vtt-region{{position:absolute;writing-mode:horizontal-tb;overflow-wrap:break-word;font-family:sans-serif;font-size:{font_size_px:.4}px;color:rgba(255,255,255,1);overflow:hidden;min-height:0;display:inline-flex;flex-flow:column;justify-content:flex-end;}}\
+        .vtt-region-child{{position:relative;unicode-bidi:plaintext;width:auto;text-align:center;}}\
+        b{{font-weight:bold;}}i{{font-style:italic;}}u{{text-decoration:underline;}}\
+        ruby{{display:ruby;}}rt{{display:ruby-text;font-size:50%;}}\
+        {author_cue_css}\
+        {embedded_cue_css}\
+        </style></head><body>{body}</body></html>"
+    );
+
+    let phys_w = (f32::from(video_width as u16) * dpr).round().max(1.0) as u32;
+    let phys_h = (f32::from(video_height as u16) * dpr).round().max(1.0) as u32;
+    let bridge = crate::net::Bridge::new_eager(snap, fetcher.clone(), resources.scoped(&snap.resource_scope));
+    let config = DocumentConfig {
+        viewport: Some(Viewport::new(phys_w, phys_h, dpr, blitz_traits::shell::ColorScheme::Light)),
+        base_url: (!snap.base_url.is_empty()).then(|| snap.base_url.clone()),
+        net_provider: Some(bridge.provider()),
+        font_ctx: Some(font_ctx),
+        style_threading: blitz_dom::StyleThreading::Sequential,
+        raster_budget: snap.raster_budget.clone(),
+        ..DocumentConfig::default()
+    };
+    let mut doc = blitz_html::HtmlDocument::from_html(&html, config).into_inner();
+    let _ = bridge.settle(&mut doc, std::time::Instant::now() + fetch_timeout, std::time::Duration::ZERO, false);
+    doc.ensure_paint_tree();
+    Some(Box::new(doc))
+}
+
+fn css_text_align(align: &str) -> &'static str {
+    match align {
+        "start" => "start",
+        "end" => "end",
+        "left" => "left",
+        "right" => "right",
+        _ => "center",
+    }
+}
+
+/// Converts WebVTT cue text into HTML using `<c>`, `<v voice="...">`, `<lang lang="...">`,
+/// `<b>`, `<i>`, `<u>`, `<ruby>`, `<rt>` and `data-vtt-past` / `data-vtt-future` attributes.
+fn cue_text_to_html(text: &str, current_time: f64) -> String {
+    let mut out = String::with_capacity(text.len() + 32);
+    let mut stack: Vec<&'static str> = Vec::new();
+    let mut ts_state: Option<bool> = None; // Some(true) = past, Some(false) = future
+    let mut ts_span_open = false;
+
+    let close_ts_span = |out: &mut String, open: &mut bool| {
+        if *open {
+            out.push_str("</span>");
+            *open = false;
+        }
+    };
+
+    let bytes = text.as_bytes();
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        if bytes[pos] != b'<' {
+            let end = text[pos..].find('<').map_or(bytes.len(), |i| pos + i);
+            let raw = &text[pos..end];
+            let decoded = if raw.contains('&') {
+                pyro_dom::prescan::decode_webvtt_references(raw)
+            } else {
+                std::borrow::Cow::Borrowed(raw)
+            };
+            if let Some(is_past) = ts_state {
+                if !ts_span_open {
+                    out.push_str(if is_past {
+                        "<span data-vtt-past=\"1\">"
+                    } else {
+                        "<span data-vtt-future=\"1\">"
+                    });
+                    ts_span_open = true;
+                }
+            }
+            escape_html(&decoded, &mut out);
+            pos = end;
+            continue;
+        }
+        let end = text[pos + 1..].find('>').map_or(bytes.len(), |i| pos + 1 + i);
+        let tag = &text[pos + 1..end];
+        pos = (end + 1).min(bytes.len());
+
+        if let Some(close_name) = tag.strip_prefix('/') {
+            close_ts_span(&mut out, &mut ts_span_open);
+            if close_name == "ruby" && stack.last() == Some(&"rt") {
+                stack.pop();
+                out.push_str("</rt>");
+                if stack.last() == Some(&"ruby") {
+                    stack.pop();
+                    out.push_str("</ruby>");
+                }
+            } else if !close_name.is_empty() && stack.last() == Some(&close_name) {
+                let popped = stack.pop().unwrap();
+                out.push_str("</");
+                out.push_str(popped);
+                out.push('>');
+            }
+            continue;
+        }
+
+        // Timestamp tag: <MM:SS.mmm> or <HH:MM:SS.mmm>
+        if tag.as_bytes().first().is_some_and(u8::is_ascii_digit) {
+            if let Some(ts) = parse_cue_timestamp(tag) {
+                close_ts_span(&mut out, &mut ts_span_open);
+                ts_state = Some(ts <= current_time);
+            }
+            continue;
+        }
+
+        let split = tag.find(|c: char| matches!(c, '\t' | '\n' | '\x0C' | ' '));
+        let head = match split {
+            Some(i) => &tag[..i],
+            None => tag,
+        };
+        let mut parts = head.split('.');
+        let name = parts.next().unwrap_or("");
+        let canonical: &'static str = match name {
+            "c" => "c",
+            "i" => "i",
+            "b" => "b",
+            "u" => "u",
+            "ruby" => "ruby",
+            "rt" => "rt",
+            "v" => "v",
+            "lang" => "lang",
+            _ => continue,
+        };
+        if canonical == "rt" && stack.last() != Some(&"ruby") {
+            continue;
+        }
+        close_ts_span(&mut out, &mut ts_span_open);
+        out.push('<');
+        out.push_str(canonical);
+        let classes: Vec<&str> = parts.filter(|s| !s.is_empty()).collect();
+        if !classes.is_empty() {
+            out.push_str(" class=\"");
+            for (idx, cls) in classes.iter().enumerate() {
+                if idx > 0 {
+                    out.push(' ');
+                }
+                escape_html(cls, &mut out);
+            }
+            out.push('"');
+        }
+        if canonical == "v" || canonical == "lang" {
+            let raw_ann = split.map_or("", |i| &tag[i + 1..]);
+            let decoded = if raw_ann.contains('&') {
+                pyro_dom::prescan::decode_webvtt_references(raw_ann)
+            } else {
+                std::borrow::Cow::Borrowed(raw_ann)
+            };
+            let normalized: String = decoded.split_whitespace().collect::<Vec<_>>().join(" ");
+            let attr_name = if canonical == "v" { "voice" } else { "lang" };
+            out.push(' ');
+            out.push_str(attr_name);
+            out.push_str("=\"");
+            escape_html(&normalized, &mut out);
+            out.push('"');
+        }
+        if let Some(is_past) = ts_state {
+            out.push_str(if is_past {
+                " data-vtt-past=\"1\""
+            } else {
+                " data-vtt-future=\"1\""
+            });
+        }
+        out.push('>');
+        stack.push(canonical);
+    }
+
+    close_ts_span(&mut out, &mut ts_span_open);
+    while let Some(popped) = stack.pop() {
+        out.push_str("</");
+        out.push_str(popped);
+        out.push('>');
+    }
+    out
+}
+
+fn parse_cue_timestamp(tag: &str) -> Option<f64> {
+    let (time_part, ms_part) = tag.split_once('.')?;
+    if ms_part.len() != 3 || !ms_part.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    let ms: u64 = ms_part.parse().ok()?;
+    let parts: Vec<&str> = time_part.split(':').collect();
+    let (h, m, s) = match parts.as_slice() {
+        [m, s] if m.len() == 2 && s.len() == 2 => (0u64, m.parse::<u64>().ok()?, s.parse::<u64>().ok()?),
+        [h, m, s] if !h.is_empty() && m.len() == 2 && s.len() == 2 => {
+            (h.parse::<u64>().ok()?, m.parse::<u64>().ok()?, s.parse::<u64>().ok()?)
+        }
+        _ => return None,
+    };
+    if m >= 60 || s >= 60 {
+        return None;
+    }
+    Some((h * 3600 + m * 60 + s) as f64 + (ms as f64) / 1000.0)
+}
+
+fn escape_html(s: &str, out: &mut String) {
+    for ch in s.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            _ => out.push(ch),
+        }
+    }
+}
+
+/// Extracts `@font-face { ... }` rules from a stylesheet so fonts like Ahem work in the overlay.
+fn extract_font_faces(css: &str, out: &mut String) {
+    let clean = strip_css_comments(css);
+    let lower = clean.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("@font-face") {
+        let start = pos + rel;
+        let Some(brace_rel) = clean[start..].find('{') else { break };
+        let body_start = start + brace_rel + 1;
+        let Some(end) = find_matching_brace(&clean, body_start) else { break };
+        out.push_str(&clean[start..=end]);
+        out.push('\n');
+        pos = end + 1;
+    }
+}
+
+/// Rewrites `::cue` and `::cue(...)` rules from a CSS stylesheet into rules matching our overlay
+/// DOM, filtering declarations to WebVTT-allowed properties and blocking `@import` in embedded CSS.
+fn rewrite_cue_stylesheet(css: &str, embedded: bool, out: &mut String) {
+    let clean = strip_css_comments(css);
+    rewrite_block(&clean, embedded, out);
+}
+
+fn rewrite_block(css: &str, embedded: bool, out: &mut String) {
+    let bytes = css.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'@' {
+            // At-rule: handle @layer / @media / @supports by recursing; skip @import / @font-face / etc.
+            let start = i;
+            let mut in_str: Option<u8> = None;
+            while i < bytes.len() {
+                let b = bytes[i];
+                if let Some(q) = in_str {
+                    if b == b'\\' {
+                        i += 2;
+                        continue;
+                    }
+                    if b == q {
+                        in_str = None;
+                    }
+                } else if b == b'"' || b == b'\'' {
+                    in_str = Some(b);
+                } else if b == b';' || b == b'{' {
+                    break;
+                }
+                i += 1;
+            }
+            if i >= bytes.len() {
+                break;
+            }
+            let prelude = css[start..i].trim();
+            if bytes[i] == b';' {
+                // Statement at-rule (@import, @namespace, @layer a, b;): preserve @layer order
+                // declarations, block @import in embedded styles.
+                let lower = prelude.to_ascii_lowercase();
+                if lower.starts_with("@layer") {
+                    out.push_str(prelude);
+                    out.push_str(";\n");
+                }
+                i += 1;
+                continue;
+            }
+            // Block at-rule `{ ... }`.
+            let Some(end) = find_matching_brace(css, i + 1) else { break };
+            let inner = &css[i + 1..end];
+            let lower = prelude.to_ascii_lowercase();
+            if lower.starts_with("@layer") {
+                let mut sub = String::new();
+                rewrite_block(inner, embedded, &mut sub);
+                if !sub.is_empty() {
+                    if embedded {
+                        out.push_str(prelude);
+                        out.push_str(" {\n");
+                        out.push_str(&sub);
+                        out.push_str("}\n");
+                    } else {
+                        // Flatten author @layer blocks so embedded WebVTT STYLE !important rules
+                        // always take cascade precedence over author !important rules regardless
+                        // of layers (WebVTT § 7.2 / CSS Cascade 5).
+                        out.push_str(&sub);
+                    }
+                }
+            } else if lower.starts_with("@media") || lower.starts_with("@supports") || lower.starts_with("@container") {
+                let mut sub = String::new();
+                rewrite_block(inner, embedded, &mut sub);
+                if !sub.is_empty() {
+                    out.push_str(prelude);
+                    out.push_str(" {\n");
+                    out.push_str(&sub);
+                    out.push_str("}\n");
+                }
+            }
+            i = end + 1;
+            continue;
+        }
+
+        // Qualified style rule: `selector { declarations }`
+        let sel_start = i;
+        let mut in_str: Option<u8> = None;
+        let mut paren_depth = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if let Some(q) = in_str {
+                if b == b'\\' {
+                    i += 2;
+                    continue;
+                }
+                if b == q {
+                    in_str = None;
+                }
+            } else if b == b'"' || b == b'\'' {
+                in_str = Some(b);
+            } else if b == b'(' {
+                paren_depth += 1;
+            } else if b == b')' {
+                paren_depth = paren_depth.saturating_sub(1);
+            } else if b == b'{' && paren_depth == 0 {
+                break;
+            }
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let selector_list = css[sel_start..i].trim();
+        let Some(end) = find_matching_brace(css, i + 1) else { break };
+        let decls = &css[i + 1..end];
+        i = end + 1;
+
+        if !selector_list.to_ascii_lowercase().contains("::cue") {
+            continue;
+        }
+
+        let mut plain_cue_selectors = Vec::new();
+        let mut func_cue_selectors = Vec::new();
+        let mut rewritten_box_selectors = Vec::new();
+        for sel in split_top_level_commas(selector_list) {
+            if let Some((cue_sel, is_plain_cue)) = rewrite_cue_selector(sel.trim()) {
+                if is_plain_cue {
+                    plain_cue_selectors.push(cue_sel);
+                    rewritten_box_selectors.push(".vtt-cue-box".to_owned());
+                } else {
+                    func_cue_selectors.push(cue_sel);
+                }
+            }
+        }
+        if !plain_cue_selectors.is_empty() {
+            let (cue_decls, box_decls) = filter_vtt_declarations(decls, false);
+            if !rewritten_box_selectors.is_empty() && !box_decls.is_empty() {
+                out.push_str(&rewritten_box_selectors.join(", "));
+                out.push_str(" { ");
+                out.push_str(&box_decls);
+                out.push_str(" }\n");
+            }
+            if !cue_decls.is_empty() {
+                out.push_str(&plain_cue_selectors.join(", "));
+                out.push_str(" { ");
+                out.push_str(&cue_decls);
+                out.push_str(" }\n");
+            }
+        }
+        if !func_cue_selectors.is_empty() {
+            let (cue_decls, box_decls) = filter_vtt_declarations(decls, true);
+            if !box_decls.is_empty() {
+                out.push_str(".vtt-cue-box { ");
+                out.push_str(&box_decls);
+                out.push_str(" }\n");
+            }
+            if !cue_decls.is_empty() {
+                out.push_str(&func_cue_selectors.join(", "));
+                out.push_str(" { ");
+                out.push_str(&cue_decls);
+                out.push_str(" }\n");
+            }
+        }
+    }
+}
+
+/// Rewrites a single selector containing `::cue` or `::cue(...)` into a selector matching our
+/// overlay DOM. Returns `(rewritten_selector, is_plain_cue)`.
+fn rewrite_cue_selector(sel: &str) -> Option<(String, bool)> {
+    let lower = sel.to_ascii_lowercase();
+    let idx = lower.find("::cue")?;
+    // Ensure it's not `:::cue`.
+    if idx > 0 && sel.as_bytes()[idx - 1] == b':' {
+        return None;
+    }
+    // Check prefix before `::cue`: allow empty, `*`, `video`, or compound selectors targeting video.
+    let prefix = sel[..idx].trim();
+    if !prefix.is_empty() && prefix != "*" {
+        let last_part = prefix.split_whitespace().last().unwrap_or("");
+        let lower_last = last_part.to_ascii_lowercase();
+        if !lower_last.starts_with("video")
+            && !lower_last.starts_with('#')
+            && !lower_last.starts_with('.')
+            && !lower_last.starts_with('[')
+            && !lower_last.starts_with(':')
+        {
+            return None;
+        }
+    }
+    let after = &sel[idx + 5..];
+    if after.is_empty() {
+        return Some((".vtt-cue".to_owned(), true));
+    }
+    if let Some(rest) = after.strip_prefix('(') {
+        let rest = rest.strip_suffix(')')?;
+        let inner = rest.trim();
+        if inner.is_empty() {
+            return None;
+        }
+        let rewritten = rewrite_cue_function_arg(inner)?;
+        return Some((rewritten, false));
+    }
+    None
+}
+
+/// Rewrites the selector inside `::cue(<arg>)`.
+fn rewrite_cue_function_arg(arg: &str) -> Option<String> {
+    if arg == "*" {
+        return Some(".vtt-cue, .vtt-cue *".to_owned());
+    }
+    // Handle namespace prefixes: `*|b` or `|b` match; `foo|b` (non-empty prefix) does not match.
+    let mut s = arg.to_owned();
+    if let Some(pipe_idx) = s.find('|') {
+        let ns = &s[..pipe_idx];
+        // Check if `|` is part of `|=` attribute selector rather than namespace.
+        let is_attr_op = s.as_bytes().get(pipe_idx + 1) == Some(&b'=');
+        if !is_attr_op {
+            if ns.is_empty() || ns == "*" {
+                s = s[pipe_idx + 1..].to_owned();
+            } else {
+                // Non-empty namespace prefix never matches null-namespace WebVTT objects.
+                return None;
+            }
+        }
+    }
+    // Rewrite `:past`, `:future`, and `:root`.
+    s = s.replace(":past", "[data-vtt-past]");
+    s = s.replace(":future", "[data-vtt-future]");
+    s = s.replace(":root", "[data-vtt-root]");
+    Some(format!(".vtt-cue {s}"))
+}
+
+/// Filters CSS declarations to ONLY the properties allowed on WebVTT cues (WebVTT § 7.2.1).
+/// Returns `(cue_decls, box_decls)` where `box_decls` holds inherited layout properties (`font*`,
+/// `line-height`, `white-space`) that also apply to `.vtt-cue-box`.
+fn filter_vtt_declarations(decls: &str, is_cue_function: bool) -> (String, String) {
+    let mut cue_out = String::new();
+    let mut box_out = String::new();
+    for part in split_top_level_semicolons(decls) {
+        let part = part.trim();
+        let Some((name, value)) = part.split_once(':') else { continue };
+        let prop = name.trim().to_ascii_lowercase();
+        let val = value.trim();
+        if val.is_empty() {
+            continue;
+        }
+        let allowed = matches!(
+            prop.as_str(),
+            "color"
+                | "visibility"
+                | "text-decoration"
+                | "text-decoration-line"
+                | "text-decoration-color"
+                | "text-decoration-style"
+                | "text-decoration-thickness"
+                | "text-shadow"
+                | "background"
+                | "background-color"
+                | "background-image"
+                | "background-repeat"
+                | "background-position"
+                | "background-size"
+                | "background-clip"
+                | "background-origin"
+                | "background-attachment"
+                | "outline"
+                | "outline-width"
+                | "outline-style"
+                | "outline-color"
+                | "outline-offset"
+                | "font"
+                | "font-family"
+                | "font-size"
+                | "font-style"
+                | "font-weight"
+                | "font-variant"
+                | "font-stretch"
+                | "line-height"
+                | "white-space"
+                | "text-combine-upright"
+                | "ruby-position"
+                | "ruby-overhang"
+                | "ruby-align"
+                | "transition"
+                | "transition-property"
+                | "transition-duration"
+                | "transition-timing-function"
+                | "transition-delay"
+        ) || (!is_cue_function && prop == "opacity");
+        if !allowed {
+            continue;
+        }
+        cue_out.push_str(&prop);
+        cue_out.push(':');
+        cue_out.push_str(val);
+        cue_out.push(';');
+
+        if !is_cue_function
+            && matches!(
+                prop.as_str(),
+                "font"
+                    | "font-family"
+                    | "font-size"
+                    | "font-style"
+                    | "font-weight"
+                    | "font-variant"
+                    | "font-stretch"
+                    | "line-height"
+                    | "white-space"
+            )
+        {
+            box_out.push_str(&prop);
+            box_out.push(':');
+            box_out.push_str(val);
+            box_out.push(';');
+        }
+        if prop == "white-space" {
+            let ws_val = val.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
+            if matches!(ws_val.as_str(), "pre" | "nowrap") {
+                box_out.push_str("overflow:hidden;");
+            }
+        }
+    }
+    (cue_out, box_out)
+}
+
+fn strip_css_comments(css: &str) -> String {
+    let mut out = String::with_capacity(css.len());
+    let bytes = css.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if i + 1 < bytes.len() && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+        } else {
+            let ch = css[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn find_matching_brace(s: &str, start_after_open: usize) -> Option<usize> {
+    let bytes = s.as_bytes();
+    let mut depth = 1usize;
+    let mut i = start_after_open;
+    let mut in_str: Option<u8> = None;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_str = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            in_str = Some(b);
+        } else if b == b'{' {
+            depth += 1;
+        } else if b == b'}' {
+            depth -= 1;
+            if depth == 0 {
+                return Some(i);
+            }
+        }
+        i += 1;
+    }
+    None
+}
+
+fn split_top_level_commas(s: &str) -> Vec<&str> {
+    split_top_level(s, b',')
+}
+
+fn split_top_level_semicolons(s: &str) -> Vec<&str> {
+    split_top_level(s, b';')
+}
+
+fn split_top_level(s: &str, sep: u8) -> Vec<&str> {
+    let mut out = Vec::new();
+    let bytes = s.as_bytes();
+    let mut start = 0usize;
+    let mut depth = 0usize;
+    let mut in_str: Option<u8> = None;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if let Some(q) = in_str {
+            if b == b'\\' {
+                i += 2;
+                continue;
+            }
+            if b == q {
+                in_str = None;
+            }
+        } else if b == b'"' || b == b'\'' {
+            in_str = Some(b);
+        } else if b == b'(' || b == b'[' {
+            depth += 1;
+        } else if b == b')' || b == b']' {
+            depth = depth.saturating_sub(1);
+        } else if b == sep && depth == 0 {
+            out.push(&s[start..i]);
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start <= s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}

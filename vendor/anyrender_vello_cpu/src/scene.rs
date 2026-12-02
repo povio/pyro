@@ -825,15 +825,15 @@ impl VelloCpuScenePainter {
                 continue;
             }
             if self.backdrop_filters
-                && let Some((kind, layer, filter)) = crate::backdrop::marker(commands, i)
+                && let Some((kind, layer, filter, end)) = crate::backdrop::marker(commands, i)
             {
                 match kind {
                     crate::backdrop::Marker::Capture => {
-                        self.capture_backdrop(commands, i, &open, transform, layer, filter)
+                        self.capture_backdrop(commands, i, end, &open, transform, layer, filter)
                     }
                     crate::backdrop::Marker::Draw => self.draw_backdrop(layer, transform, false),
                 }
-                i += 2;
+                i = end + 1;
                 continue;
             }
             // pyro: a clip path hint (an empty layer of `CLIP_PATH_HINT_ALPHA`): the clip layer
@@ -989,7 +989,7 @@ impl VelloCpuScenePainter {
             // first, outside the group, and the group's draw is skipped.
             if self.backdrop_filters
                 && self.replaces_backdrop(commands, i)
-                && let Some((_, marker, _)) = crate::backdrop::marker(commands, i + 1)
+                && let Some((_, marker, _, end)) = crate::backdrop::marker(commands, i + 1)
             {
                 self.draw_backdrop(marker, transform, true);
                 open.push((i, true));
@@ -999,7 +999,7 @@ impl VelloCpuScenePainter {
                     RenderCommand::PushClipLayer(_) => self.clip_paths.push(Pushed::Nothing),
                     command => self.replay_command(command, transform, None),
                 }
-                i += 3;
+                i = end + 1;
                 continue;
             }
             // Box shadows under the opaque fill after them: shaded only where it leaves them
@@ -1554,7 +1554,7 @@ fn blends_inside(commands: &[RenderCommand], push: usize) -> bool {
 }
 
 /// The index of the `PopLayer` that closes the layer pushed at `push` (the end when none does).
-fn matching_pop(commands: &[RenderCommand], push: usize) -> usize {
+pub(crate) fn matching_pop(commands: &[RenderCommand], push: usize) -> usize {
     let mut depth = 0usize;
     for (i, command) in commands.iter().enumerate().skip(push) {
         match command {

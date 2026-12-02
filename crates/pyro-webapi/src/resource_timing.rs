@@ -46,6 +46,7 @@ pub enum Initiator {
     Link,
     Css,
     Img,
+    Imageset,
     Iframe,
     Frame,
     Input,
@@ -55,6 +56,9 @@ pub enum Initiator {
     Video,
     Audio,
     Track,
+    Ping,
+    Body,
+    EarlyHints,
     Other,
 }
 
@@ -67,7 +71,7 @@ impl Initiator {
             Initiator::Script => "script",
             Initiator::Link => "link",
             Initiator::Css => "css",
-            Initiator::Img => "img",
+            Initiator::Img | Initiator::Imageset => "img",
             Initiator::Iframe => "iframe",
             Initiator::Frame => "frame",
             Initiator::Input => "input",
@@ -77,6 +81,9 @@ impl Initiator {
             Initiator::Video => "video",
             Initiator::Audio => "audio",
             Initiator::Track => "track",
+            Initiator::Ping => "ping",
+            Initiator::Body => "body",
+            Initiator::EarlyHints => "early-hints",
             Initiator::Other => "other",
         }
     }
@@ -90,7 +97,16 @@ pub fn element_initiator(dom: &pyro_dom::Dom, node: pyro_dom::NodeId, fallback: 
     let Ok(el) = dom.element(node) else { return fallback };
     let svg = &*el.name.ns == "http://www.w3.org/2000/svg";
     match (&*el.name.local, svg) {
-        ("img", false) => Initiator::Img,
+        ("img", false) => {
+            let has_srcset = dom.get_attribute(node, "srcset").ok().flatten().is_some();
+            let in_picture = dom
+                .parent_element(node)
+                .ok()
+                .flatten()
+                .and_then(|p| dom.element(p).ok())
+                .is_some_and(|p| p.is_html() && &*p.name.local == "picture");
+            if has_srcset || in_picture { Initiator::Imageset } else { Initiator::Img }
+        }
         ("input", false) => Initiator::Input,
         ("image", true) => Initiator::Image,
         ("video", false) => Initiator::Video,
@@ -138,6 +154,8 @@ pub struct ReportedResponse {
     /// navigation's destination, HTML "create the navigation timing entry"): Navigation Timing then
     /// exposes the redirect fields it hides otherwise.
     pub redirects_exposed: bool,
+    /// Whether the final URL after redirects uses HTTPS (`None` when unknown, e.g. unit tests).
+    pub final_is_https: Option<bool>,
 }
 
 /// Resource Timing's `contentEncoding` of a response's `Content-Encoding` header lines: the
@@ -200,6 +218,7 @@ impl ReportedResponse {
                 ""
             },
             redirects_exposed: false,
+            final_is_https: Some(head.url.scheme() == "https"),
         }
     }
 }
@@ -226,6 +245,8 @@ pub struct ResourceEntry {
     pub connect_end: f64,
     pub secure_connection_start: f64,
     pub request_start: f64,
+    pub first_interim_response_start: f64,
+    pub final_response_headers_start: f64,
     pub response_start: f64,
     pub response_end: f64,
     pub transfer_size: u64,
@@ -292,7 +313,7 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     // A service worker's fetch handling: `workerStart` lies between `startTime` and `fetchStart`
     // (and `redirectStart`), and is exposed whatever the Timing-Allow-Origin check says.
     if let Some(worker) = t.worker_start {
-        e.worker_start = ms(worker).max(start);
+        e.worker_start = ms(worker).max(start).max(0.1);
         e.fetch_start = e.worker_start;
     }
     if t.redirect_count > 0 {
@@ -308,7 +329,7 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
         e.fetch_start = after(e.fetch_start.max(e.critical_ch_restart + 0.1), t.fetch_start);
     }
     e.response_status = if r.opaque { 0 } else { r.status };
-    e.content_type = r.mime.clone();
+    e.content_type = if r.opaque { String::new() } else { r.mime.clone() };
     e.content_encoding = r.content_encoding;
     if t.timing_allow_failed {
         // Opaque timing (Resource Timing "mark resource timing" / Fetch "create an opaque timing info"): the page
@@ -340,14 +361,24 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
             e.domain_lookup_end = fetch_start;
             e.connect_start = fetch_start;
             e.connect_end = fetch_start;
-            if report.url.starts_with("https:") {
+            if r.final_is_https.unwrap_or_else(|| report.url.starts_with("https:")) {
                 e.secure_connection_start = fetch_start;
             }
         }
     }
     e.request_start = after(e.connect_end, t.request_start);
-    e.response_start = after(e.request_start, t.response_start);
-    e.response_end = e.response_end.max(e.response_start);
+    let final_start = after(e.request_start, t.response_start);
+    if let Some(interim) = t.first_interim_response_start {
+        let interim_ms = after(e.request_start, Some(interim));
+        e.first_interim_response_start = interim_ms;
+        e.final_response_headers_start = final_start.max(interim_ms);
+        e.response_start = interim_ms;
+    } else {
+        e.first_interim_response_start = 0.0;
+        e.final_response_headers_start = final_start;
+        e.response_start = final_start;
+    }
+    e.response_end = e.response_end.max(e.final_response_headers_start);
     // A stored response (a hit, or a 304's) reports the size it had when it came over the network;
     // `transferSize` counts only what this fetch moved (nothing for a hit, headers for a 304).
     e.encoded_body_size = t.stored_encoded_len.unwrap_or(r.encoded);
@@ -647,6 +678,24 @@ fn timed_sink_with(
     Box::new(move |event| {
         match &event {
             ResponseEvent::Response(head) => {
+                // Resource Timing: iframes that trigger a download (Content-Disposition: attachment
+                // or unhandled application/octet-stream) must not report an entry
+                // (WPT resource-timing/iframe-with-download.html).
+                if matches!(initiator, Initiator::Iframe | Initiator::Frame) {
+                    let is_attachment = head
+                        .headers
+                        .get(pyro_net::http::header::CONTENT_DISPOSITION)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.trim_start().to_ascii_lowercase().starts_with("attachment"));
+                    let is_octet = head
+                        .headers
+                        .get(pyro_net::http::header::CONTENT_TYPE)
+                        .and_then(|v| v.to_str().ok())
+                        .is_some_and(|v| v.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("application/octet-stream"));
+                    if is_attachment || is_octet {
+                        report = None;
+                    }
+                }
                 if let Some(report) = report.as_mut() {
                     let mut response = ReportedResponse::of(head);
                     if navigation_origin.as_ref().is_some_and(|origin| {
@@ -684,7 +733,7 @@ fn timed_sink_with(
                     }
                 }
             }
-            ResponseEvent::Redirect { .. } | ResponseEvent::Data(_) => {}
+            ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } | ResponseEvent::Data(_) => {}
         }
         sink(event)
     })

@@ -114,6 +114,10 @@ pub(crate) enum QueryKind {
     /// The registration's `NavigationPreloadManager`: `enable`, `disable`, `setHeaderValue` (with
     /// `value`) or `getState`.
     Preload { op: String, value: String },
+    /// Persistent notifications on this registration (`showNotification`, `getNotifications`, `close`).
+    ShowNotification { title: String, tag: String, options_json: String },
+    GetNotifications { tag: String },
+    CloseNotification(u64),
 }
 
 /// What a worker's thread tells the browser thread.
@@ -221,6 +225,24 @@ impl Registry {
     }
 
     /// "Match service worker registration": the longest scope that prefixes `url`.
+    /// Estimated storage usage in bytes for active/installing/waiting service worker registrations
+    /// matching `(origin, partition)` (`navigator.storage.estimate().usageDetails.serviceWorkerRegistrations`).
+    pub(crate) fn storage_usage(&self, origin: &str, partition: Option<&str>) -> u64 {
+        self.registrations
+            .borrow()
+            .iter()
+            .filter(|r| !r.uninstalling.get() && r.origin == origin && r.partition.as_deref() == partition)
+            .map(|r| {
+                let script_bytes: usize = [r.active.borrow().clone(), r.waiting.borrow().clone(), r.installing.borrow().clone()]
+                    .into_iter()
+                    .flatten()
+                    .map(|v| v.script.len())
+                    .sum();
+                1024 + script_bytes as u64
+            })
+            .sum()
+    }
+
     fn matching(&self, url: &str, partition: Option<&str>, site: SiteContext) -> Option<Rc<Registration>> {
         let url = url.split('#').next().unwrap_or(url);
         self.registrations
@@ -472,7 +494,7 @@ pub(crate) struct Registration {
     partition: Option<String>,
     site: SiteContext,
     cookies: Arc<crate::cookie_store::subscriptions::Subscriptions>,
-    update_via_cache: String,
+    update_via_cache: RefCell<String>,
     module: Cell<bool>,
     installing: RefCell<Option<Rc<Version>>>,
     waiting: RefCell<Option<Rc<Version>>>,
@@ -484,7 +506,7 @@ pub(crate) struct Registration {
     /// An update (script fetch, evaluation, install) is under way.
     updating: Cell<bool>,
     /// Register jobs waiting for it, oldest first.
-    jobs: RefCell<VecDeque<(Weak<PageDom>, pyro_net::Url, Settle)>>,
+    jobs: RefCell<VecDeque<(Weak<PageDom>, pyro_net::Url, bool, String, Settle)>>,
     /// The version whose script runs for the first time (before `installing`).
     evaluating: RefCell<Option<Rc<Version>>>,
     /// Navigation preload (`NavigationPreloadManager`): whether a navigation the active worker
@@ -497,6 +519,16 @@ pub(crate) struct Registration {
     /// `update()` from `activate` would otherwise install a new version as fast as the network
     /// answers (Chrome limits it too: 4 fetches in 4 s where this made 398).
     last_worker_update: Cell<Option<std::time::Instant>>,
+    /// Persistent notifications shown on this registration (`showNotification` / `getNotifications`),
+    /// shared across all windows/iframes of the registration and preserved across reloads.
+    notifications: RefCell<Vec<StoredNotification>>,
+}
+
+struct StoredNotification {
+    id: u64,
+    title: String,
+    tag: String,
+    options_json: String,
 }
 
 /// The least time between two update jobs the workers of one registration start.
@@ -505,6 +537,7 @@ const WORKER_UPDATE_COOLDOWN: std::time::Duration = std::time::Duration::from_se
 pub(crate) struct Version {
     id: u64,
     script_url: String,
+    module: bool,
     script: Bytes,
     state: Cell<State>,
     registration: Weak<Registration>,
@@ -626,7 +659,7 @@ impl Registration {
             self.id,
             self.seq.get(),
             quote(&self.scope),
-            quote(&self.update_via_cache),
+            quote(&self.update_via_cache.borrow()),
             slot(&self.installing),
             slot(&self.waiting),
             slot(&self.active),
@@ -905,7 +938,14 @@ pub(crate) fn route(page: &PageDom, net: &NetClient, id: RequestId, request: Req
     let link = page.context_services().service_workers.remote.borrow().clone();
     if let Some(link) = link {
         let version = link.version.load(Ordering::Acquire);
-        if version != 0 && !request.skip_interception && matches!(request.url.scheme(), "http" | "https") && !is_embedded_content(&request) {
+        let same_origin_blocked = request.mode == RequestMode::SameOrigin
+            && request.origin.as_deref() != Some(request.url.origin().ascii_serialization().as_str());
+        if version != 0
+            && !same_origin_blocked
+            && !request.skip_interception
+            && matches!(request.url.scheme(), "http" | "https")
+            && !is_embedded_content(&request)
+        {
             let (client_id, net) = (link.client_id.clone(), net.clone());
             (link.poster)(Box::new(move || remote_route(version, client_id, net, id, request, sink)));
             return;
@@ -1104,6 +1144,8 @@ pub fn subresource_route(document: &PageDom, request: &Request) -> Option<LoadRo
         || is_embedded_content(request)
         || document.bypass_service_worker()
         || !matches!(request.url.scheme(), "http" | "https")
+        || (request.mode == RequestMode::SameOrigin
+            && request.origin.as_deref() != Some(request.url.origin().ascii_serialization().as_str()))
     {
         return None;
     }
@@ -1355,6 +1397,40 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
             Ok(String::new())
         }
         QueryKind::Preload { op, value } => preload_op(&registration, &op, &value),
+        QueryKind::ShowNotification { title, tag, options_json } => {
+            if registration.site == SiteContext::CrossSite {
+                return Err(("TypeError".into(), "No notification permission has been granted for this origin.".into()));
+            }
+            let granted = registration
+                .context
+                .upgrade()
+                .is_some_and(|ctx| ctx.state(Some(&registration.origin), "notifications") == crate::navigator_extras::PermissionSetting::Granted);
+            if !granted {
+                return Err(("TypeError".into(), "No notification permission has been granted for this origin.".into()));
+            }
+            let nid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+            let mut list = registration.notifications.borrow_mut();
+            if !tag.is_empty() {
+                list.retain(|n| n.tag != tag);
+            }
+            list.push(StoredNotification { id: nid, title, tag, options_json });
+            Ok(String::new())
+        }
+        QueryKind::GetNotifications { tag } => {
+            let mut out = Vec::new();
+            for n in registration.notifications.borrow().iter() {
+                if !tag.is_empty() && n.tag != tag {
+                    continue;
+                }
+                let opts = serde_json::from_str::<serde_json::Value>(&n.options_json).unwrap_or_else(|_| serde_json::json!({}));
+                out.push(serde_json::json!({ "id": n.id, "title": n.title, "options": opts }));
+            }
+            Ok(serde_json::Value::Array(out).to_string())
+        }
+        QueryKind::CloseNotification(nid) => {
+            registration.notifications.borrow_mut().retain(|n| n.id != nid);
+            Ok(String::new())
+        }
     }
 }
 
@@ -1454,16 +1530,17 @@ fn lifecycle_done(version: &Rc<Version>, kind: Lifecycle, ok: bool) {
             }
             registration.installing.take();
             if !ok {
-                version.redundant();
                 registration.notify();
+                version.redundant();
                 end_update(&registration);
                 return;
             }
-            if let Some(old) = registration.waiting.replace(Some(version.clone())) {
-                old.redundant();
-            }
+            let old = registration.waiting.replace(Some(version.clone()));
             version.set_state(State::Installed);
             registration.notify();
+            if let Some(old) = old {
+                old.redundant();
+            }
             try_activate(&registration);
             end_update(&registration);
         }
@@ -1525,12 +1602,19 @@ fn try_activate(registration: &Rc<Registration>) {
 fn end_update(registration: &Rc<Registration>) {
     registration.updating.set(false);
     loop {
-        let Some((page, url, settle)) = registration.jobs.borrow_mut().pop_front() else { break };
+        let Some((page, url, module, update_via_cache, settle)) = registration.jobs.borrow_mut().pop_front() else { break };
         let Some(page) = page.upgrade().filter(|p| !p.is_disposed()) else { continue };
-        if registration.newest().is_some_and(|v| v.script_url == url.as_str()) {
+        let same = registration.newest().is_some_and(|v| v.script_url == url.as_str() && v.module == module)
+            && *registration.update_via_cache.borrow() == update_via_cache;
+        if same {
             settle.registration(registration);
             continue;
         }
+        if *registration.update_via_cache.borrow() != update_via_cache {
+            *registration.update_via_cache.borrow_mut() = update_via_cache;
+            registration.bump();
+        }
+        registration.module.set(module);
         update(&page, registration, url, settle);
         if registration.updating.get() {
             return;
@@ -1775,8 +1859,8 @@ fn register(
         .find(|r| r.scope == scope && r.shares_storage(&client) && !r.uninstalling.get()).cloned();
     let registration = match existing {
         Some(registration) => {
-            let same = registration.newest().is_some_and(|v| v.script_url == script_url.as_str())
-                && registration.update_via_cache == update_via_cache;
+            let same = registration.newest().is_some_and(|v| v.script_url == script_url.as_str() && v.module == module)
+                && *registration.update_via_cache.borrow() == update_via_cache;
             if registration.updating.get() {
                 // Jobs on one registration run one after another.
                 if registration.jobs.borrow().len() >= MAX_QUEUED_JOBS {
@@ -1785,12 +1869,16 @@ fn register(
                         format!("{prefix}: Too many pending registrations."),
                     ));
                 }
-                registration.jobs.borrow_mut().push_back((Rc::downgrade(page), script_url, settle));
+                registration.jobs.borrow_mut().push_back((Rc::downgrade(page), script_url, module, update_via_cache, settle));
                 return Ok(());
             }
             if same {
                 settle.registration(&registration);
                 return Ok(());
+            }
+            if *registration.update_via_cache.borrow() != update_via_cache {
+                *registration.update_via_cache.borrow_mut() = update_via_cache;
+                registration.bump();
             }
             registration
         }
@@ -1807,7 +1895,7 @@ fn register(
                 cookies: crate::cookie_store::subscriptions::Subscriptions::new(
                     scope_url.clone(), client.partition.clone(), client.site, page.net.borrow().as_ref().map(|net| net.cookies()),
                 ),
-                update_via_cache,
+                update_via_cache: RefCell::new(update_via_cache),
                 module: Cell::new(module),
                 installing: RefCell::new(None),
                 waiting: RefCell::new(None),
@@ -1821,6 +1909,7 @@ fn register(
                 preload_enabled: Cell::new(false),
                 preload_header: RefCell::new("true".to_owned()),
                 last_worker_update: Cell::new(None),
+                notifications: RefCell::new(Vec::new()),
             });
             registry.registrations.borrow_mut().push(registration.clone());
             registration
@@ -1848,7 +1937,11 @@ fn update(page: &Rc<PageDom>, registration: &Rc<Registration>, script_url: pyro_
     registration.updating.set(true);
     let mut request = Request::get(script_url.clone(), Destination::ServiceWorker);
     request.mode = RequestMode::SameOrigin;
-    request.credentials = pyro_net::Credentials::SameOrigin;
+    request.credentials = if registration.module.get() {
+        pyro_net::Credentials::Omit
+    } else {
+        pyro_net::Credentials::SameOrigin
+    };
     request.origin = Some(registration.origin.clone());
     request.referrer = page.document_url_parsed();
     request.referrer_policy = page.referrer_policy();
@@ -1859,7 +1952,7 @@ fn update(page: &Rc<PageDom>, registration: &Rc<Registration>, script_url: pyro_
     // A redirect would take the body from a URL the max scope was not computed for.
     request.redirect = pyro_net::RedirectMode::Error;
     request.cache =
-        if registration.update_via_cache == "all" { pyro_net::CacheMode::Default } else { pyro_net::CacheMode::NoCache };
+        if *registration.update_via_cache.borrow() == "all" { pyro_net::CacheMode::Default } else { pyro_net::CacheMode::NoCache };
     request.headers.insert("service-worker", pyro_net::http::HeaderValue::from_static("script"));
     page.apply_request_defaults(&mut request);
     // The script is fetched by the browser, not a document: no UA client hints go with it (an empty
@@ -1905,7 +1998,7 @@ fn update(page: &Rc<PageDom>, registration: &Rc<Registration>, script_url: pyro_
                     return;
                 }
                 match event {
-                    ResponseEvent::Redirect { .. } => {
+                    ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => {
                         state.done = true;
                         Err("redirected".to_owned())
                     }
@@ -2014,7 +2107,7 @@ fn fetched_script(
         // Fetch with the redirect mode "error": no service worker script comes from a redirect.
         Err(error) if error == "redirected" => {
             return fail(reply_error(
-                "SecurityError",
+                "TypeError",
                 &format!("{prefix}: The script resource is behind a redirect, which is disallowed."),
             ))
         }
@@ -2067,7 +2160,10 @@ fn fetched_script(
         ));
     }
     if let Some(newest) = registration.newest() {
-        if newest.script_url == script_url.as_str() && newest.script == body {
+        if newest.script_url == script_url.as_str()
+            && newest.module == registration.module.get()
+            && newest.script == body
+        {
             settle.registration(registration);
             end_update(registration);
             return;
@@ -2091,7 +2187,10 @@ fn fetched_script(
     // ... and so is its CSP list (CSP3 §4.2.2): `eval`, `importScripts`, `fetch` and WebAssembly in the
     // worker follow it, and a service worker inherits nothing from the page that registered it.
     let csp = crate::csp::response_policies(&head.headers);
-    start_version(page, registration, script_url, body, allowlist, embedder, csp, settle);
+    let referrer_policy = pyro_net::ReferrerPolicy::from_header(
+        head.headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
+    );
+    start_version(page, registration, script_url, body, allowlist, embedder, csp, referrer_policy, settle);
 }
 
 fn start_version(
@@ -2102,6 +2201,7 @@ fn start_version(
     allowlist: Option<Arc<pyro_net::connection_allowlist::ConnectionPolicy>>,
     embedder: (pyro_net::EmbedderPolicy, pyro_net::EmbedderReporting),
     csp: (String, String),
+    referrer_policy: Option<pyro_net::ReferrerPolicy>,
     settle: Settle,
 ) {
     if VERSIONS.with(|v| v.borrow().len()) >= MAX_VERSIONS {
@@ -2121,9 +2221,10 @@ fn start_version(
         cookies: registration.cookies.clone(),
         scope: registration.scope.clone(),
         script_url: script_url.to_string(),
-        update_via_cache: registration.update_via_cache.clone(),
+        update_via_cache: registration.update_via_cache.borrow().clone(),
         csp_enforce: csp.0,
         csp_report_only: csp.1,
+        referrer_policy,
         registration_state: registration.json(false),
     };
     let start = WorkerStart::for_service(
@@ -2152,6 +2253,7 @@ fn start_version(
     let version = Rc::new(Version {
         id,
         script_url: script_url.to_string(),
+        module: registration.module.get(),
         script,
         state: Cell::new(State::Parsed),
         registration: Rc::downgrade(registration),
@@ -2279,6 +2381,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
     })?;
     native.set_atom("cookieManager", f.value())?;
     native.set_atom("registrationCookies", crate::streams::shared_slot(s, page, "ServiceWorkerRegistration.cookies")?)?;
+    native.set_atom("containers", crate::streams::shared_slot(s, page, "ServiceWorkerContainer.methods")?)?;
     let f = s.function("register", |s, _, a| {
         let page = crate::target::page_of(s)?;
         let id = a.get(0).to_number()? as u64;
@@ -2291,7 +2394,20 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
                 "Failed to register a ServiceWorker: Module service workers are not supported.",
             ));
         }
-        register(s, &page, id, &script, scope, module, a.get(4).to_string()?)?;
+        let update_via_cache = a.get(4).to_string()?;
+        if page.is_prerendering() {
+            let page_cb = page.clone();
+            let realm = s.realm().downgrade();
+            let _ = page.when_activated(Box::new(move || {
+                if let Some(realm) = realm.upgrade() {
+                    if let Ok(s) = realm.scope() {
+                        let _ = register(&s, &page_cb, id, &script, scope, module, update_via_cache);
+                    }
+                }
+            }));
+            return Ok(s.undefined());
+        }
+        register(s, &page, id, &script, scope, module, update_via_cache)?;
         Ok(s.undefined())
     })?;
     native.set_atom("register", f.value())?;
@@ -2361,9 +2477,20 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         let page = crate::target::page_of(s)?;
         not_fully_active(&page, "unregister a ServiceWorkerRegistration")?;
         let id = a.get(0).to_number()? as u64;
-        let registration = same_origin_registration(&page, a.get(1).to_number()? as u64);
+        let reg_id = a.get(1).to_number()? as u64;
+        let settle = Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) };
+        if page.is_prerendering() {
+            let page_cb = page.clone();
+            let _ = page.when_activated(Box::new(move || {
+                let registration = same_origin_registration(&page_cb, reg_id);
+                let done = registration.is_some_and(|r| unregister(&r));
+                settle.done(Ok(format!("{{\"value\":{done}}}")));
+            }));
+            return Ok(s.undefined());
+        }
+        let registration = same_origin_registration(&page, reg_id);
         let done = registration.is_some_and(|r| unregister(&r));
-        Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) }.done(Ok(format!("{{\"value\":{done}}}")));
+        settle.done(Ok(format!("{{\"value\":{done}}}")));
         Ok(s.undefined())
     })?;
     native.set_atom("unregister", f.value())?;
@@ -2372,10 +2499,33 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         not_fully_active(&page, "update a ServiceWorkerRegistration")?;
         let id = a.get(0).to_number()? as u64;
         let settle = Settle { page: Rc::downgrade(&page), id, realm: Some(s.realm().downgrade()) };
-        let registration = same_origin_registration(&page, a.get(1).to_number()? as u64);
+        let reg_id = a.get(1).to_number()? as u64;
+        if page.is_prerendering() {
+            let page_cb = page.clone();
+            let _ = page.when_activated(Box::new(move || {
+                let registration = same_origin_registration(&page_cb, reg_id);
+                let Some(registration) = registration.filter(|r| !r.uninstalling.get()) else {
+                    settle.done(reply_error(
+                        "InvalidStateError",
+                        "Failed to update a ServiceWorker: The registration is not active.",
+                    ));
+                    return;
+                };
+                match registration.newest() {
+                    Some(newest) if !registration.updating.get() => {
+                        if let Ok(url) = pyro_net::Url::parse(&newest.script_url) {
+                            update(&page_cb, &registration, url, settle);
+                        }
+                    }
+                    _ => settle.registration(&registration),
+                }
+            }));
+            return Ok(s.undefined());
+        }
+        let registration = same_origin_registration(&page, reg_id);
         let Some(registration) = registration.filter(|r| !r.uninstalling.get()) else {
             settle.done(reply_error(
-                "InvalidStateError",
+                "TypeError",
                 "Failed to update a ServiceWorker: The registration is not active.",
             ));
             return Ok(s.undefined());
@@ -2412,12 +2562,12 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
     // posts nothing.
     let f = s.function("detached", |s, _, _| {
         let page = crate::target::page_of(s)?;
-        Ok(s.boolean(page.is_detached() || page.is_disposed()))
+        Ok(s.boolean(!page.is_fully_active()))
     })?;
     native.set_atom("detached", f.value())?;
     let f = s.function("postMessage", |s, _, a| {
         let page = crate::target::page_of(s)?;
-        if page.is_detached() || page.is_disposed() {
+        if !page.is_fully_active() {
             return Err(JsError::dom(
                 "InvalidStateError",
                 "Failed to execute 'postMessage' on 'ServiceWorker': Cannot post a message from a detached context.",
@@ -2444,6 +2594,15 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         }
         version.queued.fetch_add(size, Ordering::AcqRel);
         let (source, origin_key, counter) = (client_json(&client), page.origin_key(), version.queued.clone());
+        if page.is_prerendering() {
+            let _ = page.when_activated(Box::new(move || {
+                version.run(move |s, _page| {
+                    counter.fetch_sub(size, Ordering::AcqRel);
+                    crate::service_worker_scope::message(s, &message, Some(&source), &origin_key);
+                });
+            }));
+            return Ok(s.undefined());
+        }
         version.run(move |s, _page| {
             counter.fetch_sub(size, Ordering::AcqRel);
             crate::service_worker_scope::message(s, &message, Some(&source), &origin_key);
@@ -2451,6 +2610,60 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     native.set_atom("postMessage", f.value())?;
+    native.set_atom("fetchImage", crate::fetch::internal_fetch(s, pyro_net::csp::RequestDest::Image)?.value())?;
+    let add_notif = s.function("addNotification", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let reg_id = a.get(0).to_number()? as u64;
+        let title = a.get(1).to_string()?;
+        let tag = a.get(2).to_string()?;
+        let options_json = a.get(3).to_string()?;
+        let nid = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        if let Some(reg) = same_origin_registration(&page, reg_id) {
+            let mut list = reg.notifications.borrow_mut();
+            if !tag.is_empty() {
+                list.retain(|n| n.tag != tag);
+            }
+            list.push(StoredNotification { id: nid, title, tag, options_json });
+        }
+        Ok(s.number(nid as f64))
+    })?;
+    native.set_atom("addNotification", add_notif.value())?;
+    let list_notifs = s.function("listNotifications", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let reg_id = a.get(0).to_number()? as u64;
+        let tag = a.get(1).to_string()?;
+        let mut out = Vec::new();
+        if let Some(reg) = same_origin_registration(&page, reg_id) {
+            for n in reg.notifications.borrow().iter() {
+                if !tag.is_empty() && n.tag != tag {
+                    continue;
+                }
+                let opts = serde_json::from_str::<serde_json::Value>(&n.options_json).unwrap_or_else(|_| serde_json::json!({}));
+                out.push(serde_json::json!({ "id": n.id, "title": n.title, "options": opts }));
+            }
+        }
+        Ok(s.string(&serde_json::Value::Array(out).to_string()))
+    })?;
+    native.set_atom("listNotifications", list_notifs.value())?;
+    let remove_notif = s.function("removeNotification", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let reg_id = a.get(0).to_number()? as u64;
+        let nid = a.get(1).to_number()? as u64;
+        if let Some(reg) = same_origin_registration(&page, reg_id) {
+            reg.notifications.borrow_mut().retain(|n| n.id != nid);
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("removeNotification", remove_notif.value())?;
+    let clear_notifs = s.function("clearNotifications", |s, _, a| {
+        let page = crate::target::page_of(s)?;
+        let reg_id = a.get(0).to_number()? as u64;
+        if let Some(reg) = same_origin_registration(&page, reg_id) {
+            reg.notifications.borrow_mut().clear();
+        }
+        Ok(s.undefined())
+    })?;
+    native.set_atom("clearNotifications", clear_notifs.value())?;
     let initial = s.object();
     let controller = client.as_ref().and_then(|c| c.controller.borrow().clone());
     initial.set_atom("controller", controller.map_or_else(|| s.null(), |v| s.string(&v.json())))?;

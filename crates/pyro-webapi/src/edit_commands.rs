@@ -91,6 +91,10 @@ fn in_word(units: &[u16], i: usize) -> bool {
             && word_unit(units[i + 1]))
 }
 
+fn is_hangul(u: u16) -> bool {
+    matches!(u, 0xAC00..=0xD7A3 | 0x1100..=0x11FF | 0x3130..=0x318F | 0xA960..=0xA97F | 0xD7B0..=0xD7FF)
+}
+
 /// The end of the next word (symbols and spaces before it are skipped), as
 /// Chromium moves forward by word on macOS and Linux.
 fn word_end(units: &[u16], pos: usize) -> usize {
@@ -98,8 +102,11 @@ fn word_end(units: &[u16], pos: usize) -> usize {
     while i < units.len() && !in_word(units, i) {
         i += 1;
     }
-    while i < units.len() && in_word(units, i) {
-        i += 1;
+    if i < units.len() {
+        let hangul = is_hangul(units[i]);
+        while i < units.len() && in_word(units, i) && is_hangul(units[i]) == hangul {
+            i += 1;
+        }
     }
     i
 }
@@ -110,8 +117,11 @@ fn word_start(units: &[u16], pos: usize) -> usize {
     while i > 0 && !in_word(units, i - 1) {
         i -= 1;
     }
-    while i > 0 && in_word(units, i - 1) {
-        i -= 1;
+    if i > 0 {
+        let hangul = is_hangul(units[i - 1]);
+        while i > 0 && in_word(units, i - 1) && is_hangul(units[i - 1]) == hangul {
+            i -= 1;
+        }
     }
     i
 }
@@ -653,18 +663,20 @@ pub(crate) enum EditSource {
 pub(crate) fn control_delete(
     page: &Rc<PageDom>, el: NodeId, forward: bool, gran: Gran, input_type: Option<&str>, source: EditSource,
 ) {
-    let range = {
+    let (range, non_collapsed) = {
         let dom = page.dom.borrow();
         let Some((units, multiline)) = control_text(&dom, el) else { return };
         let Ok((s, e)) = dom.selection(el) else { return };
         if s != e {
-            (s, e)
+            ((s, e), true)
         } else {
             let t = control_target(&units, multiline, s as usize, forward, gran) as u32;
-            (s.min(t), s.max(t))
+            ((s.min(t), s.max(t)), false)
         }
     };
-    let input_type = input_type.unwrap_or_else(|| deletion_input_type(forward, gran));
+    let input_type = input_type.unwrap_or_else(|| {
+        deletion_input_type(forward, if non_collapsed { Gran::Character } else { gran })
+    });
     match source {
         EditSource::User => control_replace(page, el, Some(range), "", input_type, None),
         EditSource::Script => apply_control_replace(page, el, Some(range), "", input_type, None),
@@ -674,6 +686,29 @@ pub(crate) fn control_delete(
 /// Inserts `text` at a text control's selection (paste, insertText).
 pub(crate) fn control_insert(page: &Rc<PageDom>, el: NodeId, text: &str, input_type: &str) -> bool {
     control_replace(page, el, None, text, input_type, Some(text))
+}
+
+/// Inserts pasted `text` at a text control's selection, aborting if the clipboard changed
+/// during either the `paste` or `beforeinput` event handler.
+pub(crate) fn control_insert_paste(
+    page: &Rc<PageDom>,
+    el: NodeId,
+    text: &str,
+    input_type: &str,
+    clipboard_seq: u64,
+) -> bool {
+    let doc = page.document();
+    if !crate::show_picker::being_rendered(page, el) {
+        return false;
+    }
+    if !editing::input_event(page, el, "beforeinput", input_type, Some(text), true)
+        || page.document() != doc
+        || !editing::connected(page, el)
+        || crate::clipboard::clipboard_seq() != clipboard_seq
+    {
+        return false;
+    }
+    apply_control_replace(page, el, None, text, input_type, Some(text))
 }
 
 fn control_select(page: &Rc<PageDom>, el: NodeId, a: u32, b: u32) {
@@ -742,7 +777,8 @@ pub(crate) fn host_delete(page: &Rc<PageDom>, host: NodeId, forward: bool, gran:
         return;
     }
     let (start, end) = editing::host_range(page, host);
-    let (a, b) = if start != end {
+    let non_collapsed = start != end;
+    let (a, b) = if non_collapsed {
         (start, end)
     } else {
         let flat = Flat::build(page, host);
@@ -755,7 +791,8 @@ pub(crate) fn host_delete(page: &Rc<PageDom>, host: NodeId, forward: bool, gran:
             (start, p)
         }
     };
-    editing::delete_span(page, host, deletion_input_type(forward, gran), a, b);
+    let input_type = deletion_input_type(forward, if non_collapsed { Gran::Character } else { gran });
+    editing::delete_span(page, host, input_type, a, b);
 }
 
 /// `Selection.modify(alter, direction, granularity)`.
@@ -837,7 +874,7 @@ pub(crate) fn multi_click(page: &Rc<PageDom>, target: NodeId, x: f64, y: f64, co
         },
     };
     let Some(scope) = scope_of(page, caret.0) else { return };
-    let block = editing::block_of(&page.dom.borrow(), caret.0, scope);
+    let block = visual_block_of(page, caret.0, scope);
     if count >= 3 {
         let n = page.dom.borrow().child_count(block).unwrap_or(0);
         editing::set_selection(page, (block, 0), (block, n));
@@ -849,6 +886,27 @@ pub(crate) fn multi_click(page: &Rc<PageDom>, target: NodeId, x: f64, y: f64, co
     if let (Some(a), Some(b)) = (flat.point_at(a as u32, true), flat.point_at(b as u32, false)) {
         editing::set_selection(page, a, b);
     }
+}
+
+/// The enclosing block-level box containing `node` inside `scope` (stopping at HTML block
+/// elements and non-inline computed `display` such as floated or inline-block elements).
+fn visual_block_of(page: &PageDom, node: NodeId, scope: NodeId) -> NodeId {
+    let dom = page.dom.borrow();
+    let layout = page.try_layout();
+    let mut cur = if editing::is_text(&dom, node) { dom.parent(node).ok().flatten() } else { Some(node) };
+    while let Some(c) = cur {
+        if c == scope || editing::is_block(&dom, c) {
+            return c;
+        }
+        if let Some(ref l) = layout {
+            let d = l.computed_style_value(&dom, c, "display");
+            if !d.is_empty() && d != "inline" && d != "contents" {
+                return c;
+            }
+        }
+        cur = dom.parent(c).ok().flatten();
+    }
+    scope
 }
 
 // ----- keys and Playwright's macOS commands -----------------------------------------
@@ -2509,7 +2567,17 @@ fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &
                     let keep_attrs = input_type == "formatStrikeThrough"
                         && matches!(editing::local(&dom, a).as_str(), "s" | "strike")
                         && dom.attributes(a).is_ok_and(|attrs| !attrs.is_empty());
-                    if whole && keep_attrs {
+                    // RemoveFormat on a <span> with non-style attributes (e.g. id, contenteditable)
+                    // clears its inline style instead of removing the element itself.
+                    let keep_span_clear_style = input_type == "formatRemove"
+                        && editing::local(&dom, a) == "span"
+                        && dom.attributes(a).is_ok_and(|attrs| attrs.iter().any(|attr| {
+                            !(attr.name.ns.is_empty() && attr.name.local == markup5ever::local_name!("style"))
+                        }));
+                    if whole && keep_span_clear_style {
+                        let _ = dom.set_attribute(a, "style", "");
+                        break;
+                    } else if whole && keep_attrs {
                         let mut points = [first, last];
                         if indentation::rename(&mut dom, a, "span", &mut points).is_none() { break; }
                     } else if whole {
@@ -2565,6 +2633,31 @@ fn remove_inline(page: &Rc<PageDom>, host: NodeId, names: &[&str], input_type: &
                     "formatItalic" => Some(FontToggle::Italic),
                     _ => None,
                 };
+                if input_type == "formatUnderline" && rich_node(&dom, t) {
+                    let block = editing::block_of(&dom, t, owner);
+                    if block != owner {
+                        let block_texts = texts_in(&dom, owner, (block, 0), (block, editing::len(&dom, block)));
+                        if !block_texts.is_empty() && block_texts.iter().all(|bt| texts.contains(bt)) {
+                            if let Ok(Some(raw)) = dom.get_attribute(block, "style") {
+                                let mut style = pyro_dom::stylo::declarations::DeclarationBlock::parse(raw);
+                                let mut changed = false;
+                                if style.value("text-decoration").split_whitespace().any(|v| v.eq_ignore_ascii_case("underline")) {
+                                    changed |= style.remove("text-decoration");
+                                }
+                                if style.value("text-decoration-line").split_whitespace().any(|v| v.eq_ignore_ascii_case("underline")) {
+                                    changed |= style.remove("text-decoration-line");
+                                }
+                                if changed {
+                                    if style.is_empty() {
+                                        let _ = dom.remove_attribute(block, "style");
+                                    } else {
+                                        let _ = dom.set_attribute(block, "style", &style.css_text());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 if let Some(font) = font.filter(|_| rich_node(&dom, t)) {
                     if input_type == "formatItalic" && texts.len() > 1 {
                         if let Some(el) = dom.parent_element(t).ok().flatten().filter(|&el| semantic_italic_tag(&dom, el)

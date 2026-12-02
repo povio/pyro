@@ -58,8 +58,24 @@ pub(crate) fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'
         Ok(s.boolean(s.unwrap::<crate::range::Range>(v).is_some() || s.unwrap::<crate::range::StaticRange>(v).is_some() || s.unwrap::<crate::range::OpaqueRange>(v).is_some()))
     })?;
     natives.set_atom("isRange", is_range.value())?;
-    let sync = s.function("sync", |s, _this, a| {
-        let page = crate::target::page_of(s)?;
+    let root_page = Rc::clone(page);
+    let opaque_range_root = s.function("opaqueRangeRoot", move |s, _this, a| {
+        let Some(r) = s.unwrap::<crate::range::OpaqueRange>(a.get(0)) else {
+            return Ok(s.null());
+        };
+        let Some(el) = r.element() else {
+            return Ok(s.null());
+        };
+        let root = root_page.dom.borrow().root_node(el, false).ok();
+        match root {
+            Some(id) => Ok(crate::node::wrap_node(s, &root_page, id)?.value()),
+            None => Ok(s.null()),
+        }
+    })?;
+    natives.set_atom("opaqueRangeRoot", opaque_range_root.value())?;
+    let sync_page = Rc::clone(page);
+    let sync = s.function("sync", move |s, _this, a| {
+        let page = &sync_page;
         let entries = a.get(0).as_object().ok_or_else(unavailable)?;
         let count = entries.get("length")?.to_number()? as u32;
         let mut highlights = Vec::new();

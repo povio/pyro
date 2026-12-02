@@ -240,6 +240,7 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
     fn selected_option_this_flush(&self, _node: NodeId) -> Option<Option<usize>> { None }
     fn record_fitting_option(&mut self, _node: NodeId, _option: Option<usize>) {}
     fn uses_anchor_queries(&self, _node: NodeId) -> bool { false }
+    fn uses_calc_size(&self, _node: NodeId) -> bool { false }
     fn checks_position_overflow(&self, _node: NodeId) -> bool { false }
     fn position_try_scroll_offset(&self, _node: NodeId, _container: NodeId) -> crate::Point<f32> { crate::Point::ZERO }
     /// [`Self::position_try_scroll_offset`] in the axes the out-of-flow pass lays out in (a vertical writing
@@ -630,6 +631,18 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
     fn block_container_passes_percentage_height(&self, node_id: NodeId) -> bool {
         let _ = node_id;
         false
+    }
+
+    /// pyro: whether `stretch` heights of the container's children resolve against the container's
+    /// own containing block (true for split inlines, false for the quirks-mode percentage height quirk).
+    fn block_container_passes_stretch_height(&self, node_id: NodeId) -> bool {
+        self.block_container_passes_percentage_height(node_id)
+    }
+
+    /// pyro: for a non-containing-block wrapper (split inline / anonymous block), whether margins
+    /// can collapse through its actual containing block's block-axis edges (CSS Sizing 4 `stretch`).
+    fn block_container_stretch_margins_adjoin(&self, _node_id: NodeId) -> Option<Line<bool>> {
+        None
     }
 
     /// pyro: the border-box height the container's children resolve percentage heights against

@@ -204,6 +204,7 @@ pub fn frame_table(table: pyro_dom::FrameTable) -> pyro_render::FrameTable {
                 frames: frame_table(frame.frames),
                 version,
                 sheets: frame.sheets,
+                highlights: frame.highlights,
             };
             (index, content)
         })
@@ -524,6 +525,7 @@ impl BlitzGeometry {
             animations: None,
             frame_animations: Vec::new(),
             transition_frames: Vec::new(),
+            paint_worklets: Vec::new(),
             content_visibility: None,
             xml_document: dom.is_xml_document(style.document()),
             quirks_mode: dom.is_quirks_mode(style.document()),
@@ -538,9 +540,12 @@ impl BlitzGeometry {
             highlights: Vec::new(),
             control_selection: None,
             selected_replaced: Vec::new(),
+            highlighted_replaced: Vec::new(),
             caret: None,
             // `:target` for computed styles too.
             url_target: dom.url_target_element(style.document()).map(pyro_dom::snapshot::render_key),
+            image_time_ms: 0.0,
+            video_cues: Vec::new(),
             delta: None,
         };
         if let Some(t) = t {
@@ -569,6 +574,12 @@ impl BlitzGeometry {
                     dom.set_selection_tracked(r.has_content_visibility_auto(self.page));
                     r.set_content_visibility_selection(self.page, selection);
                     r.set_interaction_states(self.page, hovered, focused, active, focus_visible, style_only);
+                    let target_states = r.scroll_target_states(self.page);
+                    dom.set_scroll_target_states(
+                        target_states
+                            .into_iter()
+                            .filter_map(|(key, bits)| Some((pyro_dom::geometry::node_of(dom, key)?, bits))),
+                    );
                 }
             }
         });
@@ -807,6 +818,9 @@ impl BlitzGeometry {
         let prev_resources = self.resources.replace(resources);
         let mut rebuild = false;
         if prev_resources != resources {
+            if style_only {
+                self.scroll_layout_stale.set(true);
+            }
             // `u64::MAX` signals that the sub-resource loader itself changed
             // (navigation/swap), which requires a fresh document. For normal
             // image/font arrivals, deliver them incrementally into the existing
@@ -1243,16 +1257,51 @@ impl GeometrySource for BlitzGeometry {
     }
 
     fn element_image(&self, key: u64, scale: f64) -> Option<pyro_dom::geometry::ElementImage> {
-        let (image, taints, (width, height)) =
-            RENDERER.with(|r| r.try_borrow_mut().ok()?.as_mut()?.paint_element(self.page, key, scale))?;
+        self.element_image_with_backdrop(key, scale, None)
+    }
+
+    fn element_image_with_backdrop(
+        &self,
+        key: u64,
+        scale: f64,
+        backdrop: Option<(u32, u32, &[u8], f64, f64)>,
+    ) -> Option<pyro_dom::geometry::ElementImage> {
+        let (image, taints, (width, height), (offset_x, offset_y)) = RENDERER.with(|r| {
+            r.try_borrow_mut()
+                .ok()?
+                .as_mut()?
+                .paint_element_with_backdrop(self.page, key, scale, backdrop)
+        })?;
         Some(pyro_dom::geometry::ElementImage {
             width,
             height,
+            offset_x,
+            offset_y,
             pixel_width: image.width,
             pixel_height: image.height,
             rgba: image.data,
             taints,
         })
+    }
+
+    fn set_canvases(&self, canvases: &[(u64, u32, u32, std::sync::Arc<Vec<u8>>)]) {
+        let imgs: Vec<pyro_render::CanvasImage> = canvases
+            .iter()
+            .map(|(key, width, height, rgba)| pyro_render::CanvasImage {
+                key: *key,
+                width: *width,
+                height: *height,
+                rgba: rgba.clone(),
+                tainting: false,
+            })
+            .collect();
+        RENDERER.with(|r| {
+            if let Ok(mut r) = r.try_borrow_mut() {
+                if let Some(r) = r.as_mut() {
+                    r.set_page_canvases(self.page, &imgs);
+                }
+            }
+        });
     }
 
     fn geometry(&self) -> Option<ExternalGeometry> {
@@ -1417,12 +1466,16 @@ impl GeometrySource for BlitzGeometry {
 
     fn set_transition_boxes(&self, root: u64, old: &[pyro_dom::geometry::TransitionBox], new: &[pyro_dom::geometry::TransitionBox]) -> bool {
         if old.len() > 256 || new.len() > 256 { return false; }
-        let convert = |boxes: &[pyro_dom::geometry::TransitionBox]| boxes.iter().map(|item| pyro_render::TransitionBox { key: item.key, name: item.name.clone(), size: item.size, transform: item.transform, ink: item.ink, image: None }).collect::<Vec<_>>();
+        let convert = |boxes: &[pyro_dom::geometry::TransitionBox]| boxes.iter().map(|item| pyro_render::TransitionBox { key: item.key, name: item.name.clone(), size: item.size, transform: item.transform, ink: item.ink, image: None, group_styles: item.group_styles.clone(), group_classes: item.group_classes.clone() }).collect::<Vec<_>>();
         RENDERER.with(|renderer| renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_boxes(self.page, root, &convert(old), &convert(new))).is_some()
     }
 
     fn set_transition_samples(&self, root:u64, values:&[(usize,usize,f64)]) -> bool {
         RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_samples(self.page,root,values))).unwrap_or(false)
+    }
+
+    fn set_transition_scripted(&self, root: u64, values: &[(String, String)]) -> bool {
+        RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_scripted(self.page, root, values))).unwrap_or(false)
     }
 
     fn transition_animation_styles(&self, root: u64) -> Option<Vec<(usize,String, style::servo_arc::Arc<style::properties::ComputedValues>)>> {
@@ -1434,8 +1487,19 @@ impl GeometrySource for BlitzGeometry {
     }
 
     fn capture_transition(&self, root: u64, old: bool, pixels: u64, work: &mut u64) -> Option<Vec<pyro_dom::geometry::TransitionBox>> {
-        RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.capture_transition_budgeted(self.page, root, old, pixels, work, &mut 0)?.into_iter().map(|item| pyro_dom::geometry::TransitionBox {
-            key: item.key, name: item.name, size: item.size, transform: item.transform, ink: item.ink, rgba: item.image.map(|image| Arc::new(image.data)),
+        self.capture_transition_with_frames(root, old, pixels, work, &[])
+    }
+
+    fn capture_transition_with_frames(
+        &self,
+        root: u64,
+        old: bool,
+        pixels: u64,
+        work: &mut u64,
+        child_transitions: &[pyro_dom::geometry::TransitionFrame],
+    ) -> Option<Vec<pyro_dom::geometry::TransitionBox>> {
+        RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.capture_transition_budgeted_with_frames(self.page, root, old, pixels, work, &mut 0, child_transitions)?.into_iter().map(|item| pyro_dom::geometry::TransitionBox {
+            key: item.key, name: item.name, size: item.size, transform: item.transform, ink: item.ink, rgba: item.image.map(|image| Arc::new(image.data)), group_styles: item.group_styles, group_classes: item.group_classes,
         }).collect()))
     }
 
@@ -1549,6 +1613,19 @@ impl GeometrySource for BlitzGeometry {
 
     fn transition_pseudo_owner_at(&self, x: f64, y: f64) -> Option<u64> {
         RENDERER.with(|r| r.try_borrow_mut().ok()?.as_mut()?.transition_pseudo_owner_at(self.page, x, y))
+    }
+
+    fn paint_worklet_requests(
+        &self,
+        _dom: &Dom,
+        input_properties: &rustc_hash::FxHashMap<String, Vec<String>>,
+    ) -> Vec<pyro_dom::geometry::PaintWorkletRequest> {
+        RENDERER.with(|r| {
+            r.try_borrow()
+                .ok()
+                .and_then(|r| Some(r.as_ref()?.collect_paint_worklets(self.page, input_properties)))
+                .unwrap_or_default()
+        })
     }
 
     fn transition_hidden_elements(&self) -> Vec<u64> {

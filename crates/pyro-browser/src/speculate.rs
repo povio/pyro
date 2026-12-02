@@ -108,12 +108,22 @@ pub(crate) struct Shape {
     module: Option<ModuleType>,
     /// The `Accept-Signature` the request sends (SRI signatures): another one is another request.
     accept_signature: Option<String>,
+    ch_width: Option<u32>,
 }
 
 impl Shape {
     /// The request's URL.
     pub(crate) fn url(&self) -> &str {
         &self.url
+    }
+
+    /// Whether `other` matches this Early Hints preload's key (URL, destination, CORS mode,
+    /// credentials — ignoring referrer/policy which may differ between 103 and the final document).
+    pub(crate) fn matches_early_hints(&self, other: &Shape) -> bool {
+        self.url == other.url
+            && self.kind == other.kind
+            && self.cors == other.cors
+            && self.credentials == other.credentials
     }
 
     pub(crate) fn of(browser: &Browser, request: &FetchRequest) -> Option<Shape> {
@@ -134,6 +144,7 @@ impl Shape {
             policy: chain.policy,
             module: request.module,
             accept_signature: request.accept_signature.clone(),
+            ch_width: request.ch_width,
         })
     }
 }
@@ -233,6 +244,8 @@ impl Requester {
             module,
             part: None,
             accept_signature: None,
+            ch_width: None,
+            integrity: None,
         }
     }
 }
@@ -343,7 +356,9 @@ impl Browser {
                     }
                     item => {
                         let href = match &item {
-                            Prescanned::Script { src, .. } | Prescanned::Image { src, .. } => src.trim(),
+                            Prescanned::Script { src, .. }
+                            | Prescanned::Image { src, .. }
+                            | Prescanned::VideoPoster { src } => src.trim(),
                             Prescanned::Stylesheet { href, .. }
                             | Prescanned::Preload { href, .. }
                             | Prescanned::SvgImage { href, .. } => href.trim(),
@@ -391,8 +406,18 @@ impl Browser {
                         with_policy(requester.request(url, kind, crossorigin, None), referrer_policy)
                     }
                     Prescanned::Image { .. } if url.starts_with("blob:") => None,
-                    Prescanned::Image { referrer_policy, .. } => {
-                        with_policy(requester.request(url, ResourceKind::Image, None, None), referrer_policy)
+                    Prescanned::Image { referrer_policy, imageset, .. } => {
+                        let mut request = requester.request(url, ResourceKind::Image, None, None);
+                        if imageset {
+                            request.initiator = Some(pyro_webapi::resource_timing::Initiator::Imageset);
+                        }
+                        with_policy(request, referrer_policy)
+                    }
+                    Prescanned::VideoPoster { .. } if url.starts_with("blob:") => None,
+                    Prescanned::VideoPoster { .. } => {
+                        let mut request = requester.request(url, ResourceKind::Image, None, None);
+                        request.initiator = Some(pyro_webapi::resource_timing::Initiator::Video);
+                        with_policy(request, None)
                     }
                     // As `svg_image_event` fetches it (for its `load` and `error` events): an
                     // object-kind request whose CORS mode is its `crossorigin` attribute's.
@@ -402,7 +427,7 @@ impl Browser {
                             if value.eq_ignore_ascii_case("use-credentials") { value } else { "anonymous".to_owned() }
                         });
                         let mut request = requester.request(url, ResourceKind::SvgImage, crossorigin, None);
-                        request.initiator = Some(pyro_webapi::resource_timing::Initiator::Other);
+                        request.initiator = Some(pyro_webapi::resource_timing::Initiator::Image);
                         with_policy(request, None)
                     }
                     Prescanned::Base { .. }

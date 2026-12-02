@@ -1833,7 +1833,7 @@ export class Page extends Scope {
 
   /** A key press or text typed at the focused element (native `Step::Keyboard`, 1 RTT). */
   async _focused(api: string, action: string, value: string, modifiers: string[] = []): Promise<void> {
-    const key = action === 'press' ? { press: value } : { text: value };
+    const key = action === 'press' ? { press: value } : { type: value };
     await this._run(api, [{ keyboard: { ...key, ...(modifiers.length ? { modifiers } : {}), timeout: this._timeout() } }]);
   }
 

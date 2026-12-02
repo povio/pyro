@@ -426,10 +426,80 @@
     get waiting() { return slots.waiting; }
     get active() { return slots.active; }
     get navigationPreload() { return navigationPreload; }
+    get backgroundFetch() { if (this !== registration) throw illegal('ServiceWorkerRegistration.backgroundFetch'); return null; }
+    get sync() { if (this !== registration) throw illegal('ServiceWorkerRegistration.sync'); return null; }
+    get periodicSync() { if (this !== registration) throw illegal('ServiceWorkerRegistration.periodicSync'); return null; }
+    get pushManager() { if (this !== registration) throw illegal('ServiceWorkerRegistration.pushManager'); return null; }
+    get paymentManager() { if (this !== registration) throw illegal('ServiceWorkerRegistration.paymentManager'); return null; }
     update() { return query('update').then(() => registration); }
     unregister() { return query('unregister'); }
+    showNotification(title, options = undefined) {
+      if (this !== registration) return PromiseC.reject(illegal('ServiceWorkerRegistration.showNotification'));
+      if (arguments.length < 1) {
+        return PromiseC.reject(new TypeErrorC("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': 1 argument required, but only 0 present."));
+      }
+      const t = String(title);
+      const o = options == null ? {} : options;
+      const opts = {
+        dir: o.dir === undefined ? 'auto' : String(o.dir),
+        lang: o.lang === undefined ? '' : String(o.lang),
+        body: o.body === undefined ? '' : String(o.body),
+        tag: o.tag === undefined ? '' : String(o.tag),
+        timestamp: o.timestamp === undefined ? Date.now() : +o.timestamp,
+        renotify: !!o.renotify,
+        silent: o.silent == null ? null : !!o.silent,
+        requireInteraction: !!o.requireInteraction,
+      };
+      if (o.image !== undefined) opts.image = String(o.image);
+      if (o.icon !== undefined) opts.icon = String(o.icon);
+      if (o.badge !== undefined) opts.badge = String(o.badge);
+      if (o.data !== undefined) {
+        try { opts.data = JSON.parse(JSON.stringify(o.data)); } catch (_) {}
+      }
+      return query('showNotification', t, opts.tag, JSON.stringify(opts)).then(() => undefined);
+    }
+    getNotifications(filter = undefined) {
+      if (this !== registration) return PromiseC.reject(illegal('ServiceWorkerRegistration.getNotifications'));
+      const tag = filter != null && filter.tag !== undefined ? String(filter.tag) : '';
+      return query('getNotifications', tag).then((result) => {
+        const stored = Array.isArray(result) ? result : [];
+        const proto = globalThis.Notification ? globalThis.Notification.prototype : O.prototype;
+        return stored.map((item) => {
+          const opts = item.options || {};
+          const n = O.create(proto);
+          const props = {
+            title: item.title,
+            dir: opts.dir ?? 'auto',
+            lang: opts.lang ?? '',
+            body: opts.body ?? '',
+            tag: opts.tag ?? '',
+            image: opts.image ?? '',
+            icon: opts.icon ?? '',
+            badge: opts.badge ?? '',
+            vibrate: O.freeze(Array.isArray(opts.vibrate) ? opts.vibrate : []),
+            timestamp: opts.timestamp ?? 0,
+            renotify: !!opts.renotify,
+            silent: opts.silent ?? null,
+            requireInteraction: !!opts.requireInteraction,
+            data: opts.data === undefined ? null : opts.data,
+            actions: O.freeze([]),
+          };
+          for (const k of O.keys(props)) {
+            defineProperty(n, k, { value: props[k], enumerable: true, configurable: true });
+          }
+          defineProperty(n, 'close', {
+            value: function close() { query('closeNotification', item.id).catch(() => {}); },
+            configurable: true,
+            writable: true,
+          });
+          return n;
+        });
+      });
+    }
   }
-  defineProperty(ServiceWorkerRegistration.prototype, 'cookies', { enumerable: true });
+  for (const k of ['cookies', 'backgroundFetch', 'sync', 'periodicSync', 'pushManager', 'paymentManager']) {
+    defineProperty(ServiceWorkerRegistration.prototype, k, { enumerable: true });
+  }
   tag(ServiceWorkerRegistration, 'ServiceWorkerRegistration');
   const registration = new ServiceWorkerRegistration(token);
   const slots = { installing: null, waiting: null, active: null };
@@ -542,10 +612,19 @@
       }
     }
   }
-  // Lifetime promises, including ones added while they settle.
+  // Lifetime promises, including ones added while they settle: wait for ALL to settle
+  // before deciding whether any rejected (SW spec "Wait Until").
   const settled = (d) => {
-    const count = d.promises.length;
-    return all(d.promises).then(() => (d.promises.length > count ? settled(d) : undefined));
+    const check = (idx, failed) => {
+      if (idx >= d.promises.length) {
+        return failed ? PromiseC.reject() : resolved(undefined);
+      }
+      const batch = d.promises.slice(idx);
+      let anyFailed = failed;
+      return all(batch.map(p => p.then(() => {}, () => { anyFailed = true; })))
+        .then(() => check(idx + batch.length, anyFailed));
+    };
+    return check(0, false);
   };
 
   function lifecycle(kind) {
@@ -774,11 +853,104 @@
     dispatch(event, true, originKey);
   }
 
+  // Background Fetch & Payment Handler ExtendableEvent subclasses
+  const bgFetchEventData = new WeakMap();
+  class BackgroundFetchEvent extends ExtendableEvent {
+    constructor(type, init) {
+      if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'BackgroundFetchEvent': 2 arguments required, but only ${arguments.length} present.`);
+      if (init === null || init === undefined || typeof init !== 'object' || !init.registration) {
+        throw new TypeErrorC("Failed to construct 'BackgroundFetchEvent': Required member 'registration' is missing.");
+      }
+      super(type, init);
+      defineProperty(this, Symbol.toStringTag, { value: 'BackgroundFetchEvent', configurable: true });
+      bgFetchEventData.set(this, init.registration);
+    }
+    get registration() {
+      const r = bgFetchEventData.get(this);
+      if (r === undefined) throw new TypeErrorC("Failed to execute 'registration' on 'BackgroundFetchEvent': Illegal invocation");
+      return r;
+    }
+  }
+  tag(BackgroundFetchEvent, 'BackgroundFetchEvent');
+
+  class BackgroundFetchUpdateUIEvent extends BackgroundFetchEvent {
+    constructor(type, init) {
+      if (arguments.length < 2) throw new TypeErrorC(`Failed to construct 'BackgroundFetchUpdateUIEvent': 2 arguments required, but only ${arguments.length} present.`);
+      super(type, init);
+      defineProperty(this, Symbol.toStringTag, { value: 'BackgroundFetchUpdateUIEvent', configurable: true });
+    }
+    updateUI(options = undefined) {
+      if (!(this instanceof BackgroundFetchUpdateUIEvent)) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      void options;
+      return PromiseC.resolve(undefined);
+    }
+  }
+  tag(BackgroundFetchUpdateUIEvent, 'BackgroundFetchUpdateUIEvent');
+
+  class CanMakePaymentEvent extends ExtendableEvent {
+    constructor(type, init = undefined) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'CanMakePaymentEvent': 1 argument required.");
+      super(type, init);
+      defineProperty(this, Symbol.toStringTag, { value: 'CanMakePaymentEvent', configurable: true });
+    }
+    respondWith(response) {
+      if (!(this instanceof CanMakePaymentEvent)) throw new TypeErrorC('Illegal invocation');
+      if (arguments.length < 1) throw new TypeErrorC("Failed to execute 'respondWith' on 'CanMakePaymentEvent': 1 argument required.");
+      void response;
+    }
+  }
+  tag(CanMakePaymentEvent, 'CanMakePaymentEvent');
+
+  const paymentReqEventData = new WeakMap();
+  class PaymentRequestEvent extends ExtendableEvent {
+    constructor(type, init = undefined) {
+      if (arguments.length < 1) throw new TypeErrorC("Failed to construct 'PaymentRequestEvent': 1 argument required.");
+      super(type, init);
+      defineProperty(this, Symbol.toStringTag, { value: 'PaymentRequestEvent', configurable: true });
+      const o = init && typeof init === 'object' ? init : {};
+      paymentReqEventData.set(this, {
+        topOrigin: o.topOrigin !== undefined ? String(o.topOrigin) : '',
+        paymentRequestOrigin: o.paymentRequestOrigin !== undefined ? String(o.paymentRequestOrigin) : '',
+        paymentRequestId: o.paymentRequestId !== undefined ? String(o.paymentRequestId) : '',
+        methodData: Object.freeze(Array.isArray(o.methodData) ? o.methodData.slice() : []),
+        total: o.total ?? null,
+        modifiers: Object.freeze(Array.isArray(o.modifiers) ? o.modifiers.slice() : []),
+        paymentOptions: o.paymentOptions ?? null,
+        shippingOptions: o.shippingOptions !== undefined ? Object.freeze(Array.isArray(o.shippingOptions) ? o.shippingOptions.slice() : []) : null,
+      });
+    }
+    get topOrigin() { const d = paymentReqEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.topOrigin; }
+    get paymentRequestOrigin() { const d = paymentReqEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.paymentRequestOrigin; }
+    get paymentRequestId() { const d = paymentReqEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.paymentRequestId; }
+    get methodData() { const d = paymentReqEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.methodData; }
+    get total() { const d = paymentReqEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.total; }
+    get modifiers() { const d = paymentReqEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.modifiers; }
+    get paymentOptions() { const d = paymentReqEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.paymentOptions; }
+    get shippingOptions() { const d = paymentReqEventData.get(this); if (!d) throw new TypeErrorC('Illegal invocation'); return d.shippingOptions; }
+    openWindow(url) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); void url; return PromiseC.resolve(null); }
+    changePaymentMethod(methodName, methodDetails = null) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); void methodName; void methodDetails; return PromiseC.resolve(null); }
+    changeShippingAddress(addr = undefined) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); void addr; return PromiseC.resolve(null); }
+    changeShippingOption(opt) { if (!paymentReqEventData.has(this)) return PromiseC.reject(new TypeErrorC('Illegal invocation')); void opt; return PromiseC.resolve(null); }
+    respondWith(p) { if (!paymentReqEventData.has(this)) throw new TypeErrorC('Illegal invocation'); if (arguments.length < 1) throw new TypeErrorC('1 argument required.'); void p; }
+  }
+  tag(PaymentRequestEvent, 'PaymentRequestEvent');
+
+  for (const C of [BackgroundFetchEvent, BackgroundFetchUpdateUIEvent, CanMakePaymentEvent, PaymentRequestEvent]) {
+    for (const k of Object.getOwnPropertyNames(C.prototype)) {
+      if (k === 'constructor') continue;
+      const d = Object.getOwnPropertyDescriptor(C.prototype, k);
+      d.enumerable = true;
+      defineProperty(C.prototype, k, d);
+    }
+  }
+
   for (const [name, C] of [
     ['ExtendableEvent', ExtendableEvent], ['InstallEvent', InstallEvent], ['FetchEvent', FetchEvent],
     ['ExtendableMessageEvent', ExtendableMessageEvent], ['Client', Client], ['WindowClient', WindowClient],
     ['Clients', Clients], ['ServiceWorker', ServiceWorker], ['ServiceWorkerRegistration', ServiceWorkerRegistration],
     ['NavigationPreloadManager', NavigationPreloadManager],
+    ['BackgroundFetchEvent', BackgroundFetchEvent], ['BackgroundFetchUpdateUIEvent', BackgroundFetchUpdateUIEvent],
+    ['CanMakePaymentEvent', CanMakePaymentEvent], ['PaymentRequestEvent', PaymentRequestEvent],
   ]) {
     global(name, C);
   }

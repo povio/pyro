@@ -23,6 +23,7 @@ const GLOBALS: &[&str] = &[
     "CredentialsContainer",
     "PasswordCredential",
     "FederatedCredential",
+    "OTPCredential",
     "PublicKeyCredential",
     "AuthenticatorResponse",
     "AuthenticatorAttestationResponse",
@@ -39,6 +40,24 @@ const GLOBALS: &[&str] = &[
     "cookieStore",
     "StorageBucketManager",
     "StorageBucket",
+    "FileSystemHandle",
+    "FileSystemDirectoryHandle",
+    "FileSystemFileHandle",
+    "FileSystemWritableFileStream",
+    "showOpenFilePicker",
+    "showSaveFilePicker",
+    "showDirectoryPicker",
+    "Serial",
+    "SerialPort",
+    "HID",
+    "NavigatorManagedData",
+    "PushManager",
+    "PushSubscription",
+    "PushSubscriptionOptions",
+    "PaymentManager",
+    "LanguageModel",
+    "Summarizer",
+    "Translator",
     "AudioPlaybackStats",
     "FetchLaterResult",
     "ML",
@@ -54,15 +73,17 @@ const GLOBALS: &[&str] = &[
     "Presentation", "PresentationRequest", "PresentationAvailability", "PresentationConnection", "PresentationConnectionAvailableEvent", "PresentationConnectionCloseEvent", "PresentationReceiver", "PresentationConnectionList",
     "DevicePosture", "WakeLock", "WakeLockSentinel", "BatteryManager", "GeolocationPosition", "GeolocationCoordinates",
     "IdleDetector",
+    "EyeDropper",
     "USB", "USBConnectionEvent", "USBDevice", "USBConfiguration", "USBInterface", "USBAlternateInterface", "USBEndpoint", "USBInTransferResult", "USBOutTransferResult", "USBIsochronousInTransferPacket", "USBIsochronousInTransferResult", "USBIsochronousOutTransferPacket", "USBIsochronousOutTransferResult",
-    "Sensor", "SensorErrorEvent", "Accelerometer", "LinearAccelerationSensor", "GravitySensor", "Gyroscope", "AmbientLightSensor", "OrientationSensor", "AbsoluteOrientationSensor", "RelativeOrientationSensor", "DeviceMotionEvent", "DeviceOrientationEvent", "DeviceMotionEventAcceleration", "DeviceMotionEventRotationRate",
+    "Sensor", "SensorErrorEvent", "Accelerometer", "LinearAccelerationSensor", "GravitySensor", "Gyroscope", "Magnetometer", "AmbientLightSensor", "OrientationSensor", "AbsoluteOrientationSensor", "RelativeOrientationSensor", "DeviceMotionEvent", "DeviceOrientationEvent", "DeviceMotionEventAcceleration", "DeviceMotionEventRotationRate",
+    "MIDIAccess", "MIDIMessageEvent",
     // `[SecureContext] readonly attribute CacheStorage caches`: absent rather than an accessor
     // reading undefined, so a page's own `var caches = ...` (fetch/api/request/request-init-001)
     // gets a plain global variable, as in Chrome.
     "caches",
 ];
 /// `Navigator` members that exist only in a secure context.
-const NAVIGATOR: &[&str] = &["serviceWorker", "locks", "storageBuckets", "mediaDevices", "credentials", "wakeLock", "devicePosture", "getBattery", "ml", "registerProtocolHandler", "unregisterProtocolHandler", "requestMediaKeySystemAccess", "keyboard", "virtualKeyboard", "deviceMemory", "presentation", "usb"];
+const NAVIGATOR: &[&str] = &["serviceWorker", "locks", "storageBuckets", "mediaDevices", "credentials", "wakeLock", "devicePosture", "getBattery", "ml", "xr", "registerProtocolHandler", "unregisterProtocolHandler", "requestMediaKeySystemAccess", "requestMIDIAccess", "keyboard", "virtualKeyboard", "deviceMemory", "presentation", "usb", "serial", "hid", "managed", "install", "setAppBadge", "clearAppBadge", "cpuPerformance", "getInstalledRelatedApps"];
 
 /// A secure context (HTML): the document and every ancestor document are potentially trustworthy,
 /// as the embedder reports it (`PageHooks::is_secure_context`); without one, the realm's origin or the
@@ -103,9 +124,30 @@ pub(crate) fn hide_subtle_crypto(s: &Scope<'_>) -> JsResult<()> {
     Ok(())
 }
 
+/// Restores `SharedArrayBuffer` onto the global when a document becomes cross-origin isolated
+/// after its initial realm setup (before any document script runs).
+pub fn expose_shared_array_buffer(s: &Scope<'_>) -> JsResult<()> {
+    if let Some(sab) = s.kept_value("shared array buffer") {
+        if !sab.is_undefined() {
+            s.global().set_atom_with("SharedArrayBuffer", sab, pyro_js::sys::kJSPropertyAttributeDontEnum)?;
+        }
+    }
+    Ok(())
+}
+
 /// Removes the `[SecureContext]` members above from a window that is not a secure context. Run
 /// when the realm is set up.
 pub(crate) fn hide_if_insecure(s: &Scope<'_>, page: &PageDom) -> JsResult<()> {
+    // `SharedArrayBuffer` is exposed only in cross-origin isolated contexts (HTML).
+    if !page.is_cross_origin_isolated() {
+        let global = s.global();
+        if let Ok(sab) = global.get_atom("SharedArrayBuffer") {
+            if !sab.is_undefined() {
+                s.keep_value("shared array buffer", sab);
+            }
+        }
+        global.delete("SharedArrayBuffer")?;
+    }
     if secure(s, page) {
         return Ok(());
     }

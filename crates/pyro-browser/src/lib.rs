@@ -182,6 +182,8 @@ fn subresource_request_with(
         module: None,
         part: None,
         accept_signature: None,
+            ch_width: None,
+        integrity: options.integrity.clone(),
     }
 }
 
@@ -409,6 +411,9 @@ pub enum PageEvent {
         referrer_policy: Option<pyro_net::ReferrerPolicy>,
         /// The serialized origin ("null" when opaque) of the document that called `window.open`.
         initiator_origin: String,
+        /// The `PageDom::id` of the document that requested the popup (for `target_hint: "_blank"`
+        /// prerender activation).
+        initiator_document: Option<u64>,
         /// The popup sandboxing flag set the new window takes (`Sandbox::to_bits`, 0: none), a
         /// window with no opener (`noopener`, no ticket) included.
         sandbox_bits: u32,
@@ -718,6 +723,10 @@ pub struct DocumentState {
     /// so without `allow-same-origin` it is opaque and the initial about:blank Window is not
     /// reused.
     pub(crate) committing_csp_sandbox: Option<frames::Sandbox>,
+    /// Container `sandbox` attribute snapshotted when the committing iframe navigation began
+    /// (HTML "beginning navigation": mutating `iframe.sandbox` while a load is in flight does not
+    /// retroactively alter that load's sandboxing flags).
+    pub(crate) committing_sandbox: Option<frames::Sandbox>,
     /// The CSP `sandbox` flags of the active document's enforced policies (a `javascript:`
     /// result that replaces it keeps them).
     pub(crate) csp_sandbox: Option<frames::Sandbox>,
@@ -921,6 +930,7 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
             frames: table,
             // pyro: its own sheets, with it (never merged into the page's by URL).
             sheets: snapshot.sheets.into_iter().collect(),
+            highlights: snapshot.frame_highlights,
         };
         if let Ok(mut dom) = page_dom.dom.try_borrow_mut() {
             dom.set_frame_document(owner, Some(document.clone()));
@@ -984,6 +994,29 @@ pub(crate) fn update_same_origin_frame_documents_of(
     update_frame_documents_of(frames, main, Some(&selected))
 }
 
+/// [`update_frame_documents_of`] for all descendant frames of `root` (including cross-origin
+/// ones), used before a compositor-side view-transition old-state capture.
+pub(crate) fn update_descendant_frame_documents_of(
+    frames: &frames::FrameHost,
+    main: Option<&Rc<pyro_webapi::PageDom>>,
+    root: frames::FrameKey,
+) -> Vec<pyro_dom::geometry::TransitionFrame> {
+    let mut selected: Vec<frames::FrameKey> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(parent) = stack.pop() {
+        for child in frames.child_keys(parent) {
+            if !selected.contains(&child) {
+                selected.push(child);
+                stack.push(child);
+            }
+        }
+    }
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    update_frame_documents_of(frames, main, Some(&selected))
+}
+
 /// Browser-thread state: the loop state type for [`EventLoop`].
 pub struct Browser {
     /// Dropped (or handed to [`BrowserThread::return_engine`]'s slot) by
@@ -1020,6 +1053,10 @@ pub struct Browser {
     local_storage_seed: pyro_webapi::StorageSeed,
     /// Completions of in-flight fetches, keyed by completion id.
     pub(crate) completions: std::collections::HashMap<u64, FetchDone>,
+    /// Fetch id of a streaming HTML document currently being delivered via `fetch_ready`.
+    pub(crate) delivering_stream_id: Option<u64>,
+    /// Active streaming HTML document loads, mapping fetch completion id to its frame.
+    pub(crate) streaming_docs: std::collections::HashMap<u64, FrameKey>,
     ready_responses: loader::ReadyResponses,
     /// The speculation-rules prefetches of this browser's documents (`prefetch`).
     prefetches: prefetch::PrefetchCache,
@@ -1059,6 +1096,13 @@ pub struct Browser {
     pub(crate) document_rules: speculation_document_rules::DocumentRulesState,
     /// The speculation-rules prerenders of this browser's documents (`prerender`).
     prerenders: prerender::PrerenderCache,
+    /// Pending HTTP 103 Early Hints preloads for in-flight document navigations, keyed by `(frame, loader_id)`.
+    early_hints: std::collections::HashMap<(frames::FrameKey, String), std::rc::Rc<std::cell::RefCell<preload::EarlyHintsBundle>>>,
+    /// Cross-origin child frames whose initial navigation was delayed by `prerender_gate` and
+    /// must still send `Sec-Purpose: prefetch;prerender` once released on activation.
+    delayed_prerender_frames: std::collections::HashSet<frames::FrameKey>,
+    /// Required CSP restored from a local-scheme session history entry during traversal.
+    traverse_local_required_csp: std::collections::HashMap<frames::FrameKey, String>,
     /// `(P, E)`: the page `P` a prerender was made as is the tab `E` now (`prerender.rs`): every
     /// lookup of `P` (the closures and tasks of its documents) finds `E`'s page.
     aliases: Vec<(PageId, PageId)>,
@@ -1388,6 +1432,7 @@ impl BrowserThread {
         engine.register::<Performance>();
         engine.register::<pyro_webapi::performance::PerformanceEntry>();
         engine.register::<pyro_webapi::performance::PerformancePaintTiming>();
+        engine.register::<pyro_webapi::performance::VisibilityStateEntry>();
         engine.register::<pyro_webapi::performance::PerformanceMark>();
         engine.register::<pyro_webapi::performance::PerformanceMeasure>();
         engine.register::<pyro_webapi::performance::PerformanceResourceTiming>();
@@ -1439,6 +1484,8 @@ impl BrowserThread {
             ignore_certificate_errors: false,
             local_storage_seed: Default::default(),
             completions: std::collections::HashMap::new(),
+            delivering_stream_id: None,
+            streaming_docs: std::collections::HashMap::new(),
             ready_responses: Default::default(),
             prefetches: Default::default(),
             csp_inherit_next: None,
@@ -1451,6 +1498,9 @@ impl BrowserThread {
             blank_initiator: None,
             document_rules: Default::default(),
             prerenders: Default::default(),
+            early_hints: std::collections::HashMap::new(),
+            delayed_prerender_frames: std::collections::HashSet::new(),
+            traverse_local_required_csp: std::collections::HashMap::new(),
             aliases: Vec::new(),
             pageswap_fired: None,
         };
@@ -1884,9 +1934,16 @@ impl Browser {
                 state.main_frame.origin.clone(),
             )
         };
-        // Resource Timing: what a style sheet's `url()` or `@import` fetches has an entry, initiator
-        // type "css" (Paint Timing's contentful paint of a CSS image reads it to know the image arrived).
-        request.initiator = Some(pyro_webapi::resource_timing::Initiator::Css);
+        // Resource Timing: what a same-origin style sheet's `url()` or `@import` fetches has an
+        // entry, initiator type "css"; subresources fetched by a cross-origin stylesheet must not
+        // appear in the timeline (WPT no-entries-for-cross-origin-css-fetched*).
+        let same_origin_css = request
+            .referrer
+            .as_deref()
+            .and_then(|r| pyro_net::Url::parse(r).ok())
+            .and_then(|r| pyro_net::Url::parse(&origin).ok().map(|d| r.origin() == d.origin()))
+            .unwrap_or(true);
+        request.initiator = same_origin_css.then_some(pyro_webapi::resource_timing::Initiator::Css);
         let cors = options.crossorigin.is_some();
         if kind == ResourceKind::Image && options.integrity.is_none() {
             let shape = speculate::Shape::of(self, &request).expect("whole image");
@@ -1905,7 +1962,9 @@ impl Browser {
             return;
         };
         let environment = self.frame_document_encoding(frame);
-        let completion: FetchDone = Box::new(move |_, result| {
+        let req_url = request.url.clone();
+        let loader_id = loader.clone();
+        let completion: FetchDone = Box::new(move |browser, result| {
                 done(result.and_then(|r| {
                     // pyro: a response that fails its integrity check (`integrity()`) is an error.
                     if let Some(message) = loader::integrity_error(&r, integrity.as_deref(), cors, &origin) {
@@ -1915,8 +1974,42 @@ impl Browser {
                         // pyro: the body with its URL after redirects (a sheet resolves its URLs
                         // against it), its tainting and its status, together, after the checks.
                         200..=299 => {
+                            if kind == ResourceKind::Image && r.body.len() <= 64 * 1024 * 1024 {
+                                if browser.doc(frame).is_some_and(|s| s.main_frame.loader_id == loader_id) {
+                                    if let Some(bindings) = browser.page(frame.page).and_then(|p| p.frames.page_dom(frame)) {
+                                        let clean = cors || (!r.opaque && browser.image_origin_clean(frame, &r.url));
+                                        let natural = pyro_dom::image::dimensions(&r.body).map(|(w, h)| (w as f64, h as f64));
+                                        bindings.remember_available_image(
+                                            &req_url,
+                                            0,
+                                            pyro_webapi::AvailableImage {
+                                                request_referrer: None,
+                                                natural,
+                                                reported: None,
+                                                bytes: bindings.retain_image_source(r.body.clone()).map(|bytes| (bytes, clean)),
+                                            },
+                                        );
+                                    }
+                                }
+                            }
                             let (final_url, opaque, status) = (r.url.clone(), loader::is_opaque(&r, cors, &origin), r.status);
                             let referrer_policy = r.referrer_policy.map(|p| p.as_str().to_owned());
+                            if kind == ResourceKind::Image {
+                                let dims = pyro_dom::image::dimensions(&r.body)
+                                    .map(|(w, h)| (f64::from(w), f64::from(h)))
+                                    .or_else(|| images::svg_size(&r.body))
+                                    .unwrap_or((0.0, 0.0));
+                                if let Some(bindings) = browser.page(frame.page).and_then(|p| p.frames.page_dom(frame)) {
+                                    bindings.record_css_image_dimensions(&req_url, dims);
+                                    if final_url != req_url {
+                                        bindings.record_css_image_dimensions(&final_url, dims);
+                                    }
+                                }
+                            } else if kind == ResourceKind::Font {
+                                if let Some(bindings) = browser.page(frame.page).and_then(|p| p.frames.page_dom(frame)) {
+                                    bindings.note_web_font_loaded();
+                                }
+                            }
                             let bytes = if kind == ResourceKind::Image { r.body } else { std::sync::Arc::new(r.render_body(environment.as_slice())) };
                             Ok(pyro_dom::layout::LayoutBody { image_lease: None, bytes, final_url, opaque, status, referrer_policy })
                         }
@@ -2093,6 +2186,7 @@ impl Browser {
                 required_csp: None,
                 committing_required_csp: None,
                 committing_csp_sandbox: None,
+                committing_sandbox: None,
                 csp_sandbox: None,
                 enforce_required_csp: None,
             },
@@ -2152,7 +2246,7 @@ impl Browser {
             return false;
         }
         // (A document the opener opened took the opener's URL: only an untouched one is renamed.)
-        let untouched = p.nav.is_initial_blank() && p.main_frame.url == "about:blank";
+        let untouched = p.nav.is_initial_blank() && (p.main_frame.url == "about:blank" || p.main_frame.url == url);
         if url != "about:blank" && !untouched {
             return false;
         }
@@ -2214,6 +2308,10 @@ impl Browser {
         if let Some(p) = self.page_mut(page) {
             p.script_closable = true;
             p.popup_creator = Some(opener);
+        }
+        // Opening a popup transfers top-level window focus away from the opener.
+        if let Some(opener_host) = self.page(opener).map(|p| p.frames.clone()) {
+            opener_host.set_window_focused(false);
         }
         let Some(ticket) = ticket else {
             // A `noopener` popup has no opener, but its local-scheme documents (a `blob:` URL it
@@ -2796,6 +2894,15 @@ impl Browser {
             (self.coop_of_blank_navigation(initiator), initial_blank)
         });
         self.commit_document(page, &opts, loader_id.clone(), "null", history, None)?;
+        if opts.referrer.is_some() {
+            if let Some(dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
+                dom.set_document_referrer(
+                    opts.referrer.as_deref(),
+                    opts.referrer_policy.unwrap_or(pyro_net::ReferrerPolicy::StrictOriginWhenCrossOrigin),
+                    None,
+                );
+            }
+        }
         if let Some((response, initial_blank)) = coop_blank {
             self.commit_blank_coop(page, response, initial_blank);
         }
@@ -2930,6 +3037,7 @@ impl Browser {
         // or run script (a navigation `unload` starts sets its own).
         let required_csp = self.doc_mut(page).and_then(|mut p| p.committing_required_csp.take());
         let csp_sandbox = self.doc_mut(page).and_then(|mut p| p.committing_csp_sandbox.take());
+        let queued_sandbox = self.doc_mut(page).and_then(|mut p| p.committing_sandbox.take());
         // `pageswap` at the document being replaced, then it (and its frames) unloads.
         let cross_redirect = self.cross_origin_redirect_next.take() == Some(page);
         let vt_blocked = self.view_transition_blocked_next.take() == Some(page) || cross_redirect;
@@ -2961,7 +3069,8 @@ impl Browser {
         // Attribute changes do not alter the active document's policy. Apply
         // the owner and ancestor restrictions when the next document commits.
         let mut sandbox = if let Some(owner) = self.doc(page).and_then(|d| d.main_frame.owner) {
-            let mut flags = frames::Sandbox::parse(host.dom.borrow().get_attribute(owner, "sandbox").ok().flatten());
+            let mut flags = queued_sandbox
+                .unwrap_or_else(|| frames::Sandbox::parse(host.dom.borrow().get_attribute(owner, "sandbox").ok().flatten()));
             if let Some(parent) = &inherited {
                 flags.opaque |= parent.sandbox.opaque;
                 flags.scripts_disabled |= parent.sandbox.scripts_disabled;
@@ -3100,6 +3209,9 @@ impl Browser {
                     .then_some(unload_span),
             );
             p.nav.commit_document_at(&opts.url, entry_url, history, None);
+            if entry_url.starts_with("blob:") || entry_url.starts_with("data:") || entry_url.starts_with("about:") {
+                p.nav.set_current_local_required_csp(p.required_csp.clone());
+            }
             p.nav.set_document(Some((page_dom.dom.clone(), page_dom.document())));
             p.nav.set_page_dom(&page_dom);
             (p.main_frame.id.clone(), old, scripts.clone(), p.nav.clone(), (old_dom, replaced), initial_same_origin)
@@ -3140,6 +3252,7 @@ impl Browser {
             }
             _ => None,
         };
+        nav.clear_navigation_hooks_except(reused.as_ref().map(|r| r.id()));
         // A child frame's previous document stays usable while script of
         // other documents holds it (its parent's, through a saved
         // `contentDocument`): HTML only makes it not fully active. Its realms
@@ -3272,6 +3385,8 @@ impl Browser {
             self.bounce_page_closed(page);
         }
         let host = self.pages[pos].frames.clone();
+        let was_window_focused = host.window_has_focus();
+        let popup_creator = self.pages[pos].popup_creator;
         host.invalidate_focus(page.into(), false);
         host.retire_children(page.into());
         host.drain_retired_disposing();
@@ -3282,6 +3397,12 @@ impl Browser {
         let mut p = self.pages.remove(pos);
         if let Some((into, history, url)) = activation {
             self.adopt_tab(into, &mut p, history, url);
+        } else if was_window_focused {
+            if let Some(opener) = popup_creator {
+                if let Some(opener_host) = self.page(opener).map(|op| op.frames.clone()) {
+                    opener_host.set_window_focused(true);
+                }
+            }
         }
         if let Some(dom) = &p.main_frame.page_dom {
             dom.dispose();

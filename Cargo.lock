@@ -2996,6 +2996,7 @@ dependencies = [
  "precomputed-hash",
  "pyro-raster",
  "quick-xml",
+ "regex",
  "regress",
  "rustc-hash 2.1.3",
  "selectors",
@@ -3107,6 +3108,7 @@ dependencies = [
  "libjpeg-turbo-rs",
  "linebender_resource_handle",
  "moxcms",
+ "png",
  "rustc-hash 2.1.3",
  "xxhash-rust",
 ]
@@ -3146,6 +3148,7 @@ dependencies = [
  "stylo",
  "stylo_dom",
  "stylo_taffy",
+ "stylo_traits",
  "turbojpeg",
  "url",
  "xxhash-rust",

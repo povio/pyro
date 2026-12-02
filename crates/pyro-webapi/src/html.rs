@@ -1651,14 +1651,19 @@ fn aria_elements(page: &PageDom, el: NodeId, attr: &'static str, single: bool) -
 }
 
 fn set_aria_explicit(page: &PageDom, el: NodeId, attr: &'static str, elements: Option<Vec<NodeId>>) -> JsResult<()> {
+    let mirrored = elements.clone();
     let present = elements.is_some();
     page.aria_refs.borrow_mut().entry((el, attr)).or_default().explicit = elements;
     let mut dom = page.dom.borrow_mut();
-    if present {
+    let res = if present {
         dom.set_attribute(el, attr, "").js()
     } else {
         dom.remove_attribute(el, attr).js().map(|_| ())
+    };
+    if res.is_ok() {
+        dom.set_aria_explicit_refs(el, attr, mirrored);
     }
+    res
 }
 
 /// An Element argument of an element-reflecting setter.
@@ -1693,6 +1698,7 @@ fn reflect_aria_elements(def: &mut ClassDef<Element>) {
             );
         };
     }
+    aria_elements!("ariaActionsElements", "aria-actions");
     aria_elements!("ariaControlsElements", "aria-controls");
     aria_elements!("ariaDescribedByElements", "aria-describedby");
     aria_elements!("ariaDetailsElements", "aria-details");
@@ -1702,15 +1708,25 @@ fn reflect_aria_elements(def: &mut ClassDef<Element>) {
     aria_elements!("ariaOwnsElements", "aria-owns");
 }
 
-/// `FrozenArray<Element>?` getter: null without the attribute; the same frozen array while the
-/// elements stay the same.
+/// `FrozenArray<Element>?` getter: null without the attribute (or explicit IDL elements);
+/// the same frozen array while the elements stay the same.
 fn aria_elements_get<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId, attr: &'static str) -> JsResult<Value<'s>> {
     if page.dom.borrow().get_attribute(el, attr).ok().flatten().is_none() {
         return Ok(s.null());
     }
     let elements = aria_elements(page, el, attr, false);
+    aria_elements_frozen(s, page, el, attr, elements)
+}
+
+fn aria_elements_frozen<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    el: NodeId,
+    key: &'static str,
+    elements: Vec<NodeId>,
+) -> JsResult<Value<'s>> {
     let realm = s.realm_id();
-    if let Some((r, cached, array)) = page.aria_refs.borrow().get(&(el, attr)).and_then(|a| a.cache.as_ref()) {
+    if let Some((r, cached, array)) = page.aria_refs.borrow().get(&(el, key)).and_then(|a| a.cache.as_ref()) {
         if *r == realm && *cached == elements {
             return Ok(array.get(s));
         }
@@ -1722,9 +1738,53 @@ fn aria_elements_get<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId, attr: &'
     let array = s.array(&items)?.value();
     let freeze = s.global().get_atom("Object")?.as_object().expect("Object").get_atom("freeze")?;
     let array = freeze.as_object().expect("Object.freeze").call(None, &[array])?;
-    page.aria_refs.borrow_mut().entry((el, attr)).or_default().cache =
+    page.aria_refs.borrow_mut().entry((el, key)).or_default().cache =
         Some((realm, elements, pyro_js::Persistent::new(s, array)));
     Ok(array)
+}
+
+/// `ElementInternals` element-reference reflection (`ariaActionsElements`, etc.):
+/// stores explicit elements without mutating content attributes.
+pub(crate) fn internals_aria_elements_get<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    el: NodeId,
+    key: &'static str,
+) -> JsResult<Value<'s>> {
+    let Some(explicit) = page.aria_refs.borrow().get(&(el, key)).and_then(|r| r.explicit.clone()) else {
+        return Ok(s.null());
+    };
+    let elements = {
+        let dom = page.dom.borrow();
+        explicit
+            .into_iter()
+            .filter(|&t| dom.element(t).is_ok() && aria_reference_valid(&dom, el, t))
+            .collect()
+    };
+    aria_elements_frozen(s, page, el, key, elements)
+}
+
+pub(crate) fn internals_aria_elements_set(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    el: NodeId,
+    key: &'static str,
+    v: Value<'_>,
+) -> JsResult<()> {
+    if v.is_null() || v.is_undefined() {
+        page.aria_refs.borrow_mut().entry((el, key)).or_default().explicit = None;
+        return Ok(());
+    }
+    let list = v
+        .as_object()
+        .ok_or_else(|| JsError::Type("Failed to set the property: the value is not a sequence.".into()))?;
+    let len = to_u32(list.get_atom("length")?)?;
+    let mut elements = Vec::with_capacity(len as usize);
+    for i in 0..len {
+        elements.push(aria_element_arg(s, list.get_index(i)?, page)?);
+    }
+    page.aria_refs.borrow_mut().entry((el, key)).or_default().explicit = Some(elements);
+    Ok(())
 }
 
 fn aria_elements_set(s: &Scope<'_>, page: &Rc<PageDom>, el: NodeId, attr: &'static str, v: Value<'_>) -> JsResult<()> {
@@ -2009,6 +2069,11 @@ impl JsClass for HtmlElement {
             Ok(s.boolean(crate::editing::in_design_mode_content(&dom, n.id)))
         });
         def.getter("dataset", |s, n| Ok(collections::dataset(s, n.page(), n.id)?.value()));
+        def.accessor(
+            "editContext",
+            |s, n| crate::edit_context::get_element_edit_context(s, n.id),
+            |s, n, v| crate::edit_context::set_element_edit_context(s, n.page(), n.id, v),
+        );
         // [PutForwards=cssText]
         def.put_forwards("style", |s, n| Ok(crate::css::inline_style(s, n.page(), n.id)?.value()), "cssText");
         // CSS Typed OM: the inline declarations as a StylePropertyMap.
@@ -2397,7 +2462,17 @@ simple_class!(HtmlImageElement, "HTMLImageElement", HtmlElement, |def| {
     // pyro: a source in the list of available images is adopted first (`image_complete`).
     def.getter("naturalWidth", |s, n| Ok(s.number({ n.page().image_complete(n.id); n.page().dom.borrow() }.reported_natural_size(n.id).map_or(0.0, |(w, _)| w.trunc()))));
     def.getter("naturalHeight", |s, n| Ok(s.number({ n.page().image_complete(n.id); n.page().dom.borrow() }.reported_natural_size(n.id).map_or(0.0, |(_, h)| h.trunc()))));
-    def.getter("complete", |s, n| Ok(s.boolean(n.page().image_complete(n.id))));
+    def.getter("complete", |s, n| {
+        let owner = n
+            .page()
+            .dom
+            .borrow()
+            .node_document(n.id)
+            .ok()
+            .and_then(|d| crate::custom::document_page(n.page(), d))
+            .unwrap_or_else(|| n.page().clone());
+        Ok(s.boolean(owner.image_complete(n.id)))
+    });
     def.getter("currentSrc", |s, n| {
         // Between a relevant mutation and the microtask it queued, the current request is the
         // one before the mutation (WPT update-the-image-data/current-request-microtask*.html).
@@ -4659,19 +4734,19 @@ simple_class!(SvgSvgElement, "SVGSVGElement", SvgGraphicsElement, |def| {
                 "Failed to execute 'setCurrentTime' on 'SVGSVGElement': The provided float value is non-finite.".into(),
             ));
         }
-        crate::smil::set_current_time(n.page(), seconds);
+        crate::smil::set_current_time(n.page(), n.id, seconds);
         Ok(s.undefined())
     });
-    def.method("getCurrentTime", 0, |s, n, _a| Ok(s.number(crate::smil::current_time(n.page()))));
+    def.method("getCurrentTime", 0, |s, n, _a| Ok(s.number(crate::smil::current_time(n.page(), n.id))));
     def.method("pauseAnimations", 0, |s, n, _a| {
-        crate::smil::set_paused(n.page(), true);
+        crate::smil::set_paused(n.page(), n.id, true);
         Ok(s.undefined())
     });
     def.method("unpauseAnimations", 0, |s, n, _a| {
-        crate::smil::set_paused(n.page(), false);
+        crate::smil::set_paused(n.page(), n.id, false);
         Ok(s.undefined())
     });
-    def.method("animationsPaused", 0, |s, n, _a| Ok(s.boolean(crate::smil::paused(n.page()))));
+    def.method("animationsPaused", 0, |s, n, _a| Ok(s.boolean(crate::smil::paused(n.page(), n.id))));
     def.method("createSVGNumber", 0, |s, _n, _a| {
         collections::number_value(s, pyro_dom::svg_point_list::NumberItem::detached(0.0))
     });
@@ -4693,6 +4768,17 @@ simple_class!(SvgSvgElement, "SVGSVGElement", SvgGraphicsElement, |def| {
                 return Err(JsError::Type("The provided float value is non-finite.".into()));
             }
             let mut dom = n.page().dom.borrow_mut();
+            // SVG 2 § 5.1.2: `currentScale` is inert on a non-outermost `<svg>` element
+            // (WPT svg/struct/scripted/currentScale-outermost). An `<svg>` inside a
+            // `<foreignObject>` has an HTML parent and IS an outermost `<svg>`.
+            let outermost = dom
+                .parent_element(n.id)
+                .ok()
+                .flatten()
+                .map_or(true, |p| dom.element(p).map_or(true, |e| e.name.ns != markup5ever::ns!(svg)));
+            if !outermost {
+                return Ok(());
+            }
             let (tx, ty, _) = dom.svg_pan(n.id);
             dom.set_svg_pan(n.id, (tx, ty, scale as f32 as f64));
             Ok(())
@@ -4935,6 +5021,7 @@ static LEN_414: collections::SvgLengthAttr = collections::SvgLengthAttr { attr: 
 simple_class!(SvgImageElement, "SVGImageElement", SvgGraphicsElement, |def| {
     svg_aspect_ratio(def);
     svg_href(def);
+    reflect_cors!(def, "crossOrigin", "crossorigin");
     // As HTMLImageElement's, for the request of its href (SVG 2 / HTML image decode).
     def.method("decode", 0, |s, n, _a| crate::image_decode::decode(s, n.page(), n.id));
     def.getter("x", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_324)?.value()));
@@ -5656,9 +5743,42 @@ pub(crate) fn ready_state(page: &PageDom, doc: NodeId) -> &'static str {
     page.ready_state(doc)
 }
 
-pub(crate) fn document_cookie(page: &PageDom, doc: NodeId) -> String {
-    let url = page.dom.borrow().document_data(doc).map(|d| d.url.to_string()).unwrap_or_default();
-    let (Some(net), Ok(url)) = (page.net.borrow().clone(), pyro_net::Url::parse(&url)) else { return String::new() };
+fn cookie_url_for(page: &PageDom, doc: NodeId, realm_origin: Option<&str>) -> Option<pyro_net::Url> {
+    let (raw, fallback) = {
+        let dom = page.dom.borrow();
+        let raw = dom.document_data(doc).map(|d| d.url.to_string()).unwrap_or_default();
+        let fallback = dom.document_fallback_base_url(doc).ok().map(str::to_owned);
+        (raw, fallback)
+    };
+    if let Ok(url) = pyro_net::Url::parse(&raw) {
+        if matches!(url.scheme(), "http" | "https") {
+            return Some(url);
+        }
+    }
+    if raw == "about:blank" || raw.is_empty() {
+        if let Some(fb) = fallback {
+            if let Ok(url) = pyro_net::Url::parse(&fb) {
+                if matches!(url.scheme(), "http" | "https") {
+                    return Some(url);
+                }
+            }
+        }
+        if let Some(origin) = realm_origin.filter(|o| o.starts_with("http://") || o.starts_with("https://")) {
+            if let Ok(url) = pyro_net::Url::parse(&format!("{origin}/")) {
+                return Some(url);
+            }
+        }
+    }
+    None
+}
+
+pub(crate) fn document_cookie_in(page: &PageDom, doc: NodeId, realm_origin: Option<&str>) -> String {
+    if page.document() != doc || !page.is_fully_active() {
+        return String::new();
+    }
+    let (Some(net), Some(url)) = (page.net.borrow().clone(), cookie_url_for(page, doc, realm_origin)) else {
+        return String::new();
+    };
     // A third party without storage access sees no unpartitioned cookies (`crate::storage_access`).
     if page.cookie_blocking().is_some_and(|b| b.blocks(&url)) {
         return String::new();
@@ -5668,9 +5788,13 @@ pub(crate) fn document_cookie(page: &PageDom, doc: NodeId) -> String {
     jar.document_cookie_in(&url, pyro_net::cookies::now_secs(), page.cookie_partition_key().as_deref(), page.cookie_site_context())
 }
 
-pub(crate) fn set_document_cookie(page: &PageDom, doc: NodeId, value: &str) {
-    let url = page.dom.borrow().document_data(doc).map(|d| d.url.to_string()).unwrap_or_default();
-    let (Some(net), Ok(url)) = (page.net.borrow().clone(), pyro_net::Url::parse(&url)) else { return };
+pub(crate) fn set_document_cookie_in(page: &PageDom, doc: NodeId, realm_origin: Option<&str>, value: &str) {
+    if page.document() != doc || !page.is_fully_active() {
+        return;
+    }
+    let (Some(net), Some(url)) = (page.net.borrow().clone(), cookie_url_for(page, doc, realm_origin)) else {
+        return;
+    };
     if !matches!(url.scheme(), "http" | "https") || page.cookie_blocking().is_some_and(|b| b.blocks(&url)) {
         return;
     }
@@ -5781,6 +5905,7 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsR
     }
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
+    check_same_origin_for_open(page)?;
     let document = node_value(s, page, Some(n.id))?;
     // From a script the active parser is running: no-op.
     if (page.script_parser_active.get() || writes_to_network_parser(page, n.id)) && page.script_nesting.get() > 0 {
@@ -5790,7 +5915,28 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsR
     Ok(document)
 }
 
+/// HTML document open steps step 7: document's origin must be same-origin (not merely
+/// same-origin-domain) with the entry document's origin; bail out before any side effects.
+fn check_same_origin_for_open(page: &Rc<PageDom>) -> JsResult<()> {
+    if let Some(realm) = pyro_js::entry_realm() {
+        if let Ok(scope) = realm.scope() {
+            if let Ok(entry) = crate::target::page_of(&scope) {
+                let p_origin = page.origin_key();
+                let e_origin = entry.origin_key();
+                if !Rc::ptr_eq(&entry, page) && !p_origin.is_empty() && !e_origin.is_empty() && e_origin != p_origin {
+                    return Err(JsError::dom(
+                        "SecurityError",
+                        "Failed to execute 'open' on 'Document': Refused to open a cross-origin document.",
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
 fn open_document(page: &Rc<PageDom>, doc: NodeId) -> JsResult<()> {
+    check_same_origin_for_open(page)?;
     if network_parser_active(page, doc) {
         return Err(JsError::dom(
             "NotSupportedError",
@@ -5844,6 +5990,7 @@ fn open_document(page: &Rc<PageDom>, doc: NodeId) -> JsResult<()> {
     parser.enable_template_patches();
     *page.script_parser.borrow_mut() = Some(parser);
     page.script_parser_active.set(true);
+    page.script_parser_doc.set(Some(doc));
     page.script_parser_close.set(false);
     // The frame's document only: one made with createHTMLDocument (or
     // DOMParser) is no frame's, which neither loads again nor stops being
@@ -5901,7 +6048,7 @@ pub(crate) fn document_write<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>, ln: b
     if ln {
         text.push('\n');
     }
-    if !page.script_parser_active.get() && !writes_to_network_parser(page, n.id) {
+    if (!page.script_parser_active.get() || page.script_parser_doc.get() != Some(n.id)) && !writes_to_network_parser(page, n.id) {
         // No insertion point: ignored from an external or module script, else
         // an implicit open on a loaded document.
         if page.ignore_destructive_writes.get() > 0 {
@@ -5938,7 +6085,7 @@ pub(crate) fn document_close<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<
     let page = n.page();
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
-    if !page.script_parser_active.get() {
+    if !page.script_parser_active.get() || page.script_parser_doc.get() != Some(n.id) {
         return Ok(s.undefined());
     }
     if page.script_nesting.get() > 0 || writes_blocked(page, n.id) {
@@ -5963,6 +6110,7 @@ fn close_document(page: &Rc<PageDom>, doc: NodeId) {
     let Some(mut parser) = page.script_parser.borrow_mut().take() else { return };
     parser.end();
     page.script_parser_active.set(false);
+    page.script_parser_doc.set(None);
     crate::lifecycle::set_ready_state(page, doc, "interactive");
     // The frame's document only, as for `document_reopened`.
     if !page.hooks().filter(|_| doc == page.document()).is_some_and(|h| h.document_closed()) {
@@ -6062,6 +6210,28 @@ fn run_parser_script(page: &Rc<PageDom>, doc: NodeId, node: NodeId) -> JsResult<
             let _ = page.dom.borrow_mut().mark_script_started(node);
             return Ok(());
         }
+    }
+    // Trusted Types "prepare the script text" (matching loader.rs): when a parser-inserted
+    // script's child text was mutated by DOM APIs (e.g. during a split `document.write`),
+    // it no longer matches [[ScriptText]] and must pass through the default Trusted Types policy.
+    let mut info = info;
+    if crate::trusted_types::script_source_unverified(page, node, &info.inline_text) {
+        let Some(realm) = page.main_world_realm() else { return Ok(()) };
+        let scope = realm.scope()?;
+        let checked = std::mem::take(&mut info.inline_text);
+        let Some(source) = crate::trusted_types::script_source(&scope, page, node, &checked) else {
+            return Ok(());
+        };
+        let dom = page.dom.borrow();
+        let Ok(fresh) = dom.script_info(node) else { return Ok(()) };
+        if fresh.already_started || !dom.is_connected(node).unwrap_or(false) || fresh.inline_text != checked {
+            return Ok(());
+        }
+        if (fresh.src.is_none() && fresh.inline_text.is_empty()) || fresh.kind == ScriptKind::Data {
+            return Ok(());
+        }
+        info = fresh;
+        info.inline_text = source;
     }
     let _ = page.dom.borrow_mut().mark_script_started(node);
     // CSP `script-src-elem` for an inline script (its nonce, a hash, 'unsafe-inline'): blocked,

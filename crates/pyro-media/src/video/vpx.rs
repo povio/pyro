@@ -636,6 +636,8 @@ pub(super) struct Vpx {
     max_area: u64,
     /// WebCodecs output (BT.2020 pictures are refused: nothing here converts HDR).
     packet_output: bool,
+    webcodecs: bool,
+    limited_bt709: bool,
     declared: Option<Av1Color>,
     scratch: Vec<u8>,
     submitted: u64,
@@ -661,6 +663,19 @@ impl Vpx {
         Self::with_budget(vp9, max_area, packet, &PROCESS_BUDGET)
     }
 
+    pub(super) fn new_webcodecs(
+        vp9: bool,
+        max_area: u64,
+        color: Option<Av1Color>,
+        limited_bt709: bool,
+        webcodecs: bool,
+    ) -> Option<Vpx> {
+        let mut vpx = Self::with_budget(vp9, max_area, Some(color), &PROCESS_BUDGET)?;
+        vpx.limited_bt709 = limited_bt709;
+        vpx.webcodecs = webcodecs;
+        Some(vpx)
+    }
+
     pub(super) fn with_budget(vp9: bool, max_area: u64, packet: Option<Option<Av1Color>>, budget: &'static Budget) -> Option<Vpx> {
         WARM_UP.call_once(warm_up);
         if !sys::abi_matches() {
@@ -684,6 +699,8 @@ impl Vpx {
             track: Track::default(),
             max_area,
             packet_output: packet.is_some(),
+            webcodecs: false,
+            limited_bt709: false,
             declared: packet.flatten(),
             scratch: Vec::new(),
             submitted: 0,
@@ -795,7 +812,7 @@ impl Vpx {
 
     /// Converts the picture libvpx returned. `Ok(None)`: a format or colour description this decoder does not convert.
     /// `Err`: the picture does not fit what was read from the stream (a decoder bug), which ends the stream.
-    fn convert(&self, img: &sys::vpx_image_t, size: (u32, u32)) -> Result<Option<(u32, u32, Vec<u8>)>, String> {
+    fn convert(&self, img: &sys::vpx_image_t, size: (u32, u32)) -> Result<Option<(u32, u32, Vec<u8>, Option<&'static str>)>, String> {
         let bad = |what: &str| Err(format!("libvpx returned an inconsistent picture ({what})"));
         let (width, height) = (img.d_w, img.d_h);
         if (width, height) != size {
@@ -853,6 +870,34 @@ impl Vpx {
             slices[i] = unsafe { std::slice::from_raw_parts(img.planes[i], need) };
         }
         let Some((matrix, full_range, transfer)) = self.colour(img, height) else { return Ok(None) };
+        let native_bt709 = self.webcodecs
+            && !full_range
+            && (self.limited_bt709 || (self.vp9 && img.cs == sys::VPX_CS_BT_709 && img.range == 0));
+        if native_bt709 {
+            let yuv_format = match ((shift_x, shift_y), depth) {
+                ((1, 1), 8) => Some("I420"),
+                ((0, 0), 8) => Some("I444"),
+                ((1, 1), 10) => Some("I420P10"),
+                ((1, 1), 12) => Some("I420P12"),
+                ((0, 0), 10) => Some("I444P10"),
+                ((0, 0), 12) => Some("I444P12"),
+                _ => None,
+            };
+            if let Some(fmt_name) = yuv_format {
+                let total: usize = planes.iter().map(|&(cols, rows)| cols * rows * sample).sum();
+                let mut out = Vec::with_capacity(total);
+                for (i, &(cols, rows)) in planes.iter().enumerate() {
+                    let row_bytes = cols * sample;
+                    let stride = strides[i];
+                    let src = slices[i];
+                    for r in 0..rows {
+                        let start = r * stride;
+                        out.extend_from_slice(&src[start..start + row_bytes]);
+                    }
+                }
+                return Ok(Some((width, height, out, Some(fmt_name))));
+            }
+        }
         let picture = Picture {
             width: w,
             height: h,
@@ -863,7 +908,7 @@ impl Vpx {
             full_range,
             matrix,
         };
-        Ok(Some((width, height, yuv::to_rgba(&picture, transfer))))
+        Ok(Some((width, height, yuv::to_rgba(&picture, transfer), None)))
     }
 
     /// The matrix, range and output transfer of a picture; `None` for a colour description that is not converted
@@ -945,8 +990,15 @@ impl Decoder for Vpx {
             let img = unsafe { &*img };
             // A picture for a packet whose last frame is hidden is libvpx disagreeing with the header read here.
             let Some(size) = expected else { return Err("libvpx returned a picture for a hidden frame".into()) };
-            let image = if want(tag, img.d_w, img.d_h) { self.convert(img, size)? } else { None };
-            out.push(Decoded { tag, image });
+            let (image, native_yuv) = if want(tag, img.d_w, img.d_h) {
+                match self.convert(img, size)? {
+                    Some((w, h, bytes, fmt)) => (Some((w, h, bytes)), fmt),
+                    None => (None, None),
+                }
+            } else {
+                (None, None)
+            };
+            out.push(Decoded { tag, image, native_yuv });
             Ok(())
         });
         if result.is_err() {

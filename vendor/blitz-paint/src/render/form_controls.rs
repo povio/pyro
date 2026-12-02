@@ -16,6 +16,10 @@ impl ElementCx<'_, '_> {
             self.draw_bar_widget(scene);
             return;
         }
+        if self.node.local_name() == "audio" && self.node.attr(local_name!("controls")).is_some() {
+            self.draw_audio_controls(scene);
+            return;
+        }
         if self.node.local_name() == "select" {
             self.draw_select_arrow(scene);
             return;
@@ -353,11 +357,81 @@ impl ElementCx<'_, '_> {
         }
         let ring = track_rect.inset(-0.5).to_rounded_rect(half - 0.5);
         scene.stroke(&Stroke::new(1.0), transform, border, None, &ring);
-        if name == "input"
-            && let Some(x) = thumb_x
-        {
-            let radius = 8.0f64.min(thickness / 2.0);
-            scene.fill(Fill::NonZero, transform, fill, None, &Circle::new(Point::new(x, mid), radius));
+        if name == "input" {
+            // HTML § 4.10.5.1.13: range inputs with a `list` attribute referencing a `<datalist>`
+            // render tick marks along the slider track for each valid `<option>` value in [min, max].
+            if let Some(list_id) = self.node.attr(local_name!("list")).filter(|s| !s.is_empty())
+                && let Some(datalist_id) = self.context.dom.get_element_by_id(list_id)
+                && let Some(datalist) = self.context.dom.get_node(datalist_id)
+                && datalist.local_name() == "datalist"
+            {
+                let min = self.number_attr(local_name!("min")).unwrap_or(0.0);
+                let max = self.number_attr(local_name!("max")).unwrap_or(100.0).max(min);
+                if max > min {
+                    let tick_color = if dark {
+                        Color::from_rgba8(0xb0, 0xb0, 0xb0, 255)
+                    } else {
+                        Color::from_rgba8(0x55, 0x55, 0x55, 255)
+                    };
+                    let mut stack: Vec<blitz_dom::NodeId> = datalist.children.iter().rev().copied().collect();
+                    let tick_y0 = (mid + half + 1.0).min(thickness - 3.0).max(0.0);
+                    let tick_y1 = (tick_y0 + 3.0).min(thickness);
+                    while let Some(cid) = stack.pop() {
+                        let Some(child) = self.context.dom.get_node(cid) else { continue };
+                        let Some(child_el) = child.element_data() else { continue };
+                        if child_el.name.local == local_name!("option") && child_el.attr(local_name!("disabled")).is_none() {
+                            if let Some(v) = child_el
+                                .attr(local_name!("value"))
+                                .and_then(|s| s.trim().parse::<f64>().ok())
+                                .filter(|v| v.is_finite() && *v >= min && *v <= max)
+                            {
+                                let t_share = (v - min) / (max - min);
+                                let tx = x0 + 8.0 + t_share * (x1 - x0 - 16.0).max(0.0);
+                                let tick = kurbo::Rect::new(tx - 0.5, tick_y0, tx + 0.5, tick_y1);
+                                scene.fill(Fill::NonZero, transform, tick_color, None, &tick);
+                            }
+                        } else {
+                            stack.extend(child.children.iter().rev().copied());
+                        }
+                    }
+                }
+            }
+            if let Some(x) = thumb_x {
+                let radius = 8.0f64.min(thickness / 2.0);
+                scene.fill(Fill::NonZero, transform, fill, None, &Circle::new(Point::new(x, mid), radius));
+            }
+        }
+    }
+
+    /// pyro: native `<audio controls>` bar (HTML § 15.4.3): a pill-shaped media bar with a play
+    /// button and progress track inside the content box.
+    fn draw_audio_controls(&self, scene: &mut impl PaintScene) {
+        let content = self.frame.content_box;
+        if content.width() <= 0.0 || content.height() <= 0.0 {
+            return;
+        }
+        let dark = self.dark_color_scheme();
+        let bg = if dark { Color::from_rgba8(0x3b, 0x3b, 0x3b, 255) } else { Color::from_rgba8(0xf1, 0xf3, 0xf4, 255) };
+        let fg = if dark { Color::from_rgba8(0xe8, 0xea, 0xed, 255) } else { Color::from_rgba8(0x20, 0x21, 0x24, 255) };
+        let track_bg = if dark { Color::from_rgba8(0x5f, 0x63, 0x68, 255) } else { Color::from_rgba8(0xbd, 0xc1, 0xc6, 255) };
+        let radius = (content.height() / 2.0).min(27.0);
+        let pill = content.to_rounded_rect(radius);
+        scene.fill(Fill::NonZero, self.transform, bg, None, &pill);
+        let cy = content.y0 + content.height() / 2.0;
+        let play_x = content.x0 + 18.0;
+        if play_x + 12.0 < content.x1 {
+            let mut tri = BezPath::new();
+            tri.move_to((play_x, cy - 6.0));
+            tri.line_to((play_x + 10.0, cy));
+            tri.line_to((play_x, cy + 6.0));
+            tri.close_path();
+            scene.fill(Fill::NonZero, self.transform, fg, None, &tri);
+        }
+        let track_x0 = content.x0 + 44.0;
+        let track_x1 = content.x1 - 18.0;
+        if track_x1 > track_x0 + 8.0 {
+            let track = kurbo::Rect::new(track_x0, cy - 2.0, track_x1, cy + 2.0).to_rounded_rect(2.0);
+            scene.fill(Fill::NonZero, self.transform, track_bg, None, &track);
         }
     }
 }

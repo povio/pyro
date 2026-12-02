@@ -268,6 +268,10 @@ impl Browser {
     /// the policy it accepted and enforces (`DocumentState::enforce_required_csp`, which
     /// `begin_document` takes). Set right before the commit, by every path that commits a
     /// document in a child frame.
+    pub(crate) fn set_traverse_local_required_csp(&mut self, key: FrameKey, policy: String) {
+        self.traverse_local_required_csp.insert(key, policy);
+    }
+
     pub(crate) fn prepare_required_csp(&mut self, key: FrameKey, required: Option<String>, enforce: Option<String>) {
         if let Some(mut state) = self.doc_mut(key) {
             state.committing_required_csp = required;
@@ -1262,7 +1266,7 @@ mod tests {
             header_csp: header_csp.map(str::to_owned),
             allow_csp_from: allow_csp_from.map(str::to_owned),
             refresh: None,
-            content_language: None,
+            content_language: None, content_dpr: None,
             last_modified: None,
             reporting_endpoints: None, permissions_policy: None,
             connection_allowlist: None,
@@ -1283,6 +1287,7 @@ mod tests {
             partial: None,
             nosniff: false,
             opaque: false,
+            cors_same_origin: false,
         }
     }
 

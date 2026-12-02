@@ -164,6 +164,7 @@ impl html5ever::tree_builder::ElemName for ElemNameRef {
 }
 
 fn append_text(dom: &mut Dom, parent: u32, before: u32, text: &str) {
+    dom.append_script_text(parent, text);
     let prev = if before == NIL { dom.n(parent).last_child } else { dom.n(before).prev };
     if prev != NIL {
         if let NodeKind::Text(s) = &mut dom.n_mut(prev).kind {
@@ -176,6 +177,7 @@ fn append_text(dom: &mut Dom, parent: u32, before: u32, text: &str) {
     let owner = dom.n(parent).owner_doc;
     let t = dom.alloc_raw(NodeKind::Text(text.to_owned()), owner);
     dom.link_raw(t, parent, before);
+    dom.slots_after_child_change(parent, &[t]);
     // The parser's insertions are tree mutations for mutation observers.
     dom.queue_child_list(parent, &[t], &[], prev, before);
 }
@@ -232,6 +234,7 @@ fn insert_node(dom: &mut Dom, parent: u32, before: u32, child: NodeOrText<u32>) 
             dom.set_owner_raw(n, owner);
             let prev = if before == NIL { dom.n(parent).last_child } else { dom.n(before).prev };
             dom.link_raw(n, parent, before);
+            dom.slots_after_child_change(parent, &[n]);
             dom.queue_child_list(parent, &[n], &[], prev, before);
             dom.resources_after_parser_insert(n);
             if dom.internals.faces != 0 {
@@ -1943,8 +1946,9 @@ pub fn parse_contextual_fragment(dom: &mut Dom, context: NodeId, html: &str) -> 
 /// `createParserOptions` can give it: without `run_scripts` the scripts stay "already started"
 /// and never run; `filter` is a sanitizer.
 pub fn parse_contextual_fragment_with(dom: &mut Dom, context: NodeId, html: &str, run_scripts: bool, filter: Option<Rc<FragmentFilter>>) -> DomResult<NodeId> {
-    let frag = parse_fragment_with(dom, context, context, html, FragmentMode::Range, false, filter)?;
-    if !run_scripts {
+    let frag = parse_fragment_with(dom, context, context, html, FragmentMode::Range, run_scripts, filter)?;
+    let is_xml = dom.node_document(context).is_ok_and(|d| dom.is_xml_document(d));
+    if !run_scripts || !is_xml {
         return Ok(frag);
     }
     let scripts: Vec<u32> = dom
@@ -2088,7 +2092,7 @@ fn parse_fragment_with(
             mode,
             FragmentMode::Setter | FragmentMode::Insertion | FragmentMode::Range | FragmentMode::Modern { run_scripts: false }
         ) && filter.is_none()
-            && !scripts
+            && (!scripts || mode == FragmentMode::Range)
             && html.contains("<?")
             && !dom.is_xml_document(owner_id);
         let document_registry = dom.registry_idx(owner);

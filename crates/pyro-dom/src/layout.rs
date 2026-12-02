@@ -352,6 +352,7 @@ pub struct Layout {
     /// (page clock, ms) ([`Self::push_scroll`]).
     scroll_pushed: std::cell::Cell<Option<u64>>,
     scroll_pushed_at: std::cell::Cell<f64>,
+    timeline_epoch: std::cell::Cell<u64>,
     /// The snapped elements last told to the geometry source ([`Self::snapped_keys`]).
     snapped_pushed: std::cell::RefCell<Vec<(u64, (bool, bool))>>,
     /// Counts the changes of `snapped`; `snapped_pushed_at` is the count `snapped_pushed` was built at.
@@ -723,6 +724,7 @@ impl Layout {
             scroll_pushed: std::cell::Cell::new(None),
             snapped_pushed: Default::default(),
             scroll_pushed_at: std::cell::Cell::new(f64::NEG_INFINITY),
+            timeline_epoch: std::cell::Cell::new(0),
             element_scroll: FxHashMap::default(),
             scroll_directions: FxHashMap::default(),
             scroll_targets: FxHashMap::default(),
@@ -1073,6 +1075,71 @@ impl Layout {
         self.layout_box(dom, el).is_some()
     }
 
+    /// Resolve 1% of the nearest size query container ancestor's content box for a
+    /// container-relative length unit (`cqw`, `cqh`, `cqi`, `cqb`, `cqmin`, `cqmax`),
+    /// falling back to the small viewport size when no matching container exists
+    /// (CSS Conditional 5 § 5).
+    pub fn container_unit_px(&self, dom: &Dom, el: Option<NodeId>, unit: &str) -> f64 {
+        use style::values::specified::ContainerType;
+        let vp = self.viewport();
+        let (vw, vh) = (vp.width as f64 / 100.0, vp.height as f64 / 100.0);
+        let el_horiz = el
+            .and_then(|id| self.style.stylo_style(dom, id))
+            .is_none_or(|s| s.writing_mode.is_horizontal());
+
+        let find_axis = |axis: &str| -> f64 {
+            let mut cur = el.and_then(|id| dom.parent_element(id).ok().flatten());
+            while let Some(anc) = cur {
+                if let Some(style) = self.style.stylo_style(dom, anc) {
+                    let kind = style.get_box().slow_clone_container_type();
+                    let both = kind.intersects(ContainerType::SIZE);
+                    let inline = kind.intersects(ContainerType::INLINE_SIZE);
+                    if both || inline {
+                        let horiz = style.writing_mode.is_horizontal();
+                        let matches = match axis {
+                            "cqw" => both || (inline && horiz),
+                            "cqh" => both || (inline && !horiz),
+                            "cqi" => both || inline,
+                            "cqb" => both,
+                            _ => false,
+                        };
+                        if matches {
+                            if let Some(b) = self.layout_box(dom, anc) {
+                                let zoom = f64::from(style.effective_zoom.value());
+                                let zoom = if zoom > 0.0 { zoom } else { 1.0 };
+                                let cw = (b.client_width - b.padding[LEFT] - b.padding[RIGHT]).max(0.0) / zoom;
+                                let ch = (b.client_height - b.padding[TOP] - b.padding[BOTTOM]).max(0.0) / zoom;
+                                let dim = match axis {
+                                    "cqw" => cw,
+                                    "cqh" => ch,
+                                    "cqi" => if horiz { cw } else { ch },
+                                    "cqb" => if horiz { ch } else { cw },
+                                    _ => 0.0,
+                                };
+                                return dim / 100.0;
+                            }
+                        }
+                    }
+                }
+                cur = dom.parent_element(anc).ok().flatten();
+            }
+            match axis {
+                "cqw" => vw,
+                "cqh" => vh,
+                "cqi" => if el_horiz { vw } else { vh },
+                "cqb" => if el_horiz { vh } else { vw },
+                _ => 0.0,
+            }
+        };
+
+        match unit {
+            "cqw" | "cqh" | "cqi" | "cqb" => find_axis(unit),
+            "cqmin" => find_axis("cqi").min(find_axis("cqb")),
+            "cqmax" => find_axis("cqi").max(find_axis("cqb")),
+            _ => 0.0,
+        }
+    }
+
     /// Changes when DOM/style/viewport/focus/hover or a scroll offset changes.
     pub fn observation_stamp(&self, dom: &Dom) -> ((u64, u64, u32, u32), u64) {
         (self.style.observation_stamp(dom), self.scroll_generation)
@@ -1271,6 +1338,7 @@ impl Layout {
                     local,
                     "head" | "style" | "script" | "noscript" | "template" | "title" | "meta" | "link" | "base"
                         | "param" | "source" | "track" | "datalist" | "area" | "slot" | "dialog"
+                        | "option" | "optgroup"
                 ) || (local == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")))
                     || (!is_self && local == "details" && e.attr("open").is_none())
                 {
@@ -1391,10 +1459,50 @@ impl Layout {
             let (width, height) = self.untransformed_size(dom, el);
             return if axis == Axis::Width { width } else { height };
         }
-        self.layout_box(dom, el).map_or(0.0, |b| match axis {
+        let b = match self.layout_box(dom, el) {
+            Some(b) => b,
+            None => return 0.0,
+        };
+        let mut size = match axis {
             Axis::Width => b.client_width,
             Axis::Height => b.client_height,
-        })
+        };
+        // CSSOM View / csswg-drafts#13502: a text `<input>` clips its text at the content box in
+        // the inline axis, so `clientWidth` (horizontal) / `clientHeight` (vertical) excludes
+        // inline padding (whereas `<textarea>` keeps its padding box).
+        if let Some(vertical) = self.text_input_vertical(dom, el) {
+            let zoom = if self.is_root_container(dom, el) { 1.0 } else { self.effective_zoom(dom, el) };
+            let inline_axis = (axis == Axis::Height) == vertical;
+            if inline_axis {
+                let pad = if vertical {
+                    (b.padding[TOP] + b.padding[BOTTOM]) / zoom
+                } else {
+                    (b.padding[LEFT] + b.padding[RIGHT]) / zoom
+                };
+                size = (size - round_layout_unit(pad)).max(0.0);
+            }
+        }
+        size
+    }
+
+    fn text_input_vertical(&self, dom: &Dom, el: NodeId) -> Option<bool> {
+        let idx = dom.check(el).ok()?;
+        if self.html_local(dom, idx) != Some("input") {
+            return None;
+        }
+        let ty = dom.get_attribute(el, "type").ok().flatten().unwrap_or_default();
+        let non_text = matches!(
+            ty.to_ascii_lowercase().as_str(),
+            "hidden" | "checkbox" | "radio" | "range" | "button" | "submit" | "reset" | "image" | "color" | "file"
+        );
+        if non_text {
+            return None;
+        }
+        let vertical = self
+            .style
+            .stylo_style(dom, el)
+            .is_some_and(|s| s.writing_mode.is_vertical());
+        Some(vertical)
     }
 
     /// The content box size of `el` (an iframe's: its child document's
@@ -1512,29 +1620,39 @@ impl Layout {
                 source.force_own_hidden_contents(crate::snapshot::render_key(el));
             }
         }
-        let text = if axis == Axis::Width { self.text_control_scroll_width(dom, el) } else { None };
-        self.layout_box(dom, el).map_or(0.0, |b| match axis {
-            Axis::Width => b.scroll_width.max(b.client_width).max(text.unwrap_or(0.0)),
-            Axis::Height => b.scroll_height.max(b.client_height),
+        let text = self.text_control_scroll_size(dom, el, axis);
+        let text_input_vertical = self.text_input_vertical(dom, el);
+        self.layout_box(dom, el).map_or(0.0, |b| {
+            if let Some(vertical) = text_input_vertical {
+                let is_inline = (axis == Axis::Width) != vertical;
+                if is_inline {
+                    let (scroll, client, pad) = match axis {
+                        Axis::Width => (b.scroll_width, b.client_width, b.padding[LEFT] + b.padding[RIGHT]),
+                        Axis::Height => (b.scroll_height, b.client_height, b.padding[TOP] + b.padding[BOTTOM]),
+                    };
+                    let content_client = (client - pad).max(0.0);
+                    let content_scroll = (scroll - pad).max(0.0);
+                    return content_scroll.max(content_client).max(text.unwrap_or(0.0));
+                }
+            }
+            match axis {
+                Axis::Width => b.scroll_width.max(b.client_width).max(text.unwrap_or(0.0)),
+                Axis::Height => b.scroll_height.max(b.client_height).max(text.unwrap_or(0.0)),
+            }
         })
     }
 
-    /// The scrollable width of a single-line text `<input>`: its value's
-    /// width plus the padding. The value sits in an inner editor that
-    /// scrolls horizontally whatever the input's `overflow` is, and the
-    /// input's `scrollLeft` is that editor's (as in Chrome). `None` for
-    /// other elements and an empty value.
-    fn text_control_scroll_width(&self, dom: &Dom, el: NodeId) -> Option<f64> {
-        use crate::forms::InputType as T;
-        let e = dom.element(el).ok()?;
-        if !(e.is_html() && &*e.name.local == "input") {
-            return None;
-        }
-        if !matches!(dom.input_type(el).ok()?, T::Text | T::Search | T::Tel | T::Url | T::Email | T::Password) {
+    /// The scrollable inline size of a single-line text `<input>`: its value's
+    /// inline extent (excluding inline padding, per CSSWG #13502). The value sits
+    /// in an inner editor that scrolls along its inline axis whatever the input's
+    /// `overflow` is, and the input's `scrollLeft`/`scrollTop` is that editor's
+    /// (as in Chrome). `None` for other elements, the block axis, or an empty value.
+    fn text_control_scroll_size(&self, dom: &Dom, el: NodeId, axis: Axis) -> Option<f64> {
+        let vertical = self.text_input_vertical(dom, el)?;
+        if (axis == Axis::Width) == vertical {
             return None;
         }
         let value = dom.value(el).ok().filter(|v| !v.is_empty())?;
-        let b = self.layout_box(dom, el)?;
         let size = self.style.computed_font_size(dom, Some(el));
         // A fractional weight (`350.5`) reads as the default, as its
         // serialization did not parse as an integer.
@@ -1544,7 +1662,7 @@ impl Layout {
             .map(|s| s.get_font().font_weight.value())
             .filter(|w| w.fract() == 0.0)
             .map_or(400, |w| w as u16);
-        Some(crate::text_metrics::text_width(&value, size, weight) + b.padding[LEFT] + b.padding[RIGHT])
+        Some(crate::text_metrics::text_width(&value, size, weight))
     }
 
     /// The client rects of the UTF-16 range `[start, end)` of a text control's value (an
@@ -1608,26 +1726,29 @@ impl Layout {
 
     /// `scrollExtent` (Element.zig:1845-1858): how far `el` scrolls on
     /// `axis`; `None` for the root containers (the window scrolls).
-    fn scroll_extent(&self, dom: &Dom, el: NodeId, axis: Axis) -> Option<f64> {
-        if self.is_root_container(dom, el) && !self.body_potentially_scrollable(dom, el) {
-            return None;
-        }
-        // Only scroll containers scroll; others stay at 0 (as in Chrome).
+    /// Whether `el` is a scroll container on `axis` (clips overflow without `overflow: clip`, or is a
+    /// text control / `<textarea>`).
+    pub fn axis_scrolls(&self, dom: &Dom, el: NodeId, axis: Axis) -> bool {
         let clips = self.style.overflow_clip_axes(dom, el);
-        let text_control = axis == Axis::Width && self.text_control_scroll_width(dom, el).is_some();
-        // A `<textarea>` scrolls its text whatever its `overflow` computes to here (the UA
-        // sheet's `overflow: auto` in Chrome): lines that do not wrap scroll sideways.
+        let text_control = self.text_control_scroll_size(dom, el, axis).is_some();
         let textarea = dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "textarea");
         if !(if axis == Axis::Width { clips.x } else { clips.y }) && !text_control && !textarea {
-            return Some(0.0);
+            return false;
         }
-        // `overflow: clip` clips without making a scroll container: the axis does not scroll.
         let clip_only = self.style.stylo_style(dom, el).is_some_and(|s| {
             use style::values::computed::Overflow;
             let b = s.get_box();
             (if axis == Axis::Width { b.overflow_x } else { b.overflow_y }) == Overflow::Clip
         });
-        if clip_only && !text_control && !textarea {
+        !(clip_only && !text_control && !textarea)
+    }
+
+    fn scroll_extent(&self, dom: &Dom, el: NodeId, axis: Axis) -> Option<f64> {
+        if self.is_root_container(dom, el) && !self.body_potentially_scrollable(dom, el) {
+            return None;
+        }
+        // Only scroll containers scroll; others stay at 0 (as in Chrome).
+        if !self.axis_scrolls(dom, el, axis) {
             return Some(0.0);
         }
         // Chromium's maximum offset is its pixel-snapped scroll size less its
@@ -1641,6 +1762,31 @@ impl Layout {
         Some((self.metric(dom, el, scroll) - self.metric(dom, el, client)).max(0.0))
     }
 
+    /// Delta (`transitioned - base`, in CSS px) when `el` has a running CSS transition on
+    /// `left`/`top`/`width`/`height` (the layout engine samples no transitions, so offset metrics
+    /// adjust by the live transition delta).
+    fn transition_metric_delta(&self, dom: &Dom, el: NodeId, prop: &str, slot: usize) -> f64 {
+        let Some(crate::animation::TransitionValue::Style(sample)) = self.style.transition_value(el, prop) else {
+            return 0.0;
+        };
+        let Some(base) = self.style.stylo_style(dom, el) else { return 0.0 };
+        let px_of = |s: &style::properties::ComputedValues| -> Option<f32> {
+            use style::values::computed::{length::Size, position::Inset};
+            let pos = s.get_position();
+            match slot {
+                0 => match &pos.left { Inset::LengthPercentage(lp) => lp.to_length().map(|l| l.px()), _ => None },
+                2 => match &pos.top { Inset::LengthPercentage(lp) => lp.to_length().map(|l| l.px()), _ => None },
+                4 => match &pos.width { Size::LengthPercentage(lp) => lp.0.to_length().map(|l| l.px()), _ => None },
+                5 => match &pos.height { Size::LengthPercentage(lp) => lp.0.to_length().map(|l| l.px()), _ => None },
+                _ => None,
+            }
+        };
+        let Some(trans_px) = px_of(&sample) else { return 0.0 };
+        let base_px = px_of(&base).or_else(|| self.style.anchor_used(el).and_then(|used| used[slot]));
+        let Some(base_px) = base_px else { return 0.0 };
+        f64::from(trans_px - base_px) * f64::from(base.effective_zoom.value())
+    }
+
     /// `offsetWidth` / `offsetHeight` (Element.zig:1915-1927).
     /// Layout sizes, as Chromium's: a CSS transform on the element or an
     /// ancestor scales its client rect, not its `offsetWidth`.
@@ -1648,14 +1794,14 @@ impl Layout {
         if !self.is_visible(dom, el) {
             return 0.0;
         }
-        self.untransformed_size(dom, el).0
+        (self.untransformed_size(dom, el).0 + self.transition_metric_delta(dom, el, "width", 4)).max(0.0)
     }
 
     pub fn offset_height(&self, dom: &Dom, el: NodeId) -> f64 {
         if !self.is_visible(dom, el) {
             return 0.0;
         }
-        self.untransformed_size(dom, el).1
+        (self.untransformed_size(dom, el).1 + self.transition_metric_delta(dom, el, "height", 5)).max(0.0)
     }
 
     /// The border box's size before transforms (the engine's quads keep it);
@@ -1694,7 +1840,7 @@ impl Layout {
         if !self.is_visible(dom, el) {
             return 0.0;
         }
-        self.box_offset(dom, el).1
+        self.box_offset(dom, el).1 + self.transition_metric_delta(dom, el, "top", 2)
     }
 
     /// `offsetLeft` (Element.zig:1936-1941).
@@ -1702,7 +1848,7 @@ impl Layout {
         if !self.is_visible(dom, el) {
             return 0.0;
         }
-        self.box_offset(dom, el).0
+        self.box_offset(dom, el).0 + self.transition_metric_delta(dom, el, "left", 0)
     }
 
     /// An element metric as script reads it, pixel-snapped to whole pixels
@@ -1788,7 +1934,15 @@ impl Layout {
         }
         // (In the element's own CSS px: less its effective `zoom`.)
         let zoom = if self.is_root_container(dom, el) { 1.0 } else { self.effective_zoom(dom, el) };
-        self.layout_box(dom, el).map_or(0.0, |b| round_layout_unit(b.border[side] / zoom))
+        self.layout_box(dom, el).map_or(0.0, |b| {
+            let mut edge = b.border[side];
+            if let Some(vertical) = self.text_input_vertical(dom, el) {
+                if (side == LEFT && !vertical) || (side == TOP && vertical) {
+                    edge += b.padding[side];
+                }
+            }
+            round_layout_unit(edge / zoom)
+        })
     }
 
     /// `offsetParent`, including positioned ancestors styled through stylesheets.
@@ -1811,63 +1965,59 @@ impl Layout {
         // A fixed box has no offset parent unless an ancestor establishes its containing block (a transform,
         // filter, containment ...; CSSOM View §offsetParent, as Chromium does); then it is the nearest ancestor
         // that can hold an absolutely positioned box (WPT css-grid abspos/positioned-grid-items-should-not-take-up-space-001).
-        let fixed = self_position == Position::Fixed;
-        if fixed {
-            // The flat tree, so a fixed box in a shadow tree under a transformed host finds the host.
-            let mut ancestor = crate::style::flat_tree_parent_element(dom, idx);
-            loop {
-                let Some(i) = ancestor else { return None };
-                let a = dom.id_of(i);
-                if self.is_root_container(dom, a) {
-                    return None;
-                }
-                if self.computed(dom, a).contains_fixed {
-                    break;
-                }
-                ancestor = crate::style::flat_tree_parent_element(dom, i);
-            }
+        if self_position == Position::Fixed && !self.has_fixed_containing_block(dom, idx) {
+            return None;
         }
         let self_static = !self_position.is_positioned();
-        let mut node = dom.n(idx).parent;
-        while node != NIL {
-            match &dom.n(node).kind {
-                // this always pokes through the shadow dom
-                NodeKind::Fragment(f) if f.shadow.is_some() => {
-                    node = f.host;
-                    continue;
+        // Walk flat-tree ancestors so slotted elements see shadow-tree fixed ancestors (returning
+        // null when a viewport-fixed ancestor has no fixed containing block), while only returning
+        // candidates that are shadow-including ancestors of `el` (CSSOM View §offsetParent).
+        let mut cur = crate::style::flat_tree_parent_element(dom, idx);
+        while let Some(node) = cur {
+            let id = dom.id_of(node);
+            if self.position_of(dom, id) == Position::Fixed && !self.has_fixed_containing_block(dom, node) {
+                return None;
+            }
+            if dom.shadow_including_contains(id, el) {
+                let tag = self.html_local(dom, node);
+                if tag == Some("body") {
+                    return Some(id);
                 }
-                NodeKind::Element(_) => {}
-                _ => break,
+                if self.position_of(dom, id).is_positioned() {
+                    return Some(id);
+                }
+                // An ancestor that is the containing block of absolute descendants (a transform, filter,
+                // containment, `perspective`, `transform-style: preserve-3d` ...) is a candidate for any
+                // element, as Chromium's `CanContainAbsolutePositionObjects` (WPT offsetParent_element_test).
+                let holds_absolute = self.computed(dom, id).contains_absolute
+                    || self.style.stylo_style(dom, id).is_some_and(|style| {
+                        style.get_box().transform_style == style::computed_values::transform_style::T::Preserve3d
+                    });
+                if holds_absolute {
+                    return Some(id);
+                }
+                if self_static && matches!(tag, Some("td" | "th" | "table")) {
+                    return Some(id);
+                }
             }
-            let tag = self.html_local(dom, node);
-            if tag == Some("body") {
-                return Some(dom.id_of(node));
-            }
-            if self.position_of(dom, dom.id_of(node)).is_positioned() {
-                return Some(dom.id_of(node));
-            }
-            // An ancestor that is the containing block of absolute descendants (a transform, filter,
-            // containment, `perspective`, `transform-style: preserve-3d` ...) is a candidate for any
-            // element, as Chromium's `CanContainAbsolutePositionObjects` (WPT offsetParent_element_test).
-            let holds_absolute = self.computed(dom, dom.id_of(node)).contains_absolute
-                || self.style.stylo_style(dom, dom.id_of(node)).is_some_and(|style| {
-                    style.get_box().transform_style == style::computed_values::transform_style::T::Preserve3d
-                });
-            if holds_absolute {
-                return Some(dom.id_of(node));
-            }
-            // An absolutely positioned box too: its containing block is the ancestor a transform,
-            // `preserve-3d`, filter or containment makes one, as Chromium reports it (WPT css-transforms
-            // `preserve-3d-flat-grouping-properties-containing-block`).
-            if self_position == Position::Absolute && self.computed(dom, dom.id_of(node)).contains_absolute {
-                return Some(dom.id_of(node));
-            }
-            if self_static && matches!(tag, Some("td" | "th" | "table")) {
-                return Some(dom.id_of(node));
-            }
-            node = dom.n(node).parent;
+            cur = crate::style::flat_tree_parent_element(dom, node);
         }
         None
+    }
+
+    fn has_fixed_containing_block(&self, dom: &Dom, idx: u32) -> bool {
+        let mut ancestor = crate::style::flat_tree_parent_element(dom, idx);
+        while let Some(i) = ancestor {
+            let a = dom.id_of(i);
+            if self.is_root_container(dom, a) {
+                return false;
+            }
+            if self.computed(dom, a).contains_fixed {
+                return true;
+            }
+            ancestor = crate::style::flat_tree_parent_element(dom, i);
+        }
+        false
     }
 
     /// `el`'s computed `position` (`Static` without a style).
@@ -2093,9 +2243,23 @@ impl Layout {
         let sticky = self.sticky_map(dom);
         let (wx, wy) = (self.window_scroll.0 as f64, self.window_scroll.1 as f64);
         let mut best: Option<((f64, f64), u32, NodeId, f64)> = None;
+        let shadow_including_contains = |ancestor: NodeId, mut node: NodeId| -> bool {
+            loop {
+                if node == ancestor {
+                    return true;
+                }
+                if let Ok(Some(p)) = dom.parent(node) {
+                    node = p;
+                } else if let Ok(Some(host)) = dom.fragment_host(node) {
+                    node = host;
+                } else {
+                    return false;
+                }
+            }
+        };
         for (i, run) in result.text_runs.iter().enumerate() {
             if !dom.is_connected(run.node).unwrap_or(false)
-                || !dom.contains(within, run.node).unwrap_or(false)
+                || !shadow_including_contains(within, run.node)
                 || !selectable(run.node)
             {
                 continue;
@@ -2150,6 +2314,66 @@ impl Layout {
     /// flow content escapes with its out-of-flow ancestors.
     fn clipped_by_ancestor(&self, dom: &Dom, node: NodeId, mut out: impl FnMut(NodeId, ScrollAxes) -> bool) -> bool {
         self.for_each_clip(dom, node, &mut out)
+    }
+
+    /// Overflow clip rect of `el` in client coordinates, respecting `overflow-clip-margin` on axes
+    /// with `overflow: clip` (or paint containment without layout containment).
+    pub fn overflow_clip_rect(&self, dom: &Dom, el: NodeId) -> Rect {
+        let b = self.bounding_client_rect(dom, el);
+        let Some(lb) = self.layout_box(dom, el) else { return b };
+        let table = matches!(self.computed_style_value(dom, el, "display").trim(), "table" | "inline-table");
+        let base = if table {
+            b
+        } else {
+            Rect {
+                x: b.x + self.client_left(dom, el),
+                y: b.y + self.client_top(dom, el),
+                width: self.client_width(dom, el),
+                height: self.client_height(dom, el),
+            }
+        };
+        self.apply_overflow_clip_margin(dom, el, b, base, &lb)
+    }
+
+    fn apply_overflow_clip_margin(&self, dom: &Dom, el: NodeId, border_box: Rect, padding_box: Rect, lb: &LayoutBox) -> Rect {
+        use style::values::computed::Overflow;
+        use style::values::generics::box_::OverflowClipMarginBox;
+        use style::values::specified::box_::Contain;
+        let Some(s) = self.style.stylo_style(dom, el) else { return padding_box };
+        let contain = s.get_box().used_containment();
+        let paint_only = contain.contains(Contain::PAINT) && !contain.contains(Contain::LAYOUT);
+        let as_clip = |o: Overflow| if paint_only && o == Overflow::Visible { Overflow::Clip } else { o };
+        let (ox, oy) = (as_clip(s.get_box().overflow_x), as_clip(s.get_box().overflow_y));
+        if ox != Overflow::Clip && oy != Overflow::Clip {
+            return padding_box;
+        }
+        let cm = &s.get_margin().overflow_clip_margin;
+        let (il, it, ir, ib) = match cm.visual_box {
+            OverflowClipMarginBox::BorderBox => (0.0, 0.0, 0.0, 0.0),
+            OverflowClipMarginBox::PaddingBox => (lb.border[LEFT], lb.border[TOP], lb.border[RIGHT], lb.border[BOTTOM]),
+            OverflowClipMarginBox::ContentBox => (
+                lb.border[LEFT] + lb.padding[LEFT],
+                lb.border[TOP] + lb.padding[TOP],
+                lb.border[RIGHT] + lb.padding[RIGHT],
+                lb.border[BOTTOM] + lb.padding[BOTTOM],
+            ),
+        };
+        let m = cm.offset.px() as f64;
+        let (x, width) = if ox == Overflow::Clip {
+            let x0 = border_box.x + il - m;
+            let x1 = border_box.x + border_box.width - ir + m;
+            (x0, (x1 - x0).max(0.0))
+        } else {
+            (padding_box.x, padding_box.width)
+        };
+        let (y, height) = if oy == Overflow::Clip {
+            let y0 = border_box.y + it - m;
+            let y1 = border_box.y + border_box.height - ib + m;
+            (y0, (y1 - y0).max(0.0))
+        } else {
+            (padding_box.y, padding_box.height)
+        };
+        Rect { x, y, width, height }
     }
 
     /// [`Self::clipped_by_ancestor`]'s clips of `node` as hit testing reads
@@ -2525,7 +2749,39 @@ impl Layout {
         let Some(b) = self.layout_box(dom, el) else { return Rect::default() };
         let (kx, ky) = self.sticky_shift_lazy(dom, el);
         let (sx, sy) = if b.fixed { (0.0, 0.0) } else { (self.window_scroll.0 as f64, self.window_scroll.1 as f64) };
-        Rect { x: b.rect.x - sx - dx + kx, y: b.rect.y - sy - dy + ky, width: b.rect.width, height: b.rect.height }
+        let tx = self.transition_metric_delta(dom, el, "left", 0);
+        let ty = self.transition_metric_delta(dom, el, "top", 2);
+        let tw = self.transition_metric_delta(dom, el, "width", 4);
+        let th = self.transition_metric_delta(dom, el, "height", 5);
+        let (dx_tr, dy_tr) = self.transition_transform_delta(dom, el);
+        Rect {
+            x: b.rect.x - sx - dx + kx + tx + dx_tr,
+            y: b.rect.y - sy - dy + ky + ty + dy_tr,
+            width: (b.rect.width + tw).max(0.0),
+            height: (b.rect.height + th).max(0.0),
+        }
+    }
+
+    /// Translation delta (`transitioned - base`, in CSS px) when `el` has a running CSS transition
+    /// on `transform` (the layout engine samples no transitions into the cascade).
+    fn transition_transform_delta(&self, dom: &Dom, el: NodeId) -> (f64, f64) {
+        let Some(crate::animation::TransitionValue::Style(sample)) = self.style.transition_value(el, "transform") else {
+            return (0.0, 0.0);
+        };
+        let Some(base) = self.style.stylo_style(dom, el) else { return (0.0, 0.0) };
+        let (w, h) = self.untransformed_size(dom, el);
+        let reference = euclid::default::Rect::new(
+            euclid::default::Point2D::new(style::values::computed::CSSPixelLength::new(0.0), style::values::computed::CSSPixelLength::new(0.0)),
+            euclid::default::Size2D::new(style::values::computed::CSSPixelLength::new(w as f32), style::values::computed::CSSPixelLength::new(h as f32)),
+        );
+        let Ok((base_m, _)) = base.get_box().transform.to_transform_3d_matrix_f64(Some(&reference)) else {
+            return (0.0, 0.0);
+        };
+        let Ok((sample_m, _)) = sample.get_box().transform.to_transform_3d_matrix_f64(Some(&reference)) else {
+            return (0.0, 0.0);
+        };
+        let zoom = f64::from(base.effective_zoom.value());
+        ((sample_m.m41 - base_m.m41) * zoom, (sample_m.m42 - base_m.m42) * zoom)
     }
 
     fn hit_test_client_rect(&self, dom: &Dom, result: &LayoutResult, el: NodeId, cache: &mut HitTestGeometry) -> Rect {
@@ -3096,6 +3352,105 @@ impl Layout {
         key
     }
 
+    /// Paint-order key for a `::before` / `::after` pseudo-element of `el`, stepping `el`'s
+    /// [`Self::paint_chain`] with the pseudo-element's own positioning and stacking-context style.
+    fn pseudo_paint_key(
+        &self,
+        dom: &Dom,
+        result: &LayoutResult,
+        el: NodeId,
+        order: u32,
+        pstyle: &style::properties::ComputedValues,
+    ) -> Rc<[PaintEntry]> {
+        let mut state = self.paint_chain(dom, result, el);
+        let pos = pstyle.get_box().position;
+        let positioned = pos != PositionProperty::Static;
+        let z = if positioned {
+            match pstyle.get_position().z_index {
+                style::values::computed::ZIndex::Integer(n) => Some(n),
+                style::values::computed::ZIndex::Auto => None,
+            }
+        } else {
+            None
+        };
+        let transformed = !pstyle.get_box().transform.0.is_empty();
+        let translucent = pstyle.get_effects().opacity < 1.0;
+        let isolated = pstyle.get_box().isolation == style::computed_values::isolation::T::Isolate;
+        let context = matches!(pos, PositionProperty::Fixed | PositionProperty::Sticky)
+            || z.is_some()
+            || transformed
+            || translucent
+            || isolated;
+        if context {
+            let z = z.unwrap_or(0);
+            let layer = match z {
+                z if z < 0 => 1,
+                z if z > 0 => 4,
+                _ => 3,
+            };
+            let mut contexts = state.contexts.to_vec();
+            contexts.push((layer, z, order));
+            state.contexts = contexts.into();
+            state.positioned_layer = None;
+            state.own_layer = true;
+            state.flow_phase = 0;
+        } else if positioned {
+            state.positioned_layer = Some((3, 0, order));
+            state.own_layer = true;
+            state.flow_phase = 0;
+        } else {
+            state.own_layer = false;
+        }
+        let mut key: Vec<PaintEntry> = state.contexts.to_vec();
+        if let Some(layer) = state.positioned_layer {
+            key.push(layer);
+        }
+        let own = state.own_layer;
+        key.push((if own { 0 } else { 2 }, if own { 0 } else { state.flow_phase }, if own { 0 } else { order }));
+        key.into()
+    }
+
+    /// If `el` has a direct non-whitespace text child whose line boxes hold `(x, y)`, returns the
+    /// inline-content-phase paint key for that text (CSS 2.1 Appendix E: inline text paints over
+    /// non-positioned block descendants' backgrounds).
+    fn inline_text_paint_key(
+        &self,
+        dom: &Dom,
+        result: &LayoutResult,
+        el: NodeId,
+        x: f64,
+        y: f64,
+        ignore_x: bool,
+    ) -> Option<Rc<[PaintEntry]>> {
+        let mut child = dom.first_child(el).ok().flatten();
+        let mut hit_text = false;
+        while let Some(id) = child {
+            child = dom.next_sibling(id).ok().flatten();
+            if dom.node_type(id) != Ok(crate::NodeType::Text) {
+                continue;
+            }
+            if !dom.char_data(id).is_ok_and(|d| !d.trim().is_empty()) {
+                continue;
+            }
+            if let Some(tr) = self.text_rect(dom, id) {
+                if (ignore_x || (x >= tr.x && x < tr.x + tr.width)) && y >= tr.y && y < tr.y + tr.height {
+                    hit_text = true;
+                    break;
+                }
+            }
+        }
+        if !hit_text {
+            return None;
+        }
+        let chain = self.paint_chain(dom, result, el);
+        let mut key: Vec<PaintEntry> = chain.contexts.to_vec();
+        if let Some(layer) = chain.positioned_layer {
+            key.push(layer);
+        }
+        key.push((2, 1, result.get(el).map_or(0, |b| b.order)));
+        Some(key.into())
+    }
+
     /// The paint-order state after `el`'s ancestor chain (up
     /// `parentElement`, itself included): each box of the chain enters a
     /// stacking context, joins a z-auto positioned layer or paints in flow.
@@ -3388,6 +3743,18 @@ impl Layout {
         let (sx, sy) = (self.window_scroll.0 as f64, self.window_scroll.1 as f64);
         let key = source.transition_pseudo_owner_at(x + sx, y + sy)?;
         crate::geometry::node_of(dom, key).filter(|&owner| !self.style.is_inert(dom, owner))
+    }
+
+    /// pyro: collects CSS Painting API (`paint()`) invocation requests from the synced layout.
+    pub fn paint_worklet_requests(
+        &self,
+        dom: &Dom,
+        input_properties: &rustc_hash::FxHashMap<String, Vec<String>>,
+    ) -> Vec<crate::geometry::PaintWorkletRequest> {
+        let Some(source) = self.synced_geometry_source(dom) else {
+            return Vec::new();
+        };
+        source.paint_worklet_requests(dom, input_properties)
     }
 
     /// pyro: the originating element of the `::scroll-button()` the engine paints on top at
@@ -3795,7 +4162,14 @@ impl Layout {
             }) {
                 continue;
             }
-            let key = self.paint_key(dom, result, el);
+            let mut key = self.paint_key(dom, result, el);
+            if all.is_none() && self_hit && !svg_viewport {
+                if let Some(tkey) = self.inline_text_paint_key(dom, result, el, x, y, ignore_x) {
+                    if tkey > key {
+                        key = tkey;
+                    }
+                }
+            }
             if let (None, Some((top_key, top_node))) = (&all, &best) {
                 match depth_over(plane_depth, best_depth) {
                     Some(true) => {}
@@ -3813,12 +4187,13 @@ impl Layout {
                 }
             }
             let clipped = self.hit_test_clips(dom, result, el).iter().any(|&(a, clips)| {
-                if result.get(a).is_none() {
+                let Some(ab) = result.get(a) else {
                     return false;
-                }
+                };
                 let ar = self.hit_test_client_rect(dom, result, a, geometry);
-                let out_x = clips.x && !ignore_x && (x < ar.x || x > ar.x + ar.width);
-                let out_y = clips.y && (y < ar.y || y > ar.y + ar.height);
+                let clip_rect = self.apply_overflow_clip_margin(dom, a, ar, ar, ab);
+                let out_x = clips.x && !ignore_x && (x < clip_rect.x || x > clip_rect.x + clip_rect.width);
+                let out_y = clips.y && (y < clip_rect.y || y > clip_rect.y + clip_rect.height);
                 out_x || out_y
             });
             if !clipped {
@@ -3872,6 +4247,54 @@ impl Layout {
                 if let Some(target) = target.or_else(|| self_hit.then_some(el)) {
                     best = Some((key, target));
                     best_depth = plane_depth;
+                }
+                if !ignore_x && !svg_viewport {
+                    for (which, pseudo) in [
+                        (1u8, style::selector_parser::PseudoElement::Before),
+                        (2u8, style::selector_parser::PseudoElement::After),
+                    ] {
+                        let Some(prect) = self.pseudo_client_rect(dom, el, which) else { continue };
+                        if !inside(&prect) {
+                            continue;
+                        }
+                        let Some(pstyle) = self.style.stylo_pseudo_style(dom, el, &pseudo, false) else { continue };
+                        if pstyle.get_inherited_ui().pointer_events == style::computed_values::pointer_events::T::None
+                            || pstyle.get_inherited_box().visibility != style::computed_values::visibility::T::Visible
+                        {
+                            continue;
+                        }
+                        let pkey = self.pseudo_paint_key(dom, result, el, b.order, &pstyle);
+                        if let Some(list) = all.as_deref_mut() {
+                            let at = list
+                                .iter()
+                                .position(|e| {
+                                    if let Some(over) = depth_over(plane_depth, e.depth) {
+                                        return over;
+                                    }
+                                    let same_layer = same_paint_layer(&pkey, &e.key);
+                                    !(same_layer && dom.shadow_including_contains(el, e.el))
+                                        && (pkey >= e.key || (same_layer && dom.shadow_including_contains(e.el, el)))
+                                })
+                                .unwrap_or(list.len());
+                            list.insert(at, ListHit { key: pkey.clone(), el, chain: vec![el], depth: plane_depth });
+                        } else {
+                            let wins = match &best {
+                                None => true,
+                                Some((top_key, top_node)) => match depth_over(plane_depth, best_depth) {
+                                    Some(over) => over,
+                                    None => {
+                                        let same_layer = same_paint_layer(&pkey, top_key);
+                                        !(same_layer && dom.shadow_including_contains(el, *top_node))
+                                            && (pkey >= *top_key || (same_layer && dom.shadow_including_contains(*top_node, el)))
+                                    }
+                                },
+                            };
+                            if wins {
+                                best = Some((pkey, el));
+                                best_depth = plane_depth;
+                            }
+                        }
+                    }
                 }
             }
         }
@@ -4094,7 +4517,18 @@ impl Layout {
         let limit = |size: f64, visible: f64| (round_layout_unit(size) - round_layout_unit(visible)).clamp(0.0, i32::MAX as f64) as i32;
         let (mx, my) = (limit(w, vw), limit(h, vh));
         let x = if self.viewport_x_reversed(dom) { (-mx, 0) } else { (0, mx) };
-        (x, (0, my))
+        let y_reversed = {
+            let doc = self.style.document();
+            let root = dom.document_element(doc).ok().flatten();
+            let root_wm = root.and_then(|r| self.style.stylo_style(dom, r)).map(|s| s.writing_mode);
+            let wm = match root_wm {
+                Some(wm) if wm.is_vertical() => Some(wm),
+                _ => dom.body(doc).ok().flatten().and_then(|b| self.style.stylo_style(dom, b)).map(|s| s.writing_mode).or(root_wm),
+            };
+            wm.is_some_and(|wm| wm.is_vertical() && !wm.is_bidi_ltr())
+        };
+        let y = if y_reversed { (-my, 0) } else { (0, my) };
+        (x, y)
     }
 
     /// `window.scrollTo` (Window.zig:780-794): each given axis is clamped to
@@ -4331,10 +4765,20 @@ impl Layout {
     pub fn push_scroll_if_due(&self, now_ms: f64) {
         let last = self.scroll_pushed_at.get();
         if now_ms - last >= 16.0 {
-            if self.push_scroll() {
-                self.scroll_pushed_at.set(now_ms);
-            }
+            self.push_scroll();
+            self.scroll_pushed_at.set(now_ms);
+            self.bump_timeline_epoch();
         }
+    }
+
+    /// Monotonic frame epoch for scroll/view timeline snapshotting.
+    pub fn timeline_epoch(&self) -> u64 {
+        self.timeline_epoch.get()
+    }
+
+    /// Advances the scroll/view timeline snapshot epoch (called on animation frames and scroll pushes).
+    pub fn bump_timeline_epoch(&self) {
+        self.timeline_epoch.set(self.timeline_epoch.get().wrapping_add(1));
     }
 
     /// Records when the scroll offsets were last told ([`Self::push_scroll`]).
@@ -4594,7 +5038,18 @@ impl Layout {
             return unchanged;
         }
         let words: Vec<&str> = snap_type.split_whitespace().collect();
-        let mode = self.style.stylo_style(dom, styled).map_or_else(style::logical_geometry::WritingMode::horizontal_tb, |style| style.writing_mode);
+        let mode = {
+            let root_mode = self.style.stylo_style(dom, styled).map_or_else(style::logical_geometry::WritingMode::horizontal_tb, |style| style.writing_mode);
+            if scroller.is_none() && root_mode.is_horizontal() {
+                dom.body(doc)
+                    .ok()
+                    .flatten()
+                    .and_then(|body| self.style.stylo_style(dom, body))
+                    .map_or(root_mode, |style| style.writing_mode)
+            } else {
+                root_mode
+            }
+        };
         let (snap_x, snap_y) = snap_axes(words.first().copied().unwrap_or("none"), mode);
         let mandatory = words.get(1).copied() == Some("mandatory");
         // `pair` (CSS Scroll Snap 2): both axes snap to ONE area aligned on both.
@@ -5100,7 +5555,38 @@ impl Layout {
                 None => self.window_scroll,
             };
             let (tx, ty) = (Some(current.0 as i64), Some(current.1 as i64));
-            let alive = targets.map(|t| t.filter(|(el, _)| dom.is_connected(*el).unwrap_or(false)));
+            let mut alive = targets.map(|t| t.filter(|(el, _)| dom.is_connected(*el).unwrap_or(false)));
+            if let Some(peers) = self.snap_peers.get(&scroller) {
+                let doc = self.style.document();
+                let focused = dom.focused(doc).ok().flatten();
+                let url_target = dom.url_target_element(doc);
+                let contains = |ancestor: NodeId, desc: NodeId| {
+                    let mut cur = Some(desc);
+                    for _ in 0..256 {
+                        let Some(id) = cur else { break };
+                        if id == ancestor {
+                            return true;
+                        }
+                        cur = dom.parent(id).ok().flatten().or_else(|| dom.fragment_host(id).ok().flatten());
+                    }
+                    false
+                };
+                for axis in 0..2 {
+                    if peers[axis].len() <= 1 {
+                        continue;
+                    }
+                    let pick = |wanted: Option<NodeId>| {
+                        let wanted = wanted?;
+                        peers[axis]
+                            .iter()
+                            .copied()
+                            .find(|&(el, _)| dom.is_connected(el).unwrap_or(false) && contains(el, wanted))
+                    };
+                    if let Some(preferred) = pick(focused).or_else(|| pick(url_target)) {
+                        alive[axis] = Some(preferred);
+                    }
+                }
+            }
             let (mut x, mut y, mut chosen) = self.snap_positions(dom, scroller, current, tx, ty, Some(alive), None);
             // The box it snapped to has no snap position any more: the nearest one.
             if chosen[0].is_none() && chosen[1].is_none() {
@@ -5169,7 +5655,10 @@ impl Layout {
             .mandatory_snap_containers()
             .into_iter()
             .filter_map(|key| node_of(dom, key))
-            .filter(|&el| self.style.computed_value(dom, el, "scroll-snap-type").unwrap_or_default().ends_with("mandatory"))
+            .filter(|&el| {
+                let st = self.style.computed_value(dom, el, "scroll-snap-type").unwrap_or_default();
+                !st.is_empty() && st != "none"
+            })
             .collect();
         containers.sort_by_key(|k| (k.idx, k.gen));
         containers.dedup();
@@ -5198,12 +5687,13 @@ impl Layout {
                 }
             }
         }
-        // The viewport, when the root's `scroll-snap-type` snaps mandatorily.
+        // The viewport, when the root's `scroll-snap-type` snaps (mandatory or proximity).
         if !self.snapped.contains_key(&None) && !self.smooth_targets.contains(&None) {
-            let mandatory = root.is_some_and(|root| {
-                self.style.computed_value(dom, root, "scroll-snap-type").unwrap_or_default().ends_with("mandatory")
+            let snaps = root.is_some_and(|root| {
+                let st = self.style.computed_value(dom, root, "scroll-snap-type").unwrap_or_default();
+                !st.is_empty() && st != "none"
             });
-            if mandatory {
+            if snaps {
                 let (x, y) = self.window_scroll;
                 // (A snap that does not move it keeps its scroll target.)
                 let target = self.scroll_targets.get(&None).copied();
@@ -5706,6 +6196,9 @@ impl Layout {
             if (x, y) != (0, 0) {
                 self.element_scroll.insert(el, (x, y));
                 self.scroll_generation = self.scroll_generation.wrapping_add(1);
+                if !self.initial_target_moves.contains(&ScrollTarget::Container(el)) {
+                    self.initial_target_moves.push(ScrollTarget::Container(el));
+                }
                 moved = true;
             }
         }
@@ -5716,12 +6209,18 @@ impl Layout {
         }
         if self.window_scroll == (0, 0) && !self.viewport_initially_snapped {
             let doc = self.style.document();
-            let mandatory = dom.document_element(doc).ok().flatten().is_some_and(|root| {
-                self.style.computed_value(dom, root, "scroll-snap-type").unwrap_or_default().ends_with("mandatory")
+            let snaps = dom.document_element(doc).ok().flatten().is_some_and(|root| {
+                let st = self.style.computed_value(dom, root, "scroll-snap-type").unwrap_or_default();
+                !st.is_empty() && st != "none"
             });
-            if mandatory {
+            if snaps {
                 self.viewport_initially_snapped = true;
-                moved |= self.window_scroll_to(dom, Some(0), Some(0));
+                if self.window_scroll_to(dom, Some(0), Some(0)) {
+                    if !self.initial_target_moves.contains(&ScrollTarget::Viewport) {
+                        self.initial_target_moves.push(ScrollTarget::Viewport);
+                    }
+                    moved = true;
+                }
             }
         }
         moved
@@ -6646,7 +7145,7 @@ impl Layout {
             || self.in_hidden_contents(dom, el)
     }
 
-    fn in_hidden_contents(&self, dom: &Dom, el: NodeId) -> bool {
+    pub fn in_hidden_contents(&self, dom: &Dom, el: NodeId) -> bool {
         use style::values::specified::box_::ContentVisibility;
         let no_sheets = self.style.has_no_author_sheets(dom);
         let mut cur = flat_parent_element(dom, el);
@@ -6823,6 +7322,12 @@ impl Layout {
                 return String::new();
             }
         }
+        if pseudo.is_scroll_marker()
+            || *pseudo == style::selector_parser::PseudoElement::ScrollMarkerGroup
+            || pseudo.is_scroll_button()
+        {
+            self.push_scroll();
+        }
         let timing_pseudo = match pseudo {
             style::selector_parser::PseudoElement::Before => Some(crate::style::PseudoElement::Before),
             style::selector_parser::PseudoElement::After => Some(crate::style::PseudoElement::After),
@@ -6830,15 +7335,13 @@ impl Layout {
         };
         // Fast path for `getComputedStyle(el, '::before' | '::after').content`
         // (called by Playwright on every element during accessible-name walks):
-        // when no author stylesheets exist, or when Stylo recorded no generated
-        // `::before`/`::after` boxes in the document (and no pseudo transition
-        // targets `content`), `content` is always `"none"` without running a
-        // full Stylo pseudo-element cascade.
+        // when no author stylesheets exist (and no pseudo transition targets
+        // `content`), `content` is always `"none"` without running a full Stylo
+        // pseudo-element cascade.
         if let Some(p) = timing_pseudo {
             if name.eq_ignore_ascii_case("content")
-                && (self.style.has_no_author_sheets(dom)
-                    || (!self.style.may_have_generated_before_after(dom)
-                        && self.style.pseudo_transition_value(el, p, "content").is_none()))
+                && self.style.has_no_author_sheets(dom)
+                && self.style.pseudo_transition_value(el, p, "content").is_none()
             {
                 return "none".into();
             }
@@ -6951,7 +7454,7 @@ impl Layout {
                 }
             }
             // (The style's own typed value is the declared one, not the fallback option's used one.)
-            if !used_value && css.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '.') {
+            if !used_value && (matches!(name, "letter-spacing" | "animation-duration") || css.starts_with(|c: char| c.is_ascii_digit() || c == '-' || c == '.')) {
                 if let Some(value) = self.style.stylo_style(dom, el)
                     .and_then(|style| crate::stylo::precise_typed_numeric(&style, name, &css)) {
                     return Some(value);
@@ -7013,7 +7516,10 @@ impl Layout {
             "color" => return self.style.computed_color(dom, el).unwrap_or_default(),
             "visibility" => return self.style.computed_visibility(dom, el).map(str::to_owned).unwrap_or_default(),
             "pointer-events" if self.style.has_pointer_events_none(dom, el) => return "none".into(),
-            "text-transform" => return self.style.text_transform(dom, el).keyword().into(),
+            "text-transform" => {
+                return self.style.computed_value(dom, el, "text-transform")
+                    .unwrap_or_else(|| self.style.text_transform(dom, el).keyword().into());
+            }
             "overflow-x" | "overflow-y" | "overflow" => {
                 let x = self.style.used_value(dom, el, "overflow-x");
                 let y = self.style.used_value(dom, el, "overflow-y");
@@ -7122,13 +7628,18 @@ impl Layout {
                 // as Chromium reports it (`7px`, `50%`, `auto`).
                 return declared.unwrap_or_else(|| "auto".into());
             }
-            if self.style.style_overridden() && declared.as_deref().is_some_and(|v| v.starts_with("calc-size(") || matches!(v, "auto" | "min-content" | "max-content" | "fit-content" | "stretch")) {
+            if self.style.style_overridden() && declared.as_deref().is_some_and(|v| v.starts_with("calc-size(") || v.contains('%') || matches!(v, "auto" | "min-content" | "max-content" | "fit-content" | "stretch")) {
                 if let Some(size) = self.synced_geometry_source(dom).and_then(|source| {
                     let sampled = self.style.stylo_style(dom, el)?;
                     source.sampled_calc_size(crate::snapshot::render_key(el), name == "width", &sampled)
                 }) {
                     return format!("{}px", crate::computed::fmt_num(f64::from(size)));
                 }
+            }
+            // SVG 2: elements inside non-rendered SVG containers (e.g. `<pattern>`, `<defs>`,
+            // `<radialGradient>`) generate no layout boxes, so their computed value stands.
+            if crate::svg_geometry::has_non_rendered_svg_ancestor(dom, el) {
+                return declared.unwrap_or_else(|| "auto".into());
             }
             // SVG 2 geometry: a `rect`, `image` or `foreignObject` reports its used size (a percentage
             // resolved against the viewport, `auto` as 0).

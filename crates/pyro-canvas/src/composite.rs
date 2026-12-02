@@ -29,6 +29,48 @@ pub(crate) fn bounded(op: Composite) -> bool {
     )
 }
 
+/// Composites `shadow` and then `src` onto `dst` (same size, premultiplied) in f32
+/// without an intermediate 8-bit quantization between the shadow and the source.
+pub(crate) fn apply_with_shadow(dst: &mut [u8], shadow: &[u8], src: &[u8], alpha: f32, op: Composite, mask: Option<&[u8]>) {
+    let skip_transparent = bounded(op);
+    for (i, ((d, sh), s)) in dst.chunks_exact_mut(4).zip(shadow.chunks_exact(4)).zip(src.chunks_exact(4)).enumerate() {
+        let m = mask.map_or(255, |m| m[i]);
+        let do_sh = m != 0 && (!skip_transparent || sh[3] != 0);
+        let do_src = m != 0 && (!skip_transparent || s[3] != 0);
+        if !do_sh && !do_src {
+            continue;
+        }
+        let mut dv = [unit(d[0]), unit(d[1]), unit(d[2]), unit(d[3])];
+        if do_sh {
+            let sh_v = [unit(sh[0]) * alpha, unit(sh[1]) * alpha, unit(sh[2]) * alpha, unit(sh[3]) * alpha];
+            let out = pixel(sh_v, dv, op);
+            if m == 255 {
+                dv = out;
+            } else {
+                let mf = unit(m);
+                for k in 0..4 {
+                    dv[k] += (out[k] - dv[k]) * mf;
+                }
+            }
+        }
+        if do_src {
+            let s_v = [unit(s[0]) * alpha, unit(s[1]) * alpha, unit(s[2]) * alpha, unit(s[3]) * alpha];
+            let out = pixel(s_v, dv, op);
+            if m == 255 {
+                dv = out;
+            } else {
+                let mf = unit(m);
+                for k in 0..4 {
+                    dv[k] += (out[k] - dv[k]) * mf;
+                }
+            }
+        }
+        for k in 0..4 {
+            d[k] = byte(dv[k]);
+        }
+    }
+}
+
 /// Composites `src` onto `dst` (same size, premultiplied) with `alpha`, `op`
 /// and the clip `mask` (coverage per pixel).
 pub(crate) fn apply(dst: &mut [u8], src: &[u8], alpha: f32, op: Composite, mask: Option<&[u8]>) {

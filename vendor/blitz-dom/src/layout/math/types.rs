@@ -109,6 +109,12 @@ pub(crate) struct ChildMetrics {
     pub(crate) ascent: f32,
     /// From its baseline to the bottom of its margin box.
     pub(crate) descent: f32,
+    /// Ink ascent above the baseline (for MathML token elements, glyph ink bounds per MathML Core
+    /// § 3.2.1; equals `ascent` for other boxes).
+    pub(crate) ink_ascent: f32,
+    /// Ink descent below the baseline (for MathML token elements, glyph ink bounds per MathML Core
+    /// § 3.2.1; equals `descent` for other boxes).
+    pub(crate) ink_descent: f32,
     /// Its italic correction (CSS px), 0 unless its class set one (`MathLayout::italic_correction`).
     pub(crate) italic_correction: f32,
     /// Its own class, if it is a MathML box the driver built.

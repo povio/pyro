@@ -126,6 +126,30 @@ pub(crate) fn span_edge_widths_in(
     }
 }
 
+/// pyro: whether an inline box has non-zero inline-axis border or padding (Quirks Mode §3.3:
+/// such an empty inline box counts as content and contributes its strut to the line).
+fn span_has_inline_border_or_padding(style: &style::properties::ComputedValues) -> bool {
+    use style::values::computed::Length;
+    let (b, p) = (style.get_border(), style.get_padding());
+    let has_border = |w: &style::values::computed::BorderSideWidth, s: style::values::computed::BorderStyle| {
+        !s.none_or_hidden() && w.0.to_f32_px() > 0.0
+    };
+    let has_padding = |v: &style::values::computed::LengthPercentage| {
+        v.resolve(Length::new(0.0)).px() > 0.0 || v.has_percentage()
+    };
+    if style.writing_mode.is_vertical() {
+        has_border(&b.border_top_width, b.border_top_style)
+            || has_border(&b.border_bottom_width, b.border_bottom_style)
+            || has_padding(&p.padding_top.0)
+            || has_padding(&p.padding_bottom.0)
+    } else {
+        has_border(&b.border_left_width, b.border_left_style)
+            || has_border(&b.border_right_width, b.border_right_style)
+            || has_padding(&p.padding_left.0)
+            || has_padding(&p.padding_right.0)
+    }
+}
+
 /// pyro: the margins of an inline box on its inline-start and inline-end sides (CSS px,
 /// percentages against `basis`, `auto` 0): left and right (right and left when right-to-left), or
 /// in a vertical writing mode top and bottom (bottom and top when the inline direction is reversed).
@@ -418,10 +442,10 @@ pub(crate) fn build_inline_layout_into(
     inline_context_root_node_id: NodeId,
 ) {
     // pyro: built with the bidi formatting characters of `unicode-bidi` when they matter.
-    let built = build_inline_layout_with(nodes, layout_ctx, font_ctx, text_layout, scale, inline_context_root_node_id, false, &[], false);
+    let built = build_inline_layout_with(nodes, layout_ctx, font_ctx, text_layout, scale, inline_context_root_node_id, false, &[], &[], false);
     let bidi = !built;
     if bidi {
-        build_inline_layout_with(nodes, layout_ctx, font_ctx, text_layout, scale, inline_context_root_node_id, false, &[], true);
+        build_inline_layout_with(nodes, layout_ctx, font_ctx, text_layout, scale, inline_context_root_node_id, false, &[], &[], true);
     }
     // A line holding atomic inlines but no text still has its strut (CSS 2.1
     // 10.8.1): the root's font and line height. Parley makes no line height
@@ -436,7 +460,7 @@ pub(crate) fn build_inline_layout_into(
         // (The zero-width span an outside image marker adds to the first line is no text.)
         && text_layout.text.chars().all(|c| (c.is_whitespace() && c != '\n') || is_bidi_control(c) || c == '\u{2060}')
     {
-        build_inline_layout_with(nodes, layout_ctx, font_ctx, text_layout, scale, inline_context_root_node_id, true, &[], bidi);
+        build_inline_layout_with(nodes, layout_ctx, font_ctx, text_layout, scale, inline_context_root_node_id, true, &[], &[], bidi);
     }
 }
 
@@ -510,6 +534,9 @@ fn build_inline_layout_with(
     // pyro: the room annotations take beyond the content area of the spans that hold them (see
     // `TextAnnotation`), measured by a first build.
     annotation_space: &[(NodeId, parley::AnnotationSpace)],
+    // pyro: inline-axis extra space (start, end) in CSS px for `<ruby>` elements whose annotation
+    // is wider than their base after `ruby-overhang` is applied, measured by a first build.
+    ruby_extra: &[(NodeId, f32, f32)],
     bidi: bool,
 ) -> bool {
     // Get the inline context's root node's text styles
@@ -724,6 +751,7 @@ fn build_inline_layout_with(
     // pyro: ruby annotations and emphasis marks found on the way (see `TextAnnotation`).
     let annotations = &mut FoundAnnotations {
         space: annotation_space.to_vec(),
+        ruby_extra: ruby_extra.to_vec(),
         first_line: (text_layout.first_line_styles.clone(), text_layout.first_line_end.unwrap_or(usize::MAX)),
         ..Default::default()
     };
@@ -740,6 +768,7 @@ fn build_inline_layout_with(
     }
     if root_node.data.is_element_with_tag_name(&local_name!("ruby")) {
         annotations.ruby_base_start = Some(builder.text().len());
+        annotations.ruby_base_pending_ws = builder.has_pending_whitespace();
         annotations.ruby = Some(inline_context_root_node_id);
     }
     // The strut goes before the first in-flow inline box: trailing white
@@ -805,11 +834,27 @@ fn build_inline_layout_with(
             &mut bidi_scan,
         );
     }
+    // pyro: an `<option>` with a non-empty null-namespace `label` attribute displays that label
+    // instead of its descendant text (HTML § 4.10.10).
+    let option_label_text = root_node.element_data().and_then(|el| {
+        if el.name.ns == markup5ever::ns!(html) && el.name.local == local_name!("option") {
+            el.attrs()
+                .iter()
+                .find(|a| a.name.ns == markup5ever::ns!() && a.name.local == local_name!("label"))
+                .map(|a| a.value.as_str())
+                .filter(|v| !v.is_empty())
+        } else {
+            None
+        }
+    });
     let child_count = root_node.children.len();
     // pyro: the `display: contents` elements whose content an anonymous root holds, open as spans
     // (outermost first): their text takes their styles (`contents_ancestors`).
     let container = root_node.is_anonymous().then_some(root_node.parent).flatten();
     let mut open_contents: Vec<NodeId> = Vec::new();
+    if let Some(label) = option_label_text {
+        builder.push_text(label);
+    } else {
     for (index, child_id) in root_node.children.iter().copied().enumerate() {
         if container.is_some() {
             let chain = contents_ancestors(nodes, child_id, container);
@@ -856,6 +901,7 @@ fn build_inline_layout_with(
             bidi,
             &mut bidi_scan,
         );
+    }
     }
     for _ in open_contents.drain(..) {
         builder.pop_style_span();
@@ -925,6 +971,8 @@ fn build_inline_layout_with(
         if !changes.is_empty() {
             builder.set_first_line(text_layout.first_line_end.unwrap_or(usize::MAX), &changes);
             text_layout.first_line_layout = true;
+        } else if !text_layout.first_line_styles.is_empty() {
+            text_layout.first_line_layout = true;
         }
     }
 
@@ -936,17 +984,49 @@ fn build_inline_layout_with(
         builder.build_into_keeping_lines(&mut text_layout.layout)
     };
     text_layout.text_nodes = std::mem::take(text_nodes);
+    // pyro: the tab stops of preserved tabs (CSS Text 3 § 4.2). The tab's own style has the
+    // `tab-size`; a number counts in the advance of a space in the root's first available font
+    // (the block container's, not the tab's inline box) plus the root's letter and word spacing.
+    // A tab closer than 0.5ch to its stop goes on to the next. Set before ruby inline room and
+    // content widths are measured, as each layout of this text has the same stops.
+    if text_layout.text.contains('\t') {
+        let mut space_style = parley_style.clone();
+        space_style.letter_spacing = 0.0;
+        space_style.word_spacing = 0.0;
+        let mut advance_of = |text: &str| {
+            let mut builder = layout_ctx.tree_builder(font_ctx, scale, true, &space_style);
+            builder.push_text(text);
+            let mut layout = builder.build().0;
+            layout.break_all_lines(None);
+            layout.full_width()
+        };
+        // The space (U+0020) of the first font that has one: measured between two digits, as a
+        // font without spaces may still map U+00A0 (WPT css-text `tab-size-integer-005`).
+        let ch = advance_of("0");
+        let space = (advance_of("0 0") - 2.0 * ch).max(0.0)
+            + (parley_style.letter_spacing + parley_style.word_spacing) * scale;
+        text_layout.layout.set_tab_stops(space, ch / 2.0);
+    }
     // pyro: the annotations' own layouts, now that the builder has let go of the contexts. They
     // take room in their lines: the spans that hold them are built again with it.
     let built: Vec<(TextAnnotation, NodeId)> = std::mem::take(&mut annotations.found)
         .into_iter()
         .filter_map(|(node_id, kind, holder)| {
-            Some((build_annotation(nodes, layout_ctx, font_ctx, scale, node_id, kind)?, holder))
+            let fl_holder = match &kind {
+                TextAnnotationKind::Ruby { base } => annotations.first_line_style(holder, base.start),
+                _ => None,
+            };
+            Some((build_annotation(nodes, layout_ctx, font_ctx, scale, node_id, kind, fl_holder.as_deref())?, holder))
         })
         .collect();
-    let space = annotation_room(&built, scale);
+    let space = annotation_room(nodes, &built, scale);
+    let extra = if ruby_extra.is_empty() {
+        ruby_inline_room(nodes, &mut text_layout.layout, &text_layout.text, &built, scale)
+    } else {
+        Vec::new()
+    };
     text_layout.annotations = built.into_iter().map(|(annotation, _)| annotation).collect();
-    if annotation_space.is_empty() && !space.is_empty() {
+    if annotation_space.is_empty() && ruby_extra.is_empty() && (!space.is_empty() || !extra.is_empty()) {
         return build_inline_layout_with(
             nodes,
             layout_ctx,
@@ -956,6 +1036,7 @@ fn build_inline_layout_with(
             inline_context_root_node_id,
             strut_build,
             &space,
+            &extra,
             bidi,
         );
     }
@@ -984,29 +1065,6 @@ fn build_inline_layout_with(
         Box::new(layout)
     });
     text_layout.ellipsis_text = ellipsis.unwrap_or_default();
-    // pyro: the tab stops of preserved tabs (CSS Text 3 § 4.2). The tab's own style has the
-    // `tab-size`; a number counts in the advance of a space in the root's first available font
-    // (the block container's, not the tab's inline box) plus the root's letter and word spacing.
-    // A tab closer than 0.5ch to its stop goes on to the next. Set before the content widths are
-    // measured, as each layout of this text has the same stops.
-    if text_layout.text.contains('\t') {
-        let mut space_style = parley_style.clone();
-        space_style.letter_spacing = 0.0;
-        space_style.word_spacing = 0.0;
-        let mut advance_of = |text: &str| {
-            let mut builder = layout_ctx.tree_builder(font_ctx, scale, true, &space_style);
-            builder.push_text(text);
-            let mut layout = builder.build().0;
-            layout.break_all_lines(None);
-            layout.full_width()
-        };
-        // The space (U+0020) of the first font that has one: measured between two digits, as a
-        // font without spaces may still map U+00A0 (WPT css-text `tab-size-integer-005`).
-        let ch = advance_of("0");
-        let space = (advance_of("0 0") - 2.0 * ch).max(0.0)
-            + (parley_style.letter_spacing + parley_style.word_spacing) * scale;
-        text_layout.layout.set_tab_stops(space, ch / 2.0);
-    }
     text_layout.layout.set_line_height_quirk(nodes.line_height_quirk);
     text_layout.layout.set_central_baseline(central_baseline);
     // pyro: the shaped text's content widths, for every layout of it (`TextLayout::
@@ -1038,6 +1096,7 @@ fn build_inline_layout_with(
         scale: f32,
         node_id: NodeId,
         kind: TextAnnotationKind,
+        first_line_holder: Option<&style::properties::ComputedValues>,
     ) -> Option<TextAnnotation> {
         use style::values::computed::text::TextEmphasisPosition;
         use style::values::specified::text::RubyPosition;
@@ -1074,10 +1133,14 @@ fn build_inline_layout_with(
                 // pyro: `ruby-position` applies to the annotation container, which inherits it from
                 // the `<ruby>` (or is the `<rtc>`): an `<rt>`'s own value does not move it, as in
                 // Chromium (WPT css-inline `text-box-trim-ruby-start-001`).
-                let position = node
-                    .parent
-                    .and_then(|parent| nodes[parent].primary_styles())
-                    .map_or(itext.ruby_position, |parent| parent.get_inherited_text().ruby_position);
+                let position = first_line_holder
+                    .map(|s| s.get_inherited_text().ruby_position)
+                    .or_else(|| {
+                        node.parent
+                            .and_then(|parent| nodes[parent].primary_styles())
+                            .map(|parent| parent.get_inherited_text().ruby_position)
+                    })
+                    .unwrap_or(itext.ruby_position);
                 let under = matches!(position, RubyPosition::Under | RubyPosition::AlternateUnder);
                 (builder.build().0, under)
             }
@@ -1323,7 +1386,7 @@ fn build_inline_layout_with(
                         } else if annotations.is_ruby_annotation(tag_name) {
                             // pyro: a ruby annotation of the text since its base started, drawn
                             // over that text rather than in the line (`TextAnnotation`).
-                            annotations.annotate_ruby_base(node_id, builder.text().len());
+                            annotations.annotate_ruby_base(node_id, builder.text(), builder.has_pending_whitespace());
                             // pyro: its absolutely positioned descendants (its `::before` and
                             // `::after` too) are no annotation text: they are positioned as out of
                             // flow boxes of this line, at the annotation's place (WPT css-contain
@@ -1414,9 +1477,10 @@ fn build_inline_layout_with(
                                 annotations.enter(node_id, &style);
                             }
                             let is_ruby = *tag_name == local_name!("ruby");
-                            let outer_ruby = (annotations.ruby_base_start, annotations.ruby);
+                            let outer_ruby = (annotations.ruby_base_start, annotations.ruby_base_pending_ws, annotations.ruby);
                             if is_ruby {
                                 annotations.ruby_base_start = Some(builder.text().len());
+                                annotations.ruby_base_pending_ws = builder.has_pending_whitespace();
                                 annotations.ruby = Some(node_id);
                             }
 
@@ -1442,12 +1506,36 @@ fn build_inline_layout_with(
                             // pyro: the span's inline-axis margin, border and padding take space
                             // at its start and its end (CSS 2.1 9.4.2): an edge box at each, inside
                             // the span's style, when there is any.
-                            let (start_edge, end_edge, percent) =
+                            let (start_edge, end_edge, percent, has_inline_bp) =
                                 // pyro: on the first line, with its `::first-line` style there.
                                 match annotations.first_line_style(node_id, builder.text().len()) {
-                                    Some(s) => span_edge_widths_in(&s, 0.0),
-                                    None => node.primary_styles().map(|s| span_edge_widths_in(&s, 0.0)).unwrap_or_default(),
+                                    Some(s) => {
+                                        let (st, en, pct) = span_edge_widths_in(&s, 0.0);
+                                        (st, en, pct, span_has_inline_border_or_padding(&s))
+                                    }
+                                    None => node
+                                        .primary_styles()
+                                        .map(|s| {
+                                            let (st, en, pct) = span_edge_widths_in(&s, 0.0);
+                                            (st, en, pct, span_has_inline_border_or_padding(&s))
+                                        })
+                                        .unwrap_or((None, None, false, false)),
                                 };
+                            let (ruby_lead, ruby_trail) = if is_ruby {
+                                ruby_extra_of(&annotations.ruby_extra, node_id)
+                            } else {
+                                (0.0, 0.0)
+                            };
+                            let start_edge = if ruby_lead > 0.0 {
+                                Some(start_edge.unwrap_or(0.0) + ruby_lead)
+                            } else {
+                                start_edge
+                            };
+                            let end_edge = if ruby_trail > 0.0 {
+                                Some(end_edge.unwrap_or(0.0) + ruby_trail)
+                            } else {
+                                end_edge
+                            };
                             bidi_scan.percent_edges |= percent;
                             let scale = builder.scale();
                             let rtl = node.primary_styles().is_some_and(|style| {
@@ -1475,7 +1563,14 @@ fn build_inline_layout_with(
                                 builder.push_inline_box(edge(InlineBoxKind::SpanStart, start_edge.unwrap_or(0.0)));
                             }
                             // A span with such an edge is not empty: its line has the strut.
-                            if (start_edge.is_some() || end_edge.is_some()) && std::mem::take(strut) {
+                            // In quirks mode (Quirks Mode §3.3), non-zero inline border or padding
+                            // makes an inline box count as content (even if empty), while margin alone does not.
+                            if nodes.line_height_quirk {
+                                if has_inline_bp {
+                                    *strut = false;
+                                    builder.push_text("\u{2060}");
+                                }
+                            } else if (start_edge.is_some() || end_edge.is_some()) && std::mem::take(strut) {
                                 builder.push_text("\u{2060}");
                             }
 
@@ -1527,14 +1622,14 @@ fn build_inline_layout_with(
                             }
 
                             if is_ruby {
-                                (annotations.ruby_base_start, annotations.ruby) = outer_ruby;
+                                (annotations.ruby_base_start, annotations.ruby_base_pending_ws, annotations.ruby) = outer_ruby;
                             }
                             // pyro: a span that holds nothing still has its strut in the line (CSS
                             // 2.1 § 10.8: its font and line height count in the line's height).
                             if trim.contains(WhiteSpaceTrim::DISCARD_INNER) {
                                 builder.discard_pending_whitespace();
                             }
-                            if held == (builder.text().len(), bidi_scan.atomic_boxes) {
+                            if held == (builder.text().len(), bidi_scan.atomic_boxes) && !nodes.line_height_quirk {
                                 builder.push_empty_box_strut();
                                 bidi_scan.empty_box_struts = true;
                             }
@@ -1715,6 +1810,19 @@ fn build_inline_layout_with(
                             });
                             let before_break = node.forward(1).is_some_and(|next| next.is_line_break());
                             push_word_spaces(builder, &text, wst, newlines, before_break);
+                        } else if text.chars().any(|c| matches!(c, '\u{25B8}' | '\u{25C2}' | '\u{25BE}' | '\u{25B4}'))
+                            && node.parent.and_then(|p| nodes.get(p)).is_some_and(|p| {
+                                p.parent.and_then(|gp| nodes.get(gp)).is_some_and(|gp| gp.before() == Some(p.id) || gp.after() == Some(p.id))
+                            })
+                        {
+                            // pyro: disclosure triangle glyphs emitted by `counter(..., disclosure-*)`
+                            // (or styles extending them) live in the bundled Bullet font; without it,
+                            // test fonts like Ahem render all four triangles as identical `.notdef` boxes.
+                            builder.push_style_modification_span(&[parley::StyleProperty::FontFamily(
+                                BULLET_FONT_FAMILY.into(),
+                            )]);
+                            builder.push_text(&text);
+                            builder.pop_style_span();
                         } else {
                             builder.push_text(&text);
                         }
@@ -1736,6 +1844,9 @@ fn build_inline_layout_with(
 struct FoundAnnotations {
     /// Inside a `<ruby>`: where in the text the base of its next annotation starts.
     ruby_base_start: Option<usize>,
+    /// Whether `builder` had pending collapsible whitespace when `ruby_base_start` was recorded
+    /// (if flushed into the text before the ruby base, that leading space belongs before `<ruby>`).
+    ruby_base_pending_ws: bool,
     /// The innermost `<ruby>` the build is in.
     ruby: Option<NodeId>,
     /// `<rt>`s with the bases they annotate, and elements with `text-emphasis`, in tree order,
@@ -1743,6 +1854,9 @@ struct FoundAnnotations {
     found: Vec<(NodeId, TextAnnotationKind, NodeId)>,
     /// The room the annotations of each span take, from the build before.
     space: Vec<(NodeId, parley::AnnotationSpace)>,
+    /// pyro: extra inline-axis space (start, end) in CSS px for `<ruby>` spans whose annotation
+    /// is wider than their base after `ruby-overhang` is applied.
+    ruby_extra: Vec<(NodeId, f32, f32)>,
     /// pyro: `TextLayout::first_line_styles` and where the first line's text ends.
     first_line: (Vec<(NodeId, style::servo_arc::Arc<style::properties::ComputedValues>)>, usize),
 }
@@ -1772,10 +1886,15 @@ impl FoundAnnotations {
         self.ruby_base_start.is_some() && (*tag_name == local_name!("rt") || *tag_name == local_name!("rtc"))
     }
 
-    /// The annotation `node_id` of the text since the base started, up to `end`; the next base
-    /// starts there.
-    fn annotate_ruby_base(&mut self, node_id: NodeId, end: usize) {
-        let start = self.ruby_base_start.replace(end).unwrap_or(end);
+    /// The annotation `node_id` of the text since the base started, up to `text.len()`; the next
+    /// base starts there.
+    fn annotate_ruby_base(&mut self, node_id: NodeId, text: &str, has_pending_ws: bool) {
+        let end = text.len();
+        let mut start = self.ruby_base_start.replace(end).unwrap_or(end);
+        let had_pending = std::mem::replace(&mut self.ruby_base_pending_ws, has_pending_ws);
+        if had_pending && start < end && text.as_bytes()[start] == b' ' {
+            start += 1;
+        }
         let holder = self.ruby.unwrap_or(node_id);
         self.found.push((node_id, TextAnnotationKind::Ruby { base: start..end }, holder));
     }
@@ -1808,18 +1927,274 @@ fn space_of(space: &[(NodeId, parley::AnnotationSpace)], node_id: NodeId) -> par
     space.iter().find(|(id, _)| *id == node_id).map(|(_, space)| *space).unwrap_or_default()
 }
 
+/// pyro: extra inline-axis space (start, end) in CSS px for a `<ruby>` span.
+fn ruby_extra_of(extra: &[(NodeId, f32, f32)], node_id: NodeId) -> (f32, f32) {
+    extra.iter().find(|(id, _, _)| *id == node_id).map(|&(_, s, e)| (s, e)).unwrap_or((0.0, 0.0))
+}
+
+fn is_ruby_overhang_space(ch: char) -> bool {
+    matches!(
+        ch,
+        ' ' | '\t' | '\n' | '\r' | '\u{00A0}' | '\u{1680}' | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+/// Fullwidth closing punctuation whose trailing half is blank (a ruby AFTER it can overhang 0.5em).
+fn is_fullwidth_closing_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3001}' // 、
+            | '\u{3002}' // 。
+            | '\u{3009}' // 〉
+            | '\u{300B}' // 》
+            | '\u{300D}' // 」
+            | '\u{300F}' // 』
+            | '\u{3011}' // 】
+            | '\u{3015}' // 〕
+            | '\u{3017}' // 〗
+            | '\u{3019}' // 〙
+            | '\u{301B}' // 〛
+            | '\u{301E}' // 〞
+            | '\u{301F}' // 〟
+            | '\u{FF09}' // ）
+            | '\u{FF0C}' // ，
+            | '\u{FF0E}' // ．
+            | '\u{FF3D}' // ］
+            | '\u{FF5D}' // ｝
+            | '\u{FF60}' // ｠
+    )
+}
+
+/// Fullwidth opening punctuation whose leading half is blank (a ruby BEFORE it can overhang 0.5em).
+fn is_fullwidth_opening_punct(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{3008}' // 〈
+            | '\u{300A}' // 《
+            | '\u{300C}' // 「
+            | '\u{300E}' // 『
+            | '\u{3010}' // 【
+            | '\u{3014}' // 〔
+            | '\u{3016}' // 〖
+            | '\u{3018}' // 〘
+            | '\u{301A}' // 〚
+            | '\u{301D}' // 〝
+            | '\u{FF08}' // （
+            | '\u{FF3B}' // ［
+            | '\u{FF5B}' // ｛
+            | '\u{FF5F}' // ｟
+    )
+}
+
+/// Fullwidth middle dot / colon / semicolon with 0.25em blank space on each side.
+fn is_fullwidth_middle_dot(ch: char) -> bool {
+    matches!(ch, '\u{00B7}' | '\u{30FB}' | '\u{FF1A}' | '\u{FF1B}')
+}
+
+/// pyro: computes extra inline-axis start/end space (CSS px) needed for `<ruby>` spans whose
+/// annotation is wider than their base, accounting for `ruby-overhang` and `ruby-align`
+/// (CSS Ruby 1 § 4.1, § 4.2).
+fn ruby_inline_room(
+    nodes: &crate::NodeTree,
+    layout: &mut parley::Layout<TextBrush>,
+    text: &str,
+    built: &[(TextAnnotation, NodeId)],
+    scale: f32,
+) -> Vec<(NodeId, f32, f32)> {
+    use style::values::specified::text::{RubyAlign, RubyOverhang};
+    if !built.iter().any(|(a, _)| matches!(a.kind, TextAnnotationKind::Ruby { .. })) {
+        return Vec::new();
+    }
+    layout.break_all_lines(None);
+    let mut atoms: Vec<(std::ops::Range<usize>, f32)> = Vec::new();
+    for line in layout.lines() {
+        for item in line.items() {
+            let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+            let advances: Vec<f32> = glyph_run.glyphs().map(|g| g.advance).collect();
+            let mut idx = 0usize;
+            for (range, count) in glyph_run.atom_texts() {
+                let adv: f32 = advances.get(idx..idx + count).map_or(0.0, |a| a.iter().sum());
+                idx += count;
+                atoms.push((range, adv / scale));
+            }
+        }
+    }
+    if atoms.is_empty() {
+        return Vec::new();
+    }
+    // Track all ruby base ranges so `ruby-overhang: auto` does not overhang onto another ruby.
+    let ruby_ranges: Vec<std::ops::Range<usize>> = built
+        .iter()
+        .filter_map(|(a, _)| match &a.kind {
+            TextAnnotationKind::Ruby { base } => Some(base.clone()),
+            _ => None,
+        })
+        .collect();
+    let in_any_ruby = |pos: usize| ruby_ranges.iter().any(|r| r.contains(&pos));
+
+    let mut out: Vec<(NodeId, f32, f32)> = Vec::new();
+    for (annotation, holder) in built {
+        let TextAnnotationKind::Ruby { base } = &annotation.kind else {
+            continue;
+        };
+        if base.is_empty() {
+            continue;
+        }
+        let (_, _, rt_inline_start, rt_inline_end) = nodes[annotation.node_id]
+            .primary_styles()
+            .map_or((0.0, 0.0, 0.0, 0.0), |s| ruby_box_edges(&s));
+        let rt_width = annotation.layout.full_width() / scale + rt_inline_start + rt_inline_end;
+        if rt_width <= 0.0 {
+            continue;
+        }
+        let mut base_width = 0.0f32;
+        let mut first_atom_idx: Option<usize> = None;
+        let mut last_atom_idx: Option<usize> = None;
+        for (i, (range, adv)) in atoms.iter().enumerate() {
+            if range.start >= base.start && range.start < base.end {
+                base_width += *adv;
+                if first_atom_idx.is_none() {
+                    first_atom_idx = Some(i);
+                }
+                last_atom_idx = Some(i);
+            }
+        }
+        let excess = rt_width - base_width;
+        if excess <= 0.01 {
+            continue;
+        }
+        let ruby_style = nodes[*holder].primary_styles();
+        let ruby_align = ruby_style.as_deref().map_or(RubyAlign::SpaceAround, |s| s.get_inherited_text().ruby_align);
+        let ruby_overhang = ruby_style.as_deref().map_or(RubyOverhang::Auto, |s| s.get_inherited_text().ruby_overhang);
+        let base_font_size = ruby_style
+            .as_deref()
+            .map_or(0.0, |s| s.get_font().font_size.computed_size().px());
+        let rt_font_size = nodes[annotation.node_id]
+            .primary_styles()
+            .map_or(0.0, |s| s.get_font().font_size.computed_size().px());
+
+        let (mut lead, mut trail) = match ruby_align {
+            RubyAlign::Start => (0.0, excess),
+            _ => (excess / 2.0, excess / 2.0),
+        };
+
+        // Measure overhang before the ruby base.
+        if lead > 0.0 && let Some(first_idx) = first_atom_idx {
+            let mut overhang = 0.0f32;
+            let mut i = first_idx;
+            while i > 0 {
+                i -= 1;
+                let (range, adv) = &atoms[i];
+                let Some(ch) = text.get(range.clone()).and_then(|s| s.chars().next()) else {
+                    break;
+                };
+                if is_ruby_overhang_space(ch) {
+                    overhang += *adv;
+                    continue;
+                }
+                if is_fullwidth_closing_punct(ch) {
+                    overhang += if base_font_size > 0.0 { (0.5 * base_font_size).min(*adv) } else { *adv * 0.5 };
+                } else if is_fullwidth_middle_dot(ch) {
+                    overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
+                } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
+                    overhang += (0.5 * rt_font_size).min(*adv);
+                }
+                break;
+            }
+            lead = (lead - overhang).max(0.0);
+        }
+
+        // Measure overhang after the ruby base.
+        if trail > 0.0 && let Some(last_idx) = last_atom_idx {
+            let mut overhang = 0.0f32;
+            let mut i = last_idx + 1;
+            while i < atoms.len() {
+                let (range, adv) = &atoms[i];
+                let Some(ch) = text.get(range.clone()).and_then(|s| s.chars().next()) else {
+                    break;
+                };
+                if is_ruby_overhang_space(ch) {
+                    overhang += *adv;
+                    i += 1;
+                    continue;
+                }
+                if is_fullwidth_opening_punct(ch) {
+                    overhang += if base_font_size > 0.0 { (0.5 * base_font_size).min(*adv) } else { *adv * 0.5 };
+                } else if is_fullwidth_middle_dot(ch) {
+                    overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
+                } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
+                    overhang += (0.5 * rt_font_size).min(*adv);
+                }
+                break;
+            }
+            trail = (trail - overhang).max(0.0);
+        }
+
+        if lead > 0.0 || trail > 0.0 {
+            if let Some(entry) = out.iter_mut().find(|(id, _, _)| *id == *holder) {
+                entry.1 = entry.1.max(lead);
+                entry.2 = entry.2.max(trail);
+            } else {
+                out.push((*holder, lead, trail));
+            }
+        }
+    }
+    out
+}
+
+/// pyro: returns `(over, under, inline_start, inline_end)` margin+padding+border (CSS px) for a
+/// ruby annotation box, respecting its writing mode.
+fn ruby_box_edges(style: &style::properties::ComputedValues) -> (f32, f32, f32, f32) {
+    let m = style.get_margin();
+    let p = style.get_padding();
+    let b = style.get_border();
+    let margin = |v: &style::values::generics::length::GenericMargin<style::values::computed::LengthPercentage>| match v {
+        style::values::generics::length::GenericMargin::LengthPercentage(lp) => lp.to_length().map_or(0.0, |l| l.px()),
+        _ => 0.0,
+    };
+    let border = |s: style::values::specified::BorderStyle, w: f32| {
+        if matches!(s, style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden) {
+            0.0
+        } else {
+            w
+        }
+    };
+    let top = margin(&m.margin_top) + p.padding_top.0.to_length().map_or(0.0, |l| l.px()) + border(b.border_top_style, b.border_top_width.0.to_f32_px());
+    let bottom = margin(&m.margin_bottom) + p.padding_bottom.0.to_length().map_or(0.0, |l| l.px()) + border(b.border_bottom_style, b.border_bottom_width.0.to_f32_px());
+    let left = margin(&m.margin_left) + p.padding_left.0.to_length().map_or(0.0, |l| l.px()) + border(b.border_left_style, b.border_left_width.0.to_f32_px());
+    let right = margin(&m.margin_right) + p.padding_right.0.to_length().map_or(0.0, |l| l.px()) + border(b.border_right_style, b.border_right_width.0.to_f32_px());
+    let wm = style.writing_mode;
+    if !wm.is_vertical() {
+        if wm.is_bidi_ltr() { (top, bottom, left, right) } else { (top, bottom, right, left) }
+    } else if wm.is_sideways() && wm.is_vertical_lr() {
+        if wm.is_bidi_ltr() { (left, right, bottom, top) } else { (left, right, top, bottom) }
+    } else if wm.is_bidi_ltr() {
+        (right, left, top, bottom)
+    } else {
+        (right, left, bottom, top)
+    }
+}
+
 /// pyro: the room the annotations each span holds take beyond its content area (CSS px): the
 /// content area of each annotation (laid out at `scale`), over or under the text as it is drawn, on
 /// top of those of the annotations before it whose bases overlap its own on the same side (nested
 /// ruby: an annotation of a base that has one goes outside it).
-fn annotation_room(built: &[(TextAnnotation, NodeId)], scale: f32) -> Vec<(NodeId, parley::AnnotationSpace)> {
+fn annotation_room(nodes: &crate::NodeTree, built: &[(TextAnnotation, NodeId)], scale: f32) -> Vec<(NodeId, parley::AnnotationSpace)> {
     let mut space: Vec<(NodeId, parley::AnnotationSpace)> = Vec::new();
     let mut stacked: Vec<f32> = Vec::with_capacity(built.len());
     for (index, (annotation, holder)) in built.iter().enumerate() {
-        let height = annotation.layout.lines().next().map_or(0.0, |line| {
+        let mut height = annotation.layout.lines().next().map_or(0.0, |line| {
             let metrics = line.metrics();
             (metrics.content_block_max_coord - metrics.content_block_min_coord) / scale
         });
+        if matches!(annotation.kind, TextAnnotationKind::Ruby { .. }) {
+            if let Some(style) = nodes[annotation.node_id].primary_styles() {
+                let (over, under, _, _) = ruby_box_edges(&style);
+                height += over + under;
+            }
+        }
         let inside = built[..index]
             .iter()
             .zip(&stacked)

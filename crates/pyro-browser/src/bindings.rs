@@ -229,6 +229,15 @@ impl PageHooks for Hooks {
         crate::update_same_origin_frame_documents_of(&host, top.as_ref(), self.page, owners);
     }
 
+    fn refresh_transition_frame_documents(&self) -> Vec<pyro_dom::geometry::TransitionFrame> {
+        let Some(host) = self.frames.upgrade() else { return Vec::new() };
+        if !host.matches(self.page, &self.loader) {
+            return Vec::new();
+        }
+        let top = host.page_dom(FrameKey { page: self.page.page, child: None });
+        crate::update_descendant_frame_documents_of(&host, top.as_ref(), self.page)
+    }
+
     fn frame_detached(&self) -> bool {
         // Only a child frame can leave its page.
         self.page.child.is_some()
@@ -244,6 +253,10 @@ impl PageHooks for Hooks {
 
     fn is_focused(&self) -> bool {
         self.frames.upgrade().is_some_and(|host| host.is_focused(self.page, &self.loader))
+    }
+
+    fn window_has_focus(&self) -> bool {
+        self.frames.upgrade().is_some_and(|host| host.document_has_focus(self.page, &self.loader))
     }
 
     fn request_focus(&self, target: pyro_webapi::FocusTarget, token: &pyro_webapi::FocusTransition) -> bool {
@@ -668,9 +681,24 @@ impl PageHooks for Hooks {
         if let Some(host) = self.frames.upgrade() {
             if host.matches(self.page, &self.loader) {
                 if let Some(frame) = host.frame(self.page) {
-                    crate::loader::prepare_inserted_script(&frame, node);
+                    crate::loader::prepare_inserted_script(&frame, self.page, node, &self.sched);
                 }
             }
+        }
+    }
+    fn scroll_frame_into_view(&self) {
+        let Some(host) = self.frames.upgrade() else { return };
+        let mut key = self.page;
+        while key.child.is_some() {
+            let owner = host.frame(key).and_then(|f| f.owner);
+            let parent = host.parent_key(key);
+            if parent == key {
+                break;
+            }
+            if let (Some(owner), Some(parent_dom)) = (owner, host.frame(parent).and_then(|f| f.page_dom)) {
+                pyro_webapi::layout_api::scroll_element_into_view(&parent_dom, owner);
+            }
+            key = parent;
         }
     }
     fn iframe_disconnected(&self, node: pyro_dom::NodeId) {
@@ -731,6 +759,9 @@ impl PageHooks for Hooks {
     ) -> pyro_js::JsResult<Option<pyro_js::Value<'s>>> {
         let Some(host) = self.frames.upgrade() else { return Ok(Some(scope.null())) };
         let Some(key) = host.owner(node) else { return Ok(Some(scope.null())) };
+        if host.container_removed(key) {
+            return Ok(Some(scope.null()));
+        }
         host.document_value(scope, self.page, key).map(Some)
     }
     fn sibling_realms(&self, scope: &pyro_js::Scope<'_>) -> Vec<pyro_js::Realm> {
@@ -808,6 +839,9 @@ impl PageHooks for Hooks {
             return None;
         }
         let key = host.owner(node)?;
+        if host.container_removed(key) {
+            return None;
+        }
         match host.window_value(scope, self.page, key) {
             Ok(v) => Some(v),
             Err(e) => {
@@ -1037,6 +1071,7 @@ impl Browser {
                 }
             } else if event.kind == pyro_dom::script::ResourceKind::SvgUse {
                 pyro_webapi::svg_use::update(&bindings, event.node);
+                self.svg_use_event(target, event.node);
             } else if event.kind == pyro_dom::script::ResourceKind::Meta {
                 // A refresh pragma acts on insertion only.
                 if event.reason == pyro_dom::script::ResourceReason::Connected {
@@ -1111,8 +1146,18 @@ impl Hooks {
                 && host.frame(page).is_some_and(|f| !f.sandbox.popups_blocked);
             if new_context {
                 match host.prebuild_popup(page, ticket.session_storage(), ticket.name().to_owned(), request.window_features) {
-                    Ok(prebuilt) => {
+                    Ok(mut prebuilt) => {
+                        if request.url != "about:blank" && crate::matches_about_blank(&request.url) {
+                            prebuilt.nav.update_initial_blank_url(&request.url);
+                            prebuilt.frame.url = request.url.clone();
+                        }
                         if let Some(dom) = &prebuilt.frame.page_dom {
+                            // `window.open(url)` starts the initial navigation synchronously before
+                            // returning the new WindowProxy, so listeners added after `open()` must
+                            // not observe `beforeunload` for that initial about:blank navigation.
+                            if !request.url.is_empty() && !request.url.eq_ignore_ascii_case("about:blank") {
+                                dom.mark_before_unload_fired(true);
+                            }
                             ticket.attach_page(dom);
                         }
                         ticket.set_prebuilt(Box::new(prebuilt));
@@ -1270,6 +1315,7 @@ fn before_navigation(
     // created top-level traversable still gets the requested target name.
     let lookup_target = request.target.as_deref();
     let mut cross_origin_target = false;
+    let mut same_origin_domain_target = true;
     let nav = frames.upgrade().filter(|host| host.matches(page, loader)).and_then(|host| {
         let key = if own_frame {
             Some(page)
@@ -1280,6 +1326,7 @@ fn before_navigation(
             })
         };
         cross_origin_target = key.is_some_and(|key| !host.same_origin(page, key));
+        same_origin_domain_target = key.is_none_or(|key| host.same_origin_domain(page, key));
         key.and_then(|key| host.nav(key))
     });
     let get = request.method == "GET" && request.body.is_none();
@@ -1306,10 +1353,10 @@ fn before_navigation(
     }
     {
         // Navigation API: the document's `navigate` event may cancel
-        // or intercept the load. A cross-document navigation a
-        // cross-origin document starts fires none (HTML "navigate").
+        // or intercept the load. A cross-document navigation fires `navigate`
+        // only when the initiator is same origin-domain with the target (HTML "navigate").
         if let Some(nav) =
-            nav.as_ref().filter(|_| !request.url.starts_with("javascript:") && !cross_origin_target)
+            nav.as_ref().filter(|_| !request.url.starts_with("javascript:") && same_origin_domain_target)
         {
             // HTML "navigate" with history handling "auto": a navigation
             // to the document's own URL replaces its entry.
@@ -1480,6 +1527,7 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                     referrer_policy: request.referrer_policy.or_else(|| b.doc(page)?.main_frame.page_dom.as_ref().map(|d| d.referrer_policy())),
                     // The opener's document started it, opaque or not (a referrer says nothing for an opaque one).
                     initiator_origin: b.doc(page).map_or_else(|| "null".into(), |p| p.main_frame.origin.clone()),
+                    initiator_document: b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().map(|d| d.id())),
                     sandbox_bits,
                 },
             );
@@ -1569,8 +1617,12 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
 /// The script of a `javascript:` URL (HTML "evaluate a javascript: URL": the
 /// percent-decoded rest of the URL), or `None` for any other URL.
 pub(crate) fn javascript_url_source(url: &str) -> Option<String> {
-    const SCHEME: &str = "javascript:";
-    let rest = url.get(SCHEME.len()..).filter(|_| url[..SCHEME.len()].eq_ignore_ascii_case(SCHEME))?;
+    let parsed = url::Url::parse(url).ok()?;
+    if parsed.scheme() != "javascript" {
+        return None;
+    }
+    let s = parsed.as_str();
+    let rest = s.strip_prefix("javascript:")?;
     Some(percent_encoding::percent_decode_str(rest).decode_utf8_lossy().into_owned())
 }
 
@@ -1646,20 +1698,29 @@ fn permissions_policy_in(
     } else {
         Some(crate::loader::origin_of(url)).filter(|o| o != "null")
     };
-    inherit(
-        &pd,
-        &Container {
-            allowfullscreen: container.allowfullscreen,
-            allowpaymentrequest: container.allowpaymentrequest,
-            allow: container.allow.as_deref(),
-            parent_origin: parent_origin.as_deref(),
-            declared_origin: container.declared_origin.as_deref(),
-            sandboxed: container.sandboxed,
-            sandbox_src_origin: container.sandbox_src_origin.as_deref(),
-            child_precursor: child_precursor.as_deref(),
-        },
-        child_origin.as_deref(),
-    )
+    let container_arg = Container {
+        allowfullscreen: container.allowfullscreen,
+        allowpaymentrequest: container.allowpaymentrequest,
+        allow: container.allow.as_deref(),
+        parent_origin: parent_origin.as_deref(),
+        declared_origin: container.declared_origin.as_deref(),
+        sandboxed: container.sandboxed,
+        sandbox_src_origin: container.sandbox_src_origin.as_deref(),
+        child_precursor: child_precursor.as_deref(),
+        opaque_src: container.opaque_src,
+    };
+    if let Some(allow_attr) = container.allow.as_deref() {
+        if !url.starts_with("about:") || container.src.is_none() {
+            pyro_webapi::permissions_policy::report_potential_violations(
+                &pd,
+                allow_attr,
+                container.src.as_deref(),
+                &container_arg,
+                child_origin.as_deref(),
+            );
+        }
+    }
+    inherit(&pd, &container_arg, child_origin.as_deref())
 }
 
 pub(crate) fn create(
@@ -1684,7 +1745,10 @@ pub(crate) fn create(
     dom.borrow_mut().set_allow_declarative_shadow_roots(doc, true).map_err(|e| JsError::type_error(format!("{e:?}")))?;
     dom.borrow_mut().set_resource_tracking(true);
     dom.borrow_mut()
-        .set_document_base_url(doc, matches!(url, "about:blank" | "about:srcdoc").then_some(frame.base_url.as_str()))
+        .set_document_base_url(
+            doc,
+            (crate::matches_about_blank(url) || url == "about:srcdoc").then_some(frame.base_url.as_str()),
+        )
         .map_err(|e| JsError::type_error(format!("{e:?}")))?;
     let bindings = PageDom::new(dom, doc);
     // Before anything lays the document out: what its layout loads goes out

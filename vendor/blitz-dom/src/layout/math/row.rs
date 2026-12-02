@@ -14,6 +14,25 @@ pub(crate) fn construct(doc: &mut BaseDocument, node_id: NodeId, _kind: MathKind
     super::build_children(doc, node_id, children)
 }
 
+/// The row's layout of `children`, adding MathML Core § 3.2.4 operator `lspace`/`rspace`.
+pub(crate) fn layout_row_with_spacing(
+    state: &crate::layout::LayoutPassState<'_>,
+    _ctx: &MathContext,
+    children: &[ChildMetrics],
+) -> MathLayout {
+    let ascent = children.iter().fold(0.0f32, |ascent, child| ascent.max(child.ascent));
+    let descent = children.iter().fold(0.0f32, |descent, child| descent.max(child.descent));
+    let mut offset = 0.0f32;
+    let mut placements = Vec::with_capacity(children.len());
+    for child in children {
+        let (lspace, rspace) = crate::mathml_operator::row_spacing(state, child.id);
+        offset += lspace;
+        placements.push(ChildPlacement { metrics: *child, inline_offset: offset, block_offset: ascent - child.ascent });
+        offset += child.margin_box_width() + rspace;
+    }
+    MathLayout { content_width: offset, ascent, descent, children: placements, italic_correction: 0.0 }
+}
+
 /// The row's layout of `children`.
 pub(crate) fn layout_row(_ctx: &MathContext, children: &[ChildMetrics]) -> MathLayout {
     let ascent = children.iter().fold(0.0f32, |ascent, child| ascent.max(child.ascent));
@@ -40,6 +59,8 @@ mod tests {
             overflow: ScrollableOverflow::ZERO,
             ascent,
             descent,
+            ink_ascent: ascent,
+            ink_descent: descent,
             italic_correction: 0.0,
             kind: None,
         }

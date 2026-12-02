@@ -88,6 +88,10 @@ pub struct RenderSnapshot {
     /// The replaced elements (images, video, canvas) the document selection holds, in every
     /// form: their render keys (painted with the selection's tint).
     pub selected_replaced: Vec<u64>,
+    /// Custom highlights covering replaced elements (images, video, canvas), bottom first.
+    pub highlighted_replaced: Vec<(Option<String>, Vec<u64>)>,
+    /// Highlights addressed by 0-based preorder text-node index (for child frame HTML snapshots).
+    pub frame_highlights: Vec<(Option<String>, Vec<((usize, u32), (usize, u32))>)>,
     /// The caret in editable content, in every form: the render key of a text node and
     /// an offset in UTF-16 code units of its data, or of an element with no text at the caret
     /// and 0 (`caret_point`).
@@ -175,24 +179,67 @@ impl PageDom {
             }
             canvases.push(bitmap);
         }
-        let selection = crate::editing::selection_range(self);
+        let selection = crate::editing::composed_selection_range(self);
         let dom = self.dom.borrow();
         let selected_replaced = selection.map_or_else(Vec::new, |range| replaced_in(&dom, self.document(), range));
-        let caret = selection.and_then(|range| caret_point(&dom, self.document(), range));
+        let caret = if self.caret_hidden.get() {
+            None
+        } else {
+            selection.and_then(|range| caret_point(&dom, self.document(), range))
+        };
         let selection = selection.and_then(|range| text_selection(&dom, self.document(), range));
         let mut highlights = Vec::new();
+        let mut highlighted_replaced = Vec::new();
+        let mut frame_highlights = Vec::new();
+        let text_index_map: HashMap<u64, usize> = if matches!(form, Form::Html) {
+            dom.descendants(self.document())
+                .ok()
+                .into_iter()
+                .flatten()
+                .filter(|&n| crate::editing::is_text(&dom, n))
+                .enumerate()
+                .map(|(idx, n)| (pyro_dom::snapshot::render_key(n), idx))
+                .collect()
+        } else {
+            HashMap::new()
+        };
         {
             let custom = self.highlights.borrow();
             let mut order: Vec<&crate::highlights::CustomHighlight> = custom.iter().collect();
             order.sort_by_key(|highlight| highlight.priority);
             for highlight in order {
-                let ranges: Vec<_> = highlight
-                    .ranges
-                    .iter()
-                    .filter_map(|range| text_selection(&dom, self.document(), range.points()))
-                    .collect();
+                let mut ranges = Vec::new();
+                let mut replaced = Vec::new();
+                for range in &highlight.ranges {
+                    let pts = range.points();
+                    if !is_valid_highlight_range(&dom, self.document(), pts, matches!(range, crate::highlights::HighlightRange::Static(..))) {
+                        continue;
+                    }
+                    if let Some(sel) = text_selection(&dom, self.document(), pts) {
+                        ranges.push(sel);
+                    }
+                    for key in replaced_in(&dom, self.document(), pts) {
+                        if !replaced.contains(&key) {
+                            replaced.push(key);
+                        }
+                    }
+                }
                 if !ranges.is_empty() {
+                    if !text_index_map.is_empty() {
+                        let indexed: Vec<_> = ranges
+                            .iter()
+                            .filter_map(|&((sk, so), (ek, eo))| {
+                                Some(((*text_index_map.get(&sk)?, so), (*text_index_map.get(&ek)?, eo)))
+                            })
+                            .collect();
+                        if !indexed.is_empty() {
+                            frame_highlights.push((Some(highlight.name.clone()), indexed));
+                        }
+                    }
                     highlights.push((Some(highlight.name.clone()), ranges));
+                }
+                if !replaced.is_empty() {
+                    highlighted_replaced.push((Some(highlight.name.clone()), replaced));
                 }
             }
             let target: Vec<_> = self
@@ -202,6 +249,17 @@ impl PageDom {
                 .filter_map(|owner| text_selection(&dom, self.document(), (owner.live.start(), owner.live.end())))
                 .collect();
             if !target.is_empty() {
+                if !text_index_map.is_empty() {
+                    let indexed: Vec<_> = target
+                        .iter()
+                        .filter_map(|&((sk, so), (ek, eo))| {
+                            Some(((*text_index_map.get(&sk)?, so), (*text_index_map.get(&ek)?, eo)))
+                        })
+                        .collect();
+                    if !indexed.is_empty() {
+                        frame_highlights.push((None, indexed));
+                    }
+                }
                 highlights.push((None, target));
             }
         }
@@ -218,6 +276,8 @@ impl PageDom {
             highlights,
             control_selection,
             selected_replaced,
+            highlighted_replaced,
+            frame_highlights,
             caret,
             url_target: dom.url_target_element(self.document()).map(pyro_dom::snapshot::render_key),
             ..snapshot_of(&dom, &layout, self.document(), base_url, mark, form, keyed)
@@ -300,6 +360,8 @@ fn snapshot_of(
             highlights: Vec::new(),
             control_selection: None,
             selected_replaced: Vec::new(),
+            highlighted_replaced: Vec::new(),
+            frame_highlights: Vec::new(),
             caret: None,
             url_target: None,
         }
@@ -349,27 +411,109 @@ fn caret_point(
 /// UTF-16 code units of its data. `None` when the selection is collapsed or holds no rendered
 /// text. Text the render tree leaves out or replaces (in `<script>`, `<noscript>`, `<template>`,
 /// frames, `<style>`, `<textarea>`, permission elements) is passed over.
+/// Flat-tree (composed) descendants of `root`, stepping into shadow roots and `<slot>` assigned
+/// nodes so selections crossing shadow boundaries find text and replaced elements in paint order.
+fn flat_descendants(dom: &pyro_dom::Dom, root: NodeId) -> Vec<NodeId> {
+    let mut out = Vec::new();
+    let mut stack = vec![root];
+    while let Some(id) = stack.pop() {
+        if id != root {
+            out.push(id);
+        }
+        if let Ok(Some(sr)) = dom.shadow_root(id) {
+            if let Ok(children) = dom.children(sr) {
+                let v: Vec<_> = children.collect();
+                for c in v.into_iter().rev() {
+                    stack.push(c);
+                }
+            }
+            continue;
+        }
+        if crate::editing::local(dom, id) == "slot" {
+            if let Ok(assigned) = dom.assigned_nodes(id, false) {
+                if !assigned.is_empty() {
+                    for c in assigned.into_iter().rev() {
+                        stack.push(c);
+                    }
+                    continue;
+                }
+            }
+        }
+        if let Ok(children) = dom.children(id) {
+            let v: Vec<_> = children.collect();
+            for c in v.into_iter().rev() {
+                stack.push(c);
+            }
+        }
+    }
+    out
+}
+
+fn compare_points(dom: &pyro_dom::Dom, a: crate::editing::Point, b: crate::editing::Point) -> i8 {
+    crate::range::composed_order(dom, a, b).unwrap_or_else(|_| crate::range::compare_boundary_points_dom(dom, a, b))
+}
+
 /// The replaced elements (`img`, `video`, `canvas`) inside the selection `start..end`: their
 /// render keys.
 fn replaced_in(dom: &pyro_dom::Dom, document: NodeId, (start, end): (crate::editing::Point, crate::editing::Point)) -> Vec<u64> {
     use crate::editing::local;
-    use crate::range::compare_boundary_points_dom as compare;
     if start == end {
         return Vec::new();
     }
-    dom.descendants(document)
-        .ok()
+    let has_shadow = dom.shadow_root_count() > 0;
+    let nodes: Vec<NodeId> = if has_shadow {
+        flat_descendants(dom, document)
+    } else {
+        dom.descendants(document).ok().into_iter().flatten().collect()
+    };
+    nodes
         .into_iter()
-        .flatten()
         .filter(|&n| matches!(local(dom, n).as_str(), "img" | "video" | "canvas"))
         .filter(|&n| {
             let Some(parent) = dom.parent(n).ok().flatten() else { return false };
             let Some(index) = dom.children(parent).ok().and_then(|mut c| c.position(|c| c == n)) else { return false };
             let (before, after) = ((parent, index as u32), (parent, index as u32 + 1));
-            compare(dom, start, before) <= 0 && compare(dom, after, end) <= 0
+            compare_points(dom, start, before) <= 0 && compare_points(dom, after, end) <= 0
         })
         .map(pyro_dom::snapshot::render_key)
         .collect()
+}
+
+/// CSS Highlight API § 4.2 range validity check: endpoints must belong to `document`'s tree
+/// (cross-document ranges in a shared `Highlight` are ignored in other documents), and for a
+/// `StaticRange`, offsets must be within container bounds and `start` strictly before `end`.
+fn is_valid_highlight_range(
+    dom: &pyro_dom::Dom,
+    document: NodeId,
+    (start, end): (crate::editing::Point, crate::editing::Point),
+    is_static: bool,
+) -> bool {
+    use crate::editing::len;
+    use crate::range::compare_boundary_points_dom as compare;
+    if start == end {
+        return false;
+    }
+    let root_of = |mut n: NodeId| {
+        while let Ok(Some(p)) = dom.parent(n) {
+            n = p;
+        }
+        n
+    };
+    let start_root = root_of(start.0);
+    let end_root = root_of(end.0);
+    if start_root != end_root {
+        return false;
+    }
+    if start_root != document {
+        // Must be inside a shadow tree connected to THIS `document` (not another iframe's document).
+        if !dom.is_connected(start.0).unwrap_or(false) || dom.owner_document(start.0).ok().flatten() != Some(document) {
+            return false;
+        }
+    }
+    if is_static && (start.1 > len(dom, start.0) || end.1 > len(dom, end.0)) {
+        return false;
+    }
+    compare(dom, start, end) < 0
 }
 
 fn text_selection(
@@ -406,20 +550,25 @@ fn text_selection(
         }
         true
     };
-    let texts = || dom.descendants(document).ok().into_iter().flatten().filter(|&n| is_text(dom, n) && rendered(n));
+    let has_shadow = dom.shadow_root_count() > 0;
+    let all_texts: Vec<NodeId> = if has_shadow {
+        flat_descendants(dom, document).into_iter().filter(|&n| is_text(dom, n) && rendered(n)).collect()
+    } else {
+        dom.descendants(document).ok().into_iter().flatten().filter(|&n| is_text(dom, n) && rendered(n)).collect()
+    };
     let first = deep_forward(dom, start);
     let first = match is_text(dom, first.0) && rendered(first.0) {
         true => first,
-        false => (texts().find(|&t| compare(dom, (t, 0), start) >= 0)?, 0),
+        false => (*all_texts.iter().find(|&&t| compare_points(dom, (t, 0), start) >= 0)?, 0),
     };
     let last = deep_backward(dom, end);
     let last = match is_text(dom, last.0) && rendered(last.0) {
         true => last,
         false => {
-            let text = texts().filter(|&t| compare(dom, (t, len(dom, t)), end) <= 0).last()?;
+            let text = *all_texts.iter().filter(|&&t| compare_points(dom, (t, len(dom, t)), end) <= 0).last()?;
             (text, len(dom, text))
         }
     };
-    (compare(dom, first, last) < 0)
+    (compare_points(dom, first, last) < 0)
         .then(|| ((pyro_dom::snapshot::render_key(first.0), first.1), (pyro_dom::snapshot::render_key(last.0), last.1)))
 }

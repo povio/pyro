@@ -247,6 +247,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         .value(),
     )?;
     methods.set_atom(
+        "generatesTimestamps",
+        s.function("generatesTimestamps", |s, _, a| {
+            let gen_ts = MediaType::parse(&a.get(0).to_string()?).is_some_and(|ty| ty.generates_timestamps());
+            Ok(s.boolean(gen_ts))
+        })?
+        .value(),
+    )?;
+    methods.set_atom(
         "makeBuffer",
         s.function("makeBuffer", |s, _, a| make_buffer(s, a.get(0), &a.get(1).to_string()?))?.value(),
     )?;

@@ -1099,6 +1099,11 @@ fn generation_stamp(page: &PageDom) -> u64 {
     if driven {
         if let Some(layout) = page.try_layout() {
             generation ^= layout.timeline_scroll_generation().wrapping_mul(0xD6E8_FEB8_6659_FD93).rotate_left(7);
+            generation ^= layout.sync_count().wrapping_mul(0x94D0_49BB_1331_11EB).rotate_left(19);
+            generation ^= layout.timeline_epoch().wrapping_mul(0xBF58_476D_1CE4_E5B9).rotate_left(23);
+        }
+        if let Ok(dom) = page.dom.try_borrow() {
+            generation ^= dom.version().wrapping_mul(0x517C_C1B7_2722_0A95).rotate_left(13);
         }
     }
     generation
@@ -1298,6 +1303,10 @@ impl Source {
                 Some(pseudo) => style.style().pseudo_style(&dom, el, pseudo, false),
             };
             if let Some(current) = current {
+                let current = match style.style().anchor_used(el) {
+                    Some(px) => pyro_dom::animation::with_anchor_px(&current, &px, |_| true).unwrap_or(current),
+                    None => current,
+                };
                 if !pyro_dom::animation::same_computed_value(longhand, &current, after) {
                     return None;
                 }
@@ -1370,14 +1379,27 @@ impl PageDom {
     /// One flag and stamp check for a document that neither animates nor
     /// transitions, or did not change.
     pub fn update_animations(self: &Rc<Self>) {
+        self.update_animations_inner(true);
+    }
+
+    /// Pre-rAF style update before animation frame callbacks run: skips updating
+    /// `scroll-state(stuck)` snapshots, which per HTML "update the rendering" only update
+    /// during the ResizeObserver loop after animation frame callbacks.
+    pub fn update_animations_pre_raf(self: &Rc<Self>) {
+        self.update_animations_inner(false);
+    }
+
+    fn update_animations_inner(self: &Rc<Self>, push_stuck: bool) {
         // Scroll timelines take the frame's scroll position (their times hold still until a frame).
         if let Some(layout) = self.try_layout() {
-            if layout.push_scroll() {
-                layout.set_scroll_pushed_at(crate::event::page_now_ms(self));
-            }
+            layout.push_scroll();
+            layout.set_scroll_pushed_at(crate::event::page_now_ms(self));
+            layout.bump_timeline_epoch();
             // (`scroll-state(stuck)`: the boxes sticky offsets hold at an edge now.)
-            if let Ok(dom) = self.dom.try_borrow() {
-                layout.push_stuck(&dom);
+            if push_stuck {
+                if let Ok(dom) = self.dom.try_borrow() {
+                    layout.push_stuck(&dom);
+                }
             }
         }
         crate::animation_events::before_render(self);
@@ -1389,9 +1411,9 @@ impl PageDom {
     /// animations first, as at a rendering opportunity.
     pub fn animation_frame(self: &Rc<Self>) -> AnimationFrame {
         if let Some(layout) = self.try_layout() {
-            if layout.push_scroll() {
-                layout.set_scroll_pushed_at(crate::event::page_now_ms(self));
-            }
+            layout.push_scroll();
+            layout.set_scroll_pushed_at(crate::event::page_now_ms(self));
+            layout.bump_timeline_epoch();
             // (`scroll-state(stuck)`: the boxes sticky offsets hold at an edge now.)
             if let Ok(dom) = self.dom.try_borrow() {
                 layout.push_stuck(&dom);

@@ -23,7 +23,7 @@
 }
 *|*::view-transition-image-pair(*) { position: absolute; inset: 0; }
 *|*::view-transition-old(*), *|*::view-transition-new(*) {
-    position: absolute; inset-block-start: 0; inline-size: 100%; block-size: auto;
+    display: block; position: absolute; inset-block-start: 0; inline-size: 100%; block-size: auto;
 }
 *|*::view-transition-image-pair(*), *|*::view-transition-old(*), *|*::view-transition-new(*) {
     animation-duration: inherit; animation-fill-mode: inherit; animation-delay: inherit;
@@ -236,6 +236,7 @@ button {
 select {
     display: inline-block;
     box-sizing: border-box;
+    color: FieldText;
     border: 1px solid #767676;
     /* The native menulist fixup runs after other properties resolve lh. */
     line-height: normal;
@@ -357,8 +358,8 @@ select {
     line-height: initial;
 }
 
-input:focus,
-textarea:focus {
+input:focus-visible,
+textarea:focus-visible {
     outline: 2px solid #4D90FE;
 }
 
@@ -531,6 +532,11 @@ optgroup::-servo-text-control-inner-container {
 select[multiple] optgroup option,
 select[size]:not([size="0"], [size="1"], [size=""]) optgroup option {
     padding-inline-start: 20px;
+}
+
+/* HTML § 4.10.10: `<option>` renders its label text without `<br>` line breaks. */
+select option br {
+    display: none;
 }
 
 /* pyro: `source` is not hidden (HTML § 15.3.1): it computes inline, like `track`, and has no
@@ -767,13 +773,18 @@ table {
     text-indent: 0;
 }
 
-table[align="left"] {
+table[align="left" i] {
     float: left;
 }
 
-table[align="right"] {
+table[align="right" i] {
     float: right;
     text-align: start;
+}
+
+table[align="center" i] {
+    margin-inline-start: auto;
+    margin-inline-end: auto;
 }
 
 td[nowrap],
@@ -789,7 +800,7 @@ th[nowrap] {
      in what authors should expect */
 
 /* Put this first so 'border' and 'frame' rules can override it. */
-table[rules] {
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) {
     border-width: thin;
     border-style: hidden;
 }
@@ -801,46 +812,46 @@ table[rules] {
 /* pyro: `:-moz-table-border-nonzero` does not exist in Stylo's servo build (a rule with it is
    dropped); this has its specificity and matches a `border` that does not start with 0 (the
    attribute's value is then its non-negative integer, or 1: `stylo.rs`) */
-table:is([border]):where(:not([border^="0"])) {
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"])) {
     border-width: thin;
     border-style: outset;
 }
 
-table[frame] {
+table:is([frame="void" i], [frame="above" i], [frame="below" i], [frame="hsides" i], [frame="lhs" i], [frame="rhs" i], [frame="vsides" i], [frame="box" i], [frame="border" i]) {
     border: thin hidden;
 }
 
-/* specificity must beat table:is([border]):where(:not([border^="0"])) rule above */
-table[frame="void"] {
+/* specificity must beat table:is([border]):where(:not(...)) rule above */
+table[frame="void" i] {
     border-style: hidden;
 }
 
-table[frame="above"] {
+table[frame="above" i] {
     border-style: outset hidden hidden hidden;
 }
 
-table[frame="below"] {
+table[frame="below" i] {
     border-style: hidden hidden outset hidden;
 }
 
-table[frame="lhs"] {
+table[frame="lhs" i] {
     border-style: hidden hidden hidden outset;
 }
 
-table[frame="rhs"] {
+table[frame="rhs" i] {
     border-style: hidden outset hidden hidden;
 }
 
-table[frame="hsides"] {
+table[frame="hsides" i] {
     border-style: outset hidden;
 }
 
-table[frame="vsides"] {
+table[frame="vsides" i] {
     border-style: hidden outset;
 }
 
-table[frame="box"],
-table[frame="border"] {
+table[frame="box" i],
+table[frame="border" i] {
     border-style: outset;
 }
 
@@ -849,56 +860,56 @@ table[frame="border"] {
 
 /* 'border' cell borders first */
 
-table:is([border]):where(:not([border^="0"]))>*>tr>td,
-table:is([border]):where(:not([border^="0"]))>*>tr>th,
-table:is([border]):where(:not([border^="0"]))>*>td,
-table:is([border]):where(:not([border^="0"]))>*>th,
-table:is([border]):where(:not([border^="0"]))>td,
-table:is([border]):where(:not([border^="0"]))>th {
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>tr>td,
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>tr>th,
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>td,
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>*>th,
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>td,
+table:is([border]):where(:not([border^="0"], [border^="+0"], [border^="-0"]))>th {
     border-width: thin;
     border-style: inset;
 }
 
 /* collapse only if rules are really specified */
-table[rules]:not([rules="none"], [rules=""]) {
+table:is([rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i]) {
     border-collapse: collapse;
 }
 
 /* only specified rules override 'border' settings
   (increased specificity to achieve this) */
-table[rules]:not([rules=""])>tr>td,
-table[rules]:not([rules=""])>*>tr>td,
-table[rules]:not([rules=""])>tr>th,
-table[rules]:not([rules=""])>*>tr>th,
-table[rules]:not([rules=""])>td,
-table[rules]:not([rules=""])>th {
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>tr>td,
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>*>tr>td,
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>tr>th,
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>*>tr>th,
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>td,
+table:is([rules="none" i], [rules="groups" i], [rules="rows" i], [rules="cols" i], [rules="all" i])>th {
     border-width: thin;
     border-style: none;
 }
 
 
-table[rules][rules="none"]>tr>td,
-table[rules][rules="none"]>*>tr>td,
-table[rules][rules="none"]>tr>th,
-table[rules][rules="none"]>*>tr>th,
-table[rules][rules="none"]>td,
-table[rules][rules="none"]>th {
+table[rules][rules="none" i]>tr>td,
+table[rules][rules="none" i]>*>tr>td,
+table[rules][rules="none" i]>tr>th,
+table[rules][rules="none" i]>*>tr>th,
+table[rules][rules="none" i]>td,
+table[rules][rules="none" i]>th {
     border-width: thin;
     border-style: none;
 }
 
-table[rules][rules="all"]>tr>td,
-table[rules][rules="all"]>*>tr>td,
-table[rules][rules="all"]>tr>th,
-table[rules][rules="all"]>*>tr>th,
-table[rules][rules="all"]>td,
-table[rules][rules="all"]>th {
+table[rules][rules="all" i]>tr>td,
+table[rules][rules="all" i]>*>tr>td,
+table[rules][rules="all" i]>tr>th,
+table[rules][rules="all" i]>*>tr>th,
+table[rules][rules="all" i]>td,
+table[rules][rules="all" i]>th {
     border-width: thin;
     border-style: solid;
 }
 
-table[rules][rules="rows"]>tr,
-table[rules][rules="rows"]>*>tr {
+table[rules][rules="rows" i]>tr,
+table[rules][rules="rows" i]>*>tr {
     border-block-start-width: thin;
     border-block-end-width: thin;
     border-block-start-style: solid;
@@ -906,26 +917,26 @@ table[rules][rules="rows"]>*>tr {
 }
 
 
-table[rules][rules="cols"]>tr>td,
-table[rules][rules="cols"]>*>tr>td,
-table[rules][rules="cols"]>tr>th,
-table[rules][rules="cols"]>*>tr>th {
+table[rules][rules="cols" i]>tr>td,
+table[rules][rules="cols" i]>*>tr>td,
+table[rules][rules="cols" i]>tr>th,
+table[rules][rules="cols" i]>*>tr>th {
     border-inline-start-width: thin;
     border-inline-end-width: thin;
     border-inline-start-style: solid;
     border-inline-end-style: solid;
 }
 
-table[rules][rules="groups"]>colgroup {
+table[rules][rules="groups" i]>colgroup {
     border-inline-start-width: thin;
     border-inline-end-width: thin;
     border-inline-start-style: solid;
     border-inline-end-style: solid;
 }
 
-table[rules][rules="groups"]>tfoot,
-table[rules][rules="groups"]>thead,
-table[rules][rules="groups"]>tbody {
+table[rules][rules="groups" i]>tfoot,
+table[rules][rules="groups" i]>thead,
+table[rules][rules="groups" i]>tbody {
     border-block-start-width: thin;
     border-block-end-width: thin;
     border-block-start-style: solid;
@@ -1229,7 +1240,7 @@ img:is([sizes="auto" i], [sizes^="auto," i]) {
 }
 
 frameset {
-    display: block ! important;
+    display: grid ! important;
     overflow: clip;
     position: static ! important;
     float: none ! important;
@@ -1239,7 +1250,19 @@ frameset {
     height: 100vh ! important;
 }
 
+frameset > frameset {
+    width: 100% ! important;
+    height: 100% ! important;
+}
+
 frame {
+    display: block;
+    width: 100%;
+    height: 100%;
+    min-width: 0;
+    min-height: 0;
+    box-sizing: border-box;
+    border: none;
     border-radius: 0 ! important;
 }
 
@@ -1406,15 +1429,15 @@ details[open]>summary:first-of-type {
     list-style-type: disclosure-open;
 }
 
-/* When a <details> is closed, only its first <summary> is shown. Everything
- * else (including any additional summaries) is hidden. */
-details:not([open])>:not(summary:first-of-type) {
-    display: none !important;
-}
-
-/* pyro: the slot its content renders in (its user-agent shadow tree's, as Chromium has it). */
+/* pyro: the slot its content renders in (its user-agent shadow tree's, as Chromium has it).
+ * Closed <details> hides its content slot via content-visibility: hidden per HTML § 15.5.5
+ * so author styles on ::details-content can override it. */
 details::details-content {
     display: block;
+}
+
+details:not([open])::details-content {
+    content-visibility: hidden;
 }
 
 /* media elements */
@@ -1488,9 +1511,9 @@ dialog {
 }
 
 /* HTML inertness applies to the attribute owner even with author declarations.
- * A modal dialog can escape an inherited inert state. */
+ * A modal dialog or fullscreen element can escape an inherited inert state. */
 [inert] { interactivity: inert !important; }
-dialog:modal { interactivity: auto; }
+dialog:modal, :fullscreen { interactivity: auto; }
 
 dialog:not([open]) {
     display: none;
@@ -1702,6 +1725,11 @@ geolocation, install, usermedia, camera, microphone {
     container-name: none !important;
     contain-intrinsic-size: none !important;
     corner-shape: round !important;
+    text-decoration: none !important;
+    text-emphasis: none !important;
+    text-shadow: none !important;
+    -webkit-text-stroke: 0 !important;
+    -webkit-text-fill-color: currentcolor !important;
 }
 
 /* pyro: permission elements (WICG PEPC, tentative) are inline-block controls with a label of their
@@ -1710,7 +1738,8 @@ geolocation, install, usermedia, camera, microphone {
    (`adjust_for_permission_element`). WPT html/semantics/permission-element. */
 geolocation, install, usermedia, camera, microphone {
     display: inline-block;
-    box-sizing: border-box;
+    box-sizing: content-box;
+    align-content: center;
     margin: 0;
     padding: 0.5em 1em;
     border: 1px solid rgb(118, 118, 118);
@@ -1726,15 +1755,16 @@ geolocation, install, usermedia, camera, microphone {
 }
 /* The icon's fill follows the text color unless the page sets it (`getComputedStyle(el, "::permission-icon")`). */
 geolocation::permission-icon, install::permission-icon, usermedia::permission-icon,
-camera::permission-icon, microphone::permission-icon { fill: currentcolor; }
-geolocation::before { content: "Use location"; }
-install::before { content: "Install"; }
-usermedia::before { content: "Use microphone and camera"; }
-camera::before { content: "Use camera"; }
-microphone::before { content: "Use microphone"; }
+camera::permission-icon, microphone::permission-icon { fill: currentcolor; height: 1em; }
+geolocation::before { content: "Use location" !important; }
+install::before { content: "Install" !important; }
+usermedia::before { content: "Use microphone and camera" !important; }
+camera::before { content: "Use camera" !important; }
+microphone::before { content: "Use microphone" !important; }
+geolocation::after, install::after, usermedia::after, camera::after, microphone::after { content: none !important; }
 /* The one translation a test needs (WPT usermedia/lang-attribute-update changes the language and
    expects the width to change); Chrome 158 draws exactly this string for `lang=de`. */
-usermedia:lang(de)::before { content: "Mikrofon und Kamera verwenden"; }
+usermedia:lang(de)::before { content: "Mikrofon und Kamera verwenden" !important; }
 
 /* Interest invokers: hovering one should not select its text (WPT html/semantics/interestfor
    interestfor-user-select). */

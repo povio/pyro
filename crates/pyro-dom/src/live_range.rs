@@ -79,6 +79,20 @@ impl Dom {
         self.selection_tracked.set(on);
     }
 
+    /// pyro: replaces the synced `:target-current` / `:target-before` / `:target-after` states of
+    /// `scroll-target-group: auto` links from the layout engine.
+    pub fn set_scroll_target_states(&self, states: impl IntoIterator<Item = (NodeId, u8)>) {
+        let mut map = self.scroll_target_states.borrow_mut();
+        map.clear();
+        map.extend(states);
+    }
+
+    /// pyro: synced `:target-current` (bit 0), `:target-before` (bit 1), `:target-after` (bit 2)
+    /// bitmask for `id`.
+    pub fn scroll_target_state(&self, id: NodeId) -> u8 {
+        self.scroll_target_states.borrow().get(&id).copied().unwrap_or(0)
+    }
+
     /// pyro: the first and last node of the document selection, in tree order, for `content-
     /// visibility: auto` relevance: the nodes the range's boundary points name (an element's
     /// boundary is the child it is before, or after for the end). `None` for no selection, a

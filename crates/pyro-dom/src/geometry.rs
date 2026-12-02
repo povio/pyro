@@ -693,6 +693,8 @@ pub struct TransitionBox {
     pub transform: [f64; 6],
     pub ink: [f64; 4],
     pub rgba: Option<std::sync::Arc<Vec<u8>>>,
+    pub group_styles: String,
+    pub group_classes: Vec<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -722,6 +724,7 @@ pub struct TransitionFrame {
     pub old: std::sync::Arc<[TransitionBox]>,
     pub new: std::sync::Arc<[TransitionBox]>,
     pub samples: std::sync::Arc<[(usize, usize, f64)]>,
+    pub scripted: std::sync::Arc<[(String, String)]>,
     pub reservation: std::sync::Arc<dyn std::fmt::Debug + Send + Sync>,
     pub job: Option<std::sync::Arc<TransitionJob>>,
 }
@@ -732,6 +735,10 @@ pub struct ElementImage {
     /// Its border box in CSS px, as laid out (no transform).
     pub width: f64,
     pub height: f64,
+    /// Raster origin in CSS px relative to the element's border-box top-left (may be negative when
+    /// ink or transforms extend above/left of the border box).
+    pub offset_x: f64,
+    pub offset_y: f64,
     /// Straight-alpha RGBA pixels.
     pub pixel_width: u32,
     pub pixel_height: u32,
@@ -741,9 +748,55 @@ pub struct ElementImage {
     pub taints: bool,
 }
 
+/// pyro: which CSS image slot a `paint()` invocation belongs to.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PaintWorkletSlot {
+    Background(usize),
+    BorderImage,
+    Mask(usize),
+}
+
+/// pyro: a computed property value passed to a CSS Paint API `StylePropertyMapReadOnly`.
+#[derive(Clone, Debug)]
+pub enum PaintWorkletPropValue {
+    /// Standard CSS property value serialized as CSS text.
+    Standard(String),
+    /// Registered custom property components (`(kind, css_text)`), as `registered_value_components` produces.
+    Registered(Vec<(&'static str, String)>),
+    /// Unregistered custom property value (empty string when unset).
+    Custom(String),
+}
+
+/// pyro: one `paint(name, args...)` invocation collected from the laid-out document.
+#[derive(Clone, Debug)]
+pub struct PaintWorkletRequest {
+    pub key: u64,
+    pub slot: PaintWorkletSlot,
+    pub name: String,
+    pub arguments: Vec<String>,
+    /// Concrete object size in CSS px.
+    pub width: f64,
+    pub height: f64,
+    /// Device pixel ratio.
+    pub dpr: f64,
+    /// Computed values for the painter's `inputProperties`.
+    pub properties: Vec<(String, PaintWorkletPropValue)>,
+}
+
+/// pyro: one rendered `paint()` raster bitmap to attach to a `Snapshot`.
+#[derive(Clone, Debug)]
+pub struct PaintWorkletImage {
+    pub key: u64,
+    pub slot: PaintWorkletSlot,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: std::sync::Arc<Vec<u8>>,
+}
+
 /// The engine laying the document out (Blitz in `render` builds).
 pub trait GeometrySource {
     fn set_transition_samples(&self, _root: u64, _values: &[(usize,usize,f64)]) -> bool { true }
+    fn set_transition_scripted(&self, _root: u64, _values: &[(String, String)]) -> bool { true }
     fn transition_animation_styles(&self, _root: u64) -> Option<Vec<(usize,String, style::servo_arc::Arc<style::properties::ComputedValues>)>> { Some(Vec::new()) }
     fn set_transition_boxes(&self, _root: u64, _old: &[TransitionBox], _new: &[TransitionBox]) -> bool { true }
     /// The document's resolved `@view-transition` rule (css-view-transitions-2 "resolve the
@@ -757,6 +810,16 @@ pub trait GeometrySource {
     /// an element-scoped view transition must.
     fn layout_containment_eligible(&self, _key: u64) -> bool { true }
     fn capture_transition(&self, _root: u64, _old: bool, _pixels: u64, _work: &mut u64) -> Option<Vec<TransitionBox>> { Some(Vec::new()) }
+    fn capture_transition_with_frames(
+        &self,
+        root: u64,
+        old: bool,
+        pixels: u64,
+        work: &mut u64,
+        _child_transitions: &[TransitionFrame],
+    ) -> Option<Vec<TransitionBox>> {
+        self.capture_transition(root, old, pixels, work)
+    }
     /// Brings the engine's layout up to the document; the other queries
     /// answer from it.
     fn sync(&self, dom: &Dom, layout: &Layout);
@@ -796,6 +859,19 @@ pub trait GeometrySource {
     fn element_image(&self, _key: u64, _scale: f64) -> Option<ElementImage> {
         None
     }
+    /// HTML-in-Canvas `drawElementImage` with an optional canvas backdrop `(width, height, rgba, dx, dy)`
+    /// for elements whose `backdrop-filter` filters the canvas pixels behind them.
+    fn element_image_with_backdrop(
+        &self,
+        key: u64,
+        scale: f64,
+        _backdrop: Option<(u32, u32, &[u8], f64, f64)>,
+    ) -> Option<ElementImage> {
+        self.element_image(key, scale)
+    }
+    /// HTML-in-Canvas: syncs current `<canvas>` bitmaps into the renderer's live mirror before
+    /// `element_image` paints a subtree containing a nested `<canvas>`.
+    fn set_canvases(&self, _canvases: &[(u64, u32, u32, std::sync::Arc<Vec<u8>>)]) {}
     fn overflowing_text_hits(&self, _key: u64, _border: [f64; 4]) -> Vec<[f64; 4]> { Vec::new() }
     fn anchor_scroll_shift(&self, _key: u64, _scroll: &dyn Fn(Option<u64>) -> (f64, f64), _sticky: &dyn Fn(u64) -> (f64, f64)) -> (f64, f64) { (0.0, 0.0) }
     /// The engine's resolved value of one element's `property` as of the last sync (`None`: the engine
@@ -1183,6 +1259,14 @@ pub trait GeometrySource {
     /// running view transition (their originating element), `None` when it is over none of them.
     fn transition_pseudo_owner_at(&self, _x: f64, _y: f64) -> Option<u64> {
         None
+    }
+    /// pyro: collect CSS Painting API (`paint()`) invocation requests from the laid-out document.
+    fn paint_worklet_requests(
+        &self,
+        _dom: &Dom,
+        _input_properties: &rustc_hash::FxHashMap<String, Vec<String>>,
+    ) -> Vec<PaintWorkletRequest> {
+        Vec::new()
     }
     /// The elements running view transitions paint as pseudo-elements instead of themselves.
     fn transition_hidden_elements(&self) -> Vec<u64> {

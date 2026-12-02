@@ -25,7 +25,8 @@ memchr = "2"
 precomputed-hash = "0.1"
 quick-xml = "0.42"
 # `pattern` attributes: ECMAScript regular expressions (the `v` flag).
-regress = "0.12"
+regress = { version = "0.12", features = ["backend-pikevm"] }
+regex = "1"
 rustc-hash = "2"
 selectors = "0.43"
 # The cascade: Stylo (Servo's style system), as blitz-dom uses it.

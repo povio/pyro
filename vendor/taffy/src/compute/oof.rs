@@ -587,6 +587,9 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
 
     // pyro: the scrollable containing block of a box with a valid default anchor in a scroll container
     let area_size = anchor_container.and_then(|container| tree.oof_scrollable_area(candidate.node, container, area_size)).unwrap_or(area_size);
+    // The containing block before a grid area or `position-area` cell replaces it bounds the
+    // default overflow limit (css-align-3 § auto-safety-position, css-position-3 § original-cb; Chrome)
+    let (original_size, original_offset) = (area_size, area_offset);
 
     // If the current node is a grid container then the box is positioned relative to the
     // grid area determined by its grid-placement properties (which falls back to the passed
@@ -615,9 +618,6 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
     };
     let anchor_area = anchor_container.and_then(|container| tree.oof_anchor_area(candidate.node, container, area_size, area_offset, trial));
     let anchor_center = anchor_container.map(|container| tree.oof_anchor_center(candidate.node, container));
-    // The containing block before a `position-area` cell replaces it bounds the default overflow
-    // limit (css-align-3 § auto-safety-position; Chrome)
-    let (original_size, original_offset) = (area_size, area_offset);
     let (area_size, area_offset) = anchor_area.map_or((area_size, area_offset), |(size, offset, _)| (size, offset));
     let overflow_limit = |original_offset: f32, original_size: f32, cell_offset: f32| {
         let start = original_offset - cell_offset;
@@ -695,6 +695,7 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         child_style.justify_self().unwrap_or(AlignSelf::NORMAL).resolve_self_relative(item_direction, direction, true);
     let align_self =
         child_style.align_self().unwrap_or(AlignSelf::NORMAL).resolve_self_relative(item_direction, direction, false);
+    let (orig_left, orig_right, orig_top, orig_bottom) = (left, right, top, bottom);
     let area_insets = |start: Option<f32>, end: Option<f32>, alignment: AlignSelf| {
         if anchor_area.is_some() && (alignment != AlignSelf::NORMAL || start.is_some() == end.is_some()) {
             (Some(start.unwrap_or(0.0)), Some(end.unwrap_or(0.0)))
@@ -704,9 +705,24 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
     };
     let (left, right) = area_insets(left, right, justify_self);
     let (top, bottom) = area_insets(top, bottom, align_self);
-    if anchor_area.is_some() { margin = margin.map(|value| Some(value.unwrap_or(0.0))); }
-    let justify_self = anchor_area.filter(|_| justify_self == AlignSelf::NORMAL).map_or(justify_self, |area| area.2.x);
-    let align_self = anchor_area.filter(|_| align_self == AlignSelf::NORMAL).map_or(align_self, |area| area.2.y);
+    if anchor_area.is_some() {
+        margin = margin.map(|value| Some(value.unwrap_or(0.0)));
+    } else if let Some(center) = anchor_center {
+        if center.x.is_some() {
+            margin.left = Some(margin.left.unwrap_or(0.0));
+            margin.right = Some(margin.right.unwrap_or(0.0));
+        }
+        if center.y.is_some() {
+            margin.top = Some(margin.top.unwrap_or(0.0));
+            margin.bottom = Some(margin.bottom.unwrap_or(0.0));
+        }
+    }
+    let justify_self = anchor_area
+        .filter(|_| justify_self == AlignSelf::NORMAL && orig_left.is_some() == orig_right.is_some())
+        .map_or(justify_self, |area| area.2.x);
+    let align_self = anchor_area
+        .filter(|_| align_self == AlignSelf::NORMAL && orig_top.is_some() == orig_bottom.is_some())
+        .map_or(align_self, |area| area.2.y);
     let overflow = child_style.overflow();
     let scrollbar_gutter_size = child_style.scrollbar_gutter_size();
     #[cfg(feature = "content_size")]
@@ -1099,9 +1115,10 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
     };
     before_layout(tree, &layout_input);
     let mut layout_output = tree.compute_child_layout(candidate.node, layout_input);
+    let calc_size = tree.uses_calc_size(candidate.node);
     let final_size = Size {
-        width: if size_style.width.is_stretch() { layout_output.size.width } else { final_size.width },
-        height: if size_style.height.is_stretch() { layout_output.size.height } else { final_size.height },
+        width: if size_style.width.is_stretch() || calc_size { layout_output.size.width } else { final_size.width },
+        height: if size_style.height.is_stretch() || calc_size { layout_output.size.height } else { final_size.height },
     };
 
     // Resolve auto margins <https://www.w3.org/TR/css-position-3/#abspos-margins>
@@ -1119,18 +1136,20 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         x: horizontal.position(final_size.width, horizontal_margin) + area_offset.x,
         y: vertical.position(final_size.height, vertical_margin) + area_offset.y,
     };
-    let centered = |center: f32, extent: f32, axis: &OofAxis, offset: f32, margin: Line<f32>| {
+    let centered = |center: f32, extent: f32, axis: &OofAxis, offset: f32, margin: Line<f32>, shift: f32| {
         let low = offset + axis.inset.start.unwrap_or(0.) + margin.start;
         let high = offset + axis.cb_size - axis.inset.end.unwrap_or(0.) - margin.end - extent;
-        let value = center - (extent + margin.end - margin.start) * 0.5;
-        if axis.safety == AlignmentSafety::Unsafe { value }
+        let value = (center - shift) - (extent + margin.end - margin.start) * 0.5;
+        let clamped = if axis.safety == AlignmentSafety::Unsafe { value }
         else if high < low && axis.safety == AlignmentSafety::Default {
             axis.position(extent,margin) + offset
-        } else { value.min(high).max(low) }
+        } else { value.min(high).max(low) };
+        clamped + shift
     };
     if let Some(center) = anchor_center {
-        if let Some(x) = center.x { location.x = centered(x,final_size.width,&horizontal,area_offset.x,horizontal_margin); }
-        if let Some(y) = center.y { location.y = centered(y,final_size.height,&vertical,area_offset.y,vertical_margin); }
+        let shift = anchor_container.map_or(Point::ZERO, |container| tree.position_try_scroll_offset_in_layout_axes(candidate.node, container));
+        if let Some(x) = center.x { location.x = centered(x,final_size.width,&horizontal,area_offset.x,horizontal_margin,shift.x); }
+        if let Some(y) = center.y { location.y = centered(y,final_size.height,&vertical,area_offset.y,vertical_margin,shift.y); }
     }
 
     // Note: axis intentionally switched here as scrollbars take up space in the opposite axis
@@ -1197,7 +1216,7 @@ pub(crate) fn perform_oof_layout(
     unclaimed: &mut OofCandidates,
     initial_containing_block: bool,
 ) -> Rect<f32> {
-    // pyro: a fixed box in the top layer has the initial containing block, whatever its
+    // pyro: any box in the top layer has the initial containing block, whatever its
     // ancestors claim (css-position-4 § 3.2): only the root pass lays it out.
     fn claimed(
         tree: &impl LayoutContainingBlock,
@@ -1210,7 +1229,6 @@ pub(crate) fn perform_oof_layout(
             || (claims.for_position(candidate.position)
                 && (initial_containing_block || !tree.containing_block_passes_over(node_id, candidate.node))
                 && (initial_containing_block
-                    || candidate.position != crate::Position::Fixed
                     || !tree.static_position_is_containing_block(candidate.node)))
     }
     #[cfg_attr(not(feature = "content_size"), allow(unused_mut))]
@@ -1287,9 +1305,11 @@ pub(crate) fn perform_oof_layout(
         let mut surfaced = surfaced;
         if !surfaced.is_empty() {
             surfaced.translate(location);
+            let mut insert_at = index;
             for surfaced_candidate in surfaced.iter() {
                 if claimed(&*tree, node_id, claims, initial_containing_block, surfaced_candidate) {
-                    worklist.push(*surfaced_candidate);
+                    worklist.insert(insert_at, *surfaced_candidate);
+                    insert_at += 1;
                 } else {
                     unclaimed.push(*surfaced_candidate);
                 }

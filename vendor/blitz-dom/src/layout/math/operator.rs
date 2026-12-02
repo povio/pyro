@@ -61,13 +61,15 @@ pub(crate) fn layout(
     super::row::layout_row(ctx, children)
 }
 
-/// The block stretch target the operator `core` is measured at: the ascent and descent its row
-/// asks for (CSS px, the largest of its children's).
+/// The stretch target the operator `core` is measured at: either a block-axis target (`inline:
+/// None`, using `ascent` and `descent` from its row) or an inline-axis target (`inline: Some(w)`
+/// from an enclosing `munder`/`mover`/`munderover`).
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(crate) struct StretchTarget {
     pub(crate) core: NodeId,
     pub(crate) ascent: f32,
     pub(crate) descent: f32,
+    pub(crate) inline: Option<f32>,
 }
 
 /// What the dictionary and the attributes make of an `mo` of a single character.
@@ -273,7 +275,8 @@ fn compute(state: &LayoutPassState<'_>, natural: &ChildMetrics) -> Option<Stretc
     let id = natural.id;
     let properties = properties(state, id)?;
     let target = state.math_stretch.filter(|target| target.core == id);
-    let vertical = properties.stretchy && !properties.horizontal && target.is_some();
+    let vertical = properties.stretchy && !properties.horizontal && target.is_some_and(|t| t.inline.is_none());
+    let horizontal = properties.stretchy && properties.horizontal && target.is_some_and(|t| t.inline.is_some());
     let (font_size, display_style, font) = {
         let node = &state.nodes[id];
         let style = node.primary_styles()?;
@@ -282,8 +285,8 @@ fn compute(state: &LayoutPassState<'_>, natural: &ChildMetrics) -> Option<Stretc
         let provider = crate::font_metrics::BlitzFontMetricsProvider { font_ctx: state.font_ctx.clone() };
         (font_size, display_style, provider.math_parameters_for(style.get_font(), font_size))
     };
-    let large = properties.largeop && display_style;
-    if !vertical && !large {
+    let large = properties.largeop && display_style && !horizontal;
+    if !vertical && !horizontal && !large {
         return None;
     }
 
@@ -292,21 +295,75 @@ fn compute(state: &LayoutPassState<'_>, natural: &ChildMetrics) -> Option<Stretc
     let scale = shaped.scale(&font_ref)?;
     let base = shaped.glyph;
     let math = font_ref.table_data(skrifa::Tag::new(b"MATH"))?;
-    let construction = glyph_construction(math.as_bytes(), base, false)?;
+    let construction = glyph_construction(math.as_bytes(), base, horizontal)?;
     let extents = |glyph: u16| Shaped::extents(&font_ref, scale, glyph);
     let advance_of = |glyph: u16| extents(glyph).map_or(0.0, |(advance, ..)| advance);
     let base_advance = advance_of(base);
     let x_height = font.x_height.unwrap_or(font_size * 0.5);
     let axis = font.constant(MathConstant::AxisHeight).unwrap_or(x_height / 2.0);
     let (extra_top, extra_bottom) = vertical_extras(state, id);
-    let unstretched = (natural.ascent - natural.margin.top - extra_top + natural.descent - natural.margin.bottom - extra_bottom).max(0.0);
-    let display_min = if large { font.constant(MathConstant::DisplayOperatorMinHeight).unwrap_or(0.0) } else { 0.0 };
 
     // What to draw: (a variant's glyph) or (an assembly's parts), and its length along the axis.
     enum Choice {
         Variant(u16),
         Assembly(Vec<PlacedPart>),
     }
+
+    if let Some(target_inline) = target.and_then(|t| t.inline).filter(|_| horizontal) {
+        let unstretched = base_advance.max(0.0);
+        let element = state.nodes[id].element_data()?;
+        let attribute = |name: &str| element.attr(LocalName::from(name)).and_then(|value| size_attribute(value, unstretched, font_size, x_height));
+        let min = attribute("minsize").unwrap_or(unstretched).max(0.0);
+        let max = attribute("maxsize").unwrap_or(f32::INFINITY).max(min);
+        let size = target_inline.max(min).min(max);
+        let (choice, length) = match construction.variants.iter().find(|variant| f32::from(variant.advance) * scale >= size) {
+            Some(variant) => (Choice::Variant(variant.glyph), f32::from(variant.advance) * scale),
+            None => {
+                let overlap = f32::from(min_connector_overlap(math.as_bytes()).unwrap_or(0)) * scale;
+                match assemble(&construction.parts, scale, overlap, size) {
+                    Some((parts, length)) => (Choice::Assembly(parts), length),
+                    None => {
+                        let last = construction.variants.last()?;
+                        (Choice::Variant(last.glyph), f32::from(last.advance) * scale)
+                    }
+                }
+            }
+        };
+        let (ascent, descent) = match &choice {
+            Choice::Variant(glyph) => {
+                let (_, ink_ascent, ink_descent) = extents(*glyph)?;
+                (ink_ascent, ink_descent)
+            }
+            Choice::Assembly(parts) => {
+                let mut a = 0.0f32;
+                let mut d = 0.0f32;
+                for part in parts {
+                    if let Some((_, ink_ascent, ink_descent)) = extents(part.glyph) {
+                        a = a.max(ink_ascent);
+                        d = d.max(ink_descent);
+                    }
+                }
+                (a, d)
+            }
+        };
+        let baseline = extra_top + ascent;
+        let glyphs = match &choice {
+            Choice::Variant(glyph) => vec![MathStretchGlyph { glyph: *glyph, x: 0.0, baseline }],
+            Choice::Assembly(parts) => parts.iter().map(|part| MathStretchGlyph { glyph: part.glyph, x: part.start, baseline }).collect(),
+        };
+        return Some(Stretched {
+            ascent,
+            descent,
+            width_delta: length - base_advance,
+            paint: MathStretch { font: shaped.font.clone(), size: shaped.size, glyphs },
+        });
+    }
+
+    let unstretched = extents(base)
+        .map(|(_, a, d)| a + d)
+        .filter(|&h| h > 0.0)
+        .unwrap_or_else(|| (natural.ascent - natural.margin.top - extra_top + natural.descent - natural.margin.bottom - extra_bottom).max(0.0));
+    let display_min = if large { font.constant(MathConstant::DisplayOperatorMinHeight).unwrap_or(0.0) } else { 0.0 };
     let (ascent, descent, choice, length) = if let Some(target) = target.filter(|_| vertical) {
         let (mut target_ascent, mut target_descent) = (target.ascent, target.descent);
         if properties.symmetric {
@@ -391,7 +448,7 @@ fn vertical_core(state: &LayoutPassState<'_>, id: NodeId) -> Option<NodeId> {
 
 /// Forgets the layout cache of the boxes from the operator `core` up to its embellished operator
 /// `from` (a stretched layout of them must not be taken for the unstretched one, nor the reverse).
-fn forget_layouts(state: &mut LayoutPassState<'_>, from: NodeId, core: NodeId) {
+pub(crate) fn forget_layouts(state: &mut LayoutPassState<'_>, from: NodeId, core: NodeId) {
     let mut at = core;
     loop {
         state.nodes[at].clear_layout_cache();
@@ -422,14 +479,20 @@ pub(crate) fn stretch_children(state: &mut LayoutPassState<'_>, metrics: &mut [C
             metrics[index] = state.measure_math_child(id, Size::NONE);
         }
     }
-    let ascent = metrics.iter().fold(0.0f32, |ascent, child| ascent.max(child.ascent));
-    let descent = metrics.iter().fold(0.0f32, |descent, child| descent.max(child.descent));
+    let mut ascent = 0.0f32;
+    let mut descent = 0.0f32;
+    for (index, child) in metrics.iter().enumerate() {
+        if !stretchy.iter().any(|&(i, _)| i == index) {
+            ascent = ascent.max(child.ascent);
+            descent = descent.max(child.descent);
+        }
+    }
     for &(index, core) in &stretchy {
         let id = metrics[index].id;
         if core != id {
             forget_layouts(state, id, core);
         }
-        let previous = state.math_stretch.replace(StretchTarget { core, ascent, descent });
+        let previous = state.math_stretch.replace(StretchTarget { core, ascent, descent, inline: None });
         metrics[index] = state.measure_math_child(id, Size::NONE);
         state.math_stretch = previous;
     }

@@ -458,6 +458,51 @@ fn computed_value(style: &ComputedValues, id: LonghandId) -> String {
     local_urls(&value)
 }
 
+/// Percent-decodes an SVG URL fragment (`%66%6f%6f` -> `foo`) per WHATWG URL / SVG 2.
+fn percent_decode_fragment(frag: &str) -> std::borrow::Cow<'_, str> {
+    if !frag.contains('%') {
+        return std::borrow::Cow::Borrowed(frag);
+    }
+    let bytes = frag.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            let hex = |b: u8| match b {
+                b'0'..=b'9' => Some(b - b'0'),
+                b'a'..=b'f' => Some(b - b'a' + 10),
+                b'A'..=b'F' => Some(b - b'A' + 10),
+                _ => None,
+            };
+            if let (Some(hi), Some(lo)) = (hex(bytes[i + 1]), hex(bytes[i + 2])) {
+                out.push((hi << 4) | lo);
+                i += 3;
+                continue;
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    std::borrow::Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+/// Escapes ASCII whitespace in an SVG `id` or `#fragment` so `svgtypes::IRI` / `FuncIRI`
+/// (which reject whitespace) can resolve references like `<rect id="a b">` + `<use href="#a%20b">`.
+fn usvg_safe_id(id: &str) -> std::borrow::Cow<'_, str> {
+    if !id.bytes().any(|b| b.is_ascii_whitespace()) {
+        return std::borrow::Cow::Borrowed(id);
+    }
+    let mut out = String::with_capacity(id.len() + 4);
+    for c in id.chars() {
+        if c.is_ascii_whitespace() {
+            let _ = write!(out, "%{:02X}", c as u32);
+        } else {
+            out.push(c);
+        }
+    }
+    std::borrow::Cow::Owned(out)
+}
+
 /// `value` with each `url(...)` written as `url(#fragment)`.
 fn local_urls(value: &str) -> String {
     if !value.contains("url(") {
@@ -475,8 +520,9 @@ fn local_urls(value: &str) -> String {
         let inner = after[..end].trim().trim_matches(|c| c == '"' || c == '\'');
         match inner.rfind('#') {
             Some(hash) => {
-                out.push_str("url(");
-                out.push_str(&inner[hash..]);
+                out.push_str("url(#");
+                let decoded = percent_decode_fragment(&inner[hash + 1..]);
+                out.push_str(&usvg_safe_id(&decoded));
                 out.push(')');
             }
             None => out.push_str(&rest[start..start + 4 + end + 1]),
@@ -1030,6 +1076,45 @@ fn in_text(node: &Node) -> bool {
     false
 }
 
+/// pyro: applies CSS `text-transform` (uppercase, lowercase, capitalize) from `node`'s parent
+/// element to SVG text content.
+fn apply_svg_text_transform<'a>(node: &Node, text: &'a str) -> std::borrow::Cow<'a, str> {
+    use style::values::specified::text::TextTransformCase;
+    let Some(parent) = node.parent else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    let Some(style) = node.tree()[parent].primary_styles() else {
+        return std::borrow::Cow::Borrowed(text);
+    };
+    match style.get_inherited_text().text_transform.case() {
+        TextTransformCase::None | TextTransformCase::MathAuto => std::borrow::Cow::Borrowed(text),
+        TextTransformCase::Uppercase => std::borrow::Cow::Owned(text.to_uppercase()),
+        TextTransformCase::Lowercase => std::borrow::Cow::Owned(text.to_lowercase()),
+        TextTransformCase::Capitalize => {
+            let mut out = String::with_capacity(text.len());
+            let mut start_of_word = true;
+            for ch in text.chars() {
+                if ch.is_alphanumeric() {
+                    if start_of_word {
+                        for up in ch.to_uppercase() {
+                            out.push(up);
+                        }
+                        start_of_word = false;
+                    } else {
+                        out.push(ch);
+                    }
+                } else {
+                    out.push(ch);
+                    if ch.is_whitespace() || ch.is_ascii_punctuation() {
+                        start_of_word = true;
+                    }
+                }
+            }
+            std::borrow::Cow::Owned(out)
+        }
+    }
+}
+
 impl<'a> Writer<'a> {
     fn finish(&mut self) -> String {
         let mut out = std::mem::take(&mut self.out);
@@ -1107,9 +1192,15 @@ impl<'a> Writer<'a> {
                     }
                     return;
                 }
+                // pyro: apply CSS `text-transform` to SVG `<text>` / `<tspan>` text (CSS Text 3).
+                let transformed: std::borrow::Cow<'_, str> = if in_text(node) {
+                    apply_svg_text_transform(node, data.content.as_str())
+                } else {
+                    std::borrow::Cow::Borrowed(data.content.as_str())
+                };
                 match selected.filter(|_| in_text(node) && self.shadow_copy.is_none()) {
                     Some(SelectedSvgText { from, to, attrs, .. }) => {
-                        let content = data.content.as_str();
+                        let content = transformed.as_ref();
                         let byte = |utf16: usize| utf16_to_byte(content, utf16);
                         let (from, to) = (byte(from), to.map_or(content.len(), byte));
                         encode_text_to_string(&content[..from], &mut self.out);
@@ -1119,7 +1210,7 @@ impl<'a> Writer<'a> {
                         let _ = encode_text_to_string(&content[to.max(from)..], &mut self.out);
                     }
                     None => {
-                        let _ = encode_text_to_string(data.content.as_str(), &mut self.out);
+                        let _ = encode_text_to_string(transformed.as_ref(), &mut self.out);
                     }
                 }
             }
@@ -1223,6 +1314,22 @@ impl<'a> Writer<'a> {
         let is_svg = data.name.ns == ns!(svg);
         let is_root = nesting == 0;
         let tag = data.name.local.as_ref();
+        // pyro: SVG 2 § 5.6: a `<use>` referencing a `<symbol>` with `display: none` renders
+        // nothing (usvg ignores `display="none"` on `<symbol>` when expanding `<use>`).
+        if is_svg && !is_root && tag == "use" {
+            let href = data.attr(local_name!("href")).or_else(|| {
+                data.attrs().iter().find(|a| &*a.name.local == "href").map(|a| a.value.as_str())
+            });
+            if let Some(fragment) = href.and_then(|h| h.trim().strip_prefix('#')) {
+                if let Some(target) = self.element_node(fragment) {
+                    if target.element_data().is_some_and(|e| e.name.ns == ns!(svg) && &*e.name.local == "symbol")
+                        && target.primary_styles().is_some_and(|s| s.clone_display().is_none())
+                    {
+                        return;
+                    }
+                }
+            }
+        }
         let author = match (&styles, &self.guard) {
             (Some(style), Some(guard)) if is_svg => author_longhands(style, guard),
             _ => Vec::new(),
@@ -1323,10 +1430,17 @@ impl<'a> Writer<'a> {
                 let dashed = dash_scale.is_some()
                     && matches!(id, LonghandId::StrokeDasharray | LonghandId::StrokeDashoffset);
                 if author.contains(&id) || dashed {
-                    let value = computed_value(style, id);
-                    let value = match dash_scale {
-                        Some(factor) if dashed => scale_dash(id, value, factor),
-                        _ => value,
+                    let value = if matches!(id, LonghandId::StrokeDasharray | LonghandId::StrokeDashoffset) {
+                        self.resolved_dash(id, style, dash_scale)
+                            .unwrap_or_else(|| {
+                                let v = computed_value(style, id);
+                                match dash_scale {
+                                    Some(factor) if dashed => scale_dash(id, v, factor),
+                                    _ => v,
+                                }
+                            })
+                    } else {
+                        computed_value(style, id)
                     };
                     // pyro: usvg reads these keywords only in their SVG spelling, which
                     // Stylo serializes in lower case.
@@ -1342,10 +1456,13 @@ impl<'a> Writer<'a> {
                 }
             }
             // pyro: `vector-effect: non-scaling-stroke` (SVG 2 § 13.3), which usvg does not read:
-            // the stroke is as wide in the `<svg>`'s coordinates as `stroke-width` says, so in the
-            // element's own it is that over the scale of its transforms (when they scale alike in
-            // every direction).
-            if !is_root && let Some(width) = self.non_scaling_stroke_width(node, tag, style) {
+            // shapes in a group container are wrapped in `<g id="__pyro_nss_...">` so anyrender_svg
+            // strokes their screen-space path directly (handling non-uniform scales and
+            // `preserveAspectRatio="none"`). Outside a group container, fall back to uniform scaling.
+            if !is_root
+                && !in_group_container(node)
+                && let Some(width) = self.non_scaling_stroke_width(node, tag, style)
+            {
                 let _ = write!(declarations, "stroke-width:{};", num(width));
             }
             if let (Some(shadow), false) = (self.shadow_copy, is_root) {
@@ -1423,7 +1540,7 @@ impl<'a> Writer<'a> {
                 rewrites.retain(|r| r.name != "filter");
                 rewrites.push(Rewrite { name: "filter", value: None, in_style: true });
             }
-            self.external_reference_rewrites(data, &mut rewrites);
+            self.external_reference_rewrites(data, &mut declarations, &mut rewrites);
             self.invalid_reference_rewrites(data, &mut rewrites);
             // The transform of a paint server is the attribute when it is a (non-blank)
             // transform list, else the template's: usvg takes no template's.
@@ -1469,12 +1586,26 @@ impl<'a> Writer<'a> {
             && styles.as_ref().is_some_and(|style| {
                 style.get_effects().mix_blend_mode == style::computed_values::mix_blend_mode::T::PlusLighter
             });
+        let non_scaling_stroke = is_svg
+            && !is_root
+            && in_group_container(node)
+            && matches!(tag, "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon")
+            && styles.as_ref().is_some_and(|style| {
+                style
+                    .get_svg()
+                    .vector_effect
+                    .contains(style::values::specified::svg::VectorEffect::NON_SCALING_STROKE)
+            });
         if let Some(clip) = &marker_clip {
             let _ = write!(self.out, "<g clip-path=\"url(#{clip})\">");
         }
         if plus_lighter {
             let id = self.new_id("compose");
             let _ = write!(self.out, "<g id=\"__pyro_compose_pluslighter_{}\">", &id["__pyro_compose_".len()..]);
+        }
+        if non_scaling_stroke {
+            let id = self.new_id("nss");
+            let _ = write!(self.out, "<g id=\"{id}\">");
         }
         self.out.push('<');
         self.out.push_str(tag);
@@ -1527,14 +1658,54 @@ impl<'a> Writer<'a> {
             };
             rewrites.push(Rewrite { name: "startOffset", value: Some(num(scaled)), in_style: false });
         }
+        if foreign_object {
+            // pyro: `<foreignObject visibility="hidden">` still paints `visibility: visible` HTML
+            // descendants (SVG 2 / CSS Display); keep the stand-in `<image>` visible to usvg so
+            // blitz-paint invokes HTML painting (which enforces inherited `visibility: hidden`).
+            rewrites.retain(|r| r.name != "visibility");
+            rewrites.push(Rewrite { name: "visibility", value: Some("visible".into()), in_style: false });
+        }
         for attr in data.attrs() {
             let local: &str = attr.name.local.as_ref();
             if text_path.is_some() && matches!(local, "path" | "href") {
                 continue;
             }
+            if is_svg && attr.name.ns == ns!() && local == "id" && attr.value.bytes().any(|b| b.is_ascii_whitespace()) {
+                let safe = usvg_safe_id(&attr.value);
+                self.write_attr(&attr.name, &safe, None);
+                continue;
+            }
+            if is_svg && local == "href" && attr.value.starts_with('#') && (attr.value.contains('%') || attr.value.bytes().any(|b| b.is_ascii_whitespace())) {
+                let decoded = percent_decode_fragment(&attr.value[1..]);
+                let safe = format!("#{}", usvg_safe_id(&decoded));
+                self.write_attr(&attr.name, &safe, None);
+                continue;
+            }
+            if is_svg && attr.name.ns == ns!() && matches!(local, "patternTransform" | "gradientTransform") && attr.value.trim().is_empty() {
+                // SVG 2: an empty `patternTransform`/`gradientTransform` attribute (or one
+                // cleared via `baseVal.clear()`) must not block inheritance from a template.
+                continue;
+            }
             if is_svg && matches!(tag, "image" | "feImage") && local == "href" && !attr.value.starts_with('#') && !attr.value.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) && styles.as_ref().is_some_and(|style| crate::util::image_unoriented(style)) {
                 self.write_attr(&attr.name, &format!("pyro-unoriented:{}", attr.value), None);
                 continue;
+            }
+            if is_svg && attr.name.ns == ns!() && local == "requiredExtensions" {
+                // pyro: SVG 2 § 5.8.2: usvg drops any element with `requiredExtensions`. Strip it
+                // when every listed extension URI is supported (XHTML, MathML, SVG).
+                let mut tokens = attr.value.split_ascii_whitespace().peekable();
+                if tokens.peek().is_some()
+                    && tokens.all(|u| {
+                        matches!(
+                            u,
+                            "http://www.w3.org/1999/xhtml"
+                                | "http://www.w3.org/1998/Math/MathML"
+                                | "http://www.w3.org/2000/svg"
+                        )
+                    })
+                {
+                    continue;
+                }
             }
             if attr.name.ns == ns!() && local == "style" && is_svg {
                 style_attr = data.inline_declarations();
@@ -1660,6 +1831,9 @@ impl<'a> Writer<'a> {
             self.out.push_str("</");
             self.out.push_str(tag);
             self.out.push('>');
+        }
+        if non_scaling_stroke {
+            self.out.push_str("</g>");
         }
         if plus_lighter {
             self.out.push_str("</g>");
@@ -1819,6 +1993,71 @@ impl<'a> Writer<'a> {
             (_, true) => (sx.max(sy), sx.max(sy)),
             (_, false) => (sx.min(sy), sx.min(sy)),
         })
+    }
+
+    /// pyro: resolve `stroke-dasharray` / `stroke-dashoffset` lengths, percentages, and `calc()`
+    /// against the current SVG viewport's normalized diagonal (`sqrt((w^2 + h^2) / 2)`, SVG 2 § 7.10),
+    /// applying `dash_scale` (`pathLength`) when present. usvg cannot parse `calc(...)` in dash
+    /// properties and needs user-unit numbers when `viewBox` updates dynamically.
+    fn resolved_dash(
+        &mut self,
+        id: LonghandId,
+        style: &ComputedValues,
+        dash_scale: Option<f64>,
+    ) -> Option<String> {
+        use style::values::computed::CSSPixelLength;
+        use style::values::generics::svg::{GenericSVGLength, GenericSVGStrokeDashArray};
+
+        let factor = dash_scale.unwrap_or(1.0);
+        if !factor.is_finite() {
+            return Some(if id == LonghandId::StrokeDashoffset { "0".to_string() } else { "none".to_string() });
+        }
+        let (vw, vh) = self.viewports.last().copied().unwrap_or((300.0, 150.0));
+        let diag = ((vw * vw + vh * vh) / 2.0).sqrt();
+        let zoom = f64::from(style.effective_zoom.value());
+        let basis = CSSPixelLength::new((diag * zoom) as f32);
+        let svg = style.get_inherited_svg();
+        let resolve_len = |len: &style::values::computed::SVGLength, guessed: &mut bool| -> Option<f64> {
+            match len {
+                GenericSVGLength::LengthPercentage(lp) => {
+                    if lp.has_percentage() {
+                        *guessed = true;
+                    }
+                    Some(f64::from(lp.resolve(basis).px()) / zoom * factor)
+                }
+                GenericSVGLength::ContextValue => None,
+            }
+        };
+        let mut used_pct = false;
+        let out = match id {
+            LonghandId::StrokeDashoffset => {
+                let v = resolve_len(&svg.stroke_dashoffset, &mut used_pct)?;
+                Some(num(v))
+            }
+            LonghandId::StrokeDasharray => match &svg.stroke_dasharray {
+                GenericSVGStrokeDashArray::Values(values) => {
+                    if values.is_empty() {
+                        Some("none".to_string())
+                    } else {
+                        let mut parts = Vec::with_capacity(values.len());
+                        for item in values.iter() {
+                            if item.0.has_percentage() {
+                                used_pct = true;
+                            }
+                            let v = f64::from(item.0.resolve(basis).px()) / zoom * factor;
+                            parts.push(num(v));
+                        }
+                        Some(parts.join(","))
+                    }
+                }
+                GenericSVGStrokeDashArray::ContextValue => None,
+            },
+            _ => None,
+        };
+        if used_pct && self.viewport_guessed.last().copied().unwrap_or(false) {
+            VIEWPORT_DEPENDENT.with(|d| d.set(true));
+        }
+        out
     }
 
     /// The size, and whether it is the root's CSS box guessed before layout (see `viewport_guessed`).
@@ -2062,7 +2301,7 @@ impl<'a> Writer<'a> {
         });
         let attr_transform = data
             .attr(markup5ever::LocalName::from(attribute_name))
-            .filter(|v| is_transform_list(v))
+            .filter(|v| if attribute_name == "transform" { is_transform_list(v) } else { is_specified_transform(v) })
             .and_then(|v| v.parse::<svgtypes::Transform>().ok())
             .map(|t| Affine::new([t.a, t.b, t.c, t.d, t.e, t.f]));
         if !css_transform && attr_transform.is_none() {
@@ -2475,7 +2714,12 @@ impl<'a> Writer<'a> {
     /// (`clip-path="url(shapes.svg#clip)"`, a `data:` URL too), which usvg does not load: the
     /// documents the element has loaded (`ElementData::reference_images`) are written into
     /// `defs`, and the references name their elements by fragment.
-    fn external_reference_rewrites(&mut self, data: &ElementData, rewrites: &mut Vec<Rewrite>) {
+    fn external_reference_rewrites(
+        &mut self,
+        data: &ElementData,
+        declarations: &mut String,
+        rewrites: &mut Vec<Rewrite>,
+    ) {
         use crate::node::{ImageData, Status};
         let mut any = false;
         for reference in data.reference_images.iter().flatten() {
@@ -2492,7 +2736,20 @@ impl<'a> Writer<'a> {
         if !any {
             return;
         }
-        for name in ["clip-path", "filter", "mask"] {
+        if declarations.contains("url(") {
+            *declarations = local_urls(declarations);
+        }
+        for name in [
+            "clip-path",
+            "filter",
+            "mask",
+            "fill",
+            "stroke",
+            "marker-start",
+            "marker-mid",
+            "marker-end",
+            "marker",
+        ] {
             let existing = rewrites.iter().find(|r| r.name == name).map(|r| (r.value.clone(), r.in_style));
             let (value, in_style) = match existing {
                 Some((value, in_style)) => (value, in_style),

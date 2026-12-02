@@ -21,6 +21,8 @@ pub(crate) struct PendingDecode {
     deferred: Deferred,
     /// The selected source when `decode()` was called.
     source: String,
+    /// Whether `el`'s parent was a `<picture>` when `decode()` was called.
+    in_picture: bool,
 }
 
 /// Whether `el` is an SVG `<image>` (`SVGImageElement.decode()`).
@@ -70,7 +72,14 @@ pub(crate) fn decode<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId) -> JsRes
         Some(true) => deferred.resolve(s, s.undefined())?,
         Some(false) => deferred.reject(s, encoding_error(s))?,
         None => {
-            let pending = PendingDecode { realm: s.realm().downgrade(), deferred, source };
+            let in_picture = {
+                let dom = page.dom.borrow();
+                dom.parent(el)
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| dom.element(p).is_ok_and(|e| &*e.name.local == "picture"))
+            };
+            let pending = PendingDecode { realm: s.realm().downgrade(), deferred, source, in_picture };
             page.image_decodes.borrow_mut().entry(el).or_default().push(pending);
             // Settles even when no mutation queued a load (a detached
             // `<picture>`'s `<source>` changed): the loader's image update
@@ -128,6 +137,39 @@ impl PageDom {
     /// Whether a `decode()` of `el` waits: the loader fetches a disconnected SVG `<image>` then.
     pub fn has_pending_decode(&self, el: NodeId) -> bool {
         self.image_decodes.borrow().contains_key(&el)
+    }
+
+    /// Rejects all pending `decode()` promises on `el` with `EncodingError` (e.g. when a relevant
+    /// mutation like inserting into `<picture>` restarts image selection while a request is pending).
+    pub fn reject_image_decodes(&self, el: NodeId) {
+        reject_all(self, el);
+    }
+
+    /// Rejects any pending `decode()` promises on `el` that were created before `el` moved into
+    /// (or out of) a `<picture>` element (`p.in_picture != now_in_picture`).
+    pub fn reject_picture_transition_decodes(&self, el: NodeId, now_in_picture: bool) {
+        let mut map = self.image_decodes.borrow_mut();
+        let Some(list) = map.get_mut(&el) else { return };
+        let mut rejected = Vec::new();
+        let mut kept = Vec::new();
+        for p in list.drain(..) {
+            if p.in_picture != now_in_picture {
+                rejected.push(p);
+            } else {
+                kept.push(p);
+            }
+        }
+        if kept.is_empty() {
+            map.remove(&el);
+        } else {
+            *list = kept;
+        }
+        drop(map);
+        for p in rejected {
+            let Some(realm) = p.realm.upgrade().filter(|r| !r.is_disposed()) else { continue };
+            let Ok(s) = realm.scope() else { continue };
+            let _ = p.deferred.reject(&s, encoding_error(&s));
+        }
     }
 
     /// Whether `el` has an image request in flight: its wrappers stay kept

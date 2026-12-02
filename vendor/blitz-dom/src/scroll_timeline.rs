@@ -310,22 +310,27 @@ fn view_ranges(doc: &BaseDocument, subject: NodeId, resolved: &Resolved, scroll:
         None => 0.0,
     };
     let (start, end) = (subject_start - port_start, subject_start - port_start + subject_size);
-    // pyro: from a scroll origin at the right edge the subject's edges count from there.
-    let from_right = !resolved.vertical && origin_at_right(doc, resolved.source.and_then(|id| doc.get_node(id)));
-    let (start, end) = if from_right { (scroll.port - end, scroll.port - start) } else { (start, end) };
+    // pyro: from a scroll origin at the right or bottom edge the subject's edges count from there.
+    let scroller_node = resolved.source.and_then(|id| doc.get_node(id));
+    let from_end = if resolved.vertical {
+        origin_at_bottom(doc, scroller_node)
+    } else {
+        origin_at_right(doc, scroller_node)
+    };
+    let (start, end) = if from_end { (scroll.port - end, scroll.port - start) } else { (start, end) };
     let (inset_start, inset_end) = match &resolved.inset {
         Some(inset) => {
             // An `auto` inset is the scroll container's `scroll-padding` on that side: the snapport
             // is the view progress visibility range (Scroll-driven Animations 1).
-            let padding = resolved.source.and_then(|id| doc.get_node(id)).or_else(|| doc.try_root_element()).and_then(|n| n.primary_styles()).map(|style| {
+            let padding = scroller_node.or_else(|| doc.try_root_element()).and_then(|n| n.primary_styles()).map(|style| {
                 let padding = style.get_padding();
                 let basis = app_units::Au::from_f64_px(scroll.port);
                 let sides = if resolved.vertical { [&padding.scroll_padding_top, &padding.scroll_padding_bottom] } else { [&padding.scroll_padding_left, &padding.scroll_padding_right] };
                 sides.map(|value| value.to_used_value(basis).map_or(0.0, app_units::Au::to_f64_px))
             });
-            // (Measured from the scroll origin: where that is the right edge, its padding is the start's.)
+            // (Measured from the scroll origin: where that is the right/bottom edge, its padding is the start's.)
             let [first, second] = padding.unwrap_or([0.0, 0.0]);
-            let [auto_start, auto_end] = if from_right { [second, first] } else { [first, second] };
+            let [auto_start, auto_end] = if from_end { [second, first] } else { [first, second] };
             (inset_px(&inset.start, scroll.port, auto_start), inset_px(&inset.end, scroll.port, auto_end))
         }
         None => (0.0, 0.0),
@@ -334,7 +339,7 @@ fn view_ranges(doc: &BaseDocument, subject: NodeId, resolved: &Resolved, scroll:
     // pyro: a sticky subject (or one in a sticky box) moves while it is stuck: its start edge is
     // `start + shift(scroll offset)`, and each range edge is where that moving edge meets the
     // port's (Scroll-driven Animations 1 § "view progress timeline", Chrome's sticky ranges).
-    if let Some(sticky) = sticky_travel(doc, subject, resolved, port, port_start).filter(|_| !from_right) {
+    if let Some(sticky) = sticky_travel(doc, subject, resolved, port, port_start).filter(|_| !from_end) {
         let edges = (
             sticky.first(start, port - inset_end),
             sticky.first(start, port - inset_end - subject_size),
@@ -660,6 +665,15 @@ fn origin_at_right(doc: &BaseDocument, scroller: Option<&Node>) -> bool {
     }
 }
 
+fn origin_at_bottom(doc: &BaseDocument, scroller: Option<&Node>) -> bool {
+    match scroller {
+        Some(n) if doc.try_root_element().is_none_or(|root| root.id != n.id) => {
+            n.final_layout().scrollable_overflow_rect.is_reversed().y
+        }
+        _ => doc.try_root_element().is_some_and(|n| n.final_layout().scrollable_overflow_rect.is_reversed().y),
+    }
+}
+
 /// Whether the axis is vertical for `node`'s writing mode.
 fn vertical(node: &Node, axis: ScrollAxis) -> bool {
     axis_is_vertical(axis, node.primary_styles().is_none_or(|s| s.writing_mode.is_horizontal()))
@@ -776,9 +790,16 @@ fn scroll_of(doc: &BaseDocument, source: Option<NodeId>, vertical: bool) -> Opti
                 Some((elements, _)) => elements.get(&id).copied().unwrap_or((0.0, 0.0)),
                 None => own,
             };
-            // pyro: a horizontal origin at the right edge (`direction: rtl`, `vertical-rl`) scrolls to
-            // negative offsets: progress counts from that origin (as the viewport's, below).
-            let offset = if vertical { page.1 } else if origin_at_right(doc, Some(n)) { -page.0 } else { page.0 };
+            // pyro: a scroll origin at the right edge (`direction: rtl`, `vertical-rl`) or bottom
+            // edge (`sideways-lr` inline axis) scrolls to negative offsets: progress counts from
+            // that origin (as the viewport's, below).
+            let offset = if vertical {
+                if n.final_layout().scrollable_overflow_rect.is_reversed().y { -page.1 } else { page.1 }
+            } else if origin_at_right(doc, Some(n)) {
+                -page.0
+            } else {
+                page.0
+            };
             let (client, size) = if vertical {
                 (n.client_height() as f64, n.scroll_height() as f64)
             } else {

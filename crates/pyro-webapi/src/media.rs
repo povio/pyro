@@ -667,6 +667,17 @@ fn handle(page: &Rc<PageDom>, event: &MediaEvent) {
                 && !state_in_other_document(page, node)
             {
                 resource_selection(page, node);
+            } else if empty && !state_in_other_document(page, node) {
+                let has_poster = page
+                    .dom
+                    .borrow()
+                    .get_attribute(node, "poster")
+                    .ok()
+                    .flatten()
+                    .is_some_and(|p| !p.trim().is_empty());
+                if has_poster {
+                    defer_lazy(page, node);
+                }
             }
         }
         MediaChange::Removed => {
@@ -1154,6 +1165,9 @@ pub(crate) fn lazy_after_task(page: &Rc<PageDom>) {
         if go {
             page.media.lazy.borrow_mut().retain(|n| *n != node);
             set_poster_deferred(page, node, false);
+            // Flush layout so the renderer sees the un-deferred `poster` attribute immediately
+            // even when the `<video>` has no `src`/`<source>` and no layout query follows.
+            let _ = page.layout().bounding_client_rect(&page.dom.borrow(), node);
             with(page, node, |st| st.lazy_approved = true);
             resource_selection(page, node);
         }
@@ -1533,6 +1547,7 @@ fn media_ready(page: &Rc<PageDom>, node: NodeId, generation: u32, info: MediaInf
 fn loaded_data(page: &Rc<PageDom>, node: NodeId, generation: u32) {
     // A MediaStream has no buffering: it has enough data as soon as it has any.
     with(page, node, |st| st.ready = if st.stream.is_some() { HAVE_ENOUGH_DATA } else { HAVE_CURRENT_DATA });
+    crate::perf::timeline::request_rendering(page);
     set_delaying(page, node, false);
     want_frame(page, node);
     if fire(page, node, generation, "loadeddata") {
@@ -1646,18 +1661,31 @@ fn past_current_data(page: &Rc<PageDom>, node: NodeId, generation: u32) {
         if !fire(page, node, generation, "canplaythrough") {
             return;
         }
-        // HTML: autoplay once enough data is there.
+        // HTML: autoplay once enough data is there (deferred while prerendering).
         let autoplay =
             peek(page, node, |st| st.can_autoplay && st.paused) && attr(page, node, "autoplay") && may_play(page, node);
         if autoplay {
-            with(page, node, |st| {
-                st.paused = false;
-                st.show_poster = false;
-            });
-            update_pin(page, node);
-            sync_clock(page, node);
-            if fire(page, node, generation, "play") {
-                notify_playing(page, node, generation);
+            let start_autoplay = move |page: &Rc<PageDom>| {
+                if !peek(page, node, |st| st.can_autoplay && st.paused) || !attr(page, node, "autoplay") {
+                    return;
+                }
+                with(page, node, |st| {
+                    st.paused = false;
+                    st.show_poster = false;
+                });
+                update_pin(page, node);
+                sync_clock(page, node);
+                if fire(page, node, generation, "play") {
+                    notify_playing(page, node, generation);
+                }
+            };
+            if page.is_prerendering() {
+                let page_cb = page.clone();
+                if let Some(work) = page.when_activated(Box::new(move || start_autoplay(&page_cb))) {
+                    work();
+                }
+            } else {
+                start_autoplay(page);
             }
         }
     });
@@ -1801,6 +1829,32 @@ impl PageDom {
         self.video_frames().into_iter().map(|(bitmap, _)| bitmap).collect()
     }
 
+    /// Active WebVTT cues JSON for each `<video>` element that has showing text tracks.
+    pub fn video_cues(self: &Rc<Self>) -> Vec<(NodeId, String)> {
+        let nodes: Vec<NodeId> = {
+            let elements = self.media.elements.borrow();
+            if elements.is_empty() {
+                return Vec::new();
+            }
+            elements.keys().copied().collect()
+        };
+        let mut out = Vec::new();
+        for node in nodes {
+            let is_video = {
+                let dom = self.dom.borrow();
+                dom.is_connected(node).unwrap_or(false)
+                    && dom.element(node).is_ok_and(|e| e.is_html() && &*e.name.local == "video")
+            };
+            if !is_video {
+                continue;
+            }
+            if let Some(json) = crate::text_tracks::active_cues_json(self, node) {
+                out.push((node, json));
+            }
+        }
+        out
+    }
+
     /// [`PageDom::video_bitmaps`], each with whether its pixels may be read back (`current_frame`'s
     /// `clean`: false for media of another origin without CORS), which the HTML-in-Canvas privacy
     /// paint needs to taint the canvas.
@@ -1929,6 +1983,12 @@ pub fn run_video_frame_callbacks(page: &Rc<PageDom>, now_ms: f64) {
                 meta.set_atom("height", s.number(f64::from(h)))?;
                 meta.set_atom("mediaTime", s.number(media_time))?;
                 meta.set_atom("presentedFrames", s.number(f64::from(presented)))?;
+                if peek(page, node, |st| st.stream.is_some()) {
+                    let rtp = ((now_ms.max(0.0) * 90.0) as u64 & 0xFFFF_FFFF) as f64;
+                    meta.set_atom("rtpTimestamp", s.number(rtp))?;
+                    meta.set_atom("receiveTime", s.number(now_ms))?;
+                    meta.set_atom("captureTime", s.number(now_ms))?;
+                }
                 let Some(f) = callback.get(&s).as_object() else { return Ok(()) };
                 f.call(None, &[s.number(now_ms), meta.value()])?;
                 Ok(())
@@ -1963,6 +2023,19 @@ pub(crate) fn pip_info(n: &NodeData) -> (u8, bool, u32, u32) {
     let (width, height) = video_size(n);
     let ready = peek(n.page(), n.id, |st| st.ready);
     (ready, ready >= HAVE_METADATA && (width, height) != (0, 0), width, height)
+}
+
+/// First-frame video dimensions and resolved source URL for LCP (`perf/scan.rs`) once the video has
+/// reached `HAVE_CURRENT_DATA`.
+pub(crate) fn video_lcp_info(page: &PageDom, id: NodeId) -> Option<(u32, u32, String)> {
+    let t = now(page);
+    peek(page, id, |st| {
+        if st.ready < HAVE_CURRENT_DATA || st.current_src.is_empty() {
+            return None;
+        }
+        let (w, h) = st.mse.as_ref().map_or(st.video, |m| m.presentation.dimensions(st.position_at(t)));
+        (w > 0 && h > 0).then(|| (w, h, st.current_src.clone()))
+    })
 }
 
 /// The element's MediaError in this realm: one object per error.
@@ -2257,10 +2330,17 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
         let wrapper = node_value(s, n.page(), Some(n.id))?;
         crate::media_stream::stream_helper(s, n.page(), "mediaSinkId", &[wrapper])
     });
-    def.method("setSinkId", 1, |s, n, a| {
+    def.promise_method("setSinkId", 1, |s, n, a| {
         a.require(1, "HTMLMediaElement.setSinkId")?;
-        let wrapper = node_value(s, n.page(), Some(n.id))?;
-        crate::media_stream::stream_helper(s, n.page(), "mediaSetSinkId", &[wrapper, a.get(0)])
+        let page = page_rc(n);
+        if !crate::permissions_policy::check_feature(s, &page, "speaker-selection") {
+            return Err(JsError::dom(
+                "NotAllowedError",
+                "Failed to execute 'setSinkId' on 'HTMLMediaElement': Access to the feature \"speaker-selection\" is disallowed by permissions policy.",
+            ));
+        }
+        let wrapper = node_value(s, &page, Some(n.id))?;
+        crate::media_stream::stream_helper(s, &page, "mediaSetSinkId", &[wrapper, a.get(0)])
     });
     def.accessor(
         "onencrypted",

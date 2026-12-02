@@ -200,6 +200,18 @@ impl State {
         self.approved.iter().any(|a| a.rp == rp && a.idp == idp && account.is_none_or(|id| id == a.account))
     }
 
+    /// Whether any connected account for `rp` belongs to an IdP whose schemeful site matches `idp_site`
+    /// (for FedCM / Storage Access API autogrant on same-site IdP subdomains).
+    pub(crate) fn approved_site(&self, rp: &str, idp_site: &str) -> bool {
+        self.approved.iter().any(|a| {
+            a.rp == rp
+                && pyro_net::Url::parse(&a.idp)
+                    .ok()
+                    .and_then(|u| pyro_net::cookies::partition_key(&u))
+                    .is_some_and(|s| s == idp_site)
+        })
+    }
+
     /// Whether the user may be signed in to `rp` again without asking.
     pub(crate) fn silent_ok(&self, rp: &str, idp: &str, account: &str) -> bool {
         self.approved.iter().any(|a| a.rp == rp && a.idp == idp && a.account == account && a.silent)
@@ -575,6 +587,7 @@ pub(crate) fn fetch(task: &Rc<Task>, kind: Kind, url: &Url, body: Option<String>
                 return;
             }
             let result: Fetched = match event {
+                ResponseEvent::EarlyHints { .. } => return,
                 ResponseEvent::Response(h) => {
                     head = Some((h.status.as_u16(), h.mime.clone()));
                     return;

@@ -51,6 +51,24 @@ impl Drop for ResponseData {
         }
     }
 }
+impl ResponseData {
+    /// Raw network response header (including non-CORS-safelisted headers like `Referrer-Policy`).
+    pub(crate) fn raw_header(&self, name: &str) -> Option<String> {
+        let mut out = String::new();
+        for (k, v) in &self.head.headers {
+            if k.as_str().eq_ignore_ascii_case(name) {
+                if let Ok(val) = v.to_str() {
+                    if !out.is_empty() {
+                        out.push_str(", ");
+                    }
+                    out.push_str(val);
+                }
+            }
+        }
+        (!out.is_empty()).then_some(out)
+    }
+}
+
 pub struct Response;
 impl JsClass for Response {
     const NAME: &'static str = "Response";
@@ -512,6 +530,7 @@ pub(crate) struct Snapshot {
     /// 206 response").
     pub inner_status: u16,
     pub inner_vary_all: bool,
+    pub timing_allow_failed: bool,
 }
 impl Snapshot {
     pub(crate) fn ok(&self) -> bool {
@@ -544,6 +563,7 @@ pub(crate) fn snapshot(s: &Scope<'_>, response: Value<'_>) -> Option<Snapshot> {
     Some(Snapshot {
         inner_status,
         inner_vary_all,
+        timing_allow_failed: d.head.timing.timing_allow_failed,
         kind: type_of(&d),
         url: url_of(&d).to_owned(),
         status: status_of(&d),
@@ -579,6 +599,10 @@ pub(crate) struct RespondInfo {
     /// The MIME type and charset the network decided for the internal response (a response with two
     /// `Content-Type` lines has one of them, not the two joined): what the navigation's document is.
     pub internal_mime: Option<(String, Option<String>)>,
+    /// Whether any hop of the network fetch that produced this response failed the
+    /// `Timing-Allow-Origin` check (Resource Timing: a redirect chain where an earlier hop lacked
+    /// TAO stays tainted even if the final hop carries `Timing-Allow-Origin: *`).
+    pub timing_allow_failed: bool,
 }
 
 /// "ok", "not-response", "error" (a network error) or "used" (its body was used): Service Worker
@@ -609,6 +633,7 @@ pub(crate) fn respond_info(s: &Scope<'_>, response: Value<'_>) -> Option<Respond
         opaque_with_bytes: d.origin == Origin::Network && d.head.kind == ResponseKind::Opaque && !d.body.no_bytes(),
         redirected: redirected_of(&d),
         internal_mime: d.native_headers.then(|| (d.head.mime.clone(), d.head.charset.clone())),
+        timing_allow_failed: d.head.timing.timing_allow_failed,
         internal_headers: d.native_headers.then(|| {
             d.head
                 .headers
@@ -752,6 +777,7 @@ pub(crate) fn stored<'s>(
     status_text: String,
     headers: Vec<(String, String)>,
     redirected: bool,
+    timing_allow_failed: bool,
     body: Option<Vec<Bytes>>,
 ) -> JsResult<Value<'s>> {
     let (origin, kind) = match kind {
@@ -777,7 +803,7 @@ pub(crate) fn stored<'s>(
         kind,
         remote_addr: None,
         protocol: pyro_net::http::Version::HTTP_11,
-        timing: Default::default(),
+        timing: pyro_net::NetTiming { timing_allow_failed, ..Default::default() },
     };
     // A filtered response hides its `Cross-Origin-Resource-Policy` from script, but the cache keeps it
     // for the embedder policy check of a later `match` (and of a `put` of the response again).
@@ -813,15 +839,7 @@ pub(crate) fn network_source(response: Value<'_>, s: &Scope<'_>) -> Option<(Opti
 }
 
 pub(crate) fn filtered_headers(head: &ResponseHead, credentials: Credentials) -> HeadersData {
-    let exposed = head
-        .headers
-        .get_all(pyro_net::http::header::ACCESS_CONTROL_EXPOSE_HEADERS)
-        .iter()
-        .filter_map(|v| v.to_str().ok())
-        .flat_map(|v| v.split(','))
-        .map(|s| s.trim().to_ascii_lowercase())
-        .collect::<Vec<_>>();
-    let wildcard = credentials != Credentials::Include && exposed.iter().any(|n| n == "*");
+    let exposed = pyro_net::cors::exposed_response_headers(&head.headers, credentials);
     let pairs = head
         .headers
         .iter()
@@ -830,19 +848,7 @@ pub(crate) fn filtered_headers(head: &ResponseHead, credentials: Credentials) ->
             if opaque(head.kind) || matches!(name, "set-cookie" | "set-cookie2") {
                 return false;
             }
-            head.kind != ResponseKind::Cors
-                || wildcard
-                || matches!(
-                    name,
-                    "cache-control"
-                        | "content-language"
-                        | "content-length"
-                        | "content-type"
-                        | "expires"
-                        | "last-modified"
-                        | "pragma"
-                )
-                || exposed.iter().any(|n| n == name)
+            head.kind != ResponseKind::Cors || exposed.iter().any(|n| n == name)
         })
         .map(|(name, value)| (name.as_str().to_owned(), value.as_bytes().iter().map(|b| char::from(*b)).collect()));
     HeadersData::from_pairs(pairs, true)

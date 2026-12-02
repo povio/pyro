@@ -215,10 +215,24 @@ impl Number {
         Some(match self.0.unpack() {
             Unpacked::Inline((), n) => Percentage::new(n),
             Unpacked::Boxed(calc) => {
-                let n = calc.as_number()?.get();
-                Percentage::new_calc(Box::new(calc.with_leaf_node(Leaf::Percentage(
-                    CalcPercentageLeaf::new(n, Optional::Some(NumericBaseType::Percent)),
-                ))))
+                if let Some(n) = calc.as_number() {
+                    Percentage::new_calc(Box::new(calc.with_leaf_node(Leaf::Percentage(
+                        CalcPercentageLeaf::new(n.get(), Optional::Some(NumericBaseType::Percent)),
+                    ))))
+                } else {
+                    let mut prod = smallvec::SmallVec::<[CalcNode; 2]>::new();
+                    prod.push(calc.node.clone());
+                    prod.push(CalcNode::Leaf(Leaf::Percentage(CalcPercentageLeaf::new(
+                        1.0,
+                        Optional::Some(NumericBaseType::Percent),
+                    ))));
+                    let mut node = CalcNode::Product(prod.into_boxed_slice().into());
+                    node.simplify_and_sort();
+                    Percentage::new_calc(Box::new(CalcNumeric {
+                        clamping_mode: calc.clamping_mode,
+                        node,
+                    }))
+                }
             },
         })
     }

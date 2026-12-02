@@ -367,9 +367,17 @@ impl crate::document::BaseDocument {
         if !self.container_unit_nodes.is_empty() {
             let nodes = &self.nodes;
             self.container_unit_nodes.retain(|id| {
-                nodes
-                    .get(*id)
-                    .is_some_and(|node| node.primary_styles().is_some_and(|s| uses_container_units(&s)))
+                nodes.get(*id).is_some_and(|node| {
+                    node.primary_styles().is_some_and(|s| uses_container_units(&s))
+                        || node.borrow_data().is_some_and(|d| {
+                            d.styles
+                                .pseudos
+                                .as_array()
+                                .iter()
+                                .flatten()
+                                .any(|s| uses_container_units(s))
+                        })
+                })
             });
         }
         // pyro: restyled elements that lost `contain-intrinsic-size: auto` forget their remembered
@@ -667,10 +675,16 @@ impl crate::document::BaseDocument {
             }
             return stored.and_then(|(_, eager)| eager);
         }
-        // pyro: a scroll pseudo-element with a generated box answers with the box's own style.
+        // pyro: a scroll pseudo-element with a generated box answers with the box's own style;
+        // a `::scroll-marker` or `::scroll-marker-group` that generates no box has no style
+        // (`getComputedStyle` returns an empty declaration: WPT css-overflow
+        // `target-current-scroll-marker-update`).
         if pseudo.is_scroll_button() || matches!(*pseudo, PseudoElement::ScrollMarker | PseudoElement::ScrollMarkerGroup) {
             if let Some(style) = self.scroll_pseudo_box_style(node_id, pseudo) {
                 return Some(style);
+            }
+            if matches!(*pseudo, PseudoElement::ScrollMarker | PseudoElement::ScrollMarkerGroup) {
+                return None;
             }
         }
         let (primary, eager) = match stored {
@@ -2013,12 +2027,14 @@ impl<'a> TElement for BlitzNode<'a> {
             return false;
         }
 
-        // If it is then check if it is a child of the root (<html>) element
+        // If it is then check if it is the first <body> child of the root (<html>) element
         let root_node = TNode::owner_doc(self);
         let root_element = TDocument::as_node(&root_node)
             .first_element_child()
             .unwrap();
-        root_element.children.contains(&self.id)
+        root_element.children.iter().find(|&&cid| {
+            self.tree().get(cid).is_some_and(|n| n.data.is_element_with_tag_name(&local_name!("body")))
+        }) == Some(&self.id)
     }
 
     fn synthesize_presentational_hints_for_legacy_attributes<'h, V>(
@@ -2575,6 +2591,141 @@ impl Node {
             }
         }
 
+        // pyro: HTML § 15.3.1 ("The page"): `body` legacy margin attributes and container
+        // `<iframe>`/`<frame>` `marginwidth`/`marginheight`. Horizontal margins come from
+        // `marginwidth`, else `leftmargin`, else container `marginwidth`; vertical margins come
+        // from `marginheight`, else `topmargin`, else container `marginheight`. `rightmargin` and
+        // `bottommargin` are deliberately ignored (body-margin-3a/3b).
+        if *tag == local_name!("body") && elem.name.ns == ns!(html) {
+            let body_margin = |attr_name: &str| -> Option<f32> {
+                let val = elem
+                    .attrs()
+                    .iter()
+                    .find(|a| a.name.ns == ns!() && &*a.name.local == attr_name)?
+                    .value
+                    .as_str();
+                style::servo::attr::parse_integer(val.chars())
+                    .ok()
+                    .filter(|&n| n >= 0)
+                    .map(|n| n as f32)
+            };
+            let horiz = body_margin("marginwidth")
+                .or_else(|| body_margin("leftmargin"))
+                .or(self.tree().frame_margin_width);
+            let vert = body_margin("marginheight")
+                .or_else(|| body_margin("topmargin"))
+                .or(self.tree().frame_margin_height);
+            use style::values::generics::length::GenericMargin;
+            use style::values::specified::{LengthPercentage, NoCalcLength};
+            if let Some(px) = horiz {
+                let margin = GenericMargin::LengthPercentage(LengthPercentage::Length(
+                    NoCalcLength::from_px(px),
+                ));
+                push_style(PropertyDeclaration::MarginLeft(margin.clone()));
+                push_style(PropertyDeclaration::MarginRight(margin));
+            }
+            if let Some(px) = vert {
+                let margin = GenericMargin::LengthPercentage(LengthPercentage::Length(
+                    NoCalcLength::from_px(px),
+                ));
+                push_style(PropertyDeclaration::MarginTop(margin.clone()));
+                push_style(PropertyDeclaration::MarginBottom(margin));
+            }
+        }
+
+        // pyro: HTML § 15.5.2 ("Frames and framesets"): map `<frameset cols/rows>` to CSS grid
+        // track definitions, clamping huge numbers safely in f64 and scaling percentages > 100%.
+        if *tag == local_name!("frameset") && elem.name.ns == ns!(html) {
+            enum Track {
+                Px(f64),
+                Percent(f64),
+                Relative(f64),
+            }
+            let parse_tracks = |val: &str| -> Option<String> {
+                let mut tracks = Vec::new();
+                for raw in val.split(',') {
+                    let s = raw.trim_matches(|c: char| c.is_ascii_whitespace());
+                    if s.is_empty() {
+                        tracks.push(Track::Relative(1.0));
+                        continue;
+                    }
+                    let num_end = s
+                        .find(|c: char| !(c.is_ascii_digit() || c == '.' || c == '+' || c == '-'))
+                        .unwrap_or(s.len());
+                    let num = s[..num_end].parse::<f64>().ok().filter(|n| n.is_finite());
+                    let rest = s[num_end..].trim_matches(|c: char| c.is_ascii_whitespace());
+                    if rest.starts_with('*') {
+                        tracks.push(Track::Relative(num.unwrap_or(1.0).max(0.0)));
+                    } else if rest.starts_with('%') {
+                        tracks.push(Track::Percent(num.unwrap_or(0.0).max(0.0)));
+                    } else if let Some(px) = num {
+                        tracks.push(Track::Px(px.max(0.0)));
+                    } else {
+                        tracks.push(Track::Relative(1.0));
+                    }
+                }
+                if tracks.is_empty() {
+                    return None;
+                }
+                let pct_sum: f64 = tracks
+                    .iter()
+                    .map(|t| match t {
+                        Track::Percent(p) => *p,
+                        _ => 0.0,
+                    })
+                    .sum();
+                let mut out = String::new();
+                for (i, t) in tracks.iter().enumerate() {
+                    if i > 0 {
+                        out.push(' ');
+                    }
+                    match *t {
+                        Track::Percent(p) => {
+                            let eff = if pct_sum > 100.0 && pct_sum.is_finite() {
+                                (p / pct_sum) * 100.0
+                            } else if pct_sum.is_infinite() {
+                                if p.is_infinite() { 100.0 } else { 0.0 }
+                            } else {
+                                p
+                            };
+                            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{eff}%"));
+                        }
+                        Track::Px(px) => {
+                            let clamped = px.min(1e7);
+                            let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{clamped}px"));
+                        }
+                        Track::Relative(r) => {
+                            if pct_sum >= 100.0 || r <= 0.0 {
+                                out.push_str("0px");
+                            } else {
+                                let clamped = r.min(1e6);
+                                let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{clamped}fr"));
+                            }
+                        }
+                    }
+                }
+                Some(out)
+            };
+            let cols = elem
+                .attrs()
+                .iter()
+                .find(|a| a.name.ns == ns!() && a.name.local == local_name!("cols"))
+                .and_then(|a| parse_tracks(a.value.as_str()))
+                .unwrap_or_else(|| "1fr".to_string());
+            let rows = elem
+                .attrs()
+                .iter()
+                .find(|a| a.name.ns == ns!() && a.name.local == local_name!("rows"))
+                .and_then(|a| parse_tracks(a.value.as_str()))
+                .unwrap_or_else(|| "1fr".to_string());
+            for decl in parse_svg_presentation_attr("grid-template-columns", &cols) {
+                push_style(decl);
+            }
+            for decl in parse_svg_presentation_attr("grid-template-rows", &rows) {
+                push_style(decl);
+            }
+        }
+
         // https://html.spec.whatwg.org/multipage/#the-lang-and-xml:lang-attributes
         let accepts_lang =elem.name.ns == ns!(html) || elem.name.ns == ns!(svg);
         let mut lang = None;
@@ -2595,6 +2746,8 @@ impl Node {
             // parent: hints are cached until the element's attributes change.
             if elem.name.ns == ns!(svg)
                 && attr.name.ns == ns!()
+                && !(*name == local_name!("fill")
+                    && matches!(&**tag, "animate" | "animateMotion" | "animateTransform" | "set"))
                 && (matches!(&**name,
                     "clip-path" | "transform-origin" | "overflow" | "pointer-events"
                     | "fill" | "fill-opacity" | "fill-rule"
@@ -2620,9 +2773,6 @@ impl Node {
             // SVG 2 (coords.html#TransformProperty, struct.html#SVGElement): the `transform`
             // attribute of the outermost `<svg>` is a presentation attribute of its CSS box,
             // like `style="transform: ..."` (which overrides it); a nested `<svg>` takes none.
-            // The list is flattened to a matrix, as SVG's grammar (unitless angles) is not CSS's.
-            // The parent is read here although hints are cached until the attributes change: an
-            // `<svg>` is styled only once it is in its parent, and moving it is rare.
             #[cfg(feature = "svg")]
             {
                 if elem.name.ns == ns!(svg)
@@ -2641,10 +2791,20 @@ impl Node {
             }
 
             // SVG 2 geometry properties (https://svgwg.org/svg2-draft/geometry.html): `cx`, `cy`, `r`,
-            // `rx`, `ry`, `x`, `y`, `width` and `height` are CSS properties with presentation
-            // attributes on the elements they apply to, a bare number a length in user units.
-            // (An `<svg>`'s and a `<foreignObject>`'s `width` and `height` are mapped above.)
+            // `rx`, `ry`, `x`, `y`, `width`, `height`, and `<path d>` are CSS properties with
+            // presentation attributes on the elements they apply to.
             if elem.name.ns == ns!(svg) && attr.name.ns == ns!() {
+                if *tag == local_name!("path") && *name == local_name!("d") {
+                    let trimmed = value.trim();
+                    let css_val = if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
+                        "none".to_owned()
+                    } else {
+                        format!("path(\"{}\")", trimmed.replace('\\', "\\\\").replace('"', "\\\""))
+                    };
+                    for declaration in parse_svg_presentation_attr("d", &css_val) {
+                        push_style(declaration);
+                    }
+                }
                 let geometry = matches!(
                     (&**tag, &**name),
                     ("circle", "cx" | "cy" | "r")
@@ -2652,6 +2812,9 @@ impl Node {
                         | ("rect", "x" | "y" | "width" | "height" | "rx" | "ry")
                         | ("image", "x" | "y" | "width" | "height")
                         | ("foreignObject", "x" | "y")
+                        | ("use", "x" | "y" | "width" | "height")
+                        | ("svg", "x" | "y")
+                        | ("symbol", "x" | "y" | "width" | "height")
                 );
                 if geometry {
                     for declaration in parse_svg_presentation_attr(&**name, value) {
@@ -2703,7 +2866,7 @@ impl Node {
                 }
             }
 
-            if *name == local_name!("align") {
+            if *name == local_name!("align") && !(*tag == local_name!("table") && elem.name.ns == ns!(html)) {
                 use style::values::specified::TextAlign;
                 // The HTML rendering rules for divs, table row groups, rows and
                 // cells also accept "middle" and "justify", case-insensitively.
@@ -2973,17 +3136,33 @@ impl Node {
             }
 
             // HTML § 15.3.9: a table's `border` attribute is the width of its four borders, in px:
-            // the rules for parsing a non-negative integer; an empty or invalid value is 1 (Chrome's
-            // `ParseBorderWidthAttribute`). Their style comes from the UA sheet
-            // (`table[border]:not([border^="0"])`: `outset`, and `inset` on the cells).
+            // the rules for parsing a non-negative integer (which accept `-0` as 0); an empty or
+            // invalid value is 1 (Chrome's `ParseBorderWidthAttribute`). Their style comes from the
+            // UA sheet (`table:is([border]):where(:not(...))`: `outset`, and `inset` on the cells).
             if *name == local_name!("border") && *tag == local_name!("table") && elem.name.ns == ns!(html) {
                 use style::values::specified::BorderSideWidth;
-                let px = style::servo::attr::parse_unsigned_integer(value.chars()).unwrap_or(1);
+                let px = style::servo::attr::parse_integer(value.chars())
+                    .ok()
+                    .filter(|&n| n >= 0)
+                    .unwrap_or(1);
                 let width = BorderSideWidth::from_px(px as f32);
                 push_style(PropertyDeclaration::BorderTopWidth(width.clone()));
                 push_style(PropertyDeclaration::BorderRightWidth(width.clone()));
                 push_style(PropertyDeclaration::BorderBottomWidth(width.clone()));
                 push_style(PropertyDeclaration::BorderLeftWidth(width));
+            }
+
+            // pyro: HTML § 15.3.9: a table's `bordercolor` attribute maps to `border-color`
+            // (parsed with the rules for parsing a legacy color value).
+            if &**name == "bordercolor" && *tag == local_name!("table") && elem.name.ns == ns!(html) {
+                use style::values::specified::Color;
+                if let Ok(color) = style::servo::attr::parse_legacy_color(value) {
+                    let color = Color::from_absolute_color(color);
+                    push_style(PropertyDeclaration::BorderTopColor(color.clone()));
+                    push_style(PropertyDeclaration::BorderRightColor(color.clone()));
+                    push_style(PropertyDeclaration::BorderBottomColor(color.clone()));
+                    push_style(PropertyDeclaration::BorderLeftColor(color));
+                }
             }
 
             // pyro: HTML § 15.4.1: an iframe whose `frameborder` parses (rules for parsing
@@ -3001,44 +3180,8 @@ impl Node {
                 push_style(PropertyDeclaration::BorderLeftWidth(width));
             }
 
-            // `body` carries four legacy margin attributes, as pixel lengths:
-            // marginwidth and marginheight set both sides of an axis, and
-            // leftmargin and topmargin set one side each.
-            //
-            // There is deliberately no `rightmargin` or `bottommargin`. They
-            // look like the obvious counterparts to the two that exist, but
-            // the spec does not define them and browsers ignore them in both
-            // standards and quirks mode -- body-margin-3a/3b assert exactly
-            // that.
-            if *tag == local_name!("body") {
-                // Matched as strings: these are not in the static atom set,
-                // so `local_name!` will not compile for them.
-                let sides: &[u8] = match &**name {
-                    "marginwidth" => b"lr",
-                    "marginheight" => b"tb",
-                    "leftmargin" => b"l",
-                    "topmargin" => b"t",
-                    _ => b"",
-                };
-                if !sides.is_empty() {
-                    if let Ok(px) = style::servo::attr::parse_unsigned_integer(value.chars()) {
-                        use style::values::generics::length::GenericMargin;
-                        use style::values::specified::{LengthPercentage, NoCalcLength};
-                        let margin = GenericMargin::LengthPercentage(LengthPercentage::Length(
-                            NoCalcLength::from_px(px as f32),
-                        ));
-                        for side in sides {
-                            push_style(match side {
-                                b'l' => PropertyDeclaration::MarginLeft(margin.clone()),
-                                b'r' => PropertyDeclaration::MarginRight(margin.clone()),
-                                b't' => PropertyDeclaration::MarginTop(margin.clone()),
-                                b'b' => PropertyDeclaration::MarginBottom(margin.clone()),
-                                _ => unreachable!("side table above only yields lrtb"),
-                            });
-                        }
-                    }
-                }
-            }
+            // (`body` marginwidth/leftmargin/marginheight/topmargin and container frame
+            // marginwidth/marginheight are handled once outside the attribute loop.)
 
             // https://html.spec.whatwg.org/multipage/rendering.html#tables-2
             if *name == local_name!("cellspacing") && *tag == local_name!("table") {
@@ -3130,7 +3273,11 @@ impl Node {
 
             if *name == local_name!("bgcolor") {
                 use style::values::specified::Color;
-                if let Some((r, g, b, a)) = parse_color_attr(value) {
+                if let Ok(color) = style::servo::attr::parse_legacy_color(value) {
+                    push_style(PropertyDeclaration::BackgroundColor(
+                        Color::from_absolute_color(color),
+                    ));
+                } else if let Some((r, g, b, a)) = parse_color_attr(value) {
                     push_style(PropertyDeclaration::BackgroundColor(
                         Color::from_absolute_color(AbsoluteColor::srgb_legacy(r, g, b, a)),
                     ));
@@ -3171,11 +3318,17 @@ impl Node {
                 }
             }
 
-            // pyro: not an `embed`, which HTML keeps inline at 0x0 when hidden (the UA sheet's
-            // `embed[hidden]`; WPT html/rendering hidden-elements).
-            if *name == local_name!("hidden") && *tag != local_name!("embed") {
-                use style::values::specified::Display;
-                push_style(PropertyDeclaration::Display(Display::None));
+            // pyro: HTML `[hidden]` (HTML § 15.3.1): applies only to HTML elements (not SVG);
+            // `hidden="until-found"` maps to `content-visibility: hidden`, otherwise `display: none`
+            // (not `<embed>`, which HTML keeps inline at 0x0 via the UA sheet's `embed[hidden]`).
+            if *name == local_name!("hidden") && elem.name.ns == ns!(html) {
+                if value.eq_ignore_ascii_case("until-found") {
+                    use style::values::specified::box_::ContentVisibility;
+                    push_style(PropertyDeclaration::ContentVisibility(ContentVisibility::Hidden));
+                } else if *tag != local_name!("embed") {
+                    use style::values::specified::Display;
+                    push_style(PropertyDeclaration::Display(Display::None));
+                }
             }
         }
 
@@ -3183,23 +3336,9 @@ impl Node {
             push_style(PropertyDeclaration::XLang(XLang(Atom::from(lang))));
         }
 
-        // pyro: an `<mo>` in a row is spaced by its inline-start and inline-end margins
-        // (`mathml_operator`).
-        if let Some(spacing) = crate::mathml_operator::spacing(self, elem) {
-            use crate::mathml_operator::Side;
-            let em = |n: u8| format!("{}em", n as f64 / 18.0);
-            for (property, side) in [("margin-inline-start", spacing.start), ("margin-inline-end", spacing.end)] {
-                let declarations = match side {
-                    Side::Eighteenths(n) => parse_css_declaration(property, &em(n)),
-                    Side::Explicit(value, n) => Some(parse_css_declaration(property, &value))
-                        .filter(|d| !d.is_empty())
-                        .unwrap_or_else(|| parse_css_declaration(property, &em(n))),
-                };
-                for declaration in declarations {
-                    push_style(declaration);
-                }
-            }
-        }
+        // pyro: operator spacing (`lspace`/`rspace`) is applied during row layout
+        // (`layout::math::row::layout_row_with_spacing`) rather than as CSS margins so author
+        // margins add to it and out-of-flow / display:none siblings are excluded.
 
         // A table's `cellpadding` attribute maps to the padding of its cells (not
         // those of nested tables), as a pixel length. The table owns the
@@ -3744,7 +3883,15 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 if has_document_effects(style) {
                     self.effect_nodes.lock().unwrap().push(el.id);
                 }
-                if uses_container_units(style) {
+                if uses_container_units(style)
+                    || data
+                        .styles
+                        .pseudos
+                        .as_array()
+                        .iter()
+                        .flatten()
+                        .any(|s| uses_container_units(s))
+                {
                     self.container_unit_nodes.lock().unwrap().push(el.id);
                 }
                 if !style.slow_clone_text_box_trim().is_empty() {

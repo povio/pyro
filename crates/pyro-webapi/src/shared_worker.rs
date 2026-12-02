@@ -75,9 +75,10 @@ struct SharedInner {
     id: u64,
     key: WorkerKey,
     /// What the worker was started with: a later construction with the same
-    /// key and another type or credentials mode does not connect to it.
+    /// key and another type, credentials mode or extendedLifetime does not connect to it.
     module: bool,
     credentials: Credentials,
+    extended_lifetime: bool,
     shared: Arc<Shared>,
     state: RefCell<State>,
     clients: RefCell<Vec<Client>>,
@@ -106,9 +107,10 @@ impl SharedInner {
                 crate::worker::track_thread(thread);
                 for item in early {
                     let _ = handle.post(move |state| match item {
-                        Early::Message(message) => state.receive(message),
+                        Early::Message(message, user_activation) => state.receive(message, user_activation),
                         Early::Inspect(task) => state.inspect(task),
                         Early::Connect(message, check) => state.connect(message, check),
+                        Early::RtcTransform(message) => state.receive_rtc_transform(message),
                     });
                 }
                 *self.state.borrow_mut() = State::Running(handle);
@@ -227,7 +229,17 @@ pub(crate) fn dispose(page: &PageDom) {
             clients.retain(|c| c.page.upgrade().is_some_and(|p| !std::ptr::eq(Rc::as_ptr(&p), page) && !p.is_disposed()));
             clients.is_empty()
         };
-        if empty {
+        if empty && !worker.extended_lifetime {
+            worker.finish();
+        }
+    }
+}
+
+/// Ends any extended-lifetime shared workers with no live clients (called on thread teardown).
+pub(crate) fn finish_extended() {
+    let workers: Vec<Rc<SharedInner>> = WORKERS.with(|w| w.borrow().values().cloned().collect());
+    for worker in workers {
+        if worker.clients.borrow().is_empty() {
             worker.finish();
         }
     }
@@ -294,29 +306,34 @@ pub(crate) fn construct<'s>(
     let mut name = String::new();
     let mut module = false;
     let mut credentials = Credentials::SameOrigin;
+    let mut extended_lifetime = false;
     let options = a.get(1);
     if let Some(options) = options.as_object().filter(|_| !options.is_null()) {
-        // `SharedWorkerOptions.sameSiteCookies` (Storage Access API, a handle's `SharedWorker`): a worker of
-        // a third-party document gets no SameSite cookies, so "all" is refused and "none" is what it has.
-        if unpartitioned {
-            let value = options.get_atom("sameSiteCookies")?;
-            if !value.is_undefined() {
-                match dom_string(value)?.as_str() {
-                    "none" => {}
-                    "all" => {
+        // `SharedWorkerOptions.sameSiteCookies`: a worker of a third-party (cross-site)
+        // document gets no SameSite cookies, so "all" is refused.
+        let value = options.get_atom("sameSiteCookies")?;
+        if !value.is_undefined() {
+            match dom_string(value)?.as_str() {
+                "none" => {}
+                "all" => {
+                    if unpartitioned || page.cookie_site_context() == pyro_net::cookies::SiteContext::CrossSite {
                         return Err(JsError::dom(
                             "SecurityError",
                             "Failed to construct 'SharedWorker': a third-party context cannot get SameSite cookies.",
-                        ))
-                    }
-                    other => {
-                        return Err(JsError::Type(
-                            format!("Failed to construct 'SharedWorker': '{other}' is not a valid SameSiteCookiesType.")
-                                .into(),
-                        ))
+                        ));
                     }
                 }
+                other => {
+                    return Err(JsError::Type(
+                        format!("Failed to construct 'SharedWorker': '{other}' is not a valid SameSiteCookiesType.")
+                            .into(),
+                    ))
+                }
             }
+        }
+        let value = options.get_atom("extendedLifetime")?;
+        if !value.is_undefined() {
+            extended_lifetime = value.to_bool();
         }
         // `WorkerOptions` members in dictionary order: credentials, name, type.
         let value = options.get_atom("credentials")?;
@@ -440,7 +457,11 @@ pub(crate) fn construct<'s>(
     let existing = WORKERS.with(|w| w.borrow().get(&key).cloned());
     let client = Client { page: Rc::downgrade(&page), key: client_key, realm: s.realm().downgrade() };
     let worker = match existing {
-        Some(worker) if worker.module != module || worker.credentials != credentials => {
+        Some(worker)
+            if worker.module != module
+                || worker.credentials != credentials
+                || worker.extended_lifetime != extended_lifetime =>
+        {
             reject_client_later(client);
             return Ok(object);
         }
@@ -513,6 +534,7 @@ pub(crate) fn construct<'s>(
                 key: key.clone(),
                 module,
                 credentials,
+                extended_lifetime,
                 shared,
                 state: RefCell::new(state),
                 clients: RefCell::new(Vec::new()),

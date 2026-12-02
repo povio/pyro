@@ -85,6 +85,7 @@ pub(crate) struct Capture {
     old: Boxes,
     new: Boxes,
     samples: Arc<[(usize, usize, f64)]>,
+    scripted: Arc<[(String, String)]>,
     tree: Option<(std::rc::Weak<dyn pyro_dom::geometry::GeometrySource>, u64)>,
     /// The document's snapshot containing block (its layout viewport) when the old state was captured.
     size: Option<(u32, u32)>,
@@ -121,7 +122,7 @@ fn admit(page: Rc<PageDom>, local_slots: usize) -> Option<Capture> {
     if used.slots >= 16 || (child && (used.slots >= 12 || local_slots >= 4)) { return None; }
     used.slots += 1;
     drop(used);
-    Some(Capture { reservation: Arc::new(Reservation { scope:true, child, quota, pixels: 0, work: 0 }), old: Default::default(), new: Default::default(), samples: Default::default(), tree: None, size: None })
+    Some(Capture { reservation: Arc::new(Reservation { scope:true, child, quota, pixels: 0, work: 0 }), old: Default::default(), new: Default::default(), samples: Default::default(), scripted: Default::default(), tree: None, size: None })
 }
 
 pub(crate) static MODULE: crate::lazy_module::LazyModule = crate::lazy_module::LazyModule {
@@ -174,6 +175,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         let dom = page.dom.borrow();
         if page.is_hidden() || !dom.is_connected(root.id).unwrap_or(false) { attempt.failed(work); return Ok(s.boolean(false)); }
         drop(dom);
+        let child_transitions = if old {
+            page.hooks().map(|h| h.refresh_transition_frame_documents()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let Some(source) = pyro_raster::capture::scope(&mut work, |_| {
             let layout = page.layout();
             layout.synced_geometry_source(&page.dom.borrow()).cloned()
@@ -183,7 +189,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         // non-atomic inline, `display: contents`, an internal table box but a cell) fails both of
         // its captures (Chrome; WPT `scoped/element-scoped-containment-invalid-state`).
         if scope.id == root.id && !source.layout_containment_eligible(key) { attempt.failed(work); return Ok(s.boolean(false)); }
-        let result = source.capture_transition(key, old, attempt.pixels, &mut work);
+        let result = source.capture_transition_with_frames(key, old, attempt.pixels, &mut work, &child_transitions);
         let Some(boxes) = result else { attempt.failed(work); return Ok(s.boolean(false)); };
         if boxes.iter().any(|item| others.contains(&item.key)) { attempt.failed(work); return Ok(s.boolean(false)); }
         if old {
@@ -252,14 +258,27 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         if len > 3072 || len % 3 != 0 { return Ok(s.boolean(false)); }
         let mut values = Vec::with_capacity((len/3) as usize);
         for offset in (0..len).step_by(3) { values.push((list.get_index(offset)?.to_number()? as usize,list.get_index(offset+1)?.to_number()? as usize,list.get_index(offset+2)?.to_number()?)); }
+        let mut scripted = Vec::new();
+        if let Some(slist) = args.get(2).as_object() {
+            let slen = slist.get("length")?.to_number()? as u32;
+            if slen <= 2048 && slen % 2 == 0 {
+                scripted.reserve((slen / 2) as usize);
+                for offset in (0..slen).step_by(2) {
+                    scripted.push((slist.get_index(offset)?.to_string()?, slist.get_index(offset + 1)?.to_string()?));
+                }
+            }
+        }
         let page = root.page();
         let dom = page.dom.borrow();
         let layout = page.layout();
         let key = pyro_dom::snapshot::render_key(root.id);
-        let success = layout.synced_geometry_source(&dom).is_none_or(|source|source.set_transition_samples(key,&values));
+        let success = layout.synced_geometry_source(&dom).is_none_or(|source| {
+            source.set_transition_samples(key, &values) && source.set_transition_scripted(key, &scripted)
+        });
         if success {
             if let Some(record) = page.transition_captures.borrow_mut().as_mut().and_then(|captures| captures.values_mut().find(|r| r.tree.as_ref().is_some_and(|(_,root)| *root == key))) {
                 record.samples = values.into();
+                record.scripted = scripted.into();
             }
         }
         Ok(s.boolean(success))
@@ -368,7 +387,7 @@ impl PageDom {
         for record in map.values() {
             let Some((_, root)) = record.tree.as_ref() else { continue };
             out.push(pyro_dom::geometry::TransitionFrame { document: document.to_owned(), root: *root,
-                old: record.old.clone(), new: record.new.clone(), samples: record.samples.clone(), reservation: record.reservation.clone(), job: None });
+                old: record.old.clone(), new: record.new.clone(), samples: record.samples.clone(), scripted: record.scripted.clone(), reservation: record.reservation.clone(), job: None });
         }
     }
 }

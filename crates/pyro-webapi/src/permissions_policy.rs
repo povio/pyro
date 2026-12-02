@@ -100,6 +100,8 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("midi", SelfOrigin),
         ("payment", SelfOrigin),
         ("picture-in-picture", Star),
+        ("private-state-token-issuance", Star),
+        ("private-state-token-redemption", Star),
         ("publickey-credentials-create", SelfOrigin),
         ("publickey-credentials-get", SelfOrigin),
         ("screen-wake-lock", SelfOrigin),
@@ -111,6 +113,7 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("web-share", SelfOrigin),
         ("webnn", SelfOrigin),
         ("xr-spatial-tracking", SelfOrigin),
+        ("speaker-selection", SelfOrigin),
     ]
 };
 
@@ -220,6 +223,8 @@ pub struct Container<'a> {
     pub sandbox_src_origin: Option<&'a str>,
     /// The origin of the URL the child document was loaded from, whatever its own (opaque) origin.
     pub child_precursor: Option<&'a str>,
+    /// The container had a non-empty `src` attribute whose URL has an opaque origin (e.g. `data:`).
+    pub opaque_src: bool,
 }
 
 /// Permissions Policy "define an inherited policy for feature in container at origin", for every
@@ -227,9 +232,13 @@ pub struct Container<'a> {
 /// document is `parent`.
 pub fn inherit(parent: &PageDom, container: &Container<'_>, child_origin: Option<&str>) -> PermissionsPolicy {
     let parent_policy = parent.permissions_policy.borrow();
-    let src_in_sandbox = container.sandboxed.then(|| {
-        child_origin.is_none() && container.sandbox_src_origin.is_some() && container.sandbox_src_origin == container.child_precursor
-    });
+    let src_in_sandbox = if container.sandboxed {
+        Some(child_origin.is_none() && container.sandbox_src_origin.is_some() && container.sandbox_src_origin == container.child_precursor)
+    } else if container.opaque_src && container.declared_origin.is_none() {
+        Some(child_origin.is_none())
+    } else {
+        None
+    };
     let mut disabled = Vec::new();
     let mut delegated = Vec::new();
     for &(name, default) in FEATURES {
@@ -268,6 +277,79 @@ pub fn inherit(parent: &PageDom, container: &Container<'_>, child_origin: Option
         }
     }
     PermissionsPolicy { origin: child_origin.map(str::to_owned), disabled, delegated, ..PermissionsPolicy::default() }
+}
+
+/// Emits `potential-permissions-policy-violation` reports on `parent` for any feature explicitly
+/// enabled by the container's `allow` attribute for `child_origin` that `parent`'s enforced or
+/// report-only permissions policy disallows.
+pub fn report_potential_violations(
+    parent: &Rc<PageDom>,
+    allow_attr: &str,
+    src_attr: Option<&str>,
+    container: &Container<'_>,
+    child_origin: Option<&str>,
+) {
+    let parent_policy = parent.permissions_policy.borrow();
+    let src_in_sandbox = if container.sandboxed {
+        Some(child_origin.is_none() && container.sandbox_src_origin.is_some() && container.sandbox_src_origin == container.child_precursor)
+    } else if container.opaque_src && container.declared_origin.is_none() {
+        Some(child_origin.is_none())
+    } else {
+        None
+    };
+    let mut reports: Vec<(&'static str, &'static str, Option<String>)> = Vec::new();
+    for &(name, _) in FEATURES {
+        if container_allows_in(
+            name,
+            Some(allow_attr),
+            container.parent_origin,
+            container.declared_origin,
+            child_origin,
+            src_in_sandbox,
+        ) != Some(true)
+        {
+            continue;
+        }
+        let parent_enforced_disallows = parent_policy.disabled.contains(&name)
+            || parent_policy
+                .declared
+                .get(name)
+                .is_some_and(|d| !d.allowlist.matches(child_origin, parent_policy.origin.as_deref(), false));
+        if parent_enforced_disallows {
+            let report_to = parent_policy.declared.get(name).and_then(|d| d.report_to.clone());
+            reports.push((name, "enforce", report_to));
+        } else if let Some(d) = parent_policy
+            .report_only
+            .get(name)
+            .filter(|d| !d.allowlist.matches(child_origin, parent_policy.origin.as_deref(), false))
+        {
+            reports.push((name, "report", d.report_to.clone()));
+        }
+    }
+    drop(parent_policy);
+    if reports.is_empty() {
+        return;
+    }
+    let url = crate::csp_report::strip_url_for_report(&parent.document_url());
+    for (feature, disposition, destination) in reports {
+        let mut body = Map::new();
+        body.insert("featureId".into(), feature.into());
+        body.insert("disposition".into(), disposition.into());
+        body.insert("allowAttribute".into(), allow_attr.into());
+        if let Some(src) = src_attr {
+            body.insert("srcAttribute".into(), src.into());
+        }
+        queue_report(
+            parent,
+            None,
+            ReportInput {
+                report_type: "potential-permissions-policy-violation",
+                url: url.clone(),
+                body,
+                destination,
+            },
+        );
+    }
 }
 
 /// A frame container's `allow` attribute on `feature` for a child document at `child_origin`:

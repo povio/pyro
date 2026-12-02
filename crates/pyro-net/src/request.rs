@@ -50,6 +50,8 @@ pub enum Destination {
     CompressionDictionary,
     /// A `Speculation-Rules` header's rule set (`Sec-Fetch-Dest: speculationrules`, CORS mode).
     SpeculationRules,
+    /// `<link rel=prefetch>` (sends the navigation `Accept` header).
+    Prefetch,
     /// An `<object>` element's resource, or the document it shows (`Sec-Fetch-Dest: object`, and
     /// `Sec-Fetch-Mode: navigate`: Chrome treats it as a navigation of a nested context).
     Object,
@@ -122,6 +124,7 @@ impl Destination {
             | Destination::Embed
             | Destination::AudioWorklet
             | Destination::PaintWorklet
+            | Destination::Prefetch
             | Destination::Other => "Other",
         }
     }
@@ -278,6 +281,10 @@ pub struct RequestDefaults {
     /// For a nested navigation: the serialized origin of the page's main frame (`None`: opaque or unknown),
     /// whose persisted hints its frames may draw on.
     pub ch_top_origin: Option<String>,
+    /// The requesting document's viewport `(width, height)` in CSS pixels, for `Sec-CH-Viewport-Width`/`Height`.
+    pub ch_viewport: Option<(u32, u32)>,
+    /// Resource width hint in physical pixels (`ceil(source_size * dpr)`), for `Sec-CH-Width`/`Width`.
+    pub ch_width: Option<u32>,
 }
 
 #[derive(Clone, Debug)]
@@ -360,6 +367,15 @@ pub struct Request {
     pub initiator_origin: Option<String>,
     /// The request's keepalive flag (`Request.keepalive`), for a service worker's `FetchEvent.request`.
     pub keepalive: bool,
+    /// True when a `Destination::Iframe` navigation was initiated by a `<frame>` element (`"frame"`).
+    pub is_frame_element: bool,
+    /// True when a `Destination::Image` request has the `"imageset"` initiator (`<img srcset>` or
+    /// `<picture>`), which Mixed Content §4.1 treats as blockable rather than auto-upgradeable.
+    pub is_imageset: bool,
+    /// True for a reload navigation (`Request.isReloadNavigation`).
+    pub is_reload_navigation: bool,
+    /// True for a history traversal navigation (`Request.isHistoryNavigation`).
+    pub is_history_navigation: bool,
 }
 
 /// One `Set-Cookie` header a cross-site prefetch's response carried, with what storing it needs.
@@ -522,6 +538,10 @@ impl Request {
             integrity: String::new(),
             keepalive: false,
             initiator_origin: None,
+            is_frame_element: false,
+            is_imageset: false,
+            is_reload_navigation: false,
+            is_history_navigation: false,
         }
     }
 }
@@ -652,6 +672,11 @@ pub enum ResponseEvent {
         from: Url,
         to: Url,
         status: StatusCode,
+        headers: HeaderMap,
+    },
+    /// An HTTP 103 Early Hints informational response arrived before the final response headers.
+    EarlyHints {
+        url: Url,
         headers: HeaderMap,
     },
     Response(ResponseHead),

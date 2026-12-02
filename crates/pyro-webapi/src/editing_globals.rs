@@ -95,6 +95,10 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let page = crate::target::page_of(s)?;
         let node = crate::node::node_arg(s, a.get(0), "CaretPosition.getClientRect")?;
         let offset = a.get(1).to_number()? as u32;
+        if crate::editing::is_text_entry_control(&page.dom.borrow(), node) {
+            let rects = page.layout().value_range_rects(&page.dom.borrow(), node, offset, offset);
+            return crate::canvas::rect_value(s, &page, false, rects.into_iter().next().unwrap_or_default());
+        }
         crate::layout_api::range_rect(s, &page, (node, offset, node, offset))
     })?;
     natives.set_atom("caretRect", rect.value())?;
@@ -116,12 +120,41 @@ pub(crate) fn wrap_clipboard_event<'s>(s: &Scope<'s>, core: EventData, key: Iden
 /// nearest to it in the text of the element there; in an element without
 /// laid-out text its start, and beside a replaced element (image, control)
 /// the position before or after it.
-fn caret_at(page: &PageDom, x: f64, y: f64) -> Option<(NodeId, u32)> {
+fn caret_at(page: &PageDom, x: f64, y: f64, allow_text_control: bool) -> Option<(NodeId, u32)> {
     if !x.is_finite() || !y.is_finite() {
         return None;
     }
-    let hit = crate::layout_api::hit_test_box(page, x, y)?;
+    let Some(hit) = crate::layout_api::hit_test_box(page, x, y) else {
+        let (vw, vh) = {
+            let layout = page.layout();
+            let vp = layout.viewport();
+            (vp.width as f64, vp.height as f64)
+        };
+        if x >= 0.0 && y >= 0.0 && x < vw && y < vh {
+            let dom = page.dom.borrow();
+            if let Ok(Some(root)) = dom.document_element(page.document()) {
+                return Some((root, 0));
+            }
+        }
+        return None;
+    };
     let dom = page.dom.borrow();
+    if allow_text_control && crate::editing::is_text_entry_control(&dom, hit) {
+        let value = dom.value(hit).unwrap_or_default();
+        let utf16_len = pyro_dom::dom::utf16_len(&value);
+        let layout = page.layout();
+        let mut best: Option<((f64, f64), u32)> = None;
+        for i in 0..=utf16_len {
+            let Some(r) = layout.value_range_rects(&dom, hit, i, i).into_iter().next() else { continue };
+            let dy = if y < r.y { r.y - y } else if y > r.y + r.height { y - (r.y + r.height) } else { 0.0 };
+            let dx = (x - r.x).abs();
+            let key = (dy, dx);
+            if best.is_none_or(|(b, _)| key < b) {
+                best = Some((key, i));
+            }
+        }
+        return Some((hit, best.map_or(0, |(_, i)| i)));
+    }
     if !crate::editing::is_container(&dom, hit)
         || matches!(crate::editing::local(&dom, hit).as_str(), "textarea" | "select" | "button" | "audio")
     {
@@ -173,7 +206,7 @@ pub(crate) fn caret_range_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s
         Ok(if n.is_nan() { 0.0 } else { n })
     };
     let (x, y) = (coordinate(0)?, coordinate(1)?);
-    let Some(p) = caret_at(page, x, y) else { return Ok(s.null()) };
+    let Some(p) = caret_at(page, x, y, false) else { return Ok(s.null()) };
     let p = retarget(page, p, &[]);
     crate::range::range_value(s, page, p, p)
 }
@@ -190,9 +223,20 @@ pub(crate) fn caret_position_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args
         return Err(JsError::type_error("Failed to execute 'caretPositionFromPoint' on 'Document': The provided double value is non-finite."));
     }
     let mut allowed = Vec::new();
-    if let Some(options) = a.get(2).as_object() {
+    let opt = a.get(2);
+    if !opt.is_nullish() {
+        let Some(options) = opt.as_object() else {
+            return Err(JsError::type_error(
+                "Failed to execute 'caretPositionFromPoint' on 'Document': The provided value is not of type 'CaretPositionFromPointOptions'.",
+            ));
+        };
         let roots = options.get_atom("shadowRoots")?;
-        if let Some(list) = roots.as_object() {
+        if !roots.is_undefined() {
+            let Some(list) = roots.as_object() else {
+                return Err(JsError::type_error(
+                    "Failed to execute 'caretPositionFromPoint' on 'Document': Failed to read the 'shadowRoots' property: The provided value cannot be converted to a sequence.",
+                ));
+            };
             for i in 0..list.get_atom("length")?.to_number()? as u32 {
                 let root = crate::node::node_arg(s, list.get_index(i)?, "Document.caretPositionFromPoint")?;
                 allowed.push(root);
@@ -202,7 +246,7 @@ pub(crate) fn caret_position_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args
     if n.id != page.document() {
         return Ok(s.null());
     }
-    let Some(p) = caret_at(page, x, y) else { return Ok(s.null()) };
+    let Some(p) = caret_at(page, x, y, true) else { return Ok(s.null()) };
     let (node, offset) = retarget(page, p, &allowed);
     let make = module(s, page)?.get_atom("caretPosition")?.as_object().ok_or_else(unavailable)?;
     let node = crate::node::wrap_node(s, page, node)?.value();

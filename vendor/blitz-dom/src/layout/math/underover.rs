@@ -263,6 +263,29 @@ fn in_flow_children(doc: &BaseDocument, node_id: NodeId) -> Vec<NodeId> {
         .collect()
 }
 
+/// MathML Core § 3.2.4.2: whether `node_id` is a space-like element.
+fn is_space_like(doc: &BaseDocument, node_id: NodeId, depth: u32) -> bool {
+    if depth >= 32 {
+        return false;
+    }
+    let Some(e) = doc.nodes[node_id].element_data() else {
+        return false;
+    };
+    if e.name.ns != ns!(mathml) {
+        return false;
+    }
+    match &*e.name.local {
+        "mtext" | "mspace" => true,
+        "mrow" | "mstyle" | "mphantom" | "mpadded" | "math" => {
+            in_flow_children(doc, node_id).into_iter().all(|c| is_space_like(doc, c, depth + 1))
+        }
+        "maction" | "semantics" => {
+            in_flow_children(doc, node_id).first().is_none_or(|&c| is_space_like(doc, c, depth + 1))
+        }
+        _ => false,
+    }
+}
+
 /// The `<mo>` that is the core of the embellished operator `node_id` (MathML Core § 3.2.4.3),
 /// if it is one.
 pub(crate) fn core_operator(doc: &BaseDocument, node_id: NodeId) -> Option<NodeId> {
@@ -282,10 +305,7 @@ pub(crate) fn core_operator(doc: &BaseDocument, node_id: NodeId) -> Option<NodeI
         } else if row_embellishes(name) {
             let mut core = None;
             for child in children {
-                let space_like = doc.nodes[child]
-                    .element_data()
-                    .is_some_and(|e| e.name.ns == ns!(mathml) && matches!(&*e.name.local, "mtext" | "mspace"));
-                if space_like {
+                if is_space_like(doc, child, 0) {
                     continue;
                 }
                 if core.is_some() {
@@ -301,6 +321,38 @@ pub(crate) fn core_operator(doc: &BaseDocument, node_id: NodeId) -> Option<NodeI
     None
 }
 
+/// MathML Core § 3.2.4.1: infer `<mo>`'s form (`prefix`, `postfix`, or `infix`) from its
+/// position among non-space-like in-flow siblings when no explicit `form` attribute is present.
+fn inferred_mo_form(doc: &BaseDocument, mo: NodeId) -> Form {
+    // Walk up through embellishing parents to find the outermost embellished operator.
+    let mut cur = mo;
+    for _ in 0..32 {
+        let Some(parent) = doc.nodes[cur].parent else { break };
+        if core_operator(doc, parent) == Some(mo) {
+            cur = parent;
+        } else {
+            break;
+        }
+    }
+    let Some(parent) = doc.nodes[cur].parent else {
+        return Form::Infix;
+    };
+    let siblings: Vec<NodeId> = in_flow_children(doc, parent)
+        .into_iter()
+        .filter(|&c| c == cur || !is_space_like(doc, c, 0))
+        .collect();
+    if siblings.len() <= 1 {
+        return Form::Infix;
+    }
+    if siblings.first() == Some(&cur) {
+        Form::Prefix
+    } else if siblings.last() == Some(&cur) {
+        Form::Postfix
+    } else {
+        Form::Infix
+    }
+}
+
 /// The properties of the operator that is the core of the embellished operator `node_id`.
 pub(crate) fn embellished_operator(doc: &BaseDocument, node_id: NodeId) -> Option<OperatorProperties> {
     let mo = core_operator(doc, node_id)?;
@@ -310,7 +362,8 @@ pub(crate) fn embellished_operator(doc: &BaseDocument, node_id: NodeId) -> Optio
     let form = match element.attr(LocalName::from("form")).map(str::to_ascii_lowercase).as_deref() {
         Some("prefix") => Form::Prefix,
         Some("postfix") => Form::Postfix,
-        _ => Form::Infix,
+        Some("infix") => Form::Infix,
+        _ => inferred_mo_form(doc, mo),
     };
     let entry = mathml_operator::entry(text.trim_matches(|c: char| c.is_ascii_whitespace()), form);
     let flag = |name: &str, default: bool| match element.attr(LocalName::from(name)).map(str::to_ascii_lowercase).as_deref() {
@@ -375,7 +428,7 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: Mat
     let expected = if kind == MathKind::UnderOver { 3 } else { 2 };
     if children.len() != expected {
         // (An out-of-flow child took the place of one: the markup is invalid.)
-        return row::layout_row(ctx, children);
+        return row::layout_row_with_spacing(state, ctx, children);
     }
     let base_properties = embellished_operator(state, children[0].id).unwrap_or_default();
 
@@ -389,22 +442,43 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: Mat
         return scripts::layout(state, node_id, as_scripts, ctx, children);
     }
 
-    // § 3.4.2.2: the horizontally stretchy children take the width of the widest other child.
+    // § 3.4.2.2: the horizontally stretchy children take the width of the widest non-stretchy
+    // child (or the widest unstretched child if all children are stretchy).
     let mut metrics: Vec<ChildMetrics> = children.to_vec();
-    let stretchy: Vec<bool> = children
+    let stretchy: Vec<Option<NodeId>> = children
         .iter()
-        .map(|child| embellished_operator(state, child.id).is_some_and(|properties| properties.stretches_inline()))
+        .map(|child| {
+            embellished_operator(state, child.id)
+                .filter(|properties| properties.stretches_inline())
+                .and_then(|_| core_operator(state, child.id))
+        })
         .collect();
-    if stretchy.iter().any(|&stretch| stretch) {
-        let target = children
-            .iter()
-            .zip(&stretchy)
-            .filter(|(_, stretch)| !**stretch)
-            .fold(0.0f32, |widest, (child, _)| widest.max(child.margin_box_width()));
-        for (slot, _) in metrics.iter_mut().zip(&stretchy).filter(|(_, stretch)| **stretch) {
-            if target > slot.margin_box_width() {
-                let width = (target - slot.margin.left - slot.margin.right).max(0.0);
-                *slot = state.measure_math_child(slot.id, Size { width: Some(width), height: None });
+    if stretchy.iter().any(Option::is_some) {
+        let target = if stretchy.iter().all(Option::is_some) {
+            children.iter().fold(0.0f32, |widest, child| widest.max(child.margin_box_width()))
+        } else {
+            children
+                .iter()
+                .zip(&stretchy)
+                .filter(|(_, core)| core.is_none())
+                .fold(0.0f32, |widest, (child, _)| widest.max(child.margin_box_width()))
+        };
+        for (slot, core) in metrics.iter_mut().zip(&stretchy) {
+            let Some(core) = *core else { continue };
+            let outer_inline = state.math_stretch.filter(|t| t.core == core).and_then(|t| t.inline).unwrap_or(0.0);
+            let stretch_target = target.max(outer_inline);
+            if stretch_target > 0.0 {
+                if core != slot.id {
+                    super::operator::forget_layouts(state, slot.id, core);
+                }
+                let previous = state.math_stretch.replace(super::operator::StretchTarget {
+                    core,
+                    ascent: 0.0,
+                    descent: 0.0,
+                    inline: Some(stretch_target),
+                });
+                *slot = state.measure_math_child(slot.id, Size::NONE);
+                state.math_stretch = previous;
             }
         }
     }
@@ -447,7 +521,7 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: Mat
         let (shift, extra_descender) = if base_properties.largeop {
             (constant(MathConstant::LowerLimitBaselineDropMin).max(constant(MathConstant::LowerLimitGapMin) + under.ascent), 0.0)
         } else if base_properties.stretches_inline() {
-            (constant(MathConstant::StretchStackBottomShiftDown).max(constant(MathConstant::StretchStackGapAboveMin) + under.ascent), 0.0)
+            (constant(MathConstant::StretchStackBottomShiftDown).max(constant(MathConstant::StretchStackGapBelowMin) + under.ascent), 0.0)
         } else {
             let gap = if accent_under { 0.0 } else { constant(MathConstant::UnderbarVerticalGap) };
             (gap + under.ascent, constant(MathConstant::UnderbarExtraDescender))
@@ -460,7 +534,7 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: Mat
         let (shift, extra_ascender) = if base_properties.largeop {
             (constant(MathConstant::UpperLimitBaselineRiseMin).max(constant(MathConstant::UpperLimitGapMin) + over.descent), 0.0)
         } else if base_properties.stretches_inline() {
-            (constant(MathConstant::StretchStackTopShiftUp).max(constant(MathConstant::StretchStackGapBelowMin) + over.descent), 0.0)
+            (constant(MathConstant::StretchStackTopShiftUp).max(constant(MathConstant::StretchStackGapAboveMin) + over.descent), 0.0)
         } else {
             let gap = if !accent {
                 constant(MathConstant::OverbarVerticalGap)

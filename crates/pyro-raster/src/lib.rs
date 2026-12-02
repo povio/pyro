@@ -1,3 +1,5 @@
+mod apng;
+pub use apng::{AnimatedFrame, AnimatedRaster};
 pub mod capture;
 mod gif;
 mod icc;
@@ -151,6 +153,7 @@ pub struct Raster {
     pub height: u32,
     pub blob: linebender_resource_handle::Blob<u8>,
     pub orientation: u8,
+    pub animation: Option<Arc<AnimatedRaster>>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -568,6 +571,15 @@ fn decode_reserved(
     scratch: &Reservation,
     jpeg_dims: Option<(u32, u32)>,
 ) -> ImageResult<Raster> {
+    let mut charge_slot = Some(charge);
+    if format == image::ImageFormat::Png && apng::is_apng(bytes) {
+        #[cfg(any(test, feature = "test-budgets"))]
+        PIXEL_DECODES.update(|count| count + 1);
+        if let Ok(Some(raster)) = contained(format, || apng::decode_apng(bytes, &mut charge_slot)) {
+            return Ok(raster);
+        }
+    }
+    let charge = charge_slot.ok_or_else(limit)?;
     let available = charge.1;
     let mut source = None;
     let (mut image, profile, orientation) = if bytes.starts_with(&[0xff, 0xd8]) {
@@ -594,7 +606,14 @@ fn decode_reserved(
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
-        (contained(format, || image::DynamicImage::from_decoder(decoder))?, profile, orientation)
+        let decoded = match contained(format, || image::DynamicImage::from_decoder(decoder)) {
+            Ok(img) => img,
+            Err(err) if format == image::ImageFormat::Png => {
+                decode_png_progressive(bytes, width, height, scratch.1).ok_or(err)?
+            }
+            Err(err) => return Err(err),
+        };
+        (decoded, profile, orientation)
     };
     image.apply_orientation(orientation);
     let (width, height) = (image.width(), image.height());
@@ -615,7 +634,81 @@ fn decode_reserved(
         let _ = pixels.2.set(blob.id());
         jpeg_source::keep(blob.id(), source, charge);
     }
-    Ok(Raster { width, height, blob, orientation: orientation.to_exif() })
+    Ok(Raster { width, height, blob, orientation: orientation.to_exif(), animation: None })
+}
+
+/// Progressive fallback for truncated Adam7-interlaced PNGs (PNG 3rd ed. § 13 "Progressive
+/// display"): when the stream ends mid-IDAT after at least one interlaced row has been decoded,
+/// return the pixels received so far in their final positions so masks/progressive rendering work.
+fn decode_png_progressive(
+    bytes: &[u8],
+    expected_width: u32,
+    expected_height: u32,
+    max_alloc: usize,
+) -> Option<image::DynamicImage> {
+    let mut dec = png::Decoder::new_with_limits(Cursor::new(bytes), png::Limits { bytes: max_alloc });
+    dec.set_transformations(png::Transformations::EXPAND | png::Transformations::ALPHA);
+    let mut reader = dec.read_info().ok()?;
+    let info = reader.info();
+    if !info.interlaced || info.width != expected_width || info.height != expected_height {
+        return None;
+    }
+    let (color_type, bit_depth) = reader.output_color_type();
+    let sample_bytes = match bit_depth {
+        png::BitDepth::Eight => 1usize,
+        png::BitDepth::Sixteen => 2,
+        _ => return None,
+    };
+    let channels = match color_type {
+        png::ColorType::Rgba => 4usize,
+        png::ColorType::GrayscaleAlpha => 2,
+        _ => return None,
+    };
+    let bpp = channels * sample_bytes;
+    let row_stride = (expected_width as usize).checked_mul(bpp)?;
+    let total = row_stride.checked_mul(expected_height as usize)?;
+    if total > max_alloc {
+        return None;
+    }
+    let mut buf = vec![0u8; total];
+    let bits_per_pixel = (bpp * 8) as u8;
+    let mut any_row = false;
+    loop {
+        match reader.next_interlaced_row() {
+            Ok(Some(row)) => {
+                if let png::InterlaceInfo::Adam7(adam7) = row.interlace() {
+                    png::expand_interlaced_row(&mut buf, row_stride, row.data(), &adam7, bits_per_pixel);
+                    any_row = true;
+                }
+            }
+            Ok(None) => break,
+            Err(png::DecodingError::IoError(err)) if err.kind() == std::io::ErrorKind::UnexpectedEof => break,
+            Err(_) => return None,
+        }
+    }
+    if !any_row {
+        return None;
+    }
+    match (color_type, bit_depth) {
+        (png::ColorType::Rgba, png::BitDepth::Eight) => {
+            image::RgbaImage::from_raw(expected_width, expected_height, buf).map(image::DynamicImage::ImageRgba8)
+        }
+        (png::ColorType::GrayscaleAlpha, png::BitDepth::Eight) => {
+            let rgba = buf.chunks_exact(2).flat_map(|p| [p[0], p[0], p[0], p[1]]).collect();
+            image::RgbaImage::from_raw(expected_width, expected_height, rgba).map(image::DynamicImage::ImageRgba8)
+        }
+        (png::ColorType::Rgba, png::BitDepth::Sixteen) => {
+            let samples: Vec<u16> = buf.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
+            image::ImageBuffer::<image::Rgba<u16>, Vec<u16>>::from_raw(expected_width, expected_height, samples)
+                .map(image::DynamicImage::ImageRgba16)
+        }
+        (png::ColorType::GrayscaleAlpha, png::BitDepth::Sixteen) => {
+            let samples: Vec<u16> = buf.chunks_exact(2).map(|b| u16::from_be_bytes([b[0], b[1]])).collect();
+            image::ImageBuffer::<image::LumaA<u16>, Vec<u16>>::from_raw(expected_width, expected_height, samples)
+                .map(image::DynamicImage::ImageLumaA16)
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]

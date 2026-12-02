@@ -206,6 +206,10 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
         // the canvas's subtree: the frame element stands for them.
         let mut in_frames: Vec<NodeId> = Vec::new();
         if let Some(list) = touched.as_ref().filter(|list| !list.is_empty() && !state.canvases.is_empty()) {
+            let touched_docs: Vec<NodeId> = list
+                .iter()
+                .filter_map(|(node, _)| dom.owner_document(*node).ok().flatten())
+                .collect();
             for canvas in state.canvases.clone() {
                 let frames: Vec<NodeId> = dom
                     .descendants(canvas)
@@ -214,8 +218,28 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
                     .filter(|&n| dom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "iframe"))
                     .collect();
                 for iframe in frames {
-                    let Some(frame_doc) = page.frame_document(iframe) else { continue };
-                    if list.iter().any(|(node, _)| dom.owner_document(*node).ok().flatten() == Some(frame_doc)) {
+                    // Walk this iframe's document and any nested descendant iframes (grandchild iframes).
+                    let mut stack = Vec::new();
+                    if let Some(frame_doc) = page.frame_document(iframe) {
+                        stack.push(frame_doc);
+                    }
+                    let mut changed = false;
+                    while let Some(fdoc) = stack.pop() {
+                        if touched_docs.contains(&fdoc) {
+                            changed = true;
+                            break;
+                        }
+                        if let Ok(desc) = dom.descendants(fdoc) {
+                            for n in desc {
+                                if dom.element(n).is_ok_and(|e| e.is_html() && &*e.name.local == "iframe") {
+                                    if let Some(child_doc) = page.frame_document(n) {
+                                        stack.push(child_doc);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if changed {
                         in_frames.push(iframe);
                     }
                 }
@@ -239,7 +263,12 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
             Some(list) => {
                 for (node, touch) in list {
                     match touch {
-                        Touch::Inserted => state.discover(&dom, node),
+                        Touch::Inserted => {
+                            state.discover(&dom, node);
+                            if dom.is_connected(node).unwrap_or(false) {
+                                state.attribute(&dom, &rendered, node, false);
+                            }
+                        }
                         Touch::Node if dom.element(node).is_ok_and(|e| e.is_html() && &*e.name.local == "canvas") => {
                             if is_drawable_canvas(&dom, node) {
                                 state.discover(&dom, node);
@@ -344,11 +373,17 @@ pub(crate) struct ElementImage {
     /// The element's border box in CSS px.
     pub width: f64,
     pub height: f64,
+    /// Raster origin in CSS px relative to the element's border-box top-left.
+    pub offset_x: f64,
+    pub offset_y: f64,
     /// The pixels (`None`: nothing to paint, an empty box).
     pub pixels: Option<(u32, u32, Vec<u8>)>,
     /// The paint may hold content the page must not read back (an image of unknown origin, a
     /// nested document): drawing it makes the canvas not origin-clean.
     pub taints: bool,
+    /// The element's computed `mix-blend-mode` when not `normal`, applied when compositing onto
+    /// the canvas in `drawElementImage`.
+    pub blend_mode: Option<String>,
 }
 
 fn invalid_state(message: &str) -> pyro_js::JsError {
@@ -362,6 +397,15 @@ fn invalid_state(message: &str) -> pyro_js::JsError {
 /// or is in the top layer below it, or when either is not rendered
 /// (`display: none`).
 pub(crate) fn element_image(page: &Rc<PageDom>, canvas: NodeId, element: NodeId) -> pyro_js::JsResult<ElementImage> {
+    element_image_with_backdrop(page, canvas, element, None)
+}
+
+pub(crate) fn element_image_with_backdrop(
+    page: &Rc<PageDom>,
+    canvas: NodeId,
+    element: NodeId,
+    backdrop: Option<(u32, u32, &[u8], f64, f64)>,
+) -> pyro_js::JsResult<ElementImage> {
     // An element holding a frame (`<iframe>`, `<object>`, `<embed>`) is painted with the document
     // the frame shows, which the renderer's snapshot has only once the embedder gave it: that is
     // asked first, with no borrow of the DOM held.
@@ -385,18 +429,40 @@ pub(crate) fn element_image(page: &Rc<PageDom>, canvas: NodeId, element: NodeId)
     check_painted(page, &layout, &dom, canvas, element)?;
     // (The rect query syncs the renderer's document, which the painting below reads.)
     let rect = layout.bounding_client_rect(&dom, element);
+    let has_nested_canvas = dom
+        .descendants(element)
+        .is_ok_and(|mut nodes| nodes.any(|node| dom.element(node).is_ok_and(|e| e.is_html() && &*e.name.local == "canvas")));
     let key = pyro_dom::snapshot::render_key(element);
-    let painted = layout.synced_geometry_source(&dom).and_then(|source| source.element_image(key, 1.0));
+    let painted = layout.synced_geometry_source(&dom).and_then(|source| {
+        if has_nested_canvas {
+            let canvases: Vec<_> = page
+                .canvas_bitmaps()
+                .into_iter()
+                .map(|(node, w, h, rgba)| (pyro_dom::snapshot::render_key(node), w, h, rgba))
+                .collect();
+            if !canvases.is_empty() {
+                source.set_canvases(&canvases);
+            }
+        }
+        source.element_image_with_backdrop(key, 1.0, backdrop)
+    });
+    let blend_mode = layout
+        .style()
+        .computed_value(&dom, element, "mix-blend-mode")
+        .filter(|v| v != "normal");
     // Its border box as laid out (a transformed element is drawn untransformed, so its bounding
     // rect would stretch it); an element without one to paint keeps its bounding rect's size.
     Ok(match painted {
         Some(image) => ElementImage {
             width: image.width,
             height: image.height,
+            offset_x: image.offset_x,
+            offset_y: image.offset_y,
             pixels: Some((image.pixel_width, image.pixel_height, image.rgba)),
             taints: image.taints,
+            blend_mode,
         },
-        None => ElementImage { width: rect.width, height: rect.height, pixels: None, taints: false },
+        None => ElementImage { width: rect.width, height: rect.height, offset_x: 0.0, offset_y: 0.0, pixels: None, taints: false, blend_mode },
     })
 }
 
@@ -467,8 +533,11 @@ pub struct ElementSnapshot {
     /// The element's size in CSS px as of the canvas's last paint.
     pub width: f64,
     pub height: f64,
-    pub pixels: Option<(u32, u32, Rc<Vec<u8>>)>,
+    pub offset_x: f64,
+    pub offset_y: f64,
+    pub pixels: Option<(u32, u32, std::sync::Arc<Vec<u8>>)>,
     pub taints: bool,
+    pub blend_mode: Option<String>,
     /// `close()` was called.
     pub closed: Cell<bool>,
     /// The canvas it was captured from ([`owner_key`]): only that canvas, or an OffscreenCanvas
@@ -503,7 +572,8 @@ fn painted_size(page: &PageDom, layout: &pyro_dom::layout::Layout, dom: &Dom, ca
     })
 }
 
-/// The canvas grid's units per CSS px: its bitmap size over its box's size.
+/// The canvas grid's units per CSS px: its bitmap size over the painted size of the bitmap
+/// inside its content box (accounting for `object-fit`).
 fn grid_scale(layout: &pyro_dom::layout::Layout, dom: &Dom, canvas: NodeId) -> (f64, f64) {
     let bitmap = |name: &str, default: f64| {
         dom.get_attribute(canvas, name)
@@ -512,9 +582,48 @@ fn grid_scale(layout: &pyro_dom::layout::Layout, dom: &Dom, canvas: NodeId) -> (
             .and_then(|v| v.trim().parse::<u32>().ok())
             .map_or(default, f64::from)
     };
+    let bw = bitmap("width", 300.0);
+    let bh = bitmap("height", 150.0);
     let rect = layout.bounding_client_rect(dom, canvas);
+    let (cw, ch) = match layout.geometry_boxes(dom, canvas) {
+        Some(b) => {
+            let zoom = effective_zoom(layout, dom, canvas);
+            let inset_x = (b.border[1] + b.border[3] + b.padding[1] + b.padding[3]) * zoom;
+            let inset_y = (b.border[0] + b.border[2] + b.padding[0] + b.padding[2]) * zoom;
+            ((rect.width - inset_x).max(0.0), (rect.height - inset_y).max(0.0))
+        }
+        None => (rect.width, rect.height),
+    };
+    let object_fit = layout.style().computed_value(dom, canvas, "object-fit");
+    let (pw, ph) = match object_fit.as_deref() {
+        Some("contain") if bw > 0.0 && bh > 0.0 && cw > 0.0 && ch > 0.0 => {
+            let s = (cw / bw).min(ch / bh);
+            (bw * s, bh * s)
+        }
+        Some("cover") if bw > 0.0 && bh > 0.0 && cw > 0.0 && ch > 0.0 => {
+            let s = (cw / bw).max(ch / bh);
+            (bw * s, bh * s)
+        }
+        Some("none") => (bw, bh),
+        Some("scale-down") if bw > 0.0 && bh > 0.0 && cw > 0.0 && ch > 0.0 => {
+            if bw <= cw && bh <= ch {
+                (bw, bh)
+            } else {
+                let s = (cw / bw).min(ch / bh);
+                (bw * s, bh * s)
+            }
+        }
+        _ => (cw, ch),
+    };
     let scale = |bitmap: f64, css: f64| if css > 0.0 { bitmap / css } else { 1.0 };
-    (scale(bitmap("width", 300.0), rect.width), scale(bitmap("height", 150.0), rect.height))
+    (scale(bw, pw), scale(bh, ph))
+}
+
+/// Public wrapper of [`grid_scale`] for `drawElementImage` default destination sizing.
+pub(crate) fn canvas_grid_scale(page: &Rc<PageDom>, canvas: NodeId) -> (f64, f64) {
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    grid_scale(&layout, &dom, canvas)
 }
 
 /// `canvas.captureElementImage(element)`.
@@ -528,8 +637,11 @@ pub(crate) fn capture<'s>(s: &Scope<'s>, page: &Rc<PageDom>, canvas: NodeId, ele
     let snapshot = ElementSnapshot {
         width,
         height,
-        pixels: image.pixels.map(|(w, h, data)| (w, h, Rc::new(data))),
+        offset_x: image.offset_x,
+        offset_y: image.offset_y,
+        pixels: image.pixels.map(|(w, h, data)| (w, h, std::sync::Arc::new(data))),
         taints: image.taints,
+        blend_mode: image.blend_mode,
         closed: Cell::new(false),
         owner: owner_key(page, canvas),
         element,
@@ -749,22 +861,23 @@ pub(crate) fn note_drawn(page: &PageDom, canvas: NodeId, element: NodeId) {
 }
 
 pub(crate) fn set_drawn_transform(page: &Rc<PageDom>, canvas: NodeId, element: NodeId, values: Vec<f64>) {
-    let (sx, sy) = {
+    let (sx, sy, ux, uy) = {
         let layout = page.layout();
         let dom = page.dom.borrow();
         let (sx, sy) = grid_scale(&layout, &dom, canvas);
         // The canvas box's rect holds the zoom of the canvas; the grid's scale
         // per CSS px of the element does not (WPT canvas-transform-update, "not affected by zoom").
         let zoom = effective_zoom(&layout, &dom, canvas);
-        (sx * zoom, sy * zoom)
+        (sx, sy, sx * zoom, sy * zoom)
     };
-    let (sx, sy) = (if sx > 0.0 { sx } else { 1.0 }, if sy > 0.0 { sy } else { 1.0 });
-    // The transform in the element's CSS px: the grid transform conjugated by the grid's scale
-    // (S^-1 * M * S), so an element drawn at its default size, which is its CSS size in grid
-    // units, is not scaled, and a translation is in CSS px.
+    let nz = |v: f64| if v > 0.0 { v } else { 1.0 };
+    let (sx, sy, ux, uy) = (nz(sx), nz(sy), nz(ux), nz(uy));
+    // `values` maps the element's zoomed layout px into the canvas grid (where default
+    // `drawElementImage` scales by `(sx, sy)`). Convert to unzoomed canvas CSS px via
+    // `Scale(1/ux, 1/uy) * M * Scale(zoom, zoom)`.
     let values = if values.len() == 6 {
         let v = &values;
-        vec![v[0], v[1] * sx / sy, v[2] * sy / sx, v[3], v[4] / sx, v[5] / sy]
+        vec![v[0] / sx, v[1] / sy, v[2] / sx, v[3] / sy, v[4] / ux, v[5] / uy]
     } else {
         values
     };

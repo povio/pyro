@@ -226,6 +226,8 @@ pub struct ContextServices {
     clipboard: RefCell<Vec<ClipboardEntry>>,
     /// Counts the clipboard's changes: a `ClipboardItem` read earlier is stale once it moved on.
     clipboard_generation: Cell<u64>,
+    /// Documents that have accessed `navigator.clipboard` (for `clipboardchange` notifications).
+    clipboard_pages: RefCell<Vec<std::rc::Weak<PageDom>>>,
     /// Documents with PermissionStatus change listeners.
     watchers: RefCell<Vec<std::rc::Weak<PageDom>>>,
     /// `Emulation.setGeolocationOverride`. Outer `None`: no override.
@@ -345,7 +347,7 @@ impl ContextServices {
     /// document's own entry decides first, then the embedding's, then the every-origin one.
     pub(crate) fn storage_access_state(&self, own: Option<&str>, top: Option<&str>) -> PermissionSetting {
         let table = self.permissions.0.read().unwrap_or_else(|e| e.into_inner());
-        let keys = [own.map(|o| Some(o.to_owned())), top.map(|t| Some(t.to_owned())), Some(None)];
+        let keys = [top.map(|t| Some(t.to_owned())), own.map(|o| Some(o.to_owned())), Some(None)];
         for entry in keys.iter().flatten().filter_map(|k| table.get(k)) {
             if let Some(setting) = entry.settings.get("storage-access") {
                 return *setting;
@@ -441,7 +443,74 @@ impl ContextServices {
     pub(crate) fn write_clipboard_strings(&self, items: Vec<(String, String)>) {
         *self.clipboard.borrow_mut() = items.into_iter().map(|(ty, data)| (ty, data, false)).collect();
         self.clipboard_generation.set(self.clipboard_generation.get() + 1);
+        self.notify_clipboard_change();
     }
+
+    fn register_clipboard_page(&self, page: &Rc<PageDom>) {
+        let mut pages = self.clipboard_pages.borrow_mut();
+        pages.retain(|w| w.upgrade().is_some_and(|p| !p.is_disposed()));
+        if !pages.iter().any(|w| w.upgrade().is_some_and(|p| p.id() == page.id())) {
+            pages.push(Rc::downgrade(page));
+        }
+    }
+
+    fn mandatory_clipboard_types(&self) -> Vec<&'static str> {
+        const MANDATORY: [&str; 3] = ["text/plain", "text/html", "image/png"];
+        let mut out = Vec::new();
+        for (ty, _, _) in self.clipboard.borrow().iter() {
+            if let Some(&std_ty) = MANDATORY.iter().find(|&&m| m == ty.as_str()) {
+                if !out.contains(&std_ty) {
+                    out.push(std_ty);
+                }
+            }
+        }
+        out
+    }
+
+    fn notify_clipboard_change(&self) {
+        let live: Vec<Rc<PageDom>> = {
+            let mut pages = self.clipboard_pages.borrow_mut();
+            pages.retain(|w| w.upgrade().is_some_and(|p| !p.is_disposed()));
+            pages.iter().filter_map(|w| w.upgrade()).collect()
+        };
+        if live.is_empty() {
+            return;
+        }
+        let types = self.mandatory_clipboard_types();
+        for p in live {
+            if !p.is_detached() && !p.is_prerendering() && p.hooks().is_none_or(|h| h.window_has_focus()) {
+                p.pending_clipboard_change.set(false);
+                dispatch_clipboard_change(&p, &types);
+            } else {
+                p.pending_clipboard_change.set(true);
+            }
+        }
+    }
+}
+
+fn dispatch_clipboard_change(page: &Rc<PageDom>, types: &[&str]) {
+    let Some(realm) = page.main_world_realm() else { return };
+    let Ok(s) = realm.scope() else { return };
+    let Ok(navigator) = crate::worker_scope::module_holder(&s, page) else { return };
+    let Ok(Some(extras)) = s.get_hidden(navigator, "lpNavigatorExtras") else { return };
+    let Some(extras) = extras.as_object() else { return };
+    let Ok(fire) = extras.get("fireClipboardChange") else { return };
+    let Some(fire) = fire.as_object() else { return };
+    let vals: Vec<Value<'_>> = types.iter().map(|t| s.string(t)).collect();
+    let Ok(arr) = s.array(&vals) else { return };
+    let _ = fire.call(None, &[arr.value()]);
+}
+
+/// Fires a queued `clipboardchange` event when a document gains focus after the clipboard changed while unfocused.
+pub(crate) fn flush_pending_clipboard_change(page: &Rc<PageDom>) {
+    if !page.pending_clipboard_change.replace(false) {
+        return;
+    }
+    if page.is_disposed() || page.is_detached() || page.is_prerendering() {
+        return;
+    }
+    let types = page.context_services().mandatory_clipboard_types();
+    dispatch_clipboard_change(page, &types);
 }
 
 /// Member `name` (`userAgentData`, `permissions`, `clipboard`, `geolocation` or
@@ -459,6 +528,9 @@ pub(crate) fn member<'s>(s: &Scope<'s>, page: &Rc<PageDom>, name: &str) -> JsRes
             extras
         }
     };
+    if name == "clipboard" {
+        page.context_services().register_clipboard_page(page);
+    }
     extras.get(name)
 }
 
@@ -543,6 +615,15 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(s.boolean(matches!(crate::target::page_of(s)?.container(), crate::page::FrameContainer::Top)))
     })?;
     native.set_atom("topLevel", top_level.value())?;
+    let has_tuple_origin = s.function("hasTupleOrigin", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        Ok(s.boolean(crate::storage::tuple_origin(s, &page).is_some()))
+    })?;
+    native.set_atom("hasTupleOrigin", has_tuple_origin.value())?;
+    let has_activation = s.function("hasActivation", |s, _, _| {
+        Ok(s.boolean(crate::target::page_of(s)?.has_transient_activation()))
+    })?;
+    native.set_atom("hasActivation", has_activation.value())?;
     // policy(feature): whether the document's permissions policy lets it use `feature`; a refusal is
     // also reported (`crate::permissions_policy::check_feature`).
     let policy = s.function("policy", |s, _, args| {
@@ -604,6 +685,7 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         let services = page.context_services();
         *services.clipboard.borrow_mut() = entries;
         services.clipboard_generation.set(services.clipboard_generation.get() + 1);
+        services.notify_clipboard_change();
         Ok(s.undefined())
     })?;
     native.set_atom("clipboardWrite", write.value())?;
@@ -613,7 +695,12 @@ fn make<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
     })?;
     native.set_atom("clipboardGeneration", generation.value())?;
     // Reading or writing the clipboard from a document that is no longer in a frame does nothing.
-    let detached = s.function("detached", |s, _, _| Ok(s.boolean(crate::target::page_of(s)?.is_detached())))?;
+    // Capture the clipboard's own page (not the caller's realm) so cross-frame calls on a detached
+    // iframe's clipboard detect detachment (WPT clipboard-apis/detached-iframe/*).
+    let own_page = std::rc::Rc::downgrade(&crate::target::page_of(s)?);
+    let detached = s.function("detached", move |s, _, _| {
+        Ok(s.boolean(own_page.upgrade().is_none_or(|p| p.is_detached() || !p.is_fully_active())))
+    })?;
     native.set_atom("detached", detached.value())?;
     // ClipboardItems are shared by same-origin realms: an iframe's clipboard writes its parent's items.
     native.set_atom("itemSlot", crate::streams::shared_slot(s, &*crate::target::page_of(s)?, "ClipboardItem")?)?;

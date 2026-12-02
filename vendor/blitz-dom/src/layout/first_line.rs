@@ -75,6 +75,7 @@ pub(crate) fn layout_styles(doc: &BaseDocument, root: NodeId, first_line: NodeId
         && lf.font_style == of.font_style
         && lt.letter_spacing == ot.letter_spacing
         && lt.word_spacing == ot.word_spacing
+        && lt.ruby_position == ot.ruby_position
     {
         return Vec::new();
     }
@@ -90,7 +91,7 @@ pub(crate) fn layout_styles(doc: &BaseDocument, root: NodeId, first_line: NodeId
             break;
         }
         let Some(node) = doc.nodes.get(id) else { continue };
-        if !node.is_element() || !node.display_style().is_some_and(|d| d.is_inline_flow()) {
+        if !node.is_element() || !node.display_style().is_some_and(|d| d.is_inline_flow() || d.is_ruby_type()) {
             continue;
         }
         let Some(own) = node.primary_styles().map(|style| (*style).clone()) else { continue };

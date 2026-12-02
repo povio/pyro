@@ -34,6 +34,21 @@ impl RangeOwner {
         drop(dom);
         set.map(|()| owner)
     }
+
+    /// Converts a `StaticRange` to a live `RangeOwner`, throwing `IndexSizeError` /
+    /// `InvalidNodeTypeError` when its boundary points are not valid for a live `Range`
+    /// (matching Blink's `InputEvent` constructor validation for `targetRanges`).
+    pub(crate) fn from_static(data: &StaticRangeData) -> JsResult<Rc<RangeOwner>> {
+        let (start, end) = data.points();
+        let end = {
+            let dom = data.start.page.dom.borrow();
+            check_point(&dom, start.0, start.1)?;
+            check_point(&dom, end.0, end.1)?;
+            let same_root = dom.root_node(start.0, false).js()? == dom.root_node(end.0, false).js()?;
+            if !same_root || compare_points_in(&dom, start, end)? > 0 { start } else { end }
+        };
+        Self::new(&data.start.page, start, end)
+    }
 }
 
 impl Drop for RangeOwner {
@@ -708,8 +723,12 @@ impl JsClass for Range {
         def.method("createContextualFragment", 1, |s, r, a| {
             a.require(1, "Range.createContextualFragment")?;
             let page = r.page();
+            let is_xml = {
+                let dom = page.dom.borrow();
+                dom.node_document(points(r).0).is_ok_and(|d| dom.is_xml_document(d))
+            };
             // Trusted Types: the markup is a TrustedHTML sink ("Range createContextualFragment").
-            let (html, options) = crate::trusted_types::legacy_html(s, &page, a.get(0), "Range createContextualFragment", false, true)?;
+            let (html, options) = crate::trusted_types::legacy_html(s, &page, a.get(0), "Range createContextualFragment", false, true, is_xml)?;
             let ctx = {
                 let dom = page.dom.borrow();
                 let sn = points(r).0;
@@ -939,6 +958,40 @@ pub(crate) fn range_value<'s>(s: &Scope<'s>, page: &Rc<PageDom>, start: Point, e
 /// clipboard-copy-selection-style-opacity): pasted elsewhere, content that faded in its source
 /// would stay faded.
 pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<String> {
+    // Preserve inline styles declared on enclosing inline ancestors (e.g. selecting the text
+    // inside `<span style="font-weight: bold;">`) with their computed values.
+    let wrapper_style = {
+        let dom = page.dom.borrow();
+        let layout = page.try_layout();
+        let common = common_ancestor(&dom, start.0, end.0).ok();
+        let mut el = common.and_then(|c| {
+            if dom.node_type(c).ok() == Some(NodeType::Element) { Some(c) } else { dom.parent_element(c).ok().flatten() }
+        });
+        let mut decls = Vec::new();
+        let mut seen = rustc_hash::FxHashSet::default();
+        while let Some(cur) = el {
+            if crate::editing::is_block(&dom, cur) {
+                break;
+            }
+            if let Ok(Some(raw)) = dom.get_attribute(cur, "style") {
+                for part in split_style_decls(&raw) {
+                    let Some((name, val)) = part.split_once(':') else { continue };
+                    let prop = name.trim().to_ascii_lowercase();
+                    if prop.is_empty() || prop == "opacity" || !seen.insert(prop.clone()) {
+                        continue;
+                    }
+                    let resolved = layout
+                        .as_ref()
+                        .map(|l| l.computed_style_value(&dom, cur, &prop))
+                        .filter(|v| !v.is_empty())
+                        .unwrap_or_else(|| val.trim().to_owned());
+                    decls.push(format!("{prop}: {resolved}"));
+                }
+            }
+            el = dom.parent_element(cur).ok().flatten();
+        }
+        if decls.is_empty() { None } else { Some(format!("{};", decls.join("; "))) }
+    };
     let mut dom = page.dom.borrow_mut();
     let frag = contents(&mut dom, start, end, false).ok()?;
     let restyled: Vec<(NodeId, String)> = dom
@@ -950,12 +1003,15 @@ pub(crate) fn html_between(page: &PageDom, start: Point, end: Point) -> Option<S
     for (n, style) in restyled {
         let _ = if style.is_empty() { dom.remove_attribute(n, "style").map(|_| ()) } else { dom.set_attribute(n, "style", &style) };
     }
-    dom.inner_html(frag).ok()
+    let html = dom.inner_html(frag).ok()?;
+    Some(match wrapper_style {
+        Some(style) if !html.is_empty() => format!("<span style=\"{}\">{html}</span>", style.replace('&', "&amp;").replace('"', "&quot;")),
+        _ => html,
+    })
 }
 
-/// The declarations of a `style` attribute without the `opacity` ones; `None` when it has none.
 /// Declarations split at the `;`s outside strings and parentheses.
-fn without_opacity(style: &str) -> Option<String> {
+fn split_style_decls(style: &str) -> Vec<&str> {
     let (mut parts, mut start, mut depth) = (Vec::new(), 0, 0usize);
     let (mut quote, mut escaped) = (None::<char>, false);
     for (i, c) in style.char_indices() {
@@ -976,6 +1032,12 @@ fn without_opacity(style: &str) -> Option<String> {
         }
     }
     parts.push(&style[start..]);
+    parts
+}
+
+/// The declarations of a `style` attribute without the `opacity` ones; `None` when it has none.
+fn without_opacity(style: &str) -> Option<String> {
+    let parts = split_style_decls(style);
     let is_opacity = |part: &str| part.split(':').next().is_some_and(|name| name.trim().eq_ignore_ascii_case("opacity"));
     if !parts.iter().any(|part| is_opacity(part)) {
         return None;
@@ -1345,6 +1407,9 @@ impl JsClass for Selection {
             let node = node_arg(s, a.get(0), "Selection.containsNode")?;
             let Some(((sn, _), (en, _))) = editing::selection_range(&sel.page) else { return Ok(s.boolean(false)) };
             let dom = sel.page.dom.borrow();
+            if !dom.in_flat_tree(node) {
+                return Ok(s.boolean(false));
+            }
             Ok(s.boolean(dom.contains(sn, node).js()? || dom.contains(en, node).js()?))
         });
         def.method("toString", 0, |s, sel, _a| {

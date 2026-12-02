@@ -233,6 +233,8 @@ pub struct Entry {
     request_url: String,
     method: String,
     headers: Vec<(String, String)>,
+    is_reload_navigation: bool,
+    is_history_navigation: bool,
     response: Arc<Stored>,
 }
 
@@ -248,6 +250,7 @@ struct Stored {
     status_text: String,
     headers: Vec<(String, String)>,
     redirected: bool,
+    timing_allow_failed: bool,
     /// In the pieces the network delivered it in, which whatever else keeps
     /// the response's bytes (the protocol's body store) shares.
     body: Option<Vec<Bytes>>,
@@ -321,6 +324,7 @@ fn begin_put<'s>(
     let request = crate::request::request_info(s, request, s.undefined())?;
     let (url, method, headers) =
         crate::request::cache_key(s, request).ok_or_else(|| JsError::Type("Illegal invocation".into()))?;
+    let (is_reload_navigation, is_history_navigation) = crate::request::navigation_flags(s, request);
     if via == Via::Put {
         let scheme = pyro_net::Url::parse(&url).map(|u| u.scheme().to_owned()).unwrap_or_default();
         if scheme != "http" && scheme != "https" {
@@ -359,9 +363,10 @@ fn begin_put<'s>(
                     status_text: snap.status_text,
                     headers: snap.headers,
                     redirected: snap.redirected,
+                    timing_allow_failed: snap.timing_allow_failed,
                     body,
                 };
-                finish(s, Ok(Entry { url, request_url, method, headers, response: Arc::new(stored) }));
+                finish(s, Ok(Entry { url, request_url, method, headers, is_reload_navigation, is_history_navigation, response: Arc::new(stored) }));
             }
         }),
     )
@@ -458,14 +463,6 @@ fn pairs(value: Value<'_>) -> JsResult<Vec<(String, String)>> {
     Ok(out)
 }
 
-fn pairs_value<'s>(s: &Scope<'s>, headers: &[(String, String)]) -> JsResult<Value<'s>> {
-    let mut items = Vec::with_capacity(headers.len());
-    for (n, v) in headers {
-        items.push(s.array(&[s.string(n), s.string(v)])?.value());
-    }
-    Ok(s.array(&items)?.value())
-}
-
 /// A query from natives' arguments `(url, method, headers, ignoreSearch,
 /// ignoreMethod, ignoreVary)` at `at`; `None` for an undefined/null URL (every entry).
 fn query(a: &pyro_js::Args<'_>, at: usize) -> JsResult<Option<Query>> {
@@ -495,6 +492,7 @@ fn response<'s>(s: &Scope<'s>, request_url: &str, stored: &Stored) -> JsResult<V
         stored.status_text.clone(),
         stored.headers.clone(),
         stored.redirected,
+        stored.timing_allow_failed,
         stored.body.clone(),
     )
 }
@@ -651,7 +649,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         };
         let mut items = Vec::with_capacity(found.len());
         for e in &found {
-            items.push(s.array(&[s.string(&e.request_url), s.string(&e.method), pairs_value(s, &e.headers)?])?.value());
+            items.push(crate::request::from_cache(
+                s,
+                &e.request_url,
+                &e.method,
+                &e.headers,
+                e.is_reload_navigation,
+                e.is_history_navigation,
+            )?);
         }
         Ok(s.array(&items)?.value())
     })?;
@@ -859,6 +864,8 @@ mod tests {
             request_url: url.into(),
             method: "GET".into(),
             headers: Vec::new(),
+            is_reload_navigation: false,
+            is_history_navigation: false,
             response: Arc::new(Stored {
                 corp: None,
                 kind: "basic".into(),
@@ -867,6 +874,7 @@ mod tests {
                 status_text: "OK".into(),
                 headers: Vec::new(),
                 redirected: false,
+                timing_allow_failed: false,
                 body: Some(vec![Bytes::from_static(body)]),
             }),
         })

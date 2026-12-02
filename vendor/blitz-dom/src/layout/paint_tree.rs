@@ -91,8 +91,9 @@ fn hoisted_child_offset(tree: &NodeTree, sc_root_id: NodeId, child_id: NodeId, i
         }
         let location = node.final_layout().location;
         let scroll_offset = *node.scroll_offset();
-        position.x += location.x - scroll_offset.x as f32;
-        position.y += location.y - scroll_offset.y as f32;
+        let sticky = node.sticky_offset();
+        position.x += location.x + sticky.x as f32 - scroll_offset.x as f32;
+        position.y += location.y + sticky.y as f32 - scroll_offset.y as f32;
         current = node.containing_block();
     }
     if !reached_context {
@@ -104,8 +105,9 @@ fn hoisted_child_offset(tree: &NodeTree, sc_root_id: NodeId, child_id: NodeId, i
             let Some(node) = tree.get(id) else { break };
             let location = node.final_layout().location;
             let scroll = node.scroll_offset();
-            position.x -= location.x - scroll.x as f32;
-            position.y -= location.y - scroll.y as f32;
+            let sticky = node.sticky_offset();
+            position.x -= location.x + sticky.x as f32 - scroll.x as f32;
+            position.y -= location.y + sticky.y as f32 - scroll.y as f32;
             let cb = node.containing_block();
             if node.taffy_position() == taffy::Position::Fixed
                 && cb.and_then(|id| tree.get(id)).is_some_and(|n| n.is_root_element() && !n.root_contains_fixed())

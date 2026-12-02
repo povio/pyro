@@ -73,6 +73,7 @@ where
         "ScriptProcessorNode",
         "MediaStreamAudioDestinationNode",
         "MediaStreamAudioSourceNode",
+        "MediaElementAudioSourceNode",
         "AudioSinkInfo",
     );
 }
@@ -164,6 +165,14 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         s.function("outputDeviceIds", |s, _, _| {
             let page = crate::target::page_of(s)?;
             crate::media_stream::stream_helper(s, &page, "outputDeviceIds", &[])
+        })?
+        .value(),
+    )?;
+    natives.set_atom(
+        "speakerSelectionAllowed",
+        s.function("speakerSelectionAllowed", |s, _, _| {
+            let page = crate::target::page_of(s)?;
+            Ok(s.boolean(crate::permissions_policy::check_feature(s, &page, "speaker-selection")))
         })?
         .value(),
     )?;

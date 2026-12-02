@@ -188,7 +188,7 @@ impl Browser {
                     Some((
                         (url, shown),
                         attr("crossorigin").map(str::to_owned),
-                        attr("integrity").filter(|v| !pyro_webapi::sri::is_empty(v)).map(str::to_owned),
+                        attr("integrity").map(str::to_owned),
                         crate::loader::element_referrer_policy(&dom, node),
                     ))
                 })
@@ -272,6 +272,7 @@ impl Browser {
         bindings.reserve_stylesheet(node);
         let weak = Rc::downgrade(&bindings);
         let cors = crossorigin.is_some();
+        let req_integrity = integrity.clone();
         let finish = move |b: &mut Browser, result: Result<Resource, String>| {
             let Some(bindings) = weak.upgrade() else { return };
             // SRI: a mismatching (or opaque) response is a network error.
@@ -306,7 +307,7 @@ impl Browser {
             url,
             kind: ResourceKind::Stylesheet,
             page: page.page,
-            referrer: Some(referrer),
+            referrer: Some(referrer.clone()),
             referrer_policy,
             frame_id: Some(frame.id.0.clone()),
             loader_id: Some(frame.loader_id.0.clone()),
@@ -315,6 +316,8 @@ impl Browser {
             module: None,
             part: None,
             accept_signature: None,
+            ch_width: None,
+            integrity: req_integrity,
         };
         // CSP `style-src-elem`, with the link's nonce.
         let Some(finish) = self.element_csp_check(page, &mut request, node, Box::new(finish)) else { return };
@@ -685,7 +688,7 @@ impl Browser {
             url,
             kind: ResourceKind::Stylesheet,
             page: page.page,
-            referrer: Some(referrer),
+            referrer: Some(referrer.clone()),
             // (Else the parent sheet's `Referrer-Policy`, as Chrome sends a sheet's requests.)
             referrer_policy: import
                 .referrer_policy
@@ -695,10 +698,19 @@ impl Browser {
             frame_id: Some(frame.id.0.clone()),
             loader_id: Some(frame.loader_id.0.clone()),
             crossorigin: import.cross_origin.clone(),
-            initiator: Some(pyro_webapi::resource_timing::Initiator::Css),
+            // Resource Timing: subresources fetched by a cross-origin stylesheet must not be
+            // exposed in the document's timeline (WPT no-entries-for-cross-origin-css-fetched*).
+            initiator: {
+                let same_origin = pyro_net::Url::parse(&referrer)
+                    .and_then(|r| pyro_net::Url::parse(&frame.url).map(|d| r.origin() == d.origin()))
+                    .unwrap_or(true);
+                same_origin.then_some(pyro_webapi::resource_timing::Initiator::Css)
+            },
             module: None,
             part: None,
             accept_signature: None,
+            ch_width: None,
+            integrity: import.integrity.clone(),
         };
         *layout_key.borrow_mut() = Some(crate::layout_key_of(&frame, &request, import.integrity.as_deref()));
         let cancel = self.fetch_document_resource(page, &resource_loader, request, Box::new(finish));
@@ -848,7 +860,7 @@ fn stylesheet_mime_ok(r: &Resource, quirks: bool, document_url: &str) -> bool {
         return true;
     }
     let origin = |u: &str| url::Url::parse(u).ok().map(|u| u.origin());
-    quirks && origin(&r.url).is_some_and(|o| Some(o) == origin(document_url))
+    !r.opaque && quirks && origin(&r.url).is_some_and(|o| Some(o) == origin(document_url))
 }
 
 /// pyro: `imports` with their URLs resolved against `base` (those that do not resolve dropped).

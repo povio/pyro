@@ -65,6 +65,8 @@ pub enum EventInterface {
     ClipboardEvent,
     /// Gamepad API `GamepadEvent` (constructible only: this browser has no gamepads).
     GamepadEvent,
+    /// EditContext API `TextUpdateEvent`.
+    TextUpdateEvent,
 }
 
 /// One touch point (`Touch`): its target and viewport/screen position.
@@ -138,6 +140,7 @@ pub struct EventFields {
     pub data: Option<String>,
     pub input_type: String,
     pub(crate) editing_range: Option<Box<(TargetKey, crate::range::StaticRangeData)>>,
+    pub(crate) target_ranges: Vec<Rc<crate::range::RangeOwner>>,
     pub pointer_id: i32,
     pub pointer_type: String,
     pub is_primary: bool,
@@ -165,6 +168,7 @@ pub struct EventFields {
     pub delta_y: f64,
     pub delta_z: f64,
     pub delta_mode: u32,
+    pub momentum: bool,
     pub length_computable: bool,
     pub loaded: f64,
     pub total: f64,
@@ -216,6 +220,7 @@ pub struct EventFields {
     pub media_query: String,
     pub media_matches: bool,
     pub touch: Option<Rc<TouchLists>>,
+    pub(crate) touch_objects: Option<[Vec<Persistent>; 3]>,
     /// `AnimationEvent.animationName`.
     pub animation_name: String,
     pub css_animation: Option<Persistent>,
@@ -226,6 +231,8 @@ pub struct EventFields {
     /// `elapsedTime` (seconds) and `pseudoElement` of both.
     pub elapsed_time: f64,
     pub pseudo_element: String,
+    /// `TextUpdateEvent` payload (EditContext API).
+    pub text_update: Option<crate::edit_context::TextUpdateFields>,
     /// `ToggleEvent.oldState` / `.newState`.
     pub old_state: String,
     pub new_state: String,
@@ -521,6 +528,7 @@ pub fn wrap_event<'s>(s: &Scope<'s>, core: &EventData) -> JsResult<Object<'s>> {
         }
         EventInterface::ClipboardEvent => crate::editing_globals::wrap_clipboard_event(s, d, key),
         EventInterface::GamepadEvent => s.wrap::<GamepadEvent>(d, Some(key)),
+        EventInterface::TextUpdateEvent => s.wrap::<crate::edit_context::TextUpdateEvent>(d, Some(key)),
     }?;
     define_unforgeables(s, &core.page, wrapper)?;
     if !core.page.realms.borrow().contains_key(&s.realm_id()) {
@@ -893,6 +901,7 @@ fn fill_wheel<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) 
     f.delta_y = get_num(init, "deltaY", 0.0)?;
     f.delta_z = get_num(init, "deltaZ", 0.0)?;
     f.delta_mode = get_num(init, "deltaMode", 0.0)? as u32;
+    f.momentum = get_bool(init, "momentum")?;
     Ok(())
 }
 
@@ -917,6 +926,17 @@ fn fill_input<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) 
     };
     f.input_type = get_str(init, "inputType")?;
     f.is_composing = get_bool(init, "isComposing")?;
+    if let Some(list) = init.map(|o| o.get_atom("targetRanges")).transpose()?.filter(|v| !v.is_undefined()) {
+        let ranges = s.sequence(list, "targetRanges")?;
+        let len = ranges.get_atom("length")?.to_number()? as u32;
+        for i in 0..len {
+            let item = ranges.get_index(i)?;
+            let sr = s.unwrap::<crate::range::StaticRange>(item).ok_or_else(|| {
+                JsError::Type("Failed to construct 'InputEvent': targetRanges must hold StaticRanges.".into())
+            })?;
+            f.target_ranges.push(crate::range::RangeOwner::from_static(&sr)?);
+        }
+    }
     Ok(())
 }
 
@@ -1007,17 +1027,39 @@ fn fill_message<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>
         f.message_data = Some(Persistent::new(s, o.get_atom("data")?));
         let ports = o.get_atom("ports")?;
         if let Some(list) = ports.as_object() {
-            // sequence<MessagePort>: copied into a new array.
+            // sequence<MessagePort>: iterate via @@iterator (WebIDL sequence conversion).
+            let sym_iter = s
+                .global()
+                .get_atom("Symbol")?
+                .as_object()
+                .ok_or_else(|| JsError::Type("Failed to construct 'MessageEvent': The provided value cannot be converted to a sequence.".into()))?
+                .get_atom("iterator")?;
+            let iter_fn = list.get_key(sym_iter)?.as_object().ok_or_else(|| {
+                JsError::Type("Failed to construct 'MessageEvent': The provided value cannot be converted to a sequence.".into())
+            })?;
+            let iter = iter_fn.call(Some(list), &[])?.as_object().ok_or_else(|| {
+                JsError::Type("Failed to construct 'MessageEvent': The provided value cannot be converted to a sequence.".into())
+            })?;
+            let next_fn = iter.get_atom("next")?.as_object().ok_or_else(|| {
+                JsError::Type("Failed to construct 'MessageEvent': The provided value cannot be converted to a sequence.".into())
+            })?;
             let copy = s.array(&[])?;
-            let count = list.get_atom("length")?.to_number()? as u32;
-            for i in 0..count {
-                let port = list.get_index(i)?;
+            let mut idx = 0u32;
+            loop {
+                let step = next_fn.call(Some(iter), &[])?.as_object().ok_or_else(|| {
+                    JsError::Type("Iterator result is not an object".into())
+                })?;
+                if step.get_atom("done")?.to_bool() {
+                    break;
+                }
+                let port = step.get_atom("value")?;
                 if s.unwrap::<crate::message_channel::MessagePort>(port).is_none() {
                     return Err(JsError::Type(
                         "Failed to construct 'MessageEvent': Failed to read the 'ports' property from 'MessageEventInit': Failed to convert value to 'MessagePort'.".into(),
                     ));
                 }
-                copy.set_index(i, port)?;
+                copy.set_index(idx, port)?;
+                idx += 1;
             }
             f.message_ports = Some(Persistent::new(s, copy.value()));
         } else if !ports.is_undefined() {
@@ -1834,6 +1876,7 @@ impl JsClass for WheelEvent {
         def.getter("deltaY", |s, e| Ok(s.number(e.fields.borrow().delta_y)));
         def.getter("deltaZ", |s, e| Ok(s.number(e.fields.borrow().delta_z)));
         def.getter("deltaMode", |s, e| Ok(s.number(e.fields.borrow().delta_mode as f64)));
+        def.getter("momentum", |s, e| Ok(s.boolean(e.fields.borrow().momentum)));
     }
 }
 
@@ -1961,6 +2004,26 @@ impl JsClass for InputEvent {
                     let range = s.wrap::<crate::range::StaticRange>(data, None)?;
                     return Ok(s.array(&[range.value()])?.value());
                 }
+            }
+            if !fields.target_ranges.is_empty() {
+                let current_target = e.state.borrow().current_target;
+                let mut out = Vec::with_capacity(fields.target_ranges.len());
+                for owner in &fields.target_ranges {
+                    let (start, end) = (owner.live.start(), owner.live.end());
+                    if let Some(ct) = current_target {
+                        let dom = owner.page.dom.borrow();
+                        let visible = |node: pyro_dom::NodeId| {
+                            let key = TargetKey::Node(node.index());
+                            dom.retarget_live(key, ct) == key
+                        };
+                        if !visible(start.0) || !visible(end.0) {
+                            continue;
+                        }
+                    }
+                    let data = crate::range::StaticRangeData::from_points(&owner.page, start, end)?;
+                    out.push(s.wrap::<crate::range::StaticRange>(data, None)?.value());
+                }
+                return Ok(s.array(&out)?.value());
             }
             Ok(s.array(&[])?.value())
         });
@@ -2109,7 +2172,17 @@ pub(crate) const REJECTION_HOOKS: pyro_js::RejectionHooks = pyro_js::RejectionHo
     schedule_notify: schedule_rejection_notify,
     unhandled: dispatch_unhandled_rejection,
     handled: schedule_rejection_handled,
+    is_muted: is_rejection_script_muted,
 };
+
+fn is_rejection_script_muted(s: &Scope<'_>) -> bool {
+    let Ok(page) = page_of(s) else { return false };
+    if !page.has_muted_scripts() {
+        return false;
+    }
+    let Some((url, _, _)) = crate::csp::running_script_location(s) else { return false };
+    page.script_errors_muted(&url)
+}
 
 /// The notification task of the promises a microtask checkpoint left without a handler. One
 /// task serves the promises reported one after another with no other task queued between them
@@ -2870,14 +2943,18 @@ fn event_target_key(s: &Scope<'_>, v: pyro_js::Value<'_>) -> Option<TargetKey> {
     s.unwrap::<crate::target::EventTarget>(v).map(|t| t.key)
 }
 
-/// A `TouchList`'s state: the touches, wrapped on access.
+/// A `TouchList`'s state: the touches, wrapped on access (or preserved from `TouchEventInit`).
 pub struct TouchListData {
     page: Rc<PageDom>,
     points: Vec<TouchPoint>,
+    objects: Vec<Option<Persistent>>,
 }
 
 impl TouchListData {
     fn touch<'s>(&self, s: &Scope<'s>, i: usize) -> JsResult<Option<pyro_js::Value<'s>>> {
+        if let Some(Some(obj)) = self.objects.get(i) {
+            return Ok(Some(obj.get(s)));
+        }
         let Some(point) = self.points.get(i) else { return Ok(None) };
         Ok(Some(s.wrap::<Touch>(Rc::new(TouchData { page: self.page.clone(), point: point.clone() }), None)?.value()))
     }
@@ -2902,35 +2979,78 @@ impl JsClass for TouchList {
     }
 }
 
-/// A `TouchList` over `points`.
-fn touch_list<'s>(s: &Scope<'s>, page: &Rc<PageDom>, points: &[TouchPoint]) -> JsResult<pyro_js::Value<'s>> {
-    Ok(s.wrap::<TouchList>(Rc::new(TouchListData { page: page.clone(), points: points.to_vec() }), None)?.value())
+/// A `TouchList` over `points` and optional preserved `Touch` objects.
+fn touch_list<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    points: Vec<TouchPoint>,
+    objects: Vec<Option<Persistent>>,
+) -> JsResult<pyro_js::Value<'s>> {
+    Ok(s.wrap::<TouchList>(Rc::new(TouchListData { page: page.clone(), points, objects }), None)?.value())
 }
 
-fn touch_points<'s>(s: &Scope<'s>, init: Option<Object<'s>>, name: &'static str) -> JsResult<Vec<TouchPoint>> {
+fn touch_points<'s>(s: &Scope<'s>, init: Option<Object<'s>>, name: &'static str) -> JsResult<(Vec<TouchPoint>, Vec<Persistent>)> {
     let Some(list) = init.map(|o| o.get_atom(name)).transpose()?.and_then(|v| v.as_object()) else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), Vec::new()));
     };
     let mut out = Vec::new();
+    let mut objs = Vec::new();
     for i in 0..list.get_atom("length")?.to_number()? as u32 {
         let v = list.get_index(i)?;
         let touch = s.unwrap::<Touch>(v).ok_or_else(|| {
             JsError::Type(format!("Failed to construct 'TouchEvent': Failed to read the '{name}' property from 'TouchEventInit': Failed to convert value to 'Touch'.").into())
         })?;
         out.push(touch.point.clone());
+        objs.push(Persistent::new(s, v));
     }
-    Ok(out)
+    Ok((out, objs))
 }
 
 fn fill_touch<'s>(s: &Scope<'s>, f: &mut EventFields, init: Option<Object<'s>>) -> JsResult<()> {
     fill_ui(s, f, init)?;
     fill_modifiers(f, init)?;
-    f.touch = Some(Rc::new(TouchLists {
-        touches: touch_points(s, init, "touches")?,
-        target_touches: touch_points(s, init, "targetTouches")?,
-        changed_touches: touch_points(s, init, "changedTouches")?,
-    }));
+    let (touches, touches_objs) = touch_points(s, init, "touches")?;
+    let (target_touches, target_objs) = touch_points(s, init, "targetTouches")?;
+    let (changed_touches, changed_objs) = touch_points(s, init, "changedTouches")?;
+    f.touch = Some(Rc::new(TouchLists { touches, target_touches, changed_touches }));
+    f.touch_objects = Some([touches_objs, target_objs, changed_objs]);
     Ok(())
+}
+
+fn retarget_touches(
+    e: &EventData,
+    points: &[TouchPoint],
+    objs: Option<&[Persistent]>,
+) -> (Vec<TouchPoint>, Vec<Option<Persistent>>) {
+    let cur = e.state.borrow().current_target;
+    let Some(cur) = cur else {
+        let kept = match objs {
+            Some(list) => list.iter().map(|p| Some(p.clone())).collect(),
+            None => Vec::new(),
+        };
+        return (points.to_vec(), kept);
+    };
+    let dom = e.page.dom.borrow();
+    let viewer = match cur {
+        TargetKey::Node(_) => cur,
+        _ => dom.node_key(e.page.document()).unwrap_or(cur),
+    };
+    let mut out_points = Vec::with_capacity(points.len());
+    let mut out_objs = Vec::with_capacity(points.len());
+    for (i, p) in points.iter().enumerate() {
+        let mut p = p.clone();
+        let mut retargeted = false;
+        if let Some(t) = p.target {
+            let rt = dom.retarget_live(t, viewer);
+            if rt != t {
+                p.target = Some(rt);
+                retargeted = true;
+            }
+        }
+        out_points.push(p);
+        out_objs.push(if retargeted { None } else { objs.and_then(|list| list.get(i).cloned()) });
+    }
+    (out_points, out_objs)
 }
 
 pub struct TouchEvent;
@@ -2941,16 +3061,25 @@ impl JsClass for TouchEvent {
     fn define(def: &mut ClassDef<Self>) {
         def.constructor(1, |s, nt, a| construct::<TouchEvent>(s, nt, a, EventInterface::TouchEvent, fill_touch));
         def.getter("touches", |s, e| {
-            let lists = e.fields.borrow().touch.clone().unwrap_or_default();
-            touch_list(s, &e.page, &lists.touches)
+            let fields = e.fields.borrow();
+            let lists = fields.touch.clone().unwrap_or_default();
+            let (points, objs) = retarget_touches(e, &lists.touches, fields.touch_objects.as_ref().map(|a| a[0].as_slice()));
+            drop(fields);
+            touch_list(s, &e.page, points, objs)
         });
         def.getter("targetTouches", |s, e| {
-            let lists = e.fields.borrow().touch.clone().unwrap_or_default();
-            touch_list(s, &e.page, &lists.target_touches)
+            let fields = e.fields.borrow();
+            let lists = fields.touch.clone().unwrap_or_default();
+            let (points, objs) = retarget_touches(e, &lists.target_touches, fields.touch_objects.as_ref().map(|a| a[1].as_slice()));
+            drop(fields);
+            touch_list(s, &e.page, points, objs)
         });
         def.getter("changedTouches", |s, e| {
-            let lists = e.fields.borrow().touch.clone().unwrap_or_default();
-            touch_list(s, &e.page, &lists.changed_touches)
+            let fields = e.fields.borrow();
+            let lists = fields.touch.clone().unwrap_or_default();
+            let (points, objs) = retarget_touches(e, &lists.changed_touches, fields.touch_objects.as_ref().map(|a| a[2].as_slice()));
+            drop(fields);
+            touch_list(s, &e.page, points, objs)
         });
         def.getter("ctrlKey", |s, e| Ok(s.boolean(e.fields.borrow().ctrl_key)));
         def.getter("shiftKey", |s, e| Ok(s.boolean(e.fields.borrow().shift_key)));

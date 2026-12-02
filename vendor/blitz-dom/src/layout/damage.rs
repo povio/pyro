@@ -858,7 +858,9 @@ pub(crate) fn compute_layout_damage(old: &ComputedValues, new: &ComputedValues) 
                 // pyro: ruby annotations and emphasis marks are laid out with the text.
                 || old_text.text_emphasis_style != new_text.text_emphasis_style
                 || old_text.text_emphasis_position != new_text.text_emphasis_position
-                || old_text.ruby_position != new_text.ruby_position)
+                || old_text.ruby_position != new_text.ruby_position
+                || old_text.ruby_overhang != new_text.ruby_overhang
+                || old_text.ruby_align != new_text.ruby_align)
         {
             return true;
         }

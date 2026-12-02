@@ -733,6 +733,7 @@ impl Geometry {
     /// formatting context) has none, whatever an earlier layout left in it.
     fn laid_out(&self, doc: &BaseDocument, id: NodeId) -> Option<LayoutBox> {
         let node = doc.get_node(id)?;
+        node.element_data()?;
         if !self.in_layout_tree(doc, id) {
             let (_, fixed) = self.transform(doc, id)?;
             return Some(LayoutBox { fixed, ..LayoutBox::default() });
@@ -1293,7 +1294,32 @@ impl Geometry {
         }
     }
 
-    fn inline_union(&self, doc: &BaseDocument, id: NodeId) -> Option<Rect> {
+    pub(crate) fn transition_inline_rect(
+        &self,
+        doc: &BaseDocument,
+        id: NodeId,
+        root: Option<NodeId>,
+    ) -> Option<Rect> {
+        if Some(id) == root {
+            return None;
+        }
+        let node = doc.get_node(id)?;
+        let bounds = node.final_layout().size;
+        if node.is_split_inline() {
+            let mut rect = self.inline_union(doc, id);
+            if let Some(lb) = self.laid_out(doc, id) {
+                let own = Rect::new(lb.x, lb.y, lb.x + lb.width, lb.y + lb.height);
+                rect = Some(rect.map_or(own, |r| r.union(own)));
+            }
+            rect.filter(|r| r.width() > 0.0 || r.height() > 0.0)
+        } else if bounds.width == 0.0 && bounds.height == 0.0 {
+            self.inline_union(doc, id).filter(|r| r.width() > 0.0 || r.height() > 0.0)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn inline_union(&self, doc: &BaseDocument, id: NodeId) -> Option<Rect> {
         let (top, bottom) = inline_block_growth(doc, id);
         let mut acc: Option<Rect> = None;
         self.inline_items(doc, id, &mut |origin, _, r| {
@@ -1950,17 +1976,10 @@ impl Geometry {
                     let top = line_origin * kurbo::Point::new(0.0, m.block_min_coord as f64 / scale);
                     origin = shift(top.y) * origin;
                 }
-                let (line_top, line_height) =
-                    (m.block_min_coord as f64 / scale, (m.block_max_coord - m.block_min_coord) as f64 / scale);
                 for item in line.items() {
                     let parley::PositionedLayoutItem::GlyphRun(run) = item else { continue };
-                    let metrics = run.run().font_metrics();
-                    // Chromium's text box: whole-pixel ascent and descent,
-                    // the half-leading floored (CSS px, back to layout units).
-                    let (a, d) = (metrics.ascent as f64 / scale, metrics.descent as f64 / scale);
-                    let leading = ((line_height - a.round() - d.round()) * 64.0).round();
-                    let top = line_top + ((leading / 2.0).trunc() / 64.0).floor();
-                    let (top, bottom) = (top * scale, (top + a.round() + d.round()) * scale);
+                    let (top, bottom) = line.span_content_area(run.style_index());
+                    let (top, bottom) = (top as f64, bottom as f64);
                     let mut x = run.offset() as f64;
                     let mut word: Option<(usize, Vec<(u32, f64)>)> = None;
                     let mut flush = |word: &mut Option<(usize, Vec<(u32, f64)>)>| {

@@ -37,16 +37,39 @@ pub(crate) enum Marker {
     Draw,
 }
 
-/// The backdrop marker pushed at `i`, if one is: an empty layer with a backdrop filter.
-pub(crate) fn marker(commands: &[RenderCommand], i: usize) -> Option<(Marker, &LayerCommand, &Filter)> {
+/// The backdrop marker pushed at `i`, if one is: an empty layer with a backdrop filter, or a
+/// capture marker whose only direct children are `IMAGE_SOURCE` layers for `feImage` primitives.
+/// Returns the marker kind, its layer, its filter, and the index of its matching `PopLayer`.
+pub(crate) fn marker(commands: &[RenderCommand], i: usize) -> Option<(Marker, &LayerCommand, &Filter, usize)> {
     let RenderCommand::PushLayer(layer) = commands.get(i)? else {
         return None;
     };
     let filter = layer.backdrop_filter.as_deref()?;
-    if !matches!(commands.get(i + 1), Some(RenderCommand::PopLayer)) {
-        return None;
+    let kind = if layer.alpha == 0.0 { Marker::Capture } else { Marker::Draw };
+    if matches!(commands.get(i + 1), Some(RenderCommand::PopLayer)) {
+        return Some((kind, layer, filter, i + 1));
     }
-    Some((if layer.alpha == 0.0 { Marker::Capture } else { Marker::Draw }, layer, filter))
+    if matches!(kind, Marker::Capture) {
+        let end = crate::scene::matching_pop(commands, i);
+        if end < commands.len() && end > i + 1 {
+            let mut j = i + 1;
+            let mut valid = true;
+            while j < end {
+                if let RenderCommand::PushLayer(sub) = &commands[j]
+                    && sub.filter.as_deref().and_then(crate::graph::image_source_marker).is_some()
+                {
+                    j = crate::scene::matching_pop(commands, j) + 1;
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if valid && j == end {
+                return Some((kind, layer, filter, end));
+            }
+        }
+    }
+    None
 }
 
 /// Whether the layer pushed at `i` is a backdrop root (Filter Effects 2): a filter, an opacity
@@ -75,6 +98,11 @@ pub(crate) struct Captured {
     /// beneath is drawing them in its place).
     opaque: bool,
     alpha: f32,
+    /// Whether `draw_backdrop` must composite over what lies beneath rather than
+    /// `Compose::Copy`-replacing it (e.g. nested inside an opaque `backdrop-filter` group, or an
+    /// SVG `<filter>` with `feImage` whose transparent margin around the image must not erase the
+    /// backdrop).
+    no_replace: bool,
 }
 
 /// The one colour of all of `pixels` (premultiplied), unpremultiplied, if they have one.
@@ -104,6 +132,7 @@ impl VelloCpuScenePainter {
         &mut self,
         commands: &[RenderCommand],
         i: usize,
+        end: usize,
         open: &[(usize, bool)],
         transform: Affine,
         layer: &LayerCommand,
@@ -125,7 +154,17 @@ impl VelloCpuScenePainter {
         // a filter layer; a root layer's holds all of the box (a box reaching past the frame
         // mirrors at its own edge).
         let root = open.iter().rev().find(|&&(_, root)| root);
-        let start = root.map_or(0, |&(at, _)| at + 1);
+        // pyro: Filter Effects 2 § 4: when the nearest backdrop root is an ancestor element with
+        // `backdrop-filter`, its own `Marker::Draw` is not part of its children's backdrop.
+        let start = root.map_or(0, |&(at, _)| {
+            if let Some((Marker::Draw, _, _, draw_end)) = marker(commands, at + 1) {
+                draw_end + 1
+            } else {
+                at + 1
+            }
+        });
+        let no_replace =
+            root.is_some_and(|&(at, _)| matches!(commands[at], RenderCommand::PushClipLayer(_))) || plan.reads_images();
         let mut boxed = PixelRect::around(layer_transform.transform_rect_bbox(layer.clip.bounding_box()));
         if root.is_none() {
             boxed = boxed.intersect(self.bounds());
@@ -138,9 +177,26 @@ impl VelloCpuScenePainter {
         let out = boxed.intersect(region);
         let backdrop = self.render_commands(&commands[start..i], out, transform);
         let input = if region == out { backdrop.clone() } else { mirrored(&backdrop, out, region) };
+        let mut sources: Vec<Option<Pixmap>> = Vec::new();
+        if plan.reads_images() && end > i + 1 {
+            let mut j = i + 1;
+            while j < end {
+                let sub_end = crate::scene::matching_pop(commands, j);
+                if let RenderCommand::PushLayer(sub) = &commands[j]
+                    && let Some(k) = sub.filter.as_deref().and_then(crate::graph::image_source_marker)
+                    && k < 64
+                {
+                    if sources.len() <= k {
+                        sources.resize_with(k + 1, || None);
+                    }
+                    sources[k] = Some(self.render_commands(&commands[j + 1..sub_end], region, transform));
+                }
+                j = sub_end + 1;
+            }
+        }
         let ctx_to_frame = self.frame_to_ctx.inverse();
         let mut images: Vec<(Arc<Pixmap>, Affine)> = plan
-            .render(input, &[], region, None)
+            .render(input, &sources, region, None)
             .into_iter()
             .map(|image| (Arc::new(image.pixels), ctx_to_frame * image.transform))
             .collect();
@@ -156,7 +212,7 @@ impl VelloCpuScenePainter {
             let origin = Affine::translate((f64::from(out.x0), f64::from(out.y0)));
             images.push((Arc::new(backdrop), ctx_to_frame * origin));
         }
-        self.backdrops.push(Captured { key, images, solid, opaque, alpha: plan.alpha() });
+        self.backdrops.push(Captured { key, images, solid, opaque, alpha: plan.alpha(), no_replace });
     }
 
     /// The draw of a captured backdrop: its images inside the marker's clip (the border box). With
@@ -178,6 +234,28 @@ impl VelloCpuScenePainter {
         let bounds = rect.map_or(self.bounds(), |rect| rect.intersect(self.bounds()));
         self.render_ctx.set_transform(transform * layer.transform);
         self.render_ctx.set_fill_rule(layer.fill);
+        if let Some(color) = solid
+            && !replace
+            && alpha == 1.0
+            && rect.is_none()
+            && let [(pixels, placement)] = &images[..]
+        {
+            let image_transform = self.frame_to_ctx * *placement;
+            let size = Rect::new(0.0, 0.0, f64::from(pixels.width()), f64::from(pixels.height()));
+            let area = PixelRect::around(image_transform.transform_rect_bbox(size)).intersect(bounds);
+            let clip_box = PixelRect::around((transform * layer.transform).transform_rect_bbox(layer.clip.bounding_box()))
+                .intersect(bounds);
+            if !area.is_empty()
+                && area.x0 <= clip_box.x0
+                && area.y0 <= clip_box.y0
+                && area.x1 >= clip_box.x1
+                && area.y1 >= clip_box.y1
+            {
+                self.render_ctx.set_paint(PaintType::Solid(color));
+                self.render_ctx.fill_path(&layer.clip);
+                return;
+            }
+        }
         if replace {
             let copy = BlendMode::new(peniko::Mix::Normal, peniko::Compose::Copy);
             self.render_ctx.push_layer(Some(&layer.clip), Some(copy), None, None, None);
@@ -225,11 +303,15 @@ impl VelloCpuScenePainter {
     /// unfiltered and its backdrop keeps its alpha (no `opacity()`): the backdrop is then drawn
     /// before the group, in place of what lies there.
     pub(crate) fn replaces_backdrop(&self, commands: &[RenderCommand], i: usize) -> bool {
-        let Some((Marker::Draw, marker, _)) = marker(commands, i + 1) else {
+        let Some((Marker::Draw, marker, _, _)) = marker(commands, i + 1) else {
             return false;
         };
         let key = key(marker);
-        self.backdrops.iter().rev().find(|captured| captured.key == key).is_some_and(|captured| captured.alpha == 1.0)
+        self.backdrops
+            .iter()
+            .rev()
+            .find(|captured| captured.key == key)
+            .is_some_and(|captured| captured.alpha == 1.0 && !captured.no_replace)
             && match &commands[i] {
                 RenderCommand::PushClipLayer(_) => true,
                 RenderCommand::PushLayer(group) => {

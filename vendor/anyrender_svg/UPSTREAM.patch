@@ -23,10 +23,10 @@ index 14aded4..a32eae1 100644
  
 diff --git b/src/filter.rs b/src/filter.rs
 new file mode 100644
-index 0000000..8f826b0
+index 0000000..eef5d0a
 --- /dev/null
 +++ b/src/filter.rs
-@@ -0,0 +1,1117 @@
+@@ -0,0 +1,1129 @@
 +// Copyright 2024 the Vello Authors
 +// SPDX-License-Identifier: Apache-2.0 OR MIT
 +
@@ -246,6 +246,10 @@ index 0000000..8f826b0
 +    /// Pushes the filter's layer under `transform` (the filter's user space to the scene's) and
 +    /// draws what its `feImage`s show, each in a layer of its own that only the graph reads (see
 +    /// anyrender_vello_cpu's `FILTER_IMAGE_SOURCE`). The content to filter follows, then a pop.
++    pub fn has_images(&self) -> bool {
++        !self.images.is_empty()
++    }
++
 +    pub fn push_layer<S: PaintScene>(&self, scene: &mut S, transform: Affine) {
 +        #[cfg(feature = "image")]
 +        let _resources = crate::util::RasterScope::enter();
@@ -258,6 +262,14 @@ index 0000000..8f826b0
 +            Some(self.filter.clone()),
 +            None,
 +        );
++        self.push_images(scene, transform);
++    }
++
++    /// pyro: pushes the graph's `feImage` content sub-layers (`IMAGE_SOURCE`) inside an open
++    /// filter or backdrop-filter layer.
++    pub fn push_images<S: PaintScene>(&self, scene: &mut S, transform: Affine) {
++        #[cfg(feature = "image")]
++        let _resources = crate::util::RasterScope::enter();
 +        for (k, &index) in self.images.iter().enumerate() {
 +            let primitive = &self.source.primitives()[index];
 +            let Kind::Image(image) = primitive.kind() else { continue };
@@ -1145,7 +1157,7 @@ index 0000000..8f826b0
 +    }
 +}
 diff --git a/src/lib.rs b/src/lib.rs
-index 3370fa2..51abd3f 100644
+index 3370fa2..9a384b1 100644
 --- a/src/lib.rs
 +++ b/src/lib.rs
 @@ -21,10 +21,16 @@
@@ -1159,7 +1171,7 @@ index 3370fa2..51abd3f 100644
  pub use error::Error;
 +#[cfg(feature = "image")]
 +pub use util::PageRasterScope;
-+pub use render::with_text_threshold;
++pub use render::{with_non_scaling_stroke_viewport, with_text_threshold};
 +/// pyro: SVG filters as anyrender filter graphs (see `filter`).
 +pub use filter::{FilterGraph, FilterNotes, PrimitiveNotes};
  pub use usvg;
@@ -1408,10 +1420,10 @@ index 3370fa2..51abd3f 100644
      fn fill_rule_does_not_control_clipping() {
          assert_eq!(clip_rule("", r#"fill-rule="evenodd""#), Fill::NonZero);
 diff --git a/src/render.rs b/src/render.rs
-index 2e9e1c4..41bcc0d 100644
+index 2e9e1c4..ae8b5ce 100644
 --- a/src/render.rs
 +++ b/src/render.rs
-@@ -2,108 +2,135 @@
+@@ -2,108 +2,176 @@
  // SPDX-License-Identifier: Apache-2.0 OR MIT
  
  use crate::util;
@@ -1442,6 +1454,12 @@ index 2e9e1c4..41bcc0d 100644
 +    /// outside the offscreen rasters drawn for it ([`rasterize`]). Not a field of [`Ctx`], so
 +    /// that code building a `Ctx` from its `cull` alone stays as it is.
 +    static IN_BOX_REFERENCE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    /// pyro: whether the direct paths of the current group use SVG 2 `vector-effect:
++    /// non-scaling-stroke` (marked by a `<g id="__pyro_nss_...">` wrapper from blitz-dom `svg_css`).
++    static NON_SCALING_STROKE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
++    /// pyro: optional `(host_transform, viewport_css)` decomposition of the outer SVG
++    /// `global_transform` for `vector-effect: non-scaling-stroke`.
++    static NSS_VIEWPORT: std::cell::Cell<Option<(Affine, Affine)>> = const { std::cell::Cell::new(None) };
 +}
 +
 +pub fn with_text_threshold<R>(threshold: Option<u8>, draw: impl FnOnce() -> R) -> R {
@@ -1455,6 +1473,26 @@ index 2e9e1c4..41bcc0d 100644
 +    draw()
 +}
 +
++/// pyro: splits the SVG render's `global_transform` into `(host_transform, viewport_css)` for
++/// `vector-effect: non-scaling-stroke`, where `viewport_css` maps `usvg::Tree` user space to
++/// the `<svg>`'s CSS viewport (e.g. `viewBox` / `preserveAspectRatio`) and `host_transform` maps
++/// the CSS viewport to scene device space (outer CSS transforms, `zoom`, DPR).
++pub fn with_non_scaling_stroke_viewport<R>(
++    host_transform: Affine,
++    viewport_css: Affine,
++    draw: impl FnOnce() -> R,
++) -> R {
++    struct Restore(Option<(Affine, Affine)>);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            NSS_VIEWPORT.with(|cell| cell.set(self.0));
++        }
++    }
++    let _restore =
++        Restore(NSS_VIEWPORT.with(|cell| cell.replace(Some((host_transform, viewport_css)))));
++    draw()
++}
++
 +/// pyro: runs `f` with [`IN_BOX_REFERENCE`] set to `value`, restoring it after (on unwind too).
 +fn with_box_reference<R>(value: bool, f: impl FnOnce() -> R) -> R {
 +    struct Restore(bool);
@@ -1464,6 +1502,18 @@ index 2e9e1c4..41bcc0d 100644
 +        }
 +    }
 +    let _restore = Restore(IN_BOX_REFERENCE.with(|flag| flag.replace(value)));
++    f()
++}
++
++/// pyro: runs `f` with [`NON_SCALING_STROKE`] set to `value`, restoring it after (on unwind too).
++fn with_non_scaling_stroke<R>(value: bool, f: impl FnOnce() -> R) -> R {
++    struct Restore(bool);
++    impl Drop for Restore {
++        fn drop(&mut self) {
++            NON_SCALING_STROKE.with(|flag| flag.set(self.0));
++        }
++    }
++    let _restore = Restore(NON_SCALING_STROKE.with(|flag| flag.replace(value)));
 +    f()
 +}
 +
@@ -1577,7 +1627,9 @@ index 2e9e1c4..41bcc0d 100644
 +                if !pyro_raster::capture::charge(path.data().len()) { return; }
                  let local_path = util::to_bez_path(path);
  
-                 let transform = global_transform * transform;
+-                let transform = global_transform * transform;
++                let local_transform = transform;
++                let transform = global_transform * local_transform;
                  match path.paint_order() {
                      usvg::PaintOrder::FillAndStroke => {
 -                        fill(scene, error_handler, path, transform, &local_path, node);
@@ -1595,7 +1647,8 @@ index 2e9e1c4..41bcc0d 100644
 +                            scene,
 +                            error_handler,
 +                            path,
-+                            transform,
++                            local_transform,
++                            global_transform,
 +                            &local_path,
 +                            node,
 +                            ctx,
@@ -1608,7 +1661,8 @@ index 2e9e1c4..41bcc0d 100644
 +                            scene,
 +                            error_handler,
 +                            path,
-+                            transform,
++                            local_transform,
++                            global_transform,
 +                            &local_path,
 +                            node,
 +                            ctx,
@@ -1625,7 +1679,7 @@ index 2e9e1c4..41bcc0d 100644
                      }
                  }
              }
-@@ -111,6 +138,21 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+@@ -111,6 +179,21 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                  if !img.is_visible() {
                      continue;
                  }
@@ -1647,7 +1701,7 @@ index 2e9e1c4..41bcc0d 100644
                  match img.kind() {
                      usvg::ImageKind::JPEG(_)
                      | usvg::ImageKind::PNG(_)
-@@ -120,11 +162,10 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+@@ -120,11 +203,10 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                          {
                              let Ok(decoded_image) = util::decode_raw_raster_image(img.kind())
                              else {
@@ -1660,12 +1714,39 @@ index 2e9e1c4..41bcc0d 100644
                              scene.draw_image(image.as_ref(), image_ts);
                          }
  
-@@ -141,26 +182,1125 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+@@ -135,30 +217,1155 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+                         }
+                     }
+                     usvg::ImageKind::SVG(svg) => {
++                        fn is_single_raster_wrap(group: &usvg::Group) -> bool {
++                            match group.children() {
++                                [usvg::Node::Image(img)] => !matches!(img.kind(), usvg::ImageKind::SVG(_)),
++                                [usvg::Node::Group(g)] => is_single_raster_wrap(g),
++                                _ => false,
++                            }
++                        }
++                        let size = svg.size();
++                        let bbox = svg.root().abs_bounding_box();
++                        let needs_clip = !is_single_raster_wrap(svg.root())
++                            && (bbox.left() < -1e-3
++                                || bbox.top() < -1e-3
++                                || bbox.right() > size.width() + 1e-3
++                                || bbox.bottom() > size.height() + 1e-3);
++                        if needs_clip {
++                            let clip = Rect::new(0.0, 0.0, size.width() as f64, size.height() as f64);
++                            scene.push_clip_layer(Fill::NonZero, global_transform * transform, &clip);
++                        }
+                         render_group(
+                             scene,
+                             svg.root(),
                              transform,
                              global_transform,
                              error_handler,
 +                            ctx,
                          );
++                        if needs_clip {
++                            scene.pop_layer();
++                        }
                      }
                  }
              }
@@ -1685,13 +1766,13 @@ index 2e9e1c4..41bcc0d 100644
                      global_transform,
                      error_handler,
 +                    ctx,
-                 );
++                );
 +                scene.pop_layer();
-             }
-         }
-     }
- }
- 
++            }
++        }
++    }
++}
++
 +/// pyro: the Porter-Duff operator a group made for a CSS mask layer (blitz-dom `svg_css`) is
 +/// composited with onto the layers below it, which its id names (`__pyro_compose_srcout_1`).
 +pub(crate) fn compose_marker(id: &str) -> Option<Compose> {
@@ -1724,6 +1805,11 @@ index 2e9e1c4..41bcc0d 100644
 +) {
 +    if g.id() == BOX_REFERENCE && !IN_BOX_REFERENCE.with(|flag| flag.get()) {
 +        return with_box_reference(true, || {
++            render_group_node(scene, g, base, transform, global_transform, error_handler, ctx)
++        });
++    }
++    if g.id().starts_with("__pyro_nss_") && !NON_SCALING_STROKE.with(|flag| flag.get()) {
++        return with_non_scaling_stroke(true, || {
 +            render_group_node(scene, g, base, transform, global_transform, error_handler, ctx)
 +        });
 +    }
@@ -2366,8 +2452,8 @@ index 2e9e1c4..41bcc0d 100644
 +                    Color::BLACK,
 +                    None,
 +                    &util::to_bez_path(path),
-+                );
-+            }
+                 );
+             }
 +            Node::Text(text) => draw_clip_shapes(scene, text.flattened(), clip_ts, rect),
 +            Node::Group(g) => match g.clip_path() {
 +                // A shape clipped by its own clip path is drawn in a layer of
@@ -2422,8 +2508,8 @@ index 2e9e1c4..41bcc0d 100644
 +    if !(box_reference && fill_mask_shapes(scene, mask, ts, rect)) {
 +        if let Some((image, image_ts)) = mask_image(mask, ts, rect) {
 +            scene.draw_image(image.as_ref(), image_ts);
-+        }
-+    }
+         }
+     }
 +    scene.pop_layer();
 +}
 +
@@ -2784,12 +2870,10 @@ index 2e9e1c4..41bcc0d 100644
 +            .map(|(image, ts)| (Paint::Image(image), ts)),
 +        paint => util::to_brush(paint, opacity),
 +    }
-+}
-+
+ }
+ 
  fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
-     scene: &mut S,
-     error_handler: &mut F,
-@@ -168,9 +1308,13 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+@@ -168,9 +1375,13 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
      transform: Affine,
      local_path: &BezPath,
      node: &Node,
@@ -2804,7 +2888,7 @@ index 2e9e1c4..41bcc0d 100644
              scene.fill(
                  match fill.rule() {
                      usvg::FillRule::NonZero => Fill::NonZero,
-@@ -181,7 +1325,7 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+@@ -181,31 +1392,69 @@ fn fill<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                  Some(brush_transform),
                  local_path,
              );
@@ -2813,27 +2897,74 @@ index 2e9e1c4..41bcc0d 100644
              error_handler(scene, node);
          }
      }
-@@ -194,9 +1338,14 @@ fn stroke<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
-     transform: Affine,
+ }
+ 
++#[allow(clippy::too_many_arguments)]
+ fn stroke<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
+     scene: &mut S,
+     error_handler: &mut F,
+     path: &Path,
+-    transform: Affine,
++    local_transform: Affine,
++    global_transform: Affine,
      local_path: &BezPath,
      node: &Node,
 +    ctx: &Ctx,
  ) {
      if let Some(stroke) = &path.stroke() {
 -        if let Some((paint, brush_transform)) = util::to_brush(stroke.paint(), stroke.opacity()) {
+-            let conv_stroke = util::to_stroke(stroke);
+-            scene.stroke(
+-                &conv_stroke,
+-                transform,
+-                paint.as_ref(),
+-                Some(brush_transform),
+-                local_path,
+-            );
++        let nss = NON_SCALING_STROKE.with(|flag| flag.get());
++        let transform = global_transform * local_transform;
 +        let width = stroke.width().get() as f64;
-+        let bounds = transform.transform_rect_bbox(local_path.bounding_box().inflate(width, width));
++        let bounds = if nss {
++            global_transform.transform_rect_bbox(
++                local_transform.transform_rect_bbox(local_path.bounding_box()).inflate(width, width),
++            )
+         } else {
++            transform.transform_rect_bbox(local_path.bounding_box().inflate(width, width))
++        };
 +        if let Some((paint, brush_transform)) =
 +            brush(stroke.paint(), stroke.opacity(), transform, bounds, ctx)
 +        {
-             let conv_stroke = util::to_stroke(stroke);
-             scene.stroke(
-                 &conv_stroke,
-@@ -205,7 +1354,7 @@ fn stroke<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
-                 Some(brush_transform),
-                 local_path,
-             );
--        } else {
++            let conv_stroke = util::to_stroke(stroke);
++            if nss {
++                // pyro: SVG 2 `vector-effect: non-scaling-stroke` computes the
++                // stroke outline in the `<svg>`'s CSS viewport coordinate system
++                // (after `viewport_css * local_transform`, before outer CSS
++                // transforms / `zoom` / DPR in `host_transform`).
++                let (stroke_transform, path_to_viewport) = match NSS_VIEWPORT.with(|cell| cell.get())
++                {
++                    Some((host, _)) if host.determinant().abs() > 1e-12 => {
++                        (host, host.inverse() * global_transform * local_transform)
++                    }
++                    _ => (global_transform, local_transform),
++                };
++                let mut viewport_path = local_path.clone();
++                viewport_path.apply_affine(path_to_viewport);
++                scene.stroke(
++                    &conv_stroke,
++                    stroke_transform,
++                    paint.as_ref(),
++                    Some(path_to_viewport * brush_transform),
++                    &viewport_path,
++                );
++            } else {
++                scene.stroke(
++                    &conv_stroke,
++                    transform,
++                    paint.as_ref(),
++                    Some(brush_transform),
++                    local_path,
++                );
++            }
 +        } else if !matches!(stroke.paint(), usvg::Paint::Pattern(_)) {
              error_handler(scene, node);
          }

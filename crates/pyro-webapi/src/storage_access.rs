@@ -295,10 +295,19 @@ fn grant(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
     if !crate::secure_context::secure(s, page) {
         return not_allowed("requestStorageAccess() is only allowed in secure contexts.");
     }
-    // A document that is not a third party has its cookies already, and one that was granted keeps them.
+    // A document that is not a third party has its cookies already, and one that was granted keeps them
+    // unless the `storage-access` permission has since been explicitly denied.
     // (A third party is asked even where nothing blocks its cookies, as Chrome does.)
-    if !third_party(page) || page.storage_access_granted() {
+    if !third_party(page) {
         return Ok(());
+    }
+    let same_site_as_top = own_site(page).is_some() && own_site(page) == page.cookie_partition_key();
+    if page.storage_access_granted() {
+        if permission(page) != PermissionSetting::Denied {
+            return Ok(());
+        }
+        page.set_storage_access_granted(false);
+        return not_allowed("The storage-access permission was denied.");
     }
     if page.storage_access_sandboxed() {
         return not_allowed("requestStorageAccess() is not allowed in a sandboxed iframe without allow-storage-access-by-user-activation.");
@@ -306,19 +315,27 @@ fn grant(s: &Scope<'_>, page: &Rc<PageDom>) -> JsResult<()> {
     if !crate::permissions_policy::check_feature(s, page, "storage-access") {
         return not_allowed("requestStorageAccess() is disabled by the storage-access permissions policy.");
     }
-    // Chrome grants a frame at the top-level site (below a cross-site one) without asking: cookies, and the
-    // first-party storage of a handle too (Chrome 158 headless: an A-B-A frame's `requestStorageAccess({localStorage: true})`
-    // resolves with no gesture or permission and its handle reads the first-party `localStorage`).
-    let same_site_as_top = own_site(page).is_some() && own_site(page) == page.cookie_partition_key();
-    if !same_site_as_top {
-        match permission(page) {
-            PermissionSetting::Granted => {}
-            PermissionSetting::Denied => return not_allowed("The storage-access permission was denied."),
-            // No prompt can be shown here: asking would be dismissed, as the denial it is.
-            PermissionSetting::Prompt if !page.has_transient_activation() => {
-                return not_allowed("requestStorageAccess() needs a user gesture or a granted storage-access permission.");
+    // Chrome grants a frame at the top-level site (below a cross-site one) without asking when the
+    // permission is `prompt`, while still rejecting if `storage-access` was explicitly `denied`.
+    match permission(page) {
+        PermissionSetting::Granted => {}
+        PermissionSetting::Denied => return not_allowed("The storage-access permission was denied."),
+        PermissionSetting::Prompt if same_site_as_top => {}
+        PermissionSetting::Prompt => {
+            // FedCM / Storage Access API autogrant: if the embedded origin is a connected FedCM IdP
+            // for the top-level RP origin and the frame has `identity-credentials-get` permission policy,
+            // grant storage access without requiring a user gesture or changing the permission state.
+            let fedcm_ok = crate::permissions_policy::check_feature(s, page, "identity-credentials-get")
+                && match (page.hooks().and_then(|h| h.top_level_origin()), own_site(page)) {
+                    (Some(top), Some(site)) => crate::fedcm::state(&page.context_services()).borrow().approved_site(&top, &site),
+                    _ => false,
+                };
+            if !fedcm_ok {
+                if !page.has_transient_activation() {
+                    return not_allowed("requestStorageAccess() needs a user gesture or a granted storage-access permission.");
+                }
+                return not_allowed("The storage-access permission prompt cannot be answered.");
             }
-            PermissionSetting::Prompt => return not_allowed("The storage-access permission prompt cannot be answered."),
         }
     }
     page.set_storage_access_granted(true);

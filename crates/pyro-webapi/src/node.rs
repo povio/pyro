@@ -1471,7 +1471,11 @@ impl JsClass for ShadowRoot {
             "innerHTML",
             |s, n| Ok(s.string(&n.page().dom.borrow().inner_html(n.id).js()?)),
             |s, n, v| {
-                let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "ShadowRoot innerHTML", true, false)?;
+                let is_xml = {
+                    let dom = n.page().dom.borrow();
+                    dom.node_document(n.id).is_ok_and(|d| dom.is_xml_document(d))
+                };
+                let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "ShadowRoot innerHTML", true, false, is_xml)?;
                 crate::handlers::drain_inline_before_fragment(n.page());
                 {
                     let mut dom = n.page().dom.borrow_mut();
@@ -1836,7 +1840,34 @@ impl JsClass for Element {
                 Ok(s.string(&if xml { dom.xml_inner(n.id) } else { dom.inner_html(n.id) }.js()?))
             },
             |s, n, v| {
-                let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "Element innerHTML", true, false)?;
+                let is_xml = {
+                    let dom = n.page().dom.borrow();
+                    dom.node_document(n.id).is_ok_and(|d| dom.is_xml_document(d))
+                };
+                if is_xml {
+                    if let Ok(js_str) = v.to_js_string() {
+                        let units = js_str.utf16();
+                        let mut i = 0;
+                        while i < units.len() {
+                            let u = units[i];
+                            if (0xD800..=0xDBFF).contains(&u) {
+                                if i + 1 < units.len() && (0xDC00..=0xDFFF).contains(&units[i + 1]) {
+                                    i += 2;
+                                    continue;
+                                }
+                                return Err(JsError::dom("SyntaxError", "Unpaired surrogate in XML innerHTML."));
+                            } else if (0xDC00..=0xDFFF).contains(&u) {
+                                return Err(JsError::dom("SyntaxError", "Unpaired surrogate in XML innerHTML."));
+                            }
+                            i += 1;
+                        }
+                    }
+                }
+                let is_xml = {
+                    let dom = n.page().dom.borrow();
+                    dom.node_document(n.id).is_ok_and(|d| dom.is_xml_document(d))
+                };
+                let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "Element innerHTML", true, false, is_xml)?;
                 crate::input::blur_before_removal(n.page(), n.id, true);
                 crate::handlers::drain_inline_before_fragment(n.page());
                 pyro_dom::parse::set_inner_html_with(&mut n.page().dom.borrow_mut(), n.id, &html, options.run_scripts, options.filter).js()?;
@@ -1853,7 +1884,11 @@ impl JsClass for Element {
                 Ok(s.string(&if xml { dom.xml_serialize(n.id) } else { dom.outer_html(n.id) }.js()?))
             },
             |s, n, v| {
-                let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "Element outerHTML", true, false)?;
+                let is_xml = {
+                    let dom = n.page().dom.borrow();
+                    dom.node_document(n.id).is_ok_and(|d| dom.is_xml_document(d))
+                };
+                let (html, options) = crate::trusted_types::legacy_html(s, n.page(), v, "Element outerHTML", true, false, is_xml)?;
                 let has_parent = n.page().dom.borrow().parent(n.id).js()?.is_some();
                 if has_parent {
                     crate::input::blur_before_removal(n.page(), n.id, false);
@@ -1880,7 +1915,11 @@ impl JsClass for Element {
         def.method("insertAdjacentHTML", 2, |s, n, a| {
             a.require(2, "Element.insertAdjacentHTML")?;
             let pos = dom_string(a.get(0))?.to_ascii_lowercase();
-            let (html, options) = crate::trusted_types::legacy_html(s, n.page(), a.get(1), "Element insertAdjacentHTML", false, false)?;
+            let is_xml = {
+                let dom = n.page().dom.borrow();
+                dom.node_document(n.id).is_ok_and(|d| dom.is_xml_document(d))
+            };
+            let (html, options) = crate::trusted_types::legacy_html(s, n.page(), a.get(1), "Element insertAdjacentHTML", false, false, is_xml)?;
             let mut dom = n.page().dom.borrow_mut();
             let parent = dom.parent(n.id).js()?;
             let ctx = match pos.as_str() {
@@ -2000,6 +2039,11 @@ fn assigned_slot<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
 
 fn element_matches<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
     let page = n.page();
+    let sel = a.get(0).to_string().unwrap_or_default();
+    if sel.contains("target-current") || sel.contains("target-before") || sel.contains("target-after") {
+        let dom = page.dom.borrow();
+        let _ = page.layout().synced_geometry_source(&dom);
+    }
     let r = with_selector(&a, 0, "Element.matches", page, |q| page.dom.borrow().element_matches(n.id, q))?;
     Ok(s.boolean(r.js()?))
 }
@@ -2141,6 +2185,22 @@ impl JsClass for Document {
         def.promise_method("hasStorageAccess", 0, |s, n, _a| crate::storage_access::has(s, n.page(), n.id));
         def.promise_method("hasUnpartitionedCookieAccess", 0, |s, n, _a| crate::storage_access::has(s, n.page(), n.id));
         def.promise_method("requestStorageAccess", 0, |s, n, a| crate::storage_access::request(s, n.page(), n.id, a.get(0)));
+        def.promise_method("hasPrivateToken", 1, |s, n, a| {
+            let page = n.page();
+            if n.id != page.document() || !page.is_fully_active() {
+                return Err(JsError::dom("InvalidStateError", "The document is not fully active."));
+            }
+            let issuer = dom_string(a.get(0))?;
+            let url = pyro_net::Url::parse(&issuer)
+                .map_err(|_| JsError::Type(format!("Invalid issuer URL: {issuer}").into()))?;
+            if !pyro_net::is_potentially_trustworthy_url(&url) {
+                return Err(JsError::Type(format!("Issuer URL must be potentially trustworthy: {issuer}").into()));
+            }
+            let d = s.deferred()?;
+            let promise = d.promise.get(s);
+            d.resolve(s, s.boolean(false))?;
+            Ok(promise)
+        });
         crate::html::define_document_reflection(def);
         def.constructor(0, |s, nt, _a| {
             let page = page_of(s)?;
@@ -2287,8 +2347,22 @@ impl JsClass for Document {
         def.getter("inputEncoding", |s, n| Ok(s.string(n.page().dom.borrow().document_data(n.id).js()?.charset)));
         def.getter("contentType", |s, n| Ok(s.string(&n.page().dom.borrow().document_data(n.id).js()?.content_type)));
         def.getter("readyState", |s, n| Ok(s.string(crate::html::ready_state(n.page(), n.id))));
-        def.getter("visibilityState", |s, n| Ok(s.string(if n.page().is_hidden() { "hidden" } else { "visible" })));
-        def.getter("hidden", |s, n| Ok(s.boolean(n.page().is_hidden())));
+        def.getter("visibilityState", |s, n| {
+            let hidden = n.page().document() != n.id || n.page().is_hidden();
+            Ok(s.string(if hidden { "hidden" } else { "visible" }))
+        });
+        def.getter("hidden", |s, n| Ok(s.boolean(n.page().document() != n.id || n.page().is_hidden())));
+        def.getter("wasDiscarded", |s, _n| Ok(s.boolean(false)));
+        def.accessor(
+            "onfreeze",
+            |s, n| crate::target::event_handler(s, &n.target, "freeze"),
+            |s, n, v| crate::target::set_event_handler(s, &n.target, "freeze", v),
+        );
+        def.accessor(
+            "onresume",
+            |s, n| crate::target::event_handler(s, &n.target, "resume"),
+            |s, n, v| crate::target::set_event_handler(s, &n.target, "resume", v),
+        );
         // HTML "prerendering": true until a prerendered document is activated.
         def.getter("prerendering", |s, n| Ok(s.boolean(n.page().is_prerendering())));
         // A document its frame navigated away from, or whose frame was removed (its iframe left the
@@ -2300,7 +2374,14 @@ impl JsClass for Document {
             let f = n.page().dom.borrow().active_element(n.id).js()?;
             node_value(s, n.page(), f)
         });
-        def.pure_method("hasFocus", 0, |s, n, _a| Ok(s.boolean(n.page().document() == n.id && !n.page().is_detached() && !n.page().is_prerendering())));
+        def.pure_method("hasFocus", 0, |s, n, _a| {
+            Ok(s.boolean(
+                n.page().document() == n.id
+                    && !n.page().is_detached()
+                    && !n.page().is_prerendering()
+                    && n.page().hooks().is_none_or(|h| h.window_has_focus()),
+            ))
+        });
         // HTML `setSequentialFocusStartingPoint(node)`: Tab and Shift+Tab continue from `node`
         // while nothing is focused, without moving focus. The starting point is an element: a
         // non-element node stands for its parent element (as the text directive's holder does).
@@ -2405,16 +2486,18 @@ impl JsClass for Document {
         def.accessor(
             "cookie",
             |s, n| {
-                if s.realm().origin().as_deref() == Some("null") {
+                let origin = s.realm().origin();
+                if origin.as_deref() == Some("null") {
                     return Err(JsError::dom("SecurityError", "Cookies are unavailable for an opaque origin."));
                 }
-                Ok(s.string(&crate::html::document_cookie(n.page(), n.id)))
+                Ok(s.string(&crate::html::document_cookie_in(n.page(), n.id, origin.as_deref())))
             },
             |s, n, v| {
-                if s.realm().origin().as_deref() == Some("null") {
+                let origin = s.realm().origin();
+                if origin.as_deref() == Some("null") {
                     return Err(JsError::dom("SecurityError", "Cookies are unavailable for an opaque origin."));
                 }
-                crate::html::set_document_cookie(n.page(), n.id, &dom_string(v)?);
+                crate::html::set_document_cookie_in(n.page(), n.id, origin.as_deref(), &dom_string(v)?);
                 Ok(())
             },
         );
@@ -2445,7 +2528,10 @@ impl JsClass for Document {
         // default; `Origin-Agent-Cluster: ?0` is not modelled).
         def.accessor(
             "domain",
-            |s, n| Ok(s.string(effective_domain(s, n).as_deref().unwrap_or(""))),
+            |s, n| {
+                let d = n.page().document_domain().or_else(|| effective_domain(s, n));
+                Ok(s.string(d.as_deref().unwrap_or("")))
+            },
             |s, n, v| {
                 let value = dom_string(v)?;
                 let security = |m: &str| JsError::dom("SecurityError", format!("Failed to set the 'domain' property on 'Document': {m}"));
@@ -2455,13 +2541,13 @@ impl JsClass for Document {
                 if n.page().document_domain_sandboxed() {
                     return Err(security("Assignment is forbidden for sandboxed iframes."));
                 }
-                let Some(effective) = effective_domain(s, n) else {
+                let Some(effective) = n.page().document_domain().or_else(|| effective_domain(s, n)) else {
                     return Err(security("Assignment is forbidden for documents with an opaque origin."));
                 };
                 if !registrable_domain_suffix_or_equal(&value, &effective) {
                     return Err(security(&format!("'{value}' is not a suffix of '{effective}'.")));
                 }
-                // The surrounding agent's agent cluster is origin-keyed: nothing changes.
+                n.page().set_document_domain(value.to_ascii_lowercase());
                 Ok(())
             },
         );
@@ -2762,8 +2848,20 @@ fn effective_domain(s: &Scope<'_>, n: &NodeData) -> Option<String> {
         return None;
     }
     let source = match origin {
-        Some(origin) if n.page().document() == n.id => origin.to_string(),
-        _ => n.page().dom.borrow().document_data(n.id).ok()?.url.to_string(),
+        Some(origin) => origin.to_string(),
+        None => {
+            let dom = n.page().dom.borrow();
+            let own = dom.document_data(n.id).ok()?.url.to_string();
+            if pyro_net::Url::parse(&own).ok().and_then(|u| u.host_str().map(str::to_owned)).is_some()
+                || n.id == n.page().document()
+            {
+                own
+            } else {
+                // Documents created by parseHTML/parseHTMLUnsafe/createDocument/createHTMLDocument
+                // have URL "about:blank" but inherit the creating document's origin.
+                dom.document_data(n.page().document()).ok()?.url.to_string()
+            }
+        }
     };
     pyro_net::Url::parse(&source).ok()?.host_str().map(str::to_owned)
 }

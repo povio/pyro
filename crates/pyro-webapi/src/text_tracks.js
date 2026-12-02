@@ -59,6 +59,7 @@
       for (const c of s.cues) setCueOwner(c, null);
       s.cues = [];
       s.active = [];
+      s.styles = [];
       s.previousCues.clear();
     }
     function updateSource(s) {
@@ -179,6 +180,7 @@
       if (!track) {
         track=new TextTrack(token,{element:el,media:null,mode:'disabled',src:native.sourceURL(el)});
         elementTracks.set(el,track);
+        native.pin(el);
       }
       return track;
     }
@@ -232,6 +234,7 @@
       if (!list) {
         const l={media, items:[], script:[], lastTime:mediaTime.call(media)};
         list=new TextTrackList(token,l); mediaLists.set(media,list);
+        native.pin(media);
       }
       const l=lists.get(list);
       const elements=native.children(media).map(elementTrack);
@@ -330,6 +333,7 @@
         const file=parseFile(text);
         if (!file) return false;
         const s=tracks.get(elementTrack(el)); updateSource(s);
+        s.styles=Array.isArray(file.styles)?file.styles.slice():[];
         const regions=file.regions.map(r=>parsedRegion(r));
         for (const c of file.cues) {
           const cue=parsedCue(c,regions); setCueOwner(cue,s.track); s.cues.push(cue);
@@ -337,6 +341,53 @@
         // The track's cues changed: "time marches on" (active cues, enter, cuechange).
         cuesChanged(s);
         return true;
+      },
+      activeCuesJSON(media) {
+        const list=mediaLists.get(media);
+        const l=list && lists.get(list);
+        const items=l ? l.items : native.children(media).map(elementTrack);
+        if (!items || !items.length) return null;
+        const now=mediaTime.call(media);
+        const cues=[], styles=[];
+        for (const t of items) {
+          const s=tracks.get(t);
+          if (!s || s.mode!=='showing') continue;
+          const k=t.kind;
+          if (k!=='subtitles' && k!=='captions') continue;
+          if (s.styles && s.styles.length) styles.push(...s.styles);
+          const listActive=(s.active && s.active.length) ? s.active : (!native.showPoster(media) ? active(s, now) : []);
+          for (const c of listActive) {
+            const cs=cueAPI.localState('cue',c) ?? native.foreignState('cue',c);
+            if (!cs) continue;
+            let region=null;
+            if (cs.region) {
+              const rs=cueAPI.localState('region',cs.region) ?? native.foreignState('region',cs.region);
+              if (rs) region={
+                id:rs.id, width:rs.width, lines:rs.lines,
+                regionAnchorX:rs.regionAnchorX, regionAnchorY:rs.regionAnchorY,
+                viewportAnchorX:rs.viewportAnchorX, viewportAnchorY:rs.viewportAnchorY,
+                scroll:rs.scroll
+              };
+            }
+            cues.push({
+              id:cs.id,
+              startTime:cs.startTime,
+              endTime:cs.endTime,
+              vertical:cs.vertical,
+              snapToLines:cs.snapToLines,
+              line:cs.line,
+              lineAlign:cs.lineAlign,
+              position:cs.position,
+              positionAlign:cs.positionAlign,
+              size:cs.size,
+              align:cs.align,
+              text:cs.text,
+              region
+            });
+          }
+        }
+        if (!cues.length) return null;
+        return JSON.stringify({currentTime:now, styles, cues});
       }
     };
   };

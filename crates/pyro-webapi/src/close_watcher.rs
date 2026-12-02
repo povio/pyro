@@ -148,6 +148,13 @@ fn fire_event(page: &Rc<PageDom>, key: TargetKey, ty: &str, cancelable: bool) ->
     target::fire(page, key, &ev)
 }
 
+fn consume_tree_activation(page: &PageDom) {
+    page.popover.watchers.consume_activation();
+    for other in page.hooks().map(|h| h.frame_tree()).unwrap_or_default() {
+        other.popover.watchers.consume_activation();
+    }
+}
+
 /// HTML "process close watchers": a close request. Returns whether some watcher was asked.
 pub(crate) fn process(page: &Rc<PageDom>) -> bool {
     let group = page.popover.watchers.newest_group(|w| match w {
@@ -166,7 +173,7 @@ pub(crate) fn process(page: &Rc<PageDom>) -> bool {
                 let can_prevent = page.popover.watchers.has_activation();
                 let proceed = crate::popover::request_close_element(page, e, can_prevent);
                 if !proceed && can_prevent {
-                    page.popover.watchers.consume_activation();
+                    consume_tree_activation(page);
                 }
                 proceed
             }
@@ -232,7 +239,7 @@ pub(crate) fn request_close(page: &Rc<PageDom>, id: u64, from_close_request: boo
     w.running_cancel.set(false);
     if !proceed {
         if from_close_request && cancelable {
-            page.popover.watchers.consume_activation();
+            consume_tree_activation(page);
         }
         return false;
     }

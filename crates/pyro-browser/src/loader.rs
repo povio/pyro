@@ -131,6 +131,13 @@ pub enum Purpose {
         cookies: std::sync::Arc<pyro_net::DeferredCookies>,
         head: std::sync::Arc<PrefetchedHead>,
     },
+    /// Extra metadata carried by a frame navigation request (`isReloadNavigation`,
+    /// `isHistoryNavigation`, or a cross-origin iframe delayed during prerendering).
+    Navigation {
+        reload: bool,
+        history: bool,
+        prerender: bool,
+    },
 }
 
 /// The response head of a speculation-rules prefetch, left by the loader for the prefetch cache.
@@ -197,6 +204,11 @@ pub struct FetchRequest {
     /// The `Accept-Signature` value of a request with Ed25519 integrity metadata (Signature-based
     /// SRI, `pyro_webapi::signature_sri::accept_signature_for`), which the network loader sends.
     pub accept_signature: Option<String>,
+    /// Resource width hint in physical pixels (`ceil(source_size * dpr)`), for `Sec-CH-Width`/`Width`.
+    pub ch_width: Option<u32>,
+    /// The request's raw `integrity` attribute / import-map integrity metadata (`Request.integrity`),
+    /// forwarded to `pyro_net::Request::integrity` (visible to service worker `FetchEvent.request`).
+    pub integrity: Option<String>,
     /// The CSP guard of a request its initiator checked (`pyro_webapi::csp`): the client
     /// checks each redirect against it. `None`: unchecked, or no policy.
     pub csp: Option<std::sync::Arc<pyro_net::csp::RequestCsp>>,
@@ -220,9 +232,19 @@ pub struct FetchRequest {
 impl FetchRequest {
     pub(crate) fn effective_credentials(&self) -> pyro_net::Credentials {
         // HTML CORS settings "No CORS": a no-cors request whose credentials mode is "include"
-        // (a classic script or style sheet without `crossorigin`, cross-origin cookies too).
-        if matches!(self.kind, ResourceKind::Stylesheet | ResourceKind::Script | ResourceKind::Prefetch)
-            && self.crossorigin.is_none()
+        // (scripts, stylesheets, images, media, objects, prefetch without `crossorigin`).
+        if matches!(
+            self.kind,
+            ResourceKind::Stylesheet
+                | ResourceKind::Script
+                | ResourceKind::Prefetch
+                | ResourceKind::Image
+                | ResourceKind::Audio
+                | ResourceKind::Video
+                | ResourceKind::SvgImage
+                | ResourceKind::Object
+                | ResourceKind::Embed
+        ) && self.crossorigin.is_none()
             && self.credentials.is_none()
         {
             return pyro_net::Credentials::Include;
@@ -277,6 +299,8 @@ pub struct Resource {
     /// A document's `Content-Language` response header, if any (its
     /// language when no element or pragma gives one).
     pub content_language: Option<String>,
+    /// An image response's `Content-DPR` header value (positive finite number, last value wins).
+    pub content_dpr: Option<f64>,
     /// A document's `Last-Modified` response header as Unix milliseconds, if valid
     /// (`document.lastModified`).
     pub last_modified: Option<f64>,
@@ -362,6 +386,9 @@ pub struct Resource {
     /// pyro: the response's tainting is "opaque" (Fetch): a no-cors request that reached another
     /// origin at any hop of its redirect chain, even one that ended back at its own origin.
     pub opaque: bool,
+    /// Fetch: the response passed a CORS check (`ResponseKind::Cors`, e.g. from a service worker
+    /// answering a no-cors request with a CORS response), so it is CORS-same-origin / origin-clean.
+    pub cors_same_origin: bool,
 }
 
 impl Resource {
@@ -564,7 +591,7 @@ impl ResourceLoader for NetLoader {
             ResourceKind::SvgImage => pyro_net::Destination::Image,
             ResourceKind::Fetch => pyro_net::Destination::Fetch,
             // Destination "": `Other` sends `Sec-Fetch-Dest: empty` in no-cors mode.
-            ResourceKind::Prefetch => pyro_net::Destination::Other,
+            ResourceKind::Prefetch => pyro_net::Destination::Prefetch,
             ResourceKind::Dictionary => pyro_net::Destination::CompressionDictionary,
             ResourceKind::SpeculationRules => pyro_net::Destination::SpeculationRules,
         };
@@ -583,13 +610,17 @@ impl ResourceLoader for NetLoader {
         ) {
             pyro_webapi::prewarm_fonts_async();
         }
-        let timed = request.initiator.zip(document.clone());
+        let early_hints_fetch = request.initiator == Some(pyro_webapi::resource_timing::Initiator::EarlyHints);
+        let timed = (!early_hints_fetch).then_some(request.initiator).flatten().zip(document.clone());
         let render_blocking = request.kind == ResourceKind::Stylesheet;
         let priority = request.loader_id.as_ref().filter(|_| request.parser_priority || request.kind == ResourceKind::Image)
             .map(|document| (document.clone(), request.parser_priority));
         let mut req = pyro_net::Request::get(url, destination);
         req.parser_priority = request.parser_priority;
         req.csp = request.csp.clone();
+        if let Some(integrity) = &request.integrity {
+            req.integrity.clone_from(integrity);
+        }
         // Signature-based SRI: the request asks for a signature by the keys of its integrity metadata.
         if let Some(value) = request.accept_signature.as_deref().and_then(|v| v.parse().ok()) {
             req.headers.insert(http::header::HeaderName::from_static("accept-signature"), value);
@@ -611,6 +642,9 @@ impl ResourceLoader for NetLoader {
                     // Its `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` hints, for this request.
                     req.defaults.ch_meta = d.client_hints_meta();
                     req.defaults.ch_delegation = pyro_webapi::permissions_policy::client_hint_delegation(d);
+                    let vp = d.device_viewport();
+                    req.defaults.ch_viewport = Some((vp.width, vp.height));
+                    req.defaults.ch_width = request.ch_width;
                 }
                 // A credentialless document's requests (and its frames' navigations) use the
                 // cookie jar of its anonymous partition, never the normal one. Taken from the frame
@@ -702,13 +736,11 @@ impl ResourceLoader for NetLoader {
         let referrer = request_referrer(browser, &request);
         req.referrer = referrer.referrer;
         req.referrer_policy = referrer.policy;
-        // The navigation requests of a speculation-rules prerender's documents (its own and its
-        // frames', on every hop: the client keeps a request's headers across redirects) say so; the
-        // first document request also names its tags. (Not the subresources: a `Sec-Purpose`
-        // header would make their cross-origin CORS requests preflight.)
+        // All requests of a speculation-rules prerender's documents (its own, its frames' and its
+        // subresources', on every hop) carry `Sec-Purpose: prefetch;prerender`; the first document
+        // request also names its tags.
         if let Some(tag) = browser
             .page(request.page)
-            .filter(|_| matches!(request.kind, ResourceKind::Document | ResourceKind::Iframe))
             .and_then(|p| p.prerender.as_ref())
         {
             req.headers.insert(pyro_net::http::HeaderName::from_static("sec-purpose"), pyro_net::http::HeaderValue::from_static("prefetch;prerender"));
@@ -733,8 +765,21 @@ impl ResourceLoader for NetLoader {
         }
         let prefetch_head = match &request.purpose {
             Some(Purpose::Prefetch { head, .. }) => Some(head.clone()),
-            None => None,
+            _ => None,
         };
+        if let Some(Purpose::Navigation { reload, history, prerender }) = &request.purpose {
+            req.is_reload_navigation = *reload;
+            req.is_history_navigation = *history;
+            if *prerender {
+                req.headers.insert(
+                    pyro_net::http::HeaderName::from_static("sec-purpose"),
+                    pyro_net::http::HeaderValue::from_static("prefetch;prerender"),
+                );
+            }
+        }
+        req.is_frame_element = request.kind == ResourceKind::Iframe
+            && request.initiator == Some(pyro_webapi::resource_timing::Initiator::Frame);
+        req.is_imageset = request.initiator == Some(pyro_webapi::resource_timing::Initiator::Imageset);
         let part = request.part;
         // HTML "sandboxed downloads browsing context flag": a navigation of a frame sandboxed
         // without `allow-downloads` that turns out to be a download (`Content-Disposition:
@@ -898,7 +943,7 @@ impl ResourceLoader for NetLoader {
                 header_csp: None,
                 allow_csp_from: None,
                 refresh: None,
-                content_language: None,
+                content_language: None, content_dpr: None,
                 last_modified: None,
                 reporting_endpoints: None, permissions_policy: None,
                 connection_allowlist: None,
@@ -925,6 +970,7 @@ impl ResourceLoader for NetLoader {
                 partial: None,
                 nosniff: false,
                 opaque: false,
+                cors_same_origin: false,
             };
             browser.scheduler().post(TaskSource::Networking, move |b| {
                 b.report_resource_delivery(
@@ -952,9 +998,13 @@ impl ResourceLoader for NetLoader {
         // client sends it: the last hop's is `document.referrer`.
         let mut chain =
             document.then(|| pyro_net::referrer::ReferrerChain::new(req.referrer.clone(), req.referrer_policy));
-        // Navigation Timing of the document this fetch commits.
+        // Navigation Timing of the document this fetch commits (or ResourceTiming of an Early Hints preload).
         let start = std::time::Instant::now();
-        let navigation_url = document.then(|| req.url.as_str().to_owned());
+        let navigation_url = (document || early_hints_fetch).then(|| req.url.as_str().to_owned());
+        let eh_page = request.page;
+        let eh_frame = req.frame_id.clone();
+        let eh_loader = req.loader_id.clone();
+        let mut early_hints_seen = false;
         let url = req.url.clone();
         let native_id = self.client.next_request_id();
         // A `part` fetch: the length of the whole body, when known; when
@@ -962,15 +1012,243 @@ impl ResourceLoader for NetLoader {
         let mut total: Option<u64> = None;
         let mut checked = pyro_webapi::BodyPart::FIRST_CHECK;
         let mut cut = false;
+        let mut streaming = false;
         // Not the client itself: pyro-net owns the sink until the request ends,
         // and the client stops when its last handle goes.
         let net = self.client.canceller();
-        let sink: pyro_net::ResponseSink = Box::new(move |ev| match ev {
+        let make_timing = move |h: &pyro_net::ResponseHead,
+                                encoded_len: u64,
+                                decoded_len: u64,
+                                redirect_tao: &[(String, Vec<String>)]| {
+            let url = navigation_url.clone()?;
+            if early_hints_fetch {
+                let mut response = pyro_webapi::resource_timing::ReportedResponse::of(h);
+                response.encoded = encoded_len;
+                response.decoded = decoded_len;
+                return Some(Box::new(pyro_webapi::resource_timing::FetchReport {
+                    url,
+                    initiator: pyro_webapi::resource_timing::Initiator::EarlyHints,
+                    start,
+                    end: std::time::Instant::now(),
+                    response: Some(response),
+                    render_blocking: false,
+                }));
+            }
+            let mut response = pyro_webapi::resource_timing::ReportedResponse::for_navigation(h);
+            response.encoded = encoded_len;
+            response.decoded = decoded_len;
+            response.timing.timing_allow_failed = false;
+            let destination = h.url.origin().ascii_serialization();
+            response.redirects_exposed = !no_referrer_navigation
+                && !redirect_tao.is_empty()
+                && redirect_tao.iter().all(|(_, tao)| tao.iter().any(|v| v == "*" || *v == destination));
+            Some(Box::new(pyro_webapi::resource_timing::FetchReport {
+                url,
+                initiator: pyro_webapi::resource_timing::Initiator::Other,
+                start,
+                end: std::time::Instant::now(),
+                response: Some(response),
+                render_blocking: false,
+            }))
+        };
+        let sink: pyro_net::ResponseSink = Box::new(move |ev| {
+            let build_resource = |h: pyro_net::ResponseHead,
+                                  data: Vec<u8>,
+                                  encoded_len: u64,
+                                  decoded_len: u64,
+                                  coop_responses: &mut Vec<CoopResponse>,
+                                  redirect_tao: &[(String, Vec<String>)],
+                                  chain: &Option<pyro_net::referrer::ReferrerChain>| {
+                let t = make_timing(&h, encoded_len, decoded_len, redirect_tao);
+                Resource {
+                    allow_csp_from: document.then(|| allow_csp_from_header(&h.headers)).flatten(),
+                    allow_connection_allowlist_from: document.then(|| allow_from_header(&h.headers, "allow-connection-allowlist-from")).flatten(),
+                    timing: t,
+                    partial: None,
+                    opaque: h.kind == pyro_net::ResponseKind::Opaque,
+                    cors_same_origin: h.kind == pyro_net::ResponseKind::Cors,
+                    nosniff: pyro_net::is_nosniff(&h.headers),
+                    url: h.url.to_string(),
+                    status: h.status.as_u16(),
+                    mime: h.mime,
+                    charset: h.charset,
+                    content_disposition: h
+                        .headers
+                        .get(http::header::CONTENT_DISPOSITION)
+                        .and_then(|v| v.to_str().ok())
+                        .map(str::to_owned),
+                    header_csp: {
+                        let joined = |name: http::header::HeaderName| -> String {
+                            let values: Vec<String> = h
+                                .headers
+                                .get_all(name)
+                                .iter()
+                                .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
+                                .collect();
+                            values.join(",")
+                        };
+                        let enforce = joined(http::header::CONTENT_SECURITY_POLICY);
+                        let report_only = joined(http::header::CONTENT_SECURITY_POLICY_REPORT_ONLY);
+                        (!enforce.is_empty() || !report_only.is_empty()).then(|| format!("{enforce}\n{report_only}"))
+                    },
+                    refresh: document
+                        .then(|| {
+                            h.headers
+                                .get(http::header::REFRESH)
+                                .map(|v| v.as_bytes().iter().map(|&b| char::from(b)).collect::<String>())
+                        })
+                        .flatten(),
+                    content_language: document
+                        .then(|| h.headers.get(http::header::CONTENT_LANGUAGE)?.to_str().ok().map(str::to_owned))
+                        .flatten(),
+                    content_dpr: h
+                        .headers
+                        .get_all("content-dpr")
+                        .iter()
+                        .filter_map(|v| v.to_str().ok())
+                        .flat_map(|v| v.split(','))
+                        .map(str::trim)
+                        .filter(|s| !s.is_empty())
+                        .last()
+                        .and_then(|s| s.parse::<f64>().ok())
+                        .filter(|v| v.is_finite() && *v > 0.0),
+                    last_modified: document
+                        .then(|| h.headers.get(http::header::LAST_MODIFIED)?.to_str().ok())
+                        .flatten()
+                        .and_then(pyro_net::parse_http_date)
+                        .map(|secs| secs * 1000.0),
+                    reporting_endpoints: document
+                        .then(|| {
+                            let joined = |name: &str| {
+                                let values = h.headers.get_all(name);
+                                let values: Vec<&str> = values.iter().filter_map(|v| v.to_str().ok()).collect();
+                                (!values.is_empty()).then(|| values.join(","))
+                            };
+                            pyro_webapi::csp_report::pack_reporting_headers(joined("reporting-endpoints"), joined("report-to"))
+                        })
+                        .flatten(),
+                    connection_allowlist: document
+                        .then(|| {
+                            let joined = |name: &str| {
+                                let values: Vec<&str> =
+                                    h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+                                (!values.is_empty()).then(|| values.join(", "))
+                            };
+                            let (enforce, report_only) = (joined("connection-allowlist"), joined("connection-allowlist-report-only"));
+                            if enforce.is_none() && report_only.is_none() {
+                                return None;
+                            }
+                            pyro_net::connection_allowlist::ConnectionPolicy::from_headers(enforce.as_deref(), report_only.as_deref(), &h.url)
+                        })
+                        .flatten(),
+                    integrity_headers: pyro_webapi::signature_sri::capture(&h.url, h.status.as_u16(), &h.headers),
+                    integrity_policy: document
+                        .then(|| {
+                            let joined = |name: &str| {
+                                let values: Vec<&str> =
+                                    h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
+                                (!values.is_empty()).then(|| values.join(", "))
+                            };
+                            pyro_webapi::integrity_policy::IntegrityPolicy::from_headers(
+                                joined("integrity-policy").as_deref(),
+                                joined("integrity-policy-report-only").as_deref(),
+                            )
+                            .map(std::sync::Arc::new)
+                        })
+                        .flatten(),
+                    x_frame_options: if document { x_frame_options_header(&h.headers) } else { None },
+                    link_fetches: if document {
+                        crate::preload::link_header_fetches(
+                            h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
+                            &h.url,
+                        )
+                    } else {
+                        Vec::new()
+                    },
+                    permissions_policy: document
+                        .then(|| {
+                            let joined = |name: &str| {
+                                let values = h.headers.get_all(name);
+                                let values: Vec<&str> = values.iter().filter_map(|v| v.to_str().ok()).collect();
+                                (!values.is_empty()).then(|| values.join(","))
+                            };
+                            pyro_webapi::permissions_policy::pack_headers(joined("permissions-policy"), joined("permissions-policy-report-only"))
+                        })
+                        .flatten(),
+                    dictionary_links: if document {
+                        crate::preload::compression_dictionary_links(
+                            h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
+                            &h.url,
+                        )
+                    } else {
+                        Vec::new()
+                    },
+                    speculation_rules: if document {
+                        h.headers.get_all("speculation-rules").iter().filter_map(|v| v.to_str().ok().map(str::to_owned)).collect()
+                    } else {
+                        Vec::new()
+                    },
+                    no_vary_search: document
+                        .then(|| pyro_net::nvs::NoVarySearch::from_headers(&h.headers))
+                        .filter(|nvs| !nvs.is_default()),
+                    referrer_policy: pyro_net::ReferrerPolicy::from_header(
+                        h.headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
+                    ),
+                    origin_agent_cluster: document && origin_agent_cluster_requested(&h.headers),
+                    force_load_at_top: document && force_load_at_top_policy(&h.headers),
+                    js_profiling: document && js_profiling_policy(&h.headers),
+                    isolation_policy: if document { pyro_webapi::coep_report::obtain_isolation_policy(&h.headers, &h.url) } else { 0 },
+                    ephemeral_jar,
+                    embedder_policy: if document { obtain_embedder(&h.headers, &h.url).0 } else { pyro_net::EmbedderPolicy::UnsafeNone },
+                    embedder_reporting: if document { obtain_embedder(&h.headers, &h.url).1 } else { Default::default() },
+                    coop: if document {
+                        let mut responses = std::mem::take(coop_responses);
+                        responses.push(coop_response(&h.headers, &h.url, false));
+                        responses
+                    } else {
+                        Vec::new()
+                    },
+                    sent_referrer: chain.as_ref().map(|c| c.header(&h.url).unwrap_or_default()),
+                    body: data.into(),
+                    immutable_local: false,
+                }
+            };
+            match ev {
             // A cut body was delivered: the rest (and the cancellation's
             // failure) is dropped.
             _ if cut => {}
-            pyro_net::ResponseEvent::Redirect { from, headers, .. } => {
+            pyro_net::ResponseEvent::EarlyHints { url: eh_url, headers: eh_headers } => {
+                if document && !early_hints_seen {
+                    early_hints_seen = true;
+                    let links = crate::preload::link_header_fetches(
+                        eh_headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
+                        &eh_url,
+                    );
+                    let csp_headers: Vec<String> = eh_headers
+                        .get_all("content-security-policy")
+                        .iter()
+                        .filter_map(|v| v.to_str().ok().map(str::to_owned))
+                        .collect();
+                    let referrer_policy = pyro_net::ReferrerPolicy::from_header(
+                        eh_headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
+                    );
+                    if let (Some(fid), Some(lid)) = (eh_frame.clone(), eh_loader.clone()) {
+                        let _ = handle.post(move |b: &mut Browser| {
+                            b.handle_early_hints(eh_page, fid, lid, eh_url, links, csp_headers, referrer_policy);
+                        });
+                    }
+                }
+            }
+            pyro_net::ResponseEvent::Redirect { from, to, headers, .. } => {
                 if document {
+                    if from.origin() != to.origin() {
+                        early_hints_seen = false;
+                        if let (Some(fid), Some(lid)) = (eh_frame.clone(), eh_loader.clone()) {
+                            let _ = handle.post(move |b: &mut Browser| {
+                                b.discard_early_hints(eh_page, &fid, &lid);
+                            });
+                        }
+                    }
                     coop_responses.push(coop_response(&headers, &from, true));
                     let tao = headers
                         .get_all("timing-allow-origin")
@@ -1004,7 +1282,7 @@ impl ResourceLoader for NetLoader {
                         header_csp: None,
                         allow_csp_from: None,
                         refresh: None,
-                        content_language: None,
+                        content_language: None, content_dpr: None,
                         last_modified: None,
                         reporting_endpoints: None, permissions_policy: None,
                         connection_allowlist: None,
@@ -1024,6 +1302,7 @@ impl ResourceLoader for NetLoader {
                         partial: None,
                         nosniff: false,
                         opaque: h.kind == pyro_net::ResponseKind::Opaque,
+                        cors_same_origin: h.kind == pyro_net::ResponseKind::Cors,
                     };
                     let priority = priority.clone();
                     let _ = handle.post(move |b: &mut Browser| b.fetch_ready(priority, id, Ok(resource)));
@@ -1037,6 +1316,51 @@ impl ResourceLoader for NetLoader {
                 head = Some(h);
             }
             pyro_net::ResponseEvent::Data(chunk) => {
+                if streaming {
+                    if !chunk.is_empty() {
+                        let data = chunk.to_vec();
+                        let _ = handle.post(move |b: &mut Browser| b.stream_document_chunk(id, data));
+                    }
+                    return;
+                }
+                if document
+                    && part.is_none()
+                    && prefetch_head.is_none()
+                    && !chunk.is_empty()
+                    && head.as_ref().is_some_and(|h| {
+                        h.mime == "text/html"
+                            && h.status.is_success()
+                            && h.status.as_u16() != 204
+                            && h.status.as_u16() != 205
+                            && (!h.headers.contains_key(http::header::CONTENT_LENGTH)
+                                || h.headers.contains_key(http::header::TRANSFER_ENCODING))
+                            && !h
+                                .headers
+                                .get(http::header::CONTENT_DISPOSITION)
+                                .and_then(|v| v.to_str().ok())
+                                .is_some_and(is_attachment)
+                    })
+                {
+                    if let Some(h) = head.take() {
+                        streaming = true;
+                        let resource = build_resource(
+                            h,
+                            chunk.to_vec(),
+                            0,
+                            0,
+                            &mut coop_responses,
+                            &redirect_tao,
+                            &chain,
+                        );
+                        let priority = priority.clone();
+                        let _ = handle.post(move |b: &mut Browser| {
+                            b.delivering_stream_id = Some(id);
+                            b.fetch_ready(priority, id, Ok(resource));
+                            b.delivering_stream_id = None;
+                        });
+                        return;
+                    }
+                }
                 body.extend_from_slice(&chunk);
                 let Some(part) = part.as_ref() else { return };
                 let Some(keep) = body_cut(part, &body, total, &mut checked) else { return };
@@ -1055,7 +1379,7 @@ impl ResourceLoader for NetLoader {
                     header_csp: None,
                     allow_csp_from: None,
                     refresh: None,
-                    content_language: None,
+                    content_language: None, content_dpr: None,
                     last_modified: None,
                     reporting_endpoints: None, permissions_policy: None,
                     connection_allowlist: None,
@@ -1076,6 +1400,7 @@ impl ResourceLoader for NetLoader {
                     partial: (!whole).then_some(pyro_webapi::Partial { total }),
                     nosniff: false,
                     opaque: h.kind == pyro_net::ResponseKind::Opaque,
+                    cors_same_origin: h.kind == pyro_net::ResponseKind::Cors,
                 };
                 let priority = priority.clone();
                 let _ = handle.post(move |b: &mut Browser| b.fetch_ready(priority, id, Ok(resource)));
@@ -1083,179 +1408,26 @@ impl ResourceLoader for NetLoader {
                 net.cancel(native_id);
             }
             pyro_net::ResponseEvent::Finished { encoded_len, decoded_len } => {
-                let timing = |h: &pyro_net::ResponseHead| {
-                    let url = navigation_url.clone()?;
-                    let mut response = pyro_webapi::resource_timing::ReportedResponse::for_navigation(h);
-                    response.encoded = encoded_len;
-                    response.decoded = decoded_len;
-                    // The document's own timing is not cross-origin to
-                    // it (an iframe's TAO check was for its parent).
-                    response.timing.timing_allow_failed = false;
-                    // Redirects through other origins stay hidden unless every hop of the chain (a
-                    // same-origin one too) opted in to the destination origin by name or `*` (WPT
-                    // nav2-test-redirect-chain-xserver-final-original-origin: a first hop without
-                    // the header hides the chain); a no-referrer navigation never exposes them.
-                    let destination = h.url.origin().ascii_serialization();
-                    response.redirects_exposed = !no_referrer_navigation
-                        && !redirect_tao.is_empty()
-                        && redirect_tao.iter().all(|(_, tao)| tao.iter().any(|v| v == "*" || *v == destination));
-                    Some(Box::new(pyro_webapi::resource_timing::FetchReport {
-                        url,
-                        initiator: pyro_webapi::resource_timing::Initiator::Other,
-                        start,
-                        end: std::time::Instant::now(),
-                        response: Some(response),
-                        render_blocking: false,
-                    }))
-                };
+                if streaming {
+                    let _ = handle.post(move |b: &mut Browser| {
+                        b.stream_document_eof(id, Some((encoded_len, decoded_len)));
+                    });
+                    return;
+                }
                 let finished = head.take();
                 if let (Some(slot), Some(h)) = (&prefetch_head, &finished) {
                     slot.set(h.clone());
                 }
                 let result = match finished {
-                    Some(h) => Ok(Resource {
-                        allow_csp_from: document.then(|| allow_csp_from_header(&h.headers)).flatten(),
-                        allow_connection_allowlist_from: document.then(|| allow_from_header(&h.headers, "allow-connection-allowlist-from")).flatten(),
-                        timing: timing(&h),
-                        partial: None,
-                        opaque: h.kind == pyro_net::ResponseKind::Opaque,
-                        nosniff: pyro_net::is_nosniff(&h.headers),
-                        url: h.url.to_string(),
-                        status: h.status.as_u16(),
-                        mime: h.mime,
-                        charset: h.charset,
-                        content_disposition: h
-                            .headers
-                            .get(http::header::CONTENT_DISPOSITION)
-                            .and_then(|v| v.to_str().ok())
-                            .map(str::to_owned),
-                        header_csp: {
-                            let joined = |name: http::header::HeaderName| -> String {
-                                // Decoded from the bytes, not `to_str`: a response header value may now
-                                // hold a C0 control byte (vendor/httparse), and `to_str` would drop the
-                                // whole policy for it, which fails open. The CSP parser ignores a bad
-                                // token and keeps the rest, like Chrome.
-                                let values: Vec<String> = h
-                                    .headers
-                                    .get_all(name)
-                                    .iter()
-                                    .map(|v| String::from_utf8_lossy(v.as_bytes()).into_owned())
-                                    .collect();
-                                values.join(",")
-                            };
-                            let enforce = joined(http::header::CONTENT_SECURITY_POLICY);
-                            let report_only = joined(http::header::CONTENT_SECURITY_POLICY_REPORT_ONLY);
-                            (!enforce.is_empty() || !report_only.is_empty()).then(|| format!("{enforce}\n{report_only}"))
-                        },
-                        // Only a document honours it; other kinds skip the lookup.
-                        refresh: document
-                            .then(|| h.headers.get(http::header::REFRESH)?.to_str().ok().map(str::to_owned))
-                            .flatten(),
-                        content_language: document
-                            .then(|| h.headers.get(http::header::CONTENT_LANGUAGE)?.to_str().ok().map(str::to_owned))
-                            .flatten(),
-                        last_modified: document
-                            .then(|| h.headers.get(http::header::LAST_MODIFIED)?.to_str().ok())
-                            .flatten()
-                            .and_then(pyro_net::parse_http_date)
-                            .map(|secs| secs * 1000.0),
-                        // `Reporting-Endpoints` and the legacy `Report-To`, packed in one value
-                        // (`pyro_webapi::csp_report::pack_reporting_headers`).
-                        reporting_endpoints: document
-                            .then(|| {
-                                let joined = |name: &str| {
-                                    let values = h.headers.get_all(name);
-                                    let values: Vec<&str> = values.iter().filter_map(|v| v.to_str().ok()).collect();
-                                    (!values.is_empty()).then(|| values.join(","))
-                                };
-                                pyro_webapi::csp_report::pack_reporting_headers(joined("reporting-endpoints"), joined("report-to"))
-                            })
-                            .flatten(),
-                        connection_allowlist: document
-                            .then(|| {
-                                let joined = |name: &str| {
-                                    let values: Vec<&str> =
-                                        h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
-                                    (!values.is_empty()).then(|| values.join(", "))
-                                };
-                                let (enforce, report_only) = (joined("connection-allowlist"), joined("connection-allowlist-report-only"));
-                                if enforce.is_none() && report_only.is_none() {
-                                    return None;
-                                }
-                                pyro_net::connection_allowlist::ConnectionPolicy::from_headers(enforce.as_deref(), report_only.as_deref(), &h.url)
-                            })
-                            .flatten(),
-                        integrity_headers: pyro_webapi::signature_sri::capture(&h.url, h.status.as_u16(), &h.headers),
-                        integrity_policy: document
-                            .then(|| {
-                                let joined = |name: &str| {
-                                    let values: Vec<&str> =
-                                        h.headers.get_all(name).iter().filter_map(|v| v.to_str().ok()).collect();
-                                    (!values.is_empty()).then(|| values.join(", "))
-                                };
-                                pyro_webapi::integrity_policy::IntegrityPolicy::from_headers(
-                                    joined("integrity-policy").as_deref(),
-                                    joined("integrity-policy-report-only").as_deref(),
-                                )
-                                .map(std::sync::Arc::new)
-                            })
-                            .flatten(),
-                        x_frame_options: if document { x_frame_options_header(&h.headers) } else { None },
-                        link_fetches: if document {
-                            crate::preload::link_header_fetches(
-                                h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
-                                &h.url,
-                            )
-                        } else {
-                            Vec::new()
-                        },
-                        permissions_policy: document
-                            .then(|| {
-                                let joined = |name: &str| {
-                                    let values = h.headers.get_all(name);
-                                    let values: Vec<&str> = values.iter().filter_map(|v| v.to_str().ok()).collect();
-                                    (!values.is_empty()).then(|| values.join(","))
-                                };
-                                pyro_webapi::permissions_policy::pack_headers(joined("permissions-policy"), joined("permissions-policy-report-only"))
-                            })
-                            .flatten(),
-                        dictionary_links: if document {
-                            crate::preload::compression_dictionary_links(
-                                h.headers.get_all(http::header::LINK).iter().filter_map(|v| v.to_str().ok()),
-                                &h.url,
-                            )
-                        } else {
-                            Vec::new()
-                        },
-                        speculation_rules: if document {
-                            h.headers.get_all("speculation-rules").iter().filter_map(|v| v.to_str().ok().map(str::to_owned)).collect()
-                        } else {
-                            Vec::new()
-                        },
-                        no_vary_search: document
-                            .then(|| pyro_net::nvs::NoVarySearch::from_headers(&h.headers))
-                            .filter(|nvs| !nvs.is_default()),
-                        referrer_policy: pyro_net::ReferrerPolicy::from_header(
-                            h.headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
-                        ),
-                        origin_agent_cluster: document && origin_agent_cluster_requested(&h.headers),
-                        force_load_at_top: document && force_load_at_top_policy(&h.headers),
-                        js_profiling: document && js_profiling_policy(&h.headers),
-                        isolation_policy: if document { pyro_webapi::coep_report::obtain_isolation_policy(&h.headers, &h.url) } else { 0 },
-                        ephemeral_jar,
-                        embedder_policy: if document { obtain_embedder(&h.headers, &h.url).0 } else { pyro_net::EmbedderPolicy::UnsafeNone },
-                        embedder_reporting: if document { obtain_embedder(&h.headers, &h.url).1 } else { Default::default() },
-                        coop: if document {
-                            let mut responses = std::mem::take(&mut coop_responses);
-                            responses.push(coop_response(&h.headers, &h.url, false));
-                            responses
-                        } else {
-                            Vec::new()
-                        },
-                        sent_referrer: chain.as_ref().map(|c| c.header(&h.url).unwrap_or_default()),
-                        body: std::mem::take(&mut body).into(),
-                        immutable_local: false,
-                    }),
+                    Some(h) => Ok(build_resource(
+                        h,
+                        std::mem::take(&mut body),
+                        encoded_len,
+                        decoded_len,
+                        &mut coop_responses,
+                        &redirect_tao,
+                        &chain,
+                    )),
                     None => Err("net::ERR_EMPTY_RESPONSE".to_string()),
                 };
                 // Err: the browser thread has exited; nothing to deliver.
@@ -1263,14 +1435,23 @@ impl ResourceLoader for NetLoader {
                 let _ = handle.post(move |b: &mut Browser| b.fetch_ready(priority, id, result));
             }
             pyro_net::ResponseEvent::Failed(e) => {
+                if streaming {
+                    let _ = handle.post(move |b: &mut Browser| b.stream_document_eof(id, None));
+                    return;
+                }
                 let msg = e.to_string();
                 let priority = priority.clone();
                 let _ = handle.post(move |b: &mut Browser| b.fetch_ready(priority, id, Err(msg)));
             }
+        }
         });
         let sink = match &timed {
             Some((initiator, page)) => {
-                pyro_webapi::resource_timing::timed_sink(page, *initiator, &url, render_blocking, sink)
+                let mut timing_url = url.clone();
+                if pyro_net::should_upgrade_insecure(req.defaults.insecure, req.destination, req.is_imageset, &timing_url) {
+                    let _ = timing_url.set_scheme("https");
+                }
+                pyro_webapi::resource_timing::timed_sink(page, *initiator, &timing_url, render_blocking, sink)
             }
             None => sink,
         };
@@ -1921,6 +2102,13 @@ pub(crate) fn service_worker_route(
         if page.bypass_service_worker {
             return None;
         }
+        // A frame sandboxed into an opaque origin (without `allow-same-origin`) cannot be
+        // intercepted by a service worker.
+        if let Some(key) = req.frame_id.as_deref().and_then(|id| page.frames.key_of(id)) {
+            if page.frames.frame(key).is_some_and(|f| f.sandbox.opaque) {
+                return None;
+            }
+        }
         return pyro_webapi::navigation_route(&settings.services, req);
     }
     let key = page.frames.key_of(req.frame_id.as_deref()?)?;
@@ -1964,6 +2152,35 @@ impl Browser {
     /// the document. On `Ok` the request carries the guard (so the loader does not check it
     /// again as unattributed) and `done` reports what the guard's redirect and response checks
     /// found; on `Err` (blocked) `done` gets the network error in a later task.
+    pub(crate) fn nonce_csp_check(
+        &mut self,
+        page: FrameKey,
+        request: &mut FetchRequest,
+        nonce: &str,
+        done: FetchDone,
+    ) -> Option<FetchDone> {
+        let Some(dest) = csp_dest(request) else { return Some(done) };
+        let Some(bindings) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) else { return Some(done) };
+        let Ok(url) = url::Url::parse(&request.url) else { return Some(done) };
+        let mut check = pyro_net::csp::CspRequest::new(url, dest);
+        check.initiator = pyro_net::csp::ScriptInitiator::Element { nonce: nonce.to_owned(), parser_inserted: false };
+        match pyro_webapi::csp::check_request(&bindings, check, None) {
+            Ok(None) => Some(done),
+            Ok(Some(guard)) => {
+                request.csp = Some(guard.clone());
+                Some(Box::new(move |b: &mut Browser, result| {
+                    pyro_webapi::csp::report_guard(&bindings, Some(&guard), None);
+                    done(b, result)
+                }))
+            }
+            Err(_) => {
+                let error = format!("{} {}", pyro_net::csp::BLOCKED_BY_CSP, request.url);
+                self.scheduler().post(TaskSource::Networking, move |b| done(b, Err(error)));
+                None
+            }
+        }
+    }
+
     pub(crate) fn element_csp_check(
         &mut self,
         page: FrameKey,
@@ -2003,7 +2220,7 @@ impl Browser {
 /// silently (its element, if any, reports for itself), and blocked when a policy blocks it.
 /// `None` when blocked: `done` then gets a network error in a later task.
 fn csp_precheck(browser: &mut Browser, mut request: FetchRequest, done: FetchDone) -> Option<(FetchRequest, FetchDone)> {
-    if request.csp.is_some() {
+    if request.csp.is_some() || request.initiator == Some(pyro_webapi::resource_timing::Initiator::EarlyHints) {
         return Some((request, done));
     }
     let Some(dest) = csp_dest(&request) else { return Some((request, done)) };
@@ -2359,7 +2576,7 @@ impl ResourceLoader for StaticLoader {
                         header_csp: csp.clone(),
                         allow_csp_from: allow_csp_from.clone(),
                         refresh: None,
-                        content_language: None,
+                        content_language: None, content_dpr: None,
                         last_modified: None,
                         reporting_endpoints: None, permissions_policy: None,
                         connection_allowlist: None,
@@ -2385,6 +2602,7 @@ impl ResourceLoader for StaticLoader {
                         partial,
                         nosniff: false,
                         opaque: false,
+                        cors_same_origin: false,
                     })
                 }
                 None => Err(format!("net::ERR_FILE_NOT_FOUND {url}")),
@@ -2434,10 +2652,12 @@ pub(crate) struct InOrderScripts {
 }
 
 enum ParsePhase {
-    /// Whole body not yet fed.
+    /// Whole body (or next streamed chunk) not yet fed.
     Feed(Vec<u8>),
     /// Body fed; continue the tokenizer.
     Resume,
+    /// Current streamed chunks exhausted; waiting for more data or EOF.
+    WaitForData,
     /// Flush the decoder at end of input.
     Finish,
     /// Flushed; continue until no more scripts, then end.
@@ -2454,6 +2674,12 @@ pub(crate) struct DocumentLoad {
     /// Requests started ahead of the parser (`speculate`).
     pub(crate) speculation: crate::speculate::Speculation,
     phase: ParsePhase,
+    /// Fetch completion id when streaming incremental HTML chunks.
+    stream_id: Option<u64>,
+    /// Chunks received while the parser was blocked or busy.
+    pending_chunks: VecDeque<Vec<u8>>,
+    /// Whether the network stream has ended (true immediately for non-streaming loads).
+    stream_eof: bool,
     blocked: bool,
     /// A parser-blocking script waiting for blocking stylesheets, with the
     /// child text content an inline one had at its end tag (HTML takes the
@@ -2486,6 +2712,8 @@ struct PageModuleFetcher {
     /// For a worklet's module graph (`ModuleFetcher::for_worklet_graph`): the graph's credentials
     /// mode, with which every module is fetched, outside the document's module map (`preloads`).
     worklet_credentials: Option<pyro_net::Credentials>,
+    /// Referrer-Policy response header of the worklet's entry module script, if any.
+    worklet_referrer_policy: Option<pyro_net::ReferrerPolicy>,
     /// That worklet's module map, where each module this fetcher loads is recorded.
     worklet_modules: Option<(pyro_js::WorkletModuleMap, u64)>,
     /// Fetches in flight of JSON, CSS and text modules by URL and type, with
@@ -2587,23 +2815,39 @@ impl ModuleFetcher for PageModuleFetcher {
         self.fetches.in_flight.get() > 0
     }
 
-    fn for_worklet_graph(&self, credentials: &str, modules: pyro_js::WorkletModuleMap, graph: u64) -> Option<Rc<dyn ModuleFetcher>> {
+    fn for_worklet_graph(
+        &self,
+        credentials: &str,
+        referrer_policy: Option<&str>,
+        modules: pyro_js::WorkletModuleMap,
+        graph: u64,
+    ) -> Option<Rc<dyn ModuleFetcher>> {
         let credentials = match credentials {
             "omit" => pyro_net::Credentials::Omit,
             "include" => pyro_net::Credentials::Include,
             _ => pyro_net::Credentials::SameOrigin,
         };
+        let worklet_referrer_policy = referrer_policy.and_then(|v| pyro_net::ReferrerPolicy::from_header([v]));
         Some(Rc::new(PageModuleFetcher {
             page: self.page,
             sched: self.sched.clone(),
             fetches: Rc::default(),
             worklet_credentials: Some(credentials),
+            worklet_referrer_policy,
             worklet_modules: Some((modules, graph)),
             typed_in_flight: Rc::default(),
         }))
     }
 
     fn fetch(&self, realm: &Realm, url: String, request: ModuleRequest) {
+        if url.starts_with("https://opaque.invalid/") {
+            if let Ok(scope) = realm.scope() {
+                if let Err(e) = request.reject(&scope, &JsError::type_error("Failed to resolve module specifier.")) {
+                    scope.report_exception(&e);
+                }
+            }
+            return;
+        }
         let ty = request.module_type();
         if let Some(e) = pyro_webapi::module_script::disallowed(ty, true) {
             if let Ok(scope) = realm.scope() {
@@ -2645,6 +2889,7 @@ impl ModuleFetcher for PageModuleFetcher {
         let realm = realm.downgrade();
         let page = self.page;
         let worklet_credentials = self.worklet_credentials;
+        let worklet_referrer_policy = self.worklet_referrer_policy;
         // Recorded in the worklet's module map as being fetched from now on.
         let worklet_entry = self.worklet_modules.clone().map(|(modules, graph)| WorkletEntry::new(modules, &url, graph));
         module_trace!("requested {url} (referrer {referrer_key:?})");
@@ -2663,7 +2908,7 @@ impl ModuleFetcher for PageModuleFetcher {
             }
             module_trace!("fetching {url} (document {})", b.doc(page).is_some());
             let traced = url.clone();
-            let complete = move |_b: &mut Browser, res: Result<String, String>| {
+            let complete = move |b: &mut Browser, res: Result<String, String>| {
                 // Dropped when this returns, the result handed to the engine.
                 let _in_flight = in_flight;
                 let joined = take_joined();
@@ -2683,8 +2928,12 @@ impl ModuleFetcher for PageModuleFetcher {
                 if let Some(entry) = worklet_entry.as_ref().filter(|_| fetched) {
                     entry.set_loaded(true);
                 }
+                let response_base = b
+                    .doc(page)
+                    .and_then(|p| p.preloads.script_response_url(&traced))
+                    .unwrap_or_else(|| traced.clone());
                 let settle = |request: ModuleRequest| match &res {
-                    Ok(text) => pyro_webapi::module_script::complete(&scope, request, text),
+                    Ok(text) => pyro_webapi::module_script::complete_with_base(&scope, request, text, Some(&response_base)),
                     Err(e) => request.reject(
                         &scope,
                         &JsError::type_error(format!("Failed to fetch dynamically imported module: {traced} ({e})")),
@@ -2742,8 +2991,14 @@ impl ModuleFetcher for PageModuleFetcher {
                 ..ScriptFetch::default()
             };
             if let Some(credentials) = worklet_credentials {
-                // A worklet graph's module: its own credentials mode and module map.
-                let opts = ScriptFetch { module: Some(ty), credentials: Some(credentials), ..ScriptFetch::default() };
+                // A worklet graph's module: its own credentials mode, referrer, referrer policy, and module map.
+                let opts = ScriptFetch {
+                    module: Some(ty),
+                    credentials: Some(credentials),
+                    referrer: opts.referrer,
+                    referrer_policy: opts.referrer_policy.or(worklet_referrer_policy),
+                    ..ScriptFetch::default()
+                };
                 b.fetch_script(page, url, ResourceKind::ModuleScript, opts, complete);
             } else if ty != ModuleType::JavaScript || opts.credentials.is_some() {
                 let opts = ScriptFetch { module: Some(ty), ..opts };
@@ -3015,6 +3270,9 @@ fn node_base_str(dom: &pyro_dom::Dom, node: NodeId) -> Option<&str> {
 pub(crate) struct ScriptFetch {
     parser_priority: bool,
     pub integrity: Option<String>,
+    /// Whether the element explicitly specified an `integrity` attribute (even empty `""`),
+    /// which prevents import map `"integrity"` from overriding it.
+    pub has_integrity_attr: bool,
     pub crossorigin: Option<String>,
     /// The module type of a [`ResourceKind::ModuleScript`] fetch, whose
     /// response MIME type must match it (`None`: JavaScript).
@@ -3051,11 +3309,10 @@ impl ScriptFetch {
     fn of(info: &pyro_dom::script::ScriptInfo) -> ScriptFetch {
         ScriptFetch {
             parser_priority: false,
-            // (Metadata with an Ed25519 key counts too: Signature-based SRI.)
-            integrity: info
-                .integrity
-                .clone()
-                .filter(|v| !pyro_webapi::sri::is_empty(v) || !pyro_webapi::signature_sri::parse_keys(v).is_empty()),
+            // Keep the raw attribute string for `Request.integrity` (visible to service workers);
+            // `integrity_error` ignores values with no valid hash metadata.
+            integrity: info.integrity.clone(),
+            has_integrity_attr: info.integrity.is_some(),
             crossorigin: info.crossorigin.clone(),
             module: None,
             referrer_policy: pyro_net::ReferrerPolicy::from_attribute(info.referrerpolicy.as_deref()),
@@ -3095,7 +3352,7 @@ impl ScriptFetch {
 /// one), else the final URL's origin for a loader that does not report it.
 pub(crate) fn is_opaque(resource: &Resource, cors: bool, document_origin: &str) -> bool {
     resource.opaque
-        || (!cors && {
+        || (!cors && !resource.cors_same_origin && {
             let origin = origin_of(&resource.url);
             origin != "null" && origin != document_origin
         })
@@ -3257,6 +3514,9 @@ impl Browser {
             };
             if initiator.is_some_and(|o| o.starts_with("http:") || o.starts_with("https:")) {
                 self.navigation_failed(page, &opts, loader_id, "net::ERR_ACCESS_DENIED".into());
+                if let Some(nav) = self.doc(page).map(|d| d.nav.clone()) {
+                    nav.navigation_stopped();
+                }
                 return Ok(());
             }
         }
@@ -3269,7 +3529,12 @@ impl Browser {
         // CSP Embedded Enforcement: a child frame's required policy, taken once here. The loader
         // sends it; the response is judged against it at commit (whatever loader answered), and
         // the committed document keeps it to bound its own frames' requirements.
-        let requirement = crate::csp_embedded::requirement(self, page, &opts.url);
+        // For history traversal back to a local-scheme document (`blob:`, `data:`, `about:`),
+        // reload the required CSP stored with its history entry rather than re-reading `iframe.csp`.
+        let requirement = match self.traverse_local_required_csp.remove(&page) {
+            Some(policy) => Some(crate::csp_embedded::Requirement { policy, parent_origin: String::new() }),
+            None => crate::csp_embedded::requirement(self, page, &opts.url),
+        };
         // Connection-Allowlist embedded enforcement: a child frame's required allowlist, likewise.
         let required_allowlist = crate::ca_embedded::requirement(self, page);
         // Connection-Allowlist: a top-level navigation a script, a link or a form started is a
@@ -3289,12 +3554,17 @@ impl Browser {
         // A prerender's first request: the initiator's CSP and allowlist guard from its start.
         let nav_guard = self.take_prerender_guard(page).or(nav_guard);
         let nav_guard = nav_guard.or_else(|| self.take_popup_guard(page, &opts.url));
+        let delayed_prerender = self.delayed_prerender_frames.remove(&page);
         let req = FetchRequest {
             csp: nav_guard.as_ref().map(|(_, guard)| guard.clone()),
             required_csp: requirement.as_ref().map(|r| r.policy.clone()),
             required_connection_allowlist: required_allowlist.clone(),
             initiator_origin: opts.initiator_origin.clone(),
-            purpose: None,
+            purpose: Some(Purpose::Navigation {
+                reload: matches!(history, HistoryHandling::Reload),
+                history: opts.reason == crate::NavigationReason::History || matches!(history, HistoryHandling::Traverse),
+                prerender: delayed_prerender,
+            }),
             parser_priority: false,
             credentials: None,
             post: opts.post.clone(),
@@ -3312,17 +3582,24 @@ impl Browser {
             // its URLs are not the parent's to read.
             initiator: (page.child.is_some() && opts.reason == crate::NavigationReason::InitialFrameNavigation).then(|| {
                 // The initiator type is the container's element name: "frame" for a <frame>.
+                // `<object>` and `<embed>` already reported their initial fetch in `images.rs`
+                // before promoting to a child navigable (WPT resource_subframe_self_navigation).
                 let frame = self.doc(page).and_then(|d| d.main_frame.owner).zip(self.page(page.page).map(|p| p.frames.clone()));
                 match frame {
-                    Some((owner, host)) if host.dom.borrow().element(owner).is_ok_and(|e| &*e.name.local == "frame") => {
-                        pyro_webapi::resource_timing::Initiator::Frame
+                    Some((owner, host)) if host.dom.borrow().element(owner).is_ok_and(|e| matches!(&*e.name.local, "object" | "embed")) => {
+                        None
                     }
-                    _ => pyro_webapi::resource_timing::Initiator::Iframe,
+                    Some((owner, host)) if host.dom.borrow().element(owner).is_ok_and(|e| &*e.name.local == "frame") => {
+                        Some(pyro_webapi::resource_timing::Initiator::Frame)
+                    }
+                    _ => Some(pyro_webapi::resource_timing::Initiator::Iframe),
                 }
-            }),
+            }).flatten(),
             module: None,
             part: None,
             accept_signature: None,
+            ch_width: None,
+            integrity: None,
         };
         let pending_id = loader_id.clone();
         // A speculation-rules prefetch of this URL, made by the document that navigates, answers it
@@ -3843,7 +4120,7 @@ impl Browser {
             header_csp: None,
             allow_csp_from: None,
             refresh: None,
-            content_language: None,
+            content_language: None, content_dpr: None,
             last_modified: None,
             reporting_endpoints: None, permissions_policy: None,
             connection_allowlist: None,
@@ -3864,6 +4141,7 @@ impl Browser {
             partial: None,
                 nosniff: false,
             opaque: false,
+            cors_same_origin: false,
         };
         if let Err(e) =
             self.begin_document_with(page, &document, loader_id.clone(), resource, history, Some(unreachable))
@@ -4341,7 +4619,9 @@ impl Browser {
         // navigation committed scrolls to the fragment's text, else its element, once there is
         // one (a traversal or a reload too: Pyro restores no scroll position across documents).
         let has_directive = text_directive.is_some();
-        if !error_document {
+        let manual_scroll = matches!(history, HistoryHandling::Traverse)
+            && self.doc(page).is_some_and(|d| d.nav.current_scroll_manual());
+        if !error_document && !manual_scroll {
             let fragment = pyro_net::Url::parse(&resource.url).ok().and_then(|u| u.fragment().map(str::to_owned));
             let directives = text_directive.take().filter(|(_, allowed)| *allowed).map(|(d, _)| d);
             pyro_webapi::highlights::begin_fragment_scroll(&page_dom, fragment.as_deref(), directives, resource.force_load_at_top);
@@ -4392,6 +4672,17 @@ impl Browser {
         let (embedder_policy, embedder_reporting) = if secure { (embedder_policy, embedder_reporting) } else { Default::default() };
         page_dom.set_embedder_policy(embedder_policy);
         page_dom.set_embedder_reporting(embedder_reporting);
+        let cross_origin_isolated = secure
+            && embedder_policy != pyro_net::EmbedderPolicy::UnsafeNone
+            && self.page(page.page).is_some_and(|p| p.frames.coop_value() == CoopValue::SameOriginPlusCoep);
+        page_dom.set_cross_origin_isolated(cross_origin_isolated);
+        if cross_origin_isolated {
+            if let Some(realm) = self.doc(page).and_then(|p| p.main_frame.main_realm().cloned()) {
+                if let Ok(scope) = realm.scope() {
+                    let _ = pyro_webapi::secure_context::expose_shared_array_buffer(&scope);
+                }
+            }
+        }
         // Its Document-Isolation-Policy likewise (`isolation`, decided before the commit): the response's, or
         // the creator's for a local-scheme document. A policy keys the agent cluster with the origin.
         page_dom.set_document_isolation(isolation);
@@ -4478,6 +4769,7 @@ impl Browser {
         if !resource.dictionary_links.is_empty() {
             self.dictionary_headers(page, resource.dictionary_links.clone());
         }
+        self.adopt_early_hints(page, &loader_id.0, &page_dom);
         if !resource.link_fetches.is_empty() {
             self.link_headers(page, resource.link_fetches.clone());
         }
@@ -4504,7 +4796,7 @@ impl Browser {
         // head, body). A document made from a body at that URL (a `javascript:` URL's string
         // result replacing an about:blank document keeps its URL) must start empty: the parser
         // cannot add its html element to a document that has one, and the string's markup is lost.
-        if resource.url == "about:blank" {
+        if crate::matches_about_blank(&resource.url) {
             let mut dom = dom.borrow_mut();
             let children: Vec<NodeId> = dom.children(doc).map(|c| c.collect()).unwrap_or_default();
             for child in children {
@@ -4578,10 +4870,14 @@ impl Browser {
         } else {
             std::sync::Arc::unwrap_or_clone(resource.body)
         };
+        let stream_id = self.delivering_stream_id;
         let mut p = self.doc_mut(page).ok_or(JsError::Type("no such page".into()))?;
         p.main_frame.dom = Some(dom.clone());
         p.main_frame.document = Some(doc);
         p.nav.set_document(Some((dom.clone(), doc)));
+        if stream_id.is_some() {
+            p.nav.set_streaming_pending();
+        }
         let stops = p.nav.stop_count();
         let aborts = p.nav.abort_count();
         p.load = Some(DocumentLoad {
@@ -4593,6 +4889,9 @@ impl Browser {
             parser: Some(parser),
             speculation: Default::default(),
             phase: ParsePhase::Feed(body),
+            stream_id,
+            pending_chunks: VecDeque::new(),
+            stream_eof: stream_id.is_none(),
             blocked: false,
             stylesheet_blocked_script: None,
             deferred: VecDeque::new(),
@@ -4604,6 +4903,9 @@ impl Browser {
             inline_module_seq: 0,
         });
         drop(p);
+        if let Some(sid) = stream_id {
+            self.streaming_docs.insert(sid, page);
+        }
         self.scheduler().post(TaskSource::Networking, move |b| b.continue_parsing(page));
         Ok(())
     }
@@ -4629,7 +4931,7 @@ impl Browser {
             let (mut parser, phase, loader_id) = {
                 let Some(mut guard) = self.load_mut(page) else { return };
                 let load = &mut *guard;
-                if load.blocked || load.parsing_done || matches!(load.phase, ParsePhase::Done) {
+                if load.blocked || load.parsing_done || matches!(load.phase, ParsePhase::Done | ParsePhase::WaitForData) {
                     return;
                 }
                 let Some(parser) = load.parser.take() else { return };
@@ -4643,7 +4945,7 @@ impl Browser {
                 ParsePhase::Feed(body) => parser.feed_bytes(&body),
                 ParsePhase::Resume | ParsePhase::FinishResume => parser.resume(),
                 ParsePhase::Finish => parser.finish_bytes(),
-                ParsePhase::Done => unreachable!("checked above"),
+                ParsePhase::Done | ParsePhase::WaitForData => unreachable!("checked above"),
             };
             match self.load_mut(page) {
                 // A constructor may have started another document's load.
@@ -4656,7 +4958,16 @@ impl Browser {
                 ParseStep::NeedInput => {
                     let mut load = self.load_mut(page).expect("load");
                     match load.phase {
-                        ParsePhase::Resume => load.phase = ParsePhase::Finish,
+                        ParsePhase::Resume => {
+                            if let Some(next_chunk) = load.pending_chunks.pop_front() {
+                                load.phase = ParsePhase::Feed(next_chunk);
+                            } else if !load.stream_eof {
+                                load.phase = ParsePhase::WaitForData;
+                                return;
+                            } else {
+                                load.phase = ParsePhase::Finish;
+                            }
+                        }
                         _ => {
                             load.phase = ParsePhase::Done;
                             if let Some(mut p) = load.parser.take() {
@@ -4664,7 +4975,11 @@ impl Browser {
                             }
                             load.parsing_done = true;
                             load.speculation.end_of_parsing();
+                            let sid = load.stream_id.take();
                             drop(load);
+                            if let Some(sid) = sid {
+                                self.streaming_docs.remove(&sid);
+                            }
                             if let Some(dom) = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()) {
                                 dom.set_parser_position(None);
                                 pyro_webapi::lifecycle::set_ready_state(&dom, dom.document(), "interactive");
@@ -4675,6 +4990,56 @@ impl Browser {
                     }
                 }
             }
+        }
+    }
+
+    pub(crate) fn stream_document_chunk(&mut self, id: u64, chunk: Vec<u8>) {
+        let Some(&page) = self.streaming_docs.get(&id) else { return };
+        let resume = {
+            let Some(mut load) = self.load_mut(page) else {
+                self.streaming_docs.remove(&id);
+                return;
+            };
+            if load.stream_id != Some(id) || load.parsing_done {
+                return;
+            }
+            if matches!(load.phase, ParsePhase::WaitForData) {
+                load.phase = ParsePhase::Feed(chunk);
+                true
+            } else {
+                load.pending_chunks.push_back(chunk);
+                false
+            }
+        };
+        if resume {
+            self.continue_parsing(page);
+        }
+    }
+
+    pub(crate) fn stream_document_eof(&mut self, id: u64, sizes: Option<(u64, u64)>) {
+        let Some(page) = self.streaming_docs.remove(&id) else { return };
+        if let Some(nav) = self.doc(page).map(|p| p.nav.clone()) {
+            nav.finish_streaming_fetch(sizes);
+        }
+        let resume = {
+            let Some(mut load) = self.load_mut(page) else { return };
+            if load.stream_id != Some(id) || load.parsing_done {
+                return;
+            }
+            load.stream_eof = true;
+            if matches!(load.phase, ParsePhase::WaitForData) {
+                load.phase = if let Some(next) = load.pending_chunks.pop_front() {
+                    ParsePhase::Feed(next)
+                } else {
+                    ParsePhase::Finish
+                };
+                true
+            } else {
+                false
+            }
+        };
+        if resume {
+            self.continue_parsing(page);
         }
     }
 
@@ -4872,9 +5237,10 @@ impl Browser {
         if src_url.is_none() && !self.inline_script_allowed(page, &info, nonce.as_deref()) {
             return;
         }
-        if src_url.is_some() {
-            // A parser-blocking script is implicitly render-blocking.
-            self.block_rendering_on_script(page, node, ty == ScriptType::Classic && !info.async_ && !info.defer);
+        if src_url.is_some() || ty == ScriptType::Module {
+            // A parser-blocking script is implicitly render-blocking; inline module scripts with
+            // `blocking="render"` are explicitly render-blocking until their module graph executes.
+            self.block_rendering_on_script(page, node, src_url.is_some() && ty == ScriptType::Classic && !info.async_ && !info.defer);
         }
         match (ty, src_url) {
             (ScriptType::Classic, None) => {
@@ -4927,7 +5293,14 @@ impl Browser {
             (ScriptType::Module, None) => {
                 // The script's base URL is the document base URL when it is
                 // prepared (a `<base>` before it counts).
-                let script_base = node_base_url(&element.dom.borrow(), node).unwrap_or_else(|| base.clone());
+                let mut script_base = node_base_url(&element.dom.borrow(), node).unwrap_or_else(|| base.clone());
+                if info.crossorigin.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("use-credentials")) {
+                    script_base = format!(
+                        "{}#pyro-inline-script-{}",
+                        script_base.split('#').next().unwrap_or(&script_base),
+                        node.index()
+                    );
+                }
                 let seq = {
                     let mut l = self.load_mut(page).expect("load");
                     l.inline_module_seq += 1;
@@ -4966,14 +5339,23 @@ impl Browser {
             && opts.module.is_none_or(|ty| ty == ModuleType::JavaScript)
             && opts.crossorigin.as_deref().is_none_or(|c| !c.eq_ignore_ascii_case("use-credentials"));
         if shared {
-            // CSP: the element's own check (its nonce and parser metadata, violations at the
-            // element) before it joins the document's module fetches, which then attach its
-            // guard instead of checking the request again.
-            let guard = match self.script_csp_check(page, &url, None, opts.element, opts.parser_inserted, None, None) {
-                Ok(guard) => guard,
-                Err(error) => {
-                    self.scheduler().post(TaskSource::Networking, move |b| done(b, Err(error)));
-                    return;
+            // HTML / CSP3: if `<link rel="modulepreload">` already fetched this URL into the
+            // document's module map, `<script type="module" src="...">` reuses that entry without
+            // starting a new fetch or running a second `script-src` check (which would fail
+            // `'strict-dynamic'` on a parser-inserted `<script>`).
+            let already_preloaded = self.doc(page).is_some_and(|d| d.preloads.has_module(&url));
+            let guard = if already_preloaded {
+                None
+            } else {
+                // CSP: the element's own check (its nonce and parser metadata, violations at the
+                // element) before it joins the document's module fetches, which then attach its
+                // guard instead of checking the request again.
+                match self.script_csp_check(page, &url, None, opts.element, opts.parser_inserted, None, None) {
+                    Ok(guard) => guard,
+                    Err(error) => {
+                        self.scheduler().post(TaskSource::Networking, move |b| done(b, Err(error)));
+                        return;
+                    }
                 }
             };
             let options = self.script_fetch_options(page, &opts);
@@ -5089,6 +5471,7 @@ impl Browser {
         let loader_id = self.doc(page).map(|p| p.main_frame.loader_id.0.clone());
         let ScriptFetch {
             integrity,
+            has_integrity_attr,
             crossorigin,
             module,
             referrer_policy,
@@ -5102,6 +5485,11 @@ impl Browser {
             csp_checked,
             integrity_policy_checked,
         } = opts;
+        let integrity = integrity.or_else(|| {
+            (kind == ResourceKind::ModuleScript && !has_integrity_attr)
+                .then(|| self.doc(page).and_then(|p| p.preloads.import_map_integrity(&url)))
+                .flatten()
+        });
         let referrer = referrer.or_else(|| self.doc(page).map(|p| p.main_frame.url.clone()));
         // A module response's `Referrer-Policy` is its imports' (by its request URL).
         let module_key = (kind == ResourceKind::ModuleScript).then(|| url.clone());
@@ -5188,6 +5576,8 @@ impl Browser {
             module,
             part: None,
             accept_signature: integrity.as_deref().and_then(pyro_webapi::signature_sri::accept_signature_for),
+            ch_width: None,
+            integrity: integrity.clone(),
         };
         let cancel = self.fetch_document_resource(
             page,
@@ -5236,7 +5626,12 @@ impl Browser {
                             Some(e) => Err(e),
                             // A module script is UTF-8 whatever its charset
                             // says (HTML "fetch a single module script").
-                            None if module.is_some() => Ok(pyro_webapi::module_script::utf8_decode(&r.body)),
+                            None if module.is_some() => {
+                                if let Some(mut doc) = b.doc_mut(page) {
+                                    doc.preloads.note_script_response(&request_url, &r.url);
+                                }
+                                Ok(pyro_webapi::module_script::utf8_decode(&r.body))
+                            }
                             None => {
                                 // HTML "fetch a classic script": a response that is not CORS-same-origin
                                 // makes the script's errors muted. The URL's latest fetch decides, so a
@@ -5682,6 +6077,7 @@ impl Browser {
                 }
             }
             (ScriptType::Module, None) => {
+                self.block_rendering_on_script(page, node, false);
                 let script_base = node_base_url(&element.dom.borrow(), node).unwrap_or(base);
                 let url = self.dynamic_inline_module_identity(page, &script_base);
                 self.execute_module(page, &at_start_line(&info.inline_text, info.start_line), &url, false, Some(element), false);
@@ -5796,6 +6192,8 @@ impl Browser {
                     module: None,
                     part: None,
                     accept_signature: None,
+            ch_width: None,
+            integrity: None,
                 };
                 loader.fetch(
                     self,
@@ -5850,6 +6248,29 @@ impl Browser {
     /// "stop loading" cancels the frame's ongoing navigation and aborts its
     /// document.
     pub(crate) fn stop_loading(&mut self, page: FrameKey) {
+        // pyro: HTML § 7.4.6 "stop loading a navigable": stop descendant navigables too
+        // (WPT iframe-initially-empty-is-updated.html).
+        let children: Vec<FrameKey> = self
+            .page(page.page)
+            .and_then(|p| {
+                let parent_id = p.frames.frame(page)?.id;
+                Some(
+                    p.frames
+                        .keys()
+                        .into_iter()
+                        .filter(|&k| {
+                            k != page && p.frames.frame(k).is_some_and(|f| f.parent.as_ref() == Some(&parent_id))
+                        })
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        for child in children {
+            if let Some(state) = self.doc(child) {
+                state.nav.abort_document();
+            }
+            self.stop_loading(child);
+        }
         if self.doc(page).is_some_and(|d| d.pending_loader().is_some()) {
             // The cancelled navigation's activation goes with it.
             if let Some(state) = self.doc(page) {
@@ -5873,9 +6294,13 @@ impl Browser {
     /// "complete" in `window.stop()`, as in Chromium.
     fn abort_document_load(&mut self, page: FrameKey) {
         let Some(mut state) = self.doc_mut(page) else { return };
+        let mut removed_stream = None;
         if let Some(load) = &mut state.load {
             load.parser = None;
             load.phase = ParsePhase::Done;
+            removed_stream = load.stream_id.take();
+            load.pending_chunks.clear();
+            load.stream_eof = true;
             load.parsing_done = true;
             load.blocked = false;
             load.stylesheet_blocked_script = None;
@@ -5886,6 +6311,9 @@ impl Browser {
         state.main_frame.dom_content_loaded = true;
         state.main_frame.loaded = true;
         drop(state);
+        if let Some(sid) = removed_stream {
+            self.streaming_docs.remove(&sid);
+        }
         self.sync_root(page.page);
         // No load event comes: what waited for it is fetched now.
         self.start_dictionary_fetches(page);
@@ -6120,6 +6548,34 @@ impl Browser {
         // A redirected script is the response URL's (its base URL, for the `import()`s in it).
         let redirected = self.doc(page).and_then(|p| p.preloads.script_response_url(url));
         let url = redirected.as_deref().unwrap_or(url);
+        // HTML "create a classic script": a cross-origin no-cors classic script has a sanitized
+        // (null) base URL for relative `import()`, while still muting uncaught errors.
+        // An inline classic script with `crossorigin="use-credentials"` gets a distinct fragment on
+        // its source URL so dynamic `import()` inside it inherits `Credentials::Include` without
+        // affecting other inline scripts in the same document.
+        let sanitized_url = bindings
+            .as_ref()
+            .filter(|dom| dom.script_url_muted_exact(url))
+            .map(|dom| dom.register_sanitized_script_url(url))
+            .or_else(|| {
+                let info = element.dom.try_borrow().ok()?.script_info(element.node).ok()?;
+                if info.src.is_some()
+                    || !info.crossorigin.as_deref().is_some_and(|c| c.eq_ignore_ascii_case("use-credentials"))
+                {
+                    return None;
+                }
+                let options = ScriptFetch::of(&info).module_options(bindings.as_deref());
+                let tagged = format!(
+                    "{}#pyro-inline-script-{}",
+                    url.split('#').next().unwrap_or(url),
+                    element.node.index()
+                );
+                if let Some(mut doc) = self.doc_mut(page) {
+                    doc.preloads.set_module_options(tagged.clone(), options);
+                }
+                Some(tagged)
+            });
+        let eval_url = sanitized_url.as_deref().unwrap_or(url);
         let outer = bindings.as_ref().and_then(|dom| dom.current_script());
         if let Some(dom) = &bindings {
             dom.set_executing_classic_script(element.node);
@@ -6135,7 +6591,7 @@ impl Browser {
                 None,
             )
         });
-        eval_and_report(&scope, text, url, i32::try_from(line).unwrap_or(i32::MAX));
+        eval_and_report(&scope, text, eval_url, i32::try_from(line).unwrap_or(i32::MAX));
         drop(span);
         if let Some(dom) = &bindings {
             dom.set_current_script(outer);
@@ -6147,7 +6603,11 @@ impl Browser {
     fn add_import_map(&mut self, page: FrameKey, info: &pyro_dom::script::ScriptInfo, base: &str) {
         let Some(realm) = self.main_realm(page) else { return };
         let Ok(scope) = realm.scope() else { return };
-        register_import_map(&scope, info, base);
+        if register_import_map(&scope, info, base) {
+            if let Some(mut doc) = self.doc_mut(page) {
+                doc.preloads.merge_import_map_integrity(&info.inline_text, base);
+            }
+        }
     }
 
     /// Runs a script the network parser reached with the parser lent to the
@@ -6380,6 +6840,12 @@ impl Browser {
         external: bool,
         after: Option<Rc<dyn Fn()>>,
     ) -> bool {
+        // A redirected external module script's base URL is its response URL (HTML "fetch a single
+        // module script"), so relative static/dynamic imports resolve against the redirect target.
+        let redirected = external
+            .then(|| self.doc(page).and_then(|p| p.preloads.script_response_url(url)))
+            .flatten();
+        let url = redirected.as_deref().unwrap_or(url);
         // The module script's `crossorigin` and `referrerpolicy` go to the modules it imports, by
         // its registry key (`url`: its URL, or an inline module script's identity).
         // Its element's nonce too (CSP), read from the element.
@@ -6389,6 +6855,15 @@ impl Browser {
             Some(ScriptFetch::of(&info).module_options(bindings.as_deref()))
         });
         if let (Some(options), Some(mut doc)) = (options, self.doc_mut(page)) {
+            if !external {
+                // For an inline module script, dynamic `import()` reports the module's source URL
+                // (not its `\u{1}inline-module-N ...` registry key) as the fetch referrer.
+                if let Some((_, source_base)) = url.split_once(' ') {
+                    if source_base.contains("#pyro-inline-script-") {
+                        doc.preloads.set_module_options(source_base.to_owned(), options.clone());
+                    }
+                }
+            }
             doc.preloads.set_module_options(url.to_owned(), options);
         }
         // An inline module's `import()` names the document: its nonce is the document's
@@ -6479,6 +6954,7 @@ impl Browser {
                 // The script runs as soon as its graph is ready, with no task
                 // in between (one could deliver an event, an <object>'s load,
                 // before the script's listener for it exists).
+                let url_for_err = url.clone();
                 scope.then(
                     loaded,
                     move |s, _v| {
@@ -6489,7 +6965,7 @@ impl Browser {
                         // A graph that does not parse still runs: running it
                         // reports the error; one a fetch failed has no result.
                         if module_graph_has_script(s, e) {
-                            s.report_exception(&JsError::thrown(Persistent::new(s, e)));
+                            s.report_module_exception(&JsError::thrown(Persistent::new(s, e)), &url_for_err);
                             fire_parse_error();
                             failed(ran);
                         } else {
@@ -6639,9 +7115,11 @@ fn run_module_graph(scope: &pyro_js::Scope<'_>, bindings: Option<&Rc<pyro_webapi
     // `reported_error` (the script element's `load`) follows the report at once: another
     // script's report must not come between them.
     let thrown = reported_error.clone();
+    let root_url_1 = url.to_owned();
+    let root_url_2 = url.to_owned();
     let report = move |s: &pyro_js::Scope<'_>, e: pyro_js::Value<'_>| {
         s.note_module_evaluation_error(e);
-        s.report_exception(&JsError::thrown(Persistent::new(s, e)));
+        s.report_module_exception(&JsError::thrown(Persistent::new(s, e)), &root_url_1);
         reported_error();
     };
     let reported = match evaluated {
@@ -6652,7 +7130,7 @@ fn run_module_graph(scope: &pyro_js::Scope<'_>, bindings: Option<&Rc<pyro_webapi
                 scope.undefined(),
                 move |s, _v| {
                     s.note_module_evaluation_error(error.get(s));
-                    s.report_exception(&JsError::Thrown(error));
+                    s.report_module_exception(&JsError::Thrown(error), &root_url_2);
                     thrown();
                 },
                 |_s, _v| {},
@@ -6723,12 +7201,21 @@ fn graph_loaded(
 
 /// Registers the import map of the script `info` in `scope`'s realm (HTML "register an import
 /// map"); its problems go to the console or `error` reporting.
-fn register_import_map(scope: &pyro_js::Scope<'_>, info: &pyro_dom::script::ScriptInfo, base: &str) {
+fn register_import_map(scope: &pyro_js::Scope<'_>, info: &pyro_dom::script::ScriptInfo, base: &str) -> bool {
     // (An import map with a `src` never gets here: `external_import_map_error` fires its `error`.)
     match scope.add_import_map(&info.inline_text, base) {
-        Ok(warnings) => warnings.iter().for_each(|w| scope.console_warn(&format!("Import map: {w}"))),
-        Err(JsError::Unsupported(what)) => scope.console_warn(&format!("Ignored <script type=\"importmap\">: {what}")),
-        Err(e) => scope.report_exception(&e),
+        Ok(warnings) => {
+            warnings.iter().for_each(|w| scope.console_warn(&format!("Import map: {w}")));
+            true
+        }
+        Err(JsError::Unsupported(what)) => {
+            scope.console_warn(&format!("Ignored <script type=\"importmap\">: {what}"));
+            false
+        }
+        Err(e) => {
+            scope.report_exception(&e);
+            false
+        }
     }
 }
 
@@ -6740,7 +7227,12 @@ fn register_import_map(scope: &pyro_js::Scope<'_>, info: &pyro_dom::script::Scri
 /// prepare saw stashed in the DOM) and their `ResourceKind::Script` resource
 /// event has `Browser::script_event` start them, so a script removed, moved
 /// or stripped of its `src` by the inserting script still runs as prepared.
-pub(crate) fn prepare_inserted_script(frame: &crate::Frame, node: NodeId) {
+pub(crate) fn prepare_inserted_script(
+    frame: &crate::Frame,
+    frame_key: FrameKey,
+    node: NodeId,
+    sched: &pyro_runtime::Scheduler<Browser>,
+) {
     if frame.sandbox.scripts_disabled {
         return;
     }
@@ -6820,11 +7312,36 @@ pub(crate) fn prepare_inserted_script(frame: &crate::Frame, node: NodeId) {
                 return;
             }
             if let Ok(scope) = realm.scope() {
-                register_import_map(&scope, &info, &base);
+                if register_import_map(&scope, &info, &base) {
+                    let key = frame_key;
+                    let text = info.inline_text.clone();
+                    sched.post(TaskSource::Networking, move |b| {
+                        if let Some(mut doc) = b.doc_mut(key) {
+                            doc.preloads.merge_import_map_integrity(&text, &base);
+                        }
+                    });
+                }
             }
             return;
         }
         if info.src.is_some() || info.kind != ScriptKind::Classic || info.nomodule {
+            let empty_src = info
+                .src
+                .as_deref()
+                .is_some_and(|s| s.is_empty());
+            if empty_src
+                && matches!(info.kind, ScriptKind::Classic | ScriptKind::Module | ScriptKind::ImportMap)
+                && !info.nomodule
+            {
+                let _ = dom.add_ref(node);
+                drop(dom);
+                let b = bindings.clone();
+                sched.post(TaskSource::DomManipulation, move |_| {
+                    pyro_webapi::lifecycle::resource_loaded(&b, node, false);
+                    let _ = b.dom.borrow_mut().release(node);
+                });
+                return;
+            }
             let document = bindings.document();
             let _ = dom.stash_prepared_script(node, info, document);
             return;
@@ -6851,7 +7368,7 @@ pub(crate) fn prepare_inserted_script(frame: &crate::Frame, node: NodeId) {
     );
     realm.reenter_native_callback_hook(|| {
         if let Err(e) = scope.eval(&text, Some(&frame.base_url), line) {
-            scope.report_exception(&e);
+            scope.report_exception_with_source(&e, Some(&frame.base_url), Some(line.max(1) as u32));
         }
     });
     drop(span);
@@ -6889,6 +7406,7 @@ pub(crate) fn install_module_fetcher(sched: pyro_runtime::Scheduler<Browser>, pa
         sched,
         fetches: Rc::default(),
         worklet_credentials: None,
+        worklet_referrer_policy: None,
         worklet_modules: None,
         typed_in_flight: Rc::default(),
     })));
@@ -6927,14 +7445,15 @@ fn suggested_filename(attribute: &str, url: &str) -> String {
 /// html/semantics/scripting-1/the-script-element/microtasks/evaluation-order-1.
 fn eval_and_report(scope: &pyro_js::Scope<'_>, text: &str, url: &str, line: i32) {
     let (source, name) = (text.to_owned(), url.to_owned());
+    let fallback_line = Some(line.max(1) as u32);
     let ran = scope.in_script_frame(move |s| {
         if let Err(e) = s.eval(&source, Some(&name), line) {
-            s.report_exception(&e);
+            s.report_exception_with_source(&e, Some(&name), fallback_line);
         }
     });
     if ran.is_err() {
         if let Err(e) = scope.eval(text, Some(url), line) {
-            scope.report_exception(&e);
+            scope.report_exception_with_source(&e, Some(url), fallback_line);
         }
     }
 }
@@ -7103,7 +7622,7 @@ mod disposition_tests {
             header_csp: None,
             allow_csp_from: None,
             refresh: None,
-            content_language: None,
+            content_language: None, content_dpr: None,
             last_modified: None,
             reporting_endpoints: None, permissions_policy: None,
             connection_allowlist: None,
@@ -7124,6 +7643,7 @@ mod disposition_tests {
             partial: None,
             nosniff: false,
             opaque,
+            cors_same_origin: false,
         };
         assert!(integrity_error(&resource(false), Some(&integrity), false, "http://site.test").is_none());
         assert!(integrity_error(&resource(true), Some(&integrity), false, "http://site.test").is_some());

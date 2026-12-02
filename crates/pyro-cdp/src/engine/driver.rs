@@ -2542,6 +2542,24 @@ fn has_explicit_name(dom: &Dom, id: NodeId) -> bool {
 /// The elements an IDREF list names, in order, each once (Playwright's
 /// `getIdRefs`), or `None` without the attribute.
 pub(super) fn id_refs(dom: &Dom, doc: NodeId, id: NodeId, name: &str) -> Option<Vec<NodeId>> {
+    if let Some(explicit) = dom.aria_explicit_refs(id, name) {
+        let mut out = Vec::new();
+        for &target in explicit {
+            if !dom.is_connected(target).unwrap_or(false) {
+                continue;
+            }
+            let target = if name == "aria-owns" {
+                target
+            } else {
+                let Some(target) = dom.resolve_reference_target(target).ok().flatten() else { continue };
+                target
+            };
+            if !out.contains(&target) {
+                out.push(target);
+            }
+        }
+        return Some(out);
+    }
     let refs = attr(dom, id, name)?;
     let root = dom.root_node(id, false).unwrap_or(doc);
     let mut out = Vec::new();
@@ -2951,12 +2969,16 @@ pub(super) fn implicit_role_str(dom: &Dom, id: NodeId) -> Option<&'static str> {
         }
         "textarea" => "textbox",
         "th" => {
-            if attr(dom, id, "scope")
-                .is_some_and(|s| s.eq_ignore_ascii_case("row") || s.eq_ignore_ascii_case("rowgroup"))
-            {
+            let scope = attr(dom, id, "scope");
+            if scope.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("row") || s.eq_ignore_ascii_case("rowgroup")) {
                 "rowheader"
-            } else {
+            } else if scope.as_deref().is_some_and(|s| s.eq_ignore_ascii_case("col") || s.eq_ignore_ascii_case("colgroup")) {
                 "columnheader"
+            } else {
+                let has_td_sibling = dom.parent(id).ok().flatten().is_some_and(|tr| {
+                    dom.children(tr).ok().into_iter().flatten().any(|c| local(dom, c) == Some("td"))
+                });
+                if has_td_sibling { "rowheader" } else { "columnheader" }
             }
         }
         "time" => "time",
@@ -3228,6 +3250,28 @@ impl Names<'_> {
             || matches!(local(dom, id), Some("style" | "script" | "noscript" | "template"))
         {
             self.visited.borrow_mut().insert(id);
+            let style = self.layout.style();
+            let only_visibility_hidden = !opts.allow_hidden
+                && style.has_visibility_hidden_inherited(dom, id)
+                && !style.has_display_none(dom, id)
+                && !aria_true(dom, id, "aria-hidden")
+                && !non_slotted(dom, id)
+                && !matches!(local(dom, id), Some("style" | "script" | "noscript" | "template"))
+                && !(local(dom, id) == Some("optgroup") && closed_select(dom, id));
+            if only_visibility_hidden {
+                // AccName 2A: a `visibility: hidden` element hides its own text,
+                // but a descendant with `visibility: visible` still contributes.
+                let mut parts = Vec::new();
+                for child in dom.children(id).ok().into_iter().flatten() {
+                    if dom.node_type(child).ok() == Some(pyro_dom::NodeType::Element) {
+                        let s = self.alternative(child, child_opts);
+                        if !self.blank(&s) {
+                            parts.push(s);
+                        }
+                    }
+                }
+                return parts.join(" ");
+            }
             return String::new();
         }
         // Playwright's `getAriaLabelledByElements`: no resolvable IDREF is no
@@ -4487,10 +4531,7 @@ impl Locator {
         limit: Option<usize>,
     ) -> CdpResult<Vec<NodeId>> {
         let effective_limit = match self.nth {
-            Some(n) if n >= 0 => {
-                let nth_lim = (n as usize).saturating_add(1);
-                Some(limit.map_or(nth_lim, |l| l.min(nth_lim)))
-            }
+            Some(n) if n >= 0 => Some((n as usize).saturating_add(1)),
             Some(_) => None,
             None => limit,
         };

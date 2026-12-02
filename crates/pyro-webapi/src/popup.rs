@@ -413,10 +413,25 @@ impl PopupData {
     /// document shares with its creator), as postMessage's "/" compares them.
     fn same_origin(&self) -> bool {
         if let Some(page) = self.popup.page() {
-            // Same origin AND the same Document-Isolation-Policy: documents of one origin with different
-            // isolation are different agent clusters and never reach into each other (as the popup's own
-            // `window.opener` side decides it, `frames_same_origin`).
-            return page.origin_key() == self.page.origin_key() && page.document_isolation() == self.page.document_isolation();
+            // Same origin-domain AND the same Document-Isolation-Policy: documents of one origin
+            // with different isolation are different agent clusters and never reach into each other
+            // (matching `frames_same_origin_domain`).
+            if page.document_isolation() != self.page.document_isolation() {
+                return false;
+            }
+            let da = self.page.document_domain();
+            let db = page.document_domain();
+            return match (da, db) {
+                (Some(da), Some(db)) => {
+                    let sa = self.page.origin_key();
+                    let sb = page.origin_key();
+                    let sa = sa.split_once("://").map(|(s, _)| s);
+                    let sb = sb.split_once("://").map(|(s, _)| s);
+                    sa.is_some() && sa == sb && da == db
+                }
+                (None, None) => page.origin_key() == self.page.origin_key(),
+                _ => false,
+            };
         }
         // No document of its own (yet): only a tuple origin can be compared.
         let url = self.popup.url.borrow();
@@ -888,20 +903,53 @@ pub(crate) fn document_pip_command(popup: &PopupState, command: PopupCommand) ->
     }
 }
 
+/// Searches `page`'s open popups (and transitively popups they opened in the same browsing context group)
+/// for one whose current `window.name` (or initial `window.open` name before a script changes it) is `name`.
+/// Returns `(owner, popup)` where `owner` is the document that opened `popup`.
+pub(crate) fn find_named_popup(page: &Rc<PageDom>, name: &str) -> Option<(Rc<PageDom>, Rc<PopupState>)> {
+    let mut visited = vec![page.id()];
+    let mut queue = std::collections::VecDeque::from([page.clone()]);
+    while let Some(current) = queue.pop_front() {
+        let entries: Vec<(String, Rc<PopupState>)> = current.popups.borrow().clone();
+        for (initial_name, popup) in entries {
+            if popup.is_closed() {
+                continue;
+            }
+            let child_page = popup.page();
+            let matches = match &child_page {
+                Some(p) => {
+                    let cur = p.window_name();
+                    cur == name || (cur.is_empty() && initial_name == name)
+                }
+                None => initial_name == name,
+            };
+            if matches {
+                return Some((current, popup));
+            }
+            if let Some(child) = child_page {
+                if !visited.contains(&child.id()) {
+                    visited.push(child.id());
+                    queue.push_back(child);
+                }
+            }
+        }
+    }
+    None
+}
+
 /// A link or form of `page` targeting window name `name` (HTML "rules for choosing a navigable":
-/// an existing navigable of that name), when `page` opened a popup of that name that is still open
-/// (`window.open(url, name)`): that popup navigates to `url`, as `window.open` with the same name
-/// does. False when there is none, and the caller opens a new window.
+/// an existing navigable of that name), when `page` (or a popup it opened) has an open popup of
+/// that name: that popup navigates to `url`, as `window.open` with the same name does. False when
+/// there is none, and the caller opens a new window.
 pub fn navigate_named_popup(page: &Rc<PageDom>, name: &str, url: &str) -> bool {
-    let popup = page.popups.borrow().iter().find(|(n, p)| n.as_str() == name && !p.is_closed()).map(|(_, p)| p.clone());
-    let Some(popup) = popup else { return false };
+    let Some((owner, popup)) = find_named_popup(page, name) else { return false };
     // Connection-Allowlist: the link's navigation is a connection of this document; a refused one
     // leaves the popup where it is (and opens no other window).
     if crate::csp::allowlist_refuses_navigation(page, url) {
         return true;
     }
     popup.note_navigator(page, url);
-    page.popup_command(
+    owner.popup_command(
         popup,
         PopupCommand::OpenNamed {
             url: url.to_owned(),

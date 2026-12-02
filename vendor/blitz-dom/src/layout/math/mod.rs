@@ -221,7 +221,7 @@ pub(crate) fn kind_by_name(local: &LocalName) -> Option<MathKind> {
         "mtr" => MathKind::Table(TableKind::Row),
         "mlabeledtr" => MathKind::Table(TableKind::LabeledRow),
         "mtd" => MathKind::Table(TableKind::Cell),
-        "annotation" | "annotation-xml" | "mprescripts" | "none" | "mglyph" | "malignmark" | "maligngroup" => return None,
+        "annotation" | "annotation-xml" | "mglyph" | "malignmark" | "maligngroup" => return None,
         _ => MathKind::Row,
     })
 }
@@ -321,7 +321,8 @@ pub(crate) fn construct_math(doc: &mut BaseDocument, node_id: NodeId, children: 
         MathKind::Padded => padded::construct(doc, node_id, kind, children),
         MathKind::Table(_) => table::construct(doc, node_id, kind, children),
         MathKind::Operator => operator::construct(doc, node_id, kind, children),
-        MathKind::Space | MathKind::Token => false,
+        MathKind::Space => true,
+        MathKind::Token => false,
     };
     if built {
         doc.nodes[node_id].flags.insert(NodeFlags::IS_MATH_BOX);
@@ -372,6 +373,9 @@ pub(crate) fn build_children_in(doc: &BaseDocument, node_id: NodeId, children: &
                 if display.is_contents() {
                     return false;
                 }
+                if child.primary_styles().is_some_and(|s| s.get_box().float.is_floating()) {
+                    return false;
+                }
                 if display.outside() == DisplayOutside::Inline && child.is_or_contains_block() {
                     return false;
                 }
@@ -408,6 +412,15 @@ impl LayoutPassState<'_> {
     /// height where given (a stretched operator), laid out as an independent formatting context.
     #[inline(never)]
     pub(crate) fn measure_math_child(&mut self, child: NodeId, known: Size<Option<f32>>) -> ChildMetrics {
+        self.measure_math_child_with_oofs(child, known, None)
+    }
+
+    pub(crate) fn measure_math_child_with_oofs(
+        &mut self,
+        child: NodeId,
+        known: Size<Option<f32>>,
+        mut out_oofs: Option<&mut Vec<(NodeId, taffy::OofCandidates)>>,
+    ) -> ChildMetrics {
         let margin = self.nodes[child].layout_style().margin().resolve_or_zero(None, resolve_calc_value);
         let inputs = LayoutInput {
             run_mode: RunMode::PerformLayout,
@@ -419,7 +432,12 @@ impl LayoutPassState<'_> {
             available_space: Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent },
             vertical_margins_are_collapsible: taffy::Line::FALSE,
         };
-        let output = self.compute_child_layout(taffy_node_id(child), inputs);
+        let mut output = self.compute_child_layout(taffy_node_id(child), inputs);
+        if let Some(oofs) = out_oofs.as_deref_mut()
+            && !output.oof_candidates.is_empty()
+        {
+            oofs.push((child, output.oof_candidates.take()));
+        }
         // A child without a baseline has one at its bottom border edge (Chromium's
         // `FirstBaselineOrSynthesize`).
         let baseline = mspace_ascent(&self.nodes[child])
@@ -427,6 +445,7 @@ impl LayoutPassState<'_> {
         let ascent = margin.top + baseline;
         let descent = output.size.height + margin.top + margin.bottom - ascent;
         let element = self.nodes[child].element_data();
+        let (ink_ascent, ink_descent) = token_ink_extents(&self.nodes[child], &margin).unwrap_or((ascent, descent));
         let metrics = ChildMetrics {
             id: child,
             margin,
@@ -434,6 +453,8 @@ impl LayoutPassState<'_> {
             overflow: output.scrollable_overflow_rect,
             ascent,
             descent,
+            ink_ascent,
+            ink_descent,
             italic_correction: element.map_or(0.0, |element| element.math_italic_correction),
             kind: element.and_then(|element| element.math_kind),
         };
@@ -483,7 +504,11 @@ impl LayoutPassState<'_> {
         let listed: Vec<NodeId> = self.nodes[dom_id].layout_children.borrow().as_ref().map(|c| c.to_vec()).unwrap_or_default();
         let Some(ctx) = self.math_context(dom_id, kind, inputs.parent_size.width) else { return LayoutOutput::HIDDEN };
         let (flow, out_of_flow): (Vec<NodeId>, Vec<NodeId>) = listed.into_iter().partition(|&child| !self.nodes[child].is_out_of_flow());
-        let mut metrics: Vec<ChildMetrics> = flow.iter().map(|&child| self.measure_math_child(child, Size::NONE)).collect();
+        let mut child_oofs: Vec<(NodeId, taffy::OofCandidates)> = Vec::new();
+        let mut metrics: Vec<ChildMetrics> = flow
+            .iter()
+            .map(|&child| self.measure_math_child_with_oofs(child, Size::NONE, Some(&mut child_oofs)))
+            .collect();
         // The operators of a row stretch to the row's children (Core § 3.2.4.2): an `msqrt`, an
         // `mpadded` and a cell lay their children out as a row.
         if matches!(kind, MathKind::Row | MathKind::Sqrt | MathKind::Padded | MathKind::Table(TableKind::Cell)) {
@@ -498,7 +523,7 @@ impl LayoutPassState<'_> {
             MathKind::Table(_) => table::layout(self, dom_id, kind, &ctx, &metrics),
             MathKind::Operator => operator::layout(self, dom_id, kind, &ctx, &metrics),
             // (The fraction has its own `ChildLayout`; a token or space is no math box.)
-            MathKind::Row | MathKind::Fraction | MathKind::Space | MathKind::Token => row::layout_row(&ctx, &metrics),
+            MathKind::Row | MathKind::Fraction | MathKind::Space | MathKind::Token => row::layout_row_with_spacing(self, &ctx, &metrics),
         };
 
         // The box: `width`, `height`, `min-*`, `max-*` and `box-sizing` resolved against the
@@ -527,6 +552,7 @@ impl LayoutPassState<'_> {
             // A table cell centres its content in the width the column gives it (`text-align: center`).
             || kind == MathKind::Table(TableKind::Cell);
         let centre = if centred { ((content_box_width - layout.content_width) / 2.0).max(0.0) } else { 0.0 };
+        let mut placed_rects: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(layout.children.len());
         for (order, placement) in layout.children.iter().enumerate() {
             let metrics = &placement.metrics;
             let inline = placement.inline_offset + centre;
@@ -539,9 +565,10 @@ impl LayoutPassState<'_> {
                     style.border().resolve_or_zero(None, resolve_calc_value),
                 )
             };
+            let location = Point { x: left + metrics.margin.left, y: top + metrics.margin.top };
             let child_layout = taffy::Layout {
                 order: order as u32,
-                location: Point { x: left + metrics.margin.left, y: top + metrics.margin.top },
+                location,
                 size: metrics.size,
                 scrollable_overflow_rect: metrics.overflow,
                 scrollbar_size: Size::ZERO,
@@ -550,7 +577,26 @@ impl LayoutPassState<'_> {
                 margin: metrics.margin,
             };
             self.set_unrounded_layout(taffy_node_id(metrics.id), &child_layout);
+            if metrics.size.width > 0.0 && metrics.size.height > 0.0 {
+                placed_rects.push((location.x, location.y, location.x + metrics.size.width, location.y + metrics.size.height));
+            }
+            for (cid, oofs) in &mut child_oofs {
+                if *cid == metrics.id && !oofs.is_empty() {
+                    oofs.translate(location);
+                    output.oof_candidates.append(oofs);
+                }
+            }
         }
+        let mut overlap = false;
+        'check: for (i, &a) in placed_rects.iter().enumerate() {
+            for &b in &placed_rects[i + 1..] {
+                if a.0 < b.2 && b.0 < a.2 && a.1 < b.3 && b.1 < a.3 {
+                    overlap = true;
+                    break 'check;
+                }
+            }
+        }
+        self.nodes[dom_id].flags.set(crate::node::NodeFlags::FLOW_BOXES_OVERLAP, overlap);
 
         // Out-of-flow children are positioned by their containing block: their static position is
         // the content box's start.
@@ -565,6 +611,8 @@ impl LayoutPassState<'_> {
                     static_position,
                 });
             }
+        }
+        if !output.oof_candidates.is_empty() {
             output.oof_positioning_area = Some(OofPositioningArea {
                 size: output.size - ctx.border.sum_axes(),
                 offset: Point { x: ctx.border.left, y: ctx.border.top },
@@ -575,6 +623,45 @@ impl LayoutPassState<'_> {
         }
         output
     }
+}
+
+/// MathML Core § 3.2.1: ink ascent and descent of a MathML token element (`mi`, `mn`, `mtext`,
+/// `ms`) from the exact bounding boxes of its shaped glyphs (plus vertical margin), or `None` for
+/// non-token boxes or tokens without glyph outlines.
+fn token_ink_extents(node: &Node, margin: &taffy::Rect<f32>) -> Option<(f32, f32)> {
+    use skrifa::MetadataProvider as _;
+    use skrifa::instance::{LocationRef, Size as SkrifaSize};
+    use skrifa::raw::TableProvider as _;
+    let element = node.element_data()?;
+    if element.name.ns != ns!(mathml) || kind_by_name(&element.name.local) != Some(MathKind::Token) {
+        return None;
+    }
+    let inline = element.inline_layout_data.as_ref()?;
+    let mut max_ascent: f32 = 0.0;
+    let mut max_descent: f32 = 0.0;
+    let mut found = false;
+    for line in inline.layout.lines() {
+        for item in line.items() {
+            let parley::PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
+            let run = glyph_run.run();
+            let font = run.font();
+            let font_size = run.font_size();
+            let Ok(font_ref) = skrifa::FontRef::from_index(font.data.as_ref(), font.index) else {
+                continue;
+            };
+            let upem = font_ref.head().ok().map(|h| f32::from(h.units_per_em())).filter(|&u| u > 0.0)?;
+            let scale = font_size / upem;
+            let metrics = font_ref.glyph_metrics(SkrifaSize::unscaled(), LocationRef::default());
+            for glyph in glyph_run.glyphs() {
+                if let Some(bounds) = metrics.bounds(skrifa::GlyphId::new(glyph.id)) {
+                    max_ascent = max_ascent.max((bounds.y_max * scale).max(0.0));
+                    max_descent = max_descent.max((-bounds.y_min * scale).max(0.0));
+                    found = true;
+                }
+            }
+        }
+    }
+    found.then_some((margin.top + max_ascent, margin.bottom + max_descent))
 }
 
 #[cfg(test)]

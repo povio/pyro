@@ -272,6 +272,7 @@ pub fn fetch_dest(destination: Destination) -> &'static str {
         | Destination::EventSource
         | Destination::Beacon
         | Destination::CompressionDictionary
+        | Destination::Prefetch
         | Destination::Other => "empty",
     }
 }

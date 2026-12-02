@@ -58,7 +58,10 @@ pub struct ConnectionAllowlist {
     /// which [`ConnectionAllowlist::subsumed_by`] compares: a pattern's own text is all there is to
     /// compare two patterns by.
     entries: Vec<(char, String)>,
+    /// Allowlist items formatted for WebRTC `connection-allowlist` reports (`response-origin` resolved to its origin).
+    report_allowlist: Vec<String>,
     allow_redirects: bool,
+    block_webrtc: bool,
     report_to: Option<String>,
     disposition: Disposition,
     /// The header value as delivered (the violation's `original_policy`).
@@ -211,10 +214,12 @@ impl ConnectionAllowlist {
         let (items, params) = parse_inner_list(value)?;
         let mut matchers = Vec::new();
         let mut entries: Vec<(char, String)> = Vec::new();
+        let mut report_allowlist: Vec<String> = Vec::new();
         for item in items {
             match item {
                 Item::Token(token) if token == "response-origin" => {
                     if let url::Origin::Tuple(scheme, host, port) = response_url.origin() {
+                        report_allowlist.push(response_url.origin().ascii_serialization());
                         matchers.push(Matcher::Origin { scheme, host: host.to_string(), port });
                         entries.push(('o', String::new()));
                     }
@@ -223,6 +228,7 @@ impl ConnectionAllowlist {
                 // A pattern that does not parse allows nothing.
                 Item::Str(pattern) => {
                     if let Some(matcher) = compile(&pattern) {
+                        report_allowlist.push(pattern.clone());
                         matchers.push(matcher);
                         entries.push(('p', pattern));
                     }
@@ -230,15 +236,17 @@ impl ConnectionAllowlist {
             }
         }
         let mut allow_redirects = false;
+        let mut block_webrtc = false;
         let mut report_to = None;
         for (key, param) in params {
             match (key.as_str(), param) {
                 ("redirects", Param::Token(t)) => allow_redirects = t == "allow",
+                ("webrtc", Param::Token(t)) => block_webrtc = t == "block",
                 ("report-to", Param::Token(t) | Param::Str(t)) => report_to = Some(t),
                 _ => {}
             }
         }
-        Some(ConnectionAllowlist { matchers, entries, allow_redirects, report_to, disposition, text: value.trim().to_owned() })
+        Some(ConnectionAllowlist { matchers, entries, report_allowlist, allow_redirects, block_webrtc, report_to, disposition, text: value.trim().to_owned() })
     }
 
     /// Whether this list allows nothing `required` does not: each of its entries is one of
@@ -354,6 +362,33 @@ impl ConnectionPolicy {
         }
         outcome
     }
+
+    /// Checks whether WebRTC connections are blocked by this policy, returning `(blocked, reports)`.
+    pub fn check_webrtc(&self) -> (bool, Vec<WebRtcAllowlistReport>) {
+        let mut blocked = false;
+        let mut reports = Vec::new();
+        for list in self.enforce.iter().chain(self.report_only.iter()) {
+            if list.block_webrtc {
+                if list.disposition == Disposition::Enforce {
+                    blocked = true;
+                }
+                reports.push(WebRtcAllowlistReport {
+                    allowlist: list.report_allowlist.clone(),
+                    disposition: list.disposition,
+                    report_to: list.report_to.clone(),
+                });
+            }
+        }
+        (blocked, reports)
+    }
+}
+
+/// One WebRTC violation report from a `Connection-Allowlist` (`webrtc=block`) list.
+#[derive(Debug, Clone)]
+pub struct WebRtcAllowlistReport {
+    pub allowlist: Vec<String>,
+    pub disposition: Disposition,
+    pub report_to: Option<String>,
 }
 
 #[cfg(test)]

@@ -1598,7 +1598,29 @@ impl BaseDocument {
 
     /// pyro: whether the document has scroll pseudo-elements (markers, groups, buttons).
     pub fn uses_scroll_markers(&self) -> bool {
-        !self.scroll_pseudo_owners.is_empty() || !self.scroll_target_groups.is_empty()
+        self.scroll_marker_groups || !self.scroll_pseudo_owners.is_empty() || !self.scroll_target_groups.is_empty()
+    }
+
+    /// pyro: the links of `scroll-target-group: auto` groups and their target-state bitmask
+    /// (bit 0 = `:target-current`, bit 1 = `:target-before`, bit 2 = `:target-after`), so DOM
+    /// selector matching (`element.matches(':target-current')`) agrees with the layout engine.
+    pub fn scroll_target_states(&self) -> Vec<(NodeId, u8)> {
+        use style::selector_parser::{TARGET_AFTER, TARGET_BEFORE, TARGET_CURRENT};
+        let mut out = Vec::new();
+        for (_, links) in &self.scroll_target_groups {
+            for &link in links {
+                let Some(state) = self.nodes.get(link).and_then(|n| n.element_data()).map(|d| d.element_state) else {
+                    continue;
+                };
+                let bits = (state.contains(TARGET_CURRENT) as u8)
+                    | ((state.contains(TARGET_BEFORE) as u8) << 1)
+                    | ((state.contains(TARGET_AFTER) as u8) << 2);
+                if bits != 0 {
+                    out.push((link, bits));
+                }
+            }
+        }
+        out
     }
 
     pub fn update_scroll_marker_states(&mut self) {

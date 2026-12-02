@@ -90,6 +90,12 @@ const UNPARSED: &[&str] = &[
     "-webkit-hyphens",
     "-webkit-line-clamp",
     "-webkit-mask",
+    "-webkit-mask-box-image",
+    "-webkit-mask-box-image-outset",
+    "-webkit-mask-box-image-repeat",
+    "-webkit-mask-box-image-slice",
+    "-webkit-mask-box-image-source",
+    "-webkit-mask-box-image-width",
     "-webkit-mask-image",
     "-webkit-mask-position",
     "-webkit-mask-repeat",
@@ -556,8 +562,15 @@ impl StyleData {
     /// The declarations of `text` that can change what `name` reads (those
     /// setting one of its longhands), as a block's text.
     fn relevant(text: &str, name: &str) -> Option<String> {
-        let relevant: Vec<Declaration> =
-            parse_declarations(text).into_iter().filter(|d| declarations::overlaps(&d.name, name)).collect();
+        let relevant: Vec<Declaration> = pyro_dom::style::parse_declarations(text)
+            .into_iter()
+            .filter_map(|mut d| {
+                if !d.name.starts_with("--") {
+                    d.name.make_ascii_lowercase();
+                }
+                declarations::overlaps(&d.name, name).then_some(d)
+            })
+            .collect();
         (!relevant.is_empty()).then(|| {
             let mut block = serialize_declarations(&relevant);
             // No `;` after the last declaration: a url, string or block left open at the end of the source
@@ -2412,6 +2425,8 @@ pub struct Constructed {
     /// The sheet of an `@import` rule (`CSSImportRule.styleSheet`), not a
     /// constructed one: its URL and the rule that imports it.
     import: Option<ImportInfo>,
+    /// Explicit base URL for resolving relative `url(...)` values (e.g. CSS module's response URL).
+    base_url: Option<String>,
 }
 
 pub struct ImportInfo {
@@ -2445,6 +2460,31 @@ impl Constructed {
             media: RefCell::new(media_text(&media)),
             disabled: Cell::new(disabled),
             import: None,
+            base_url: None,
+        })
+    }
+
+    fn new_with_base(page: &Rc<PageDom>, media: String, disabled: bool, base_url: Option<String>) -> Rc<Constructed> {
+        static NEXT_SHEET: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT_SHEET.fetch_add(1, Ordering::Relaxed);
+        Rc::new(Constructed {
+            id,
+            page: Rc::downgrade(page),
+            document: page.document(),
+            identity: IdentityKey((1 << 56) | (1 << 52), id),
+            model: Rc::new(SheetModel {
+                source: RefCell::default(),
+                edited: Cell::new(false),
+                list: RuleList::default(),
+                namespaces: RefCell::default(),
+                checked: Cell::new(0),
+                margins: RefCell::default(),
+                generation: Cell::new(None),
+            }),
+            media: RefCell::new(media_text(&media)),
+            disabled: Cell::new(disabled),
+            import: None,
+            base_url,
         })
     }
 
@@ -2480,6 +2520,7 @@ impl Constructed {
             media: RefCell::new(media),
             disabled: Cell::new(false),
             import: Some(ImportInfo { href, rule, opaque, key }),
+            base_url: None,
         });
         sheet.model.list.replace(rules);
         sheet
@@ -2491,11 +2532,20 @@ impl Constructed {
         let source = self.model.source.borrow();
         let media = self.media.borrow();
         if self.disabled.get() || source.is_empty() {
-            "".into()
-        } else if media.is_empty() {
-            source.as_str().into()
+            return "".into();
+        }
+        let resolved;
+        let text: &str = match self.base_url.as_deref() {
+            Some(base) => {
+                resolved = resolve_css_urls(&source, base);
+                &resolved
+            }
+            None => source.as_str(),
+        };
+        if media.is_empty() {
+            text.into()
         } else {
-            format!("@media {media} {{\n{source}\n}}").into()
+            format!("@media {media} {{\n{text}\n}}").into()
         }
     }
 
@@ -2851,12 +2901,79 @@ impl JsClass for MediaList {
 /// The `default` export of a CSS module script (HTML "create a CSS module
 /// script"): a constructed sheet of the realm's document holding `text`'s
 /// rules, as `new CSSStyleSheet()` + `replaceSync(text)` makes it.
-pub fn module_sheet<'s>(s: &Scope<'s>, text: &str) -> JsResult<Object<'s>> {
+pub fn module_sheet<'s>(s: &Scope<'s>, text: &str, base_url: Option<&str>) -> JsResult<Object<'s>> {
     let page = crate::target::page_of(s)?;
-    let sheet = Constructed::new(&page, String::new(), false);
+    let sheet = Constructed::new_with_base(&page, String::new(), false, base_url.map(str::to_owned));
     sheet.replace(text);
     let key = sheet.identity;
     s.wrap::<CssStyleSheet>(SheetData { owner: SheetOwner::Constructed(sheet), flag: None }, Some(key))
+}
+
+/// Resolves relative `url(...)` values in `source` against `base` (for CSS modules and
+/// constructed sheets with an explicit base URL).
+fn resolve_css_urls(source: &str, base: &str) -> String {
+    let Ok(base) = url::Url::parse(base) else { return source.to_owned() };
+    let mut parser = cssparser::Parser::new(source);
+    let mut out = String::with_capacity(source.len());
+    let mut copied = 0usize;
+    fn walk(
+        parser: &mut cssparser::Parser<'_>,
+        source: &str,
+        base: &url::Url,
+        out: &mut String,
+        copied: &mut usize,
+    ) {
+        while !parser.is_exhausted() {
+            let start = parser.position().byte_index();
+            let Ok(tok) = parser.next_including_whitespace_and_comments().cloned() else { break };
+            match tok {
+                cssparser::Token::UnquotedUrl(u) => {
+                    let end = parser.position().byte_index();
+                    if let Ok(resolved) = base.join(u.as_ref()) {
+                        out.push_str(&source[*copied..start]);
+                        out.push_str("url(");
+                        let mut quoted = String::new();
+                        cssparser::serialize_string(resolved.as_str(), &mut quoted).unwrap();
+                        out.push_str(&quoted);
+                        out.push(')');
+                        *copied = end;
+                    }
+                }
+                cssparser::Token::Function(ref f) if f.eq_ignore_ascii_case("url") => {
+                    let inner: Result<Option<String>, cssparser::ParseError<()>> = parser.parse_nested_block(|p| {
+                        let s = p.expect_string().ok().map(|s| s.to_string());
+                        while p.next_including_whitespace_and_comments().is_ok() {}
+                        Ok(s)
+                    });
+                    let end = parser.position().byte_index();
+                    if let Ok(Some(u)) = inner {
+                        if let Ok(resolved) = base.join(&u) {
+                            out.push_str(&source[*copied..start]);
+                            out.push_str("url(");
+                            let mut quoted = String::new();
+                            cssparser::serialize_string(resolved.as_str(), &mut quoted).unwrap();
+                            out.push_str(&quoted);
+                            out.push(')');
+                            *copied = end;
+                        }
+                    }
+                }
+                cssparser::Token::CurlyBracketBlock
+                | cssparser::Token::SquareBracketBlock
+                | cssparser::Token::ParenthesisBlock
+                | cssparser::Token::Function(_) => {
+                    let _: Result<(), cssparser::ParseError<()>> = parser.parse_nested_block(|p| {
+                        walk(p, source, base, out, copied);
+                        Ok(())
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+    walk(&mut parser, source, &base, &mut out, &mut copied);
+    out.push_str(&source[copied..]);
+    out
 }
 
 fn constructed_wrapper<'s>(s: &Scope<'s>, c: &Rc<Constructed>) -> JsResult<Object<'s>> {
@@ -3340,7 +3457,7 @@ const ADOPTED_FACTORY: &str = "lpAdoptedSheetsArray";
 const ADOPTED_JS: &str = r#"(function (target, check, sync) {
   'use strict';
   const index = (k) => typeof k === 'string' && String(k >>> 0) === k && (k >>> 0) !== 4294967295;
-  return new Proxy(target, {
+  return new Proxy(target, Object.assign(Object.create(null), {
     set(t, k, v, r) {
       if (index(k)) {
         if (+k > t.length) return false;
@@ -3378,7 +3495,7 @@ const ADOPTED_JS: &str = r#"(function (target, check, sync) {
       }
       return Reflect.deleteProperty(t, k);
     },
-  });
+  }));
 })"#;
 
 /// The constructed sheet `v` is, if `scope` (a document or shadow root) may

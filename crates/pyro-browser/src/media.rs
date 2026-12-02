@@ -97,6 +97,8 @@ impl Browser {
             module: None,
             part,
             accept_signature: None,
+            ch_width: None,
+            integrity: None,
         };
         resource_loader.fetch_cancellable(
             self,
@@ -105,7 +107,7 @@ impl Browser {
                 if b.doc(page).is_some_and(|p| p.main_frame.loader_id == loader) {
                     done(result.and_then(|r| {
                         // CORS-checked (a `crossorigin` request), or same origin.
-                        let clean = cors || (!r.opaque && b.image_origin_clean(page, &r.url));
+                        let clean = cors || r.cors_same_origin || (!r.opaque && b.image_origin_clean(page, &r.url));
                         if track && (r.opaque || !clean || (r.nosniff && !r.mime.split(';').next().unwrap_or("").trim().eq_ignore_ascii_case("text/vtt"))) {
                             return Err("text track response is not readable".into());
                         }

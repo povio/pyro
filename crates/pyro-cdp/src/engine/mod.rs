@@ -377,6 +377,8 @@ struct PopupOpen {
     referrer_policy: Option<pyro_net::ReferrerPolicy>,
     /// The serialized origin ("null" when opaque) of the document that called `window.open`.
     initiator_origin: String,
+    /// The `PageDom::id` of the document that requested the popup.
+    initiator_document: Option<u64>,
     /// The `window.open` ran with a user activation (URL text directives of its first load).
     user_gesture: bool,
     /// The popup sandboxing flag set the creator hands the window (`Sandbox::to_bits`).
@@ -414,7 +416,7 @@ pub(crate) struct PageState {
     /// the opener's object it closed.
     pub(crate) popup_ticket: Option<std::rc::Rc<pyro_webapi::PopupTicket>>,
     /// The referrer source, its policy and the initiating document's origin of a popup's first navigation.
-    popup_referrer: Option<(Option<String>, Option<pyro_net::ReferrerPolicy>, String)>,
+    popup_referrer: Option<(Option<String>, Option<pyro_net::ReferrerPolicy>, String, Option<u64>)>,
     /// The opener of a popup (a link or `window.open`) that has committed no
     /// document of its own yet, its initial about:blank one aside. A
     /// download its navigation turns into is the opener's, and the popup
@@ -1640,7 +1642,7 @@ impl Host for EngineHost {
         }
         if let Some(state) = self.pages.get_mut(&page) {
             state.popup_ticket = ticket;
-            state.popup_referrer = creation.map(|c| (c.referrer.clone(), c.referrer_policy, c.initiator_origin.clone()));
+            state.popup_referrer = creation.map(|c| (c.referrer.clone(), c.referrer_policy, c.initiator_origin.clone(), c.initiator_document));
             state.uncommitted_popup_of = Some(opener);
         }
         if self.pages.get(&opener).is_some_and(|state| state.network.log.is_some()) {
@@ -1692,7 +1694,7 @@ impl Host for EngineHost {
 
     fn set_popup_navigation_referrer(&mut self, page: PageKey, referrer: Option<(Option<String>, pyro_net::ReferrerPolicy, String)>) {
         if let Some(state) = self.pages.get_mut(&page) {
-            state.popup_referrer = referrer.map(|(source, policy, initiator)| (source, Some(policy), initiator));
+            state.popup_referrer = referrer.map(|(source, policy, initiator)| (source, Some(policy), initiator, None));
         }
     }
 
@@ -1711,10 +1713,12 @@ impl Host for EngineHost {
     fn navigate(&mut self, page: PageKey, url: &str) -> CdpResult<()> {
         let id = self.pages.get(&page).ok_or_else(|| CdpError::server("page is gone"))?.id;
         let mut opts = pyro_browser::NavigateOpts::address_bar(url);
-        if let Some((referrer, policy, initiator)) = self.pages.get_mut(&page).and_then(|s| s.popup_referrer.take()) {
+        if let Some((referrer, policy, initiator, initiator_doc)) = self.pages.get_mut(&page).and_then(|s| s.popup_referrer.take()) {
             opts.referrer = referrer;
             opts.referrer_policy = policy;
             opts.initiator_origin = Some(initiator);
+            opts.initiator_document = initiator_doc;
+            opts.reason = pyro_browser::NavigationReason::Script;
         }
         let result = self.thread.browser.navigate(id, opts);
         self.thread.browser.checkpoint();

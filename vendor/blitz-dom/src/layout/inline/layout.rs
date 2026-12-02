@@ -852,10 +852,10 @@ impl LayoutPassState<'_> {
                     let claims = stylo_taffy::convert::inline_containing_block_claims(&style);
                     // pyro: not a split inline's: its parent lays its boxes out
                     // (`split_inline_containing_block`).
-                    if claims.absolute && !(ancestor.is_split_inline() && self.split_inline_contains_absolute(id)) {
+                    if claims.absolute && !(ancestor.is_split_inline() && self.split_inline_claims(id).absolute) {
                         flags |= StyleFlags::SPAN_ABSOLUTE_CB;
                     }
-                    if claims.fixed {
+                    if claims.fixed && !(ancestor.is_split_inline() && self.split_inline_claims(id).fixed) {
                         flags |= StyleFlags::SPAN_FIXED_CB;
                     }
                 }
@@ -2871,7 +2871,7 @@ impl LayoutPassState<'_> {
                 };
                 // pyro: a split inline's box spans its head, its block-level content and its tail:
                 // its parent lays the box out (`split_inline_containing_block`).
-                if self.nodes[span].is_split_inline() && self.split_inline_contains_absolute(span) {
+                if self.nodes[span].is_split_inline() && self.split_inline_claims(span).for_position(candidate.position) {
                     continue;
                 }
                 let Some((x, y, width, height)) = span_padding_box(&self.nodes, &inline_layout, span, scale) else {
@@ -3238,41 +3238,56 @@ fn span_padding_box(
 }
 
 impl LayoutPassState<'_> {
-    /// pyro: whether the split inline `span` is the containing block of absolutely positioned
-    /// boxes (it is positioned; `split_inline_containing_block`, in the logical axes layout runs
+    /// pyro: which out-of-flow positions the split inline `span` is a containing block for
+    /// (positioned inlines for `absolute`; inlines with `filter`/`transform`/etc. for both
+    /// `absolute` and `fixed`; `split_inline_containing_block`, in the logical axes layout runs
     /// in, so vertical writing modes too).
-    pub(crate) fn split_inline_contains_absolute(&self, span: NodeId) -> bool {
-        use style::computed_values::position::T as Position;
-        self.nodes[span].primary_styles().is_some_and(|style| {
-            style.clone_position() != Position::Static
-        })
+    pub(crate) fn split_inline_claims(&self, span: NodeId) -> taffy::ContainingBlockClaims {
+        self.nodes[span]
+            .primary_styles()
+            .map_or(taffy::ContainingBlockClaims::NONE, |style| {
+                stylo_taffy::convert::inline_containing_block_claims(&style)
+            })
     }
 
     /// pyro: whether a layout child of `parent` is a split inline that is a containing block
-    /// ([`Self::split_inline_contains_absolute`]).
+    /// ([`Self::split_inline_claims`]).
     pub(crate) fn has_positioned_split_inline_child(&self, parent: NodeId) -> bool {
         self.nodes[parent].layout_children.borrow().as_ref().is_some_and(|children| {
-            children
-                .iter()
-                .any(|&child| self.nodes[child].is_split_inline() && self.split_inline_contains_absolute(child))
+            children.iter().any(|&child| {
+                if !self.nodes[child].is_split_inline() {
+                    return false;
+                }
+                let claims = self.split_inline_claims(child);
+                claims.absolute || claims.fixed
+            })
         })
     }
 
-    /// pyro: the split inline that is the containing block of the absolutely positioned box
-    /// `box_id`, when it is a layout child of `parent`: the box's nearest positioned ancestor.
-    pub(crate) fn split_inline_holding(&self, parent: NodeId, box_id: NodeId) -> Option<NodeId> {
-        use style::computed_values::position::T as Position;
+    /// pyro: the split inline that is the containing block of the out-of-flow box `box_id`
+    /// (`position`), when it is a layout child of `parent`: the box's nearest containing-block
+    /// ancestor for `position`.
+    pub(crate) fn split_inline_holding(
+        &self,
+        parent: NodeId,
+        box_id: NodeId,
+        position: taffy::Position,
+    ) -> Option<NodeId> {
         let mut current = self.nodes[box_id].parent;
         while let Some(id) = current {
             if id == parent {
                 return None;
             }
             let node = &self.nodes[id];
-            if node.primary_styles().is_some_and(|style| style.clone_position() != Position::Static) {
-                return (node.is_split_inline()
-                    && node.layout_parent.get() == Some(parent)
-                    && self.split_inline_contains_absolute(id))
-                .then_some(id);
+            if let Some(style) = node.primary_styles() {
+                let claims = if node.is_split_inline() {
+                    stylo_taffy::convert::inline_containing_block_claims(&style)
+                } else {
+                    stylo_taffy::convert::containing_block_claims(&style)
+                };
+                if claims.for_position(position) {
+                    return (node.is_split_inline() && node.layout_parent.get() == Some(parent)).then_some(id);
+                }
             }
             current = node.parent;
         }

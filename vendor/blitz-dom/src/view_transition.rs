@@ -49,6 +49,7 @@ impl Geometry {
 
 struct BoxNode {
     samples: Vec<(usize,f64)>,
+    scripted: String,
     public_pseudo: String,
     id: NodeId,
     pseudo: PseudoElement,
@@ -136,7 +137,13 @@ impl BaseDocument {
         let mut css = String::new();
         let filter = self.resolved_style_value(target, "backdrop-filter");
         if !filter.is_empty() && filter != "none" { css.push_str("backdrop-filter:"); css.push_str(&filter); css.push(';'); }
-        for (property, initial) in [("mix-blend-mode", "normal"), ("text-orientation", "mixed"), ("color-scheme", "normal")] {
+        for (property, initial) in [
+            ("mix-blend-mode", "normal"),
+            ("writing-mode", "horizontal-tb"),
+            ("direction", "ltr"),
+            ("text-orientation", "mixed"),
+            ("color-scheme", "normal"),
+        ] {
             let value = self.resolved_style_value(target, property);
             if !value.is_empty() && value != initial { css.push_str(property); css.push(':'); css.push_str(&value); css.push(';'); }
         }
@@ -154,6 +161,17 @@ impl BaseDocument {
             saved.insert((origin, name), css);
         }
         if saved.is_empty() { self.transition_group_styles = None; }
+    }
+
+    /// pyro: remembers the `view-transition-class` atoms of the elements captured in the old state
+    /// of the transition rooted at `origin`, for an exit group whose element is gone from the new state.
+    pub fn set_transition_old_classes(&mut self, origin: NodeId, entries: Vec<(String, Vec<style::Atom>)>) {
+        let saved = self.transition_group_classes.get_or_insert_with(Default::default);
+        saved.retain(|(root, _), _| *root != origin);
+        for (name, classes) in entries.into_iter().filter(|(_, classes)| !classes.is_empty()).take(512) {
+            saved.insert((origin, name), classes);
+        }
+        if saved.is_empty() { self.transition_group_classes = None; }
     }
 
     pub fn transition_animation_styles(&self, origin: NodeId) -> Option<Vec<(usize, String, Arc<ComputedValues>)>> {
@@ -198,6 +216,60 @@ impl BaseDocument {
         }
         self.refresh_transition_scope(Some(origin))
     }
+
+    /// pyro: applies scripted Web Animations (`element.animate(..., { pseudoElement: '::view-transition-*' })`)
+    /// to the matching transition pseudo-element boxes of `origin`.
+    pub fn set_transition_scripted(&mut self, origin: NodeId, values: &[(String, String)]) -> bool {
+        let Some(tree) = self.transition_trees.as_mut().and_then(|trees| trees.get_mut(&origin)) else { return false; };
+        if values.len() > 1024 { return false; }
+        let mut changed = false;
+        for item in &mut tree.nodes {
+            if !item.scripted.is_empty() {
+                item.scripted.clear();
+                changed = true;
+            }
+        }
+        for (pseudo, css) in values {
+            if let Some(node) = tree.nodes.iter_mut().find(|n| &n.public_pseudo == pseudo) {
+                node.scripted.push_str(css);
+                changed = true;
+            }
+        }
+        if changed {
+            self.refresh_transition_scope(Some(origin))
+        } else {
+            true
+        }
+    }
+    /// Marks live view-transition participants as grouping (`NodeFlags::IN_VIEW_TRANSITION`)
+    /// during live-image recording so elements whose `view-transition-name` was cleared during the
+    /// animation still flatten `transform-style: preserve-3d` (CSS View Transitions 1 § 3.1).
+    pub fn set_transition_participants_grouping(&mut self, ids: &[NodeId], active: bool) -> bool {
+        let mut needs_refresh = false;
+        for &id in ids {
+            let Some(node) = self.nodes.get_mut(id) else { continue };
+            let had = node.flags.contains(crate::node::NodeFlags::IN_VIEW_TRANSITION);
+            if active {
+                node.flags.insert(crate::node::NodeFlags::IN_VIEW_TRANSITION);
+            } else {
+                node.flags.remove(crate::node::NodeFlags::IN_VIEW_TRANSITION);
+            }
+            if had != active
+                && node.primary_styles().is_some_and(|s| {
+                    s.get_box().transform_style == style::computed_values::transform_style::T::Preserve3d
+                        && &**s.get_view_transition_name().value.as_atom() == "none"
+                })
+            {
+                needs_refresh = true;
+            }
+        }
+        if needs_refresh && let Some(root_id) = self.try_root_element().map(|n| n.id) {
+            self.resolve_transition_transforms(root_id);
+            self.build_transition_paint_tree(root_id);
+        }
+        needs_refresh
+    }
+
     pub fn clear_transition_tree(&mut self, origin: NodeId) {
         let Some(trees) = self.transition_trees.as_mut() else {
             return;
@@ -210,7 +282,16 @@ impl BaseDocument {
             saved.retain(|(root, _), _| *root != origin);
             if saved.is_empty() { self.transition_group_styles = None; }
         }
+        if let Some(saved) = self.transition_group_classes.as_mut() {
+            saved.retain(|(root, _), _| *root != origin);
+            if saved.is_empty() { self.transition_group_classes = None; }
+        }
         if let Some(tree) = removed {
+            for target in tree.live_participants {
+                if let Some(node) = self.nodes.get_mut(target) {
+                    node.flags.remove(crate::node::NodeFlags::IN_VIEW_TRANSITION);
+                }
+            }
             for node in tree.nodes.into_iter().rev() {
                 self.remove_node_from_tree(node.id);
             }
@@ -227,20 +308,28 @@ impl BaseDocument {
         let scale = self.viewport().scale_f64();
         let mut descriptors = vec![(ViewTransition, 0, String::new(), String::from("::view-transition"))];
         let mut generated = Vec::new();
+        let origin_scope = self.nodes.get(origin).and_then(|n| style::dom::TElement::containing_shadow(&n).map(|s| s.id));
         for part in participants {
             let classes = part
                 .target
                 .and_then(|id| self.nodes.get(id))
                 .and_then(|node| {
-                    node.primary_styles().map(|style| {
-                        style
-                            .get_view_transition_class()
-                            .value
-                            .iter()
-                            .take(33)
-                            .map(|item| item.0.clone())
-                            .collect::<Vec<_>>()
+                    node.primary_styles().and_then(|style| {
+                        let vtc = style.get_view_transition_class();
+                        (vtc.scope.get_shadow_root_for_scoped(node).map(|sr| sr.id) == origin_scope).then(|| {
+                            vtc.value
+                                .iter()
+                                .take(33)
+                                .map(|item| item.0.clone())
+                                .collect::<Vec<_>>()
+                        })
                     })
+                })
+                .or_else(|| {
+                    self.transition_group_classes
+                        .as_ref()
+                        .and_then(|saved| saved.get(&(origin, part.name.clone())))
+                        .cloned()
                 })
                 .unwrap_or_default();
             let arg = PseudoElement::transition_box_argument(&part.name, &classes)?;
@@ -259,10 +348,24 @@ impl BaseDocument {
             if both {
                 css.push_str("animation-name:-ua-view-transition-group-anim-");
                 cssparser::serialize_identifier(&part.name, &mut css).ok()?;
+                let mut from_css = part.old?.declarations(scale);
+                let old_filter = self
+                    .transition_group_styles
+                    .as_ref()
+                    .and_then(|saved| saved.get(&(origin, part.name.clone())))
+                    .and_then(|s| s.strip_prefix("backdrop-filter:"))
+                    .and_then(|rest| rest.split(';').next());
+                if let Some(filter) = old_filter {
+                    from_css.push_str("backdrop-filter:");
+                    from_css.push_str(filter);
+                    from_css.push(';');
+                } else if css.contains("backdrop-filter:") {
+                    from_css.push_str("backdrop-filter:none;");
+                }
                 generated.push((
                     descriptors.len(),
                     style::Atom::from(format!("-ua-view-transition-group-anim-{}", part.name)),
-                    part.old?.declarations(scale),
+                    from_css,
                 ));
             }
             let group = descriptors.len();
@@ -329,12 +432,17 @@ impl BaseDocument {
             self.note_tracked_style(id, &style);
             self.nodes[id].stylo_element_data_mut().ensure_init_mut().styles.primary = Some(style);
             self.nodes[id].update_layout_styles();
-            nodes.push(BoxNode { id, pseudo, declarations, samples:Vec::new(), public_pseudo, only_child });
+            nodes.push(BoxNode { id, pseudo, declarations, samples: Vec::new(), scripted: String::new(), public_pseudo, only_child });
         }
         let count = nodes.len();
         let group_frames = generated.into_iter().map(|(index, name, css)| (nodes[index].id, (name, css))).collect();
         self.layout_transition_tree(origin, nodes[0].id);
-        let live_participants = participants.iter().filter(|part| part.new.is_some()).filter_map(|part| part.target).collect();
+        let live_participants: Vec<NodeId> = participants.iter().filter(|part| part.new.is_some()).filter_map(|part| part.target).collect();
+        for &target in &live_participants {
+            if let Some(node) = self.nodes.get_mut(target) {
+                node.flags.insert(crate::node::NodeFlags::IN_VIEW_TRANSITION);
+            }
+        }
         self.transition_trees.get_or_insert_with(Default::default).insert(origin, Tree { nodes, group_frames, live_participants });
         Some(count)
     }
@@ -344,7 +452,15 @@ impl BaseDocument {
             let viewport = self.viewport();
             let scale = viewport.scale_f64() as f32;
             taffy::Size { width: viewport.window_size.0 as f32 / scale, height: viewport.window_size.1 as f32 / scale }
-        } else { self.nodes[origin].final_layout().size };
+        } else {
+            // pyro: CSS View Transitions 2: a scoped `::view-transition` is positioned in its
+            // scope element's padding box (its containing block for `position: absolute; inset: 0`).
+            let layout = self.nodes[origin].final_layout();
+            taffy::Size {
+                width: (layout.size.width - layout.border.left - layout.border.right).max(0.0),
+                height: (layout.size.height - layout.border.top - layout.border.bottom).max(0.0),
+            }
+        };
         let space = size.map(taffy::AvailableSpace::Definite);
         let mut state = crate::layout::LayoutPassState::new(self);
         #[cfg(feature = "writing-mode")]
@@ -508,7 +624,37 @@ impl BaseDocument {
                     && let Some(style) =
                         self.transition_cascade(*origin, parent, item.pseudo.clone(), item.declarations.as_ref(), item.only_child)
                 {
-                    let Some(style) = self.sample_transition_style(*origin,parent,item.pseudo.clone(),style,&item.samples,tree.group_frames.get(&item.id),&mut budget) else { complete = false; break; };
+                    let Some(mut style) = self.sample_transition_style(*origin,parent,item.pseudo.clone(),style,&item.samples,tree.group_frames.get(&item.id),&mut budget) else { complete = false; break; };
+                    if !item.scripted.is_empty() {
+                        let block = Arc::new(self.guard.wrap(style::properties::declaration_block::parse_style_attribute(
+                            &item.scripted,
+                            &self.url.url_extra_data(),
+                            None,
+                            self.stylist.quirks_mode(),
+                            style::stylesheets::CssRuleType::Style,
+                        )));
+                        let _thread = crate::stylo::LayoutThreadScope::enter();
+                        if let Some(parent_style) = self.nodes.get(parent).and_then(|n| n.primary_styles()) {
+                            let guard = self.guard.read();
+                            let guards = StylesheetGuards::same(&guard);
+                            if let Some(rules) = self.stylist.rule_tree().update_rule_at_level(
+                                CascadeLevel::new(CascadeOrigin::Animations),
+                                LayerOrder::root(),
+                                Some(block.borrow_arc()),
+                                style.rules(),
+                                &guards,
+                                &mut false,
+                            ) {
+                                style = self.stylist.compute_pseudo_element_style_with_inputs(
+                                    CascadeInputs { rules: Some(rules), ..Default::default() },
+                                    &item.pseudo,
+                                    &guards,
+                                    Some(&parent_style),
+                                    Some(&self.nodes[*origin]),
+                                );
+                            }
+                        }
+                    }
                     self.note_tracked_style(item.id, &style);
                     self.nodes[item.id].stylo_element_data_mut().ensure_init_mut().styles.primary = Some(style);
                     self.nodes[item.id].update_layout_styles();

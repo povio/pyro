@@ -106,6 +106,8 @@ pub(super) struct ImageLayerStyles<'a> {
     /// pyro: image pixels per CSS px (the `<resolution>` of an `image-set()` option; 1
     /// otherwise): a raster image's natural size is its pixel size divided by it.
     pub resolution: f32,
+    /// pyro: slot for `paint()` worklet image lookup in `BaseDocument::paint_worklet_images`.
+    pub paint_slot: blitz_dom::PaintWorkletSlot,
 }
 
 impl<'a> ImageLayerStyles<'a> {
@@ -118,6 +120,7 @@ impl<'a> ImageLayerStyles<'a> {
             stylo_image: &bg_styles.background_image.0[idx],
             image_data: image_data.get(idx).and_then(Option::as_ref),
             resolution: 1.0,
+            paint_slot: blitz_dom::PaintWorkletSlot::Background(idx),
             position_x: get_cyclic(&bg_styles.background_position_x.0, idx),
             position_y: get_cyclic(&bg_styles.background_position_y.0, idx),
             repeat: get_cyclic(&bg_styles.background_repeat.0, idx),
@@ -145,6 +148,7 @@ impl<'a> ImageLayerStyles<'a> {
             stylo_image: &svg_styles.mask_image.0[idx],
             image_data: image_data.get(idx).and_then(Option::as_ref),
             resolution: 1.0,
+            paint_slot: blitz_dom::PaintWorkletSlot::Mask(idx),
             position_x: get_cyclic(&svg_styles.mask_position_x.0, idx),
             position_y: get_cyclic(&svg_styles.mask_position_y.0, idx),
             repeat: get_cyclic(&svg_styles.mask_repeat.0, idx),
@@ -180,6 +184,9 @@ impl ElementCx<'_, '_> {
     }
 
     pub(super) fn draw_background(&self, scene: &mut impl PaintScene) {
+        if self.context.cloned_box_painted.borrow().contains(&self.node.id) {
+            return;
+        }
         // pyro: a checkbox, radio button or range input in its native appearance paints no author
         // background (Chromium draws the widget alone; `appearance: none` draws the box).
         use blitz_dom::local_name;
@@ -190,6 +197,19 @@ impl ElementCx<'_, '_> {
             })
             && !self.native_appearance_none()
         {
+            return;
+        }
+        // pyro: CSS UI 4 § 7.1.1: a native text field whose border and background are not set in
+        // the author or user origin keeps its native Field background, ignoring animation or
+        // transition-origin `background-color` (WPT appearance-animation-002,
+        // appearance-transition-003).
+        if self.native_textfield() {
+            let color = if self.dark_color_scheme() {
+                Color::from_rgb8(45, 45, 45)
+            } else {
+                Color::WHITE
+            };
+            scene.fill(Fill::NonZero, self.transform, color, None, &self.frame.border_box_path());
             return;
         }
         let style = self.style.clone();
@@ -726,8 +746,9 @@ impl ElementCx<'_, '_> {
                 warn!("Implement image layer drawing for ImageLightDark")
             }
             GenericImage::PaintWorklet(_) => {
-                #[cfg(feature = "tracing")]
-                warn!("Implement image layer drawing for Image::PaintWorklet")
+                if let Some(raster) = self.dom.paint_worklet_images.get(&(self.node.id, layer.paint_slot)) {
+                    self.draw_raster_image_data(scene, layer, area, raster, BackgroundSizeComputeMode::Auto);
+                }
             }
             // pyro: `cross-fade()` (CSS Images 4 § 2.6): its images (and colours, as images of
             // that colour) each drawn as the layer would draw it, weighted by its percentage
@@ -1272,7 +1293,7 @@ impl ElementCx<'_, '_> {
         // the right in `vertical-rl` (WPT css-tables `paint/col-paint-vrl-rtl`).
         let vertical = self.node.primary_styles().and_then(|style| {
             let wm = style.writing_mode;
-            wm.is_vertical().then(|| (!wm.is_vertical_lr(), self.frame.border_box.width() / self.scale))
+            wm.is_vertical().then(|| (!wm.is_vertical_lr(), self.node.final_layout().size.width as f64))
         });
         (!columns.is_empty() && !rows.is_empty()).then_some(TablePartRects { columns, rows, vertical })
     }
@@ -1413,8 +1434,9 @@ impl ElementCx<'_, '_> {
         // may lack an intrinsic width, height, and/or aspect ratio, so each is
         // passed separately (usvg's resolved `Tree::size` is only used as the
         // source coordinate space of the rendered tree).
-        let intrinsic_width = svg.intrinsic_width().filter(|w| w.is_finite() && *w > 0.0);
-        let intrinsic_height = svg.intrinsic_height().filter(|h| h.is_finite() && *h > 0.0);
+        let zoom = self.style.effective_zoom.value();
+        let intrinsic_width = svg.intrinsic_width().filter(|w| w.is_finite() && *w > 0.0).map(|w| w * zoom);
+        let intrinsic_height = svg.intrinsic_height().filter(|h| h.is_finite() && *h > 0.0).map(|h| h * zoom);
         let aspect_ratio = match (intrinsic_width, intrinsic_height) {
             (Some(w), Some(h)) => Some(w / h),
             _ => svg.viewbox_aspect_ratio(),
@@ -1548,7 +1570,24 @@ impl ElementCx<'_, '_> {
         let ImageData::Raster(image_data) = &bg_image.image else {
             return;
         };
+        let unoriented = blitz_dom::util::image_unoriented(&self.style) && image_data.orientation != 1;
+        let (image_width, image_height) = image_data.shown_size(unoriented);
+        let zoom = self.style.effective_zoom.value();
+        let size_mode = BackgroundSizeComputeMode::Size(
+            image_width as f32 * zoom / layer.resolution,
+            image_height as f32 * zoom / layer.resolution,
+        );
+        self.draw_raster_image_data(scene, layer, area, image_data, size_mode);
+    }
 
+    fn draw_raster_image_data(
+        &self,
+        scene: &mut impl PaintScene,
+        layer: &ImageLayerStyles,
+        area: Rect,
+        image_data: &blitz_dom::node::RasterImageData,
+        size_mode: BackgroundSizeComputeMode,
+    ) {
         let image_rendering = self.style.clone_image_rendering();
         let quality = to_image_quality(image_rendering);
 
@@ -1564,10 +1603,7 @@ impl ElementCx<'_, '_> {
             layer,
             origin_rect.width() / self.scale,
             origin_rect.height() / self.scale,
-            BackgroundSizeComputeMode::Size(
-                image_width as f32 / layer.resolution,
-                image_height as f32 / layer.resolution,
-            ),
+            size_mode,
         );
 
         let bg_pos = (bg_pos.to_vec2() * self.scale).to_point();
@@ -1602,7 +1638,7 @@ impl ElementCx<'_, '_> {
             return;
         }
 
-        let mut brush = to_peniko_image(image_data, quality);
+        let mut brush = to_peniko_image(image_data, quality, self.context.dom.image_time_ms());
         // pyro: an axis that does not repeat stops at the image's edge, as in Chromium: sampling
         // past it (a scaled image's edge pixels) wrapped the opposite edge's pixels in. `repeat`
         // and `round` tiles are one repeating fill, their seams sampled across (Chromium's image
@@ -1701,8 +1737,9 @@ impl ElementCx<'_, '_> {
                 {
                     return false;
                 }
-                let width = svg.intrinsic_width().filter(|w| w.is_finite() && *w > 0.0);
-                let height = svg.intrinsic_height().filter(|h| h.is_finite() && *h > 0.0);
+                let zoom = self.style.effective_zoom.value();
+                let width = svg.intrinsic_width().filter(|w| w.is_finite() && *w > 0.0).map(|w| w * zoom);
+                let height = svg.intrinsic_height().filter(|h| h.is_finite() && *h > 0.0).map(|h| h * zoom);
                 let ratio = match (width, height) {
                     (Some(w), Some(h)) => Some(w / h),
                     _ => svg.viewbox_aspect_ratio(),
@@ -2342,4 +2379,122 @@ impl TablePartRects {
             Some((true, width)) => Rect::new(width - ys.1, xs.0, width - ys.0, xs.1),
         }
     }
+}
+
+/// pyro: one `paint()` worklet image box collected from a laid-out [`BaseDocument`].
+pub struct PaintWorkletBox {
+    pub node_id: NodeId,
+    pub slot: blitz_dom::PaintWorkletSlot,
+    pub name: String,
+    pub arguments: Vec<String>,
+    /// Concrete object size in CSS px.
+    pub width: f64,
+    pub height: f64,
+}
+
+/// pyro: collects every `GenericImage::PaintWorklet` in `doc` (background-image, border-image,
+/// mask-image) with its exact concrete object size in CSS px.
+pub fn collect_paint_worklets(
+    doc: &blitz_dom::BaseDocument,
+    mut inline_size: impl FnMut(NodeId) -> Option<(f64, f64)>,
+) -> Vec<PaintWorkletBox> {
+    let mut out = Vec::new();
+    let scale = doc.viewport().scale_f64();
+    let viewport = doc.viewport().window_size;
+    let vp_w = viewport.0 as f64 / scale;
+    let vp_h = viewport.1 as f64 / scale;
+
+    for (node_id, node) in doc.tree().iter() {
+        let Some(element) = node.element_data() else { continue };
+        let Some(style) = node.primary_styles() else { continue };
+        let layout = node.final_layout();
+        let (border_w, border_h) = if layout.size.width == 0.0 && layout.size.height == 0.0 {
+            inline_size(node_id).unwrap_or((0.0, 0.0))
+        } else {
+            (layout.size.width as f64, layout.size.height as f64)
+        };
+        let padding_w = (border_w - layout.border.left as f64 - layout.border.right as f64).max(0.0);
+        let padding_h = (border_h - layout.border.top as f64 - layout.border.bottom as f64).max(0.0);
+        let content_w = (padding_w - layout.padding.left as f64 - layout.padding.right as f64).max(0.0);
+        let content_h = (padding_h - layout.padding.top as f64 - layout.padding.bottom as f64).max(0.0);
+
+        let origin_size = |origin: BoxModelBox, attachment: StyloBackgroundAttachment| -> (f64, f64) {
+            if attachment == StyloBackgroundAttachment::Fixed {
+                return (vp_w, vp_h);
+            }
+            match origin {
+                BoxModelBox::BorderBox | BoxModelBox::NoClip => (border_w, border_h),
+                BoxModelBox::PaddingBox => (padding_w, padding_h),
+                BoxModelBox::ContentBox => (content_w, content_h),
+            }
+        };
+
+        let bg = style.get_background();
+        for (idx, image) in bg.background_image.0.iter().enumerate() {
+            if let GenericImage::PaintWorklet(pw) = image {
+                let layer = ImageLayerStyles::from_background(bg, &element.background_images, idx);
+                let (ow, oh) = origin_size(layer.origin, layer.attachment);
+                let (_, mut size) = compute_layer_position_and_size(&layer, ow, oh, BackgroundSizeComputeMode::Auto);
+                let BackgroundRepeat(rx, ry) = layer.repeat;
+                if *rx == BackgroundRepeatKeyword::Round && size.width > 0.0 && ow > 0.0 {
+                    size.width = ow / (ow / size.width).round().max(1.0);
+                }
+                if *ry == BackgroundRepeatKeyword::Round && size.height > 0.0 && oh > 0.0 {
+                    size.height = oh / (oh / size.height).round().max(1.0);
+                }
+                if size.width > 0.0 && size.height > 0.0 {
+                    out.push(PaintWorkletBox {
+                        node_id,
+                        slot: blitz_dom::PaintWorkletSlot::Background(idx),
+                        name: pw.name.to_string(),
+                        arguments: pw.arguments.iter().map(|a| a.css.clone()).collect(),
+                        width: size.width,
+                        height: size.height,
+                    });
+                }
+            }
+        }
+
+        let border = style.get_border();
+        if let GenericImage::PaintWorklet(pw) = &border.border_image_source {
+            let bb = Rect::new(0.0, 0.0, border_w, border_h);
+            let widths = kurbo::Insets::new(
+                layout.border.left as f64,
+                layout.border.top as f64,
+                layout.border.right as f64,
+                layout.border.bottom as f64,
+            );
+            let area = super::border_image::image_area(bb, widths, 1.0, &border.border_image_outset);
+            if area.width() > 0.0 && area.height() > 0.0 {
+                out.push(PaintWorkletBox {
+                    node_id,
+                    slot: blitz_dom::PaintWorkletSlot::BorderImage,
+                    name: pw.name.to_string(),
+                    arguments: pw.arguments.iter().map(|a| a.css.clone()).collect(),
+                    width: area.width(),
+                    height: area.height(),
+                });
+            }
+        }
+
+        let svg = style.get_svg();
+        for (idx, image) in svg.mask_image.0.iter().enumerate() {
+            if let GenericImage::PaintWorklet(pw) = image {
+                let layer = ImageLayerStyles::from_svg(svg, &element.mask_images, idx);
+                let (ow, oh) = origin_size(layer.origin, layer.attachment);
+                let (_, size) = compute_layer_position_and_size(&layer, ow, oh, BackgroundSizeComputeMode::Auto);
+                if size.width > 0.0 && size.height > 0.0 {
+                    out.push(PaintWorkletBox {
+                        node_id,
+                        slot: blitz_dom::PaintWorkletSlot::Mask(idx),
+                        name: pw.name.to_string(),
+                        arguments: pw.arguments.iter().map(|a| a.css.clone()).collect(),
+                        width: size.width,
+                        height: size.height,
+                    });
+                }
+            }
+        }
+    }
+    out
 }

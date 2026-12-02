@@ -40,6 +40,7 @@ const SCRIPT: &str = r#"((estimate, directory, directorySlot, window, secure) =>
         if (result[2]) usageDetails.fileSystem = result[2];
         if (result[3]) usageDetails.caches = result[3];
         if (result[4]) usageDetails.indexedDB = result[4];
+        if (result[5]) usageDetails.serviceWorkerRegistrations = result[5];
         return PromiseC.resolve({ quota: result[1], usage: result[0], usageDetails });
       } catch (e) {
         return PromiseC.reject(e);
@@ -106,7 +107,11 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
         let default_files = storage.opfs_usage(&area);
         let default_idb = storage.indexed_db().usage(&area);
         let default_caches = storage.caches().usage(&area);
-        let default_usage = storage.usage(&area) as u64 + default_files + default_idb + default_caches;
+        let sw_usage = page
+            .context_services()
+            .service_workers
+            .storage_usage(&key.origin, page.cookie_partition_key().as_deref());
+        let default_usage = storage.usage(&area) as u64 + default_files + default_idb + default_caches + sw_usage;
         drop(storage);
         let named = catalog.usage(&key);
         Ok(s.array(&[
@@ -115,6 +120,7 @@ fn module<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Object<'s>> {
             s.number((default_files + named.file_system) as f64),
             s.number((default_caches + named.caches) as f64),
             s.number((default_idb + named.indexed_db) as f64),
+            s.number(sw_usage as f64),
         ])?.value())
     })?;
     let estimate = Persistent::new(s, estimate.value());

@@ -60,6 +60,9 @@ pub(crate) struct PopoverState {
     previously_focused: RefCell<FxHashMap<NodeId, NodeId>>,
     /// Popovers being shown or hidden ("popover showing or hiding").
     busy: RefCell<FxHashSet<NodeId>>,
+    /// Computed `(select appearance, ::picker(select) appearance)` at the moment each select's
+    /// picker opened; if either changes while open, the picker closes (HTML customizable select).
+    select_picker_appearances: RefCell<FxHashMap<NodeId, (String, String)>>,
     /// How many closing `beforetoggle` events are being fired by the hide steps right now: a
     /// popover cannot be shown from one (Chrome throws InvalidStateError from `showPopover()`,
     /// so a handler cannot reopen or open what the hide in progress is closing).
@@ -747,10 +750,9 @@ pub(crate) fn source_option<'s>(s: &pyro_js::Scope<'s>, v: pyro_js::Value<'s>) -
 
 // ----- select pickers ------------------------------------------------------------------
 
-/// Whether `select` shows a picker of its own: a customizable select (computed `appearance:
-/// base-select`) rendering as a drop-down box (not `multiple`, display size 1), enabled and
-/// connected.
-pub(crate) fn has_select_picker(page: &PageDom, select: NodeId) -> bool {
+/// Whether `select` renders as a drop-down box (not `multiple`, display size 1), enabled and
+/// connected (so it has a picker that can open and match `:open`).
+pub(crate) fn is_dropdown_select(page: &PageDom, select: NodeId) -> bool {
     let dom = page.dom.borrow();
     if !is_html(&dom, select, "select")
         || !dom.is_connected(select).unwrap_or(false)
@@ -758,31 +760,104 @@ pub(crate) fn has_select_picker(page: &PageDom, select: NodeId) -> bool {
     {
         return false;
     }
-    if dom.has_attribute(select, "multiple").unwrap_or(false) {
-        return false;
-    }
-    let size = dom.get_attribute(select, "size").ok().flatten().and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(1);
-    size <= 1 && page.layout().computed_style_value(&dom, select, "appearance") == "base-select"
+    let multiple = dom.has_attribute(select, "multiple").unwrap_or(false);
+    let size = dom
+        .get_attribute(select, "size")
+        .ok()
+        .flatten()
+        .and_then(|s| s.trim().parse::<u32>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(if multiple { 4 } else { 1 });
+    size <= 1
 }
 
-/// Opens a customizable select's picker. The picker is an auto popover: auto popovers that do
-/// not hold the select close first, light dismiss, a close request, an auto popover or a dialog
-/// shown later close it. The selected option takes the focus, as in Chromium.
+/// Whether `select` shows a customizable picker of its own (computed `appearance: base-select`)
+/// rendering as a drop-down box (not `multiple`, display size 1), enabled and connected.
+pub(crate) fn has_select_picker(page: &PageDom, select: NodeId) -> bool {
+    if !is_dropdown_select(page, select) {
+        return false;
+    }
+    let dom = page.dom.borrow();
+    page.layout().computed_style_value(&dom, select, "appearance") == "base-select"
+}
+
+fn select_picker_appearance_pair(page: &Rc<PageDom>, select: NodeId) -> (String, String) {
+    let dom = page.dom.borrow();
+    let layout = page.layout();
+    let select_app = layout.computed_style_value(&dom, select, "appearance");
+    let picker_app = layout.computed_pseudo_style_value(
+        &dom,
+        select,
+        &pyro_dom::stylo::PseudoElement::PickerSelect,
+        "appearance",
+    );
+    (select_app, picker_app)
+}
+
+/// Closes any open `<select>` picker whose `<select>` or `::picker(select)` computed `appearance`
+/// changed since the picker opened (HTML customizable select).
+pub fn check_select_picker_appearances(page: &Rc<PageDom>) {
+    let tracked: Vec<(NodeId, (String, String))> = page
+        .popover
+        .select_picker_appearances
+        .borrow()
+        .iter()
+        .map(|(&id, pair)| (id, pair.clone()))
+        .collect();
+    for (select, expected) in tracked {
+        if !page.dom.borrow().is_select_picker_open(select) {
+            page.popover.select_picker_appearances.borrow_mut().remove(&select);
+            continue;
+        }
+        if select_picker_appearance_pair(page, select) != expected {
+            hide_select_picker(page, select, false);
+        }
+    }
+}
+
+/// Opens a select's picker. The picker is an auto popover: auto popovers that do not hold the
+/// select close first, light dismiss, a close request, an auto popover or a dialog shown later
+/// close it. For a customizable (`appearance: base-select`) select, the selected option takes the
+/// focus, as in Chromium.
 pub(crate) fn show_select_picker(page: &Rc<PageDom>, select: NodeId) {
     if page.dom.borrow().is_select_picker_open(select) {
         return;
     }
+    let customizable = has_select_picker(page, select);
+    let before_appearance = select_picker_appearance_pair(page, select);
     let ancestor = topmost_popover_ancestor(&page.dom.borrow(), select, PopoverStack::Auto, None);
     hide_all_popovers_until(page, ancestor, false, true);
     let previous = focused(page);
     if page.dom.borrow_mut().set_select_picker_open(select, true).is_err() {
         return;
     }
+    // If matching `:open` changed the `<select>` or `::picker(select)` computed `appearance`,
+    // immediately close the picker (no oscillation; WPT `switch-picker-appearance.html`).
+    if select_picker_appearance_pair(page, select) != before_appearance {
+        let _ = page.dom.borrow_mut().set_select_picker_open(select, false);
+        return;
+    }
+    page.popover.select_picker_appearances.borrow_mut().insert(select, before_appearance);
     page.popover.watchers.establish(Watcher::Element(select));
     if let Some(prev) = previous {
         page.popover.previously_focused.borrow_mut().insert(select, prev);
     }
-    let option = page.dom.borrow().selected_options(select).ok().and_then(|o| o.first().copied());
+    if !customizable {
+        return;
+    }
+    let option = {
+        let dom = page.dom.borrow();
+        dom.selected_options(select)
+            .ok()
+            .and_then(|o| o.first().copied())
+            .or_else(|| {
+                let layout = page.layout();
+                dom.select_options(select)
+                    .ok()?
+                    .into_iter()
+                    .find(|&o| !dom.is_disabled(o).unwrap_or(true) && layout.computed_style_value(&dom, o, "display") != "none")
+            })
+    };
     if let Some(option) = option {
         // (Focusing an option never scrolls the document: the picker is a popover of the top layer
         // that scrolls inside itself, and the document under it stays where it is; here the
@@ -818,6 +893,7 @@ pub(crate) fn hide_select_picker(page: &Rc<PageDom>, select: NodeId, focus_selec
         return;
     }
     let _ = page.dom.borrow_mut().set_select_picker_open(select, false);
+    page.popover.select_picker_appearances.borrow_mut().remove(&select);
     remove_watcher(page, select);
     page.popover.previously_focused.borrow_mut().remove(&select);
     let inside = focused(page).is_some_and(|f| f != select && page.dom.borrow().contains(select, f).unwrap_or(false));
@@ -862,7 +938,7 @@ pub(crate) fn select_picker_mousedown(page: &Rc<PageDom>, target: NodeId) {
     };
     if page.dom.borrow().is_select_picker_open(select) {
         hide_select_picker(page, select, true);
-    } else if has_select_picker(page, select) {
+    } else if is_dropdown_select(page, select) {
         show_select_picker(page, select);
     }
 }
@@ -1003,15 +1079,20 @@ pub(crate) fn close_request(page: &Rc<PageDom>) -> bool {
 }
 
 /// Whether the element watcher `w` takes part in a close request: an auto or hint popover, a
-/// select picker, or a dialog whose `closedby` listens to close requests.
+/// select picker, a modal dialog (even with `closedby="none"`, which absorbs Escape instead of
+/// letting it fall through to an underlying popover/dialog), or a dialog whose `closedby` listens
+/// to close requests.
 pub(crate) fn listens_for_close_request(page: &PageDom, w: NodeId) -> bool {
     let dom = page.dom.borrow();
-    dom.is_popover_showing(w) || dom.is_select_picker_open(w) || closed_by(&dom, w) != ClosedBy::None
+    dom.is_popover_showing(w)
+        || dom.is_select_picker_open(w)
+        || dom.is_modal(w)
+        || closed_by(&dom, w) != ClosedBy::None
 }
 
 /// HTML "request to close" for an element's close watcher: a popover or select picker closes, a
 /// dialog fires `cancel` (cancelable when `can_prevent`) and closes unless it was canceled.
-/// Returns false when it was canceled.
+/// Returns false when it was canceled (or blocked by `closedby="none"`).
 pub(crate) fn request_close_element(page: &Rc<PageDom>, w: NodeId, can_prevent: bool) -> bool {
     if page.dom.borrow().is_select_picker_open(w) {
         hide_select_picker(page, w, true);
@@ -1022,6 +1103,8 @@ pub(crate) fn request_close_element(page: &Rc<PageDom>, w: NodeId, can_prevent: 
             remove_watcher(page, w);
         }
         true
+    } else if closed_by(&page.dom.borrow(), w) == ClosedBy::None {
+        false
     } else {
         request_close_dialog_with(page, w, None, None, can_prevent)
     }

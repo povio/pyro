@@ -54,6 +54,9 @@ impl BaseDocument {
         let device_changed = !self.pending_device_changes.is_empty();
         self.flush_pending_device_changes();
         self.resolve_stylist(current_time_for_animations);
+        if self.nodes.quirks_mode && self.sync_quirks_body_text_color() {
+            self.resolve_stylist(current_time_for_animations);
+        }
         // pyro: sampled animations of elements styled anew resolve against that style.
         if self.resolve_sampled_animations() {
             self.resolve_stylist(current_time_for_animations);
@@ -108,7 +111,7 @@ impl BaseDocument {
     }
 
     fn has_queried_container_units(&self) -> bool {
-        !self.container_unit_nodes.is_empty()
+        (!self.container_unit_nodes.is_empty() || !self.sampled_animations.is_empty())
             && !self.nodes.container_query_sizes.lock().unwrap().is_empty()
     }
 
@@ -218,6 +221,9 @@ impl BaseDocument {
         for pass in 0..MAX_CONTAINER_PASSES {
             // we need to resolve stylist first since it will need to drive our layout bits
             self.resolve_stylist(current_time_for_animations);
+            if self.nodes.quirks_mode && self.sync_quirks_body_text_color() {
+                self.resolve_stylist(current_time_for_animations);
+            }
             // pyro: a new `content-visibility: auto` element is skipped until its relevance is
             // determined after a layout (as in Chromium).
             if pass == 0 {
@@ -268,10 +274,14 @@ impl BaseDocument {
             if pass == 0
                 && self.incremental_layout
                 && self.nodes.geometry_generation() > 0
-                && !self.has_layout_damage
+                && !self.has_layout_damage()
                 && !self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS)
                 && !self.scroll_markers_dirty
-                && (root_damage.is_empty() || root_damage == style::selector_parser::RestyleDamage::REPAINT)
+                && !self.uses_scroll_markers()
+                && !self.marker_counters_pending
+                && root_damage == style::selector_parser::RestyleDamage::REPAINT
+                && self.nodes.scroll_state_queries.lock().unwrap().is_empty()
+                && self.nodes.container_query_sizes.lock().unwrap().is_empty()
             {
                 self.resolve_deferred_tasks();
                 self.flush_pending_style_images();
@@ -425,6 +435,26 @@ impl BaseDocument {
 
         let mut subdoc_is_animating = false;
         for &node_id in &self.sub_document_nodes {
+            // pyro: propagate the `<iframe>` element's used `color-scheme` (CSS Color Adjust 1 § 2.3)
+            // and effective `zoom` (CSS Viewport) to the embedded document's viewport.
+            let (iframe_zoom, iframe_color_scheme) = {
+                use blitz_traits::shell::ColorScheme;
+                use style::values::specified::color::ColorSchemeFlags;
+                let node = &self.nodes[node_id];
+                let zoom = node.primary_styles().map_or(1.0, |s| s.effective_zoom.value().max(f32::MIN_POSITIVE));
+                let scheme = node.primary_styles().map_or(self.viewport.color_scheme, |s| {
+                    let bits = s.get_inherited_ui().color_scheme.bits;
+                    let (dark, light) = (bits.contains(ColorSchemeFlags::DARK), bits.contains(ColorSchemeFlags::LIGHT));
+                    if dark != light {
+                        if dark { ColorScheme::Dark } else { ColorScheme::Light }
+                    } else if !dark && self.page_color_scheme_is_declared() {
+                        if self.page_color_scheme_is_dark() { ColorScheme::Dark } else { ColorScheme::Light }
+                    } else {
+                        self.viewport.color_scheme
+                    }
+                });
+                (zoom, scheme)
+            };
             let node = &mut self.nodes[node_id];
             // pyro: the frame's viewport is its content box (Blitz took the border box), and a
             // frame document from the render snapshot keeps its scroll position.
@@ -447,6 +477,7 @@ impl BaseDocument {
                 .reserved_attr(crate::FRAME_ATTRIBUTE)
                 .and_then(|value| frames.lookup(value));
             let frame_effects = entry.and_then(|frame| frame_animations.get(&frame.client).cloned());
+            let frame_highlights = entry.map(|frame| frame.highlights.clone()).unwrap_or_default();
             let frame_scroll = entry
                 .map(|frame| frame.scroll)
                 .filter(|&(x, y)| x.is_finite() && y.is_finite() && (x, y) != (0.0, 0.0));
@@ -461,14 +492,52 @@ impl BaseDocument {
                 // viewport_mut handles change detection. So we just unconditionally set the values;
                 let mut sub_viewport = sub_doc.viewport_mut();
                 sub_viewport.hidpi_scale = self.viewport.hidpi_scale;
-                sub_viewport.zoom = self.viewport.zoom;
-                sub_viewport.color_scheme = self.viewport.color_scheme;
+                sub_viewport.zoom = self.viewport.zoom * iframe_zoom;
+                sub_viewport.color_scheme = iframe_color_scheme;
                 sub_viewport.input = self.viewport.input;
 
                 let viewport_scale = self.viewport.scale();
                 sub_viewport.window_size =
                     ((size.width * viewport_scale) as u32, (size.height * viewport_scale) as u32);
                 drop(sub_viewport);
+
+                // pyro: resolve the frame's custom highlights by 0-based preorder text-node index.
+                if !frame_highlights.is_empty() {
+                    let mut text_nodes = Vec::new();
+                    let mut stack = vec![sub_doc.root_node().id];
+                    while let Some(id) = stack.pop() {
+                        if let Some(n) = sub_doc.get_node(id) {
+                            if n.is_text_node() {
+                                text_nodes.push(id);
+                            }
+                            for &c in n.children.iter().rev() {
+                                stack.push(c);
+                            }
+                        }
+                    }
+                    let resolved = frame_highlights
+                        .into_iter()
+                        .filter_map(|(name, ranges)| {
+                            let ranges: Vec<crate::DomSelection> = ranges
+                                .into_iter()
+                                .filter_map(|((s_idx, s_off), (e_idx, e_off))| {
+                                    Some(crate::DomSelection {
+                                        start: (*text_nodes.get(s_idx)?, s_off as usize),
+                                        end: (*text_nodes.get(e_idx)?, e_off as usize),
+                                    })
+                                })
+                                .collect();
+                            let name = match name {
+                                Some(n) => crate::HighlightName::Custom(n),
+                                None => crate::HighlightName::TargetText,
+                            };
+                            (!ranges.is_empty()).then_some((name, ranges))
+                        })
+                        .collect();
+                    sub_doc.set_dom_highlights(resolved);
+                } else {
+                    sub_doc.set_dom_highlights(Vec::new());
+                }
 
                 // pyro: its scroll position first (its scroll timelines read it), and its
                 // animations now.
@@ -1339,6 +1408,43 @@ impl BaseDocument {
         !changed.is_empty()
     }
 
+    /// pyro: Quirks Mode "tables inherit color from body": keep `device.body_text_color()`
+    /// synced to the first `<body>` child of `<html>`, and restyle `<table>` subtrees when it
+    /// changes (e.g. after the first `<body>` is removed and a second `<body>` becomes `document.body`).
+    fn sync_quirks_body_text_color(&mut self) -> bool {
+        use markup5ever::local_name;
+        use style::color::AbsoluteColor;
+        let Some(root_el) = TDocument::as_node(&self.root_node()).first_element_child() else {
+            return false;
+        };
+        let body_id = root_el.children.iter().copied().find(|&cid| {
+            self.nodes.get(cid).is_some_and(|n| n.data.is_element_with_tag_name(&local_name!("body")))
+        });
+        let color = body_id
+            .and_then(|id| self.nodes.get(id)?.primary_styles().map(|s| *s.get_inherited_text().get_color()))
+            .unwrap_or(AbsoluteColor::BLACK);
+        if self.stylist.device().body_text_color() == color {
+            return false;
+        }
+        self.stylist.device().set_body_text_color(color);
+        let mut tables = Vec::new();
+        for (id, node) in self.nodes.iter() {
+            if node.flags.contains(NodeFlags::IS_IN_DOCUMENT)
+                && node.data.is_element_with_tag_name(&local_name!("table"))
+            {
+                tables.push(id);
+            }
+        }
+        if tables.is_empty() {
+            return false;
+        }
+        for id in tables {
+            use style::invalidation::element::restyle_hints::RestyleHint;
+            self.nodes[id].set_restyle_hint(RestyleHint::RECASCADE_SELF | RestyleHint::restyle_subtree());
+        }
+        true
+    }
+
     /// pyro: the edges each queried scroll-state container can be scrolled towards at this
     /// layout (CSS Conditional 5 § 7.3.1: the directions its user-scrollable axes have room to
     /// scroll from the current position; none for an element that is not a scroll container,
@@ -1680,6 +1786,27 @@ impl BaseDocument {
         }) && node_id != self.root_element().id
             && !self.body_overflow_goes_to_viewport(node_id))
         .then_some(layout.padding);
+        // pyro: boxes wholly in the unreachable scrollable overflow region of a scroll container
+        // (entirely before the scroll origin in either axis, after transforms / positioning) do not
+        // contribute to scrollable overflow (CSS Overflow 3 § 2.2; WPT css-overflow
+        // `scrollable-overflow-transform-009`, `overflow-outside-padding`).
+        let reversed_scroll = layout.scrollable_overflow_rect.is_reversed();
+        let is_wholly_unreachable = |r: Rect| {
+            if scroll_padding.is_none() {
+                return false;
+            }
+            let ux = if reversed_scroll.x {
+                r.x0 >= scrollport.x1 && r.x1 > scrollport.x1
+            } else {
+                r.x1 <= scrollport.x0 && r.x0 < scrollport.x0
+            };
+            let uy = if reversed_scroll.y {
+                r.y0 >= scrollport.y1 && r.y1 > scrollport.y1
+            } else {
+                r.y1 <= scrollport.y0 && r.y0 < scrollport.y0
+            };
+            ux || uy
+        };
 
         // pyro: a table's cells, transformed again only where its grid placed them or
         // they changed since the last pass (`TableContext::placed`); the others' overflow stands.
@@ -1756,13 +1883,17 @@ impl BaseDocument {
                 } else {
                     child_rect_in_self
                 };
-                overflow = unite_overflow(overflow, child_rect_in_self);
+                if !is_wholly_unreachable(child_rect_in_self) {
+                    overflow = unite_overflow(overflow, child_rect_in_self);
+                }
                 if let Some(padding) = scroll_padding {
                     let padded = self.padded_inflow_box(child_id, children, padding, scale);
                     // (A child empty in both axes adds nothing, before it is mapped into a column.)
                     if padded != Rect::ZERO {
                         let padded = if in_columns { self.nodes[node_id].column_fragments().unwrap().map_child_rect(Some(child_id), padded, scale) } else { padded };
-                        overflow = unite_overflow(overflow, padded.union(scrollport));
+                        if !is_wholly_unreachable(padded) {
+                            overflow = unite_overflow(overflow, padded.union(scrollport));
+                        }
                     }
                 }
             }
@@ -1783,7 +1914,9 @@ impl BaseDocument {
             }
             let child_rect_in_self =
                 if in_columns { self.columns_rect(node_id, child_rect_in_self, scale) } else { child_rect_in_self };
-            overflow = unite_overflow(overflow, child_rect_in_self);
+            if !is_wholly_unreachable(child_rect_in_self) {
+                overflow = unite_overflow(overflow, child_rect_in_self);
+            }
         }
         *self.nodes[node_id].hoisted_children.borrow_mut() = hoisted_children;
         for pseudo in [self.nodes[node_id].before(), self.nodes[node_id].after()] {
@@ -2237,13 +2370,21 @@ impl BaseDocument {
             _ => height,
         };
         // Text controls scroll their value whatever their `overflow`.
+        let single_line_input = editor_layout.is_some() && textarea.is_none();
         let scrolls = editor_layout.is_some()
             || style.as_ref().is_some_and(|s| {
                 s.clone_overflow_x() != style::values::computed::Overflow::Visible
                     || s.clone_overflow_y() != style::values::computed::Overflow::Visible
             });
+        // pyro: a single-line `<input>` does not scroll in the block direction, so block-end
+        // padding inflation must not cause block-axis overflow (WPT css-overflow
+        // `scrollable-overflow-padding-input`, cssom-view `client-scroll-props-input`).
+        let vertical = self.nodes[node_id].vertical_block_axis().is_some();
         let (end_x, end_y) = if scrolls {
-            (l.padding.right as f64 * scale, l.padding.bottom as f64 * scale)
+            (
+                if single_line_input && vertical { 0.0 } else { l.padding.right as f64 * scale },
+                if single_line_input && !vertical { 0.0 } else { l.padding.bottom as f64 * scale },
+            )
         } else {
             (0.0, 0.0)
         };
@@ -2256,8 +2397,11 @@ impl BaseDocument {
                 let (b0, b1) = if block_lr {
                     (x0 + offset, x0 + offset + height + end_x)
                 } else {
+                    // pyro: in `vertical-rl`, block-end is the physical left edge (not right,
+                    // which is block-start; WPT css-overflow `scroll-overflow-padding-block-001`).
+                    let end_left = if scrolls && !single_line_input { l.padding.left as f64 * scale } else { 0.0 };
                     let start = (l.size.width - l.border.right - l.padding.right - g.right) as f64 * scale - offset;
-                    (start - height - end_x, start)
+                    (start - height - end_left, start)
                 };
                 // pyro: `sideways-lr` lines run up from the content box's bottom, their end padding
                 // (a scroll container's) the top one.
@@ -2316,7 +2460,7 @@ impl BaseDocument {
         let location = layout.location.map(|v| v as f64 * scale);
         if !self.nodes[node_id].layout_data().hit_stale {
             let node = &self.nodes[node_id];
-            let hit = self.overflow_contribution(node_id, *node.hit_overflow(), layout.size, scale);
+            let hit = self.hit_overflow_contribution(node_id, *node.hit_overflow(), layout.size, scale);
             return node.hit_bound_in_parent((location.x, location.y), scale, hit);
         }
 
@@ -2394,7 +2538,7 @@ impl BaseDocument {
         data.hit_overflow = hit;
         data.hit_stale = false;
         let node = &self.nodes[node_id];
-        let hit = self.overflow_contribution(node_id, hit, layout.size, scale);
+        let hit = self.hit_overflow_contribution(node_id, hit, layout.size, scale);
         node.hit_bound_in_parent((location.x, location.y), scale, hit)
     }
 
@@ -2434,6 +2578,25 @@ impl BaseDocument {
     /// on the axes it does not clip. A scroll container keeps its content's
     /// overflow to itself. (The same for its hit bound.)
     pub fn overflow_contribution(&self, node_id: NodeId, overflow: Rect, size: taffy::Size<f32>, scale: f64) -> Rect {
+        self.overflow_contribution_inner(node_id, overflow, size, scale, true)
+    }
+
+    /// pyro: hit-test counterpart of [`Self::overflow_contribution`]: `contain: layout` without
+    /// `contain: paint` turns overflowing descendants into ink overflow rather than clipping them,
+    /// so they remain hit-testable (CSS Contain 2 § 3.2; e.g., `::scroll-marker` boxes overflowing
+    /// a `height: auto` `::scroll-marker-group`, WPT `scroll-marker-click-remove-crash`).
+    fn hit_overflow_contribution(&self, node_id: NodeId, overflow: Rect, size: taffy::Size<f32>, scale: f64) -> Rect {
+        self.overflow_contribution_inner(node_id, overflow, size, scale, false)
+    }
+
+    fn overflow_contribution_inner(
+        &self,
+        node_id: NodeId,
+        overflow: Rect,
+        size: taffy::Size<f32>,
+        scale: f64,
+        clip_layout_containment: bool,
+    ) -> Rect {
         use style::values::computed::Overflow;
         let border_box = Rect::new(0.0, 0.0, size.width as f64 * scale, size.height as f64 * scale);
         let mut out = overflow.union(border_box);
@@ -2451,12 +2614,12 @@ impl BaseDocument {
                 let display = style.clone_display();
                 display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow
             };
-            let paint_only = contain.contains(Contain::PAINT) && !contain.contains(Contain::LAYOUT) && !inline_flow;
-            if contain.intersects(Contain::LAYOUT | Contain::PAINT) && !paint_only && !inline_flow {
+            let paint_clips = contain.contains(Contain::PAINT) && !inline_flow;
+            if clip_layout_containment && contain.contains(Contain::LAYOUT) && !inline_flow {
                 return border_box;
             }
             let (ox, oy) = (style.clone_overflow_x(), style.clone_overflow_y());
-            let as_clip = |o: Overflow| if paint_only && o == Overflow::Visible { Overflow::Clip } else { o };
+            let as_clip = |o: Overflow| if paint_clips && o == Overflow::Visible { Overflow::Clip } else { o };
             let (ox, oy) = (as_clip(ox), as_clip(oy));
             let (x, y) = (ox != Overflow::Visible, oy != Overflow::Visible);
             if (x || y) && !self.body_overflow_goes_to_viewport(node_id) {
@@ -4155,7 +4318,16 @@ impl BaseDocument {
         } else {
             (size.width as f64).max(overflow.x1).max(vw)
         };
-        (width, (size.height as f64).max(overflow.y1).max(vh))
+        let scrolls_upward = root
+            .primary_styles()
+            .is_some_and(|s| s.writing_mode.is_vertical() && !s.writing_mode.is_bidi_ltr());
+        let height = if scrolls_upward {
+            let location = root.final_layout().location.y as f64;
+            ((size.height as f64) + location).max(vh) - (location + overflow.y0).min(0.0)
+        } else {
+            (size.height as f64).max(overflow.y1).max(vh)
+        };
+        (width, height)
     }
 }
 

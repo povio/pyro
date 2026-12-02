@@ -61,6 +61,9 @@ struct Store {
     /// Counts the changes to the drag data store item list, so `types` returns the same
     /// FrozenArray until one happens (HTML: "the same object ... if the list has not changed").
     version: Cell<u64>,
+    /// Live `FileList` previously returned by `DataTransfer.files`, updated in place when
+    /// `DataTransferItemList` mutates files so existing JS references stay current.
+    files_list: RefCell<Option<Persistent>>,
 }
 
 impl Store {
@@ -271,6 +274,7 @@ impl JsClass for DataTransfer {
                 }
             }
             let list = files.finish(s)?;
+            *d.store.files_list.borrow_mut() = Some(Persistent::new(s, list));
             s.set_hidden(this, FILES_LIST, list)?;
             s.set_hidden(this, FILES_KEY, s.string(&key))?;
             Ok(list)
@@ -345,6 +349,22 @@ fn item_value<'s>(s: &Scope<'s>, store: &Rc<Store>, id: u64) -> JsResult<Value<'
     Ok(s.wrap::<DataTransferItem>(ItemData { store: store.clone(), id }, Some(key))?.value())
 }
 
+fn sync_files_list<'s>(s: &Scope<'s>, store: &Store) -> JsResult<()> {
+    let Some(list) = store.files_list.borrow().as_ref().map(|p| p.get(s)) else {
+        return Ok(());
+    };
+    let entries = store.entries.borrow();
+    let readable = store.readable();
+    let mut files = FileListBuilder::new(s)?;
+    for e in entries.iter().filter(|_| readable) {
+        if let Some(f) = store.file(s, e)? {
+            files.push(f.value())?;
+        }
+    }
+    let _ = files.finish_into(s, list)?;
+    Ok(())
+}
+
 pub struct DataTransferItemList;
 impl JsClass for DataTransferItemList {
     const NAME: &'static str = "DataTransferItemList";
@@ -368,6 +388,7 @@ impl JsClass for DataTransferItemList {
                 let object = Some(Persistent::new(s, a.get(0)));
                 let id =
                     l.store.push(f.mime.clone(), Kind::File { bytes: f.bytes.clone(), name, last_modified, object });
+                sync_files_list(s, &l.store)?;
                 return item_value(s, &l.store, id);
             }
             if a.get(1).is_undefined() {
@@ -394,6 +415,7 @@ impl JsClass for DataTransferItemList {
                 entries.remove(i);
                 drop(entries);
                 l.store.changed();
+                sync_files_list(s, &l.store)?;
             }
             Ok(s.undefined())
         });
@@ -401,6 +423,7 @@ impl JsClass for DataTransferItemList {
             if l.store.writable() && !l.store.entries.borrow().is_empty() {
                 l.store.entries.borrow_mut().clear();
                 l.store.changed();
+                sync_files_list(s, &l.store)?;
             }
             Ok(s.undefined())
         });
@@ -444,6 +467,11 @@ impl JsClass for DataTransferItem {
                 None => None,
             };
             Ok(file.map_or(s.null(), |f| f.value()))
+        });
+        def.promise_method("getAsFileSystemHandle", 0, |s, _it, _a| {
+            let promise = s.global().get_atom("Promise")?.as_object().ok_or_else(|| JsError::Type("Promise unavailable".into()))?;
+            let resolve = promise.get_atom("resolve")?.as_object().ok_or_else(|| JsError::Type("Promise.resolve unavailable".into()))?;
+            resolve.call(Some(promise), &[s.null()])
         });
         def.method("getAsString", 1, |s, it, a| {
             let callback = a.get(0);

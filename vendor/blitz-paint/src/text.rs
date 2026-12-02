@@ -746,8 +746,12 @@ pub(crate) struct DrawTextContext {
     /// pyro: where the next `stroke_text` puts the top of each line (none: where the layout has it).
     pub(crate) line_tops: Option<LineTops>,
     /// pyro: the next `stroke_text` draws only the runs of this element and its descendants (an
-    /// inline box's `background-clip: text` mask).
+    /// inline box's `background-clip: text` mask, or an inline view-transition participant).
     pub(crate) only_within: Option<NodeId>,
+    /// pyro: view-transition participants whose runs are omitted when recording another participant.
+    pub(crate) transition_exclude: Option<Vec<NodeId>>,
+    /// pyro: the view-transition participant currently being recorded (exempt from `transition_exclude`).
+    pub(crate) transition_root: Option<NodeId>,
     /// pyro: the inline box whose `background-clip: text` mask is being drawn, where its inline
     /// root's text goes ([`InlineTextMask`]).
     pub(crate) inline_mask: Option<InlineTextMask>,
@@ -1747,6 +1751,8 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
         cut,
         line_tops,
         only_within,
+        transition_exclude,
+        transition_root,
         inline_mask: _,
         spans,
         spans_layout,
@@ -1866,7 +1872,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
             .filter(|layout| layout.is_rtl() && hanging > 0.0)
             .and_then(|_| glyph_runs.iter().map(|run| run.offset()).reduce(f32::min))
             .map(|start| f64::from(start + hanging));
-        // pyro: an inline box's text mask: its own runs only.
+        // pyro: an inline box's text mask (or inline view-transition participant): its own runs only.
         if let Some(element) = only_within {
             glyph_runs.retain(|run| {
                 let mut id = run.style().brush.id;
@@ -1877,6 +1883,29 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                     match doc.get_node(id).and_then(|node| node.parent) {
                         Some(parent) if id != inline_root_id => id = parent,
                         _ => return false,
+                    }
+                }
+            });
+        }
+        // pyro: omit runs inside nested view-transition participants (or suppressed live elements).
+        let suppressed = doc.transition_paint.as_deref().map(|s| &s.suppressed).filter(|s| !s.is_empty());
+        if transition_exclude.is_some() || suppressed.is_some() {
+            let exclude = transition_exclude.as_deref();
+            let root_exempt = *transition_root;
+            glyph_runs.retain(|run| {
+                let mut id = run.style().brush.id;
+                loop {
+                    if root_exempt == Some(id) {
+                        return true;
+                    }
+                    if exclude.is_some_and(|ex| ex.contains(&id))
+                        || suppressed.is_some_and(|s| s.contains(&id))
+                    {
+                        return false;
+                    }
+                    match doc.get_node(id).and_then(|node| node.parent) {
+                        Some(parent) if id != inline_root_id => id = parent,
+                        _ => return true,
                     }
                 }
             });
@@ -2429,6 +2458,7 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
     vertical: Option<VerticalLine>,
     brush_override: Option<Color>,
     cut: Option<TextCut>,
+    first_line: Option<(NodeId, NodeId)>,
 ) {
     // Glyphs snap to quarter pixels as the text's do (`stroke_text`).
     let snap = !recording && vertical.is_none();
@@ -2514,6 +2544,7 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
     // it (nested ruby; emphasis marks outside ruby annotations).
     let mut drawn: Vec<Drawn> = Vec::new();
     // A ruby annotation goes over the part of its base on the line its base starts on.
+    let mut fl_cache = Vec::new();
     for (annotation, ruby_base) in annotations.iter().zip(ruby_bases) {
         let (TextAnnotationKind::Ruby { base }, Some(ruby_base)) = (&annotation.kind, ruby_base) else {
             continue;
@@ -2522,7 +2553,12 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
             continue;
         }
         let content = outside(&drawn, annotation.under, ruby_base.extent, ruby_base.content);
-        let edge = draw_annotation(scene, annotation, ruby_base.extent, content, brush_override, doc, transform, scale, snap, fit);
+        let fl_color = brush_override.or_else(|| {
+            let (root_id, fl_id) = first_line?;
+            let style = doc.first_line_style(root_id, fl_id, annotation.node_id, &mut fl_cache)?;
+            Some(decoration_entry_of(annotation.node_id, &style).fill_color)
+        });
+        let edge = draw_annotation(scene, annotation, ruby_base.extent, content, fl_color, doc, transform, scale, snap, fit);
         drawn.push(Drawn { under: annotation.under, extent: ruby_base.extent, edge });
     }
     let ruby_drawn = drawn.len();
@@ -2596,12 +2632,65 @@ fn draw_annotation<S: PaintScene>(
     let baseline = f64::from(metrics.baseline) * fit;
     let (content_min, content_max) =
         (f64::from(metrics.content_block_min_coord) * fit, f64::from(metrics.content_block_max_coord) * fit);
-    let y = if annotation.under {
-        content.1 + baseline - content_min
+    let (rt_top_inset, rt_bottom_inset, rt_inline_start, rt_inline_end) = if matches!(annotation.kind, TextAnnotationKind::Ruby { .. }) {
+        doc.get_node(annotation.node_id)
+            .and_then(|node| node.primary_styles())
+            .map_or((0.0, 0.0, 0.0, 0.0), |style| {
+                let m = style.get_margin();
+                let p = style.get_padding();
+                let b = style.get_border();
+                let margin = |v: &style::values::generics::length::GenericMargin<style::values::computed::LengthPercentage>| match v {
+                    style::values::generics::length::GenericMargin::LengthPercentage(lp) => {
+                        lp.to_length().map_or(0.0, |l| f64::from(l.px()))
+                    }
+                    _ => 0.0,
+                };
+                let border = |s: style::values::specified::BorderStyle, w: f32| {
+                    if matches!(s, style::values::specified::BorderStyle::None | style::values::specified::BorderStyle::Hidden) {
+                        0.0
+                    } else {
+                        f64::from(w)
+                    }
+                };
+                let top = margin(&m.margin_top) + p.padding_top.0.to_length().map_or(0.0, |l| f64::from(l.px())) + border(b.border_top_style, b.border_top_width.0.to_f32_px());
+                let bottom = margin(&m.margin_bottom) + p.padding_bottom.0.to_length().map_or(0.0, |l| f64::from(l.px())) + border(b.border_bottom_style, b.border_bottom_width.0.to_f32_px());
+                let left = margin(&m.margin_left) + p.padding_left.0.to_length().map_or(0.0, |l| f64::from(l.px())) + border(b.border_left_style, b.border_left_width.0.to_f32_px());
+                let right = margin(&m.margin_right) + p.padding_right.0.to_length().map_or(0.0, |l| f64::from(l.px())) + border(b.border_right_style, b.border_right_width.0.to_f32_px());
+                let wm = style.writing_mode;
+                let (over, under, is, ie) = if !wm.is_vertical() {
+                    if wm.is_bidi_ltr() { (top, bottom, left, right) } else { (top, bottom, right, left) }
+                } else if wm.is_sideways() && wm.is_vertical_lr() {
+                    if wm.is_bidi_ltr() { (left, right, bottom, top) } else { (left, right, top, bottom) }
+                } else if wm.is_bidi_ltr() {
+                    (right, left, top, bottom)
+                } else {
+                    (right, left, bottom, top)
+                };
+                let factor = scale * fit;
+                (over * factor, under * factor, is * factor, ie * factor)
+            })
     } else {
-        content.0 - (content_max - baseline)
+        (0.0, 0.0, 0.0, 0.0)
     };
-    let x = (base.0 + base.1) / 2.0 - f64::from(annotation.layout.width()) * fit / 2.0;
+    let y = if annotation.under {
+        content.1 + rt_top_inset + baseline - content_min
+    } else {
+        content.0 - rt_bottom_inset - (content_max - baseline)
+    };
+    let ruby_align = matches!(annotation.kind, TextAnnotationKind::Ruby { .. })
+        .then(|| {
+            doc.get_node(annotation.node_id)
+                .and_then(|node| node.parent)
+                .and_then(|parent| doc.get_node(parent))
+                .and_then(|parent| parent.primary_styles())
+                .map(|s| s.get_inherited_text().ruby_align)
+        })
+        .flatten();
+    let rt_width = f64::from(annotation.layout.width()) * fit + rt_inline_start + rt_inline_end;
+    let x = match ruby_align {
+        Some(style::values::specified::text::RubyAlign::Start) => base.0 + rt_inline_start,
+        _ => (base.0 + base.1) / 2.0 - rt_width / 2.0 + rt_inline_start,
+    };
     let transform = transform * Affine::translate((x, y - baseline)) * Affine::scale(fit);
     for item in line.items() {
         let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
@@ -2610,11 +2699,11 @@ fn draw_annotation<S: PaintScene>(
         let color = color.unwrap_or_else(|| text_fill_color(doc, glyph_run.style().brush.id));
         draw_glyph_run(scene, &glyph_run, color, transform, scale, snap);
     }
-    // The outer edge of its content area.
+    // The outer edge of its content area (including ruby annotation margin/border/padding).
     if annotation.under {
-        y + content_max - baseline
+        y + content_max - baseline + rt_bottom_inset
     } else {
-        y - (baseline - content_min)
+        y - (baseline - content_min) - rt_top_inset
     }
 }
 

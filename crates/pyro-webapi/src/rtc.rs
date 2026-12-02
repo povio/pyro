@@ -51,6 +51,9 @@ where
         "RTCDTMFToneChangeEvent",
         "MediaStreamEvent",
         "RTCStatsReport",
+        "RTCEncodedVideoFrame",
+        "RTCEncodedAudioFrame",
+        "RTCRtpScriptTransform",
     );
 }
 
@@ -129,6 +132,40 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(crate::media_stream::MODULE.module(s, &page)?.value())
     })?;
     native.set_atom("mediaStream", media.value())?;
+    let allowlist = s.function("checkWebRtcAllowlist", |s, _, _| {
+        let page = crate::target::page_of(s)?;
+        let Some(policy) = page.connection_allowlist() else {
+            return Ok(s.boolean(false));
+        };
+        let (blocked, reports) = policy.check_webrtc();
+        let doc_url = crate::csp_report::strip_url_for_report(&page.document_url());
+        for report in reports {
+            let mut body = serde_json::Map::new();
+            body.insert("url".into(), doc_url.clone().into());
+            body.insert("connection".into(), "webrtc".into());
+            body.insert(
+                "allowlist".into(),
+                serde_json::Value::Array(report.allowlist.into_iter().map(serde_json::Value::String).collect()),
+            );
+            body.insert("disposition".into(), report.disposition.as_str().into());
+            crate::reporting_store::queue_report_for_document(
+                &page,
+                crate::reporting_store::ReportInput {
+                    report_type: "connection-allowlist",
+                    url: doc_url.clone(),
+                    body,
+                    destination: report.report_to,
+                },
+            );
+        }
+        Ok(s.boolean(blocked))
+    })?;
+    native.set_atom("checkWebRtcAllowlist", allowlist.value())?;
+    let post_rtc_transform = s.function("postRtcTransform", |s, _, a| {
+        crate::worker::post_rtc_transform(s, a.get(0), a.get(1), a.get(2))?;
+        Ok(s.undefined())
+    })?;
+    native.set_atom("postRtcTransform", post_rtc_transform.value())?;
     Ok(native)
 }
 

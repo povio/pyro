@@ -404,6 +404,64 @@ fn string_option(s: &Scope<'_>, init: Value<'_>, key: &str, default: &str) -> Js
         dom_string(v)
     }
 }
+
+/// Validates a `PrivateToken` dictionary for `RequestInit.privateToken` and `XMLHttpRequest.setPrivateToken`.
+pub(crate) fn validate_private_token<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<()> {
+    let Some(obj) = value.as_object() else {
+        return Err(JsError::Type("PrivateToken must be an object".into()));
+    };
+    let op_val = obj.get("operation")?;
+    let operation = if op_val.is_undefined() {
+        return Err(JsError::Type("PrivateToken requires 'operation'".into()));
+    } else {
+        dom_string(op_val)?
+    };
+    if !matches!(operation.as_str(), "token-request" | "token-redemption" | "send-redemption-record") {
+        return Err(JsError::Type(format!("Invalid PrivateToken operation '{operation}'").into()));
+    }
+    let refresh_val = obj.get("refreshPolicy")?;
+    if !refresh_val.is_undefined() {
+        let refresh = dom_string(refresh_val)?;
+        if !matches!(refresh.as_str(), "none" | "refresh") {
+            return Err(JsError::Type(format!("Invalid PrivateToken refreshPolicy '{refresh}'").into()));
+        }
+    }
+    if operation == "send-redemption-record" {
+        let issuers_val = obj.get("issuers")?;
+        let Some(issuers_obj) = issuers_val.as_object() else {
+            return Err(JsError::Type("PrivateToken 'issuers' must be a sequence of URL strings".into()));
+        };
+        let len_val = issuers_obj.get("length")?;
+        let len = crate::util::to_u32(len_val)? as usize;
+        if len == 0 {
+            return Err(JsError::Type("PrivateToken signing operations require at least one issuer URL".into()));
+        }
+        for i in 0..len {
+            let item = issuers_obj.get(&i.to_string())?;
+            let Some(issuer_str) = item.as_string() else {
+                return Err(JsError::Type("PrivateToken issuer must be a string".into()));
+            };
+            let url = pyro_net::Url::parse(&issuer_str)
+                .map_err(|_| JsError::Type(format!("Invalid PrivateToken issuer URL: {issuer_str}").into()))?;
+            if !pyro_net::is_potentially_trustworthy_url(&url) {
+                return Err(JsError::Type(format!("PrivateToken issuer URL must be potentially trustworthy: {issuer_str}").into()));
+            }
+        }
+    }
+    let page = crate::target::page_of(s)?;
+    let feature = if operation == "token-request" {
+        "private-state-token-issuance"
+    } else {
+        "private-state-token-redemption"
+    };
+    if !crate::permissions_policy::check_feature(s, &page, feature) {
+        return Err(JsError::dom(
+            "NotAllowedError",
+            format!("Access to the feature '{feature}' is disallowed by permissions policy."),
+        ));
+    }
+    Ok(())
+}
 pub(crate) fn forbidden_header(name: &str) -> bool {
     matches!(
         name,
@@ -641,6 +699,10 @@ pub(crate) fn parse_request<'s>(
     if !matches!(string_option(s, init, "priority", "auto")?.as_str(), "high" | "low" | "auto") {
         return Err(JsError::Type("Invalid fetch priority".into()));
     }
+    let private_token = option(s, init, "privateToken")?;
+    if !private_token.is_undefined() {
+        validate_private_token(s, private_token)?;
+    }
     if request.mode == RequestMode::NoCors && !matches!(request.method, Method::GET | Method::HEAD | Method::POST) {
         return Err(JsError::Type("Invalid no-cors method".into()));
     }
@@ -745,6 +807,12 @@ pub(crate) fn parse_request<'s>(
         None if request.referrer.is_some() => page.referrer_policy(),
         None => Default::default(),
     };
+    if page.is_prerendering() {
+        request.headers.insert(
+            pyro_net::http::HeaderName::from_static("sec-purpose"),
+            pyro_net::http::HeaderValue::from_static("prefetch;prerender"),
+        );
+    }
     let integrity = match option(s, init, "integrity")? {
         v if v.is_undefined() => request_input.as_ref().map(|r| r.integrity.clone()).unwrap_or_default(),
         v => dom_string(v)?,
@@ -880,7 +948,7 @@ pub(crate) fn send_beacon(s: &Scope<'_>, page: &Rc<PageDom>, url: pyro_net::Url,
     let Ok(csp) = crate::csp::check_request(page, check, None) else { return Ok(true) };
     let Some(guard) = reserve_keepalive(&page.fetch_state.keepalive_bytes, body.len()) else { return Ok(false) };
     let mut request = Request::get(url, Destination::Beacon);
-    request.csp = csp;
+    request.csp = csp.clone();
     request.method = Method::POST;
     request.credentials = Credentials::Include;
     request.mode = RequestMode::NoCors;
@@ -903,9 +971,26 @@ pub(crate) fn send_beacon(s: &Scope<'_>, page: &Rc<PageDom>, url: pyro_net::Url,
     request.loader_id = context.loader_id;
     page.apply_request_defaults(&mut request);
     let mut guard = Some(guard);
+    let mut csp_reporter = match (csp, page.remote_poster()) {
+        (Some(csp_guard), Some(poster)) => {
+            let page_id = page.id();
+            PAGES.with(|pages| pages.borrow_mut().insert(page_id, Rc::downgrade(page)));
+            Some((csp_guard, poster, page_id))
+        }
+        _ => None,
+    };
     let sink: pyro_net::ResponseSink = Box::new(move |event| {
         if matches!(event, ResponseEvent::Finished { .. } | ResponseEvent::Failed(_)) {
             guard.take();
+            if let Some((csp_guard, poster, page_id)) = csp_reporter.take() {
+                poster(Box::new(move || {
+                    if let Some(p) = PAGES.with(|pages| pages.borrow().get(&page_id).and_then(Weak::upgrade)) {
+                        if !p.is_disposed() {
+                            crate::csp::report_guard(&p, Some(&csp_guard), None);
+                        }
+                    }
+                }));
+            }
         }
     });
     let sink =
@@ -968,14 +1053,18 @@ pub(crate) fn send_pings(
         request.loader_id = context.loader_id.clone();
         page.apply_request_defaults(&mut request);
         let mut guard = Some(guard);
-        net.fetch(
-            request,
+        let sink = crate::resource_timing::timed_sink(
+            page,
+            crate::resource_timing::Initiator::Ping,
+            &request.url,
+            false,
             Box::new(move |event| {
                 if matches!(event, ResponseEvent::Finished { .. } | ResponseEvent::Failed(_)) {
                     guard.take();
                 }
             }),
         );
+        net.fetch(request, sink);
     }
 }
 
@@ -1050,6 +1139,7 @@ fn fetch_call<'s>(
             Some(pyro_net::csp::RequestDest::AudioWorklet) => request.destination = Destination::AudioWorklet,
             Some(pyro_net::csp::RequestDest::PaintWorklet) => request.destination = Destination::PaintWorklet,
             Some(pyro_net::csp::RequestDest::Font) => request.destination = Destination::Font,
+            Some(pyro_net::csp::RequestDest::Image) => request.destination = Destination::Image,
             _ => {}
         }
         // Init conversion can execute script, including embedder teardown.
@@ -1219,7 +1309,7 @@ fn receive(
             return;
         }
         let notify = match event {
-            ResponseEvent::Redirect { .. } => false,
+            ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } => false,
             ResponseEvent::Response(head) => {
                 wire.frontier.response = true;
                 let opaque = head.kind == pyro_net::ResponseKind::Opaque;

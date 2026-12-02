@@ -150,8 +150,8 @@ impl Presentation {
                 }
                 let start =
                     (0..=i).rev().find(|&n| samples[n].sample.key && Rc::ptr_eq(&samples[n].config, &target.config))?;
-                let mut decoder =
-                    PacketConfig::parse(&target.config.codec, Some(&target.config.description))?.decoder()?;
+                let desc = (!target.config.description.is_empty()).then_some(&target.config.description[..]);
+                let mut decoder = PacketConfig::parse(&target.config.codec, desc)?.decoder()?;
                 let mut decoded = None;
                 for (j, s) in
                     samples.iter().enumerate().skip(start).take_while(|(_, s)| Rc::ptr_eq(&s.config, &target.config))
@@ -189,7 +189,8 @@ impl Presentation {
                 let (start, mut decoder) = match self.decoder.take() {
                     Some((next, config, decoder)) if !seeking && next <= i && Rc::ptr_eq(&config, c) => (next, decoder),
                     _ => {
-                        let Ok(decoder) = PacketDecoder::new(&c.codec, c.sample_rate, c.channels, Some(&c.description))
+                        let desc = (!c.description.is_empty()).then_some(&c.description[..]);
+                        let Ok(decoder) = PacketDecoder::new(&c.codec, c.sample_rate, c.channels, desc)
                         else {
                             continue;
                         };

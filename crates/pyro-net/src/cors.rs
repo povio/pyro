@@ -167,7 +167,7 @@ pub fn cors_unsafe_header_names(headers: &HeaderMap) -> Vec<String> {
     let mut names: Vec<String> = headers
         .iter()
         .filter(|(n, v)| {
-            if is_sri_accept_signature(n.as_str(), v) {
+            if is_sri_accept_signature(n.as_str(), v) || n.as_str().eq_ignore_ascii_case("sec-purpose") {
                 return false;
             }
             let safe = is_cors_safelisted_header(n.as_str(), v);
@@ -283,7 +283,7 @@ fn list(headers: &HeaderMap, name: header::HeaderName) -> Vec<String> {
         .iter()
         .filter_map(|v| v.to_str().ok())
         .flat_map(|v| v.split(','))
-        .map(|s| s.trim().to_owned())
+        .map(|s| s.trim_matches(|c| c == ' ' || c == '\t').to_owned())
         .filter(|s| !s.is_empty())
         .collect()
 }
@@ -341,12 +341,14 @@ fn validate_preflight(status: u16, resp: &HeaderMap, req: &Request, origin: &str
             ));
         }
     }
-    let max_age = resp
-        .get(header::ACCESS_CONTROL_MAX_AGE)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|v| v.trim().parse::<u64>().ok())
-        .unwrap_or(5)
-        .min(7200);
+    let max_age = match resp.get(header::ACCESS_CONTROL_MAX_AGE).and_then(|v| v.to_str().ok()).map(str::trim) {
+        Some(v) => match v.parse::<i64>() {
+            Ok(n) if n <= 0 => 0,
+            Ok(n) => (n as u64).min(7200),
+            Err(_) => 5,
+        },
+        None => 5,
+    };
     Ok(PreflightEntry {
         methods,
         headers,
@@ -407,11 +409,16 @@ pub fn exposed_response_headers(headers: &HeaderMap, credentials: Credentials) -
             .iter()
             .map(|s| s.to_string())
             .collect();
-    let expose = list(headers, header::ACCESS_CONTROL_EXPOSE_HEADERS);
-    if credentials != Credentials::Include && expose.iter().any(|h| h == "*") {
-        out.extend(headers.keys().map(|k| k.as_str().to_owned()));
-    } else {
-        out.extend(expose.into_iter().map(|h| h.to_ascii_lowercase()));
+    // Fetch "CORS-exposed header-name list": every header line must be ASCII and every
+    // comma-separated item must be a valid HTTP token; any invalid item invalidates the list.
+    let all_ascii = headers.get_all(header::ACCESS_CONTROL_EXPOSE_HEADERS).iter().all(|v| v.to_str().is_ok());
+    let expose = if all_ascii { list(headers, header::ACCESS_CONTROL_EXPOSE_HEADERS) } else { Vec::new() };
+    if expose.iter().all(|h| is_token(h)) {
+        if credentials != Credentials::Include && expose.iter().any(|h| h == "*") {
+            out.extend(headers.keys().map(|k| k.as_str().to_owned()));
+        } else {
+            out.extend(expose.into_iter().map(|h| h.to_ascii_lowercase()));
+        }
     }
     out.sort();
     out.dedup();

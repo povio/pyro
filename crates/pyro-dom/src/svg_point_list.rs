@@ -377,6 +377,7 @@ pub const LENGTH_UNITS: &[&str] = &[
     "ch", "cap", "ic", "lh", "rlh", "rex", "rch", "rcap", "ric", "vi", "vb",
     "svw", "svh", "svmin", "svmax", "svi", "svb", "lvw", "lvh", "lvmin", "lvmax", "lvi", "lvb",
     "dvw", "dvh", "dvmin", "dvmax", "dvi", "dvb",
+    "cqw", "cqh", "cqi", "cqb", "cqmin", "cqmax",
 ];
 
 impl LengthItem {

@@ -658,8 +658,14 @@ fn pattern_mismatch(p: &str, value: &str) -> bool {
     if regress::Regex::with_flags(p, "v").is_err() {
         return false;
     }
-    match regress::Regex::with_flags(&format!("^(?:{p})$"), "v") {
-        Ok(re) => re.find(value).is_none(),
+    let wrapped = format!("^(?:{p})$");
+    // Prefer linear-time `regex` when the pattern has no JS-only features (lookarounds,
+    // backreferences, JS unicode sets) so pathological patterns like `(\d+)*$` never hang.
+    if let Ok(re) = regex::Regex::new(&wrapped) {
+        return !re.is_match(value);
+    }
+    match regress::Regex::with_flags(&wrapped, "v") {
+        Ok(re) => regress::backends::find::<regress::backends::PikeVMExecutor<'_, '_>>(&re, value, 0).next().is_none(),
         Err(_) => false,
     }
 }

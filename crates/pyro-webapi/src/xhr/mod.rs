@@ -323,6 +323,12 @@ fn define_members<C: JsClass<Data = XhrData, Parent = XMLHttpRequestEventTarget>
         );
         Ok(s.undefined())
     });
+    def.method("setPrivateToken", 1, |s, d, args| {
+        args.require(1, "XMLHttpRequest.setPrivateToken")?;
+        d.state.can_send()?;
+        crate::fetch::validate_private_token(s, args.get(0))?;
+        Ok(s.undefined())
+    });
     def.getter("status", |s, d| {
         Ok(s.number(
             d.state
@@ -592,9 +598,13 @@ impl Xhr {
     }
     fn send(self: &Rc<Self>, s: &Scope<'_>, body: Value<'_>) -> JsResult<()> {
         self.can_send()?;
-        let generation = self.generation.get();
-        let mut request = self.request.borrow().as_ref().unwrap().clone();
-        if !matches!(request.method, Method::GET | Method::HEAD) && !body.is_null() && !body.is_undefined() {
+        let initial_method = self.request.borrow().as_ref().unwrap().method.clone();
+        let converted = if !matches!(initial_method, Method::GET | Method::HEAD) && !body.is_null() && !body.is_undefined() {
+            // WebIDL `BufferSource` without `[AllowShared]` rejects SharedArrayBuffer and any
+            // ArrayBufferView backed by a SharedArrayBuffer (WPT xhr/send-data-sharedarraybuffer).
+            if is_shared_buffer_source(s, body)? {
+                return Err(JsError::Type("SharedArrayBuffer is not allowed as an XMLHttpRequest body.".into()));
+            }
             let (bytes, mime, utf8_text) = if let Some(document) = s.unwrap::<crate::node::Document>(body) {
                 let dom = document.page().dom.borrow();
                 let html = dom.document_data(document.id).map_err(crate::util::dom_err)?.kind == pyro_dom::DocumentKind::Html;
@@ -617,21 +627,29 @@ impl Xhr {
             } else {
                 (Bytes::from(dom_string(body)?), "text/plain;charset=UTF-8".into(), true)
             };
-            if let Some(author_type) = request.headers.get_mut(header::CONTENT_TYPE) {
-                if utf8_text {
-                    normalize_utf8_charset(author_type)?;
-                }
-            } else if !mime.is_empty() {
-                request.headers.insert(
-                    header::CONTENT_TYPE,
-                    HeaderValue::from_str(&mime).map_err(|_| JsError::Type("Invalid body MIME type".into()))?,
-                );
-            }
-            request.body = Some(bytes);
-        }
+            Some((bytes, mime, utf8_text))
+        } else {
+            None
+        };
+        // Re-check state after WebIDL body conversion (a `toString()` may have called `open()`,
+        // `abort()`, or `send()`: WPT xhr/send-data-unexpected-tostring).
         self.can_send()?;
-        if self.generation.get() != generation {
-            return Err(invalid("XHR was reopened during body conversion"));
+        let generation = self.generation.get();
+        let mut request = self.request.borrow().as_ref().unwrap().clone();
+        if let Some((bytes, mime, utf8_text)) = converted {
+            if !matches!(request.method, Method::GET | Method::HEAD) {
+                if let Some(author_type) = request.headers.get_mut(header::CONTENT_TYPE) {
+                    if utf8_text {
+                        normalize_utf8_charset(author_type)?;
+                    }
+                } else if !mime.is_empty() {
+                    request.headers.insert(
+                        header::CONTENT_TYPE,
+                        HeaderValue::from_str(&mime).map_err(|_| JsError::Type("Invalid body MIME type".into()))?,
+                    );
+                }
+                request.body = Some(bytes);
+            }
         }
         let page = self.page()?;
         // Permissions Policy `sync-xhr`: a document's synchronous send fails as a network error.
@@ -854,6 +872,7 @@ impl Xhr {
                 .head
                 .borrow()
                 .as_ref()
+                .filter(|h| !h.headers.contains_key(header::CONTENT_ENCODING))
                 .and_then(|h| h.headers.get(header::CONTENT_LENGTH))
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<u64>().ok())
@@ -1026,6 +1045,39 @@ pub(crate) fn cancel_realm(page: &PageDom, realm: RealmId) {
     }
     page.xhr_state.timers.borrow_mut().remove(&realm);
 }
+pub(crate) fn stop_document(page: &Rc<PageDom>) {
+    let jobs: Vec<Rc<Pending>> = page.xhr_state.jobs.borrow().values().cloned().collect();
+    if jobs.is_empty() {
+        return;
+    }
+    let Some(poster) = page.remote_poster() else { return };
+    let page_id = page.id();
+    poster(Box::new(move || {
+        PAGES.with(|p| {
+            let Some(page) = p.borrow().get(&page_id).and_then(Weak::upgrade) else { return };
+            let active: Vec<Rc<Pending>> = page.xhr_state.jobs.borrow().values().cloned().collect();
+            for job in active {
+                if job.xhr.active.get().is_some() {
+                    job.xhr.fail("abort");
+                }
+            }
+        });
+    }));
+}
+
+fn is_shared_buffer_source(s: &Scope<'_>, v: Value<'_>) -> JsResult<bool> {
+    if v.as_object().is_none() {
+        return Ok(false);
+    }
+    let checker = s.eval(
+        "(function(v){var b=ArrayBuffer.isView(v)?v.buffer:v;return Object.prototype.toString.call(b)==='[object SharedArrayBuffer]';})",
+        None,
+        0,
+    )?;
+    let Some(f) = checker.as_object() else { return Ok(false) };
+    Ok(f.call(None, &[v])?.to_bool())
+}
+
 pub(crate) fn dispose(page: &PageDom) {
     PAGES.with(|p| p.borrow_mut().remove(&page.id()));
     let instances: Vec<_> = page.xhr_state.instances.borrow().values().filter_map(Weak::upgrade).collect();

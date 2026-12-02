@@ -3,7 +3,7 @@
 use std::mem::size_of;
 use std::rc::Rc;
 
-use crate::mse::{Encrypted, Error, Event, Mp4Parser, Sample, Track};
+use crate::mse::{Encrypted, Error, Event, Mp4Parser, MpegAudioParser, Sample, Track, WebmParser};
 
 const BUFFER_LIMIT: usize = 64 << 20;
 const TIME_EPSILON: f64 = 1e-9;
@@ -31,10 +31,20 @@ impl From<Error> for BufferError {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Container {
+    Mp4,
+    Webm,
+    Mp3,
+    Aac,
+}
+
 #[derive(Clone, Debug)]
 pub struct MediaType {
     video: bool,
     audio: bool,
+    container: Container,
+    generate_timestamps: bool,
 }
 
 fn is_avc(codec: &str) -> bool {
@@ -43,7 +53,21 @@ fn is_avc(codec: &str) -> bool {
 }
 
 fn is_aac(codec: &str) -> bool {
-    matches!(codec, "mp4a.40.2" | "mp4a.40.02" | "mp4a.67")
+    matches!(codec, "mp4a.40.2" | "mp4a.40.02" | "mp4a.40.5" | "mp4a.40.05" | "mp4a.67")
+}
+
+fn is_mp4_audio(codec: &str) -> bool {
+    is_aac(codec) || matches!(codec, "Opus" | "opus" | "fLaC" | "flac")
+}
+
+fn is_webm_video(codec: &str) -> bool {
+    crate::video::VPX
+        && (matches!(codec, "vp8" | "vp8.0" | "vp9")
+            || (codec.starts_with("vp09.") && crate::video::PacketConfig::parse(codec, None).is_some()))
+}
+
+fn is_webm_audio(codec: &str) -> bool {
+    matches!(codec, "vorbis" | "opus")
 }
 
 impl MediaType {
@@ -55,13 +79,28 @@ impl MediaType {
         self.video
     }
 
+    pub fn generates_timestamps(&self) -> bool {
+        self.generate_timestamps
+    }
+
     pub fn parse(value: &str) -> Option<Self> {
         let mut params = value.split(';');
         let essence = params.next()?.trim();
-        let video_container = essence.eq_ignore_ascii_case("video/mp4");
-        if !video_container && !essence.eq_ignore_ascii_case("audio/mp4") {
+        let (video_container, container) = if essence.eq_ignore_ascii_case("video/mp4") {
+            (true, Container::Mp4)
+        } else if essence.eq_ignore_ascii_case("audio/mp4") {
+            (false, Container::Mp4)
+        } else if essence.eq_ignore_ascii_case("video/webm") {
+            (true, Container::Webm)
+        } else if essence.eq_ignore_ascii_case("audio/webm") {
+            (false, Container::Webm)
+        } else if essence.eq_ignore_ascii_case("audio/mpeg") {
+            (false, Container::Mp3)
+        } else if essence.eq_ignore_ascii_case("audio/aac") {
+            (false, Container::Aac)
+        } else {
             return None;
-        }
+        };
         let mut codecs = None;
         for param in params {
             let (name, raw) = param.trim().split_once('=')?;
@@ -73,16 +112,42 @@ impl MediaType {
                 }
             }
         }
-        // RFC 6381 makes codecs optional for MP4. Without that parameter,
-        // defer codec selection to the actual sample entries in the init.
+        if matches!(container, Container::Mp3 | Container::Aac) {
+            // W3C MSE MPEG Audio Byte Stream Format: `audio/mpeg` and `audio/aac` take no codecs parameter
+            // and have the generate timestamps flag set to true.
+            return codecs.is_none().then_some(Self {
+                video: false,
+                audio: true,
+                container,
+                generate_timestamps: true,
+            });
+        }
+        // RFC 6381 makes codecs optional for MP4; MSE WebM Byte Stream Format requires `codecs`.
+        let webm = container == Container::Webm;
         let Some(codecs) = codecs else {
-            return Some(Self { video: video_container && crate::video::H264, audio: true });
+            if webm {
+                return None;
+            }
+            return Some(Self {
+                video: video_container && crate::video::H264,
+                audio: true,
+                container,
+                generate_timestamps: false,
+            });
         };
-        let mut format = Self { video: false, audio: false };
+        let mut format = Self { video: false, audio: false, container, generate_timestamps: false };
         for codec in codecs.split(',').map(str::trim) {
-            if video_container && is_avc(codec) && !format.video {
+            if webm {
+                if video_container && is_webm_video(codec) && !format.video {
+                    format.video = true;
+                } else if is_webm_audio(codec) && !format.audio {
+                    format.audio = true;
+                } else {
+                    return None;
+                }
+            } else if video_container && is_avc(codec) && !format.video {
                 format.video = true;
-            } else if is_aac(codec) && !format.audio {
+            } else if is_mp4_audio(codec) && !format.audio {
                 format.audio = true;
             } else {
                 return None;
@@ -241,8 +306,59 @@ impl TrackBuffer {
     }
 }
 
+enum StreamParser {
+    Mp4(Mp4Parser),
+    Webm(WebmParser),
+    MpegAudio(MpegAudioParser),
+}
+
+impl StreamParser {
+    fn new(container: Container) -> Self {
+        match container {
+            Container::Mp4 => Self::Mp4(Mp4Parser::default()),
+            Container::Webm => Self::Webm(WebmParser::default()),
+            Container::Mp3 => Self::MpegAudio(MpegAudioParser::new(false)),
+            Container::Aac => Self::MpegAudio(MpegAudioParser::new(true)),
+        }
+    }
+    fn append(&mut self, data: &[u8]) -> Result<Vec<Event>, Error> {
+        match self {
+            Self::Mp4(p) => p.append(data),
+            Self::Webm(p) => p.append(data),
+            Self::MpegAudio(p) => p.append(data),
+        }
+    }
+    fn reset(&mut self) {
+        match self {
+            Self::Mp4(p) => p.reset(),
+            Self::Webm(p) => p.reset(),
+            Self::MpegAudio(p) => p.reset(),
+        }
+    }
+    fn buffered_bytes(&self) -> usize {
+        match self {
+            Self::Mp4(p) => p.buffered_bytes(),
+            Self::Webm(p) => p.buffered_bytes(),
+            Self::MpegAudio(p) => p.buffered_bytes(),
+        }
+    }
+    fn partial_segment(&self) -> bool {
+        match self {
+            Self::Mp4(p) => p.partial_segment(),
+            Self::Webm(p) => p.partial_segment(),
+            Self::MpegAudio(p) => p.partial_segment(),
+        }
+    }
+    fn take_encrypted(&mut self) -> Vec<Encrypted> {
+        match self {
+            Self::Mp4(p) => p.take_encrypted(),
+            Self::Webm(_) | Self::MpegAudio(_) => Vec::new(),
+        }
+    }
+}
+
 pub struct CodedBuffer {
-    parser: Mp4Parser,
+    parser: StreamParser,
     media_type: MediaType,
     tracks: Vec<TrackBuffer>,
     mode: AppendMode,
@@ -259,14 +375,16 @@ pub struct CodedBuffer {
 
 impl CodedBuffer {
     pub fn new(media_type: MediaType) -> Self {
+        let container = media_type.container;
+        let mode = if media_type.generate_timestamps { AppendMode::Sequence } else { AppendMode::Segments };
         Self {
-            parser: Mp4Parser::default(),
+            parser: StreamParser::new(container),
             media_type,
             tracks: Vec::new(),
-            mode: AppendMode::Segments,
+            mode,
             offset: 0.,
             window: (0., f64::INFINITY),
-            group_start: None,
+            group_start: (mode == AppendMode::Sequence).then_some(0.),
             group_end: 0.,
             configs: Vec::new(),
             pending_init: false,
@@ -327,6 +445,12 @@ impl CodedBuffer {
     }
     pub fn change_type(&mut self, media_type: MediaType) {
         self.reset_parser();
+        if self.media_type.container != media_type.container {
+            self.parser = StreamParser::new(media_type.container);
+        }
+        if media_type.generate_timestamps {
+            self.set_mode(AppendMode::Sequence);
+        }
         self.media_type = media_type;
         self.pending_init = true;
     }
@@ -384,21 +508,34 @@ impl CodedBuffer {
         for t in &tracks {
             if t.width != 0 {
                 video += 1;
+                let video_ok = match self.media_type.container {
+                    Container::Webm => is_webm_video(&t.codec),
+                    Container::Mp4 => is_avc(&t.codec),
+                    Container::Mp3 | Container::Aac => false,
+                };
+                let desc = (!t.description.is_empty()).then_some(&t.description[..]);
                 if !self.media_type.video
-                    || !is_avc(&t.codec)
-                    || crate::video::PacketConfig::parse(&t.codec, Some(&t.description)).is_none()
+                    || !video_ok
+                    || crate::video::PacketConfig::parse(&t.codec, desc).is_none()
                 {
                     return Err(BufferError::Unsupported);
                 }
             } else {
                 audio += 1;
+                let audio_ok = match self.media_type.container {
+                    Container::Webm => is_webm_audio(&t.codec),
+                    Container::Mp4 => is_mp4_audio(&t.codec),
+                    Container::Mp3 => t.codec == "mp3",
+                    Container::Aac => is_aac(&t.codec),
+                };
+                let desc = (!t.description.is_empty()).then_some(&t.description[..]);
                 if !self.media_type.audio
-                    || !is_aac(&t.codec)
+                    || !audio_ok
                     || crate::audio::packet::PacketDecoder::new(
                         &t.codec,
                         t.sample_rate,
                         t.channels,
-                        Some(&t.description),
+                        desc,
                     )
                     .is_err()
                 {
@@ -533,7 +670,12 @@ mod tests {
     use bytes::Bytes;
 
     fn setup() -> CodedBuffer {
-        let mut b = CodedBuffer::new(MediaType { video: true, audio: false });
+        let mut b = CodedBuffer::new(MediaType {
+            video: true,
+            audio: false,
+            container: Container::Mp4,
+            generate_timestamps: false,
+        });
         b.tracks.push(TrackBuffer::new(Track {
             id: 1,
             codec: "avc1.42001e".into(),
@@ -577,7 +719,12 @@ mod tests {
 
     #[test]
     fn an_audio_frame_straddling_replacement_data_is_trimmed_not_dropped() {
-        let mut b = CodedBuffer::new(MediaType { video: false, audio: true });
+        let mut b = CodedBuffer::new(MediaType {
+            video: false,
+            audio: true,
+            container: Container::Mp4,
+            generate_timestamps: false,
+        });
         b.tracks.push(TrackBuffer::new(Track {
             id: 1,
             codec: "mp4a.40.2".into(),
@@ -647,11 +794,14 @@ mod tests {
             "audio/mp4;codecs=",
             "video/mp4;codecs=\"\"",
             "audio/mp4;codecs=avc1.42001e",
-            "video/mp4;codecs=mp4a.40.5",
+            "video/mp4;codecs=mp4a.40.99",
             "video/webm",
         ] {
             assert!(MediaType::parse(mime).is_none(), "{mime}");
         }
+        assert!(MediaType::parse("video/mp4;codecs=mp4a.40.5").is_some());
+        #[cfg(feature = "vpx")]
+        assert!(MediaType::parse("video/webm;codecs=\"vp8,vorbis\"").is_some());
         // Chrome accepts every non-zero H.264 level_idc (WPT's MSE helpers probe avc1.4D4001).
         #[cfg(feature = "h264")]
         assert!(MediaType::parse("video/mp4;codecs=avc1.4D4001").is_some());

@@ -106,6 +106,23 @@ pub(crate) fn next_pause(page: &Rc<PageDom>, node: pyro_dom::NodeId, position: f
     .unwrap_or(f64::INFINITY)
 }
 
+/// Returns JSON describing active WebVTT cues from showing tracks on `node`, if any.
+pub(crate) fn active_cues_json(page: &Rc<PageDom>, node: pyro_dom::NodeId) -> Option<String> {
+    let realm = page.main_world_realm()?;
+    let s = realm.scope().ok()?;
+    let module = MODULE.existing(&s, page).ok()??;
+    let media = node_value(&s, page, Some(node)).ok()?;
+    let callback = module.get_atom("activeCuesJSON").ok()?.as_object()?;
+    match callback.call(None, &[media]) {
+        Ok(val) if !val.is_null() && !val.is_undefined() => val.to_string().ok(),
+        Ok(_) => None,
+        Err(error) => {
+            s.report_exception(&error);
+            None
+        }
+    }
+}
+
 fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let methods = s.object();
     methods.set_atom(
@@ -159,6 +176,17 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         s.function("checkTrackResource", |s, _, a| {
             let n = s.unwrap::<Node>(a.get(0)).ok_or(JsError::ContextDestroyed)?;
             crate::media::check_track_resource(n.page(), n.id);
+            Ok(s.undefined())
+        })?
+        .value(),
+    )?;
+    methods.set_atom(
+        "pin",
+        s.function("pinTrackNode", |s, _, a| {
+            let val = a.get(0);
+            if let (Some(n), Some(obj)) = (s.unwrap::<Node>(val), val.as_object()) {
+                n.page().pin_node_wrapper(s, n.id.index(), obj);
+            }
             Ok(s.undefined())
         })?
         .value(),

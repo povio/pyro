@@ -91,9 +91,11 @@ pub(crate) fn element(page: &PageDom) -> Option<NodeId> {
         let mut left = Vec::new();
         stack.retain(|&el| {
             // An element removed since (its flag cleared by the DOM's removing steps), or no
-            // longer in this active document, has left fullscreen.
+            // longer in this document, has left fullscreen. (A disconnected browsing context's
+            // document keeps its fullscreenElement when its container was removed: WPT
+            // fullscreen/model/move-to-fullscreen-iframe.html.)
             let stays = dom.is_fullscreen(el)
-                && dom.is_in_active_document(el)
+                && dom.is_connected(el).unwrap_or(false)
                 && dom.node_document(el).is_ok_and(|d| d == doc);
             if !stays {
                 left.push(el);
@@ -311,9 +313,12 @@ pub(crate) fn request<'s>(s: &Scope<'s>, page: &Rc<PageDom>, el: NodeId) -> JsRe
     // A document the policy refuses (or report-only would) reports the violation, whatever else
     // the request lacks (`ready` refuses it below).
     crate::permissions_policy::check_feature(s, page, "fullscreen");
-    // The request is denied unless the element is ready and the window has transient
-    // activation, which a granted request consumes.
-    let granted = ready(page, el) && page.has_transient_activation();
+    // The request is denied unless the element is ready and the window (or its already-fullscreen
+    // top-level ancestor, e.g. transitioning from one fullscreen iframe to a sibling iframe) has
+    // transient activation, which a granted request consumes.
+    let activated = page.has_transient_activation()
+        || ancestors(page).last().is_some_and(|(top, _)| element(top).is_some() && top.has_transient_activation());
+    let granted = ready(page, el) && activated;
     if granted {
         page.consume_transient_activation();
     }

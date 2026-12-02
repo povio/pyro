@@ -247,10 +247,11 @@ pub(crate) struct Read {
 #[derive(Default)]
 pub(crate) struct Cache {
     read: RefCell<Option<(u64, Rc<Read>)>>,
-    /// `SVGSVGElement` time control (`setCurrentTime`, `pauseAnimations`), of
-    /// the document's one SMIL clock (SVG gives each outermost `<svg>` its
-    /// own; pyro's animations all run on the document's).
-    seek: std::cell::Cell<Seek>,
+    /// `SVGSVGElement` time control (`setCurrentTime`, `pauseAnimations`), keyed
+    /// by each outermost `<svg>` time container (SVG Animations § 3.2).
+    seeks: RefCell<HashMap<NodeId, Seek>>,
+    /// Bumped by any change to `seeks` or `dynamic` (a change of the frame).
+    seek_generation: std::cell::Cell<u64>,
     /// The instance times script and events added, by animation element.
     dynamic: RefCell<HashMap<NodeId, Dynamic>>,
     /// Bumped by each change of `dynamic`.
@@ -273,26 +274,53 @@ struct Seek {
     offset_ms: f64,
     /// The time the clock stopped at (`pauseAnimations`).
     paused_ms: Option<f64>,
-    /// Bumped by each change, a change of the frame (`version`).
-    generation: u64,
 }
 
-/// The document's SMIL time at page time `now` (ms): since the load event,
+/// The outermost `<svg>` time container owning `node` (stopping at `<foreignObject>` or any
+/// non-SVG ancestor).
+fn outermost_svg(dom: &Dom, node: NodeId) -> Option<NodeId> {
+    let mut found = None;
+    let mut cur = Some(node);
+    let mut hops = 0;
+    while let Some(id) = cur {
+        let Ok(el) = dom.element(id) else { break };
+        if &*el.name.ns != "http://www.w3.org/2000/svg" || &*el.name.local == "foreignObject" {
+            break;
+        }
+        if &*el.name.local == "svg" {
+            found = Some(id);
+        }
+        hops += 1;
+        if hops > 4096 {
+            break;
+        }
+        cur = dom.parent_element(id).ok().flatten();
+    }
+    found
+}
+
+fn seek_of(page: &PageDom, svg: Option<NodeId>) -> Seek {
+    let Some(svg) = svg else { return Seek::default() };
+    page.animation_events.smil.seeks.borrow().get(&svg).copied().unwrap_or_default()
+}
+
+/// The SMIL time of `svg` at page time `now` (ms): since the load event,
 /// moved by `setCurrentTime`, held by `pauseAnimations`. `None` before the
 /// load event (unless set while paused).
-fn document_time(page: &PageDom, now: f64) -> Option<f64> {
-    let seek = page.animation_events.smil.seek.get();
+fn svg_time(page: &PageDom, svg: Option<NodeId>, now: f64) -> Option<f64> {
+    let seek = seek_of(page, svg);
     if let Some(paused) = seek.paused_ms {
         return Some(paused);
     }
     page.timing().load_start.map(|load| now - load + seek.offset_ms)
 }
 
-/// `SVGSVGElement.getCurrentTime()`, in seconds.
-pub(crate) fn current_time(page: &PageDom) -> f64 {
+/// `SVGSVGElement.getCurrentTime()` / `SVGAnimationElement.getCurrentTime()`, in seconds.
+pub(crate) fn current_time(page: &PageDom, node: NodeId) -> f64 {
+    let svg = page.dom.try_borrow().ok().and_then(|dom| outermost_svg(&dom, node));
     let now = page.timeline_now_ms();
-    let seek = page.animation_events.smil.seek.get();
-    match document_time(page, now) {
+    let seek = seek_of(page, svg);
+    match svg_time(page, svg, now) {
         Some(t) => t / 1000.0,
         // Before the load event the clock is at its offset.
         None => seek.offset_ms / 1000.0,
@@ -300,49 +328,63 @@ pub(crate) fn current_time(page: &PageDom) -> f64 {
 }
 
 /// `SVGSVGElement.setCurrentTime(seconds)`.
-pub(crate) fn set_current_time(page: &Rc<PageDom>, seconds: f64) {
+pub(crate) fn set_current_time(page: &Rc<PageDom>, node: NodeId, seconds: f64) {
+    let svg = page.dom.try_borrow().ok().and_then(|dom| outermost_svg(&dom, node)).unwrap_or(node);
     let target = seconds.max(0.0) * 1000.0;
     let now = page.timeline_now_ms();
-    let cell = &page.animation_events.smil.seek;
-    let mut seek = cell.get();
-    match (seek.paused_ms, page.timing().load_start) {
-        (Some(_), _) => seek.paused_ms = Some(target),
-        (None, Some(load)) => seek.offset_ms = target - (now - load),
-        (None, None) => seek.offset_ms = target,
+    let cache = &page.animation_events.smil;
+    {
+        let mut seeks = cache.seeks.borrow_mut();
+        let seek = seeks.entry(svg).or_default();
+        match (seek.paused_ms, page.timing().load_start) {
+            (Some(_), _) => seek.paused_ms = Some(target),
+            (None, Some(load)) => seek.offset_ms = target - (now - load),
+            (None, None) => seek.offset_ms = target,
+        }
     }
-    seek.generation = seek.generation.wrapping_add(1);
-    cell.set(seek);
+    cache.seek_generation.set(cache.seek_generation.get().wrapping_add(1));
     // The events of the move are dispatched in a task: a seek is looked at as a seek.
-    page.animation_events.smil.seeked.set(true);
+    cache.seeked.set(true);
     schedule_pump(page, Duration::ZERO);
 }
 
 /// `pauseAnimations()` (`true`) and `unpauseAnimations()` (`false`).
-pub(crate) fn set_paused(page: &Rc<PageDom>, paused: bool) {
+pub(crate) fn set_paused(page: &Rc<PageDom>, node: NodeId, paused: bool) {
+    let svg = page.dom.try_borrow().ok().and_then(|dom| outermost_svg(&dom, node)).unwrap_or(node);
     let now = page.timeline_now_ms();
-    let cell = &page.animation_events.smil.seek;
-    let current = document_time(page, now);
-    let mut seek = cell.get();
-    match (paused, seek.paused_ms) {
-        (true, None) => seek.paused_ms = Some(current.unwrap_or(seek.offset_ms)),
-        (false, Some(at)) => {
-            seek.paused_ms = None;
-            seek.offset_ms = match page.timing().load_start {
-                Some(load) => at - (now - load),
-                None => at,
-            };
+    let current = svg_time(page, Some(svg), now);
+    let cache = &page.animation_events.smil;
+    let changed = {
+        let mut seeks = cache.seeks.borrow_mut();
+        let seek = seeks.entry(svg).or_default();
+        match (paused, seek.paused_ms) {
+            (true, None) => {
+                seek.paused_ms = Some(current.unwrap_or(seek.offset_ms));
+                true
+            }
+            (false, Some(at)) => {
+                seek.paused_ms = None;
+                seek.offset_ms = match page.timing().load_start {
+                    Some(load) => at - (now - load),
+                    None => at,
+                };
+                true
+            }
+            _ => false,
         }
-        _ => return,
+    };
+    if !changed {
+        return;
     }
-    seek.generation = seek.generation.wrapping_add(1);
-    cell.set(seek);
+    cache.seek_generation.set(cache.seek_generation.get().wrapping_add(1));
     // (Running again: the next begin, end or repeat is waited for from here.)
     schedule_pump(page, Duration::ZERO);
 }
 
 /// `animationsPaused()`.
-pub(crate) fn paused(page: &PageDom) -> bool {
-    page.animation_events.smil.seek.get().paused_ms.is_some()
+pub(crate) fn paused(page: &PageDom, node: NodeId) -> bool {
+    let svg = page.dom.try_borrow().ok().and_then(|dom| outermost_svg(&dom, node));
+    seek_of(page, svg).paused_ms.is_some()
 }
 
 impl Cache {
@@ -398,9 +440,7 @@ impl Cache {
 
         self.dynamic_generation.set(self.dynamic_generation.get().wrapping_add(1));
         // A change of the frame (`version`).
-        let mut seek = self.seek.get();
-        seek.generation = seek.generation.wrapping_add(1);
-        self.seek.set(seek);
+        self.seek_generation.set(self.seek_generation.get().wrapping_add(1));
     }
 }
 
@@ -796,14 +836,60 @@ fn read_animate(dom: &Dom, doc: NodeId, id: NodeId, kind: Kind) -> Option<Animat
         None
     } else {
         (|| -> Option<Css> {
+            let normalize_css_val = |v: String| -> String {
+                if property == "d"
+                    && !v.eq_ignore_ascii_case("none")
+                    && !v.eq_ignore_ascii_case("inherit")
+                    && !v.starts_with("path(")
+                {
+                    format!("path(\"{}\")", v.replace('\\', "\\\\").replace('"', "\\\""))
+                } else if is_smil_length_property(property)
+                    && number_unit(&v).is_some_and(|(_, u)| u.is_empty())
+                {
+                    format!("{}px", v.trim())
+                } else {
+                    v
+                }
+            };
             if kind == Kind::Set {
-                return Some(Css { values: vec![attr("to")?.trim().to_owned()], key_times: vec![0.0], key_splines: None, discrete: true, additive: false, colors: None });
+                return Some(Css {
+                    values: vec![normalize_css_val(attr("to")?.trim().to_owned())],
+                    key_times: vec![0.0],
+                    key_splines: None,
+                    discrete: true,
+                    additive: false,
+                    colors: None,
+                });
             }
             let mut additive = false;
             let values: Vec<String> = match attr("values") {
-                Some(list) => list.split(';').map(str::trim).filter(|v| !v.is_empty()).map(str::to_owned).collect(),
+                Some(list) => list.split(';').map(str::trim).filter(|v| !v.is_empty()).map(|v| normalize_css_val(v.to_owned())).collect(),
                 None => match (attr("from"), attr("to"), attr("by")) {
-                    (Some(from), Some(to), _) => vec![from.trim().to_owned(), to.trim().to_owned()],
+                    (Some(from), Some(to), _) => {
+                        vec![normalize_css_val(from.trim().to_owned()), normalize_css_val(to.trim().to_owned())]
+                    }
+                    // `to`-animation (SMIL 3): interpolates from the underlying value to `to`.
+                    (None, Some(to), None) if color_property => {
+                        let under = underlying_color_for(dom, target, property);
+                        vec![rgba_text(&under), to.trim().to_owned()]
+                    }
+                    (None, Some(to), None) => {
+                        let under = dom
+                            .get_attribute(target, property)
+                            .ok()
+                            .flatten()
+                            .map(|v| normalize_css_val(v.trim().to_owned()))
+                            .or_else(|| {
+                                if is_smil_length_property(property) {
+                                    Some("0px".to_owned())
+                                } else if matches!(property, "opacity" | "fill-opacity" | "stroke-opacity" | "stop-opacity" | "flood-opacity") {
+                                    Some("1".to_owned())
+                                } else {
+                                    None
+                                }
+                            })?;
+                        vec![under, normalize_css_val(to.trim().to_owned())]
+                    }
                     // A color: `from` and `from` plus `by`, the channels added.
                     (Some(from), None, Some(by)) if color_property => {
                         let (f, b) = (parse_rgba(from)?, parse_rgba(by)?);
@@ -1271,12 +1357,13 @@ pub(crate) fn geometry(page: &PageDom) -> Geometry {
     let Ok(dom) = page.dom.try_borrow() else { return geometry };
     let cache = &page.animation_events.smil;
     let Some(animations) = cache.animations(&dom, page.document()) else { return geometry };
-    let Some(time) = document_time(page, page.timeline_now_ms()) else { return geometry };
+    let now_ms = page.timeline_now_ms();
     let intervals = cache.intervals(&animations);
     // The sandwich: the motions begun later lie on top of the earlier ones (a stable sort keeps the
     // document order of those that began together).
     let mut found: Vec<(f64, NodeId, [f64; 6], bool)> = Vec::new();
     for m in animations.motions.iter() {
+        let Some(time) = svg_time(page, outermost_svg(&dom, m.target), now_ms) else { continue };
         let Some((progress, iteration, begin)) = simple_state(m.dur_ms, m.freeze, time, &intervals[m.timed]) else { continue };
         if dom.is_alive(m.target) {
             found.push((begin, m.target, m.matrix(progress, iteration), m.additive));
@@ -1323,6 +1410,27 @@ fn is_smil_color_property(name: &str) -> bool {
     matches!(name, "fill" | "stroke" | "color" | "stop-color" | "flood-color" | "lighting-color")
 }
 
+/// SVG presentation properties that accept unitless user-unit lengths in SMIL attributes
+/// (which must carry `px` when emitted as CSS declarations in standards mode).
+fn is_smil_length_property(name: &str) -> bool {
+    matches!(
+        name,
+        "x" | "y"
+            | "width"
+            | "height"
+            | "rx"
+            | "ry"
+            | "cx"
+            | "cy"
+            | "r"
+            | "stroke-width"
+            | "stroke-dashoffset"
+            | "font-size"
+            | "letter-spacing"
+            | "word-spacing"
+    )
+}
+
 /// `text` as sRGB channels `[r, g, b, a]` (r, g, b 0..=255, a 0..=1); `None` for what is not a plain
 /// sRGB color (`currentcolor`, `oklch()`, a paint server).
 fn parse_rgba(text: &str) -> Option<[f64; 4]> {
@@ -1348,7 +1456,11 @@ fn add_rgba(a: [f64; 4], b: [f64; 4]) -> [f64; 4] {
 
 /// The color the animation of `a` adds to: the target's attribute, else the property's initial color.
 fn underlying_color(dom: &Dom, a: &Animate) -> [f64; 4] {
-    dom.get_attribute(a.target, &a.property).ok().flatten().and_then(parse_rgba).unwrap_or(match a.property.as_str() {
+    underlying_color_for(dom, a.target, &a.property)
+}
+
+fn underlying_color_for(dom: &Dom, target: NodeId, property: &str) -> [f64; 4] {
+    dom.get_attribute(target, property).ok().flatten().and_then(parse_rgba).unwrap_or(match property {
         "stroke" => [0.0, 0.0, 0.0, 0.0],
         _ => [0.0, 0.0, 0.0, 1.0],
     })
@@ -1434,21 +1546,24 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
     let Ok(dom) = page.dom.try_borrow() else { return false };
     let cache = &page.animation_events.smil;
     let Some(animations) = cache.animations(&dom, page.document()) else { return false };
-    // The time containers start at the load event.
-    let time = match now {
-        Some(now) => match document_time(page, now) {
-            Some(time) => Some(time),
-            None => return animations.animates.iter().any(|a| a.css.is_some()),
-        },
-        None => None,
-    };
     let intervals = cache.intervals(&animations);
-    let paused = cache.seek.get().paused_ms.is_some();
     let mut moving = false;
     // The color each target's property has reached so far, for additive color animations to sum onto.
     let mut stacked: HashMap<(NodeId, String), [f64; 4]> = HashMap::new();
     for a in animations.animates.iter() {
         let Some(css) = a.css.as_ref() else { continue };
+        let svg = outermost_svg(&dom, a.target);
+        let time = match now {
+            Some(now) => match svg_time(page, svg, now) {
+                Some(time) => Some(time),
+                None => {
+                    moving = true;
+                    continue;
+                }
+            },
+            None => None,
+        };
+        let paused = seek_of(page, svg).paused_ms.is_some();
         let ivs = &intervals[a.timed];
         // The simple time's fraction.
         let progress = match time {
@@ -1565,7 +1680,7 @@ pub(crate) fn animated(page: &PageDom, target: NodeId, attribute: &str) -> Vec<C
     let Ok(dom) = page.dom.try_borrow() else { return Vec::new() };
     let cache = &page.animation_events.smil;
     let Some(animations) = cache.animations(&dom, page.document()) else { return Vec::new() };
-    let Some(time) = document_time(page, page.timeline_now_ms()) else { return Vec::new() };
+    let Some(time) = svg_time(page, outermost_svg(&dom, target), page.timeline_now_ms()) else { return Vec::new() };
     let intervals = cache.intervals(&animations);
     let mut found: Vec<(f64, Contribution)> = Vec::new();
     for a in animations.animates.iter() {
@@ -1965,10 +2080,10 @@ pub(crate) fn pump(page: &Rc<PageDom>) {
     // (Handler attributes the parser made are installed before asking who listens.)
     crate::handlers::drain_inline(page);
     let cache = &page.animation_events.smil;
-    let Some(time) = document_time(page, page.timeline_now_ms()) else { return };
-    // The element, event type and repeat number of each event.
-    let mut due: Vec<(NodeId, &'static str, u32)> = Vec::new();
-    let mut next = f64::INFINITY;
+    let now_ms = page.timeline_now_ms();
+    // The element, event type, repeat number, and SVG time of each event.
+    let mut due: Vec<(NodeId, &'static str, u32, f64)> = Vec::new();
+    let mut next_delay = f64::INFINITY;
     let observed;
     let read;
     {
@@ -1994,29 +2109,34 @@ pub(crate) fn pump(page: &Rc<PageDom>) {
             if !dom.is_alive(timed.node) {
                 continue;
             }
+            let svg = outermost_svg(&dom, timed.node);
+            let Some(time) = svg_time(page, svg, now_ms) else { continue };
+            let unpaused = seek_of(page, svg).paused_ms.is_none();
             // The next begin, end or (for a listener) repeat after now.
-            for interval in ivs.iter() {
-                for at in [interval.begin, interval.end] {
-                    if at > time && at < next {
-                        next = at;
+            if unpaused {
+                for interval in ivs.iter() {
+                    for at in [interval.begin, interval.end] {
+                        if at > time && (at - time) < next_delay {
+                            next_delay = at - time;
+                        }
                     }
-                }
-                if observed && interval.begin <= time && time < interval.end && timed.dur_ms.is_finite() {
-                    let at = interval.begin + (((time - interval.begin) / timed.dur_ms).floor() + 1.0) * timed.dur_ms;
-                    if at < interval.end && at < next {
-                        next = at;
+                    if observed && interval.begin <= time && time < interval.end && timed.dur_ms.is_finite() {
+                        let at = interval.begin + (((time - interval.begin) / timed.dur_ms).floor() + 1.0) * timed.dur_ms;
+                        if at < interval.end && (at - time) < next_delay {
+                            next_delay = at - time;
+                        }
                     }
                 }
             }
             let state = fired.entry(timed.node).or_default();
             for (ty, repeat) in events_for(timed, ivs, time, seeking, state) {
-                due.push((timed.node, ty, repeat));
+                due.push((timed.node, ty, repeat, time));
             }
         }
     }
     let plan = cache.plan.get();
     let mut added = false;
-    for (node, ty, repeat) in due.into_iter().filter(|_| observed) {
+    for (node, ty, repeat, time) in due.into_iter().filter(|_| observed) {
         // (The event values `beginEvent` and `endEvent` are syncbase times: `parse_spec`.)
         if ty == "repeatEvent" {
             added |= note_event(page, &read, node, "repeatEvent", false, time);
@@ -2033,8 +2153,8 @@ pub(crate) fn pump(page: &Rc<PageDom>) {
         schedule_pump(page, Duration::ZERO);
         return;
     }
-    if next.is_finite() && cache.seek.get().paused_ms.is_none() {
-        schedule_pump(page, crate::util::delay_from_ms((next - time).max(1.0)));
+    if next_delay.is_finite() {
+        schedule_pump(page, crate::util::delay_from_ms(next_delay.max(1.0)));
     }
 }
 
@@ -2104,7 +2224,8 @@ pub(crate) fn on_event(page: &Rc<PageDom>, target: NodeId, ty: &str, bubbles: bo
         }
     };
     // (An event before the document's load event happens at the clock's start.)
-    let at = document_time(page, page.timeline_now_ms()).unwrap_or(cache.seek.get().offset_ms);
+    let svg = page.dom.try_borrow().ok().and_then(|dom| outermost_svg(&dom, target));
+    let at = svg_time(page, svg, page.timeline_now_ms()).unwrap_or_else(|| seek_of(page, svg).offset_ms);
     if note_event(page, &read, target, ty, bubbles, at) {
         schedule_pump(page, Duration::ZERO);
     }
@@ -2114,7 +2235,8 @@ pub(crate) fn on_event(page: &Rc<PageDom>, target: NodeId, ty: &str, bubbles: bo
 /// (`end`: true): an instance time `offset_s` seconds from now in the element's `begin` or `end` list.
 pub(crate) fn add_instance(page: &Rc<PageDom>, node: NodeId, end: bool, offset_s: f64) {
     let cache = &page.animation_events.smil;
-    let now = document_time(page, page.timeline_now_ms()).unwrap_or(cache.seek.get().offset_ms);
+    let svg = page.dom.try_borrow().ok().and_then(|dom| outermost_svg(&dom, node));
+    let now = svg_time(page, svg, page.timeline_now_ms()).unwrap_or_else(|| seek_of(page, svg).offset_ms);
     cache.add_instance(node, end, now + offset_s * 1000.0);
     schedule_pump(page, Duration::ZERO);
 }
@@ -2126,7 +2248,8 @@ fn current_interval(page: &PageDom, node: NodeId) -> Option<Interval> {
     let cache = &page.animation_events.smil;
     let read = cache.animations(&dom, page.document())?;
     let index = read.timed.iter().position(|t| t.node == node)?;
-    let time = document_time(page, page.timeline_now_ms()).unwrap_or(cache.seek.get().offset_ms);
+    let svg = outermost_svg(&dom, node);
+    let time = svg_time(page, svg, page.timeline_now_ms()).unwrap_or_else(|| seek_of(page, svg).offset_ms);
     let intervals = cache.intervals(&read);
     intervals[index].iter().find(|i| i.end > time).copied()
 }
@@ -2161,7 +2284,7 @@ pub(crate) fn present(page: &PageDom, dom: &Dom) -> bool {
 /// `<animate>` elements is a change of the frame (`animation_frame::stamp`).
 pub(crate) fn version(page: &PageDom) -> u64 {
     let read = page.animation_events.smil.read.borrow().as_ref().map_or(0, |(at, _)| *at);
-    read ^ page.animation_events.smil.seek.get().generation.rotate_left(17)
+    read ^ page.animation_events.smil.seek_generation.get().rotate_left(17)
 }
 
 #[cfg(test)]

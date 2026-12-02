@@ -30,6 +30,8 @@ pub struct RequestData {
     pub(crate) referrer_policy: String,
     pub(crate) integrity: String,
     pub(crate) keepalive: bool,
+    pub(crate) is_reload_navigation: bool,
+    pub(crate) is_history_navigation: bool,
     /// Set only on a service worker's FetchEvent request; "" otherwise.
     pub(crate) destination: String,
     /// A `blob:` URL's object, taken when the Request was made (Fetch "parse a URL" takes the URL's
@@ -170,8 +172,8 @@ impl JsClass for Request {
         def.getter("redirect", |s, d| Ok(s.string(&d.redirect)));
         def.getter("integrity", |s, d| Ok(s.string(&d.integrity)));
         def.getter("keepalive", |s, d| Ok(s.boolean(d.keepalive)));
-        def.getter("isReloadNavigation", |s, _d| Ok(s.boolean(false)));
-        def.getter("isHistoryNavigation", |s, _d| Ok(s.boolean(false)));
+        def.getter("isReloadNavigation", |s, d| Ok(s.boolean(d.is_reload_navigation)));
+        def.getter("isHistoryNavigation", |s, d| Ok(s.boolean(d.is_history_navigation)));
         def.getter("signal", |s, d| hidden(s, d, SIGNAL));
         def.getter("duplex", |s, _d| Ok(s.string("half")));
         def.getter("body", |s, d| body_stream(s, d));
@@ -230,6 +232,8 @@ struct Fields {
     referrer_policy: String,
     integrity: String,
     keepalive: bool,
+    is_reload_navigation: bool,
+    is_history_navigation: bool,
     destination: String,
     blob: Option<pyro_net::BlobBody>,
 }
@@ -246,6 +250,8 @@ impl Fields {
             referrer_policy: d.referrer_policy.clone(),
             integrity: d.integrity.clone(),
             keepalive: d.keepalive,
+            is_reload_navigation: d.is_reload_navigation,
+            is_history_navigation: d.is_history_navigation,
             destination: d.destination.clone(),
             blob: d.blob.clone(),
         }
@@ -307,6 +313,8 @@ fn construct<'s>(
                     referrer_policy: String::new(),
                     integrity: String::new(),
                     keepalive: false,
+                    is_reload_navigation: false,
+                    is_history_navigation: false,
                     destination: String::new(),
                     blob: (url.scheme() == "blob")
                         .then(|| page.blob_url(url.as_str()))
@@ -327,6 +335,10 @@ fn construct<'s>(
             ).into()));
         }
     }
+    let private_token = option(s, init, "privateToken")?;
+    if !private_token.is_undefined() {
+        crate::fetch::validate_private_token(s, private_token)?;
+    }
     // RequestInit `duplex` is a RequestDuplex enum: "half" is its only value.
     if let Some(duplex) = string_option(s, init, "duplex")?.filter(|d| d != "half") {
         return Err(JsError::Type(format!(
@@ -337,8 +349,12 @@ fn construct<'s>(
     if !window_option.is_undefined() && !window_option.is_null() {
         return Err(JsError::Type("Failed to construct 'Request': 'window' member must be null".into()));
     }
-    if has_init && fields.mode == "navigate" {
-        fields.mode = "same-origin".into();
+    if has_init {
+        if fields.mode == "navigate" {
+            fields.mode = "same-origin".into();
+        }
+        fields.is_reload_navigation = false;
+        fields.is_history_navigation = false;
     }
     if let Some(referrer) = string_option(s, init, "referrer")? {
         fields.referrer = parse_referrer(&page, &referrer)
@@ -553,6 +569,39 @@ pub(crate) fn cache_key(s: &Scope<'_>, value: Value<'_>) -> Option<(String, Stri
     Some((d.url.clone(), d.method.clone(), d.header_pairs(s)))
 }
 
+pub(crate) fn navigation_flags(s: &Scope<'_>, value: Value<'_>) -> (bool, bool) {
+    s.unwrap::<Request>(value).map_or((false, false), |d| (d.is_reload_navigation, d.is_history_navigation))
+}
+
+pub(crate) fn from_cache<'s>(
+    s: &Scope<'s>,
+    url: &str,
+    method: &str,
+    headers: &[(String, String)],
+    is_reload_navigation: bool,
+    is_history_navigation: bool,
+) -> JsResult<Value<'s>> {
+    let mime = headers.iter().find(|(n, _)| n.eq_ignore_ascii_case("content-type")).map(|(_, v)| v.clone());
+    let headers = HeadersData::from_pairs(headers.to_vec(), false).guard_request(false);
+    let fields = Fields {
+        method: method.to_owned(),
+        url: url.to_owned(),
+        mode: "cors".into(),
+        credentials: "same-origin".into(),
+        cache: "default".into(),
+        redirect: "follow".into(),
+        referrer: "client".into(),
+        referrer_policy: String::new(),
+        integrity: String::new(),
+        keepalive: false,
+        is_reload_navigation,
+        is_history_navigation,
+        destination: String::new(),
+        blob: None,
+    };
+    wrap(s, None, fields, headers, None, mime.unwrap_or_default(), None)
+}
+
 /// The script ReadableStream that is `value`'s body when `value` is a Request made with one.
 pub(crate) fn script_body_stream<'s>(s: &Scope<'s>, value: Value<'s>) -> JsResult<Option<Value<'s>>> {
     match s.unwrap::<Request>(value) {
@@ -575,6 +624,8 @@ pub(crate) struct Intercepted {
     pub referrer_policy: String,
     pub integrity: String,
     pub keepalive: bool,
+    pub is_reload_navigation: bool,
+    pub is_history_navigation: bool,
     pub destination: &'static str,
     pub headers: Vec<(String, String)>,
     pub body: Option<Bytes>,
@@ -594,6 +645,8 @@ pub(crate) fn intercepted<'s>(s: &Scope<'s>, r: Intercepted) -> JsResult<Value<'
         referrer_policy: r.referrer_policy,
         integrity: r.integrity,
         keepalive: r.keepalive,
+        is_reload_navigation: r.is_reload_navigation,
+        is_history_navigation: r.is_history_navigation,
         destination: r.destination.into(),
         blob: None,
     };
@@ -625,6 +678,8 @@ fn wrap<'s>(
         referrer_policy: fields.referrer_policy,
         integrity: fields.integrity,
         keepalive: fields.keepalive,
+        is_reload_navigation: fields.is_reload_navigation,
+        is_history_navigation: fields.is_history_navigation,
         destination: fields.destination,
         blob: fields.blob,
         body,

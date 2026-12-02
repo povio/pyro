@@ -50,6 +50,45 @@ fn with_doc(doc: &mut BaseDocument, path: &[NodeId], action: impl FnOnce(&mut Ba
 }
 
 impl Resolved {
+    pub(super) fn depth(&self, doc: &BaseDocument) -> (usize, usize) {
+        fn origin_depth(doc: &BaseDocument, path: &[NodeId], origin: NodeId) -> usize {
+            match path.split_last() {
+                None => {
+                    let mut d = 0usize;
+                    let mut cur = doc.get_node(origin).and_then(|n| n.parent);
+                    while let Some(id) = cur {
+                        d += 1;
+                        if d > 1024 { break; }
+                        cur = doc.get_node(id).and_then(|n| n.parent);
+                    }
+                    d
+                }
+                Some((owner, rest)) => doc
+                    .subdoc(*owner)
+                    .map_or(0, |child| origin_depth(&child.inner(), rest, origin)),
+            }
+        }
+        (self.path.len(), origin_depth(doc, &self.path, self.origin))
+    }
+
+    pub(super) fn capture_with_allowance(
+        &mut self,
+        doc: &mut BaseDocument,
+        allowance: &mut pyro_dom::geometry::TransitionAllowance,
+        recordings: &mut usize,
+        threshold: Option<u8>,
+    ) {
+        with_doc(doc, &self.path, |doc| {
+            if allowance.work == 0 || allowance.pixels == 0 {
+                self.live = Default::default();
+                return;
+            }
+            let phases: Vec<_> = self.frame.new.iter().zip(&self.targets).filter_map(|(item, target)| target.map(|_| super::transition_phase(item.transform))).collect();
+            let transforms: Vec<_> = self.frame.new.iter().zip(&self.targets).filter_map(|(item, target)| target.map(|_| item.transform)).collect();
+            self.live = record_live(doc, &self.targets, &phases, &transforms, allowance, recordings, threshold).unwrap_or_default();
+        });
+    }
+
     pub(super) fn capture(&mut self, doc: &mut BaseDocument, recordings: &mut usize, threshold: Option<u8>) {
         with_doc(doc, &self.path, |doc| {
             self.live = self.frame.job.as_ref().and_then(|job| {
@@ -105,15 +144,95 @@ impl Resolved {
                     }
                 }
             }
+            let mut old_styles = Vec::new();
+            let mut old_classes = Vec::new();
+            for item in frame.old.iter() {
+                let effective = if item.name == "match-element" { format!("-ua-vt-{}", item.key) } else { item.name.clone() };
+                if !item.group_styles.is_empty() {
+                    old_styles.push((effective.clone(), item.group_styles.clone()));
+                }
+                if !item.group_classes.is_empty() {
+                    old_classes.push((effective, item.group_classes.iter().map(|c| style::Atom::from(c.as_str())).collect()));
+                }
+            }
+            if !old_styles.is_empty() {
+                doc.set_transition_old_styles(origin, old_styles);
+            }
+            if !old_classes.is_empty() {
+                doc.set_transition_old_classes(origin, old_classes);
+            }
             if doc.create_transition_tree(origin, &groups).is_none() { return; }
             let images = groups.iter().zip(rasters).flat_map(|(group,(old,new))| [group.old.map(|_|old),group.new.map(|_|new)].into_iter().flatten()).collect();
-            self.installed = doc.set_transition_samples(origin,&frame.samples) && doc.activate_transition_paint(origin,images);
+            self.installed = doc.set_transition_samples(origin, &frame.samples)
+                && doc.set_transition_scripted(origin, &frame.scripted)
+                && doc.activate_transition_paint(origin, images);
             if !self.installed {doc.clear_transition_tree(origin);}
         });
     }
 
     pub(super) fn clear(&self, doc: &mut BaseDocument) {
         if self.installed { with_doc(doc,&self.path,|doc| {doc.transition_paint = None; doc.clear_transition_tree(self.origin);}); }
+    }
+}
+
+/// Captures live `::view-transition-new(...)` rasters and installs transition pseudo-trees
+/// deepest-frame-first so an ancestor frame's capture paints child iframes with their own active
+/// view transitions already installed (CSS View Transitions 1).
+pub(super) fn apply_transitions(
+    doc: &mut BaseDocument,
+    transitions: &mut [Resolved],
+    recordings: &mut usize,
+    threshold: Option<u8>,
+) {
+    if transitions.is_empty() {
+        return;
+    }
+    let depths: Vec<(usize, usize)> = transitions.iter().map(|t| t.depth(doc)).collect();
+    let mut levels = depths.clone();
+    levels.sort_unstable();
+    levels.dedup();
+    for &level in levels.iter().rev() {
+        for (transition, &d) in transitions.iter_mut().zip(&depths) {
+            if d == level {
+                transition.capture(doc, recordings, threshold);
+            }
+        }
+        for (transition, &d) in transitions.iter_mut().zip(&depths) {
+            if d == level {
+                transition.install(doc);
+            }
+        }
+    }
+}
+
+/// Same as [`apply_transitions`], charging child-frame live captures against an explicit
+/// `allowance` (used during a parent document's old-state capture, which already holds the
+/// page's transition quota lease).
+pub(super) fn apply_transitions_with_allowance(
+    doc: &mut BaseDocument,
+    transitions: &mut [Resolved],
+    allowance: &mut pyro_dom::geometry::TransitionAllowance,
+    recordings: &mut usize,
+    threshold: Option<u8>,
+) {
+    if transitions.is_empty() {
+        return;
+    }
+    let depths: Vec<(usize, usize)> = transitions.iter().map(|t| t.depth(doc)).collect();
+    let mut levels = depths.clone();
+    levels.sort_unstable();
+    levels.dedup();
+    for &level in levels.iter().rev() {
+        for (transition, &d) in transitions.iter_mut().zip(&depths) {
+            if d == level {
+                transition.capture_with_allowance(doc, allowance, recordings, threshold);
+            }
+        }
+        for (transition, &d) in transitions.iter_mut().zip(&depths) {
+            if d == level {
+                transition.install(doc);
+            }
+        }
     }
 }
 
@@ -143,19 +262,30 @@ fn record_live(doc: &mut BaseDocument, targets: &[Option<NodeId>], phases:&[(f64
     let root = doc.try_root_element().map(|node|node.id);
     let scale = doc.viewport().scale_f64();
     let viewport = doc.viewport().window_size;
+    let geom = super::geometry::Geometry::default();
     let mut sizes = FxHashMap::default();
+    let mut inline_rects = Vec::with_capacity(ids.len());
     for id in &ids {
         let bounds = doc.get_node(*id)?.final_layout().size;
-        let size = if Some(*id) == root { (viewport.0 as f64, viewport.1 as f64) } else {(bounds.width as f64 * scale, bounds.height as f64 * scale)};
+        let inline_rect = geom.transition_inline_rect(doc, *id, root);
+        let size = if Some(*id) == root {
+            (viewport.0 as f64, viewport.1 as f64)
+        } else if let Some(r) = inline_rect {
+            (r.width() * scale, r.height() * scale)
+        } else {
+            (bounds.width as f64 * scale, bounds.height as f64 * scale)
+        };
         if !size.0.is_finite() || !size.1.is_finite() { return None; }
         let area = (size.0.ceil() as u64).checked_mul(size.1.ceil() as u64)?;
         budget.pixels = budget.pixels.checked_sub(area)?;
         sizes.insert(*id,(size,area));
+        inline_rects.push(inline_rect);
     }
     let mut images = FxHashMap::default();
     let mut offsets = phases.iter().zip(transforms);
     let window = (viewport.0 as f64, viewport.1 as f64);
-    blitz_paint::record_transition_boxes(doc,&ids,phases,recordings,&mut budget.work,|id,scene,ink| {
+    doc.set_transition_participants_grouping(&ids, true);
+    let recorded = blitz_paint::record_transition_boxes(doc,&ids,phases,&inline_rects,recordings,&mut budget.work,|id,scene,ink| {
         let (phase, transform) = offsets.next()?;
         let (size, reserved) = sizes.remove(&id)?;
         let ink = if Some(id) == root { Rect::new(0.,0.,size.0,size.1) } else { super::clamp_transition_ink(ink, *phase, *transform, window) };
@@ -172,6 +302,8 @@ fn record_live(doc: &mut BaseDocument, targets: &[Option<NodeId>], phases:&[(f64
         }
         images.insert(id,Raster { pixels: std::sync::Arc::new(data),size,ink:[ink.x0-phase.0,ink.y0-phase.1,ink.x1-phase.0,ink.y1-phase.1] });
         Some(())
-    })?;
+    });
+    doc.set_transition_participants_grouping(&ids, false);
+    recorded?;
     Some(images)
 }

@@ -47,6 +47,9 @@ pub struct FrameContent {
     pub version: u64,
     /// pyro: the texts of its own linked sheets by URL (the renderer serves them to it alone).
     pub sheets: std::collections::BTreeMap<String, String>,
+    /// pyro: custom highlights and target-text ranges inside this frame, addressed by 0-based
+    /// preorder text-node index and UTF-16 code-unit offset.
+    pub highlights: Vec<(Option<String>, Vec<((usize, u32), (usize, u32))>)>,
 }
 
 /// pyro: a document's frame documents by the index its frame elements' markers name, and the
@@ -265,6 +268,10 @@ pub struct DocumentConfig {
     /// pyro: the document's language from the protocol (HTTP `Content-Language`), the last
     /// fallback for `:lang()` when no element and no `<meta http-equiv>` pragma gives one.
     pub content_language: Option<String>,
+    /// pyro: HTML § 15.3.1: container `<iframe>`/`<frame>` `marginwidth` / `marginheight`
+    /// attributes propagated to the child document's `<body>` as fallback presentational hints.
+    pub frame_margin_width: Option<f32>,
+    pub frame_margin_height: Option<f32>,
     /// Devtools provider notified of DOM mutations (e.g. by a remote inspector)
     #[cfg(feature = "devtools")]
     pub devtools_provider: Option<Arc<dyn DevtoolsProvider>>,
@@ -296,6 +303,8 @@ impl Default for DocumentConfig {
             quirks_mode: false,
             line_height_quirk: false,
             content_language: None,
+            frame_margin_width: None,
+            frame_margin_height: None,
             #[cfg(feature = "devtools")]
             devtools_provider: None,
         }

@@ -86,7 +86,7 @@ fn shape_sign(face: &MathFace, target: f32) -> Sign {
 pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: MathKind, ctx: &MathContext, children: &[ChildMetrics]) -> MathLayout {
     let (radicand, index) = match kind {
         MathKind::Root if children.len() == 2 => (&children[..1], Some(children[1])),
-        MathKind::Root => return row::layout_row(ctx, children),
+        MathKind::Root => return row::layout_row_with_spacing(state, ctx, children),
         _ => (children, None),
     };
     let fallbacks = Fallbacks::load(state, node_id, ctx);
@@ -96,7 +96,7 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: Mat
     let gap = constant(if ctx.display_style { MathConstant::RadicalDisplayStyleVerticalGap } else { MathConstant::RadicalVerticalGap });
 
     // The radicand, a row.
-    let base = row::layout_row(ctx, radicand);
+    let base = row::layout_row_with_spacing(state, ctx, radicand);
     let base_height = base.ascent + base.descent;
     let sign = MathFace::of(state, node_id).map(|face| shape_sign(&face, rule + gap + base_height)).unwrap_or_default();
 
@@ -180,6 +180,8 @@ mod tests {
             overflow: ScrollableOverflow::ZERO,
             ascent,
             descent,
+            ink_ascent: ascent,
+            ink_descent: descent,
             italic_correction: 0.0,
             kind: None,
         }

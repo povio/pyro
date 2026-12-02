@@ -42,29 +42,33 @@
   // `on<type>` attributes: the stored handler runs from one listener.
   const handlers = new WeakMap();
   const handler = (C, type) => {
+    const get = function () {
+      if (!(this instanceof C)) throw new TypeErrorC('Illegal invocation');
+      const map = handlers.get(this);
+      return (map && map[type]) || null;
+    };
+    const set = function (value) {
+      if (!(this instanceof C)) throw new TypeErrorC('Illegal invocation');
+      let map = handlers.get(this);
+      if (!map) handlers.set(this, (map = {}));
+      const had = type in map;
+      map[type] = typeof value === 'function' || (value !== null && typeof value === 'object') ? value : null;
+      if (!had) {
+        addListener.call(this, type, (event) => {
+          const f = map[type];
+          if (typeof f === 'function') {
+            const result = f.call(this, event);
+            if (result === false) event.preventDefault();
+          }
+        });
+      }
+      if (C === ServiceWorkerContainer && type === 'message' && map[type] !== null) startMessages();
+    };
+    defineProperty(get, 'name', { value: 'get on' + type, configurable: true });
+    defineProperty(set, 'name', { value: 'set on' + type, configurable: true });
     defineProperty(C.prototype, 'on' + type, {
-      get() {
-        if (!(this instanceof C)) throw new TypeErrorC('Illegal invocation');
-        const map = handlers.get(this);
-        return (map && map[type]) || null;
-      },
-      set(value) {
-        if (!(this instanceof C)) throw new TypeErrorC('Illegal invocation');
-        let map = handlers.get(this);
-        if (!map) handlers.set(this, (map = {}));
-        const had = type in map;
-        map[type] = typeof value === 'function' || (value !== null && typeof value === 'object') ? value : null;
-        if (!had) {
-          addListener.call(this, type, (event) => {
-            const f = map[type];
-            if (typeof f === 'function') {
-              const result = f.call(this, event);
-              if (result === false) event.preventDefault();
-            }
-          });
-        }
-        if (C === ServiceWorkerContainer && type === 'message' && map[type] !== null) startMessages();
-      },
+      get,
+      set,
       enumerable: true,
       configurable: true,
     });
@@ -115,7 +119,7 @@
     get state() {
       return workerData.get(this).state;
     }
-    postMessage(message, options) {
+    postMessage(message, options = undefined) {
       if (arguments.length === 0) {
         throw new TypeErrorC("Failed to execute 'postMessage' on 'ServiceWorker': 1 argument required, but only 0 present.");
       }
@@ -206,6 +210,8 @@
       registrationData.set(this, {
         id: r.id, seq: -1, scope: r.scope, updateViaCache: r.updateViaCache,
         installing: null, waiting: null, active: null, preload: new NavigationPreloadManager(token, r.id),
+        notifications: [], pushManager: null, sync: null, periodicSync: null, backgroundFetch: null,
+        paymentManager: null, bgFetches: new Map(),
       });
     }
     get scope() {
@@ -231,17 +237,278 @@
     get navigationPreload() {
       return registrationData.get(this).preload;
     }
+    get pushManager() {
+      const d = registrationData.get(this);
+      if (!d) throw illegal('ServiceWorkerRegistration.pushManager');
+      if (!d.pushManager) {
+        const reg = this;
+        const pm = Object.create(globalThis.PushManager ? globalThis.PushManager.prototype : Object.prototype);
+        defineProperty(pm, 'subscribe', {
+          value: function subscribe(options = undefined) {
+            try {
+              const opts = options === undefined || options === null ? {} : options;
+              if (typeof opts !== 'object') {
+                return PromiseC.reject(new TypeErrorC("Failed to execute 'subscribe' on 'PushManager': parameter 1 is not an object."));
+              }
+              if (opts.applicationServerKey !== undefined && opts.applicationServerKey !== null) {
+                const key = opts.applicationServerKey;
+                let bytes;
+                if (typeof key === 'string') {
+                  if (key.length === 0) {
+                    return PromiseC.reject(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': applicationServerKey is empty.", 'InvalidAccessError'));
+                  }
+                  if (!/^[A-Za-z0-9_-]+={0,2}$/.test(key) || key.length % 4 === 1) {
+                    return PromiseC.reject(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': applicationServerKey is not valid base64url.", 'InvalidCharacterError'));
+                  }
+                  const b64 = key.replace(/-/g, '+').replace(/_/g, '/') + '='.repeat((4 - (key.length % 4)) % 4);
+                  let raw;
+                  try {
+                    raw = globalThis.atob(b64);
+                  } catch {
+                    return PromiseC.reject(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': applicationServerKey is not valid base64url.", 'InvalidCharacterError'));
+                  }
+                  bytes = new Uint8Array(raw.length);
+                  for (let i = 0; i < raw.length; i++) bytes[i] = raw.charCodeAt(i);
+                } else if (key instanceof ArrayBuffer) {
+                  bytes = new Uint8Array(key);
+                } else if (ArrayBuffer.isView(key)) {
+                  bytes = new Uint8Array(key.buffer, key.byteOffset, key.byteLength);
+                } else {
+                  return PromiseC.reject(new TypeErrorC("Failed to execute 'subscribe' on 'PushManager': invalid applicationServerKey."));
+                }
+                // P-256 uncompressed public key: 65 bytes starting with 0x04.
+                if (bytes.length !== 65 || bytes[0] !== 0x04) {
+                  return PromiseC.reject(new DOMExceptionC("Failed to execute 'subscribe' on 'PushManager': The provided applicationServerKey is not valid.", 'InvalidAccessError'));
+                }
+              }
+              void reg;
+              return PromiseC.reject(new DOMExceptionC("Registration failed - push service not available.", 'AbortError'));
+            } catch (e) {
+              return PromiseC.reject(e);
+            }
+          },
+          configurable: true,
+          writable: true,
+          enumerable: true,
+        });
+        defineProperty(pm, 'getSubscription', {
+          value: function getSubscription() { return PromiseC.resolve(null); },
+          configurable: true,
+          writable: true,
+          enumerable: true,
+        });
+        defineProperty(pm, 'permissionState', {
+          value: function permissionState() { return PromiseC.resolve('prompt'); },
+          configurable: true,
+          writable: true,
+          enumerable: true,
+        });
+        d.pushManager = pm;
+      }
+      return d.pushManager;
+    }
+    get sync() {
+      const d = registrationData.get(this);
+      if (!d) throw illegal('ServiceWorkerRegistration.sync');
+      if (!d.sync) {
+        const sm = Object.create(globalThis.SyncManager ? globalThis.SyncManager.prototype : Object.prototype);
+        defineProperty(sm, 'register', {
+          value: function register(tag) {
+            if (arguments.length < 1) return PromiseC.reject(new TypeErrorC("Failed to execute 'register' on 'SyncManager': 1 argument required."));
+            void String(tag);
+            return PromiseC.resolve(undefined);
+          },
+          configurable: true, writable: true, enumerable: true,
+        });
+        defineProperty(sm, 'getTags', {
+          value: function getTags() { return PromiseC.resolve([]); },
+          configurable: true, writable: true, enumerable: true,
+        });
+        d.sync = sm;
+      }
+      return d.sync;
+    }
+    get periodicSync() {
+      const d = registrationData.get(this);
+      if (!d) throw illegal('ServiceWorkerRegistration.periodicSync');
+      if (!d.periodicSync) {
+        const psm = Object.create(globalThis.PeriodicSyncManager ? globalThis.PeriodicSyncManager.prototype : Object.prototype);
+        defineProperty(psm, 'register', {
+          value: function register(tag, options = undefined) {
+            if (arguments.length < 1) return PromiseC.reject(new TypeErrorC("Failed to execute 'register' on 'PeriodicSyncManager': 1 argument required."));
+            void String(tag);
+            void options;
+            if (d.active === null) {
+              return PromiseC.reject(new DOMExceptionC("Failed to execute 'register' on 'PeriodicSyncManager': No active worker.", 'InvalidStateError'));
+            }
+            return PromiseC.resolve(undefined);
+          },
+          configurable: true, writable: true, enumerable: true,
+        });
+        defineProperty(psm, 'getTags', {
+          value: function getTags() { return PromiseC.resolve([]); },
+          configurable: true, writable: true, enumerable: true,
+        });
+        defineProperty(psm, 'unregister', {
+          value: function unregister(tag) {
+            if (arguments.length < 1) return PromiseC.reject(new TypeErrorC("Failed to execute 'unregister' on 'PeriodicSyncManager': 1 argument required."));
+            void String(tag);
+            return PromiseC.resolve(undefined);
+          },
+          configurable: true, writable: true, enumerable: true,
+        });
+        d.periodicSync = psm;
+      }
+      return d.periodicSync;
+    }
+    get backgroundFetch() {
+      const d = registrationData.get(this);
+      if (!d) throw illegal('ServiceWorkerRegistration.backgroundFetch');
+      if (!d.backgroundFetch) {
+        const bfm = Object.create(globalThis.BackgroundFetchManager ? globalThis.BackgroundFetchManager.prototype : Object.prototype);
+        defineProperty(bfm, 'fetch', {
+          value: function fetch(id, requests, options = undefined) {
+            if (arguments.length < 2) return PromiseC.reject(new TypeErrorC("Failed to execute 'fetch' on 'BackgroundFetchManager': 2 arguments required."));
+            const idStr = String(id);
+            if (!idStr) return PromiseC.reject(new TypeErrorC("Failed to execute 'fetch' on 'BackgroundFetchManager': id cannot be empty."));
+            if (d.active === null) {
+              return PromiseC.reject(new TypeErrorC("Failed to execute 'fetch' on 'BackgroundFetchManager': No active worker."));
+            }
+            const opts = options == null ? {} : options;
+            const downloadTotal = opts.downloadTotal === undefined ? 0 : Number(opts.downloadTotal) || 0;
+            const entry = {
+              id: idStr,
+              uploadTotal: 0,
+              uploaded: 0,
+              downloadTotal,
+              downloaded: 0,
+              result: '',
+              failureReason: '',
+              recordsAvailable: true,
+            };
+            d.bgFetches.set(idStr, entry);
+            const makeReg = () => {
+              const r = Object.create(globalThis.BackgroundFetchRegistration ? globalThis.BackgroundFetchRegistration.prototype : Object.prototype);
+              for (const [k, v] of Object.entries(entry)) {
+                defineProperty(r, k, { get: () => entry[k], enumerable: true, configurable: true });
+              }
+              defineProperty(r, 'abort', {
+                value: () => { d.bgFetches.delete(idStr); return PromiseC.resolve(true); },
+                enumerable: true, configurable: true, writable: true,
+              });
+              defineProperty(r, 'match', { value: () => PromiseC.resolve(undefined), enumerable: true, configurable: true, writable: true });
+              defineProperty(r, 'matchAll', { value: () => PromiseC.resolve([]), enumerable: true, configurable: true, writable: true });
+              return r;
+            };
+            void requests;
+            return PromiseC.resolve(makeReg());
+          },
+          configurable: true, writable: true, enumerable: true,
+        });
+        defineProperty(bfm, 'get', {
+          value: function get(id) {
+            if (arguments.length < 1) return PromiseC.reject(new TypeErrorC("Failed to execute 'get' on 'BackgroundFetchManager': 1 argument required."));
+            const idStr = String(id);
+            if (!idStr) return PromiseC.reject(new TypeErrorC("Failed to execute 'get' on 'BackgroundFetchManager': id cannot be empty."));
+            const entry = d.bgFetches.get(idStr);
+            if (!entry) return PromiseC.resolve(undefined);
+            const r = Object.create(globalThis.BackgroundFetchRegistration ? globalThis.BackgroundFetchRegistration.prototype : Object.prototype);
+            for (const k of Object.keys(entry)) {
+              defineProperty(r, k, { get: () => entry[k], enumerable: true, configurable: true });
+            }
+            defineProperty(r, 'abort', {
+              value: () => { d.bgFetches.delete(idStr); return PromiseC.resolve(true); },
+              enumerable: true, configurable: true, writable: true,
+            });
+            defineProperty(r, 'match', { value: () => PromiseC.resolve(undefined), enumerable: true, configurable: true, writable: true });
+            defineProperty(r, 'matchAll', { value: () => PromiseC.resolve([]), enumerable: true, configurable: true, writable: true });
+            return PromiseC.resolve(r);
+          },
+          configurable: true, writable: true, enumerable: true,
+        });
+        defineProperty(bfm, 'getIds', {
+          value: function getIds() {
+            return PromiseC.resolve(Array.from(d.bgFetches.keys()));
+          },
+          configurable: true, writable: true, enumerable: true,
+        });
+        d.backgroundFetch = bfm;
+      }
+      return d.backgroundFetch;
+    }
+    get paymentManager() {
+      const d = registrationData.get(this);
+      if (!d) throw illegal('ServiceWorkerRegistration.paymentManager');
+      if (!d.paymentManager) {
+        d.paymentManager = Object.create(globalThis.PaymentManager ? globalThis.PaymentManager.prototype : Object.prototype);
+      }
+      return d.paymentManager;
+    }
     update() {
-      return request('update', registrationData.get(this).id);
+      const d = registrationData.get(this);
+      if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      return request('update', d.id);
     }
     unregister() {
-      return request('unregister', registrationData.get(this).id);
+      const d = registrationData.get(this);
+      if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      d.notifications.length = 0;
+      native.clearNotifications(d.id);
+      return request('unregister', d.id);
     }
-    showNotification() {
-      return PromiseC.reject(new TypeErrorC("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': No notification permission has been granted for this origin."));
+    showNotification(title, options = undefined) {
+      const d = registrationData.get(this);
+      if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      if (arguments.length < 1) {
+        return PromiseC.reject(new TypeErrorC("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': 1 argument required, but only 0 present."));
+      }
+      if (!globalThis.Notification || globalThis.Notification.permission !== 'granted') {
+        return PromiseC.reject(new TypeErrorC("Failed to execute 'showNotification' on 'ServiceWorkerRegistration': No notification permission has been granted for this origin."));
+      }
+      try {
+        const n = new globalThis.Notification(title, options);
+        const opts = {
+          dir: n.dir, lang: n.lang, body: n.body, tag: n.tag,
+          timestamp: n.timestamp, renotify: n.renotify, silent: n.silent,
+          requireInteraction: n.requireInteraction,
+        };
+        if (n.image) opts.image = n.image;
+        if (n.icon) opts.icon = n.icon;
+        if (n.badge) opts.badge = n.badge;
+        if (n.vibrate && n.vibrate.length) opts.vibrate = Array.from(n.vibrate);
+        if (n.data !== null && n.data !== undefined) {
+          try { opts.data = JSON.parse(JSON.stringify(n.data)); } catch (_) {}
+        }
+        native.addNotification(d.id, n.title, n.tag, JSON.stringify(opts));
+        for (const url of [n.icon, n.image, n.badge]) {
+          if (url) {
+            PromiseC.resolve(native.fetchImage(url, { mode: 'no-cors', credentials: 'include' })).catch(() => {});
+          }
+        }
+        return PromiseC.resolve(undefined);
+      } catch (e) {
+        return PromiseC.reject(e);
+      }
     }
-    getNotifications() {
-      return PromiseC.resolve([]);
+    getNotifications(filter = undefined) {
+      const d = registrationData.get(this);
+      if (!d) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+      const tag = filter != null && filter.tag !== undefined ? String(filter.tag) : '';
+      const stored = JSON.parse(native.listNotifications(d.id, tag));
+      const out = stored.map((item) => {
+        const n = new globalThis.Notification(item.title, item.options);
+        const origClose = n.close;
+        defineProperty(n, 'close', {
+          value: function close() {
+            native.removeNotification(d.id, item.id);
+            if (typeof origClose === 'function') return origClose.call(this);
+          },
+          configurable: true,
+          writable: true,
+        });
+        return n;
+      });
+      return PromiseC.resolve(out);
     }
   }
   defineProperty(ServiceWorkerRegistration.prototype, 'cookies', { enumerable: true });
@@ -258,6 +525,7 @@
     const d = registrationData.get(registration);
     if (r.seq > d.seq) {
       d.seq = r.seq;
+      d.updateViaCache = r.updateViaCache;
       d.installing = workerOf(r.installing);
       d.waiting = workerOf(r.waiting);
       d.active = workerOf(r.active);
@@ -318,48 +586,74 @@
       if (this !== container) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       return ready;
     }
-    register(scriptURL, options) {
-      // What Playwright's `serviceWorkers: 'block'` init script makes
-      // `register` in Chrome: no checks, a warning, undefined.
-      if (native.blocked()) {
-        return (async () => {
-          console.warn('Service Worker registration blocked by Playwright');
-        })();
+    register(scriptURL, options = undefined) {
+      if (this !== container) {
+        const other = native.containers.get(this);
+        if (!other) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+        return other.register(scriptURL, options, arguments.length);
       }
-      if (arguments.length === 0) {
-        return PromiseC.reject(new TypeErrorC("Failed to execute 'register' on 'ServiceWorkerContainer': 1 argument required, but only 0 present."));
-      }
-      const o = options === undefined || options === null ? {} : options;
-      if (typeof o !== 'object' && typeof o !== 'function') {
-        return PromiseC.reject(new TypeErrorC("Failed to execute 'register' on 'ServiceWorkerContainer': The provided value is not of type 'RegistrationOptions'."));
-      }
-      try {
-        const scope = o.scope === undefined ? undefined : String(o.scope);
-        const type = o.type === undefined ? 'classic' : String(o.type);
-        if (type !== 'classic' && type !== 'module') {
-          throw new TypeErrorC(`Failed to execute 'register' on 'ServiceWorkerContainer': The provided value '${type}' is not a valid enum value of type WorkerType.`);
-        }
-        const updateViaCache = o.updateViaCache === undefined ? 'imports' : String(o.updateViaCache);
-        if (!['imports', 'all', 'none'].includes(updateViaCache)) {
-          throw new TypeErrorC(`Failed to execute 'register' on 'ServiceWorkerContainer': The provided value '${updateViaCache}' is not a valid enum value of type ServiceWorkerUpdateViaCache.`);
-        }
-        return request('register', native.trustedScriptURL(scriptURL), scope, type, updateViaCache);
-      } catch (e) {
-        return PromiseC.reject(e);
-      }
+      return registerHere(scriptURL, options, arguments.length);
     }
-    getRegistration(clientURL) {
-      try {
-        return request('getRegistration', clientURL === undefined ? undefined : String(clientURL));
-      } catch (e) {
-        return PromiseC.reject(e);
+    getRegistration(clientURL = undefined) {
+      if (this !== container) {
+        const other = native.containers.get(this);
+        if (!other) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+        return other.getRegistration(clientURL);
       }
+      return getRegistrationHere(clientURL);
     }
     getRegistrations() {
+      if (this !== container) {
+        const other = native.containers.get(this);
+        if (!other) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
+        return other.getRegistrations();
+      }
       return request('getRegistrations');
     }
     startMessages() {
+      if (this !== container) {
+        const other = native.containers.get(this);
+        if (!other) throw new TypeErrorC('Illegal invocation');
+        return other.startMessages();
+      }
       startMessages();
+    }
+  }
+  function registerHere(scriptURL, options, argc) {
+    // What Playwright's `serviceWorkers: 'block'` init script makes
+    // `register` in Chrome: no checks, a warning, undefined.
+    if (native.blocked()) {
+      return (async () => {
+        console.warn('Service Worker registration blocked by Playwright');
+      })();
+    }
+    if (argc === 0) {
+      return PromiseC.reject(new TypeErrorC("Failed to execute 'register' on 'ServiceWorkerContainer': 1 argument required, but only 0 present."));
+    }
+    const o = options === undefined || options === null ? {} : options;
+    if (typeof o !== 'object' && typeof o !== 'function') {
+      return PromiseC.reject(new TypeErrorC("Failed to execute 'register' on 'ServiceWorkerContainer': The provided value is not of type 'RegistrationOptions'."));
+    }
+    try {
+      const scope = o.scope === undefined ? undefined : String(o.scope);
+      const type = o.type === undefined ? 'classic' : String(o.type);
+      if (type !== 'classic' && type !== 'module') {
+        throw new TypeErrorC(`Failed to execute 'register' on 'ServiceWorkerContainer': The provided value '${type}' is not a valid enum value of type WorkerType.`);
+      }
+      const updateViaCache = o.updateViaCache === undefined ? 'imports' : String(o.updateViaCache);
+      if (!['imports', 'all', 'none'].includes(updateViaCache)) {
+        throw new TypeErrorC(`Failed to execute 'register' on 'ServiceWorkerContainer': The provided value '${updateViaCache}' is not a valid enum value of type ServiceWorkerUpdateViaCache.`);
+      }
+      return request('register', native.trustedScriptURL(scriptURL), scope, type, updateViaCache);
+    } catch (e) {
+      return PromiseC.reject(e);
+    }
+  }
+  function getRegistrationHere(clientURL) {
+    try {
+      return request('getRegistration', clientURL === undefined ? undefined : String(clientURL));
+    } catch (e) {
+      return PromiseC.reject(e);
     }
   }
   tag(ServiceWorkerContainer, 'ServiceWorkerContainer');
@@ -367,6 +661,12 @@
   handler(ServiceWorkerContainer, 'message');
   handler(ServiceWorkerContainer, 'messageerror');
   const container = new ServiceWorkerContainer(token);
+  native.containers.set(container, {
+    register: registerHere,
+    getRegistration: getRegistrationHere,
+    getRegistrations: () => request('getRegistrations'),
+    startMessages,
+  });
 
   if (initial.controller !== null) controller = workerOf(parse(initial.controller));
   if (initial.ready !== null) registrationOf(parse(initial.ready), false);

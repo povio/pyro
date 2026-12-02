@@ -247,15 +247,50 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         for i in 0..count {
             let Some(entry) = entries.get_index(i)?.as_object() else { continue };
             let family = crate::util::dom_string(entry.get_index(0)?)?;
+            let mut width = None;
+            if let Some(list) = entry.get_index(1)?.as_object() {
+                for j in 0..crate::util::to_u32(list.get("length")?)? {
+                    let Some(pair) = list.get_index(j)?.as_object() else { continue };
+                    let name = crate::util::dom_string(pair.get_index(0)?)?;
+                    if name == "font-stretch" || name == "font-width" {
+                        let val = crate::util::dom_string(pair.get_index(1)?)?;
+                        width = parse_stretch_ratio(&val);
+                    }
+                }
+            }
             let Some(bytes) = crate::encoding::buffer_source_bytes(s, entry.get_index(2)?)? else { continue };
             let Some(bytes) = sfnt_bytes(bytes) else { continue };
-            faces.push(pyro_canvas::text::WebFace::new(family, bytes));
+            faces.push(pyro_canvas::text::WebFace::new(family, bytes).with_width(width));
         }
         page.set_canvas_faces(faces);
         Ok(s.undefined())
     })?;
     natives.set_atom("canvasFaces", f.value())?;
     Ok(natives)
+}
+
+/// Parses a CSS `font-stretch` / `font-width` keyword or percentage into a width ratio
+/// (`1.0` for `normal`, `0.5` for `ultra-condensed`, `2.0` for `ultra-expanded`).
+pub(crate) fn parse_stretch_ratio(value: &str) -> Option<f32> {
+    let v = value.trim().to_ascii_lowercase();
+    match v.as_str() {
+        "ultra-condensed" => Some(0.5),
+        "extra-condensed" => Some(0.625),
+        "condensed" => Some(0.75),
+        "semi-condensed" => Some(0.875),
+        "normal" => Some(1.0),
+        "semi-expanded" => Some(1.125),
+        "expanded" => Some(1.25),
+        "extra-expanded" => Some(1.5),
+        "ultra-expanded" => Some(2.0),
+        _ => v
+            .split_whitespace()
+            .next()
+            .and_then(|tok| tok.strip_suffix('%'))
+            .and_then(|n| n.parse::<f32>().ok())
+            .filter(|n| n.is_finite() && *n > 0.0)
+            .map(|n| n / 100.0),
+    }
 }
 
 #[cfg(test)]

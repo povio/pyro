@@ -83,7 +83,10 @@
     }
     return out + '!';
   }
-  // The bytes of a buffer source, null for other values, undefined when detached.
+  // The bytes of a buffer source (including SharedArrayBuffer), null for other values, undefined when detached.
+  const sabLength = typeof SharedArrayBuffer === 'function'
+    ? Object.getOwnPropertyDescriptor(SharedArrayBuffer.prototype, 'byteLength')?.get
+    : undefined;
   function bufferBytes(v) {
     let buffer, offset, length;
     try {
@@ -91,15 +94,26 @@
       buffer = v;
       offset = 0;
     } catch (_) {
-      if (!isView(v)) return null;
-      try {
-        buffer = apply(typedBuffer, v, []);
-        offset = apply(typedOffset, v, []);
-        length = apply(typedBytes, v, []);
-      } catch (_) {
-        buffer = apply(dvBuffer, v, []);
-        offset = apply(dvOffset, v, []);
-        length = apply(dvBytes, v, []);
+      let isSab = false;
+      if (sabLength) {
+        try {
+          length = apply(sabLength, v, []);
+          buffer = v;
+          offset = 0;
+          isSab = true;
+        } catch (_) {}
+      }
+      if (!isSab) {
+        if (!isView(v)) return null;
+        try {
+          buffer = apply(typedBuffer, v, []);
+          offset = apply(typedOffset, v, []);
+          length = apply(typedBytes, v, []);
+        } catch (_) {
+          buffer = apply(dvBuffer, v, []);
+          offset = apply(dvOffset, v, []);
+          length = apply(dvBytes, v, []);
+        }
       }
     }
     try {
@@ -1638,7 +1652,7 @@
     });
   }
   function bucketOpenFailed(item) {
-    failed(requestState(item.request), fail('AbortError', 'The storage bucket no longer exists.'));
+    failed(requestState(item.request), fail('UnknownError', 'The storage bucket no longer exists.'));
     return settle(item, plainEvent('error', true, true));
   }
   function proceed(item) {

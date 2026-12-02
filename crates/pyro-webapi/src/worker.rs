@@ -65,10 +65,10 @@ use crate::worker_scope::{self, WorkerContext, WorkerLoop, WorkerStart};
 use pyro_dom::events::TargetKey;
 
 /// Live workers of one document.
-pub const MAX_WORKERS_PER_DOCUMENT: usize = 16;
+pub const MAX_WORKERS_PER_DOCUMENT: usize = 128;
 /// Live workers of one browser thread, that is one CDP connection (iframes
 /// have their own documents).
-pub const MAX_WORKERS_PER_THREAD: usize = 64;
+pub const MAX_WORKERS_PER_THREAD: usize = 256;
 /// Live workers started by workers, in the whole process: the per-document
 /// and per-thread limits alone would let each level start 16 more.
 pub const MAX_NESTED_WORKERS: usize = 64;
@@ -193,6 +193,7 @@ pub fn release_after_fork() {
 /// outlasts `timeout`, this thread's own included, stays in `ORPHANS` for a
 /// later call. Whether every thread finished.
 pub fn join_stopped(timeout: Duration) -> bool {
+    crate::shared_worker::finish_extended();
     let deadline = Instant::now() + timeout;
     let threads = THREADS.with(|t| std::mem::take(&mut *t.borrow_mut()));
     let own = join_until(threads, deadline);
@@ -265,10 +266,12 @@ pub(crate) struct Shared {
 
 /// Work queued on a worker that has not started.
 pub(crate) enum Early {
-    Message(WireMessage),
+    Message(WireMessage, Option<(bool, bool)>),
     Inspect(InspectTask),
     /// A document connects to a shared worker (its port in the message).
     Connect(WireMessage, crate::worker_scope::ConnectCheck),
+    /// An `RTCRtpScriptTransform` attaches to this dedicated worker.
+    RtcTransform(WireMessage),
 }
 
 /// Runs on the worker's thread between its tasks.
@@ -381,9 +384,10 @@ impl WorkerInner {
                 track_thread(thread);
                 for item in early {
                     let _ = handle.post(move |state| match item {
-                        Early::Message(message) => state.receive(message),
+                        Early::Message(message, user_activation) => state.receive(message, user_activation),
                         Early::Inspect(task) => state.inspect(task),
                         Early::Connect(message, check) => state.connect(message, check),
+                        Early::RtcTransform(message) => state.receive_rtc_transform(message),
                     });
                 }
                 *self.state.borrow_mut() = State::Running(handle);
@@ -465,7 +469,7 @@ impl WorkerInner {
                 self.shared.up_bytes.fetch_sub(message.size(), Ordering::AcqRel);
                 let Some(realm) = self.realm.upgrade() else { return };
                 let Ok(s) = realm.scope() else { return };
-                fire_message(&s, &page, self.target.key, &message);
+                fire_message(&s, &page, self.target.key, &message, None);
             }
             Up::Error { message, filename, line, column } => {
                 // HTML "run a worker" / "report an error" for a Worker object: the ErrorEvent's `error` is
@@ -521,8 +525,14 @@ pub(crate) fn stop_thread(shared: &Shared) {
 }
 
 /// Fires `message` or, if it cannot be rebuilt, `messageerror` at `target`.
-pub(crate) fn fire_message(s: &Scope<'_>, page: &Rc<PageDom>, target: TargetKey, message: &WireMessage) {
-    crate::message_channel::fire_wire_message(s, page, target, message, None);
+pub(crate) fn fire_message(
+    s: &Scope<'_>,
+    page: &Rc<PageDom>,
+    target: TargetKey,
+    message: &WireMessage,
+    user_activation: Option<(bool, bool)>,
+) {
+    crate::message_channel::fire_wire_message_with_activation(s, page, target, message, None, None, user_activation);
 }
 
 /// Runs on the page's thread, as a task of its loop.
@@ -635,8 +645,22 @@ impl JsClass for Worker {
             let input = crate::trusted_types::compliant_string(s, &page, crate::trusted_types::Kind::ScriptUrl, a.get(0), "Worker constructor", false)?;
             let mut name = String::new();
             let mut module = false;
+            let mut credentials = pyro_net::Credentials::SameOrigin;
             let options = a.get(1);
             if let Some(options) = options.as_object() {
+                let value = options.get_atom("credentials")?;
+                if !value.is_undefined() {
+                    credentials = match dom_string(value)?.as_str() {
+                        "omit" => pyro_net::Credentials::Omit,
+                        "same-origin" => pyro_net::Credentials::SameOrigin,
+                        "include" => pyro_net::Credentials::Include,
+                        other => {
+                            return Err(JsError::Type(format!(
+                                "Failed to construct 'Worker': '{other}' is not a valid RequestCredentials."
+                            ).into()))
+                        }
+                    };
+                }
                 let kind = options.get_atom("type")?;
                 if !kind.is_undefined() {
                     match dom_string(kind)?.as_str() {
@@ -719,6 +743,7 @@ impl JsClass for Worker {
             let blocked = csp.is_err();
             let start = WorkerStart::new(id, &page, s, url, name, shared.clone()).filter(|_| !blocked).map(|mut start| {
                 start.module = module;
+                start.credentials = credentials;
                 start.referrer = referrer;
                 start.nested = slot;
                 start.csp = csp.unwrap_or_default();
@@ -763,6 +788,20 @@ impl JsClass for Worker {
         });
         def.method("postMessage", 1, |s, d, a| {
             a.require(1, "Worker.postMessage")?;
+            let include_user_activation = match a.get(1) {
+                v if !v.is_array() => v
+                    .as_object()
+                    .map(|o| o.get_atom("includeUserActivation").map(|f| f.to_bool()))
+                    .transpose()?
+                    .unwrap_or(false),
+                _ => false,
+            };
+            let user_activation = if include_user_activation {
+                let page = crate::target::page_of(s)?;
+                Some((page.has_transient_activation(), page.has_dom_sticky_activation()))
+            } else {
+                None
+            };
             // Clone even when the message will be dropped: errors are reported regardless.
             let message = encode_message(s, a.get(0), a.get(1))?;
             let size = message.size();
@@ -770,14 +809,14 @@ impl JsClass for Worker {
             match &mut *d.0.state.borrow_mut() {
                 State::Held(start) => {
                     shared.down_bytes.fetch_add(size, Ordering::AcqRel);
-                    start.early.push(Early::Message(message));
+                    start.early.push(Early::Message(message, user_activation));
                 }
                 State::Running(handle) => {
                     if shared.down_bytes.load(Ordering::Acquire).saturating_add(size) > MAX_QUEUED_BYTES {
                         return Err(JsError::dom("DataCloneError", "The worker's message queue is full"));
                     }
                     shared.down_bytes.fetch_add(size, Ordering::AcqRel);
-                    let _ = handle.post(move |state| state.receive(message));
+                    let _ = handle.post(move |state| state.receive(message, user_activation));
                 }
                 State::Failed | State::Closed => {}
             }
@@ -808,6 +847,36 @@ impl JsClass for Worker {
 /// The worker has taken a message off its queue.
 pub(crate) fn message_taken(shared: &Shared, size: usize) {
     shared.down_bytes.fetch_sub(size, Ordering::AcqRel);
+}
+
+/// Queue an `rtctransform` event payload on a `Worker` instance without firing `onmessage`.
+pub(crate) fn post_rtc_transform<'s>(
+    s: &Scope<'s>,
+    worker_val: pyro_js::Value<'s>,
+    msg_val: pyro_js::Value<'s>,
+    transfer_val: pyro_js::Value<'s>,
+) -> JsResult<()> {
+    let d = s
+        .unwrap::<Worker>(worker_val)
+        .ok_or_else(|| JsError::type_error("Failed to construct 'RTCRtpScriptTransform': parameter 1 is not of type 'Worker'."))?;
+    let message = encode_message(s, msg_val, transfer_val)?;
+    let size = message.size();
+    let shared = &d.0.shared;
+    match &mut *d.0.state.borrow_mut() {
+        State::Held(start) => {
+            shared.down_bytes.fetch_add(size, Ordering::AcqRel);
+            start.early.push(Early::RtcTransform(message));
+        }
+        State::Running(handle) => {
+            if shared.down_bytes.load(Ordering::Acquire).saturating_add(size) > MAX_QUEUED_BYTES {
+                return Err(JsError::dom("DataCloneError", "The worker's message queue is full"));
+            }
+            shared.down_bytes.fetch_add(size, Ordering::AcqRel);
+            let _ = handle.post(move |state| state.receive_rtc_transform(message));
+        }
+        State::Failed | State::Closed => {}
+    }
+    Ok(())
 }
 
 pub(crate) fn register(engine: &pyro_js::Engine) {

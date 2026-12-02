@@ -136,7 +136,13 @@ pub trait ModuleFetcher {
     /// graph is fetched with `credentials` ("omit", "same-origin" or "include"), outside the
     /// document's module map, and recorded in the worklet's module map `modules` as fetched by graph
     /// `graph`. `None`: this fetcher cannot make one.
-    fn for_worklet_graph(&self, _credentials: &str, _modules: WorkletModuleMap, _graph: u64) -> Option<Rc<dyn ModuleFetcher>> {
+    fn for_worklet_graph(
+        &self,
+        _credentials: &str,
+        _referrer_policy: Option<&str>,
+        _modules: WorkletModuleMap,
+        _graph: u64,
+    ) -> Option<Rc<dyn ModuleFetcher>> {
         None
     }
 }
@@ -1188,6 +1194,7 @@ impl Realm {
         }
         // A shape holds its structure, and the structure the global: release
         // them, and wrap with the prototype from now on.
+        inner.last_wrap.set((TypeId::of::<()>(), 0, ptr::null(), ptr::null_mut(), ptr::null()));
         let classes = inner.populated.borrow().len().max(inner.shapes.borrow().len());
         let shapes = std::mem::replace(&mut *inner.shapes.borrow_mut(), vec![NO_SHAPE; classes]);
         if let Some(release) = spi.wrapper_shape_release {
@@ -3071,11 +3078,10 @@ impl<'s> Scope<'s> {
         Ok((!v.is_null()).then(|| unsafe { Value::from_raw(self.ctx, v) }))
     }
 
-    /// Reports an uncaught exception: first to the realm's
-    /// [`ExceptionReporter`] (a Window fires its `error` event, which may
-    /// run script), then, unless that handled it, to the engine hooks
-    /// (console/CDP). Termination is not an exception and is not reported.
-    pub fn report_exception(&self, error: &JsError) {
+    /// Like [`Scope::report_exception`], appending the module root URL to
+    /// generic SyntaxError messages (e.g. linking/instantiation errors) so
+    /// distinct root scripts produce distinct ErrorEvent messages.
+    pub fn report_module_exception(&self, error: &JsError, root_url: &str) {
         if matches!(error, JsError::Terminated) {
             return;
         }
@@ -3085,6 +3091,50 @@ impl<'s> Scope<'s> {
             return;
         }
         let details = error.details(self);
+        if let Some(reporter) = reporter {
+            if reporter(self, &details) {
+                return;
+            }
+        }
+        if let Some(h) = hooks {
+            h.exception_thrown(&self.realm(), &details);
+        }
+    }
+
+    /// Reports an uncaught exception: first to the realm's
+    /// [`ExceptionReporter`] (a Window fires its `error` event, which may
+    /// run script), then, unless that handled it, to the engine hooks
+    /// (console/CDP). Termination is not an exception and is not reported.
+    pub fn report_exception(&self, error: &JsError) {
+        self.report_exception_with_source(error, None, None);
+    }
+
+    /// Like [`Scope::report_exception`], supplying a fallback script URL and
+    /// 1-based line number for thrown non-Error values (e.g. `throw "bar"`),
+    /// which carry no `sourceURL`/`line`/`column` properties of their own.
+    pub fn report_exception_with_source(&self, error: &JsError, url: Option<&str>, line: Option<u32>) {
+        if matches!(error, JsError::Terminated) {
+            return;
+        }
+        let hooks = self.realm.engine.hooks();
+        let reporter = self.realm.exception_reporter.get();
+        if hooks.is_none() && reporter.is_none() {
+            return;
+        }
+        let mut details = error.details(self);
+        if details.url.is_none() {
+            if let Some(u) = url {
+                details.url = Some(u.to_owned());
+            }
+        }
+        if details.line.is_none() {
+            if let Some(l) = line {
+                details.line = Some(l.max(1));
+                if details.column.is_none() {
+                    details.column = Some(1);
+                }
+            }
+        }
         if let Some(reporter) = reporter {
             if reporter(self, &details) {
                 return;

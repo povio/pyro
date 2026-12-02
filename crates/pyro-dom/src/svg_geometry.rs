@@ -114,12 +114,81 @@ pub fn bbox_animated(dom: &Dom, style: &StyleEngine, el: NodeId, animated: &dyn 
     bounds(dom, style, animated, el, 0).map_or(Rect { x: 0.0, y: 0.0, width: 0.0, height: 0.0 }, Bounds::rect)
 }
 
+/// Whether an SVG `systemLanguage` attribute value matches the user's language (`en-US`) per
+/// BCP 47 basic filtering (RFC 4647 §3.3.1).
+fn system_language_matches(list: &str) -> bool {
+    list.split(',').map(str::trim).filter(|t| !t.is_empty()).any(|tag| {
+        tag.eq_ignore_ascii_case("en-US")
+            || tag.eq_ignore_ascii_case("en")
+            || (tag.len() > 6 && tag.is_char_boundary(6) && tag[..6].eq_ignore_ascii_case("en-US-"))
+    })
+}
+
+fn passes_conditional_processing(dom: &Dom, node: NodeId) -> bool {
+    match dom.get_attribute(node, "systemLanguage").ok().flatten() {
+        Some(list) => system_language_matches(list),
+        None => true,
+    }
+}
+
+fn is_rendered_svg(dom: &Dom, el: NodeId, svg: NodeId) -> bool {
+    let mut cur = Some(el);
+    while let Some(n) = cur {
+        if matches!(
+            local_name(dom, n).as_deref(),
+            Some(
+                "defs"
+                    | "symbol"
+                    | "pattern"
+                    | "clipPath"
+                    | "mask"
+                    | "marker"
+                    | "linearGradient"
+                    | "radialGradient"
+                    | "filter"
+                    | "metadata"
+                    | "title"
+                    | "desc"
+            )
+        ) {
+            return false;
+        }
+        if !passes_conditional_processing(dom, n) {
+            return false;
+        }
+        if n == svg {
+            break;
+        }
+        let parent = dom.parent_element(n).ok().flatten();
+        if let Some(p) = parent {
+            if local_name(dom, p).as_deref() == Some("switch") {
+                let selected = dom
+                    .children(p)
+                    .ok()
+                    .and_then(|kids| {
+                        kids.into_iter()
+                            .filter(|&k| dom.element(k).is_ok())
+                            .find(|&k| passes_conditional_processing(dom, k))
+                    });
+                if selected != Some(n) {
+                    return false;
+                }
+            }
+        }
+        cur = parent;
+    }
+    true
+}
+
 /// `el`'s bbox mapped into the content box of its `svg` ancestor (CSS px
 /// from the box's content origin): `el`'s own `transform` and those of the
 /// `g`/`a`/`switch` ancestors below `svg` apply, then the svg's `viewBox`
 /// and `preserveAspectRatio` scale into `viewport` (its content-box width
 /// and height). None when `el` has no supported geometry.
 pub fn client_bounds(dom: &Dom, style: &StyleEngine, el: NodeId, svg: NodeId, viewport: (f64, f64)) -> Option<Rect> {
+    if !is_rendered_svg(dom, el, svg) {
+        return None;
+    }
     // A nested `svg` is its viewport (x, y, width, height) in its parent's user space, not the
     // union of what it holds.
     let b = if local_name(dom, el).as_deref() == Some("svg") {
@@ -229,13 +298,70 @@ fn bounds(dom: &Dom, style: &StyleEngine, animated: &dyn Animated, el: NodeId, d
     if depth > 64 {
         return None;
     }
-    match local_name(dom, el)?.as_str() {
-        "rect" | "image" | "foreignObject" | "use" => {
+    let tag = local_name(dom, el)?;
+    match tag.as_str() {
+        "rect" | "foreignObject" => {
             let (w, h) = (num_animated(dom, style, animated, el, "width"), num_animated(dom, style, animated, el, "height"));
             if w < 0.0 || h < 0.0 {
                 return None;
             }
+            if depth > 0 && tag == "foreignObject" && (w <= 0.0 || h <= 0.0) {
+                return None;
+            }
             let (x, y) = (num_animated(dom, style, animated, el, "x"), num_animated(dom, style, animated, el, "y"));
+            let mut b = Bounds::point(x, y);
+            b.add(x + w, y + h);
+            Some(b)
+        }
+        "image" => {
+            let natural = dom.natural_size(el);
+            let resolve_dim = |name: &str, nat: Option<f64>| -> f64 {
+                if let Some(a) = animated.number(el, name) {
+                    return a;
+                }
+                if style.computed_value(dom, el, name).as_deref() == Some("auto") {
+                    return nat.unwrap_or(0.0);
+                }
+                len_attr(dom, style, el, name).or(nat).unwrap_or(0.0)
+            };
+            let w = resolve_dim("width", natural.map(|(w, _)| w));
+            let h = resolve_dim("height", natural.map(|(_, h)| h));
+            if w < 0.0 || h < 0.0 {
+                return None;
+            }
+            if depth > 0 && (w <= 0.0 || h <= 0.0) {
+                return None;
+            }
+            let (x, y) = (num_animated(dom, style, animated, el, "x"), num_animated(dom, style, animated, el, "y"));
+            let mut b = Bounds::point(x, y);
+            b.add(x + w, y + h);
+            Some(b)
+        }
+        "use" => {
+            let (x, y) = (num_animated(dom, style, animated, el, "x"), num_animated(dom, style, animated, el, "y"));
+            let xlink = dom.get_attribute_ns(el, Some("http://www.w3.org/1999/xlink"), "href").ok().flatten();
+            let href = dom.get_attribute(el, "href").ok().flatten().or(xlink);
+            let target = href.and_then(|h| h.trim().strip_prefix('#')).and_then(|id| {
+                let root = dom.root_node(el, false).ok()?;
+                dom.get_element_by_id(root, id).ok().flatten()
+            });
+            if let Some(target) = target.filter(|&t| t != el) {
+                if let Some(mut tb) = bounds(dom, style, animated, target, depth + 1) {
+                    if let Some(m) = dom.get_attribute(target, "transform").ok().flatten().and_then(parse_transform) {
+                        tb = transform_bounds(m, tb);
+                    }
+                    return Some(Bounds {
+                        min_x: tb.min_x + x,
+                        min_y: tb.min_y + y,
+                        max_x: tb.max_x + x,
+                        max_y: tb.max_y + y,
+                    });
+                }
+            }
+            let (w, h) = (num_animated(dom, style, animated, el, "width"), num_animated(dom, style, animated, el, "height"));
+            if w < 0.0 || h < 0.0 {
+                return None;
+            }
             let mut b = Bounds::point(x, y);
             b.add(x + w, y + h);
             Some(b)
@@ -810,7 +936,7 @@ fn hit_children(
         let tag = &*element.name.local;
         if !matches!(
             tag,
-            "g" | "a" | "svg" | "rect" | "circle" | "ellipse" | "line" | "polygon" | "polyline" | "path" | "text" | "image"
+            "g" | "a" | "svg" | "use" | "rect" | "circle" | "ellipse" | "line" | "polygon" | "polyline" | "path" | "text" | "image" | "foreignObject"
         ) {
             continue;
         }
@@ -837,6 +963,31 @@ fn hit_children(
         }
         // The clip covers the element and what it contains (SVG 2: Masking, `clip-path`).
         if clip_url && !inside_clip_path(dom, style, el, &computed, p) {
+            continue;
+        }
+        // A `<use>` instance paints its referenced target translated by `(x, y)` (and hosts a
+        // closed UA shadow tree with the cloned subtree, which is not styled separately by Stylo).
+        // Pointer hit-testing returns the cloned shadow element (so event dispatch runs its
+        // activation behavior and retargets cleanly); `elementsFromPoint` (`all.is_some()`)
+        // reports the `<use>` host in the light tree.
+        if tag == "use" {
+            use style::computed_values::pointer_events::T as Pe;
+            if computed.get_inherited_ui().pointer_events != Pe::None
+                && bounds(dom, style, &Still, el, 0)
+                    .is_some_and(|b| p.x >= b.min_x && p.x <= b.max_x && p.y >= b.min_y && p.y <= b.max_y)
+            {
+                if let Some(list) = all.as_deref_mut() {
+                    list.push(el);
+                } else {
+                    let target = dom
+                        .shadow_root(el)
+                        .ok()
+                        .flatten()
+                        .and_then(|shadow| dom.element_children(shadow).ok()?.into_iter().next())
+                        .unwrap_or(el);
+                    return Some(target);
+                }
+            }
             continue;
         }
         // A nested viewport (SVG 1.1 7.11): its content is placed at (x, y), mapped through its
@@ -872,12 +1023,31 @@ fn hit_children(
             }
             continue;
         }
+        if tag == "foreignObject" {
+            use style::computed_values::pointer_events::T as Pe;
+            let (x0, y0) = (num(dom, el, "x"), num(dom, el, "y"));
+            let (w, h) = (attr(dom, el, "width").unwrap_or(0.0), attr(dom, el, "height").unwrap_or(0.0));
+            if w > 0.0 && h > 0.0 && p.x >= x0 && p.x < x0 + w && p.y >= y0 && p.y < y0 + h {
+                let local = kurbo::Point::new(p.x - x0, p.y - y0);
+                if let Some(hit) = hit_foreign_object_children(dom, style, el, local, (w, h), all.as_deref_mut()) {
+                    return Some(hit);
+                }
+                let pe = computed.get_inherited_ui().pointer_events;
+                if pe != Pe::None
+                    && (computed.get_inherited_box().visibility == style::computed_values::visibility::T::Visible
+                        || !matches!(pe, Pe::Auto | Pe::Visiblepainted | Pe::Visiblefill | Pe::Visiblestroke | Pe::Visible))
+                {
+                    found!(el);
+                }
+            }
+            continue;
+        }
         // The characters of a `<text>` are hit one by one, each under the style of the element that
         // holds it (a `<tspan>` can paint where its `<text>` does not).
         if tag == "text" {
             if let Some(text) = text {
-                if let Some(hit) = hit_text(dom, style, &computed, el, p, text) {
-                    found!(hit);
+                if let Some(hit) = hit_text(dom, style, &computed, el, p, text, all.as_deref_mut()) {
+                    return Some(hit);
                 }
                 continue;
             }
@@ -1056,6 +1226,57 @@ fn inside_clip_path(dom: &Dom, style: &StyleEngine, el: NodeId, computed: &style
     false
 }
 
+/// Hit-test HTML descendants inside an SVG `<foreignObject>` in its local coordinate space.
+fn hit_foreign_object_children(
+    dom: &Dom,
+    style: &StyleEngine,
+    parent: NodeId,
+    p: kurbo::Point,
+    size: (f64, f64),
+    mut all: Option<&mut Vec<NodeId>>,
+) -> Option<NodeId> {
+    use style::computed_values::pointer_events::T as Pe;
+    let mut child = dom.last_child(parent).ok().flatten();
+    while let Some(el) = child {
+        child = dom.prev_sibling(el).ok().flatten();
+        if dom.element(el).is_err() {
+            continue;
+        }
+        let Some(computed) = style.stylo_style(dom, el) else { continue };
+        if computed.get_box().display.is_none() {
+            continue;
+        }
+        let resolve_dim = |sz: &style::values::computed::Size, fallback: f64| match sz {
+            style::values::computed::Size::LengthPercentage(lp) => {
+                lp.0.to_length().map_or(fallback, |l| l.px() as f64)
+            }
+            _ => fallback,
+        };
+        let cw = resolve_dim(&computed.get_position().width, size.0);
+        let ch = resolve_dim(&computed.get_position().height, size.1);
+        if cw > 0.0 && ch > 0.0 && p.x >= 0.0 && p.x < cw && p.y >= 0.0 && p.y < ch {
+            if let Some(hit) = hit_foreign_object_children(dom, style, el, p, (cw, ch), all.as_deref_mut()) {
+                return Some(hit);
+            }
+            let pe = computed.get_inherited_ui().pointer_events;
+            if pe != Pe::None
+                && (computed.get_inherited_box().visibility == style::computed_values::visibility::T::Visible
+                    || !matches!(pe, Pe::Auto | Pe::Visiblepainted | Pe::Visiblefill | Pe::Visiblestroke | Pe::Visible))
+            {
+                match all.as_deref_mut() {
+                    Some(list) => {
+                        if !list.contains(&el) {
+                            list.push(el);
+                        }
+                    }
+                    None => return Some(el),
+                }
+            }
+        }
+    }
+    None
+}
+
 /// The element of the `<text>` `el` whose character cell holds `p` (in the text's user space), the
 /// topmost (later in document order) first; for `pointer-events: bounding-box` the text itself where
 /// `p` is in the box of all its cells.
@@ -1066,6 +1287,7 @@ fn hit_text(
     el: NodeId,
     p: kurbo::Point,
     text: &TextHit<'_>,
+    mut all: Option<&mut Vec<NodeId>>,
 ) -> Option<NodeId> {
     use style::computed_values::pointer_events::T as Pe;
     let cells = text.source.cells(dom, text.layout, el);
@@ -1079,7 +1301,14 @@ fn hit_text(
             continue;
         }
         if style.stylo_style(dom, cell.owner).is_some_and(|owner| text_cell_hittable(&owner)) {
-            return Some(cell.owner);
+            match all.as_deref_mut() {
+                Some(list) => {
+                    if !list.contains(&cell.owner) {
+                        list.push(cell.owner);
+                    }
+                }
+                None => return Some(cell.owner),
+            }
         }
     }
     if computed.get_inherited_ui().pointer_events == Pe::BoundingBox {
@@ -1091,7 +1320,14 @@ fn hit_text(
             b = Some(Bounds::union(b, cb));
         }
         if b.is_some_and(|b| p.x >= b.min_x && p.x <= b.max_x && p.y >= b.min_y && p.y <= b.max_y) {
-            return Some(el);
+            match all.as_deref_mut() {
+                Some(list) => {
+                    if !list.contains(&el) {
+                        list.push(el);
+                    }
+                }
+                None => return Some(el),
+            }
         }
     }
     None
@@ -1121,6 +1357,30 @@ fn text_cell_hittable(computed: &style::properties::ComputedValues) -> bool {
     fill || stroke
 }
 
+/// Whether `el` has an SVG ancestor that never renders (SVG 2 § "Rendered vs. Non-rendered
+/// Elements"): descendants of these containers generate no boxes.
+pub fn has_non_rendered_svg_ancestor(dom: &Dom, el: NodeId) -> bool {
+    let mut current = dom.parent_element(el).ok().flatten();
+    let mut hops = 0;
+    while let Some(id) = current {
+        if let Some(tag) = local_name(dom, id) {
+            if matches!(
+                tag.as_str(),
+                "defs" | "clipPath" | "mask" | "marker" | "pattern" | "symbol"
+                    | "linearGradient" | "radialGradient" | "filter" | "title" | "desc" | "metadata"
+            ) {
+                return true;
+            }
+        }
+        hops += 1;
+        if hops > 4096 {
+            break;
+        }
+        current = dom.parent_element(id).ok().flatten();
+    }
+    false
+}
+
 /// The resolved value `getComputedStyle` reports for the `width` or `height` of a `rect`, `image` or
 /// `foreignObject` (SVG 2 geometry.html "Sizing"): the used size, `auto` being 0 and a percentage or
 /// `calc()` resolved against the nearest viewport. None: the computed value stands.
@@ -1133,6 +1393,9 @@ pub fn resolved_geometry_value(
 ) -> Option<String> {
     let tag = local_name(dom, el)?;
     if !matches!(name, "width" | "height") || !matches!(tag.as_str(), "rect" | "image" | "foreignObject") {
+        return None;
+    }
+    if has_non_rendered_svg_ancestor(dom, el) {
         return None;
     }
     let value = declared.map(str::trim).filter(|v| !v.is_empty() && *v != "auto");
@@ -1427,8 +1690,8 @@ pub fn intersection_list(
     found
 }
 
-/// `checkIntersection` / `checkEnclosure`: whether `el`, or a graphics element below it, is in
-/// that list for `rect`.
+/// `checkIntersection` / `checkEnclosure`: whether `el` (when a graphics element) or every
+/// rendered graphics element below `el` (when a container, with at least one) matches `rect`.
 pub fn check_intersection(
     dom: &Dom,
     layout: &crate::layout::Layout,
@@ -1444,9 +1707,70 @@ pub fn check_intersection(
         to_svg = affine_of(dom, id) * to_svg;
         ancestor = dom.parent_element(id).ok().flatten();
     }
-    let mut any = false;
-    visit_graphics(dom, layout, el, query, enclosure, to_svg, 0, &mut |_| any = true);
-    any
+    let mut seen = false;
+    let mut all_match = true;
+    check_graphics_all(dom, layout, el, query, enclosure, to_svg, 0, &mut seen, &mut all_match);
+    seen && all_match
+}
+
+#[allow(clippy::too_many_arguments)]
+fn check_graphics_all(
+    dom: &Dom,
+    layout: &crate::layout::Layout,
+    el: NodeId,
+    query: kurbo::Rect,
+    enclosure: bool,
+    to_svg: kurbo::Affine,
+    depth: u8,
+    seen: &mut bool,
+    all_match: &mut bool,
+) {
+    if depth > 32 || !*all_match {
+        return;
+    }
+    let Some(tag) = local_name(dom, el) else { return };
+    if matches!(
+        tag.as_str(),
+        "defs" | "clipPath" | "mask" | "marker" | "pattern" | "symbol" | "linearGradient" | "radialGradient"
+            | "filter" | "style" | "script" | "title" | "desc" | "metadata"
+    ) || layout.style().has_display_none(dom, el)
+    {
+        return;
+    }
+    let mut matrix = to_svg * affine_of(dom, el);
+    match tag.as_str() {
+        "g" | "a" | "switch" | "svg" => {
+            if tag == "svg" {
+                matrix = matrix * kurbo::Affine::translate((num(dom, el, "x"), num(dom, el, "y")));
+            }
+            for child in dom.element_children(el).into_iter().flatten() {
+                check_graphics_all(dom, layout, child, query, enclosure, matrix, depth + 1, seen, all_match);
+            }
+        }
+        "use" => {
+            let xlink = dom.get_attribute_ns(el, Some("http://www.w3.org/1999/xlink"), "href").ok().flatten();
+            let href = dom.get_attribute(el, "href").ok().flatten().or(xlink);
+            let target = href.and_then(|h| h.strip_prefix('#')).and_then(|id| {
+                let doc = dom.node_document(el).ok()?;
+                dom.get_element_by_id(doc, id).ok().flatten()
+            });
+            let Some(target) = target else { return };
+            let placed = matrix * kurbo::Affine::translate((num(dom, el, "x"), num(dom, el, "y")));
+            let mut any = false;
+            visit_graphics(dom, layout, target, query, enclosure, placed, depth + 1, &mut |_| any = true);
+            *seen = true;
+            if !any {
+                *all_match = false;
+            }
+        }
+        "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon" | "path" | "text" | "image" | "foreignObject" => {
+            *seen = true;
+            if !leaf_matches(dom, layout, el, &tag, query, enclosure, matrix) {
+                *all_match = false;
+            }
+        }
+        _ => {}
+    }
 }
 
 /// Reports `el` when it is a graphics element that matches, or the matching ones below a container.

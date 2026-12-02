@@ -143,7 +143,7 @@
         for (let i = 0; i < ports.length; ++i) put(keep, keep.length, ports[i]);
         for (let i = 0; i < streams.length; ++i) put(keep, keep.length, streams[i]);
         for (let i = 0; i < resources.length; ++i) put(keep, keep.length, resources[i]);
-        const copy = clone(value, undefined, undefined, keep.length ? keep : undefined, undefined, undefined, forStorage);
+        const copy = clone(value, undefined, undefined, keep.length ? keep : undefined, undefined, undefined, forStorage, true);
         // Only a message that transfers something pays for these lookups.
         const portIndex = ports.length ? new M() : undefined;
         const streamTrees = streams.length ? new M() : undefined;
@@ -230,6 +230,10 @@
                     if (index === undefined) fail('Object type is not supported');
                     return '["Q",' + index + ']';
                 }
+                case '[object RTCEncodedVideoFrame]':
+                    return '["EV",' + stringify(source.type) + ',' + node(source.data) + ',' + node(source.getMetadata()) + ']';
+                case '[object RTCEncodedAudioFrame]':
+                    return '["EA",' + node(source.data) + ',' + node(source.getMetadata()) + ']';
                 case '[object Date]': return '["d",' + node(call(dateTime, source)) + ']';
                 case '[object RegExp]':
                     return '["x",' + stringify(call(regexpSource, source)) + ','
@@ -421,6 +425,16 @@
                     const files = [];
                     for (let i = 1; i < tree.length; ++i) put(files, files.length, node(tree[i]));
                     return remember(id, host(files, 2));
+                }
+                case 'EV': {
+                    const C = globalThis.RTCEncodedVideoFrame;
+                    if (typeof C !== 'function' || typeof C.__fromWire !== 'function') fail('Object type is not supported');
+                    return remember(id, C.__fromWire(tree[1], node(tree[2]), node(tree[3])));
+                }
+                case 'EA': {
+                    const C = globalThis.RTCEncodedAudioFrame;
+                    if (typeof C !== 'function' || typeof C.__fromWire !== 'function') fail('Object type is not supported');
+                    return remember(id, C.__fromWire(node(tree[1]), node(tree[2])));
                 }
             }
             fail('Malformed worker message');

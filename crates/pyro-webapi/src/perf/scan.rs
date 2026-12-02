@@ -206,9 +206,15 @@ pub(crate) fn note_image_loaded(page: &PageDom, el: NodeId, src: &str) {
     if !WANTED {
         return;
     }
+    // Per LCP spec, an image that finishes loading while disconnected gets its
+    // loadTime when inserted into the document, not before appendChild.
+    if !page.dom.borrow().is_connected(el).unwrap_or(false) {
+        return;
+    }
     let time = crate::event::page_now_ms(page);
     let mut state = page.timeline().scan.borrow_mut();
     state.loaded.insert((el, src.to_owned()), time);
+    state.first.retain(|(node, kind, _), _| *node != el || *kind != Kind::Image);
     state.dirty = true;
 }
 
@@ -216,6 +222,15 @@ pub(crate) fn note_image_loaded(page: &PageDom, el: NodeId, src: &str) {
 /// (`PageDom::add_finished_fetches`). While the last walk awaited a poster or CSS image, that may
 /// be the one: the next walk is forced and its budget of waiting walks starts over (an image that
 /// finishes after the budget ran out, many frames into a slow load, must not be missed).
+pub(crate) fn mark_dirty(page: &PageDom) {
+    if !WANTED {
+        return;
+    }
+    if let Ok(mut state) = page.timeline().scan.try_borrow_mut() {
+        state.dirty = true;
+    }
+}
+
 pub(crate) fn note_fetch_finished(page: &PageDom) {
     if !WANTED {
         return;
@@ -322,6 +337,7 @@ pub fn painted_candidates(page: &Rc<PageDom>, frame: &FrameInfo) -> Rc<FrameScan
 /// What the first pass of a walk found, before geometry.
 enum Found {
     Image(NodeId, Kind),
+    VideoFrame(NodeId),
     Background(NodeId),
     /// An element's generated `::before` (1) or `::after` (2) box.
     Pseudo(NodeId, u8),
@@ -377,8 +393,12 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                         ("input", false) if el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")) => {
                             found.push(Found::Image(id, Kind::Image))
                         }
-                        ("video", false) if el.attr("poster").is_some_and(|p| !p.trim().is_empty()) => {
-                            found.push(Found::Image(id, Kind::VideoPoster))
+                        ("video", false) => {
+                            if el.attr("poster").is_some_and(|p| !p.trim().is_empty()) {
+                                found.push(Found::Image(id, Kind::VideoPoster));
+                            } else {
+                                found.push(Found::VideoFrame(id));
+                            }
                         }
                         ("canvas", false) => found.push(Found::Canvas(id)),
                         ("svg", true) if dom.parent_element(id).ok().flatten().is_none_or(|p| !is_svg(&dom, p)) => {
@@ -470,7 +490,15 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
             Found::Image(el, Kind::VideoPoster) => {
                 let Some(poster) = dom.get_attribute(el, "poster").ok().flatten() else { continue };
                 let url = crate::html::resolve_url(&dom, el, poster);
-                let Some(load_time) = finished.get(&url).copied().or_else(|| url.starts_with("data:").then_some(0.0)) else {
+                let natural = page.css_image_dimensions(&url).map(|(w, h)| (w as f64, h as f64));
+                let load_time = if url.starts_with("data:") {
+                    Some(0.0)
+                } else if natural.is_none() {
+                    None
+                } else {
+                    finished.get(&url).copied()
+                };
+                let Some(load_time) = load_time else {
                     waiting |= !failed.contains(&url);
                     continue;
                 };
@@ -479,7 +507,34 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                 }
                 let border_box = layout.laid_out_client_rect(&dom, el);
                 let Some(visible) = visible_rect(&dom, &layout, el, border_box, view) else { continue };
-                candidates.push(Candidate { node: el, kind: Kind::VideoPoster, url: Some(url), natural: None, border_box, visible, area: visible.width * visible.height, load_time: Some(load_time), first_painted: 0.0 });
+                candidates.push(Candidate { node: el, kind: Kind::VideoPoster, url: Some(url), natural, border_box, visible, area: visible.width * visible.height, load_time: Some(load_time), first_painted: 0.0 });
+            }
+            Found::VideoFrame(el) => {
+                let Some((vw, vh, url)) = crate::media::video_lcp_info(page, el) else {
+                    waiting = true;
+                    continue;
+                };
+                if !visible_el(el) {
+                    continue;
+                }
+                let load_time = if url.starts_with("data:") {
+                    0.0
+                } else {
+                    finished.get(&url).copied().unwrap_or(frame.start.max(0.1))
+                };
+                let border_box = layout.laid_out_client_rect(&dom, el);
+                let Some(visible) = visible_rect(&dom, &layout, el, border_box, view) else { continue };
+                candidates.push(Candidate {
+                    node: el,
+                    kind: Kind::Image,
+                    url: Some(url),
+                    natural: Some((vw as f64, vh as f64)),
+                    border_box,
+                    visible,
+                    area: visible.width * visible.height,
+                    load_time: Some(load_time),
+                    first_painted: 0.0,
+                });
             }
             Found::Image(el, kind) => {
                 let Some(info) = images.get(&el) else { continue };
@@ -488,9 +543,11 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                 }
                 let Some((nw, nh)) = dom.reported_natural_size(el) else { continue };
                 let url = info.source.as_ref().map(|s| crate::html::resolve_url(&dom, el, s));
-                let load_time = state.loaded.get(&(el, info.loading.clone())).copied();
+                let load_time = state.loaded.get(&(el, info.loading.clone())).copied().or_else(|| Some(frame.start.max(0.1)));
                 let border_box = layout.laid_out_client_rect(&dom, el);
-                let Some(visible) = visible_rect(&dom, &layout, el, border_box, view) else { continue };
+                let obj_pos = layout.computed_style_value(&dom, el, "object-position");
+                let paint_box = apply_object_position(border_box, &obj_pos);
+                let Some(visible) = visible_rect(&dom, &layout, el, paint_box, view) else { continue };
                 candidates.push(Candidate { node: el, kind, url, natural: Some((nw, nh)), border_box, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
             }
             Found::Background(el) => {
@@ -500,7 +557,11 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                 // `content: url()`): a contentful image of its own, whatever its background.
                 let content = layout.computed_style_value(&dom, el, "content");
                 // A background image painted into a tile of no area paints nothing (`background-size: 0 0`).
-                let background = if zero_sized_tiles(&layout.computed_style_value(&dom, el, "background-size")) { None } else { first_url(&value) };
+                let backgrounds = if zero_sized_tiles(&layout.computed_style_value(&dom, el, "background-size")) {
+                    Vec::new()
+                } else {
+                    all_urls(&value)
+                };
                 // `border-image-source` and `mask-image` paint images too (a border image of width 0
                 // paints nothing).
                 let border = layout.computed_style_value(&dom, el, "border-image-source");
@@ -513,27 +574,47 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                     None
                 };
                 let mask = first_url(&layout.computed_style_value(&dom, el, "mask-image"));
-                for (url, kind) in [
-                    (background, Kind::BackgroundImage),
-                    (first_url(&content), Kind::Image),
-                    (border, Kind::BackgroundImage),
-                    (mask, Kind::BackgroundImage),
-                ] {
-                    let Some(url) = url else { continue };
+                let mut styled_urls: Vec<(String, Kind)> = backgrounds.into_iter().map(|u| (u, Kind::BackgroundImage)).collect();
+                if let Some(u) = first_url(&content) {
+                    styled_urls.push((u, Kind::Image));
+                }
+                if let Some(u) = border {
+                    styled_urls.push((u, Kind::BackgroundImage));
+                }
+                if let Some(u) = mask {
+                    styled_urls.push((u, Kind::BackgroundImage));
+                }
+                for (url, kind) in styled_urls {
                     if !visible_el(el) {
                         continue;
                     }
                     let url = crate::html::resolve_url(&dom, el, &url);
-                    let load_time = if url.starts_with("data:") { Some(0.0) } else { finished.get(&url).copied() };
+                    let load_time = if url.starts_with("data:") {
+                        Some(frame.start.max(0.1))
+                    } else if page.css_image_dimensions(&url).is_none() {
+                        None
+                    } else {
+                        finished.get(&url).copied()
+                    };
                     if load_time.is_none() {
                         waiting |= !failed.contains(&url);
                         continue;
                     }
                     // The root element's background (the body's when the root has none) is the canvas
                     // background: it paints the whole viewport, whatever size the element has.
-                    let border_box = if kind == Kind::BackgroundImage && paints_canvas(&dom, &layout, el) { view } else { layout.laid_out_client_rect(&dom, el) };
+                    let canvas_bg = kind == Kind::BackgroundImage && paints_canvas(&dom, &layout, el);
+                    let mut border_box = if canvas_bg { view } else { layout.laid_out_client_rect(&dom, el) };
+                    let natural = page.css_image_dimensions(&url).map(|(w, h)| (w as f64, h as f64));
+                    if kind == Kind::BackgroundImage && !canvas_bg {
+                        let bg_size = layout.computed_style_value(&dom, el, "background-size");
+                        let bg_repeat = layout.computed_style_value(&dom, el, "background-repeat");
+                        if let Some((bw, bh)) = no_repeat_bg_size(&bg_size, &bg_repeat) {
+                            border_box.width = border_box.width.min(bw);
+                            border_box.height = border_box.height.min(bh);
+                        }
+                    }
                     let Some(visible) = visible_rect(&dom, &layout, el, border_box, view) else { continue };
-                    candidates.push(Candidate { node: el, kind, url: Some(url), natural: None, border_box, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
+                    candidates.push(Candidate { node: el, kind, url: Some(url), natural, border_box, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
                 }
             }
             Found::Pseudo(el, which) => {
@@ -571,12 +652,19 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                 for (url, kind) in [(first_url(&content), Kind::Image), (background, Kind::BackgroundImage)] {
                     let Some(url) = url else { continue };
                     let url = crate::html::resolve_url(&dom, el, &url);
-                    let load_time = if url.starts_with("data:") { Some(0.0) } else { finished.get(&url).copied() };
+                    let load_time = if url.starts_with("data:") {
+                        Some(frame.start.max(0.1))
+                    } else if page.css_image_dimensions(&url).is_none() {
+                        None
+                    } else {
+                        finished.get(&url).copied()
+                    };
                     if load_time.is_none() {
                         waiting |= !failed.contains(&url);
                         continue;
                     }
-                    candidates.push(Candidate { node: el, kind, url: Some(url), natural: None, border_box: rect, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
+                    let natural = page.css_image_dimensions(&url);
+                    candidates.push(Candidate { node: el, kind, url: Some(url), natural, border_box: rect, visible, area: visible.width * visible.height, load_time, first_painted: 0.0 });
                 }
             }
             Found::Svg(el) => {
@@ -658,6 +746,11 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
     state.css_image_reads += image_reads;
     state.first.retain(|(node, _, _), _| page.dom.borrow().is_alive(*node));
     state.loaded.retain(|(node, _), _| page.dom.borrow().is_alive(*node));
+    for c in &candidates {
+        if c.kind == Kind::Image {
+            state.first.retain(|(node, kind, url), _| *node != c.node || *kind != Kind::Image || *url == c.url);
+        }
+    }
     for c in &mut candidates {
         let key = (c.node, c.kind, c.url.clone());
         c.first_painted = *state.first.entry(key).or_insert(frame.presented);
@@ -671,8 +764,11 @@ struct ImageInfo {
     source: Option<String>,
 }
 
-/// Whether something was drawn on the 2D canvas `el` (`pyro_canvas::Surface::is_allocated`).
+/// Whether something was drawn on the 2D or WebGL canvas `el`.
 fn canvas_drawn(page: &PageDom, el: NodeId) -> bool {
+    if page.webgl_drawn_canvases.borrow().contains(&el) {
+        return true;
+    }
     let list = page.canvas_surfaces.borrow();
     for (canvas, surface, _, _) in list.iter() {
         if *canvas != el {
@@ -823,19 +919,84 @@ fn paints_canvas(dom: &Dom, layout: &pyro_dom::layout::Layout, el: NodeId) -> bo
     }
 }
 
+/// Clips an image's `border_box` by its `object-position` px offsets (LCP image intersection).
+fn apply_object_position(border_box: Rect, obj_pos: &str) -> Rect {
+    let mut parts = obj_pos.split_ascii_whitespace();
+    let parse_px = |tok: Option<&str>| -> f64 {
+        tok.and_then(|t| t.strip_suffix("px")).and_then(|n| n.parse::<f64>().ok()).unwrap_or(0.0)
+    };
+    let dx = parse_px(parts.next());
+    let dy = parse_px(parts.next());
+    if dx == 0.0 && dy == 0.0 {
+        return border_box;
+    }
+    let shifted = Rect { x: border_box.x + dx, y: border_box.y + dy, width: border_box.width, height: border_box.height };
+    let x0 = border_box.x.max(shifted.x);
+    let y0 = border_box.y.max(shifted.y);
+    let x1 = (border_box.x + border_box.width).min(shifted.x + shifted.width);
+    let y1 = (border_box.y + border_box.height).min(shifted.y + shifted.height);
+    Rect { x: x0, y: y0, width: (x1 - x0).max(0.0), height: (y1 - y0).max(0.0) }
+}
+
+/// If `background-repeat` is `no-repeat` and `background-size` specifies explicit px
+/// dimensions, returns `(width, height)` for the single painted tile.
+fn no_repeat_bg_size(bg_size: &str, bg_repeat: &str) -> Option<(f64, f64)> {
+    let first_repeat = bg_repeat.split(',').next()?.trim();
+    if !first_repeat.split_ascii_whitespace().all(|t| t == "no-repeat") {
+        return None;
+    }
+    let first_size = bg_size.split(',').next()?.trim();
+    let mut parts = first_size.split_ascii_whitespace();
+    let w = parts.next()?.strip_suffix("px")?.parse::<f64>().ok()?;
+    let h = parts.next().and_then(|t| t.strip_suffix("px")).and_then(|n| n.parse::<f64>().ok()).unwrap_or(w);
+    (w.is_finite() && h.is_finite() && w >= 0.0 && h >= 0.0).then_some((w, h))
+}
+
+/// All `url(...)` values of a computed `background-image` (gradients have none),
+/// handling backslash escapes inside quoted CSS strings (e.g. `data:image/svg+xml` with `\"`).
+pub(super) fn all_urls(value: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let mut rest = value;
+    while let Some(pos) = rest.find("url(") {
+        let after = rest[pos + 4..].trim_start();
+        let Some(first) = after.chars().next() else { break };
+        if first == '"' || first == '\'' {
+            let mut out = String::new();
+            let mut chars = after[1..].char_indices();
+            let mut closed = None;
+            while let Some((idx, ch)) = chars.next() {
+                if ch == '\\' {
+                    if let Some((_, escaped)) = chars.next() {
+                        out.push(escaped);
+                    }
+                } else if ch == first {
+                    closed = Some(idx);
+                    break;
+                } else {
+                    out.push(ch);
+                }
+            }
+            let Some(end) = closed else { break };
+            let trimmed = out.trim();
+            if !trimmed.is_empty() {
+                urls.push(trimmed.to_owned());
+            }
+            rest = &after[1 + end + 1..];
+        } else {
+            let Some(end) = after.find(')') else { break };
+            let u = after[..end].trim();
+            if !u.is_empty() {
+                urls.push(u.to_owned());
+            }
+            rest = &after[end + 1..];
+        }
+    }
+    urls
+}
+
 /// The first `url(...)` of a computed `background-image` (gradients have none).
 pub(super) fn first_url(value: &str) -> Option<String> {
-    let start = value.find("url(")? + 4;
-    let rest = value[start..].trim_start();
-    let (quote, rest) = match rest.chars().next()? {
-        q @ ('"' | '\'') => (Some(q), &rest[1..]),
-        _ => (None, rest),
-    };
-    let end = match quote {
-        Some(q) => rest.find(q)?,
-        None => rest.find(')')?,
-    };
-    Some(rest[..end].trim().to_owned()).filter(|u| !u.is_empty())
+    all_urls(value).into_iter().next()
 }
 
 /// The nearest ancestor-or-self whose `display` is not inline-level flow (text's block container).

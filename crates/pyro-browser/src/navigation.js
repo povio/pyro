@@ -427,13 +427,18 @@
   // "Focus changed during ongoing navigation" is set by any focus update, so a page that moved the
   // focus away and back still counts as having moved it: `focusEpoch` counts the focus changes.
   let focusEpoch = 0;
-  const countFocus = () => { focusEpoch++; };
+  const countFocus = (e) => {
+    // Disabling a focused control blurs it via focus fixup (not a script/user focus move).
+    if (e.type === 'focusout' && e.relatedTarget === null && e.target && e.target.disabled === true) return;
+    focusEpoch++;
+  };
   addListener.call(window, 'focusin', countFocus, true);
   addListener.call(window, 'focusout', countFocus, true);
   const resetFocus = (o) => {
     if (o.handlers.length === 0 || o.event.focusReset === 'manual' || !native.active()) return;
     const active = document.activeElement;
-    if (focusEpoch !== o.focusEpoch || active !== o.focused) return;
+    const disabledBlur = o.focused && o.focused.disabled === true && (active === null || active === document.body || active === document.documentElement);
+    if (focusEpoch !== o.focusEpoch || (active !== o.focused && !disabledBlur)) return;
     // HTML "potentially reset the focus": the document's first autofocus element that can take focus
     // (the autofocus candidates, whatever the document's autofocus processed flag says) gets it;
     // else the focus goes back to the document and the sequential focus navigation starting point
@@ -466,7 +471,7 @@
       return '';
     }
   };
-  const fail = (o, error, resetsFocus, quiet) => {
+  const fail = (o, error, resetsFocus, quiet, filenameOverride) => {
     if (ongoing === o) ongoing = null;
     // HTML "abort the ongoing navigation": a navigate event still being dispatched is canceled (its
     // canceled flag is set whether or not it is cancelable), so the navigation it announced never starts.
@@ -479,7 +484,7 @@
     // as the position, here any position (1:1) stands for it.
     // A document that is no longer fully active (detached inside the handler) fires nothing.
     if (quiet !== true) {
-      const ev = new ErrorEventC('navigateerror', { error, message: errorMessage(error), filename: o.href, lineno: 1, colno: 1 });
+      const ev = new ErrorEventC('navigateerror', { error, message: errorMessage(error), filename: filenameOverride || o.href, lineno: 1, colno: 1 });
       dispatch(navigation, ev);
     }
     if (o.result !== null) {
@@ -539,6 +544,9 @@
       // Only a push or a replace can be redirected (a reload or a traversal keeps its entry).
       if (o.type === 'reload' || o.type === 'traverse') {
         throw invalidState("Failed to execute 'redirect' on 'NavigationPrecommitController': A reload or a traversal cannot be redirected.");
+      }
+      if (history === 'push' && typeof document !== 'undefined' && document.prerendering) {
+        throw invalidState("Failed to execute 'redirect' on 'NavigationPrecommitController': Cannot redirect with history 'push' while prerendering.");
       }
       const target = native.resolve(String(url));
       // HTML: the URL must "can have its URL rewritten" (same components, and the path for a
@@ -798,6 +806,16 @@
       return decision;
     }
     if (kind === 'commit') onCommit(a);
+    if (kind === 'dispose') flushDisposals();
+    if (kind === 'traverse-abort') {
+      const idx = pendingTraversals.findIndex((p) => p.key === a);
+      if (idx >= 0) {
+        const p = pendingTraversals.splice(idx, 1)[0];
+        const err = new DOMExceptionC(c || 'The traversal was aborted.', b || 'AbortError');
+        p.result.committed.reject(err);
+        p.result.finished.reject(err);
+      }
+    }
     // HTML "stop loading" -> "inform the navigation API about aborting navigation": the ongoing
     // navigate event is aborted (its signal, `navigateerror`, the method promises still pending), be it
     // a cross-document navigation that has not left yet, a navigation with precommit handlers, or an
@@ -805,8 +823,18 @@
     if (kind === 'stop' && ongoing !== null) fail(ongoing, abortError('The navigation was aborted by window.stop().'));
     // HTML "destroy a child navigable" (its container was removed): the same abort, run while the
     // document is still fully active so that the signal's `abort` listeners and handlers run (as in
-    // Chrome); nothing else fires in a document that is going away.
-    if (kind === 'detach' && ongoing !== null) fail(ongoing, abortError('The navigation was aborted because the document is no longer active.'), false, true);
+    // Chrome); if detached during onnavigate dispatch, suppress navigateerror, otherwise fire it.
+    if (kind === 'detach') {
+      if (ongoing !== null) {
+        fail(ongoing, abortError('The navigation was aborted because the document is no longer active.'), false, ongoing.event.dispatching, a);
+      }
+      while (pendingTraversals.length > 0) {
+        const p = pendingTraversals.shift();
+        const err = abortError('The navigation was aborted because the document is no longer active.');
+        p.result.committed.reject(err);
+        p.result.finished.reject(err);
+      }
+    }
     return undefined;
   });
 
@@ -861,7 +889,7 @@
   // document committed (same-document navigations leave it). `entry` and `from` are the objects of
   // the entries of `entries()` while those are in it, and keep their last object once they left
   // it (index -1).
-  const activationInfo = native.activation();
+  let activationInfo = native.activation();
   let activationObject = null;
   const activationEntries = { entry: null, from: null };
   const activationEntry = (slot, row) => {
@@ -875,15 +903,18 @@
     return activationEntries[slot];
   };
   const makeActivation = () => {
-    const [type, entryKey, entryId, entryUrl, fromRow] = activationInfo;
     return new NavigationActivation(token, {
       get entry() {
+        const [, entryKey, entryId, entryUrl] = activationInfo;
         return activationEntry('entry', { key: entryKey, id: entryId, url: entryUrl, same: true, state: undefined });
       },
       get from() {
+        const fromRow = activationInfo[4];
         return fromRow === null ? null : activationEntry('from', { key: fromRow[0], id: fromRow[1], url: fromRow[2], same: false, state: fromRow[3] });
       },
-      type,
+      get type() {
+        return activationInfo[0];
+      },
     });
   };
 
@@ -912,6 +943,8 @@
       return transition;
     }
     get activation() {
+      const live = native.activation();
+      if (live !== null) activationInfo = live;
       return activationInfo === null ? null : (activationObject ??= makeActivation());
     }
     updateCurrentEntry(options) {

@@ -17,6 +17,9 @@ thread_local! {
     /// Child frames whose `resize` is queued, for the next rendering update's resize steps
     /// ([`PageDom::run_pending_frame_resizes`]).
     static PENDING_FRAME_RESIZES: RefCell<Vec<std::rc::Weak<PageDom>>> = const { RefCell::new(Vec::new()) };
+    /// Child frames whose media query `change` events are queued for Step 10 of the rendering
+    /// update ([`PageDom::run_pending_media_queries`]), after Step 9 scroll steps.
+    static PENDING_MEDIA_QUERIES: RefCell<Vec<std::rc::Weak<PageDom>>> = const { RefCell::new(Vec::new()) };
 }
 
 static NEXT_PAGE: AtomicU64 = AtomicU64::new(1);
@@ -118,6 +121,8 @@ pub struct PageDom {
     /// The sandboxed `document.domain` browsing context flag (any sandbox): setting
     /// `document.domain` throws. Set by the embedder.
     document_domain_sandboxed: Cell<bool>,
+    /// Explicit domain set via `document.domain = ...` (`None` until set).
+    document_domain: RefCell<Option<String>>,
     /// The sandboxed forms browsing context flag (no `allow-forms`): forms submit nothing.
     /// Set by the embedder.
     forms_sandboxed: Cell<bool>,
@@ -170,6 +175,9 @@ pub struct PageDom {
     /// URLs of the classic scripts this document fetched CORS-cross-origin (tainting "opaque"):
     /// their errors are muted (HTML "muted errors": "Script error.", no location, no error).
     muted_scripts: RefCell<FxHashSet<String>>,
+    /// Synthetic `https://opaque.invalid/pyro-sanitized/<id>` eval URLs mapped back to their real
+    /// script URLs so CSP / Trusted Types violation reports still report the real `sourceFile`.
+    sanitized_script_urls: RefCell<FxHashMap<String, String>>,
     /// URLs of the classic scripts this document fetched (muted or not): what a `Profiler` of it may show of a
     /// cross-origin script (`crate::profiler`).
     fetched_scripts: RefCell<FxHashSet<String>>,
@@ -206,6 +214,9 @@ pub struct PageDom {
     /// the owner of the setting if the script is moved to another document meanwhile.
     current_script_document: Cell<Option<NodeId>>,
     pub(crate) realms: RefCell<FxHashMap<RealmId, WeakRealm>>,
+    /// Incumbent realm (HTML "callback context") captured at `addEventListener` time when it
+    /// differs from the target's realm, keyed by `(target, handle)`.
+    pub(crate) listener_incumbents: RefCell<FxHashMap<(pyro_dom::events::TargetKey, u64), WeakRealm>>,
     /// The main-world realm (`main_world_realm`): of `realms`, the earliest
     /// without a world name, kept as realms register (`register_realm`) and
     /// found again among them when it is gone.
@@ -354,6 +365,10 @@ pub struct PageDom {
     /// Named popups this document opened (`window.open(url, name)`): a
     /// later open with the same name reuses the popup while it is open.
     pub(crate) popups: RefCell<Vec<(String, Rc<crate::popup::PopupState>)>>,
+    /// The window's current target name (`window.name`) when updated by script.
+    window_name: RefCell<String>,
+    /// Whether the clipboard changed while this document was unfocused (`clipboardchange` fires on focus).
+    pub(crate) pending_clipboard_change: Cell<bool>,
     /// Document Picture-in-Picture: this document is a Picture-in-Picture window's.
     document_pip: Cell<bool>,
     /// The top-level document this one shares user activation with: a Picture-in-Picture window's opener,
@@ -410,6 +425,8 @@ pub struct PageDom {
     /// Scoped focusgroup memory: per owner, the item focused last (the
     /// group's tab stop on re-entry unless the owner says `nomemory`).
     pub(crate) focusgroup_memory: RefCell<FxHashMap<NodeId, NodeId>>,
+    /// Multi-field keyboard input state for `<input type="date"|"time"|"datetime-local">`.
+    pub(crate) multifield_inputs: RefCell<FxHashMap<NodeId, crate::input::MultiFieldState>>,
     /// Typed per-page extension state for decoupled WebAPI subsystems.
     extensions: crate::extensions::ExtensionMap,
     /// Per-page teardown hooks registered by decoupled WebAPI subsystems, run on [`PageDom::dispose`].
@@ -421,6 +438,8 @@ pub struct PageDom {
     pub(crate) aria_refs: RefCell<FxHashMap<(NodeId, &'static str), crate::html::AriaRefs>>,
     pub(crate) focus_transition: RefCell<Option<FocusTransition>>,
     pub(crate) editing_target: Cell<Option<NodeId>>,
+    /// Set when an editing host is blurred so the caret is hidden until refocused.
+    pub(crate) caret_hidden: Cell<bool>,
     clicking: RefCell<Vec<NodeId>>,
     submitting: RefCell<Vec<NodeId>>,
     hovered: Cell<Option<NodeId>>,
@@ -431,6 +450,8 @@ pub struct PageDom {
     /// pyro: HTML's list of available images, by (absolute URL, CORS state: 0 none, 1 anonymous,
     /// 2 use-credentials), oldest first.
     available_images: RefCell<Vec<((String, u8), AvailableImage)>>,
+    /// Decoded natural `(width, height)` of CSS images loaded for this document (for Element Timing / LCP).
+    css_image_dims: RefCell<FxHashMap<String, (f64, f64)>>,
     /// pyro: SVG `<image>` elements whose last request gave no image, with its URL
     /// ([`PageDom::set_svg_image_broken`]).
     svg_images_broken: RefCell<FxHashMap<NodeId, String>>,
@@ -457,6 +478,8 @@ pub struct PageDom {
     /// weakly, and converted rows) for one that is not.
     #[allow(clippy::type_complexity)]
     pub(crate) canvas_surfaces: RefCell<Vec<(NodeId, std::rc::Weak<RefCell<pyro_canvas::Surface>>, pyro_dom::canvas_color::Space, RefCell<Option<(std::sync::Weak<Vec<u8>>, std::sync::Arc<Vec<u8>>)>>)>>,
+    /// `<canvas>` elements whose WebGL/WebGL2 default framebuffer has been drawn to (for Paint Timing FCP).
+    pub(crate) webgl_drawn_canvases: RefCell<FxHashSet<NodeId>>,
     /// Canvas elements whose control went to an `OffscreenCanvas`
     /// (`transferControlToOffscreen`), with the frame it shows there.
     pub(crate) canvas_placeholders: RefCell<Vec<(NodeId, std::sync::Arc<crate::canvas::Placeholder>)>>,
@@ -512,6 +535,7 @@ pub struct PageDom {
     /// script nesting level.
     pub(crate) script_parser: RefCell<Option<pyro_dom::parse::DocumentParser>>,
     pub(crate) script_parser_active: Cell<bool>,
+    pub(crate) script_parser_doc: Cell<Option<NodeId>>,
     pub(crate) script_parser_close: Cell<bool>,
     pub(crate) script_nesting: Cell<u32>,
     /// The eval/Function Trusted Types enforcement last given to the main realm
@@ -532,7 +556,7 @@ pub struct PageDom {
     pub(crate) space_target: Cell<Option<NodeId>>,
     /// Keys typed to search an option of an open picker or a base-appearance listbox by its label, and
     /// the time (ms) of the last: the search restarts after a second (`input::option_typeahead`).
-    pub(crate) option_typeahead: RefCell<(String, f64)>,
+    pub(crate) option_typeahead: RefCell<(Option<NodeId>, String, f64)>,
     /// The last input that can move focus was a pointer press (a key press
     /// clears it): Chrome's `:focus-visible` modality.
     pub(crate) pointer_modality: Cell<bool>,
@@ -956,6 +980,12 @@ pub trait PageHooks {
     /// in them, of this document's origin are rendered: a frame of another origin is not painted
     /// (HTML-in-Canvas privacy), and rendering it would show how long it takes to a page.
     fn refresh_frame_documents(&self, _owners: &[NodeId]) {}
+    /// View Transitions: refreshes all descendant frame documents (including cross-origin ones)
+    /// before capturing a document's old transition state, returning any active child-frame
+    /// transition frames so they are painted into the parent's old snapshot.
+    fn refresh_transition_frame_documents(&self) -> Vec<pyro_dom::geometry::TransitionFrame> {
+        Vec::new()
+    }
     /// HTML "secure context" for this document, ancestors included (the embedder knows the frame
     /// chain); `None` when it cannot tell (the document's own URL decides then).
     fn is_secure_context(&self) -> Option<bool> {
@@ -984,6 +1014,11 @@ pub trait PageHooks {
     fn is_focused(&self) -> bool {
         true
     }
+    /// Whether this top-level browsing context currently has system/window focus
+    /// (HTML `document.hasFocus()`).
+    fn window_has_focus(&self) -> bool {
+        true
+    }
 
     /// Schedules `task` on the page's event loop as a separate task.
     fn post_task(&self, task: Box<dyn FnOnce()>);
@@ -1009,6 +1044,9 @@ pub trait PageHooks {
     fn post_delayed_task(&self, _delay: std::time::Duration, task: Box<dyn FnOnce()>) {
         self.post_task(task)
     }
+    /// Scrolls this frame's container element (e.g. `<iframe>`) into view in its parent document,
+    /// recursively up ancestor frames (HTML "scroll to the fragment").
+    fn scroll_frame_into_view(&self) {}
     /// Fetches a media element's resource. `done` runs as a later task on
     /// the owner thread, without binding borrows. Dropping the returned
     /// handle cancels the request (`done` may then never run).
@@ -1276,6 +1314,7 @@ impl PageDom {
             popups_sandboxed: Cell::new(false),
             navigation_sandboxed: Cell::new(false),
             document_domain_sandboxed: Cell::new(false),
+            document_domain: RefCell::new(None),
             forms_sandboxed: Cell::new(false),
             storage_access_sandboxed: Cell::new(false),
             presentation_sandboxed: Cell::new(false),
@@ -1301,6 +1340,7 @@ impl PageDom {
             render_blocking: Default::default(),
             connected_iframes: RefCell::new(FxHashSet::default()),
             muted_scripts: RefCell::new(FxHashSet::default()),
+            sanitized_script_urls: RefCell::new(FxHashMap::default()),
             fetched_scripts: RefCell::new(FxHashSet::default()),
             js_profiling: Cell::new(false),
             revealed: Cell::new(false),
@@ -1315,6 +1355,7 @@ impl PageDom {
             current_script: Cell::new(None),
             current_script_document: Cell::new(None),
             realms: RefCell::new(FxHashMap::default()),
+            listener_incumbents: RefCell::new(FxHashMap::default()),
             main_world: RefCell::new(None),
             encoding_helpers: RefCell::new(FxHashMap::default()),
             blob_parts: RefCell::new(FxHashMap::default()),
@@ -1369,6 +1410,8 @@ impl PageDom {
             storage_handles: RefCell::new(Vec::new()),
             blob_storage_access: Cell::new(false),
             popups: RefCell::new(Vec::new()),
+            window_name: RefCell::new(String::new()),
+            pending_clipboard_change: Cell::new(false),
             document_pip: Cell::new(false),
             pip_peer: RefCell::new(std::rc::Weak::new()),
             outgoing_messages: std::cell::Cell::new(0),
@@ -1392,17 +1435,20 @@ impl PageDom {
             resource_timings: Default::default(),
             focus_values: RefCell::new(FxHashMap::default()),
             focusgroup_memory: RefCell::new(FxHashMap::default()),
+            multifield_inputs: RefCell::new(FxHashMap::default()),
             extensions: crate::extensions::ExtensionMap::new(),
             dispose_hooks: RefCell::new(Vec::new()),
             html_in_canvas: Default::default(),
             aria_refs: RefCell::new(FxHashMap::default()),
             focus_transition: RefCell::new(None),
             editing_target: Cell::new(None),
+            caret_hidden: Cell::new(false),
             clicking: RefCell::new(Vec::new()),
             submitting: RefCell::new(Vec::new()),
             hovered: Cell::new(None),
             images: RefCell::new(FxHashMap::default()),
             available_images: RefCell::new(Vec::new()),
+            css_image_dims: RefCell::new(FxHashMap::default()),
             svg_images_broken: RefCell::new(FxHashMap::default()),
             images_sweep_at: Cell::new(64),
             image_decodes: RefCell::new(FxHashMap::default()),
@@ -1412,6 +1458,7 @@ impl PageDom {
             image_bytes_kept: Cell::new((0, 0)),
             image_bytes_refused: Cell::new(0),
             canvas_surfaces: RefCell::new(Vec::new()),
+            webgl_drawn_canvases: RefCell::new(FxHashSet::default()),
             canvas_placeholders: RefCell::new(Vec::new()),
             canvas_commits: RefCell::new(Vec::new()),
             canvas_used: Cell::new(false),
@@ -1436,6 +1483,7 @@ impl PageDom {
             typing_values: Default::default(),
             script_parser: RefCell::new(None),
             script_parser_active: Cell::new(false),
+            script_parser_doc: Cell::new(None),
             script_parser_close: Cell::new(false),
             script_nesting: Cell::new(0),
             tt_eval_level: Cell::new(0),
@@ -1445,7 +1493,7 @@ impl PageDom {
             written_pending: Cell::new(None),
             ignore_destructive_writes: Cell::new(0),
             space_target: Cell::new(None),
-            option_typeahead: RefCell::new((String::new(), 0.0)),
+            option_typeahead: RefCell::new((None, String::new(), 0.0)),
             pointer_modality: Cell::new(false),
             mouse_capture: Cell::new(Default::default()),
             dialog_returns: RefCell::new(FxHashMap::default()),
@@ -2060,6 +2108,12 @@ impl PageDom {
     pub fn document_domain_sandboxed(&self) -> bool {
         self.document_domain_sandboxed.get()
     }
+    pub fn set_document_domain(&self, domain: String) {
+        *self.document_domain.borrow_mut() = Some(domain);
+    }
+    pub fn document_domain(&self) -> Option<String> {
+        self.document_domain.borrow().clone()
+    }
     /// Browser-owned sandbox policy: the sandboxed forms browsing context flag.
     pub fn set_storage_access_sandboxed(&self, sandboxed: bool) {
         self.storage_access_sandboxed.set(sandboxed);
@@ -2164,6 +2218,10 @@ impl PageDom {
     /// that name too: a script with a query string is muted whatever the exception calls it, and a
     /// script that shares its name with a muted one (another query) is muted as well, never the other
     /// way round.
+    pub fn has_muted_scripts(&self) -> bool {
+        !self.muted_scripts.borrow().is_empty()
+    }
+
     pub fn script_errors_muted(&self, url: &str) -> bool {
         let muted = self.muted_scripts.borrow();
         if muted.contains(url) {
@@ -2172,6 +2230,30 @@ impl PageDom {
         let bare = |u: &str| u.split(['?', '#']).next().unwrap_or(u).to_owned();
         let name = bare(url);
         muted.iter().any(|m| bare(m) == name)
+    }
+
+    /// Exact URL match in `muted_scripts` (without stripping query strings): used when deciding
+    /// whether a classic script's base URL for `import()` is sanitized.
+    pub fn script_url_muted_exact(&self, url: &str) -> bool {
+        self.muted_scripts.borrow().contains(url)
+    }
+
+    /// Registers a synthetic `https://opaque.invalid/pyro-sanitized/<n>` eval URL for a muted
+    /// cross-origin classic script so relative `import()` has a null base URL while CSP / Trusted
+    /// Types reports can still resolve the real `sourceFile`.
+    pub fn register_sanitized_script_url(&self, real_url: &str) -> String {
+        let mut map = self.sanitized_script_urls.borrow_mut();
+        let key = format!("https://opaque.invalid/pyro-sanitized/{}", map.len());
+        map.insert(key.clone(), real_url.to_owned());
+        drop(map);
+        self.set_script_errors_muted(&key, true);
+        key
+    }
+
+    /// Resolves a synthetic `https://opaque.invalid/pyro-sanitized/<n>` eval URL back to the real
+    /// script URL for CSP / Trusted Types violation reporting.
+    pub fn resolve_sanitized_script_url(&self, url: &str) -> Option<String> {
+        self.sanitized_script_urls.borrow().get(url).cloned()
     }
 
     /// The document's `Document-Policy: js-profiling` is in effect (JS Self-Profiling: a `Profiler` may be
@@ -2723,7 +2805,12 @@ impl PageDom {
     /// When `false`, skipping `synced_geometry_source` avoids instantiating
     /// Blitz/Stylo/Parley on pages that never query layout or take screenshots.
     fn may_have_layout_resources(&self, dom: &Dom, layout: &pyro_dom::layout::Layout) -> bool {
-        if self.font_loads.get() > 0 || dom.inline_url_seen() || dom.inline_transitions_seen() || layout.images_pending_as_laid_out() {
+        if self.font_loads.get() > 0
+            || dom.inline_url_seen()
+            || dom.inline_transitions_seen()
+            || layout.images_pending_as_laid_out()
+            || !self.images.borrow().is_empty()
+        {
             return true;
         }
         let style = layout.style();
@@ -2738,6 +2825,7 @@ impl PageDom {
             let mut i = 0;
             while i + 4 <= b.len() {
                 if (b[i].eq_ignore_ascii_case(&b'u') && b[i..i + 4].eq_ignore_ascii_case(b"url("))
+                    || (i + 6 <= b.len() && b[i].eq_ignore_ascii_case(&b's') && (b[i..i + 6].eq_ignore_ascii_case(b"sticky") || (i + 7 <= b.len() && b[i..i + 7].eq_ignore_ascii_case(b"scroll-"))))
                     || (i + 10 <= b.len() && b[i].eq_ignore_ascii_case(&b'i') && b[i..i + 10].eq_ignore_ascii_case(b"image-set("))
                     || (i + 7 <= b.len() && b[i] == b'@' && (b[i..i + 7].eq_ignore_ascii_case(b"@import") || (i + 10 <= b.len() && b[i..i + 10].eq_ignore_ascii_case(b"@font-face"))))
                     || (i + 10 <= b.len() && b[i].eq_ignore_ascii_case(&b't') && b[i..i + 10].eq_ignore_ascii_case(b"transition"))
@@ -3049,36 +3137,39 @@ impl PageDom {
         let resized = self.frame_sized.replace(true) && old != (viewport.width, viewport.height);
         if resized && !self.frame_resize_queued.replace(true) {
             PENDING_FRAME_RESIZES.with(|p| p.borrow_mut().push(self.this.clone()));
-            let page = self.this.clone();
-            self.post_task(Box::new(move || {
-                // Off the resize steps' list: nothing keeps the page alive for them now.
-                PENDING_FRAME_RESIZES.with(|p| p.borrow_mut().retain(|w| !w.ptr_eq(&page)));
-                if let Some(page) = page.upgrade() {
-                    // The resize steps of a rendering update may have fired it already.
-                    if page.frame_resize_queued.replace(false) {
-                        page.fire_frame_resize();
-                    }
-                }
-            }));
-        }
-    }
-
-    /// HTML "run the resize steps" of a rendering update for the child frames resized since the
-    /// last one: their `resize` fires now, before the update's animation frame callbacks, rather
-    /// than in the task queued for it (WPT webappapis/scripting/event-loops
-    /// update-the-rendering-resize-autofocus: an autofocus focus listener resizes an iframe).
-    pub fn run_pending_frame_resizes() {
-        let pending = PENDING_FRAME_RESIZES.with(|p| std::mem::take(&mut *p.borrow_mut()));
-        for page in pending.into_iter().filter_map(|p| p.upgrade()) {
-            if page.frame_resize_queued.replace(false) {
-                page.fire_frame_resize();
+            if let Some(page) = self.this.upgrade() {
+                page.request_rendering_update();
             }
         }
     }
 
-    /// The child window's `resize` (and its visual viewport's), then the
-    /// media query lists whose `matches` flipped.
-    fn fire_frame_resize(self: &Rc<Self>) {
+    /// HTML "run the resize steps" (Step 8) of a rendering update for the child frames resized
+    /// since the last one: fires `resize` now, deferring media query `change` events to Step 10
+    /// ([`PageDom::run_pending_media_queries`]) so Step 9 scroll events run in between.
+    pub fn run_pending_frame_resizes() {
+        let pending = PENDING_FRAME_RESIZES.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        for page in pending.into_iter().filter_map(|p| p.upgrade()) {
+            if page.frame_resize_queued.replace(false) {
+                page.fire_frame_resize_only();
+                PENDING_MEDIA_QUERIES.with(|m| m.borrow_mut().push(Rc::downgrade(&page)));
+            }
+        }
+    }
+
+    /// HTML "evaluate media queries and report changes" (Step 10) of a rendering update,
+    /// after Step 9 scroll steps and before Step 11 animations.
+    pub fn run_pending_media_queries() {
+        let pending = PENDING_MEDIA_QUERIES.with(|p| std::mem::take(&mut *p.borrow_mut()));
+        for page in pending.into_iter().filter_map(|p| p.upgrade()) {
+            if !page.is_disposed() {
+                for (target, query, matches) in page.media_query_changes() {
+                    page.fire_media_query_change(target, &query, matches);
+                }
+            }
+        }
+    }
+
+    fn fire_frame_resize_only(self: &Rc<Self>) {
         if self.is_disposed() {
             return;
         }
@@ -3091,9 +3182,6 @@ impl PageDom {
             let event =
                 crate::event::EventCore::trusted(self, crate::event::EventInterface::Event, "resize", false, false);
             crate::target::fire(self, target, &event);
-        }
-        for (target, query, matches) in self.media_query_changes() {
-            self.fire_media_query_change(target, &query, matches);
         }
     }
 
@@ -3465,6 +3553,11 @@ impl PageDom {
         self.resizes.pins.borrow().len()
     }
 
+    /// Document clock in milliseconds since navigation start (for animated images, etc.).
+    pub fn document_now_ms(&self) -> f64 {
+        crate::event::page_now_ms(self)
+    }
+
     /// The document timeline's current time: the document's clock as the running task first
     /// read it (see `timeline_time`).
     pub(crate) fn timeline_now_ms(&self) -> f64 {
@@ -3765,6 +3858,14 @@ impl PageDom {
     pub fn is_document_pip(&self) -> bool {
         self.document_pip.get()
     }
+    /// The window's current target name (`window.name`).
+    pub fn window_name(&self) -> String {
+        self.window_name.borrow().clone()
+    }
+    /// Records the window's current target name (`window.name = ...`).
+    pub fn set_window_name(&self, name: &str) {
+        *self.window_name.borrow_mut() = name.to_owned();
+    }
     /// The opener of this Picture-in-Picture window's document.
     pub(crate) fn document_pip_opener(&self) -> Option<Rc<PageDom>> {
         if !self.document_pip.get() {
@@ -4062,6 +4163,21 @@ impl PageDom {
     /// pyro: adds what the completed request for `url` in CORS state `cors` gave to the list of
     /// available images (HTML "update the image data": a successful load), replacing an older
     /// entry for it. The bytes are kept within a budget of their own.
+    pub fn record_css_image_dimensions(&self, url: &str, dims: (f64, f64)) {
+        let mut map = self.css_image_dims.borrow_mut();
+        if map.len() < 512 || map.contains_key(url) {
+            map.insert(url.to_owned(), dims);
+        }
+    }
+
+    pub fn css_image_dimensions(&self, url: &str) -> Option<(f64, f64)> {
+        self.css_image_dims.borrow().get(url).copied()
+    }
+
+    pub fn note_web_font_loaded(self: &Rc<Self>) {
+        crate::perf::lcp::note_web_font_loaded(self);
+    }
+
     pub fn remember_available_image(&self, url: &str, cors: u8, image: AvailableImage) {
         let mut list = self.available_images.borrow_mut();
         list.retain(|(key, existing)| {
@@ -4324,6 +4440,33 @@ impl PageDom {
             entry.decoded = Some(Some(bitmap.clone()));
         }
         Some((bitmap, entry.clean))
+    }
+
+    /// Like [`PageDom::image_pixmap`], but when the image is a PNG carrying a `cICP` chunk for a
+    /// wide-gamut or linear canvas color space (`srgb-linear`, `display-p3`, `display-p3-linear`),
+    /// decodes the raw PNG channels without clamping to sRGB and returns the `cICP` bytes.
+    pub(crate) fn image_pixmap_with_cicp(
+        &self,
+        node: NodeId,
+        oriented: bool,
+    ) -> Option<(pyro_canvas::Bitmap, bool, Option<[u8; 4]>)> {
+        let cicp_raw = {
+            let images = self.image_bytes.borrow();
+            let entry = images.get(&node)?;
+            let cicp = pyro_canvas::codec::png_cicp(entry.bytes.bytes());
+            match cicp {
+                Some([1, 8, 0, 1] | [12, 13, 0, 1] | [12, 8, 0, 1]) => {
+                    let budget = self.raster_budget()?;
+                    let bitmap = pyro_canvas::codec::decode_raw_png_bitmap(entry.bytes.bytes(), &budget)?;
+                    Some((bitmap, entry.clean, cicp))
+                }
+                _ => None,
+            }
+        };
+        if cicp_raw.is_some() {
+            return cicp_raw;
+        }
+        self.image_pixmap(node, oriented).map(|(b, clean)| (b, clean, None))
     }
     /// Records the committed document response's `Last-Modified` time (Unix milliseconds;
     /// `None`: no valid header).

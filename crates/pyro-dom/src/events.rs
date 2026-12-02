@@ -161,6 +161,9 @@ pub struct EventState {
     pub initialized: bool,
     /// Path snapshot exposed by `composedPath()` during dispatch.
     pub path: Vec<TargetKey>,
+    /// Per-entry `(root_of_closed_tree, slot_in_closed_tree)` captured when `path` was built
+    /// so `composedPath()` does not depend on later DOM mutations.
+    pub path_meta: Vec<(bool, bool)>,
 }
 
 impl EventState {
@@ -183,6 +186,7 @@ impl EventState {
             dispatching: false,
             initialized: true,
             path: Vec::new(),
+            path_meta: Vec::new(),
         }
     }
     /// `preventDefault()`.
@@ -574,39 +578,58 @@ impl Dom {
         }
     }
 
-    /// `Event.composedPath()`: the dispatch path without the nodes of
-    /// closed shadow trees the current target cannot see (the "unclosed
-    /// node" relation Chrome applies). Empty when not dispatching.
+    /// `Event.composedPath()`: WHATWG DOM §2.9 `composedPath()` using the closed-tree flags
+    /// captured when the event path was built, so DOM mutations during dispatch do not change it.
     pub fn composed_path(&self, ev: &EventState) -> Vec<TargetKey> {
         let Some(cur) = ev.current_target else { return Vec::new() };
-        let closed_root = |k: &TargetKey| {
-            matches!(*k, TargetKey::Node(i) if self.slot_live(i)
-                && matches!(&self.n(i).kind, NodeKind::Fragment(f) if f.shadow == Some(crate::ShadowRootMode::Closed)))
+        if ev.path.is_empty() {
+            return Vec::new();
+        }
+        let Some(current_idx) = ev.path.iter().position(|&k| k == cur) else {
+            return Vec::new();
         };
-        // Every shadow tree the path passes through has its root on the
-        // path, so a path without a closed root (nearly all) hides nothing.
-        if !ev.path.iter().any(closed_root) {
+        if ev.path_meta.len() != ev.path.len() || !ev.path_meta.iter().any(|&(r, s)| r || s) {
             return ev.path.clone();
         }
-        // A non-node current target (the Window) sees what its document does.
-        let viewer = match cur {
-            TargetKey::Node(i) if self.slot_live(i) => i,
-            _ => match ev.path.iter().rev().find_map(|k| match *k {
-                TargetKey::Node(i) if self.slot_live(i) => Some(i),
-                _ => None,
-            }) {
-                Some(i) => i,
-                None => return ev.path.clone(),
-            },
-        };
-        ev.path
-            .iter()
-            .copied()
-            .filter(|&k| match k {
-                TargetKey::Node(i) if self.slot_live(i) => self.is_unclosed_node_of(i, viewer),
-                _ => true,
-            })
-            .collect()
+        let (cur_root_closed, cur_slot_closed) = ev.path_meta[current_idx];
+        let mut before = Vec::new();
+        let mut current_hidden: i32 = if cur_root_closed { 1 } else { 0 };
+        let mut max_hidden: i32 = current_hidden;
+        for i in (0..current_idx).rev() {
+            let (root_closed, slot_closed) = ev.path_meta[i];
+            if root_closed {
+                current_hidden += 1;
+            }
+            if current_hidden <= max_hidden {
+                before.push(ev.path[i]);
+            }
+            if slot_closed {
+                current_hidden -= 1;
+                if current_hidden < max_hidden {
+                    max_hidden = current_hidden;
+                }
+            }
+        }
+        before.reverse();
+        before.push(cur);
+        let mut current_hidden: i32 = if cur_slot_closed { 1 } else { 0 };
+        let mut max_hidden: i32 = current_hidden;
+        for i in (current_idx + 1)..ev.path.len() {
+            let (root_closed, slot_closed) = ev.path_meta[i];
+            if slot_closed {
+                current_hidden += 1;
+            }
+            if current_hidden <= max_hidden {
+                before.push(ev.path[i]);
+            }
+            if root_closed {
+                current_hidden -= 1;
+                if current_hidden < max_hidden {
+                    max_hidden = current_hidden;
+                }
+            }
+        }
+        before
     }
 
     /// `a` is an unclosed node of `b`: `a`'s root is a shadow-including
@@ -781,7 +804,21 @@ pub fn dispatch_on_path(
             ev.target = Some(target);
             // The event object keeps its path list between dispatches.
             ev.path.clear();
-            ev.path.extend(items.iter().map(|p| p.invocation_target));
+            ev.path_meta.clear();
+            for p in &items {
+                let k = p.invocation_target;
+                ev.path.push(k);
+                let (root_closed, slot_closed) = match k {
+                    TargetKey::Node(i) if d.slot_live(i) => {
+                        let rc = matches!(&d.n(i).kind, NodeKind::Fragment(f) if f.shadow == Some(crate::ShadowRootMode::Closed));
+                        let sc = d.is_slot(i)
+                            && matches!(&d.n(d.root_idx(i)).kind, NodeKind::Fragment(f) if f.shadow == Some(crate::ShadowRootMode::Closed));
+                        (rc, sc)
+                    }
+                    _ => (false, false),
+                };
+                ev.path_meta.push((root_closed, slot_closed));
+            }
             (items, clear)
         }
     };

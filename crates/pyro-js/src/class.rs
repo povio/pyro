@@ -247,6 +247,7 @@ impl OwnGetter {
             Some(getter_invoke_h::<C>),
             None,
             None,
+            false,
         );
         Self { name, slot }
     }
@@ -597,6 +598,27 @@ impl<C: JsClass> ClassDef<C> {
             get_h: None,
             fast: None,
             set_h: Some(setter_invoke_h::<C>),
+            enumerable: true,
+            value: false,
+        });
+        self
+    }
+
+    /// Adds a `[LegacyLenientThis]` read-write attribute: an incompatible `this` returns
+    /// `undefined` on get and is ignored on set instead of throwing `TypeError`.
+    pub fn lenient_accessor(&mut self, name: &'static str, g: GetterFn<C>, s: SetterFn<C>) -> &mut Self {
+        let get = MemberCall { invoke: lenient_getter_invoke::<C>, invoke_h: None, f: g as *const () };
+        let set = MemberCall { invoke: lenient_setter_invoke::<C>, invoke_h: None, f: s as *const () };
+        self.accessors.push(AccessorSpec {
+            name,
+            get,
+            set: Some(set),
+            slot: None,
+            pure: false,
+            result: GetterResult::Any,
+            get_h: None,
+            fast: None,
+            set_h: None,
             enumerable: true,
             value: false,
         });
@@ -1356,8 +1378,9 @@ fn shared_class<C: JsClass>(parent: Option<&'static ClassDefErased>) -> &'static
     // then its own) gets the later definition in the slot both share, as the
     // prototype property it installs last.
     for a in def.accessors.iter_mut().rev() {
+        let lenient = a.get.invoke as usize == lenient_getter_invoke::<C> as *const () as usize;
         a.slot =
-            crate::accessors::slot_for(TypeId::of::<C>(), a.name, a.get, a.set, a.pure, a.result, a.get_h, a.set_h, a.fast);
+            crate::accessors::slot_for(TypeId::of::<C>(), a.name, a.get, a.set, a.pure, a.result, a.get_h, a.set_h, a.fast, lenient);
     }
     let class: &'static ClassShared = Box::leak(Box::new(ClassShared {
         upcast: def.upcast,
@@ -2448,6 +2471,33 @@ unsafe fn setter_invoke<C: JsClass>(
     }
     f(scope, data, args.get(0))?;
     Ok(unsafe { sys::JSValueMakeUndefined(scope.ctx) })
+}
+
+unsafe fn lenient_getter_invoke<C: JsClass>(
+    scope: &Scope<'_>,
+    this: sys::JSObjectRef,
+    args: Args<'_>,
+    f: *const (),
+) -> JsResult<sys::JSValueRef> {
+    match unsafe { getter_invoke::<C>(scope, this, args, f) } {
+        Ok(v) => Ok(v),
+        Err(JsError::Type(_)) if unsafe { this_data::<C>(scope, this) }.is_err() => {
+            Ok(unsafe { sys::JSValueMakeUndefined(scope.ctx) })
+        }
+        Err(e) => Err(e),
+    }
+}
+
+unsafe fn lenient_setter_invoke<C: JsClass>(
+    scope: &Scope<'_>,
+    this: sys::JSObjectRef,
+    args: Args<'_>,
+    f: *const (),
+) -> JsResult<sys::JSValueRef> {
+    if unsafe { this_data::<C>(scope, this) }.is_err() {
+        return Ok(unsafe { sys::JSValueMakeUndefined(scope.ctx) });
+    }
+    unsafe { setter_invoke::<C>(scope, this, args, f) }
 }
 
 /// Setter of a `[PutForwards]` attribute (see [`ClassDef::put_forwards`]).

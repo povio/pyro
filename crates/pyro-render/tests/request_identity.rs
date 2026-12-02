@@ -199,6 +199,7 @@ fn a_frame_shows_only_its_table_entry_for_its_client() {
         frames: Default::default(),
         version: 7,
         sheets: Default::default(),
+        highlights: Default::default(),
     };
     let first = FrameContent {
         html: format!(
@@ -213,6 +214,7 @@ fn a_frame_shows_only_its_table_entry_for_its_client() {
         frames: Arc::new(FrameTableData { nonce: "n2".into(), entries: [("2".to_owned(), nested)].into_iter().collect() }),
         version: 1,
         sheets: Default::default(),
+        highlights: Default::default(),
     };
     let snapshot = Snapshot {
         html: format!(
@@ -579,6 +581,7 @@ fn each_frame_is_served_its_own_sheets_and_only_admitted_clients() {
             frames: Default::default(),
             version: 1,
             sheets,
+            highlights: Default::default(),
         }
     };
     let snapshot = Snapshot {
@@ -658,6 +661,7 @@ fn a_urls_policy_is_its_sheet_objects() {
         frames: Default::default(),
         version: 1,
         sheets: frame_sheets,
+        highlights: Default::default(),
     };
     let snapshot = Snapshot {
         html: "<!doctype html><link rel=stylesheet href='http://test/s.css' data-pyro-n-sheet=P data-pyro-n-sheet-referrer-policy='origin'>\

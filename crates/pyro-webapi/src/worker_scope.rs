@@ -129,6 +129,7 @@ pub(crate) struct WorkerStart {
     origin: Option<String>,
     creator_cluster: Option<crate::page::AgentCluster>,
     creator_secure: bool,
+    creator_cross_origin_isolated: bool,
     /// The creator's Mixed Content / Upgrade Insecure Requests state: the worker's requests keep it.
     insecure: pyro_net::InsecurePolicy,
     /// The creator's cross-origin embedder policy (HTML § 7.1.4): a worker has its script response's, which an
@@ -238,6 +239,7 @@ impl WorkerStart {
             embedder_reporting: page.embedder_reporting(),
             creator_secure: s.global_data::<WorkerGlobalScope>()
                 .map_or_else(|| crate::secure_context::secure(s, page), |parent| parent.secure),
+            creator_cross_origin_isolated: page.is_cross_origin_isolated(),
             user_agent: page.identity.borrow().value.clone(),
             extra_headers: page.extra_http_headers(),
             cache_disabled: page.cache_disabled(),
@@ -300,6 +302,7 @@ impl WorkerStart {
             cookie_site_context: service.cookie_site_context,
             anonymous: None,
             creator_secure: true,
+            creator_cross_origin_isolated: false,
             insecure: page.insecure_policy(),
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
             owner_embedder: None,
@@ -323,7 +326,7 @@ impl WorkerStart {
             policy: Default::default(),
             usb: page.context_services().usb.for_worker_of(page),
             module,
-            credentials: Credentials::SameOrigin,
+            credentials: if module { Credentials::Omit } else { Credentials::SameOrigin },
             referrer: None,
             nested: None,
             early: Vec::new(),
@@ -509,8 +512,9 @@ impl GraphPhase {
 
 /// What a worker that is still starting was sent.
 enum Held {
-    Message(WireMessage),
+    Message(WireMessage, Option<(bool, bool)>),
     Connect(WireMessage, ConnectCheck),
+    RtcTransform(WireMessage),
 }
 
 impl LoopState for WorkerLoop {
@@ -523,8 +527,9 @@ impl LoopState for WorkerLoop {
         if !self.held.is_empty() && !self.starting.get() {
             for held in std::mem::take(&mut self.held) {
                 match held {
-                    Held::Message(message) => self.receive(message),
+                    Held::Message(message, user_activation) => self.receive(message, user_activation),
                     Held::Connect(message, check) => self.connect(message, check),
+                    Held::RtcTransform(message) => self.receive_rtc_transform(message),
                 }
                 self.engine.drain_finalized();
                 self.page.after_task();
@@ -535,9 +540,9 @@ impl LoopState for WorkerLoop {
 
 impl WorkerLoop {
     /// A message from the page, as its own task.
-    pub(crate) fn receive(&mut self, message: WireMessage) {
+    pub(crate) fn receive(&mut self, message: WireMessage, user_activation: Option<(bool, bool)>) {
         if self.starting.get() {
-            return self.held.push(Held::Message(message));
+            return self.held.push(Held::Message(message, user_activation));
         }
         message_taken(&self.shared, message.size());
         if self.shared.closing.load(Ordering::Acquire) {
@@ -545,7 +550,27 @@ impl WorkerLoop {
         }
         let Ok(s) = self.realm.scope() else { return };
         let Some(target) = self.page.window_target() else { return };
-        fire_message(&s, &self.page, target, &message);
+        fire_message(&s, &self.page, target, &message, user_activation);
+    }
+
+    /// An `RTCRtpScriptTransform` attached to this worker: decode `{ port, options }`
+    /// and dispatch `RTCTransformEvent('rtctransform', { transformer })` on `self`.
+    pub(crate) fn receive_rtc_transform(&mut self, message: WireMessage) {
+        if self.starting.get() {
+            return self.held.push(Held::RtcTransform(message));
+        }
+        message_taken(&self.shared, message.size());
+        if self.shared.closing.load(Ordering::Acquire) {
+            return;
+        }
+        let Ok(s) = self.realm.scope() else { return };
+        let Ok(decoded) = crate::structured_clone::decode_message(&s, &message) else { return };
+        let global = s.global();
+        if let Ok(dispatch) = global.get_atom("__pyroDispatchRtcTransform") {
+            if let Some(func) = dispatch.as_object() {
+                let _ = func.call(Some(global), &[decoded]);
+            }
+        }
     }
 
     /// A document connected to this shared worker: `connect` at the global,
@@ -720,9 +745,10 @@ fn run(mut start: WorkerStart, ready: mpsc::SyncSender<LoopHandle<WorkerLoop>>) 
         return;
     }
     let (id, shared, poster, module) = (start.id, start.shared.clone(), start.poster.clone(), start.module);
-    // A module shared worker's graph is fetched and linked before it runs:
-    // a failure there is a failure to load, not an exception of the worker.
-    let phased = module && start.shared_worker;
+    // A module dedicated or shared worker's graph is fetched and linked before it runs:
+    // a failure there is a failure to load, not an exception of the worker, and static
+    // imports are cleanly distinguished from dynamic `import()`.
+    let phased = module && start.service.is_none() && pyro_js::Scope::has_module_phases();
     let classic_script = !module && start.service.is_none();
     let service = start.service.as_ref().map(|s| s.version);
     // A service worker's version learns whether its script ran.
@@ -901,6 +927,7 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
         if !service.csp_enforce.is_empty() || !service.csp_report_only.is_empty() {
             let _ = page.dom.borrow_mut().set_trusted_types_policies(page.document(), &service.csp_enforce, &service.csp_report_only);
         }
+        page.set_referrer_policy_header(service.referrer_policy);
     }
     // The same for the owner's `Connection-Allowlist`; a fetched script's own is its response's
     // (`fetch_script`; a service worker's, which its registration fetched, comes in `inherited_allowlist`).
@@ -970,14 +997,22 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
     };
     let origin = worker_origin.clone().or_else(|| Some(start.url.origin().ascii_serialization()));
     let realm = engine.create_realm(RealmOptions { name: String::new(), global_class: Some(class), origin })?;
+    let secure = pyro_net::is_potentially_trustworthy_url(&url)
+        && (start.creator_secure || start.shared_worker || start.service.is_some());
+    page.set_cross_origin_isolated(
+        secure
+            && page.embedder_policy() != pyro_net::EmbedderPolicy::UnsafeNone
+            && (start.service.is_some() || (!start.shared_worker && start.creator_cross_origin_isolated)),
+    );
+    let step = if page.is_cross_origin_isolated() { 0.0078125 } else { 0.125 };
+    let origin_wall_ms = (origin_wall_ms / step).floor() * step;
     let scope = ScopeData {
         target: EventTargetData::window(&page, window),
         id: start.id,
         shared: start.shared.clone(),
         poster: start.poster.clone(),
         url: url.clone(),
-        secure: pyro_net::is_potentially_trustworthy_url(&url)
-            && (start.creator_secure || start.shared_worker || start.service.is_some()),
+        secure,
         name: start.name.clone(),
         user_agent: crate::window::user_agent(&page),
         sched: event_loop.scheduler(),
@@ -989,6 +1024,8 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
         performance: Cell::new(None),
         // The URL its nested workers' requests are sent with as their referrer.
         response_url: RefCell::new(response_url),
+        script_resource_map: RefCell::new(HashMap::new()),
+        sw_installed: Cell::new(false),
     };
     if start.service.is_some() {
         realm.set_global_data::<ServiceWorkerGlobalScope>(scope)?;
@@ -1219,6 +1256,94 @@ fn run_script(
             },
         };
     }
+    // A module service worker (`on_settled.is_some()`) forbids top-level await (Service Workers
+    // "Run Service Worker"). Load the module graph first, then link/evaluate and detect top-level
+    // await by racing the evaluation promise against an already-resolved sentinel.
+    if let Some(settled) = on_settled {
+        state.starting.set(true);
+        state.graph.loading.set(true);
+        let loaded = match s.load_module_graph(&script.0, &script.1) {
+            Ok(Some(loaded)) => loaded,
+            Ok(None) => {
+                state.starting.set(false);
+                state.graph.loading.set(false);
+                return false;
+            }
+            Err(e) => {
+                state.starting.set(false);
+                state.graph.loading.set(false);
+                s.report_exception(&e);
+                return false;
+            }
+        };
+        let url = script.1.clone();
+        let (started, failed) = (state.starting.clone(), state.starting.clone());
+        let (graph_done, graph_failed) = (state.graph.clone(), state.graph.clone());
+        let (done_settled, failed_settled) = (settled.clone(), settled);
+        let watched = s.then(
+            loaded,
+            move |s, _| {
+                graph_done.loading.set(false);
+                match s.link_and_evaluate_module(&url) {
+                    Ok(promise) => {
+                        let sentinel = s.object().value();
+                        let sentinel_key = Persistent::new(s, sentinel);
+                        let raced = s
+                            .global()
+                            .get("Promise")
+                            .and_then(|p| p.as_object().ok_or_else(|| JsError::Type("Promise missing".into())))
+                            .and_then(|p| p.get("race"))
+                            .and_then(|r| r.as_object().ok_or_else(|| JsError::Type("Promise.race missing".into())))
+                            .and_then(|race_fn| {
+                                let pair = s.array(&[promise, sentinel])?.value();
+                                let p_ctor = s.global().get("Promise")?;
+                                race_fn.call(p_ctor.as_object(), &[pair])
+                            });
+                        let target = raced.unwrap_or(promise);
+                        let (s_ok, s_err) = (started.clone(), started.clone());
+                        let (cb_ok, cb_err) = (done_settled.clone(), done_settled.clone());
+                        if let Err(e) = s.then(
+                            target,
+                            move |s, val| {
+                                s_ok.set(false);
+                                // If the sentinel won the race, `promise` was still pending after
+                                // synchronous link+evaluate => top-level await => reject registration.
+                                let has_tla = val.strict_equals(sentinel_key.get(s));
+                                cb_ok(!has_tla);
+                            },
+                            move |s, error| {
+                                s_err.set(false);
+                                s.report_exception(&JsError::thrown(Persistent::new(s, error)));
+                                cb_err(false);
+                            },
+                        ) {
+                            started.set(false);
+                            s.report_exception(&e);
+                            done_settled(false);
+                        }
+                    }
+                    Err(e) => {
+                        started.set(false);
+                        s.report_exception(&e);
+                        done_settled(false);
+                    }
+                }
+            },
+            move |s, error| {
+                failed.set(false);
+                graph_failed.loading.set(false);
+                s.report_exception(&JsError::thrown(Persistent::new(s, error)));
+                failed_settled(false);
+            },
+        );
+        if let Err(e) = watched {
+            state.starting.set(false);
+            state.graph.loading.set(false);
+            s.report_exception(&e);
+            return false;
+        }
+        return true;
+    }
     // A module's graph loads, then it evaluates: an import that fails or a
     // throw at its top level rejects the evaluation promise, which reports
     // the error (`error` at the Worker).
@@ -1229,24 +1354,17 @@ fn run_script(
     state.graph.mixed.set(true);
     let (started, failed) = (state.starting.clone(), state.starting.clone());
     let (graph_done, graph_failed) = (state.graph.clone(), state.graph.clone());
-    let (done_settled, failed_settled) = (on_settled.clone(), on_settled);
     let evaluated = s.eval_module(&script.0, &script.1).and_then(|promise| {
         s.then(
             promise,
             move |_, _| {
                 started.set(false);
                 graph_done.mixed.set(false);
-                if let Some(settled) = &done_settled {
-                    settled(true);
-                }
             },
             move |s, error| {
                 failed.set(false);
                 graph_failed.mixed.set(false);
                 s.report_exception(&JsError::thrown(pyro_js::Persistent::new(s, error)));
-                if let Some(settled) = &failed_settled {
-                    settled(false);
-                }
             },
         )
     });
@@ -1438,6 +1556,15 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
     }
 
     fn fetch(&self, realm: &Realm, url: String, request: pyro_js::ModuleRequest) {
+        if url.starts_with("https://opaque.invalid/") {
+            if let Ok(s) = realm.scope() {
+                let e = JsError::Type("Failed to resolve module specifier.".into());
+                if let Err(e) = request.reject(&s, &e) {
+                    s.report_exception(&e);
+                }
+            }
+            return;
+        }
         // HTML HostLoadImportedModule: `import()` in a ServiceWorkerGlobalScope
         // fails with a TypeError, at once (no task, no microtask checkpoint).
         if self.service_graph.as_ref().is_some_and(|loading| !loading.get()) {
@@ -1641,14 +1768,15 @@ fn fetch_script(
         let url = request.url.clone();
         crate::resource_timing::timed_sink(page, crate::resource_timing::Initiator::Other, &url, false, sink)
     };
-    let id = net.fetch(request, sink);
+    let id = net.next_request_id();
+    crate::service_worker::route(page, net, id, request, sink);
     let mut body: Vec<u8> = Vec::new();
     let mut mime = String::new();
     // The response's URL after redirects (a script that ends cross-origin is "muted").
     let mut final_url: Option<pyro_net::Url> = None;
     loop {
         match rx.recv_timeout(CLOSING_POLL) {
-            Ok(ResponseEvent::Redirect { .. }) => {}
+            Ok(ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. }) => {}
             Ok(ResponseEvent::Response(head)) => {
                 mime = head.mime.clone();
                 final_url = Some(head.url.clone());
@@ -1743,6 +1871,16 @@ pub struct ScopeData {
     /// or `blob:` script): the referrer source of the worker's nested
     /// workers' script requests.
     response_url: RefCell<Option<pyro_net::Url>>,
+    /// Service Worker script resource map for `importScripts`: URL -> (source text, muted errors).
+    script_resource_map: RefCell<HashMap<String, (String, bool)>>,
+    /// Service Worker "installed" flag: once true, `importScripts` rejects uncached URLs with NetworkError.
+    sw_installed: Cell<bool>,
+}
+
+pub(crate) fn mark_sw_installed(s: &Scope<'_>) {
+    if let Some(g) = s.global_data::<WorkerGlobalScope>() {
+        g.sw_installed.set(true);
+    }
 }
 
 fn set_timer<'s>(s: &Scope<'s>, g: &ScopeData, a: Args<'s>, repeat: bool) -> JsResult<Value<'s>> {
@@ -1837,8 +1975,7 @@ impl JsClass for WorkerGlobalScope {
         // The worker's URL stands for its owner's context: a same-origin
         // script, or a blob:/data: URL whose origin is the creator's.
         def.getter("isSecureContext", |s, g| Ok(s.boolean(g.secure)));
-        // No COOP/COEP isolation here.
-        def.getter("crossOriginIsolated", |s, _g| Ok(s.boolean(false)));
+        def.getter("crossOriginIsolated", |s, g| Ok(s.boolean(g.target.page.is_cross_origin_isolated())));
         // `crossOriginEmbedderPolicy`: the worker global's policy, its script response's (set before the script
         // runs) or its owner's for a `blob:`/`data:` script.
         def.getter("crossOriginEmbedderPolicy", |s, g| {
@@ -1940,9 +2077,23 @@ impl JsClass for WorkerGlobalScope {
             let page = &g.target.page;
             let net = page.net.borrow().clone().ok_or(JsError::ContextDestroyed)?;
             let origin = s.realm().origin();
+            let sw = s.global_data::<ServiceWorkerGlobalScope>().is_some();
             let mut scripts = Vec::with_capacity(urls.len());
             for url in urls {
                 let name = url.to_string();
+                if sw {
+                    if let Some((text, muted)) = g.script_resource_map.borrow().get(&name).cloned() {
+                        let eval_url = if muted { "https://opaque.invalid/pyro-sanitized".to_owned() } else { name.clone() };
+                        scripts.push((text, name, eval_url, muted));
+                        continue;
+                    }
+                    if g.sw_installed.get() {
+                        return Err(JsError::dom(
+                            "NetworkError",
+                            format!("Failed to execute 'importScripts' on 'WorkerGlobalScope': The script at '{name}' was not imported during installation."),
+                        ));
+                    }
+                }
                 // CSP: the worker's own policies, `script-src-elem` (violations at the global).
                 let request = pyro_net::csp::CspRequest::new(url.clone(), pyro_net::csp::RequestDest::Script);
                 let guard = crate::csp::check_request(page, request, None).map_err(|_| {
@@ -1979,9 +2130,9 @@ impl JsClass for WorkerGlobalScope {
                 // MIME type; text/html, text/plain, application/octet-stream ... fail.
                 // A response without a Content-Type is let through, as before.
                 let mut muted = false;
+                let mut eval_url = name.clone();
                 if let Some((mime, final_url)) = &response {
                     // A service worker's imports must have a JavaScript MIME type, an absent one fails too.
-                    let sw = s.global_data::<ServiceWorkerGlobalScope>().is_some();
                     if (!mime.is_empty() || sw) && !pyro_net::is_javascript_mime(mime) {
                         return Err(JsError::dom(
                             "NetworkError",
@@ -1992,11 +2143,19 @@ impl JsClass for WorkerGlobalScope {
                     // (Only a response from another http(s) origin: a `data:` or `blob:` script is
                     // CORS-same-origin, its errors are the script's own; WPT importScripts/004, 006.)
                     muted = matches!(final_url.scheme(), "http" | "https") && !pyro_net::cors::same_origin(final_url, &g.url);
+                    // HTML "create a classic script": a cross-origin no-cors script's base URL is
+                    // null (sanitized so relative `import()` fails while absolute succeeds); a
+                    // same-origin script's base URL is its response URL (after redirects).
+                    eval_url = if muted { "https://opaque.invalid/pyro-sanitized".to_owned() } else { final_url.to_string() };
                 }
-                scripts.push((script_text(&bytes), name, muted));
+                let text = script_text(&bytes);
+                if sw {
+                    g.script_resource_map.borrow_mut().insert(name.clone(), (text.clone(), muted));
+                }
+                scripts.push((text, name, eval_url, muted));
             }
-            for (text, name, muted) in scripts {
-                match s.eval(&text, Some(&name), 1) {
+            for (text, name, eval_url, muted) in scripts {
+                match s.eval(&text, Some(&eval_url), 1) {
                     // HTML "run a classic script", rethrow errors: a muted script's
                     // error is a NetworkError, so nothing of it leaks (step 8.2).
                     Err(JsError::Terminated) => return Err(JsError::Terminated),
@@ -2022,6 +2181,37 @@ impl JsClass for WorkerGlobalScope {
             "EventSource",
             |s, g| crate::event_source::global(s, &g.target.page, "EventSource"),
             |s, g, value| crate::event_source::replace(s, &g.target.page, "EventSource", value),
+        );
+        def.global_value_accessor(
+            "NavigatorUAData",
+            |s, g| crate::navigator_extras::global(s, &g.target.page, "NavigatorUAData"),
+            |s, g, value| crate::lazy_module::replace(s, &g.target.page, "NavigatorUAData", value),
+        );
+        def.global_value_accessor(
+            "PushManager",
+            |s, g| crate::navigator_extras::global(s, &g.target.page, "PushManager"),
+            |s, g, value| crate::lazy_module::replace(s, &g.target.page, "PushManager", value),
+        );
+        macro_rules! worker_extras_global {
+            ($($name:literal),+ $(,)?) => {$(
+                def.global_value_accessor(
+                    $name,
+                    |s, g| crate::navigator_extras::global(s, &g.target.page, $name),
+                    |s, g, value| crate::lazy_module::replace(s, &g.target.page, $name, value),
+                );
+            )+};
+        }
+        worker_extras_global!(
+            "PushSubscription",
+            "PushSubscriptionOptions",
+            "Serial",
+            "SerialPort",
+            "HID",
+            "SyncManager",
+            "PeriodicSyncManager",
+            "BackgroundFetchManager",
+            "BackgroundFetchRegistration",
+            "BackgroundFetchRecord",
         );
     }
 }
@@ -2076,6 +2266,16 @@ impl JsClass for DedicatedWorkerGlobalScope {
             |s, g| crate::target::event_handler(s, &g.target, "messageerror"),
             |s, g, value| crate::target::set_event_handler(s, &g.target, "messageerror", value),
         );
+        def.accessor(
+            "onrtctransform",
+            |s, g| crate::target::event_handler(s, &g.target, "rtctransform"),
+            |s, g, value| crate::target::set_event_handler(s, &g.target, "rtctransform", value),
+        );
+        def.global_value_accessor(
+            "ServiceWorkerRegistration",
+            |s, g| crate::navigator_extras::global(s, &g.target.page, "ServiceWorkerRegistration"),
+            |s, g, value| crate::lazy_module::replace(s, &g.target.page, "ServiceWorkerRegistration", value),
+        );
     }
 }
 
@@ -2103,6 +2303,11 @@ impl JsClass for SharedWorkerGlobalScope {
             |s, g| crate::target::event_handler(s, &g.target, "connect"),
             |s, g, value| crate::target::set_event_handler(s, &g.target, "connect", value),
         );
+        def.global_value_accessor(
+            "ServiceWorkerRegistration",
+            |s, g| crate::navigator_extras::global(s, &g.target.page, "ServiceWorkerRegistration"),
+            |s, g, value| crate::lazy_module::replace(s, &g.target.page, "ServiceWorkerRegistration", value),
+        );
     }
 }
 
@@ -2129,10 +2334,28 @@ impl JsClass for ServiceWorkerGlobalScope {
                 );
             )+};
         }
+        macro_rules! global_handlers {
+            ($($attr:literal => $name:literal),+) => {$(
+                def.global_accessor(
+                    $attr,
+                    |s, g| crate::target::event_handler(s, &g.target, $name),
+                    |s, g, value| crate::target::set_event_handler(s, &g.target, $name, value),
+                );
+            )+};
+        }
         def.global_getter("cookieStore", |s, g| crate::cookie_store::member(s, &g.target.page, "cookieStore"));
-        def.global_accessor("oncookiechange",
-            |s, g| crate::target::event_handler(s, &g.target, "cookiechange"),
-            |s, g, value| crate::target::set_event_handler(s, &g.target, "cookiechange", value));
+        global_handlers!(
+            "oncookiechange" => "cookiechange",
+            "onbackgroundfetchsuccess" => "backgroundfetchsuccess",
+            "onbackgroundfetchfail" => "backgroundfetchfail",
+            "onbackgroundfetchabort" => "backgroundfetchabort",
+            "onbackgroundfetchclick" => "backgroundfetchclick",
+            "oncanmakepayment" => "canmakepayment",
+            "onpaymentrequest" => "paymentrequest",
+            "onsync" => "sync",
+            "onpush" => "push",
+            "onpushsubscriptionchange" => "pushsubscriptionchange"
+        );
         handlers!("oninstall" => "install", "onactivate" => "activate", "onfetch" => "fetch",
             "onmessage" => "message", "onmessageerror" => "messageerror");
     }
@@ -2186,6 +2409,8 @@ impl JsClass for WorkerNavigator {
         def.getter("language", |s, _ua| Ok(s.string("en-US")));
         def.getter("locks", |s, _ua| crate::web_locks::locks(s, &crate::target::page_of(s)?));
         def.getter("usb", |s, _ua| crate::usb::usb(s, &crate::target::page_of(s)?));
+        def.getter("serial", |s, _ua| crate::navigator_extras::member(s, &crate::target::page_of(s)?, "serial"));
+        def.getter("hid", |s, _ua| crate::navigator_extras::member(s, &crate::target::page_of(s)?, "hid"));
         def.getter("storage", |s, _ua| crate::storage_manager::storage(s, &crate::target::page_of(s)?));
         def.getter("permissions", |s, _ua| crate::navigator_extras::member(s, &crate::target::page_of(s)?, "permissions"));
         def.getter("storageBuckets", |s, _ua| crate::storage_buckets::manager(s, &crate::target::page_of(s)?));
@@ -2193,6 +2418,8 @@ impl JsClass for WorkerNavigator {
         def.getter("connection", |s, _ua| crate::network_information::connection(s, &crate::target::page_of(s)?));
         // [SecureContext]: removed from the prototype of a non-secure worker (`install_worker_realm`).
         def.getter("deviceMemory", |s, _ua| Ok(s.number(crate::network_information::device_memory())));
+        def.promise_method("setAppBadge", 0, |s, _ua, a| crate::window::set_app_badge(s, a));
+        def.promise_method("clearAppBadge", 0, |s, _ua, _a| crate::window::resolved_undefined(s));
     }
 }
 
@@ -2286,6 +2513,7 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     engine.register::<crate::request::Request>();
     engine.register::<WorkerLocation>();
     engine.register::<WorkerNavigator>();
+    engine.register::<crate::user_activation::UserActivation>();
     crate::performance::register_for_worker(engine);
     crate::canvas::register_worker(engine);
     engine.register::<WorkerGlobalScope>();
@@ -2403,11 +2631,16 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
             proto.delete("usb")?;
             proto.delete("storageBuckets")?;
             proto.delete("deviceMemory")?;
+            proto.delete("userAgentData")?;
         }
+    }
+    if !page.is_cross_origin_isolated() {
+        s.global().delete("SharedArrayBuffer")?;
     }
     if secure_worker(s) != Some(true) {
         s.global().delete("StorageBucketManager")?;
         s.global().delete("StorageBucket")?;
+        s.global().delete("NavigatorUAData")?;
         // `[SecureContext]` Web Crypto: an insecure worker has no `crypto.subtle`, `SubtleCrypto` or `CryptoKey`.
         crate::secure_context::hide_subtle_crypto(s)?;
     }
@@ -2461,6 +2694,157 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
                for (const name of Object.keys(methods)) {
                  Object.defineProperty(g, name, { value: methods[name], writable: true, enumerable: true, configurable: true });
                }
+               const efMap = new WeakMap();
+               const efTok = Symbol('rtcEncodedFrame');
+               class RTCEncodedVideoFrame {
+                 constructor(orig, opts = {}) {
+                   if (orig === efTok) {
+                     efMap.set(this, { kind: 'video', type: opts.type || 'key', data: opts.data || new ArrayBuffer(0), meta: opts.meta || {}, written: false });
+                     return;
+                   }
+                   const fi = efMap.get(orig);
+                   if (!fi || fi.kind !== 'video') throw new TypeError(\"Failed to construct 'RTCEncodedVideoFrame': parameter 1 is not of type 'RTCEncodedVideoFrame'.\");
+                   const meta = Object.assign({}, fi.meta, (opts && opts.metadata) || {});
+                   efMap.set(this, { kind: 'video', type: fi.type, data: fi.data.slice(0), meta, written: false });
+                 }
+                 get type() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.type; }
+                 get timestamp() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.meta.rtpTimestamp || 0; }
+                 get data() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.data; }
+                 set data(v) { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); if (!(v instanceof ArrayBuffer)) throw new TypeError('data must be an ArrayBuffer.'); fi.data = v; }
+                 getMetadata() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return Object.assign({}, fi.meta); }
+               }
+               Object.defineProperty(RTCEncodedVideoFrame.prototype, Symbol.toStringTag, { value: 'RTCEncodedVideoFrame', configurable: true });
+               Object.defineProperty(RTCEncodedVideoFrame, '__fromWire', { value: (type, data, meta) => new RTCEncodedVideoFrame(efTok, { type, data, meta }) });
+               class RTCEncodedAudioFrame {
+                 constructor(orig, opts = {}) {
+                   if (orig === efTok) {
+                     efMap.set(this, { kind: 'audio', data: opts.data || new ArrayBuffer(0), meta: opts.meta || {}, written: false });
+                     return;
+                   }
+                   const fi = efMap.get(orig);
+                   if (!fi || fi.kind !== 'audio') throw new TypeError(\"Failed to construct 'RTCEncodedAudioFrame': parameter 1 is not of type 'RTCEncodedAudioFrame'.\");
+                   if (opts && opts.metadata && opts.metadata.synchronizationSource !== undefined && opts.metadata.synchronizationSource !== fi.meta.synchronizationSource) {
+                     throw new DOMException(\"Failed to construct 'RTCEncodedAudioFrame': Invalid modification of metadata.\", 'InvalidModificationError');
+                   }
+                   const meta = Object.assign({}, fi.meta, (opts && opts.metadata) || {});
+                   efMap.set(this, { kind: 'audio', data: fi.data.slice(0), meta, written: false });
+                 }
+                 get timestamp() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.meta.rtpTimestamp || 0; }
+                 get data() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return fi.data; }
+                 set data(v) { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); if (!(v instanceof ArrayBuffer)) throw new TypeError('data must be an ArrayBuffer.'); fi.data = v; }
+                 getMetadata() { const fi = efMap.get(this); if (!fi) throw new TypeError('Illegal invocation'); return Object.assign({}, fi.meta); }
+               }
+               Object.defineProperty(RTCEncodedAudioFrame.prototype, Symbol.toStringTag, { value: 'RTCEncodedAudioFrame', configurable: true });
+               Object.defineProperty(RTCEncodedAudioFrame, '__fromWire', { value: (data, meta) => new RTCEncodedAudioFrame(efTok, { data, meta }) });
+               class RTCRtpScriptTransformer {
+                 constructor(port, options) {
+                   this._port = port;
+                   this._options = options;
+                   this._role = null;
+                   this._kind = null;
+                   this._wasVideoReceiver = false;
+                   this._readCtrl = null;
+                   this._kfWaiters = [];
+                   this._frameSeq = new WeakMap();
+                   this._nextSeq = 0;
+                   this._lastWrittenSeq = 0;
+                   this._readable = new ReadableStream({
+                     start: (ctrl) => { this._readCtrl = ctrl; },
+                   });
+                   this._writable = new WritableStream({
+                     write: (chunk) => {
+                       const fi = efMap.get(chunk);
+                       if (!fi || (this._kind && fi.kind !== this._kind)) {
+                         return Promise.reject(new TypeError('Invalid encoded frame chunk.'));
+                       }
+                       const seq = this._frameSeq.get(chunk);
+                       if (seq === undefined || seq <= this._lastWrittenSeq || fi.written) {
+                         return Promise.resolve();
+                       }
+                       this._lastWrittenSeq = seq;
+                       fi.written = true;
+                       const outFrame = fi.kind === 'video'
+                         ? new RTCEncodedVideoFrame(efTok, { type: fi.type, data: fi.data.slice(0), meta: Object.assign({}, fi.meta) })
+                         : new RTCEncodedAudioFrame(efTok, { data: fi.data.slice(0), meta: Object.assign({}, fi.meta) });
+                       fi.data = new ArrayBuffer(0);
+                       this._port.postMessage({ __kind: 'frame', frame: outFrame });
+                       return Promise.resolve();
+                     },
+                   });
+                   port.onmessage = (ev) => {
+                     const m = ev.data;
+                     if (!m || typeof m !== 'object') return;
+                     if (m.__ctl === 'attach') {
+                       this._role = m.role;
+                       this._kind = m.kind;
+                       if (m.role === 'receiver' && m.kind === 'video') this._wasVideoReceiver = true;
+                     } else if (m.__ctl === 'detach') {
+                       this._role = null;
+                     } else if (m.__ctl === 'keyframe-ack') {
+                       const w = this._kfWaiters.shift();
+                       if (w) w(m.timestamp);
+                     } else if (m.__kind === 'frame' && m.frame && this._readCtrl) {
+                       const fi = efMap.get(m.frame);
+                       if (fi && fi.meta && typeof m.timeOrigin === 'number') {
+                         const delta = m.timeOrigin - g.performance.timeOrigin;
+                         const wNow = g.performance.now();
+                         if (typeof fi.meta.receiveTime === 'number') {
+                           fi.meta.receiveTime = Math.min(wNow, Math.max(0, fi.meta.receiveTime + delta));
+                         }
+                         if (typeof fi.meta.captureTime === 'number') {
+                           const cap = Math.max(0, fi.meta.captureTime + delta);
+                           fi.meta.captureTime = typeof fi.meta.receiveTime === 'number' ? Math.min(fi.meta.receiveTime, cap) : Math.min(wNow, cap);
+                         }
+                       }
+                       this._frameSeq.set(m.frame, ++this._nextSeq);
+                       try { this._readCtrl.enqueue(m.frame); } catch (_) {}
+                     }
+                   };
+                   port.start();
+                 }
+                 get readable() { return this._readable; }
+                 get writable() { return this._writable; }
+                 get options() { return this._options; }
+                 generateKeyFrame(rid) {
+                   if (this._role !== 'sender' || this._kind !== 'video') {
+                     return Promise.reject(new DOMException('generateKeyFrame is only valid on a video sender.', 'InvalidStateError'));
+                   }
+                   return new Promise((resolve) => {
+                     this._kfWaiters.push(resolve);
+                     this._port.postMessage({ __ctl: 'keyframe', rid: rid === undefined ? null : String(rid) });
+                   });
+                 }
+                 sendKeyFrameRequest() {
+                   if (this._role === 'receiver' && this._kind === 'video') {
+                     this._port.postMessage({ __ctl: 'keyframe-request' });
+                     return Promise.resolve();
+                   }
+                   if (this._wasVideoReceiver && this._role === null) {
+                     return Promise.resolve();
+                   }
+                   return Promise.reject(new DOMException('sendKeyFrameRequest is only valid on a video receiver.', 'InvalidStateError'));
+                 }
+               }
+               Object.defineProperty(RTCRtpScriptTransformer.prototype, Symbol.toStringTag, { value: 'RTCRtpScriptTransformer', configurable: true });
+               class RTCTransformEvent extends Event {
+                 constructor(type, init = {}) {
+                   super(type, init);
+                   this._transformer = init.transformer || null;
+                 }
+                 get transformer() { return this._transformer; }
+               }
+               Object.defineProperty(RTCTransformEvent.prototype, Symbol.toStringTag, { value: 'RTCTransformEvent', configurable: true });
+               for (const [k, v] of [['RTCEncodedVideoFrame', RTCEncodedVideoFrame], ['RTCEncodedAudioFrame', RTCEncodedAudioFrame], ['RTCRtpScriptTransformer', RTCRtpScriptTransformer], ['RTCTransformEvent', RTCTransformEvent]]) {
+                 Object.defineProperty(g, k, { value: v, writable: true, enumerable: false, configurable: true });
+               }
+               Object.defineProperty(g, '__pyroDispatchRtcTransform', {
+                 value: (payload) => {
+                   if (!payload || !payload.port) return;
+                   const transformer = new RTCRtpScriptTransformer(payload.port, payload.options);
+                   g.dispatchEvent(new RTCTransformEvent('rtctransform', { transformer }));
+                 },
+                 configurable: true,
+               });
              })()",
             Some("pyro://internal/worker-scope.js"),
             1,

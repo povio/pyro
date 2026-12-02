@@ -190,9 +190,8 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
     /// `-webkit-box-orient: vertical` and a line clamp the box is a block container whose lines
     /// are clamped, as in Blink and Gecko (above); the style keeps that in
     /// `WEBKIT_LINE_CLAMP_APPLIES`, since the display that made it apply is gone. Any other
-    /// vertical box is a block container too (its children stack), a horizontal one a flex
-    /// container (they sit in a row). Runs before every other display fixup, so none sees
-    /// `-webkit-box`.
+    /// `-webkit-box` (horizontal or non-clamping vertical) is a single-line flex container.
+    /// Runs before every other display fixup, so none sees `-webkit-box`.
     #[cfg(feature = "servo")]
     fn adjust_for_webkit_box(&mut self) {
         use crate::values::specified::box_::{BoxOrient, DisplayInside, DisplayOutside};
@@ -204,15 +203,16 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         let block = disp.outside() == DisplayOutside::Block;
         let vertical = box_style.slow_clone__webkit_box_orient() == BoxOrient::Vertical;
         let clamps = vertical && !box_style.slow_clone_line_clamp().is_none();
-        let new_display = match (vertical, block) {
+        let new_display = match (clamps, block) {
             (true, true) => Display::FlowRoot,
             (true, false) => Display::InlineBlock,
             (false, true) => Display::Flex,
             (false, false) => Display::InlineFlex,
         };
-        // pyro: a horizontal box is a single-line flex row: `-webkit-box-direction`,
-        // `-webkit-box-align` and `-webkit-box-pack` give its direction and alignment.
-        if !vertical {
+        // pyro: a non-clamping `-webkit-box` is a single-line flex container:
+        // `-webkit-box-orient`, `-webkit-box-direction`, `-webkit-box-align` and
+        // `-webkit-box-pack` give its direction and alignment.
+        if !clamps {
             use crate::values::computed::{BoxAlign, BoxDirection, BoxPack};
             use crate::values::specified::align::{AlignFlags, ContentDistribution, ItemPlacement};
             use crate::values::specified::position::{FlexDirection, FlexWrap};
@@ -222,9 +222,11 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
                 box_style.slow_clone__webkit_box_direction(),
             );
             let pos = self.style.mutate_position();
-            pos.set_flex_direction(match direction {
-                BoxDirection::Normal => FlexDirection::Row,
-                BoxDirection::Reverse => FlexDirection::RowReverse,
+            pos.set_flex_direction(match (vertical, direction) {
+                (false, BoxDirection::Normal) => FlexDirection::Row,
+                (false, BoxDirection::Reverse) => FlexDirection::RowReverse,
+                (true, BoxDirection::Normal) => FlexDirection::Column,
+                (true, BoxDirection::Reverse) => FlexDirection::ColumnReverse,
             });
             pos.set_flex_wrap(FlexWrap::NOWRAP);
             pos.set_align_items(ItemPlacement(match align {
@@ -293,8 +295,19 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         if element.implemented_pseudo_element().is_some() {
             return;
         }
-        if element.is_mathml_element() || element.traversal_parent().is_some_and(|parent| parent.is_mathml_element()) {
-            self.style.mutate_box().set_float(Float::None);
+        // MathML Core § 2.1: `float` applies to a MathML element in a non-MathML container (e.g.
+        // `<math style="float: left">` in HTML) and to children of a non-`<math>` MathML element
+        // whose `display` was overridden to a CSS block/flow-root box, but is ignored on children
+        // of MathML layout boxes.
+        if let Some(parent) = element.traversal_parent().filter(|parent| parent.is_mathml_element()) {
+            use crate::values::specified::box_::{DisplayInside, DisplayOutside};
+            let parent_display = self.style.get_parent_box().display;
+            let parent_is_css_block = &**parent.local_name() != "math"
+                && matches!(parent_display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot)
+                && (parent_display.outside() == DisplayOutside::Block || parent_display.inside() == DisplayInside::FlowRoot);
+            if !parent_is_css_block {
+                self.style.mutate_box().set_float(Float::None);
+            }
         }
     }
 
@@ -332,8 +345,16 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
 
         blockify_if!(self.style.is_root_element);
         if !self.skip_item_display_fixup(element) {
-            let parent_display = *layout_parent_style.get_box().get_display();
-            blockify_if!(parent_display.is_item_container());
+            let parent_box = layout_parent_style.get_box();
+            let parent_is_base_select = *parent_box.get_appearance() == crate::values::computed::Appearance::BaseSelect
+                && matches!(
+                    *parent_box.get__moz_default_appearance(),
+                    crate::values::computed::Appearance::Listbox | crate::values::computed::Appearance::Menulist
+                );
+            if !parent_is_base_select {
+                let parent_display = *parent_box.get_display();
+                blockify_if!(parent_display.is_item_container());
+            }
         }
 
         let is_item_or_root = blockify;
@@ -341,12 +362,19 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         blockify_if!(self.style.is_floating());
         blockify_if!(self.style.is_absolutely_positioned());
 
+        let is_top_layer = self.style.pseudo == Some(&crate::selector_parser::PseudoElement::Backdrop)
+            || element.is_some_and(|e| {
+                let s = e.state();
+                s.contains(dom::ElementState::MODAL) || s.contains(dom::ElementState::FULLSCREEN)
+            });
+        blockify_if!(is_top_layer);
+
         if !blockify {
             return;
         }
 
         let display = *self.style.get_box().get_display();
-        let blockified_display = display.equivalent_block_display(self.style.is_root_element);
+        let blockified_display = display.equivalent_block_display(self.style.is_root_element || is_top_layer);
         if display != blockified_display {
             self.style
                 .mutate_box()
@@ -1173,6 +1201,30 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         pos.set_max_height(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(
             max_px,
         )))));
+        // Clamp border widths to at most 1em (WICG PEPC bounded-sizes-reftest).
+        let border = self.style.get_border();
+        let bw = [
+            border.border_top_width.0.to_f32_px(),
+            border.border_right_width.0.to_f32_px(),
+            border.border_bottom_width.0.to_f32_px(),
+            border.border_left_width.0.to_f32_px(),
+        ];
+        if bw.iter().any(|&w| w > em) {
+            let max_bw = crate::values::computed::BorderSideWidth(app_units::Au::from_f32_px(em));
+            let b = self.style.mutate_border();
+            if bw[0] > em {
+                b.set_border_top_width(max_bw.clone());
+            }
+            if bw[1] > em {
+                b.set_border_right_width(max_bw.clone());
+            }
+            if bw[2] > em {
+                b.set_border_bottom_width(max_bw.clone());
+            }
+            if bw[3] > em {
+                b.set_border_left_width(max_bw);
+            }
+        }
     }
 
     /// pyro: a `::scroll-marker-group` contains its layout always, and its size unless it is

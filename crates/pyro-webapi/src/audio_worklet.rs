@@ -89,8 +89,9 @@ fn natives<'s>(s: &Scope<'s>, global: Weak<AudioWorkletGlobal>) -> JsResult<Obje
         let url = a.get(1).to_string()?;
         let credentials = a.get(2).to_string()?;
         let graph = a.get(3).to_number()? as u64;
+        let referrer_policy = s.unwrap::<crate::response::Response>(a.get(4)).and_then(|r| r.raw_header("referrer-policy"));
         let Some(global) = g.upgrade() else { return Err(gone()) };
-        evaluate(s, &global, &source, &url, &credentials, graph)
+        evaluate(s, &global, &source, &url, &credentials, referrer_policy.as_deref(), graph)
     })?;
     native.set_atom("evaluate", evaluate_fn.value())?;
     let g = global.clone();
@@ -140,6 +141,7 @@ fn evaluate<'s>(
     source: &str,
     url: &str,
     credentials: &str,
+    referrer_policy: Option<&str>,
     graph: u64,
 ) -> JsResult<Value<'s>> {
     let page = crate::target::page_of(s)?;
@@ -168,6 +170,25 @@ fn evaluate<'s>(
                     &[ws.global().value(), ws.number(global.rate), ws.number(global.quantum), report.value()],
                 )?;
                 *global.host.borrow_mut() = Some(Persistent::new(&ws, host));
+                // WorkletGlobalScope inherits its owning document's CSP for string compilation (eval / Function).
+                // Worklets have no TrustedTypePolicyFactory, so enforced `require-trusted-types-for 'script'`
+                // unconditionally blocks string compilation.
+                let level = crate::trusted_types::eval_level(&page);
+                if level > 0 {
+                    let weak_page = Rc::downgrade(&page);
+                    let code_for_eval = ws.function("codeForEval", |ws, _, _| Ok(ws.null()))?;
+                    let can_compile = ws.function("canCompile", move |ws, _, a| {
+                        let Some(page) = weak_page.upgrade() else { return Ok(ws.boolean(false)) };
+                        let code = crate::util::dom_string(a.get(1))?;
+                        if crate::trusted_types::tt_level(&page) == 2 {
+                            return Ok(ws.boolean(false));
+                        }
+                        let location = crate::csp::SourceLocation::running(ws);
+                        Ok(ws.boolean(crate::csp::eval_allowed_at(&page, &code, location.as_ref())))
+                    })?;
+                    ws.set_compile_strings_hooks(code_for_eval, can_compile);
+                    ws.set_trusted_types_enforcement(level as i32);
+                }
             }
             *slot = Some(Rc::new(realm));
         }
@@ -175,7 +196,9 @@ fn evaluate<'s>(
     };
     // "Fetch a worklet script graph" with the document's fetch client, in the global's own module map.
     realm.set_module_fetcher(
-        s.realm().module_fetcher().and_then(|f| f.for_worklet_graph(credentials, global.modules.clone(), graph)),
+        s.realm()
+            .module_fetcher()
+            .and_then(|f| f.for_worklet_graph(credentials, referrer_policy, global.modules.clone(), graph)),
     );
     let ws = realm.scope()?;
     let settle = Settle::new(s, deferred);

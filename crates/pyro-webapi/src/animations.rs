@@ -105,6 +105,15 @@ fn existing<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Option<Object<'s>
     Ok(s.get_hidden(navigator, KEY)?.and_then(|v| v.as_object()))
 }
 
+/// HTML "update the rendering" Step 11: finishes WAAPI animations that reached their end time
+/// so their `finished` promise reactions (and any `requestAnimationFrame` they schedule) run
+/// before Step 14's animation frame callbacks.
+pub fn flush_due_finished(s: &Scope<'_>, page: &Rc<PageDom>) {
+    if let Ok(Some(module)) = existing(s, page) {
+        let _ = call(module, "flushDueFinished", &[]);
+    }
+}
+
 fn call<'s>(module: Object<'s>, name: &str, args: &[Value<'s>]) -> JsResult<Value<'s>> {
     module.get(name)?.as_object().ok_or_else(unavailable)?.call(None, args)
 }
@@ -118,6 +127,17 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.number(page.timeline_now_ms()))
     })?;
     natives.set_atom("now", now.value())?;
+    let req_render = s.function("requestRenderingUpdate", |s, _this, _a| {
+        if let Ok(page) = page_of(s) {
+            if let Some(hooks) = page.hooks() {
+                hooks.request_animation_frame();
+                return Ok(s.boolean(true));
+            }
+            page.request_rendering_update();
+        }
+        Ok(s.boolean(false))
+    })?;
+    natives.set_atom("requestRenderingUpdate", req_render.value())?;
     // Capture the native endpoints once when constructing the transition's script object.
     // The object can outlive its run or lose its target.
     let animation_frames = s.function("animationFrames", |s, _, args| {
@@ -225,6 +245,28 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             .map_or_else(|| s.null(), |v| s.string(&v)))
     })?;
     natives.set_atom("keyframeValue", keyframe_value.value())?;
+    let timeline_info = s.function("timelineInfo", |s, _, args| {
+        let val = args.get(0);
+        if !val.is_object() {
+            return Ok(s.null());
+        }
+        let page = page_of(s)?;
+        let held = Persistent::new(s, val);
+        for realm in page.sibling_realms(s) {
+            let Ok(ss) = realm.scope() else { continue };
+            let Ok(other) = page_of(&ss) else { continue };
+            if other.is_disposed() || other.origin_key() != page.origin_key() {
+                continue;
+            }
+            let Ok(Some(sib_mod)) = existing(&ss, &other) else { continue };
+            let Ok(res) = call(sib_mod, "timelineInfo", &[held.get(&ss)]) else { continue };
+            if !res.is_nullish() {
+                return Ok(Persistent::new(&ss, res).get(s));
+            }
+        }
+        Ok(s.null())
+    })?;
+    natives.set_atom("timelineInfo", timeline_info.value())?;
     // `computedList(el, property)`: the engine's computed value of `property` as the style system
     // writes it (a transform list as its functions: `translate(25%)`, `translateZ(0px)`, which
     // `getComputedStyle` turns into a matrix), what `commitStyles()` of an animated `transform`
@@ -242,8 +284,15 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     })?;
     natives.set_atom("computedList", computed_list.value())?;
     let valid_pseudo = s.function("validViewPseudo", |s, _, args| {
+        use cssparser::ToCss;
         let text = args.get(0).to_string()?;
-        Ok(s.boolean(text.len() <= 4096 && matches!(pyro_dom::stylo::parse_pseudo_arg(&text), pyro_dom::stylo::PseudoArg::Pseudo(_))))
+        if text.len() > 4096 {
+            return Ok(s.null());
+        }
+        match pyro_dom::stylo::parse_pseudo_arg(&text) {
+            pyro_dom::stylo::PseudoArg::Pseudo(pseudo) => Ok(s.string(&pseudo.to_css_string())),
+            _ => Ok(s.null()),
+        }
     })?;
     natives.set_atom("validViewPseudo", valid_pseudo.value())?;
     // `fireCssEvent(id, type)`: the animation event of a scroll-driven CSS animation whose phase
@@ -327,9 +376,9 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let push_scroll = s.function("pushScroll", |s, _this, _a| {
         let page = page_of(s)?;
         if let Some(layout) = page.try_layout() {
-            if layout.push_scroll() {
-                layout.set_scroll_pushed_at(page.timeline_now_ms());
-            }
+            layout.push_scroll();
+            layout.set_scroll_pushed_at(page.timeline_now_ms());
+            layout.bump_timeline_epoch();
             if let Ok(dom) = page.dom.try_borrow() {
                 layout.push_stuck(&dom);
             }
@@ -337,6 +386,15 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.undefined())
     })?;
     natives.set_atom("pushScroll", push_scroll.value())?;
+    let timeline_epoch = s.function("timelineEpoch", |s, _this, _a| {
+        let page = page_of(s)?;
+        let epoch = page.try_layout().map_or(0, |layout| {
+            layout.push_scroll_if_due(page.timeline_now_ms());
+            layout.timeline_epoch()
+        });
+        Ok(s.number(epoch as f64))
+    })?;
+    natives.set_atom("timelineEpoch", timeline_epoch.value())?;
     Ok(natives)
 }
 
@@ -501,6 +559,33 @@ fn with_css_runs<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Option<Objec
     Ok(Some(module))
 }
 
+fn collect_sibling_animations<'s>(
+    s: &Scope<'s>,
+    page: &Rc<PageDom>,
+    method: &str,
+    args: &[Value<'s>],
+    out: &mut Vec<Value<'s>>,
+) -> JsResult<()> {
+    let held_args: Vec<Persistent> = args.iter().map(|v| Persistent::new(s, *v)).collect();
+    for realm in page.sibling_realms(s) {
+        let Ok(ss) = realm.scope() else { continue };
+        let Ok(other) = page_of(&ss) else { continue };
+        if other.is_disposed() || other.origin_key() != page.origin_key() {
+            continue;
+        }
+        let Ok(Some(sib_mod)) = existing(&ss, &other) else { continue };
+        let sib_args: Vec<Value<'_>> = held_args.iter().map(|p| p.get(&ss)).collect();
+        let Ok(res) = call(sib_mod, method, &sib_args) else { continue };
+        let Some(arr) = res.as_object() else { continue };
+        let len = arr.get_atom("length")?.to_number().unwrap_or(0.0) as u32;
+        for i in 0..len {
+            let item = arr.get_index(i)?;
+            out.push(Persistent::new(&ss, item).get(s));
+        }
+    }
+    Ok(())
+}
+
 /// `Element.getAnimations(options)`.
 pub(crate) fn element_animations<'s>(
     s: &Scope<'s>,
@@ -508,18 +593,35 @@ pub(crate) fn element_animations<'s>(
     el: Value<'s>,
     a: &Args<'s>,
 ) -> JsResult<Value<'s>> {
-    match with_css_runs(s, page)? {
-        Some(module) => call(module, "elementAnimations", &[el, a.get(0)]),
-        None => Ok(s.array(&[])?.value()),
+    let mut out = Vec::new();
+    let opt = a.get(0);
+    if let Some(module) = with_css_runs(s, page)? {
+        let res = call(module, "elementAnimations", &[el, opt])?;
+        if let Some(arr) = res.as_object() {
+            let len = arr.get_atom("length")?.to_number().unwrap_or(0.0) as u32;
+            for i in 0..len {
+                out.push(arr.get_index(i)?);
+            }
+        }
     }
+    collect_sibling_animations(s, page, "elementAnimations", &[el, opt], &mut out)?;
+    Ok(s.array(&out)?.value())
 }
 
 /// `Document.getAnimations()` and `ShadowRoot.getAnimations()`.
 pub(crate) fn root_animations<'s>(s: &Scope<'s>, page: &Rc<PageDom>, root: Value<'s>) -> JsResult<Value<'s>> {
-    match with_css_runs(s, page)? {
-        Some(module) => call(module, "rootAnimations", &[root]),
-        None => Ok(s.array(&[])?.value()),
+    let mut out = Vec::new();
+    if let Some(module) = with_css_runs(s, page)? {
+        let res = call(module, "rootAnimations", &[root])?;
+        if let Some(arr) = res.as_object() {
+            let len = arr.get_atom("length")?.to_number().unwrap_or(0.0) as u32;
+            for i in 0..len {
+                out.push(arr.get_index(i)?);
+            }
+        }
     }
+    collect_sibling_animations(s, page, "rootAnimations", &[root], &mut out)?;
+    Ok(s.array(&out)?.value())
 }
 
 /// The `CSSAnimation`/`CSSTransition` of the engine's run `id` (the `animation` of the events the

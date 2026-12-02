@@ -137,10 +137,10 @@ fn parse_non_negative_integer(value: &str) -> Option<u32> {
     digits.parse::<u32>().ok().filter(|&v| v <= i32::MAX as u32)
 }
 
-/// pyro: whether `width` or `height` is `calc-size()` (`LayoutPassState::calc_size_inputs`).
+/// pyro: whether any sizing property (`width`/`height`/`min-*`/`max-*`) is `calc-size()`.
 #[inline]
 fn has_calc_size(styles: &style::properties::ComputedValues) -> bool {
-    use style::values::computed::Size;
+    use style::values::computed::{MaxSize, Size};
     let is_calc_size = |size: &Size| {
         matches!(
             size.prepared_size(),
@@ -148,8 +148,14 @@ fn has_calc_size(styles: &style::properties::ComputedValues) -> bool {
             | Size::CalcSizeStretch(_) | Size::CalcSizePercentage(_) | Size::CalcSizeAny(_)
         )
     };
+    let is_max_calc_size = |size: &MaxSize| matches!(size, MaxSize::Calculation(inner) if is_calc_size(inner));
     let position = styles.get_position();
-    is_calc_size(&position.width) || is_calc_size(&position.height)
+    is_calc_size(&position.width)
+        || is_calc_size(&position.height)
+        || is_calc_size(&position.min_width)
+        || is_calc_size(&position.min_height)
+        || is_max_calc_size(&position.max_width)
+        || is_max_calc_size(&position.max_height)
 }
 
 pub(crate) fn resolve_calc_value(calc_ptr: *const (), parent_size: f32) -> f32 {
@@ -477,6 +483,7 @@ impl LayoutPassState<'_> {
             }
         };
         // An `auto` or `fit-content` basis shrinks to fit when its parent measures it.
+        let width_is_fit_content = matches!(styles.get_position().width.prepared_size(), StyloSize::CalcSizeFitContent(_));
         let shrinks = matches!(styles.get_position().width.prepared_size(), StyloSize::CalcSizeAuto(_) | StyloSize::CalcSizeFitContent(_));
         let position = styles.get_position();
         let numeric_basis = |size: &StyloSize, parent: Option<f32>| match size.prepared_size() {
@@ -485,6 +492,33 @@ impl LayoutPassState<'_> {
         };
         let numeric_width = numeric_basis(&position.width, inputs.parent_size.width);
         let numeric_height = numeric_basis(&position.height, inputs.parent_size.height);
+        let any_height = match position.height.prepared_size() {
+            StyloSize::CalcSizeAny(lp) if inputs.parent_size.height.is_none() => Some(lp.0.clone()),
+            _ => None,
+        };
+        // Taffy's block and flexbox algorithms handle `min-*`/`max-*` `calc-size()` for normal
+        // in-flow block/flex children; handle them here for out-of-flow and inline-level boxes.
+        let handle_minmax_here = styles.get_box().get_position().is_absolutely_positioned()
+            || styles.clone_display().outside() == style::values::specified::box_::DisplayOutside::Inline;
+        let min_width_calc = handle_minmax_here
+            .then(|| calculation(&position.min_width).map(|lp| (lp, matches!(position.min_width.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(position.min_width.prepared_size(), StyloSize::CalcSizeMaxContent(_)))))
+            .flatten();
+        let min_height_calc = handle_minmax_here
+            .then(|| calculation(&position.min_height).map(|lp| (lp, matches!(position.min_height.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(position.min_height.prepared_size(), StyloSize::CalcSizeMaxContent(_)))))
+            .flatten();
+        let max_width_calc = handle_minmax_here
+            .then(|| match &position.max_width {
+                style::values::computed::MaxSize::Calculation(inner) => calculation(inner).map(|lp| (lp, matches!(inner.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(inner.prepared_size(), StyloSize::CalcSizeMaxContent(_)))),
+                _ => None,
+            })
+            .flatten();
+        let max_height_calc = handle_minmax_here
+            .then(|| match &position.max_height {
+                style::values::computed::MaxSize::Calculation(inner) => calculation(inner).map(|lp| (lp, matches!(inner.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(inner.prepared_size(), StyloSize::CalcSizeMaxContent(_)))),
+                _ => None,
+            })
+            .flatten();
+        let has_minmax_calc = min_width_calc.is_some() || min_height_calc.is_some() || max_width_calc.is_some() || max_height_calc.is_some();
         let mut functions = taffy::Size { width: calculation(&position.width), height: calculation(&position.height) };
         let mut measuring_flex_width = false;
         if inputs.sizing_mode == taffy::SizingMode::ContentSize
@@ -502,28 +536,97 @@ impl LayoutPassState<'_> {
                 measuring_flex_width = true;
             }
         }
-        if functions.width.is_none() && functions.height.is_none() &&
+        if functions.width.is_none() && functions.height.is_none() && any_height.is_none() && !has_minmax_calc &&
             (inputs.run_mode != RunMode::PerformLayout || (numeric_width.is_none() && numeric_height.is_none())) {
             return inputs;
         }
         let content_box = styles.get_position().box_sizing == style::computed_values::box_sizing::T::ContentBox;
-        // pyro: a column flex container breaks its lines against an indefinite main size: its
-        // `calc-size()` height is not resolved then (css-flexbox-1 § 9.2 step 2; WPT css-values
-        // `calc-size/calc-size-flex-008`).
-        let column_flex = styles.clone_display().inside() == style::values::specified::box_::DisplayInside::Flex
-            && matches!(
-                styles.get_position().flex_direction,
-                style::computed_values::flex_direction::T::Column | style::computed_values::flex_direction::T::ColumnReverse
-            );
         drop(styles);
         let style = node.layout_style();
         let parent_width = inputs.parent_size.width;
         let padding_border = style.padding().resolve_or_zero(parent_width, resolve_calc_value).sum_axes()
             + style.border().resolve_or_zero(parent_width, resolve_calc_value).sum_axes();
         let box_inset = if content_box { padding_border } else { taffy::Size::ZERO };
-        let min = style.min_size().maybe_resolve(inputs.parent_size, resolve_calc_value).maybe_add(box_inset);
-        let max = style.max_size().maybe_resolve(inputs.parent_size, resolve_calc_value).maybe_add(box_inset);
+        let mut min = style.min_size().maybe_resolve(inputs.parent_size, resolve_calc_value).maybe_add(box_inset);
+        let mut max = style.max_size().maybe_resolve(inputs.parent_size, resolve_calc_value).maybe_add(box_inset);
         drop(style);
+        let apply = |function: &LengthPercentage, size: f32, inset: f32, percent: Option<f32>| -> f32 {
+            let basis = (size - inset).max(0.0);
+            function.resolve_size(CSSPixelLength::new(basis), CSSPixelLength::new(percent.unwrap_or_default())).px().max(0.0) + inset
+        };
+        if has_minmax_calc {
+            let mut probe_axis = |avail_w: AvailableSpace, avail_h: AvailableSpace, known_w: Option<f32>| {
+                let probe = taffy::tree::LayoutInput {
+                    run_mode: RunMode::ComputeSize,
+                    sizing_mode: taffy::SizingMode::ContentSize,
+                    axis: taffy::RequestedAxis::Both,
+                    known_dimensions: taffy::Size { width: known_w, height: None },
+                    available_space: taffy::Size { width: avail_w, height: avail_h },
+                    ..inputs
+                };
+                self.dispatch_child_layout(node_id, probe, None).size
+            };
+            let resolve_w_constraint = |(lp, is_min, is_max): (LengthPercentage, bool, bool), probe_axis: &mut dyn FnMut(AvailableSpace, AvailableSpace, Option<f32>) -> taffy::Size<f32>| {
+                let avail = if is_min { AvailableSpace::MinContent } else if is_max { AvailableSpace::MaxContent } else { inputs.available_space.width };
+                let measured_w = probe_axis(avail, inputs.available_space.height, None).width;
+                apply(&lp, measured_w, box_inset.width, inputs.parent_size.width)
+            };
+            if let Some(spec) = min_width_calc {
+                min.width = Some(resolve_w_constraint(spec, &mut probe_axis));
+            }
+            if let Some(spec) = max_width_calc {
+                max.width = Some(resolve_w_constraint(spec, &mut probe_axis));
+            }
+            let effective_w = inputs.known_dimensions.width.maybe_min(max.width).maybe_max(min.width);
+            let resolve_h_constraint = |(lp, is_min, is_max): (LengthPercentage, bool, bool), probe_axis: &mut dyn FnMut(AvailableSpace, AvailableSpace, Option<f32>) -> taffy::Size<f32>| {
+                let avail = if is_min { AvailableSpace::MinContent } else if is_max { AvailableSpace::MaxContent } else { inputs.available_space.height };
+                let measured_h = probe_axis(inputs.available_space.width, avail, effective_w).height;
+                apply(&lp, measured_h, box_inset.height, inputs.parent_size.height)
+            };
+            if let Some(spec) = min_height_calc {
+                min.height = Some(resolve_h_constraint(spec, &mut probe_axis));
+            }
+            if let Some(spec) = max_height_calc {
+                max.height = Some(resolve_h_constraint(spec, &mut probe_axis));
+            }
+            if functions.width.is_none() && (min.width.is_some() || max.width.is_some()) {
+                let base_w = inputs.known_dimensions.width.unwrap_or_else(|| {
+                    let probe = taffy::tree::LayoutInput {
+                        run_mode: RunMode::ComputeSize,
+                        sizing_mode: taffy::SizingMode::InherentSize,
+                        axis: taffy::RequestedAxis::Horizontal,
+                        ..inputs
+                    };
+                    self.dispatch_child_layout(node_id, probe, None).size.width
+                });
+                let clamped = base_w.maybe_min(max.width).maybe_max(min.width).max(padding_border.width);
+                if (clamped - base_w).abs() > 0.01 {
+                    inputs.known_dimensions.width = Some(clamped);
+                }
+            }
+            if functions.height.is_none() && (min.height.is_some() || max.height.is_some()) {
+                let base_h = inputs.known_dimensions.height.unwrap_or_else(|| {
+                    let probe = taffy::tree::LayoutInput {
+                        run_mode: RunMode::ComputeSize,
+                        sizing_mode: taffy::SizingMode::InherentSize,
+                        axis: taffy::RequestedAxis::Vertical,
+                        ..inputs
+                    };
+                    self.dispatch_child_layout(node_id, probe, None).size.height
+                });
+                let clamped = base_h.maybe_min(max.height).maybe_max(min.height).max(padding_border.height);
+                if (clamped - base_h).abs() > 0.01 {
+                    inputs.known_dimensions.height = Some(clamped);
+                }
+            }
+        }
+        if let Some(lp) = any_height {
+            if inputs.known_dimensions.height.is_none() {
+                let height = lp.resolve(CSSPixelLength::new(0.0)).px().max(0.0) + box_inset.height;
+                let height = height.maybe_min(max.height).maybe_max(min.height).max(padding_border.height);
+                inputs.known_dimensions.height = Some(height);
+            }
+        }
         let missing = inputs.known_dimensions.width.is_none() && functions.width.is_some()
             || inputs.known_dimensions.height.is_none() && functions.height.is_some();
         let measured = missing.then(|| {
@@ -535,10 +638,6 @@ impl LayoutPassState<'_> {
             };
             self.dispatch_child_layout(node_id, probe, None).size
         });
-        let apply = |function: &LengthPercentage, size: f32, inset: f32, percent: Option<f32>| -> f32 {
-            let basis = (size - inset).max(0.0);
-            function.resolve_size(CSSPixelLength::new(basis), CSSPixelLength::new(percent.unwrap_or_default())).px().max(0.0) + inset
-        };
         let previous = |axis, known, has_function: bool| {
             if !has_function { return None; }
             self.calc_size_results.iter().rev().find_map(|&(id, recorded_axis, result, basis)| {
@@ -560,9 +659,8 @@ impl LayoutPassState<'_> {
             let size = inputs.known_dimensions.width.or(measured.map(|size| size.width)).unwrap_or(0.0);
             width_basis = Some(size);
             let mut width = apply(function, size, box_inset.width, inputs.parent_size.width);
-            // A size measured in definite space is the box's fit-content size: the space between
-            // the calculation of its min-content and max-content sizes (as Blink), not the
-            // calculation of the fit-content size of its basis.
+            // A size measured in definite space is the box's fit-content size: for `fit-content`
+            // basis (or flex measurement), apply the calculation to the fit-content size itself.
             if let (true, None, AvailableSpace::Definite(space)) =
                 (shrinks, inputs.known_dimensions.width, inputs.available_space.width)
             {
@@ -578,7 +676,7 @@ impl LayoutPassState<'_> {
                 };
                 let min_content = content(AvailableSpace::MinContent);
                 let max_content = content(AvailableSpace::MaxContent).max(min_content);
-                if measuring_flex_width {
+                if measuring_flex_width || (width_is_fit_content && inputs.run_mode == RunMode::PerformLayout) {
                     let fit = space.clamp(min_content, max_content);
                     width = apply(function, fit, box_inset.width, inputs.parent_size.width);
                     width_basis = Some(fit);
@@ -600,9 +698,7 @@ impl LayoutPassState<'_> {
             let height = apply(function, size, box_inset.height, inputs.parent_size.height).maybe_min(max.height).maybe_max(min.height);
             if inputs.known_dimensions.height.is_none() {
                 self.calc_size_results.push((node_id, 1, height.max(padding_border.height), height_basis));
-                if column_flex {
-                    inputs.known_dimensions_are_definite.height = false;
-                }
+                inputs.known_dimensions_are_definite.height = false;
             }
             inputs.known_dimensions.height = Some(height.max(padding_border.height));
         }
@@ -663,9 +759,7 @@ impl LayoutPassState<'_> {
             // pyro: a drop-down select is sized as an empty one, by its own leaf layout (its
             // line and arrow stay: `leaf_layout_or_algorithm`).
             let dropdown = node.data.downcast_element().is_some_and(|el| {
-                el.name.local == local_name!("select")
-                    && el.attr(local_name!("multiple")).is_none()
-                    && el.attr(local_name!("size")).and_then(|s| s.trim().parse::<u32>().ok()).is_none_or(|s| s <= 1)
+                el.name.local == local_name!("select") && !construct::select_is_listbox(el)
             });
             if dropdown {
                 return None;
@@ -696,13 +790,30 @@ impl LayoutPassState<'_> {
             #[cfg(not(feature = "writing-mode"))]
             let vertical = false;
             // pyro: "sized as if it had no contents" (css-contain-2 § 3.1) still counts what the
-            // container itself lays out: a grid's tracks of a fixed size and its gaps, the
-            // columns and gaps of a multi-column container (WPT css-contain
-            // `contain-size-grid-002`, `contain-size-multicol-001`; both were 0 wide).
+            // container itself lays out: for a grid container with no `contain-intrinsic-size` or
+            // remembered size, run Taffy's grid sizing algorithm with zero children so `auto-fill`,
+            // `auto-fit`, `minmax`, `min-content`/`max-content`, `min-size`/`max-size`, gaps, and
+            // scrollbar gutters all match an empty grid (WPT css-contain `contain-size-grid-003`,
+            // `-004`, `-006`).
             if !vertical {
                 let none = |size: &style::values::computed::ContainIntrinsicSize| {
                     matches!(size, ContainIntrinsicSize::None | ContainIntrinsicSize::AutoNone)
                 };
+                if display.inside() == DisplayInside::Grid
+                    && remembered[0].is_none()
+                    && remembered[1].is_none()
+                    && none(&position.contain_intrinsic_width)
+                    && none(&position.contain_intrinsic_height)
+                {
+                    drop(styles);
+                    let mut empty = EmptyGridContainer(self);
+                    let out = compute_grid_layout(
+                        &mut empty,
+                        node_id,
+                        taffy::tree::LayoutInput { run_mode: RunMode::ComputeSize, ..inputs },
+                    );
+                    return Some(out.size);
+                }
                 // (Measured for its min-content contribution, a multi-column container has its
                 // min-content width: WPT css-contain `contain-size-multicol-003`.)
                 let min_content = inputs.available_space.width == taffy::AvailableSpace::MinContent;
@@ -826,10 +937,13 @@ impl LayoutPassState<'_> {
         // lays out no absolutely positioned box itself: their containing block is the box its
         // fragments bound, which the tail after its box ends, so its parent lays them out once both
         // are laid out (`split_inline_containing_block`).
-        if self.nodes[dom_id].is_split_inline() && self.split_inline_contains_absolute(dom_id) {
-            if output.oof_candidates.iter().all(|candidate| {
-                candidate.containing_block.is_none() && candidate.position == taffy::Position::Absolute
-            }) {
+        if self.nodes[dom_id].is_split_inline() {
+            let claims = self.split_inline_claims(dom_id);
+            if (claims.absolute || claims.fixed)
+                && output.oof_candidates.iter().all(|candidate| {
+                    candidate.containing_block.is_none() && claims.for_position(candidate.position)
+                })
+            {
                 self.clear_hoisted_children(node_id);
                 return;
             }
@@ -837,10 +951,10 @@ impl LayoutPassState<'_> {
         if !output.oof_candidates.is_empty() && self.has_positioned_split_inline_child(dom_id) {
             for index in 0..output.oof_candidates.as_mut_slice().len() {
                 let candidate = output.oof_candidates.as_mut_slice()[index];
-                if candidate.containing_block.is_some() || candidate.position != taffy::Position::Absolute {
+                if candidate.containing_block.is_some() {
                     continue;
                 }
-                let Some(span) = self.split_inline_holding(dom_id, dom_node_id(candidate.node)) else { continue };
+                let Some(span) = self.split_inline_holding(dom_id, dom_node_id(candidate.node), candidate.position) else { continue };
                 if let Some(cb) = self.split_inline_containing_block(dom_id, span) {
                     output.oof_candidates.as_mut_slice()[index].containing_block = Some(cb);
                 }
@@ -966,7 +1080,7 @@ impl LayoutPassState<'_> {
                 first = Some(c);
                 break;
             }
-            if e.name.local == local_name!("optgroup") {
+            if e.name.local != local_name!("select") {
                 stack.extend(n.children.iter().rev().copied());
             }
         }
@@ -1028,8 +1142,20 @@ impl LayoutPassState<'_> {
                 output
             }
             ChildLayout::Block => compute_block_layout(self, node_id, inputs, block_ctx),
-            ChildLayout::FlowRoot => compute_block_layout(self, node_id, inputs, None),
-            ChildLayout::Inline => self.inline_layout(node_id, inputs, block_ctx),
+            ChildLayout::FlowRoot => {
+                if self.is_permission_element(dom_node_id(node_id)) {
+                    self.permission_element_layout(node_id, inputs, false)
+                } else {
+                    compute_block_layout(self, node_id, inputs, None)
+                }
+            }
+            ChildLayout::Inline => {
+                if self.is_permission_element(dom_node_id(node_id)) {
+                    self.permission_element_layout(node_id, inputs, true)
+                } else {
+                    self.inline_layout(node_id, inputs, block_ctx)
+                }
+            }
             ChildLayout::Flex => self.flexbox_layout(node_id, inputs),
             ChildLayout::Grid => self.grid_layout(node_id, inputs),
             ChildLayout::Table => self.compute_table_root_layout(node_id, inputs),
@@ -1071,6 +1197,107 @@ impl LayoutPassState<'_> {
         };
         output.oof_candidates = inner.oof_candidates;
         output.oof_positioning_area = inner.oof_positioning_area;
+    }
+
+    #[inline]
+    fn is_permission_element(&self, dom_id: crate::NodeId) -> bool {
+        self.nodes.get(dom_id).and_then(|n| n.element_data()).is_some_and(|e| {
+            e.name.ns == markup5ever::ns!(html)
+                && matches!(&*e.name.local, "geolocation" | "install" | "usermedia" | "camera" | "microphone")
+        })
+    }
+
+    /// pyro: WICG PEPC permission element width bounds: `min-width >= fit-content`, and
+    /// `max-width <= 3 * fit-content` unless all four borders are visible (`>= 1px`), opaque
+    /// (`alpha == 1`), and have contrast ratio `>= 3.0` against the background color.
+    #[inline(never)]
+    fn permission_element_layout(
+        &mut self,
+        node_id: NodeId,
+        inputs: taffy::tree::LayoutInput,
+        inline: bool,
+    ) -> taffy::tree::LayoutOutput {
+        let run = |this: &mut Self, inp: taffy::tree::LayoutInput| {
+            if inline {
+                this.inline_layout(node_id, inp, None)
+            } else {
+                compute_block_layout(this, node_id, inp, None)
+            }
+        };
+        let out = run(self, inputs);
+        let dom_id = dom_node_id(node_id);
+        let (border_x, padding_x, unbounded) = {
+            let Some(style) = self.nodes[dom_id].primary_styles() else { return out };
+            use style::color::ColorSpace;
+            use style::values::computed::{BorderStyle, Color};
+            let b = style.get_border();
+            let p = style.get_padding();
+            let current = style.clone_color();
+            let bw = |w: f32, s: BorderStyle| if matches!(s, BorderStyle::None | BorderStyle::Hidden) { 0.0 } else { w };
+            let bl = bw(b.border_left_width.0.to_f32_px(), b.border_left_style);
+            let br = bw(b.border_right_width.0.to_f32_px(), b.border_right_style);
+            let bt = bw(b.border_top_width.0.to_f32_px(), b.border_top_style);
+            let bb = bw(b.border_bottom_width.0.to_f32_px(), b.border_bottom_style);
+            let pl = p.padding_left.0.to_length().map_or(0.0, |l| l.px());
+            let pr = p.padding_right.0.to_length().map_or(0.0, |l| l.px());
+            let to_srgb = |c: &Color| c.resolve_to_absolute(&current).to_color_space(ColorSpace::Srgb);
+            let bg = to_srgb(&style.get_background().background_color);
+            let bg_rgb = [
+                bg.components.0 * bg.alpha + (1.0 - bg.alpha),
+                bg.components.1 * bg.alpha + (1.0 - bg.alpha),
+                bg.components.2 * bg.alpha + (1.0 - bg.alpha),
+            ];
+            let lum = |rgb: [f32; 3]| {
+                let lin = |c: f32| {
+                    let c = c.clamp(0.0, 1.0);
+                    if c <= 0.03928 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) }
+                };
+                0.2126 * lin(rgb[0]) + 0.7152 * lin(rgb[1]) + 0.0722 * lin(rgb[2])
+            };
+            let bg_lum = lum(bg_rgb);
+            let contrast_ok = |w: f32, c: &Color| {
+                if w < 1.0 {
+                    return false;
+                }
+                let s = to_srgb(c);
+                if s.alpha < 0.999 {
+                    return false;
+                }
+                let l = lum([s.components.0, s.components.1, s.components.2]);
+                let (hi, lo) = if l > bg_lum { (l, bg_lum) } else { (bg_lum, l) };
+                (hi + 0.05) / (lo + 0.05) >= 3.0
+            };
+            let unbounded = contrast_ok(bt, &b.border_top_color)
+                && contrast_ok(br, &b.border_right_color)
+                && contrast_ok(bb, &b.border_bottom_color)
+                && contrast_ok(bl, &b.border_left_color);
+            (bl + br, pl + pr, unbounded)
+        };
+        let measure_inputs = taffy::LayoutInput {
+            run_mode: taffy::RunMode::ComputeSize,
+            sizing_mode: taffy::SizingMode::ContentSize,
+            axis: taffy::RequestedAxis::Horizontal,
+            known_dimensions: taffy::Size::NONE,
+            known_dimensions_are_definite: taffy::Size { width: false, height: false },
+            parent_size: inputs.parent_size,
+            available_space: taffy::Size {
+                width: taffy::AvailableSpace::MaxContent,
+                height: inputs.available_space.height,
+            },
+            vertical_margins_are_collapsible: taffy::Line::FALSE,
+        };
+        let fit_border_w = run(self, measure_inputs).size.width;
+        let fit_content_w = (fit_border_w - border_x - padding_x).max(0.0);
+        let min_border_w = fit_content_w + padding_x + border_x;
+        let max_border_w = if unbounded { f32::INFINITY } else { 3.0 * fit_content_w + padding_x + border_x };
+        let clamped_w = out.size.width.clamp(min_border_w, max_border_w);
+        if (clamped_w - out.size.width).abs() <= 0.01 {
+            return out;
+        }
+        let mut clamped_inputs = inputs;
+        clamped_inputs.known_dimensions.width = Some(clamped_w);
+        clamped_inputs.known_dimensions_are_definite.width = true;
+        run(self, clamped_inputs)
     }
 
     // pyro: the algorithms other than block layout, not inlined into
@@ -1192,8 +1419,7 @@ impl LayoutPassState<'_> {
         let select_label_chars = {
             let n = &self.nodes[dom_node_id(node_id)];
             n.data.downcast_element().filter(|el| el.name.local == local_name!("select")).map(|el| {
-                let listbox = el.attr(local_name!("multiple")).is_some()
-                    || el.attr(local_name!("size")).and_then(|s| s.trim().parse::<u32>().ok()).is_some_and(|s| s > 1);
+                let listbox = construct::select_is_listbox(el);
                 // pyro: a size-contained select is sized as if it had no options (css-contain-2
                 // § 3.1; `size_contained_size` leaves a drop-down to this).
                 if n.primary_styles().is_some_and(|styles| {
@@ -1207,6 +1433,18 @@ impl LayoutPassState<'_> {
                     .iter()
                     .map(|&c| &self.nodes[c])
                     .filter(|c| c.data.downcast_element().is_some_and(|e| e.name.local == local_name!("option")));
+                let option_label_len = |c: &Node| -> usize {
+                    if let Some(label) = c.element_data().and_then(|e| {
+                        e.attrs()
+                            .iter()
+                            .find(|a| a.name.ns == markup5ever::ns!() && a.name.local == local_name!("label"))
+                            .map(|a| a.value.as_str())
+                            .filter(|v| !v.is_empty())
+                    }) {
+                        return label.chars().count();
+                    }
+                    c.text_content().trim().chars().count()
+                };
                 // pyro: `field-sizing: content` sizes a drop-down by the label it shows, the
                 // selected option's (the first when none is), not by its longest (CSS UI 4 § 6.2).
                 if !listbox
@@ -1215,13 +1453,13 @@ impl LayoutPassState<'_> {
                     })
                 {
                     let mut options = options.peekable();
-                    let first = options.peek().map(|c| c.text_content().trim().chars().count());
+                    let first = options.peek().map(|c| option_label_len(c));
                     let selected = options
                         .find(|c| c.data.downcast_element().is_some_and(|e| e.element_state.contains(style_dom::ElementState::CHECKED)))
-                        .map(|c| c.text_content().trim().chars().count());
+                        .map(|c| option_label_len(c));
                     return (listbox, selected.or(first).unwrap_or(0));
                 }
-                let longest = options.map(|c| c.text_content().trim().chars().count()).max().unwrap_or(0);
+                let longest = options.map(option_label_len).max().unwrap_or(0);
                 (listbox, longest)
             })
         };
@@ -1555,7 +1793,9 @@ impl LayoutPassState<'_> {
                                 let mut output = output;
                                 let overflow = output.scrollable_overflow_rect;
                                 let mut rect = overflow.rect();
-                                rect.right = rect.right.max(pb.left + text_width + pb.right);
+                                let is_vertical = style.as_deref().is_some_and(|s| s.writing_mode.is_vertical());
+                                let (inline_start, inline_end) = if is_vertical { (pb.top, pb.bottom) } else { (pb.left, pb.right) };
+                                rect.right = rect.right.max(inline_start + text_width + inline_end);
                                 rect.bottom = rect.bottom.max(pb.top + text_height + pb.bottom);
                                 output.scrollable_overflow_rect =
                                     taffy::ScrollableOverflow::new(rect, overflow.is_reversed());
@@ -1582,6 +1822,10 @@ impl LayoutPassState<'_> {
                     let style = node.layout_style();
                     let line_height = select_line.map(|line| line.line_height / scale);
                     let extra = if node.primary_styles().is_some_and(|st| {
+                        *st.get_box().get_appearance() == style::computed_values::appearance::T::None
+                    }) {
+                        0.0
+                    } else if node.primary_styles().is_some_and(|st| {
                         use style::values::computed::font::{GenericFontFamily, SingleFontFamily};
                         let list = &st.get_font().font_family.families;
                         let names: Vec<_> = list.iter().collect();
@@ -1687,6 +1931,14 @@ impl LayoutPassState<'_> {
                             let none = node.primary_styles().is_some_and(|s| {
                                 *s.get_box().get_appearance() == style::computed_values::appearance::T::None
                             });
+                            // pyro: when `appearance: none` has `::before`/`::after` layout children,
+                            // lay them out as normal block/inline content rather than an empty leaf.
+                            if none
+                                && kind != Some("range")
+                                && node.layout_children.borrow().as_ref().is_some_and(|c| !c.is_empty())
+                            {
+                                return ChildLayout::Block;
+                            }
                             let (w, h): (f32, f32) = match kind {
                                 Some("range") => (129.0, 16.0),
                                 _ if none => (0.0, 0.0),
@@ -1940,6 +2192,41 @@ impl LayoutPassState<'_> {
                             }
                             ImageData::None => (IntrinsicSizes::default(), taffy::Size::ZERO),
                         },
+                        SpecialElementData::SubDocument(sub_doc)
+                            if matches!(&*element_data.name.local, "embed" | "object") =>
+                        {
+                            let inner = sub_doc.as_ref().inner();
+                            let root = inner.root_element();
+                            let svg_root = root
+                                .element_data()
+                                .filter(|e| e.name.local == local_name!("svg"));
+                            if let Some(svg) = svg_root {
+                                let parse_len = |name: markup5ever::LocalName| -> Option<f32> {
+                                    let raw = svg.attr(name)?.trim();
+                                    let num = raw.strip_suffix("px").unwrap_or(raw).trim();
+                                    let val = num.parse::<f32>().ok()?;
+                                    (val.is_finite() && val >= 0.0).then_some(val)
+                                };
+                                let width = parse_len(local_name!("width"));
+                                let height = parse_len(local_name!("height"));
+                                let ratio = match (width, height) {
+                                    (Some(w), Some(h)) if w > 0.0 && h > 0.0 => Some(w / h),
+                                    _ => svg.attr(local_name!("viewBox")).and_then(|vb| {
+                                        let mut parts = vb
+                                            .split(|c: char| c.is_ascii_whitespace() || c == ',')
+                                            .filter(|s| !s.is_empty());
+                                        let _x: f32 = parts.next()?.parse().ok()?;
+                                        let _y: f32 = parts.next()?.parse().ok()?;
+                                        let w: f32 = parts.next()?.parse().ok()?;
+                                        let h: f32 = parts.next()?.parse().ok()?;
+                                        (w > 0.0 && h > 0.0).then_some(w / h)
+                                    }),
+                                };
+                                (IntrinsicSizes { width, height, ratio }, DEFAULT_OBJECT_SIZE)
+                            } else {
+                                tag_intrinsic_sizes(element_data, attr_size)
+                            }
+                        }
                         SpecialElementData::Canvas(_)
                         | SpecialElementData::SubDocument(_)
                         | SpecialElementData::None => {
@@ -2434,13 +2721,34 @@ impl LayoutPassState<'_> {
             let border = style
                 .border
                 .resolve_or_zero(parent_width, resolve_calc_value);
-            let static_position = taffy::Point {
-                x: padding.left + border.left,
-                y: caption_top + padding.top + border.top,
-            }
-            .map(|pos| AxisStaticPosition::from_edge(pos, AxisStaticEdge::Start));
+            let base_x = padding.left + border.left;
+            let base_y = caption_top + padding.top + border.top;
             let in_flow_count = context.cells.len();
-            for (idx, (child_id, position)) in context.oof_children.iter().enumerate() {
+            for (idx, (child_id, position, row_idx)) in context.oof_children.iter().enumerate() {
+                let row_y = if *row_idx > 0 {
+                    context
+                        .cells
+                        .iter()
+                        .filter(|c| c.row >= *row_idx)
+                        .map(|c| self.nodes[c.node_id].unrounded_layout().location.y)
+                        .reduce(f32::min)
+                        .or_else(|| {
+                            context
+                                .cells
+                                .iter()
+                                .filter(|c| c.row < *row_idx)
+                                .map(|c| {
+                                    let l = self.nodes[c.node_id].unrounded_layout();
+                                    l.location.y + l.size.height
+                                })
+                                .reduce(f32::max)
+                        })
+                        .unwrap_or(base_y)
+                } else {
+                    base_y
+                };
+                let static_position = taffy::Point { x: base_x, y: row_y }
+                    .map(|pos| AxisStaticPosition::from_edge(pos, AxisStaticEdge::Start));
                 output.oof_candidates.push(OofCandidate { containing_block: None,
                     node: taffy_node_id(*child_id),
                     order: (in_flow_count + idx) as u32,
@@ -2744,7 +3052,10 @@ impl LayoutPassState<'_> {
                 run_mode: inputs.run_mode,
                 sizing_mode: taffy::SizingMode::InherentSize,
                 axis: taffy::RequestedAxis::Both,
-                known_dimensions: taffy::Size { width: Some(own_width.unwrap_or(inner)), height: None },
+                known_dimensions: taffy::Size {
+                    width: if orthogonal { None } else { Some(own_width.unwrap_or(inner)) },
+                    height: None,
+                },
                 known_dimensions_are_definite: taffy::Size { width: true, height: true },
                 parent_size: taffy::Size { width: Some(width), height: None },
                 available_space: taffy::Size {
@@ -2755,10 +3066,11 @@ impl LayoutPassState<'_> {
             };
             let caption_output = self.compute_child_layout(taffy_node_id(caption), caption_inputs);
             // pyro: the `auto` margins of a caption narrower than the table share the room (CSS 2.1
-            // § 10.3.3 for the table wrapper's block-level caption; an orthogonal caption's inline size
-            // is not known here); WPT css-tables `tentative/caption`.
+            // § 10.3.3 for the table wrapper's block-level caption; also orthogonal captions whose
+            // laid-out size along the table's inline axis is `caption_output.size.width`); WPT
+            // css-tables `tentative/caption` and `caption-writing-mode-001`.
             let mut margin = margin;
-            if own_width.is_some() {
+            if own_width.is_some() || orthogonal {
                 let free = width - margin.left - margin.right - caption_output.size.width;
                 #[cfg(feature = "writing-mode")]
                 let auto = {
@@ -2861,6 +3173,8 @@ impl LayoutPassState<'_> {
         output.size.height = top + grid_height + bottom;
         output.baselines.first = output.baselines.first.map(|baseline| baseline + top);
         output.baselines.last = output.baselines.last.map(|baseline| baseline + top);
+        output.baselines.dominant_first = output.baselines.dominant_first.map(|baseline| baseline + top);
+        output.baselines.dominant_last = output.baselines.dominant_last.map(|baseline| baseline + top);
         top
     }
 }
@@ -3099,7 +3413,18 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     fn position_try_scroll_offset_in_layout_axes(&self, candidate: NodeId, container: NodeId) -> taffy::Point<f32> {
         use stylo_taffy::WritingModeExt;
         let offset = self.position_try_scroll_offset(candidate, container);
-        self.node_from_id(container).primary_styles().map_or(offset, |style| style.writing_mode.logical_point(offset))
+        self.node_from_id(container).primary_styles().map_or(offset, |style| {
+            let wm = style.writing_mode;
+            let mut logical = wm.logical_point(offset);
+            if wm.swaps_axes() && !wm.is_vertical_lr() {
+                logical.y = -logical.y;
+            }
+            logical
+        })
+    }
+
+    fn uses_calc_size(&self, id: NodeId) -> bool {
+        self.node_from_id(id).primary_styles().is_some_and(|styles| has_calc_size(&styles))
     }
 
     fn position_try_scroll_offset(&self, candidate: NodeId, container: NodeId) -> taffy::Point<f32> {
@@ -3132,8 +3457,16 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         let area = pos.position_area.to_physical(cb.writing_mode,item.style.writing_mode);
         let (inline,block) = (pos.justify_self.0.value(),pos.align_self.0.value());
         let (x,y) = if cb.writing_mode.is_vertical() {(block,inline)} else {(inline,block)};
-        let center = |value,track| value == AlignFlags::ANCHOR_CENTER || ((value == AlignFlags::NORMAL || value == AlignFlags::AUTO) && track == Some(PositionAreaTrack::SpanAll));
-        let (x,y)=(center(x,area.first.track()),center(y,area.second.track()));
+        let center = |value, track, both_same| {
+            value == AlignFlags::ANCHOR_CENTER
+                || ((value == AlignFlags::NORMAL || value == AlignFlags::AUTO)
+                    && track == Some(PositionAreaTrack::SpanAll)
+                    && both_same)
+        };
+        let (x, y) = (
+            center(x, area.first.track(), pos.left.is_auto() == pos.right.is_auto()),
+            center(y, area.second.track(), pos.top.is_auto() == pos.bottom.is_auto()),
+        );
         if !x && !y {return none;}
         let node = self.node_from_id(id);
         let Some((anchor,point,extent)) = self.default_anchor_rect(node,container,&item.style) else {return none};
@@ -3713,6 +4046,15 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
             // pyro: and a fieldset (HTML rendering §15.3.13), which its parent places beside
             // floats, not over them.
             || self.node_from_id(child_node_id).is_fieldset()
+            // pyro: HTML-in-Canvas: direct children of `<canvas content=drawable>` establish an
+            // independent formatting context so child margins do not collapse out of them.
+            || self
+                .node_from_id(child_node_id)
+                .layout_parent
+                .get()
+                .and_then(|parent| self.nodes.get(parent))
+                .and_then(|parent| parent.element_data())
+                .is_some_and(|parent| parent.is_drawable_canvas())
     }
 
     fn block_child_min_top(&self, child_node_id: NodeId) -> Option<f32> {
@@ -3774,6 +4116,47 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
     fn block_container_passes_percentage_height(&self, node_id: NodeId) -> bool {
         let node = self.node_from_id(node_id);
         node.is_split_inline() || node.is_inline_with_only_block_children() || self.quirks_skips_for_percent_height(node)
+    }
+
+    fn block_container_passes_stretch_height(&self, node_id: NodeId) -> bool {
+        // pyro: Quirks Mode §3.5 applies to percentage heights, not `stretch`
+        // (WPT css-flexbox `percentage-size-quirks-005`).
+        let node = self.node_from_id(node_id);
+        node.is_split_inline() || node.is_inline_with_only_block_children() || node.is_anonymous()
+    }
+
+    fn block_container_stretch_margins_adjoin(&self, node_id: NodeId) -> Option<taffy::Line<bool>> {
+        let node = self.node_from_id(node_id);
+        if !(node.is_split_inline() || node.is_inline_with_only_block_children() || node.is_anonymous()) {
+            return None;
+        }
+        let mut cur = node.layout_parent.get()?;
+        loop {
+            let parent = self.get_node(cur)?;
+            if parent.is_split_inline() || parent.is_inline_with_only_block_children() || parent.is_anonymous() {
+                cur = parent.layout_parent.get()?;
+                continue;
+            }
+            let style = parent.primary_styles()?;
+            let display = style.clone_display();
+            let establishes_bfc = display.inside() != style::values::specified::box_::DisplayInside::Flow
+                || style.clone_position() != style::computed_values::position::T::Static
+                || style.clone_float().is_floating()
+                || style.clone_overflow_x().is_scrollable()
+                || style.clone_overflow_y().is_scrollable()
+                || style.get_column().is_multicol()
+                || !style.get_box().used_containment().is_empty();
+            let padding = style.get_padding();
+            let border = style.get_border();
+            let pad_top = padding.padding_top.0.to_length().map_or(1.0, |l| l.px());
+            let pad_bottom = padding.padding_bottom.0.to_length().map_or(1.0, |l| l.px());
+            let border_top = if border.border_top_style.none_or_hidden() { 0.0 } else { border.border_top_width.0.to_f32_px() };
+            let border_bottom = if border.border_bottom_style.none_or_hidden() { 0.0 } else { border.border_bottom_width.0.to_f32_px() };
+            return Some(taffy::Line {
+                start: !establishes_bfc && pad_top == 0.0 && border_top == 0.0,
+                end: !establishes_bfc && pad_bottom == 0.0 && border_bottom == 0.0,
+            });
+        }
     }
 
     fn block_container_restricts_percent_scrollers(&self, node_id: NodeId) -> bool {
@@ -4024,6 +4407,78 @@ impl taffy::LayoutGridContainer for LayoutPassState<'_> {
     }
 }
 
+/// pyro: read-only empty-child view of [`LayoutPassState`] so `compute_grid_layout` can size a
+/// `contain: size` grid container as if it had no contents (css-contain-2 § 3.1).
+struct EmptyGridContainer<'a, 'b>(&'a LayoutPassState<'b>);
+
+impl TraversePartialTree for EmptyGridContainer<'_, '_> {
+    type ChildIter<'a>
+        = std::iter::Empty<NodeId>
+    where
+        Self: 'a;
+
+    fn child_ids(&self, _node_id: NodeId) -> Self::ChildIter<'_> {
+        std::iter::empty()
+    }
+
+    fn child_count(&self, _node_id: NodeId) -> usize {
+        0
+    }
+
+    fn get_child_id(&self, _node_id: NodeId, _index: usize) -> NodeId {
+        unreachable!()
+    }
+}
+
+impl LayoutPartialTree for EmptyGridContainer<'_, '_> {
+    type CoreContainerStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    type CustomIdent = Atom;
+
+    fn get_core_container_style(&self, node_id: NodeId) -> Self::CoreContainerStyle<'_> {
+        self.0.get_core_container_style(node_id)
+    }
+
+    fn set_unrounded_layout(&mut self, _node_id: NodeId, _layout: &Layout) {}
+
+    fn resolve_calc_value(&self, val: *const (), basis: f32) -> f32 {
+        self.0.resolve_calc_value(val, basis)
+    }
+
+    fn compute_child_layout(&mut self, _node_id: NodeId, _inputs: taffy::LayoutInput) -> taffy::LayoutOutput {
+        unreachable!()
+    }
+}
+
+impl taffy::LayoutGridContainer for EmptyGridContainer<'_, '_> {
+    type GridContainerStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    type GridItemStyle<'a>
+        = TaffyStyloStyle<ComputedStyleRef<'a>>
+    where
+        Self: 'a;
+
+    fn get_grid_container_style(&self, node_id: NodeId) -> Self::GridContainerStyle<'_> {
+        self.0.get_grid_container_style(node_id)
+    }
+
+    fn get_grid_child_style(&self, child_node_id: NodeId) -> Self::GridItemStyle<'_> {
+        self.0.get_grid_child_style(child_node_id)
+    }
+
+    fn set_detailed_grid_info(&mut self, _node_id: NodeId, _detailed_grid_info: taffy::DetailedGridInfo<Atom>) {}
+
+    fn subgrid_context(&self, node_id: NodeId) -> Option<taffy::SubgridContext<Atom>> {
+        self.0.subgrid_context(node_id)
+    }
+}
+
 impl RoundTree for LayoutPassState<'_> {
     fn get_unrounded_layout(&self, node_id: NodeId) -> Layout {
         *self.node_from_id(node_id).unrounded_layout()
@@ -4226,16 +4681,23 @@ impl BaseDocument {
         }
         let Some(style) = node.primary_styles() else { return false };
         let box_style = style.get_box();
-        // A table cell's children keep their own basis (WPT css-tables
-        // `percentages-grandchildren-quirks-mode-001`).
-        let parent_is_cell = node
+        // A table cell's, flex item's, or grid item's children keep their own basis
+        // (WPT css-tables `percentages-grandchildren-quirks-mode-001`,
+        // css-flexbox `percentage-size-quirks-004`).
+        let parent_stops_quirk = node
             .layout_parent
             .get()
             .and_then(|parent| self.nodes[parent].primary_styles())
-            .is_some_and(|parent| parent.get_box().display.inside() == DisplayInside::TableCell);
+            .is_some_and(|parent| {
+                matches!(
+                    parent.get_box().display.inside(),
+                    DisplayInside::TableCell | DisplayInside::Flex | DisplayInside::Grid
+                )
+            });
         matches!(box_style.display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot)
+            && style.get_position().height.is_auto()
             && !box_style.position.is_absolutely_positioned()
-            && !parent_is_cell
+            && !parent_stops_quirk
     }
 }
 

@@ -245,7 +245,89 @@ where
             );
         )+};
     }
-    extras_interface!("Keyboard", "KeyboardLayoutMap", "VirtualKeyboard", "Permissions", "PermissionStatus");
+    extras_interface!(
+        "Keyboard",
+        "KeyboardLayoutMap",
+        "VirtualKeyboard",
+        "Permissions",
+        "PermissionStatus",
+        "Ink",
+        "DelegatedInkTrailPresenter",
+        "EyeDropper",
+        "PushManager",
+        "PushSubscription",
+        "PushSubscriptionOptions",
+        "PaymentManager",
+        "LanguageModel",
+        "Summarizer",
+        "Translator",
+        "CrashReportContext",
+        "Viewport",
+        "Serial",
+        "SerialPort",
+        "HID",
+        "MIDIAccess",
+        "MIDIMessageEvent",
+        "NavigatorManagedData",
+        "SyncManager",
+        "PeriodicSyncManager",
+        "BackgroundFetchManager",
+        "BackgroundFetchRegistration",
+        "BackgroundFetchRecord",
+        "SpeechGrammar",
+        "SpeechGrammarList",
+        "SpeechRecognitionErrorEvent",
+        "SpeechSynthesisUtterance",
+        "SpeechSynthesisEvent",
+        "SpeechSynthesisErrorEvent"
+    );
+    macro_rules! speech_alias {
+        ($alias:literal => $target:literal) => {
+            def.global_value_accessor(
+                $alias,
+                |s, w| {
+                    let value = crate::navigator_extras::member(s, w.page(), $target)?;
+                    crate::lazy_module::replace(s, w.page(), $alias, value)?;
+                    Ok(value)
+                },
+                |s, w, v| crate::lazy_module::replace(s, w.page(), $alias, v),
+            );
+        };
+    }
+    speech_alias!("webkitSpeechGrammar" => "SpeechGrammar");
+    speech_alias!("webkitSpeechGrammarList" => "SpeechGrammarList");
+    macro_rules! speech_recognition_global {
+        ($name:literal) => {
+            def.global_value_accessor(
+                $name,
+                |s, w| {
+                    if !w.page().is_fully_active() {
+                        return Ok(s.undefined());
+                    }
+                    let value = crate::navigator_extras::member(s, w.page(), "SpeechRecognition")?;
+                    crate::lazy_module::replace(s, w.page(), $name, value)?;
+                    Ok(value)
+                },
+                |s, w, v| crate::lazy_module::replace(s, w.page(), $name, v),
+            );
+        };
+    }
+    speech_recognition_global!("SpeechRecognition");
+    speech_recognition_global!("webkitSpeechRecognition");
+    def.global_getter("crashReport", |s, w| {
+        if !w.page().is_fully_active() {
+            return Ok(s.null());
+        }
+        crate::navigator_extras::member(s, w.page(), "crashReport")
+    });
+    def.accessor(
+        "viewport",
+        |s, w| crate::navigator_extras::member(s, w.page(), "viewport"),
+        |s, w, value| replace_window_attribute(s, w.page(), "viewport", value),
+    );
+    def.promise_method("showOpenFilePicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), true));
+    def.promise_method("showSaveFilePicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), true));
+    def.promise_method("showDirectoryPicker", 0, |s, w, a| show_file_picker(s, w.page(), a.get(0), false));
     // Geolocation interfaces: data properties once read. GeolocationPosition and GeolocationCoordinates are
     // [SecureContext]; the other two are exposed everywhere.
     macro_rules! geolocation_global {
@@ -266,6 +348,7 @@ where
     geolocation_global!("Geolocation", false);
     geolocation_global!("GeolocationPositionError", false);
     geolocation_global!("GeolocationPosition", true);
+    geolocation_global!("NavigatorUAData", true);
     geolocation_global!("GeolocationCoordinates", true);
     crate::streams::define_globals(def);
     crate::scheduler::define_global(def);
@@ -291,6 +374,7 @@ where
     crate::media_stream::define_globals(def);
     crate::media_recorder::define_globals(def);
     crate::rtc::define_globals(def);
+    crate::webxr::define_globals(def);
     crate::media_session::define_globals(def);
     crate::remote_playback::define_globals(def);
     crate::font_access::define_globals(def);
@@ -377,17 +461,30 @@ where
     def.getter("innerWidth", |s, w| Ok(s.number(window_size(w.page()).0 as f64)));
     def.getter("innerHeight", |s, w| Ok(s.number(window_size(w.page()).1 as f64)));
     // The device: the window itself under mobile emulation, as in Chrome.
-    def.getter("outerWidth", |s, w| Ok(s.number(w.page().layout().device_viewport().width as f64)));
-    def.getter("outerHeight", |s, w| Ok(s.number(w.page().layout().device_viewport().height as f64)));
-    def.getter("devicePixelRatio", |s, w| Ok(s.number(w.page().layout().device_pixel_ratio())));
-    def.getter("scrollX", |s, w| Ok(s.number(w.page().layout.borrow().scroll_x() as f64)));
-    def.getter("scrollY", |s, w| Ok(s.number(w.page().layout.borrow().scroll_y() as f64)));
-    def.getter("pageXOffset", |s, w| Ok(s.number(w.page().layout.borrow().scroll_x() as f64)));
-    def.getter("pageYOffset", |s, w| Ok(s.number(w.page().layout.borrow().scroll_y() as f64)));
-    def.getter("screenX", |s, w| Ok(s.number(f64::from(w.page().screen_position().0))));
-    def.getter("screenY", |s, w| Ok(s.number(f64::from(w.page().screen_position().1))));
-    def.getter("screenLeft", |s, w| Ok(s.number(f64::from(w.page().screen_position().0))));
-    def.getter("screenTop", |s, w| Ok(s.number(f64::from(w.page().screen_position().1))));
+    // [Replaceable] CSSOM View attributes: setting shadows with an own data property.
+    def.accessor("outerWidth", |s, w| Ok(s.number(w.page().layout().device_viewport().width as f64)), |s, w, v| replace_window_attribute(s, w.page(), "outerWidth", v));
+    def.accessor("outerHeight", |s, w| Ok(s.number(w.page().layout().device_viewport().height as f64)), |s, w, v| replace_window_attribute(s, w.page(), "outerHeight", v));
+    def.accessor("devicePixelRatio", |s, w| Ok(s.number(w.page().layout().device_pixel_ratio())), |s, w, v| replace_window_attribute(s, w.page(), "devicePixelRatio", v));
+    def.accessor("scrollX", |s, w| {
+        crate::animation_events::layout_flush(w.page(), w.page().document());
+        Ok(s.number(w.page().layout.borrow().scroll_x() as f64))
+    }, |s, w, v| replace_window_attribute(s, w.page(), "scrollX", v));
+    def.accessor("scrollY", |s, w| {
+        crate::animation_events::layout_flush(w.page(), w.page().document());
+        Ok(s.number(w.page().layout.borrow().scroll_y() as f64))
+    }, |s, w, v| replace_window_attribute(s, w.page(), "scrollY", v));
+    def.accessor("pageXOffset", |s, w| {
+        crate::animation_events::layout_flush(w.page(), w.page().document());
+        Ok(s.number(w.page().layout.borrow().scroll_x() as f64))
+    }, |s, w, v| replace_window_attribute(s, w.page(), "pageXOffset", v));
+    def.accessor("pageYOffset", |s, w| {
+        crate::animation_events::layout_flush(w.page(), w.page().document());
+        Ok(s.number(w.page().layout.borrow().scroll_y() as f64))
+    }, |s, w, v| replace_window_attribute(s, w.page(), "pageYOffset", v));
+    def.accessor("screenX", |s, w| Ok(s.number(f64::from(w.page().screen_position().0))), |s, w, v| replace_window_attribute(s, w.page(), "screenX", v));
+    def.accessor("screenY", |s, w| Ok(s.number(f64::from(w.page().screen_position().1))), |s, w, v| replace_window_attribute(s, w.page(), "screenY", v));
+    def.accessor("screenLeft", |s, w| Ok(s.number(f64::from(w.page().screen_position().0))), |s, w, v| replace_window_attribute(s, w.page(), "screenLeft", v));
+    def.accessor("screenTop", |s, w| Ok(s.number(f64::from(w.page().screen_position().1))), |s, w, v| replace_window_attribute(s, w.page(), "screenTop", v));
     // The scroll methods return promises (Chrome's `Promise<ScrollResult>`): a bad argument
     // rejects.
     def.promise_method("scroll", 0, |s, w, a| window_scroll(s, w.page(), &a, "scroll", false));
@@ -489,6 +586,7 @@ where
         if let Some(hooks) = page.hooks() {
             hooks.stop_loading();
             crate::event_source::stop_document(&page);
+            crate::xhr::stop_document(&page);
             let doc = page.document();
             if page.ready_state(doc) != "complete" {
                 crate::lifecycle::set_ready_state(&page, doc, "complete");
@@ -696,14 +794,17 @@ impl JsClass for Navigator {
         def.getter("onLine", |s, p| Ok(s.boolean(!p.net.borrow().as_ref().is_some_and(|n| n.settings().offline))));
         def.getter("cookieEnabled", |s, _p| Ok(s.boolean(true)));
         def.getter("hardwareConcurrency", |s, _p| Ok(s.number(4.0)));
+        def.getter("cpuPerformance", |s, _p| Ok(s.number(4.0)));
         def.getter("maxTouchPoints", |s, p| Ok(s.number(p.max_touch_points() as f64)));
         def.getter("userAgentData", |s, p| crate::navigator_extras::member(s, p, "userAgentData"));
         def.getter("geolocation", |s, p| crate::navigator_extras::member(s, p, "geolocation"));
         def.getter("permissions", |s, p| crate::navigator_extras::member(s, p, "permissions"));
         def.getter("clipboard", |s, p| crate::navigator_extras::member(s, p, "clipboard"));
+        def.getter("ink", |s, p| crate::navigator_extras::member(s, p, "ink"));
         // [SecureContext, SameObject]: removed from an insecure window's Navigator (secure_context.rs).
         def.getter("keyboard", |s, p| crate::navigator_extras::member(s, p, "keyboard"));
         def.getter("virtualKeyboard", |s, p| crate::navigator_extras::member(s, p, "virtualKeyboard"));
+        def.getter("windowControlsOverlay", |s, p| crate::navigator_extras::member(s, p, "windowControlsOverlay"));
         def.getter("devicePosture", |s, p| {
             let key = viewport_identity(p, ViewportTarget::DevicePosture);
             same_object(s, p, key, || s.wrap::<DevicePosture>(ViewportTargetData::new(p, ViewportTarget::DevicePosture), Some(key)))
@@ -719,11 +820,15 @@ impl JsClass for Navigator {
         def.getter("mediaSession", |s, p| crate::media_session::media_session(s, p));
         def.getter("presentation", |s, p| crate::presentation::presentation(s, p));
         def.getter("usb", |s, p| crate::usb::usb(s, p));
+        def.getter("serial", |s, p| crate::navigator_extras::member(s, p, "serial"));
+        def.getter("hid", |s, p| crate::navigator_extras::member(s, p, "hid"));
+        def.getter("managed", |s, p| crate::navigator_extras::member(s, p, "managed"));
         def.getter("mediaCapabilities", |s, p| crate::media_capabilities::media_capabilities(s, p));
         def.getter("connection", |s, p| crate::network_information::connection(s, p));
         // [SecureContext] (Device Memory API); removed from a non-secure window by `secure_context`.
         def.getter("deviceMemory", |s, _p| Ok(s.number(crate::network_information::device_memory())));
         def.getter("ml", |s, p| crate::webnn::ml(s, p));
+        def.getter("xr", |s, p| crate::webxr::xr(s, p));
         def.getter("userActivation", |s, p| crate::user_activation::user_activation(s, p));
         def.getter("webdriver", |s, _p| Ok(s.boolean(true)));
         def.getter("doNotTrack", |s, _p| Ok(s.null()));
@@ -737,9 +842,28 @@ impl JsClass for Navigator {
             let key = pyro_js::IdentityKey(p.id() | (1 << 57), 13);
             same_object(s, p, key, || s.wrap::<MimeTypeArray>((), Some(key)))
         });
+        def.getter("scheduling", |s, p| {
+            let key = pyro_js::IdentityKey(p.id() | (1 << 57), 99);
+            same_object(s, p, key, || s.wrap::<Scheduling>((), Some(key)))
+        });
         def.method("javaEnabled", 0, |s, _p, _a| Ok(s.boolean(false)));
         // A promise-returning operation: a foreign receiver rejects with the TypeError instead of throwing it.
         def.promise_method("getBattery", 0, |s, p, _a| crate::battery::get_battery(s, p));
+        def.promise_method("setAppBadge", 0, |s, _p, a| set_app_badge(s, a));
+        def.promise_method("clearAppBadge", 0, |s, _p, _a| resolved_undefined(s));
+        def.promise_method("getInstalledRelatedApps", 0, |s, p, _a| {
+            if !matches!(p.container(), crate::page::FrameContainer::Top) {
+                return Err(JsError::dom(
+                    "InvalidStateError",
+                    "getInstalledRelatedApps() is only supported in top-level browsing contexts.",
+                ));
+            }
+            let arr = s.array(&[])?.value();
+            let promise = s.global().get_atom("Promise")?.as_object().ok_or_else(|| JsError::Type("Promise unavailable".into()))?;
+            let resolve = promise.get_atom("resolve")?.as_object().ok_or_else(|| JsError::Type("Promise.resolve unavailable".into()))?;
+            resolve.call(Some(promise), &[arr])
+        });
+        def.promise_method("install", 0, |s, p, a| navigator_install(s, p, &a));
         def.method("sendBeacon", 1, |s, p, a| {
             a.require(1, "Navigator.sendBeacon")?;
             let url = crate::util::dom_string(a.get(0))?;
@@ -773,6 +897,16 @@ impl JsClass for Navigator {
             Ok(s.boolean(p.has_sticky_activation()))
         });
         def.promise_method("requestMediaKeySystemAccess", 2, |s, p, a| crate::eme::request_access(s, p, a.len(), a.get(0), a.get(1)));
+        def.promise_method("requestMIDIAccess", 0, |s, p, a| {
+            let func = crate::navigator_extras::member(s, p, "requestMIDIAccess")?
+                .as_object()
+                .ok_or(JsError::ContextDestroyed)?;
+            let mut args = Vec::with_capacity(a.len());
+            for i in 0..a.len() {
+                args.push(a.get(i));
+            }
+            func.call(None, &args)
+        });
     }
 }
 
@@ -884,6 +1018,7 @@ impl JsClass for Screen {
         def.getter("availTop", |s, _p| Ok(s.number(0.0)));
         def.getter("colorDepth", |s, _p| Ok(s.number(24.0)));
         def.getter("pixelDepth", |s, _p| Ok(s.number(24.0)));
+        def.getter("isExtended", |s, _p| Ok(s.boolean(false)));
         def.getter("orientation", |s, p| {
             let key = viewport_identity(p, ViewportTarget::Orientation);
             same_object(s, p, key, || {
@@ -1241,6 +1376,27 @@ pub fn external<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Value<'s>> {
 }
 
 /// `navigator.plugins`: always empty (no PDF viewer).
+pub struct Scheduling;
+impl JsClass for Scheduling {
+    const NAME: &'static str = "Scheduling";
+    type Parent = NoParent;
+    type Data = ();
+    fn define(def: &mut ClassDef<Self>) {
+        def.method("isInputPending", 0, |s, _d, a| {
+            let opt = a.get(0);
+            if !opt.is_nullish() {
+                let Some(obj) = opt.as_object() else {
+                    return Err(JsError::Type(
+                        "Failed to execute 'isInputPending' on 'Scheduling': parameter 1 is not of type 'IsInputPendingOptions'.".into(),
+                    ));
+                };
+                let _ = obj.get_atom("includeContinuous")?.to_bool();
+            }
+            Ok(s.boolean(false))
+        });
+    }
+}
+
 pub struct PluginArray;
 impl JsClass for PluginArray {
     const NAME: &'static str = "PluginArray";
@@ -1282,17 +1438,27 @@ impl JsClass for MimeTypeArray {
 struct BarProp;
 impl JsClass for BarProp {
     const NAME: &'static str = "BarProp";
-    type Data = std::rc::Weak<PageDom>;
+    type Data = std::cell::RefCell<std::rc::Weak<PageDom>>;
     type Parent = NoParent;
 
     fn define(def: &mut ClassDef<Self>) {
-        def.getter("visible", |s, page| Ok(s.boolean(page.upgrade().is_some_and(|p| p.bars_visible()))));
+        def.getter("visible", |s, page| {
+            Ok(s.boolean(page.borrow().upgrade().is_some_and(|p| p.bars_visible())))
+        });
     }
 }
 
 fn bar_prop<'s>(s: &Scope<'s>, page: &Rc<PageDom>, slot: u64) -> JsResult<Value<'s>> {
-    let key = pyro_js::IdentityKey(page.id() | (1 << 57), slot);
-    same_object(s, page, key, || s.wrap::<BarProp>(Rc::downgrade(page), Some(key)))
+    // HTML: BarProp objects are tied to the Window (same realm across initial about:blank reuse).
+    let key = pyro_js::IdentityKey(u64::from(s.realm().id().0) | (1 << 58), slot);
+    if let Some(existing) = s.lookup_identity(key) {
+        if let Some(cell) = s.unwrap::<BarProp>(existing.value()) {
+            *cell.borrow_mut() = Rc::downgrade(page);
+        }
+        return Ok(existing.value());
+    }
+    let obj = s.wrap::<BarProp>(std::cell::RefCell::new(Rc::downgrade(page)), Some(key))?;
+    Ok(obj.value())
 }
 
 pub(crate) fn register(engine: &pyro_js::Engine) {
@@ -1302,6 +1468,7 @@ pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<External>();
     engine.register::<MimeTypeArray>();
     engine.register::<crate::user_activation::UserActivation>();
+    engine.register::<Scheduling>();
     engine.register::<Screen>();
     engine.register::<VisualViewport>();
     engine.register::<ScreenOrientation>();
@@ -1325,11 +1492,15 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     let features = crate::window_features::WindowFeatures::parse(&crate::util::opt_dom_string(a.get(2))?.unwrap_or_default());
     let no_opener = features.noopener;
     let url_given = !url.is_empty();
+    let entry_page = pyro_js::entry_realm()
+        .and_then(|realm| realm.scope().ok().and_then(|scope| crate::target::page_of(&scope).ok()))
+        .unwrap_or_else(|| page.clone());
     let url = if url.is_empty() {
         "about:blank".to_owned()
     } else {
-        let dom = page.dom.borrow();
-        let url = crate::html::resolve_url(&dom, page.document(), &url);
+        // HTML "window open steps": parse `url` relative to the entry settings object.
+        let dom = entry_page.dom.borrow();
+        let url = crate::html::resolve_url(&dom, entry_page.document(), &url);
         if pyro_net::Url::parse(&url).is_err() {
             return Err(JsError::dom("SyntaxError", format!("'{url}' is not a valid URL.")));
         }
@@ -1375,17 +1546,15 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
         }
     }
     if named && !no_opener {
-        let existing =
-            page.popups.borrow().iter().find(|(n, p)| *n == target && !p.is_closed()).map(|(_, p)| p.clone());
-        if let Some(popup) = existing {
+        if let Some((owner, popup)) = crate::popup::find_named_popup(page, &target) {
             // Connection-Allowlist: a refused URL leaves the popup where it is.
             if url_given && !crate::csp::allowlist_refuses_navigation(page, &url) {
                 popup.note_navigator(page, &url);
-                page.popup_command(popup.clone(), crate::popup::PopupCommand::OpenNamed {
+                owner.popup_command(popup.clone(), crate::popup::PopupCommand::OpenNamed {
                     url,
-                    referrer: page.client_referrer().map(Into::into),
-                    policy: page.referrer_policy(),
-                    initiator: page.navigation_initiator_origin(),
+                    referrer: entry_page.client_referrer().map(Into::into),
+                    policy: entry_page.referrer_policy(),
+                    initiator: entry_page.navigation_initiator_origin(),
                 });
             }
             return crate::popup::wrap_popup(s, page, &popup);
@@ -1407,7 +1576,8 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
         (Some(ticket), Some(popup))
     };
     let opener = ticket.is_some();
-    page.navigate(crate::page::NavigationRequest {
+    let nav_source = if same_context { page } else { &entry_page };
+    nav_source.navigate(crate::page::NavigationRequest {
         url,
         target: Some(target.clone()),
         method: "GET".into(),
@@ -1435,11 +1605,9 @@ pub(crate) fn window_open<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Ar
     }
     match popup {
         Some(popup) => {
-            if named {
-                let mut popups = page.popups.borrow_mut();
-                popups.retain(|(n, p)| *n != target && !p.is_closed());
-                popups.push((target, popup.clone()));
-            }
+            let mut popups = page.popups.borrow_mut();
+            popups.retain(|(n, p)| !p.is_closed() && (!named || *n != target));
+            popups.push((if named { target } else { String::new() }, popup.clone()));
             crate::popup::wrap_popup(s, page, &popup)
         }
         None if same_context => Ok(s.global().value()),
@@ -1538,14 +1706,37 @@ fn find_text(page: &Rc<PageDom>, needle: &str, case_sensitive: bool, backwards: 
     }
     let doc = page.document();
     let texts: Vec<(pyro_dom::NodeId, Vec<u16>)> = {
+        fn collect_flat_texts(dom: &pyro_dom::Dom, node: pyro_dom::NodeId, out: &mut Vec<(pyro_dom::NodeId, Vec<u16>)>) {
+            if dom.node_type(node).ok() == Some(pyro_dom::NodeType::Text) {
+                if let Ok(Some(t)) = dom.text_content_ref(node) {
+                    out.push((node, t.encode_utf16().collect()));
+                }
+                return;
+            }
+            if let Ok(Some(sr)) = dom.shadow_root(node) {
+                collect_flat_texts(dom, sr, out);
+                return;
+            }
+            if dom.element(node).is_ok_and(|e| e.is_html() && *e.local_name() == markup5ever::local_name!("slot")) {
+                if let Ok(assigned) = dom.assigned_nodes(node, false) {
+                    if !assigned.is_empty() {
+                        for child in assigned {
+                            collect_flat_texts(dom, child, out);
+                        }
+                        return;
+                    }
+                }
+            }
+            if let Ok(children) = dom.children(node) {
+                for child in children {
+                    collect_flat_texts(dom, child, out);
+                }
+            }
+        }
         let dom = page.dom.borrow();
-        // Shadow trees are searched too (Chromium searches the flat tree: text in a shadow root is findable).
-        let Ok(nodes) = dom.shadow_including_nodes(doc) else { return false };
-        nodes
-            .into_iter()
-            .filter(|&n| dom.node_type(n).ok() == Some(pyro_dom::NodeType::Text))
-            .filter_map(|n| Some((n, dom.text_content_ref(n).ok()??.encode_utf16().collect())))
-            .collect()
+        let mut out = Vec::new();
+        collect_flat_texts(&dom, doc, &mut out);
+        out
     };
     let fold = |c: u16| if !case_sensitive && (b'A' as u16..=b'Z' as u16).contains(&c) { c + 32 } else { c };
     let needle: Vec<u16> = needle.encode_utf16().map(fold).collect();
@@ -1603,4 +1794,166 @@ fn find_text(page: &Rc<PageDom>, needle: &str, case_sensitive: bool, backwards: 
         }
     }
     false
+}
+
+/// Badging API (`navigator.setAppBadge(contents)`): validates `[EnforceRange] unsigned long long`.
+pub(crate) fn set_app_badge<'s>(s: &Scope<'s>, a: pyro_js::Args<'s>) -> JsResult<Value<'s>> {
+    if let Some(arg) = a.opt(0).filter(|v| !v.is_undefined()) {
+        let n = arg.to_number()?;
+        if !n.is_finite() || n < 0.0 || n >= 18446744073709551616.0 {
+            return Err(JsError::Type(
+                "Failed to execute 'setAppBadge' on 'Navigator': Value is outside the 'unsigned long long' value range.".into(),
+            ));
+        }
+    }
+    resolved_undefined(s)
+}
+
+pub(crate) fn resolved_undefined<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
+    let promise = s.global().get_atom("Promise")?.as_object().ok_or_else(|| JsError::Type("Promise is not available".into()))?;
+    let resolve = promise.get_atom("resolve")?.as_object().ok_or_else(|| JsError::Type("Promise.resolve is not available".into()))?;
+    resolve.call(Some(promise), &[s.undefined()])
+}
+
+fn is_http_token_byte(b: u8) -> bool {
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
+}
+
+fn validate_picker_mime(mime: &str) -> JsResult<()> {
+    let mut parts = mime.split('/');
+    let (Some(ty), Some(sub), None) = (parts.next(), parts.next(), parts.next()) else {
+        return Err(JsError::Type(format!("Invalid MIME type '{mime}'.").into()));
+    };
+    if ty.is_empty() || sub.is_empty() || !ty.bytes().all(is_http_token_byte) || !sub.bytes().all(is_http_token_byte) {
+        return Err(JsError::Type(format!("Invalid MIME type '{mime}'.").into()));
+    }
+    Ok(())
+}
+
+fn validate_picker_extension(ext: &str) -> JsResult<()> {
+    if !ext.starts_with('.') || ext.len() > 16 || ext.ends_with('.') {
+        return Err(JsError::Type(format!("Invalid file extension '{ext}'.").into()));
+    }
+    let rest = &ext.as_bytes()[1..];
+    if rest.is_empty() || !rest.iter().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'+' | b'.' | b'_' | b'-')) {
+        return Err(JsError::Type(format!("Invalid file extension '{ext}'.").into()));
+    }
+    Ok(())
+}
+
+fn validate_file_picker_options<'s>(s: &Scope<'s>, opts: Value<'s>, has_types: bool) -> JsResult<()> {
+    if opts.is_nullish() {
+        return Ok(());
+    }
+    let Some(obj) = opts.as_object() else {
+        return Err(JsError::Type("File picker options must be an object.".into()));
+    };
+    let start_in = obj.get_atom("startIn")?;
+    if !start_in.is_undefined() {
+        if start_in.is_null() {
+            return Err(JsError::Type("Invalid startIn value: null.".into()));
+        }
+        if start_in.as_object().is_none() {
+            let dir = crate::util::dom_string(start_in)?;
+            if !matches!(dir.as_str(), "desktop" | "documents" | "downloads" | "music" | "pictures" | "videos") {
+                return Err(JsError::Type(format!("Invalid well-known directory '{dir}'.").into()));
+            }
+        }
+    }
+    let id = obj.get_atom("id")?;
+    if !id.is_undefined() {
+        let id = crate::util::dom_string(id)?;
+        if id.len() > 32 || !id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return Err(JsError::Type("Invalid starting directory id.".into()));
+        }
+    }
+    if has_types {
+        let exclude = obj.get_atom("excludeAcceptAllOption")?.to_bool();
+        let types = obj.get_atom("types")?;
+        if types.is_undefined() {
+            if exclude {
+                return Err(JsError::Type("File picker requires at least one accepted type.".into()));
+            }
+            return Ok(());
+        }
+        let seq = s.sequence(types, "types")?;
+        let len = seq.get_atom("length")?.to_number()? as u32;
+        if exclude && len == 0 {
+            return Err(JsError::Type("File picker requires at least one accepted type.".into()));
+        }
+        let object_ctor = s.global().get_atom("Object")?.as_object().ok_or_else(|| JsError::Type("Object unavailable".into()))?;
+        let keys_fn = object_ctor.get_atom("keys")?.as_object().ok_or_else(|| JsError::Type("Object.keys unavailable".into()))?;
+        for i in 0..len {
+            let entry = seq.get_index(i)?.as_object().ok_or_else(|| JsError::Type("FilePickerAcceptType must be an object.".into()))?;
+            let accept = entry.get_atom("accept")?;
+            if accept.is_undefined() {
+                continue;
+            }
+            let accept_obj = accept.as_object().ok_or_else(|| JsError::Type("accept must be an object.".into()))?;
+            let keys = keys_fn.call(None, &[accept])?.as_object().ok_or_else(|| JsError::Type("Object.keys failed".into()))?;
+            let klen = keys.get_atom("length")?.to_number()? as u32;
+            for k in 0..klen {
+                let mime = crate::util::dom_string(keys.get_index(k)?)?;
+                validate_picker_mime(&mime)?;
+                let exts = accept_obj.get(&mime)?;
+                if exts.as_object().is_some() {
+                    let eseq = s.sequence(exts, "accept")?;
+                    let elen = eseq.get_atom("length")?.to_number()? as u32;
+                    for j in 0..elen {
+                        let ext = crate::util::dom_string(eseq.get_index(j)?)?;
+                        validate_picker_extension(&ext)?;
+                    }
+                } else {
+                    let ext = crate::util::dom_string(exts)?;
+                    validate_picker_extension(&ext)?;
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+fn show_file_picker<'s>(s: &Scope<'s>, page: &Rc<PageDom>, opts: Value<'s>, has_types: bool) -> JsResult<Value<'s>> {
+    validate_file_picker_options(s, opts, has_types)?;
+    if crate::storage::tuple_origin(s, page).is_none() {
+        return Err(JsError::dom("SecurityError", "File picker is unavailable in an opaque origin."));
+    }
+    if !page.has_transient_activation() {
+        return Err(JsError::dom("SecurityError", "Must be handling a user gesture to show a file picker."));
+    }
+    Err(JsError::dom("AbortError", "The user aborted a request."))
+}
+
+fn navigator_install<'s>(s: &Scope<'s>, page: &Rc<PageDom>, a: &pyro_js::Args<'s>) -> JsResult<Value<'s>> {
+    // Web Install API: optional WebInstallOptions dictionary { required USVString manifest; USVString? manifestId; }.
+    if let Some(arg) = a.opt(0).filter(|v| !v.is_nullish()) {
+        let Some(obj) = arg.as_object() else {
+            return Err(JsError::Type("Failed to execute 'install' on 'Navigator': parameter 1 is not of type 'WebInstallOptions'.".into()));
+        };
+        let manifest_val = obj.get_atom("manifest")?;
+        if manifest_val.is_undefined() {
+            return Err(JsError::Type("Failed to execute 'install' on 'Navigator': Required member 'manifest' is missing.".into()));
+        }
+        let manifest = crate::util::dom_string(manifest_val)?;
+        if manifest.trim().is_empty() || pyro_net::Url::parse(manifest.trim()).is_err() {
+            return Err(JsError::Type("Failed to execute 'install' on 'Navigator': Invalid manifest URL.".into()));
+        }
+        let id_val = obj.get_atom("manifestId")?;
+        if !id_val.is_nullish() {
+            let id = crate::util::dom_string(id_val)?;
+            if id.trim().is_empty() || pyro_net::Url::parse(id.trim()).is_err() {
+                return Err(JsError::Type("Failed to execute 'install' on 'Navigator': Invalid manifestId URL.".into()));
+            }
+        }
+    }
+    if crate::storage::tuple_origin(s, page).is_none() || page.document_domain_sandboxed() {
+        return Err(JsError::dom("SecurityError", "navigator.install() is not allowed in a sandboxed context."));
+    }
+    if !matches!(page.container(), crate::page::FrameContainer::Top) {
+        return Err(JsError::dom("InvalidStateError", "navigator.install() is only allowed in top-level frames."));
+    }
+    if !page.has_transient_activation() {
+        return Err(JsError::dom("NotAllowedError", "navigator.install() requires user activation."));
+    }
+    Err(JsError::dom("AbortError", "Installation aborted."))
 }

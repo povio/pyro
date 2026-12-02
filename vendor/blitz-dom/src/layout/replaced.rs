@@ -16,6 +16,7 @@ pub(crate) fn is_replaced_element(tag_name: &LocalName) -> bool {
         || *tag_name == local_name!("audio")
         || *tag_name == local_name!("embed")
         || *tag_name == local_name!("iframe")
+        || *tag_name == local_name!("frame")
 }
 
 /// Whether `element` is an `<input>` in the Image Button state: the one
@@ -39,11 +40,30 @@ pub(crate) fn is_replaced(element: &ElementData) -> bool {
     if element.image_broken && !is_content_image(element) {
         return false;
     }
+    if element.name.local == local_name!("embed")
+        && !embed_represents_content(element)
+    {
+        return false;
+    }
     is_replaced_element(&element.name.local)
         || is_image_input(element)
         || is_image_object(element)
         || is_document_object(element)
         || is_content_image(element)
+}
+
+/// HTML "the embed element": an `<embed>` with neither a non-empty `src` nor a non-empty `type`
+/// (and no loaded subdocument/image) represents nothing.
+pub(crate) fn embed_represents_content(element: &ElementData) -> bool {
+    !matches!(
+        &element.special_data,
+        crate::node::SpecialElementData::None
+    ) || element
+        .attr(local_name!("src"))
+        .is_some_and(|v| !v.trim().is_empty())
+        || element
+            .attr(local_name!("type"))
+            .is_some_and(|v| !v.trim().is_empty())
 }
 
 /// pyro: whether `element` is an `<object>` showing a nested document (the frame document the
@@ -176,6 +196,9 @@ fn pyro_size_ratio(element: &ElementData) -> Option<f32> {
 /// an inline box tag ([`is_inline_box_element`]) or an `<object>` showing an image or a document.
 pub(crate) fn is_inline_box(element: &ElementData) -> bool {
     if element.image_broken && !is_content_image(element) {
+        return false;
+    }
+    if element.name.local == local_name!("embed") && !embed_represents_content(element) {
         return false;
     }
     is_inline_box_element(&element.name.local)
@@ -772,4 +795,7 @@ pub(crate) fn is_inline_box_element(tag_name: &LocalName) -> bool {
         || *tag_name == local_name!("input")
         || *tag_name == local_name!("textarea")
         || *tag_name == local_name!("button")
+        || *tag_name == local_name!("select")
+        || *tag_name == local_name!("progress")
+        || *tag_name == local_name!("meter")
 }

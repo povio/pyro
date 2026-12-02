@@ -4,17 +4,23 @@
 
 use std::rc::Rc;
 
-use pyro_js::{ClassDef, JsClass, JsError, JsResult, Value};
+use pyro_js::{ClassDef, JsClass, JsError, JsResult, Object, Scope, Value};
 
 use crate::lazy_module::{lazy_globals, LazyModule};
 use crate::page::PageDom;
 use crate::window::WindowHost;
 
+fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
+    let native = s.object();
+    native.set_atom("fetchImage", crate::fetch::internal_fetch(s, pyro_net::csp::RequestDest::Image)?.value())?;
+    Ok(native)
+}
+
 static MODULE: LazyModule = LazyModule {
     key: "lpMediaSession",
     source: include_str!("media_session.js"),
     url: "pyro://internal/media_session.js",
-    natives: None,
+    natives: Some(natives),
 };
 
 pub(crate) fn define_globals<W: JsClass>(def: &mut ClassDef<W>)

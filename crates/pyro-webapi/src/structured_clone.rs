@@ -19,6 +19,10 @@ pub(crate) fn install(s: &Scope<'_>, page: &crate::page::PageDom, factory: pyro_
                     if let Some(handle) = crate::opfs::handle_of(s, value) {
                         if let Some(marker) = args.get(3).as_object() {
                             marker.set_index(0, s.boolean(true))?;
+                            return Ok(value);
+                        }
+                        if args.get(3).is_boolean() && args.get(3).to_bool() {
+                            return Ok(value);
                         }
                         return crate::opfs::clone_handle(s, &handle);
                     }
@@ -323,6 +327,12 @@ fn canvas_object(
     if let Some(object) = crate::canvas::canvas_object_of(s, value, transfer)? {
         return Ok(Some(object));
     }
+    if let Some(realm) = value.as_object().and_then(|o| s.object_realm(o)).filter(|r| r.id() != s.realm_id()) {
+        let os = realm.scope()?;
+        if let Some(object) = crate::canvas::canvas_object_of(&os, os.rehome(value), transfer)? {
+            return Ok(Some(object));
+        }
+    }
     let source = CLONE_SOURCE.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade()));
     let Some(source) = source.filter(|r| r.id() != s.realm_id()) else { return Ok(None) };
     let ss = source.scope()?;
@@ -334,6 +344,12 @@ fn canvas_object(
 fn detach_canvas_object(s: &Scope<'_>, value: pyro_js::Value<'_>) -> JsResult<()> {
     if crate::canvas::detach_canvas_object(s, value)? {
         return Ok(());
+    }
+    if let Some(realm) = value.as_object().and_then(|o| s.object_realm(o)).filter(|r| r.id() != s.realm_id()) {
+        let os = realm.scope()?;
+        if crate::canvas::detach_canvas_object(&os, os.rehome(value))? {
+            return Ok(());
+        }
     }
     let source = CLONE_SOURCE.with(|c| c.borrow().as_ref().and_then(|w| w.upgrade()));
     if let Some(source) = source.filter(|r| r.id() != s.realm_id()) {
