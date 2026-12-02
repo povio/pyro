@@ -2644,12 +2644,10 @@
   const extractSdpCandidates = (P, parsed) => {
     for (const sec of parsed.sections) {
       if (sec.port === 0) continue;
-      for (const line of sec.lines || []) {
-        if (line.startsWith('a=candidate:')) {
-          const cand = line.slice(2);
-          if (!P.remoteCandidates.some((x) => x.mid === sec.mid && x.candidate === cand)) {
-            P.remoteCandidates.push({ mid: sec.mid, candidate: cand });
-          }
+      for (const c of sec.candidates || []) {
+        const cand = c.startsWith('candidate:') ? c : 'candidate:' + c;
+        if (!P.remoteCandidates.some((x) => x.mid === sec.mid && x.candidate === cand)) {
+          P.remoteCandidates.push({ mid: sec.mid, candidate: cand });
         }
       }
     }
