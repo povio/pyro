@@ -88,6 +88,28 @@ pub struct StickyBox {
 /// A box's place in its containing block (CSS px): its location, then its CSS transform.
 pub(crate) fn placement(doc: &BaseDocument, node: &blitz_dom::Node, scale: f64) -> Affine {
     let location = doc.physical_unrounded_layout(node.id).location;
+    // Blitz lays out an SVG `<foreignObject>` as a root (ignoring SVG `x`/`y` and applying CSS
+    // margin to `location`); its placement in its `<svg>` container is its SVG `(x, y)` only.
+    let (base_x, base_y) = if is_svg_foreign_object(node) {
+        let attr_px = |name: &str| {
+            node.element_data()
+                .and_then(|e| e.attr(blitz_dom::LocalName::from(name)))
+                .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
+                .unwrap_or(0.0)
+        };
+        node.primary_styles().map_or_else(
+            || (attr_px("x"), attr_px("y")),
+            |s| {
+                let svg = s.get_svg();
+                (
+                    svg.x.to_pixel_length(Default::default()).px() as f64,
+                    svg.y.to_pixel_length(Default::default()).px() as f64,
+                )
+            },
+        )
+    } else {
+        (location.x as f64, location.y as f64)
+    };
     // Blitz keeps the CSS transform's translation in device px
     // (`Node::set_transform`); this chain is in CSS px.
     let own = node.transform().as_deref().copied().map_or(Affine::IDENTITY, |t| {
@@ -95,7 +117,27 @@ pub(crate) fn placement(doc: &BaseDocument, node: &blitz_dom::Node, scale: f64) 
         Affine::new([a, b, c, d, e / scale, f / scale])
     });
     let delta = node.anchor_scroll_offset();
-    Affine::translate((location.x as f64 + delta.x, location.y as f64 + delta.y)) * own
+    Affine::translate((base_x + delta.x, base_y + delta.y)) * own
+}
+
+fn is_svg_foreign_object(node: &blitz_dom::Node) -> bool {
+    node.element_data().is_some_and(|e| e.name.ns == blitz_dom::ns!(svg) && &*e.name.local == "foreignObject")
+}
+
+fn is_laid_out_foreign_object(doc: &BaseDocument, id: NodeId) -> bool {
+    let Some(node) = doc.get_node(id) else { return false };
+    if !is_svg_foreign_object(node) {
+        return false;
+    }
+    let mut cur = node.parent;
+    while let Some(pid) = cur {
+        let Some(p) = doc.get_node(pid) else { return false };
+        if p.element_data().is_some_and(|e| e.name.ns == blitz_dom::ns!(svg) && &*e.name.local == "svg") {
+            return doc.svg_foreign_object_nodes(pid).contains(&id);
+        }
+        cur = p.parent;
+    }
+    false
 }
 
 /// pyro: the move into its column of the box `chain[0]` in a multi-column container's strip:
@@ -265,7 +307,7 @@ impl Geometry {
     /// (`Node::layout_child_of`), and Taffy the containing block of each
     /// hoisted box (`Node::oof_containing_block`).
     pub(crate) fn in_layout_tree(&self, doc: &BaseDocument, id: NodeId) -> bool {
-        if doc.try_root_element().is_some_and(|root| root.id == id) {
+        if doc.try_root_element().is_some_and(|root| root.id == id) || is_laid_out_foreign_object(doc, id) {
             return true;
         }
         let Some(node) = doc.get_node(id) else { return false };
@@ -2143,7 +2185,7 @@ fn holds_child(owner: NodeId, children: &[NodeId], child: NodeId) -> bool {
 /// layout child of its layout parent (by scanning the parent's lists;
 /// [`Geometry::in_layout_tree`] reads the list owner Blitz records instead).
 fn in_layout_tree(doc: &BaseDocument, id: NodeId) -> bool {
-    if doc.try_root_element().is_some_and(|root| root.id == id) {
+    if doc.try_root_element().is_some_and(|root| root.id == id) || is_laid_out_foreign_object(doc, id) {
         return true;
     }
     let Some(parent) = doc.get_node(id).and_then(|n| n.layout_parent.get()) else { return false };
