@@ -113,6 +113,10 @@ impl ElementCx<'_, '_> {
                 .context
                 .inline_column_range
                 .replace((!single && vertical.is_none()).then_some((self.node.id, fragment.start, fragment.end)));
+            let outer_transform_range = self
+                .context
+                .transform_column_range
+                .replace((!single).then_some((self.node.id, fragment.start, fragment.end)));
             // (A spanner's row, unclipped in the block axis, shows its spanner alone: not the
             // container's own lines, which are the columns', nor its marker, unless the row is
             // its first fragment: WPT css-multicol `multicol-list-item-005`,
@@ -135,7 +139,12 @@ impl ElementCx<'_, '_> {
             // below; a box a break goes through is sliced; a box another column holds is left to
             // it (`PaintContext::column_range`, `draw_paint_child`). (Vertical writing modes keep
             // the clip.)
-            let unclipped = !single && (vertical.is_none() || !columns.first_after_spanner.is_empty());
+            let has_vertical_post_frag = vertical.is_some()
+                && self.node.paint_children.borrow().as_deref().is_some_and(|children| {
+                    let tree = self.context.dom.as_ref().tree();
+                    children.iter().any(|&c| super::subtree_has_post_frag_offset(tree, c, true))
+                });
+            let unclipped = !single && (vertical.is_none() || !columns.first_after_spanner.is_empty() || has_vertical_post_frag);
             if unclipped {
                 self.context.layer_manager.maybe_pop_layer(scene, pushed);
             }
@@ -182,6 +191,7 @@ impl ElementCx<'_, '_> {
             // (Kept while the column's boxes paint too: an inline root below the container
             // records its positioned boxes for the column as the container's own lines do.)
             self.context.inline_column_range.set(outer_inline_range);
+            self.context.transform_column_range.set(outer_transform_range);
             if !unclipped {
                 self.context.layer_manager.maybe_pop_layer(scene, pushed);
             }

@@ -244,6 +244,10 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// pyro: while a multi-column inline root paints its lines in a column: the column's strip
     /// range (CSS px), for the positioned boxes left to their paint-tree entries.
     pub(crate) inline_column_range: std::cell::Cell<Option<(NodeId, f32, f32)>>,
+    /// pyro: active multi-column container and strip range `(container, start, end)` (logical
+    /// block-axis CSS px) for per-fragment CSS transforms in both horizontal and vertical writing
+    /// modes (`fragment_node_transform`).
+    pub(crate) transform_column_range: std::cell::Cell<Option<(NodeId, f32, f32)>>,
     /// Paint background colors and images (false: printing without them).
     pub backgrounds: bool,
     /// Print: text at its layout-unit x, not its box's whole-pixel x (Chromium keeps the fraction in the
@@ -421,6 +425,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             spanner_row_except: std::cell::Cell::new(None),
             hoisted_in_column: std::cell::Cell::new(false),
             inline_column_range: std::cell::Cell::new(None),
+            transform_column_range: std::cell::Cell::new(None),
             paint_clip: std::cell::Cell::new(Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY)),
             backgrounds: true,
             fractional_text_x: false,
@@ -891,19 +896,21 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             * self.combined_text_compression(node)
     }
 
-    /// pyro: per-fragment 2D CSS transform for a transformed element inside a horizontal
-    /// multi-column container (CSS Break 3 §5.4: each fragment is transformed individually
-    /// around its own fragment border box; a non-existing fragment in a later column that
-    /// still paints overflowing/out-of-flow descendants has block-size 0 at the column start).
+    /// pyro: per-fragment 2D CSS transform for a transformed element inside a multi-column
+    /// container (CSS Break 3 §5.4: each fragment is transformed individually around its own
+    /// fragment border box; a non-existing fragment in a later column that still paints
+    /// overflowing/out-of-flow descendants has block-size 0 at the column start).
     fn fragment_node_transform(&self, node: &Node) -> Option<Affine> {
-        let (container, start, end) = self.inline_column_range.get()?;
+        let (container, start, end) = self.transform_column_range.get()?;
         if node.id == container || node.transform().is_none() {
             return None;
         }
         let tree = self.dom.tree();
-        let sy = static_top_in_container(tree, container, node.id, false)?;
-        let size = node.final_layout().size;
-        let h = size.height;
+        let vertical = tree[container].vertical_column_fragments();
+        let is_vertical = vertical.is_some();
+        let sy = static_top_in_container(tree, container, node.id, is_vertical)?;
+        let phys_size = node.final_layout().size;
+        let h = if is_vertical { node.unrounded_layout().size.height } else { phys_size.height };
         let frag_top = if sy + h <= start {
             start
         } else if sy >= end {
@@ -918,17 +925,22 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             return None;
         }
         let styles = node.primary_styles()?;
-        let t = blitz_dom::resolve_2d_transform_for_size(styles.get_box(), size.width, frag_h)
+        let (t_w, t_h, shift) = if let Some((_, rtl)) = vertical {
+            let x_min = if rtl { phys_size.width - (local_frag_top + frag_h) } else { local_frag_top };
+            (frag_h, phys_size.height, Vec2::new(x_min as f64, 0.0))
+        } else {
+            (phys_size.width, frag_h, Vec2::new(0.0, local_frag_top as f64))
+        };
+        let t = blitz_dom::resolve_2d_transform_for_size(styles.get_box(), t_w, t_h)
             .unwrap_or(Affine::IDENTITY);
-        let shift = Vec2::new(0.0, local_frag_top as f64);
         let shifted = Affine::translate(shift) * t * Affine::translate(-shift);
         let [a, b, c, d, e, f] = shifted.as_coeffs();
         Some(Affine::new([a, b, c, d, e * self.scale, f * self.scale]))
     }
 
     /// pyro: local device-px clip rect for `id` corresponding to column strip `[start, end]`
-    /// of horizontal multi-column `container`, in `id`'s own coordinate space (after relative
-    /// offset / transform).
+    /// of multi-column `container`, in `id`'s own coordinate space (after relative offset /
+    /// transform).
     fn post_frag_local_clip(
         &self,
         container: NodeId,
@@ -939,6 +951,18 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     ) -> Option<Rect> {
         const CLIP_EXTENT: f64 = 1e4;
         let tree = self.dom.tree();
+        if let Some((_, rtl)) = tree[container].vertical_column_fragments() {
+            let sy = static_top_in_container(tree, container, id, true)?;
+            let w = tree[id].final_layout().size.width as f64;
+            let l0 = if unclipped_top || !start.is_finite() { -CLIP_EXTENT } else { (start - sy) as f64 };
+            let l1 = if end.is_finite() { (end - sy) as f64 } else { CLIP_EXTENT };
+            let (x0, x1) = if rtl {
+                ((w - l1).max(-CLIP_EXTENT) * self.scale, (w - l0).min(CLIP_EXTENT) * self.scale)
+            } else {
+                (l0.max(-CLIP_EXTENT) * self.scale, l1.min(CLIP_EXTENT) * self.scale)
+            };
+            return Some(Rect::new(x0, -CLIP_EXTENT, x1, CLIP_EXTENT));
+        }
         let sy = static_top_in_container(tree, container, id, false)?;
         let y0 = if unclipped_top || !start.is_finite() {
             -CLIP_EXTENT
@@ -7040,8 +7064,34 @@ impl ElementCx<'_, '_> {
         let overflow = layout(child_id).scrollable_overflow_rect.bottom().abs();
         // (A nested multi-column container may show content in any later column: its spanners'
         // overflow is not in its overflow rectangle.)
-        let bottom = if child.column_fragments().is_some() { f32::INFINITY } else { top + size.height.max(overflow) };
+        let mut bottom = if child.column_fragments().is_some() { f32::INFINITY } else { top + size.height.max(overflow) };
+        // pyro: an out-of-flow descendant whose containing block is `child_id` and whose
+        // negative block-start offset places it in earlier columns (`abspos-in-opacity-003`)
+        // must be painted (and clipped to `[start, end]`) in every column it reaches.
+        let mut oof_min_top = top;
+        if let Some(children) = child.paint_children.borrow().as_deref() {
+            for &gc_id in children {
+                let gc = &tree[gc_id];
+                if gc.is_out_of_flow() && gc.containing_block() == Some(child_id) {
+                    let gc_l = layout(gc_id);
+                    let gc_top = top + gc_l.location.y;
+                    let gc_bottom = gc_top + gc_l.size.height.max(gc_l.scrollable_overflow_rect.bottom().abs());
+                    if gc_top < oof_min_top {
+                        oof_min_top = gc_top;
+                    }
+                    if gc_bottom > bottom {
+                        bottom = gc_bottom;
+                    }
+                }
+            }
+        }
         const EPS: f32 = 0.01;
+        if oof_min_top < top - EPS && oof_min_top < end - EPS && bottom > start + EPS {
+            if top >= start - EPS && top < end - EPS && oof_min_top >= start - EPS {
+                return ColumnShare::Inside;
+            }
+            return ColumnShare::Cut;
+        }
         if top >= start - EPS && top < end - EPS {
             // (Starts in the column.)
             ColumnShare::Inside
@@ -7265,7 +7315,7 @@ impl ElementCx<'_, '_> {
                     let cloned_mark = self.context.cloned_box_painted.borrow().len();
                     self.draw_clone_fragment(scene, container, child_id, start, end, transform, false);
                     let vertical = self.context.dom.as_ref().tree()[container].vertical_column_fragments().is_some();
-                    if !vertical && subtree_has_post_frag_offset(self.context.dom.as_ref().tree(), child_id, true) {
+                    if subtree_has_post_frag_offset(self.context.dom.as_ref().tree(), child_id, true) {
                         let outer_post = self.context.post_frag_clip.replace(Some((
                             container,
                             start,
@@ -9611,7 +9661,7 @@ fn node_has_post_frag_offset(tree: &blitz_dom::NodeTree, id: NodeId) -> bool {
 }
 
 /// pyro: whether `root` (if `include_root`) or any paint descendant has a post-fragmentation offset.
-fn subtree_has_post_frag_offset(tree: &blitz_dom::NodeTree, root: NodeId, include_root: bool) -> bool {
+pub(super) fn subtree_has_post_frag_offset(tree: &blitz_dom::NodeTree, root: NodeId, include_root: bool) -> bool {
     if include_root && node_has_post_frag_offset(tree, root) {
         return true;
     }

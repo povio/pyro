@@ -774,6 +774,28 @@ impl Breaks {
                 start = end;
                 continue;
             }
+            // pyro: a monolithic row right after a repeated table header that is taller than the
+            // remaining room in any continuation column stays after the header in this column
+            // rather than leaving an empty header-only column (WPT css-break
+            // `table/repeated-section/tall-monolithic-after-repeated-header.tentative`).
+            if let Some(&(_, b)) = self.whole.iter().find(|&&(a, b)| {
+                a > start + EPSILON
+                    && a < limit - EPSILON
+                    && b > limit + EPSILON
+                    && (b - a) > (height - self.clone_room(a, height)) + EPSILON
+                    && self.repeats.iter().any(|r| {
+                        r.fits(height)
+                            && r.header.is_some_and(|h| (h.0 - start).abs() <= EPSILON && (h.1 - a).abs() <= EPSILON)
+                    })
+            }) {
+                let end = b.min(to);
+                run.columns.push((start, end.max(start)));
+                if end >= to - EPSILON {
+                    return run;
+                }
+                start = end;
+                continue;
+            }
             // pyro: a break that would leave the column nothing but the margins before it is none
             // (a monolithic box after a margin at the column's start is cut where the column ends,
             // not moved to the next column; WPT css-grid `alignment/grid-item-mixed-baseline-004`).
@@ -3884,12 +3906,20 @@ impl BaseDocument {
                 });
             } else {
                 found.floats.push((child_top, child_bottom));
-                // pyro: a monolithic float is not separated from its margins (Chromium does not
-                // truncate a float's margins at a break; WPT css-multicol `multicol-fill-balance-037`).
+                // pyro: a float is not separated from its margins (Chromium does not truncate a
+                // float's margins at a break; WPT css-multicol `multicol-fill-balance-037`,
+                // css-break `float-013`, `float-014.tentative`, `float-015.tentative`).
+                let m_top = layout.margin.top.max(0.0);
+                let m_bot = layout.margin.bottom.max(0.0);
                 if !fragmentable(child, &style) {
-                    let margin_box = (child_top - layout.margin.top.max(0.0), child_bottom + layout.margin.bottom.max(0.0));
+                    let margin_box = (child_top - m_top, child_bottom + m_bot);
                     found.strict.push(margin_box);
                     found.loose.push(margin_box);
+                } else if avoids_column_break_inside(&style) {
+                    found.strict.push((child_top - m_top, child_bottom + m_bot));
+                } else if m_bot > EPSILON {
+                    let unit_top = self.last_unit_top(child_id, child_top, child_bottom);
+                    found.strict.push((unit_top, child_bottom + m_bot));
                 }
             }
             let nested = is_multicol_style(&style) && !style.writing_mode.is_vertical();
@@ -4584,6 +4614,24 @@ impl BaseDocument {
                     }
                 }
             }
+            // pyro: CSS Break 3 § 5.2 — trailing bottom margin of the last flex line inside an
+            // auto-height flex container is truncated when an unforced break falls within it
+            // (WPT css-break `flexbox/single-line-row-flex-fragmentation-040`).
+            if let Some((last_bottom, last_m_bot, _, _)) = prev_row
+                && last_m_bot > EPSILON
+            {
+                let content_bottom = bottom - flex_layout.border.bottom - flex_layout.padding.bottom;
+                let gap_end = (last_bottom + last_m_bot).min(content_bottom);
+                if gap_end > last_bottom + EPSILON
+                    && (content_bottom - gap_end).abs() <= 0.5
+                    && flex_layout.border.bottom + flex_layout.padding.bottom <= EPSILON
+                    && flex_layout.scrollable_overflow_rect.bottom() <= flex_layout.size.height + EPSILON
+                    && flex_style.get_position().height == style::values::computed::Size::Auto
+                    && flex_style.get_position().min_height.is_auto()
+                {
+                    found.gaps.push((last_bottom, content_bottom));
+                }
+            }
         }
     }
 
@@ -4917,7 +4965,10 @@ impl BaseDocument {
     ) {
         use style::values::computed::BreakBetween as B;
         let mut has_captions = false;
-        let mut prev_cap: Option<(f32, f32)> = None;
+        let mut caption_ranges: Vec<(f32, f32, f32, f32)> = Vec::new();
+        let mut prev_cap: Option<(f32, f32, f32, bool)> = None;
+        let forces = |b: B| matches!(b, B::Column | B::Always);
+        let avoids = |b: B| matches!(b, B::Avoid | B::AvoidColumn);
         let table_children = self.nodes[child_id].layout_children.borrow().clone();
         if let Some(table_children) = table_children {
             for cap_id in table_children {
@@ -4933,14 +4984,31 @@ impl BaseDocument {
                 let cap_layout = cap.unrounded_layout();
                 let cap_top = child_top + cap_layout.location.y;
                 let cap_bottom = cap_top + cap_layout.size.height;
-                if let Some((prev_bottom, prev_margin)) = prev_cap.filter(|&(b, _)| cap_top >= b) {
-                    let margin = prev_margin.max(cap_layout.margin.top).max(0.0);
-                    let gap_start = (cap_top - margin).max(prev_bottom);
-                    if cap_top > gap_start + EPSILON {
-                        found.gaps.push((gap_start, cap_top));
+                caption_ranges.push((cap_top, cap_bottom, cap_layout.margin.top.max(0.0), cap_layout.margin.bottom.max(0.0)));
+                let cb = cap_style.get_box();
+                let cap_leaf = cap.layout_children.borrow().as_deref().is_none_or(|c| c.is_empty())
+                    && !cap.flags.is_inline_root();
+                if let Some((prev_bottom, prev_margin, prev_unit_top, prev_avoid_after)) = prev_cap {
+                    if forces(cb.break_before) {
+                        found.forced.push(cap_top - cap_layout.margin.top.max(0.0));
+                    }
+                    if (avoids(cb.break_before) || prev_avoid_after) && cap_top >= prev_bottom - EPSILON {
+                        let end = if cap_leaf { cap_bottom } else { self.first_unit_bottom(cap_id, cap_top) };
+                        found.strict.push((
+                            prev_unit_top.min(prev_bottom.min(cap_top) - 2.0 * EPSILON),
+                            end.max(cap_top + 2.0 * EPSILON),
+                        ));
+                    }
+                    if cap_top >= prev_bottom {
+                        let margin = prev_margin.max(cap_layout.margin.top).max(0.0);
+                        let gap_start = (cap_top - margin).max(prev_bottom);
+                        if cap_top > gap_start + EPSILON {
+                            found.gaps.push((gap_start, cap_top));
+                        }
                     }
                 }
-                prev_cap = Some((cap_bottom, cap_layout.margin.bottom));
+                let cap_unit_top = if cap_leaf { cap_top } else { self.last_unit_top(cap_id, cap_top, cap_bottom) };
+                prev_cap = Some((cap_bottom, cap_layout.margin.bottom, cap_unit_top, avoids(cb.break_after)));
                 found.bottom = found.bottom.max(cap_bottom);
                 if fragmentable(cap, &cap_style) {
                     Self::record_fragmentable_decorations(&cap_style, cap_layout, cap_top, cap_bottom, found);
@@ -4962,8 +5030,17 @@ impl BaseDocument {
             }
             return;
         }
-        let forces = |b: B| matches!(b, B::Column | B::Always);
-        let avoids = |b: B| matches!(b, B::Avoid | B::AvoidColumn);
+        let mut table_box_top = child_top;
+        let mut table_box_bottom = child_bottom;
+        let last_band_end = bands[bands.len() - 1].1;
+        for &(cap_top, cap_bottom, cap_m_top, cap_m_bot) in &caption_ranges {
+            if cap_bottom <= bands[0].0 + EPSILON {
+                table_box_top = table_box_top.max((cap_bottom + cap_m_bot).min(bands[0].0));
+            }
+            if cap_top >= last_band_end - EPSILON {
+                table_box_bottom = table_box_bottom.min((cap_top - cap_m_top).max(last_band_end));
+            }
+        }
         let contains_layout = style
             .get_box()
             .used_containment()
@@ -5081,13 +5158,23 @@ impl BaseDocument {
             }
         }
 
+        let trailing_spacing_only = style.get_inherited_table().border_collapse
+            == style::computed_values::border_collapse::T::Separate
+            && layout.border.bottom + layout.padding.bottom <= EPSILON
+            && table_box_bottom > bands[bands.len() - 1].1 + EPSILON;
+        if trailing_spacing_only {
+            found.gaps.push((bands[bands.len() - 1].1, table_box_bottom));
+        }
+
         if parts.is_empty() {
             for &band in &bands {
                 found.strict.push(band);
                 found.loose.push(band);
             }
-            found.strict.push((child_top, bands[0].1));
-            found.strict.push((bands[bands.len() - 1].0, child_bottom));
+            found.strict.push((table_box_top, bands[0].1));
+            if !trailing_spacing_only {
+                found.strict.push((bands[bands.len() - 1].0, table_box_bottom));
+            }
         } else {
             for &(cell_id, cell_top, whole, _) in &parts {
                 let cell_layout = self.nodes[cell_id].unrounded_layout();
@@ -5109,10 +5196,14 @@ impl BaseDocument {
                 crate::util::ensure_stack(|| self.collect_breaks(cell_id, cell_top, found, None, trims));
             }
             let last = bands.len() - 1;
-            found.strict.push((child_top, if whole_bands[0] { bands[0].1 } else { bands[0].0 + 2.0 * EPSILON }));
-            found.strict.push((if whole_bands[last] { bands[last].0 } else { bands[last].1 - 2.0 * EPSILON }, child_bottom));
+            found.strict.push((table_box_top, if whole_bands[0] { bands[0].1 } else { bands[0].0 + 2.0 * EPSILON }));
+            if !trailing_spacing_only {
+                found.strict.push((if whole_bands[last] { bands[last].0 } else { bands[last].1 - 2.0 * EPSILON }, table_box_bottom));
+            }
         }
-        if let Some(repeat) = self.table_repeated_sections(child_id, child_top, found.container) {
+        if let Some(mut repeat) = self.table_repeated_sections(child_id, child_top, found.container) {
+            repeat.top = table_box_top;
+            repeat.bottom = table_box_bottom;
             found.repeats.push(repeat);
         }
     }
