@@ -190,6 +190,50 @@ fn is_carousel_tab_stop(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId
     layout.has_scroll_marker_group(dom, el) && is_keyboard_focusable_scroller(layout, dom, el) && !layout.style().is_inert(dom, el)
 }
 
+/// Chrome's `KeyboardFocusableScrollers`: a scroll container with something to scroll is a stop
+/// of sequential focus navigation when it has no focusable descendants (in its flat tree).
+fn is_scroller_tab_stop(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> bool {
+    if !is_keyboard_focusable_scroller(layout, dom, el) || layout.style().is_inert(dom, el) {
+        return false;
+    }
+    if layout.has_scroll_marker_group(dom, el) {
+        return true;
+    }
+    !has_focusable_flat_descendant(layout, dom, el)
+}
+
+fn has_focusable_flat_descendant(layout: &pyro_dom::layout::Layout, dom: &Dom, root: NodeId) -> bool {
+    let mut stack = Vec::new();
+    let push_children = |parent: NodeId, stack: &mut Vec<NodeId>| {
+        if let Some(sr) = dom.shadow_root(parent).ok().flatten() {
+            if let Ok(ch) = dom.children(sr) {
+                stack.extend(ch);
+            }
+            return;
+        }
+        if dom.element(parent).is_ok_and(|e| e.is_html() && &*e.name.local == "slot") {
+            let assigned = dom.assigned_nodes(parent, false).unwrap_or_default();
+            if !assigned.is_empty() {
+                stack.extend(assigned);
+                return;
+            }
+        }
+        if let Ok(ch) = dom.children(parent) {
+            stack.extend(ch);
+        }
+    };
+    push_children(root, &mut stack);
+    while let Some(node) = stack.pop() {
+        if dom.element(node).is_ok() {
+            if is_focusable_area(layout, dom, node) || default_summary_stop(layout, dom, node) {
+                return true;
+            }
+            push_children(node, &mut stack);
+        }
+    }
+    false
+}
+
 thread_local! {
     /// The `focusVisible` member of the `focus(options)` being run, if given.
     static FOCUS_VISIBLE_OPTION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
@@ -3506,7 +3550,7 @@ fn focus_next(page: &Rc<PageDom>, _from: NodeId, backward: bool) {
         let layout = page.layout();
         let dom = page.dom.borrow();
         let doc = page.document();
-        let area = |n: NodeId| is_focusable_area(&layout, &dom, n) || default_summary_stop(&layout, &dom, n) || is_carousel_tab_stop(&layout, &dom, n);
+        let area = |n: NodeId| is_focusable_area(&layout, &dom, n) || default_summary_stop(&layout, &dom, n) || is_scroller_tab_stop(&layout, &dom, n);
         let step = |cur: Option<NodeId>| dom.sequential_focus_target_with_layout(doc, cur, backward, &area, &layout);
         // HTML "sequential focus navigation starting point": with nothing focused, the node a
         // text directive scrolled to (still in the document) is where the Tab starts from.

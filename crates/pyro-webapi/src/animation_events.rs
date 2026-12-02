@@ -783,7 +783,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 // (unless script controls it: then its object's state does).
                 // (Its timeline may have changed: `animation-timeline` is not part of the run.)
                 known.driven = timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index);
-                if scripted_ids.contains(&known.id) {
+                if scripted_ids.contains(&known.id) || state.listed.get() {
                     let text = known.driven.then(|| timeline_text_of(style, &dom, el, pseudo, animation.index)).flatten();
                     if text != known.timeline_text {
                         known.timeline_text = text;

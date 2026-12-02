@@ -2731,7 +2731,7 @@ pub fn is_menu_list(e: &crate::node::ElementData) -> bool {
 /// its host. Slot assignment is not modeled (pyro-dom has no assigned-slot
 /// state), so a slotted node takes its DOM parent.
 pub(crate) fn flat_tree_parent_element(dom: &Dom, idx: u32) -> Option<u32> {
-    if let Ok(Some(slot)) = dom.assigned_slot(dom.id_of(idx)) {
+    if let Some(slot) = dom.assigned_slot_any(dom.id_of(idx)) {
         if let Ok(s_idx) = dom.check(slot) {
             return Some(s_idx);
         }
