@@ -282,8 +282,18 @@ impl MediaState {
                 let p = self
                     .mse
                     .as_ref()
-                    .and_then(|m| m.buffered.iter().find(|&&(a, b)| a <= p0 && p0 < b))
-                    .map_or(p, |&(a, b)| p.clamp(a, b));
+                    .and_then(|m| {
+                        let fudge = m.presentation.seek_fudge();
+                        let idx = m.buffered.iter().position(|&(a, b)| a <= p0 && p0 < b)?;
+                        let (a, mut b) = m.buffered[idx];
+                        let mut k = idx + 1;
+                        while k < m.buffered.len() && m.buffered[k].0 - fudge <= b {
+                            b = b.max(m.buffered[k].1);
+                            k += 1;
+                        }
+                        Some((a, b))
+                    })
+                    .map_or(p, |(a, b)| p.clamp(a, b));
                 if self.duration.is_finite() {
                     p.clamp(0.0, self.duration)
                 } else {

@@ -174,6 +174,7 @@ pub struct TrackBuffer {
     /// The longest frame this track has held: Chrome's fudge room around buffered data is twice
     /// the largest interbuffer distance seen (it never shrinks when frames are removed).
     max_duration: f64,
+    max_reorder: f64,
 }
 
 impl TrackBuffer {
@@ -187,13 +188,14 @@ impl TrackBuffer {
             end: 0.,
             sample_bytes: 0,
             max_duration: 0.,
+            max_reorder: 0.,
         }
     }
 
-    /// Twice the longest frame held so far: how far from buffered data a position still counts as
-    /// inside it (`SourceBufferRange::CanSeekTo`).
+    /// Twice the longest frame held so far (or the B-frame reorder depth for reordered video):
+    /// how far from buffered data a position still counts as inside it (`SourceBufferRange::CanSeekTo`).
     pub fn fudge_room(&self) -> f64 {
-        2. * self.max_duration
+        (2. * self.max_duration).max(self.max_reorder)
     }
 
     pub fn track(&self) -> &Track {
@@ -277,6 +279,7 @@ impl TrackBuffer {
         self.group_highest = Some(self.group_highest.unwrap_or(end).max(end));
         self.end = self.end.max(end);
         self.max_duration = self.max_duration.max(sample.duration);
+        self.max_reorder = self.max_reorder.max((sample.pts - sample.dts).abs());
         self.sample_bytes += sample.data.len();
         let index = self.samples.partition_point(|v| v.sample.dts <= sample.dts);
         self.samples.insert(index, BufferedSample { sample, config: self.config.clone() });
