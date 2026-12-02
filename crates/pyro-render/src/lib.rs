@@ -1979,8 +1979,7 @@ impl Renderer {
         // (Painting knows where the page lands in the image's pixels: see `paint_scene_for_device`.)
         anyrender_svg::with_text_threshold(threshold, || {
             blitz_paint::with_glyph_grid(transform, subpixel, || {
-                for transition in &mut transitions { transition.capture(doc, &mut timings.transition_live_recordings, threshold); }
-                for transition in &mut transitions { transition.install(doc); }
+                transition_frame::apply_transitions(doc, &mut transitions, &mut timings.transition_live_recordings, threshold);
                 blitz_paint::paint_scene_for_device(&mut page, doc, dpr, extent_w, extent_h, 0, 0, transform);
             });
         });
@@ -2345,7 +2344,22 @@ impl Renderer {
     }
 
     pub fn capture_transition_budgeted(&mut self, page: u64, root: u64, old: bool, remaining_pixels: u64, work: &mut u64, recordings: &mut usize) -> Option<Vec<TransitionBox>> {
+        self.capture_transition_budgeted_with_frames(page, root, old, remaining_pixels, work, recordings, &[])
+    }
+
+    pub fn capture_transition_budgeted_with_frames(
+        &mut self,
+        page: u64,
+        root: u64,
+        old: bool,
+        remaining_pixels: u64,
+        work: &mut u64,
+        recordings: &mut usize,
+        child_transitions: &[pyro_dom::geometry::TransitionFrame],
+    ) -> Option<Vec<TransitionBox>> {
         if *work == 0 || (old && remaining_pixels == 0) { return None; }
+        let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
+        let subpixel = self.subpixel_text_positioning;
         let mirror = self.mirrors.get_mut(&page)?;
         if mirror.doc.tree().len() > 16_384 { return None; }
         let mut saved = Vec::new();
@@ -2358,8 +2372,27 @@ impl Renderer {
                 }
             }
         }
+        let mut resolved = Vec::new();
+        if old && !child_transitions.is_empty() {
+            transition_frame::resolve_children(&mirror.doc, child_transitions, &mut resolved, &mut 16_384, 0);
+            if !resolved.is_empty() {
+                let mut allowance = pyro_dom::geometry::TransitionAllowance {
+                    pixels: remaining_pixels.min(SVG_CANVAS_MAX_PIXELS as u64),
+                    work: *work,
+                };
+                anyrender_svg::with_text_threshold(threshold, || {
+                    blitz_paint::with_glyph_grid(Affine::IDENTITY, subpixel, || {
+                        transition_frame::apply_transitions_with_allowance(&mut mirror.doc, &mut resolved, &mut allowance, recordings, threshold);
+                    });
+                });
+                *work = allowance.work;
+            }
+        }
         let result = self.capture_scrolled_transition(page, root, old, remaining_pixels, work, recordings);
         let mirror = self.mirrors.get_mut(&page)?;
+        for transition in &resolved {
+            transition.clear(&mut mirror.doc);
+        }
         for (id, offset) in saved.into_iter().rev() {
             if let Some(node) = mirror.doc.get_node_mut(id) { *node.scroll_offset_mut() = offset; }
         }

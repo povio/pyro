@@ -994,6 +994,29 @@ pub(crate) fn update_same_origin_frame_documents_of(
     update_frame_documents_of(frames, main, Some(&selected))
 }
 
+/// [`update_frame_documents_of`] for all descendant frames of `root` (including cross-origin
+/// ones), used before a compositor-side view-transition old-state capture.
+pub(crate) fn update_descendant_frame_documents_of(
+    frames: &frames::FrameHost,
+    main: Option<&Rc<pyro_webapi::PageDom>>,
+    root: frames::FrameKey,
+) -> Vec<pyro_dom::geometry::TransitionFrame> {
+    let mut selected: Vec<frames::FrameKey> = Vec::new();
+    let mut stack = vec![root];
+    while let Some(parent) = stack.pop() {
+        for child in frames.child_keys(parent) {
+            if !selected.contains(&child) {
+                selected.push(child);
+                stack.push(child);
+            }
+        }
+    }
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    update_frame_documents_of(frames, main, Some(&selected))
+}
+
 /// Browser-thread state: the loop state type for [`EventLoop`].
 pub struct Browser {
     /// Dropped (or handed to [`BrowserThread::return_engine`]'s slot) by

@@ -976,6 +976,12 @@ pub trait PageHooks {
     /// in them, of this document's origin are rendered: a frame of another origin is not painted
     /// (HTML-in-Canvas privacy), and rendering it would show how long it takes to a page.
     fn refresh_frame_documents(&self, _owners: &[NodeId]) {}
+    /// View Transitions: refreshes all descendant frame documents (including cross-origin ones)
+    /// before capturing a document's old transition state, returning any active child-frame
+    /// transition frames so they are painted into the parent's old snapshot.
+    fn refresh_transition_frame_documents(&self) -> Vec<pyro_dom::geometry::TransitionFrame> {
+        Vec::new()
+    }
     /// HTML "secure context" for this document, ancestors included (the embedder knows the frame
     /// chain); `None` when it cannot tell (the document's own URL decides then).
     fn is_secure_context(&self) -> Option<bool> {
