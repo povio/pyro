@@ -6242,6 +6242,29 @@ impl Browser {
     /// "stop loading" cancels the frame's ongoing navigation and aborts its
     /// document.
     pub(crate) fn stop_loading(&mut self, page: FrameKey) {
+        // pyro: HTML § 7.4.6 "stop loading a navigable": stop descendant navigables too
+        // (WPT iframe-initially-empty-is-updated.html).
+        let children: Vec<FrameKey> = self
+            .page(page.page)
+            .and_then(|p| {
+                let parent_id = p.frames.frame(page)?.id;
+                Some(
+                    p.frames
+                        .keys()
+                        .into_iter()
+                        .filter(|&k| {
+                            k != page && p.frames.frame(k).is_some_and(|f| f.parent.as_ref() == Some(&parent_id))
+                        })
+                        .collect(),
+                )
+            })
+            .unwrap_or_default();
+        for child in children {
+            if let Some(state) = self.doc(child) {
+                state.nav.abort_document();
+            }
+            self.stop_loading(child);
+        }
         if self.doc(page).is_some_and(|d| d.pending_loader().is_some()) {
             // The cancelled navigation's activation goes with it.
             if let Some(state) = self.doc(page) {

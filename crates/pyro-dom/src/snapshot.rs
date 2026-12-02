@@ -310,6 +310,11 @@ trait Sink {
     fn open(&mut self, key: u64, tag: &str, name: &QualName, attrs: &[RAttr<'_>], marked: bool, void: bool);
     fn close(&mut self, tag: &str);
     fn text(&mut self, key: u64, text: &str, kind: TextKind);
+    /// Whether this sink builds a DOM tree directly (so JS-appended children of non-replaced HTML
+    /// void elements like `<col>` can be preserved).
+    fn preserves_void_children(&self) -> bool {
+        false
+    }
 }
 
 struct HtmlSink<'a> {
@@ -472,6 +477,9 @@ impl TreeSink {
 }
 
 impl Sink for TreeSink {
+    fn preserves_void_children(&self) -> bool {
+        true
+    }
     fn doctype(&mut self, _name: &str) {}
     fn open(&mut self, key: u64, _tag: &str, name: &QualName, attrs: &[RAttr<'_>], marked: bool, void: bool) {
         // (The engine's attributes come under their nonce names from the walk.)
@@ -1041,7 +1049,11 @@ impl Dom {
                     }
                     attrs.extend(page.into_iter().filter(|a| page_attribute_allowed(&a.name, &engine, &nonce)));
                     let tag = self.serialized_tag(n);
-                    let void = html && is_void(local);
+                    let void = html
+                        && is_void(local)
+                        && (!sink.preserves_void_children()
+                            || self.n(n).first_child == NIL
+                            || matches!(local, "img" | "input" | "br" | "wbr" | "embed"));
                     sink.open(render_key(id), &tag, &e.name, &attrs, mark == Some(n), void);
                     if single {
                         return;
