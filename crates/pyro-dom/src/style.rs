@@ -2181,6 +2181,7 @@ impl StyleEngine {
         self.sheets.is_empty()
             && self.adopted.is_empty()
             && self.style_override.borrow().is_none()
+            && self.animation_stamp().is_none_or(|s| s == 0)
             && (!dom.has_resource_events() || self.unregistered_style_elements(dom).is_empty())
     }
 

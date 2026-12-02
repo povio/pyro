@@ -7334,15 +7334,13 @@ impl Layout {
         };
         // Fast path for `getComputedStyle(el, '::before' | '::after').content`
         // (called by Playwright on every element during accessible-name walks):
-        // when no author stylesheets exist, or when Stylo recorded no generated
-        // `::before`/`::after` boxes in the document (and no pseudo transition
-        // targets `content`), `content` is always `"none"` without running a
-        // full Stylo pseudo-element cascade.
+        // when no author stylesheets exist (and no pseudo transition targets
+        // `content`), `content` is always `"none"` without running a full Stylo
+        // pseudo-element cascade.
         if let Some(p) = timing_pseudo {
             if name.eq_ignore_ascii_case("content")
-                && (self.style.has_no_author_sheets(dom)
-                    || (!self.style.may_have_generated_before_after(dom)
-                        && self.style.pseudo_transition_value(el, p, "content").is_none()))
+                && self.style.has_no_author_sheets(dom)
+                && self.style.pseudo_transition_value(el, p, "content").is_none()
             {
                 return "none".into();
             }

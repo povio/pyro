@@ -367,9 +367,17 @@ impl crate::document::BaseDocument {
         if !self.container_unit_nodes.is_empty() {
             let nodes = &self.nodes;
             self.container_unit_nodes.retain(|id| {
-                nodes
-                    .get(*id)
-                    .is_some_and(|node| node.primary_styles().is_some_and(|s| uses_container_units(&s)))
+                nodes.get(*id).is_some_and(|node| {
+                    node.primary_styles().is_some_and(|s| uses_container_units(&s))
+                        || node.borrow_data().is_some_and(|d| {
+                            d.styles
+                                .pseudos
+                                .as_array()
+                                .iter()
+                                .flatten()
+                                .any(|s| uses_container_units(s))
+                        })
+                })
             });
         }
         // pyro: restyled elements that lost `contain-intrinsic-size: auto` forget their remembered
@@ -3875,7 +3883,15 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 if has_document_effects(style) {
                     self.effect_nodes.lock().unwrap().push(el.id);
                 }
-                if uses_container_units(style) {
+                if uses_container_units(style)
+                    || data
+                        .styles
+                        .pseudos
+                        .as_array()
+                        .iter()
+                        .flatten()
+                        .any(|s| uses_container_units(s))
+                {
                     self.container_unit_nodes.lock().unwrap().push(el.id);
                 }
                 if !style.slow_clone_text_box_trim().is_empty() {

@@ -287,6 +287,7 @@ impl NetProvider for Provider {
         }
         let defer_this = self.defer_failed
             && !inline
+            && !counted
             && matches!(
                 options.destination,
                 blitz_traits::net::Destination::Image | blitz_traits::net::Destination::Font
@@ -451,7 +452,11 @@ impl Bridge {
                     arrived.push((item.handler, item.url, meta, bytes, false));
                 }
                 _ => {
-                    still_pending.push(item);
+                    if fetcher.defers(&item.url, &item.options) {
+                        still_pending.push(item);
+                    } else {
+                        arrived.push((item.handler, item.url.clone(), Meta::of(&item.url), Bytes::new(), false));
+                    }
                 }
             }
         }

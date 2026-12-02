@@ -2805,7 +2805,12 @@ impl PageDom {
     /// When `false`, skipping `synced_geometry_source` avoids instantiating
     /// Blitz/Stylo/Parley on pages that never query layout or take screenshots.
     fn may_have_layout_resources(&self, dom: &Dom, layout: &pyro_dom::layout::Layout) -> bool {
-        if self.font_loads.get() > 0 || dom.inline_url_seen() || dom.inline_transitions_seen() || layout.images_pending_as_laid_out() {
+        if self.font_loads.get() > 0
+            || dom.inline_url_seen()
+            || dom.inline_transitions_seen()
+            || layout.images_pending_as_laid_out()
+            || !self.images.borrow().is_empty()
+        {
             return true;
         }
         let style = layout.style();
@@ -2820,6 +2825,7 @@ impl PageDom {
             let mut i = 0;
             while i + 4 <= b.len() {
                 if (b[i].eq_ignore_ascii_case(&b'u') && b[i..i + 4].eq_ignore_ascii_case(b"url("))
+                    || (i + 6 <= b.len() && b[i].eq_ignore_ascii_case(&b's') && (b[i..i + 6].eq_ignore_ascii_case(b"sticky") || (i + 7 <= b.len() && b[i..i + 7].eq_ignore_ascii_case(b"scroll-"))))
                     || (i + 10 <= b.len() && b[i].eq_ignore_ascii_case(&b'i') && b[i..i + 10].eq_ignore_ascii_case(b"image-set("))
                     || (i + 7 <= b.len() && b[i] == b'@' && (b[i..i + 7].eq_ignore_ascii_case(b"@import") || (i + 10 <= b.len() && b[i..i + 10].eq_ignore_ascii_case(b"@font-face"))))
                     || (i + 10 <= b.len() && b[i].eq_ignore_ascii_case(&b't') && b[i..i + 10].eq_ignore_ascii_case(b"transition"))
