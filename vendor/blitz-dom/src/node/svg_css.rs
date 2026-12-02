@@ -1848,6 +1848,24 @@ impl<'a> Writer<'a> {
                 // cleared via `baseVal.clear()`) must not block inheritance from a template.
                 continue;
             }
+            // pyro: `data:image/svg+xml,...#view` on `<image>`/`<feImage>`: usvg ignores fragments on
+            // data URLs, so apply `#view` / `#svgView(...)` to the embedded SVG source directly.
+            if is_svg
+                && matches!(tag, "image" | "feImage")
+                && local == "href"
+                && let Some((base_data, fragment)) = attr.value.trim().rsplit_once('#')
+                && !fragment.is_empty()
+                && base_data.get(..18).is_some_and(|p| p.eq_ignore_ascii_case("data:image/svg+xml"))
+                && let Some((header, payload)) = base_data.split_once(',')
+                && !header.to_ascii_lowercase().contains(";base64")
+            {
+                let decoded = percent_encoding::percent_decode_str(payload).decode_utf8_lossy();
+                if let Some(rewritten) = super::svg::apply_svg_fragment(&decoded, fragment) {
+                    let encoded = percent_encoding::utf8_percent_encode(&rewritten, percent_encoding::NON_ALPHANUMERIC).to_string();
+                    self.write_attr(&attr.name, &format!("{header},{encoded}"), None);
+                    continue;
+                }
+            }
             if is_svg && matches!(tag, "image" | "feImage") && local == "href" && !attr.value.starts_with('#') && !attr.value.get(..5).is_some_and(|prefix| prefix.eq_ignore_ascii_case("data:")) && styles.as_ref().is_some_and(|style| crate::util::image_unoriented(style)) {
                 self.write_attr(&attr.name, &format!("pyro-unoriented:{}", attr.value), None);
                 continue;

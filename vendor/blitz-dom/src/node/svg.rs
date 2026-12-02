@@ -570,6 +570,19 @@ impl SvgImageData {
             },
             None => (self, text),
         };
+        // pyro: W3C Media Fragment spatial percent crop (`#xywh=percent:x,y,w,h`) on an SVG with
+        // explicit zero width or height yields a zero-size crop (degenerate viewBox -> renders nothing).
+        if let Some(frag) = raw_fragment
+            && frag.split('&').any(|part| {
+                part.strip_prefix("xywh=percent:")
+                    .is_some_and(|coords| coords.split(',').count() == 4)
+            })
+            && (svg.intrinsic_width() == Some(0.0) || svg.intrinsic_height() == Some(0.0))
+        {
+            svg.intrinsic_dimensions.degenerate_view_box = true;
+            svg.inline_source = None;
+            return svg;
+        }
         // pyro: so does one with a zero `width` or `height` (no natural ratio), as Blink draws it:
         // the concrete object size is its viewport, unscaled (a `width="0" height="20"` circle of
         // `r="50%"` stretched to 350x250 is a circle; WPT css-grid
@@ -685,6 +698,15 @@ fn valid_view_box(value: &str) -> Option<String> {
         return None;
     };
     (w >= 0.0 && h >= 0.0).then(|| format!("{x} {y} {w} {h}"))
+}
+
+/// pyro: applies a `#view` or `#svgView(...)` fragment to an SVG document string.
+pub(crate) fn apply_svg_fragment(source: &str, fragment: &str) -> Option<String> {
+    if is_svg_view_fragment(fragment) {
+        with_svg_view(source, fragment)
+    } else {
+        with_view(source, fragment)
+    }
 }
 
 /// pyro: `source` with its root showing the `<view>` whose id is `fragment`: the root takes the

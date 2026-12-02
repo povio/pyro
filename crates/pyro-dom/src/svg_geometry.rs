@@ -1971,16 +1971,46 @@ pub struct MotionPath {
     points: Vec<(f64, f64)>,
 }
 
+/// Extracts the path data string from an inline `style` declaration `d: path("...")` / `d: path('...')`.
+fn extract_css_d_path(style: &str) -> Option<String> {
+    for decl in style.split(';') {
+        let Some((name, val)) = decl.split_once(':') else { continue };
+        if !name.trim().eq_ignore_ascii_case("d") {
+            continue;
+        }
+        let val = val.trim();
+        let rest = val
+            .strip_prefix("path(")
+            .or_else(|| val.get(..5).filter(|p| p.eq_ignore_ascii_case("path(")).map(|_| &val[5..]))?;
+        let inner = rest.trim().strip_suffix(')')?.trim();
+        let (q, body) = if let Some(b) = inner.strip_prefix('"').and_then(|s| s.strip_suffix('"')) {
+            ('"', b)
+        } else if let Some(b) = inner.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) {
+            ('\'', b)
+        } else {
+            return None;
+        };
+        let _ = q;
+        return Some(body.replace("\\\"", "\"").replace("\\'", "'").replace("\\\\", "\\"));
+    }
+    None
+}
+
 impl MotionPath {
     /// The path of path data `data`; None when it has no `moveto` (an error: the animation has no effect).
     pub fn parse(data: &str) -> Option<MotionPath> {
         MotionPath::from_path(parse_shape_path(data))
     }
 
-    /// The path of the shape `el` (`path`'s `d`, else the equivalent path of a basic shape).
+    /// The path of the shape `el` (`path`'s CSS `d` or `d` attribute, else the equivalent path of a basic shape).
     pub fn of_element(dom: &Dom, el: NodeId) -> Option<MotionPath> {
         let tag = local_name(dom, el)?;
         if tag == "path" {
+            if let Some(style) = dom.get_attribute(el, "style").ok().flatten() {
+                if let Some(d) = extract_css_d_path(style) {
+                    return MotionPath::parse(&d);
+                }
+            }
             return MotionPath::parse(dom.get_attribute(el, "d").ok().flatten()?);
         }
         MotionPath::from_path(shape_path(dom, el, &tag, true, |name| attr(dom, el, name))?)
