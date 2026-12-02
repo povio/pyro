@@ -1194,6 +1194,7 @@ impl Realm {
         }
         // A shape holds its structure, and the structure the global: release
         // them, and wrap with the prototype from now on.
+        inner.last_wrap.set((TypeId::of::<()>(), 0, ptr::null(), ptr::null_mut(), ptr::null()));
         let classes = inner.populated.borrow().len().max(inner.shapes.borrow().len());
         let shapes = std::mem::replace(&mut *inner.shapes.borrow_mut(), vec![NO_SHAPE; classes]);
         if let Some(release) = spi.wrapper_shape_release {
