@@ -3532,6 +3532,19 @@ impl Browser {
         Some((dom, guard))
     }
 
+    fn take_popup_post(&mut self, page: FrameKey, url: &str) -> Option<(Vec<u8>, String)> {
+        if page.child.is_some() || self.popup_posts.is_empty() {
+            return None;
+        }
+        let creator = self.page(page.page).and_then(|p| p.popup_creator);
+        let at = self
+            .popup_posts
+            .iter()
+            .position(|(opener, target_url, _)| target_url == url && creator.is_none_or(|c| c == *opener))?;
+        let (_, _, post) = self.popup_posts.remove(at);
+        Some(post)
+    }
+
     /// Starts fetching a document for a non-blank navigation.
     pub(crate) fn start_document_fetch(
         &mut self,
@@ -3626,11 +3639,17 @@ impl Browser {
                 reload: matches!(history, HistoryHandling::Reload),
                 history: opts.reason == crate::NavigationReason::History || matches!(history, HistoryHandling::Traverse),
                 prerender: delayed_prerender,
-                user_activated: self.doc(page).is_some_and(|p| p.nav.directive_gesture.get() == Some(true)),
+                user_activated: self.doc(page).is_some_and(|p| {
+                    p.main_frame
+                        .page_dom
+                        .as_ref()
+                        .and_then(|d| d.take_next_navigation_user_activated())
+                        .unwrap_or_else(|| p.nav.directive_gesture.get() == Some(true))
+                }),
             }),
             parser_priority: false,
             credentials: None,
-            post: opts.post.clone(),
+            post: opts.post.clone().or_else(|| self.take_popup_post(page, &opts.url)),
             url: opts.url.clone(),
             kind: if page.child.is_some() { ResourceKind::Iframe } else { ResourceKind::Document },
             page: page.page,

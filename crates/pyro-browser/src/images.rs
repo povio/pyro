@@ -208,6 +208,28 @@ impl Browser {
             self.scheduler().post(TaskSource::Networking, move |b| done(b, Err(error)));
             return None;
         }
+        if layout && request.kind == ResourceKind::Image {
+            let embed_or_object = self.doc(frame).and_then(|state| {
+                let page = state.main_frame.page_dom.clone()?;
+                let dom = page.dom.borrow();
+                let mut kind = None;
+                for (node, i) in &state.images.entries {
+                    if i.url != request.url || !dom.is_alive(*node) || dom.is_connected(*node) != Ok(true) {
+                        continue;
+                    }
+                    let Ok(el) = dom.element(*node) else { continue };
+                    match &*el.name.local {
+                        "embed" => kind = Some(ResourceKind::Embed),
+                        "object" => kind = Some(ResourceKind::Object),
+                        _ => return None,
+                    }
+                }
+                kind
+            });
+            if let Some(kind) = embed_or_object {
+                request.kind = kind;
+            }
+        }
         // The layout engine's request for the image of a connected `<img>` makes no Resource Timing
         // entry of its own (it asks as a CSS `url()` does, initiator "css"): the element's own load has
         // it, and a second one made the document's resource entries count the image twice (WPT
@@ -777,7 +799,18 @@ impl Browser {
             }
             // pyro: an image in the list of available images (HTML "update the image data" step
             // 7): completely available without a fetch; `load` fires in a task.
+            // Still check CSP `img-src` (including report-only policies, WPT post-redirect-stacktrace).
             Source::Url(url) if available.is_some() => {
+                if let Ok(parsed) = url::Url::parse(&url) {
+                    let check = pyro_net::csp::CspRequest::new(parsed, pyro_net::csp::RequestDest::Image);
+                    if pyro_webapi::csp::check_request(&bindings, check, None).is_err() {
+                        bindings.note_blocked_image(node, &url);
+                        bindings.set_image_state(node, Some(raw_src.as_deref().unwrap_or("")), false);
+                        bindings.keep_loading_image(node, true);
+                        self.image_error_task(page, loader, &bindings, node);
+                        return;
+                    }
+                }
                 let image = available.expect("available");
                 let generation = {
                     let mut guard = self.doc_mut(page).expect("page");

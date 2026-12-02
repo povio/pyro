@@ -1236,7 +1236,7 @@ impl Hooks {
                 && host.named_frame(page, name).is_none()
             {
                 if let Some(dom) = host.page_dom(page) {
-                    if pyro_webapi::navigate_named_popup(&dom, name, &request.url) {
+                    if pyro_webapi::navigate_named_popup(&dom, name, &request.url, request.user_initiated) {
                         return;
                     }
                 }
@@ -1538,6 +1538,24 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
     let mut popup_script = None;
     if opens_context && request.method == "GET" {
         if let Some(source) = javascript_url_source(&request.url) {
+            // If targeting an existing named popup, check initiator & target CSP on that popup
+            // instead of opening a new window.
+            if let Some(name) = request.target.as_deref().filter(|n| !n.eq_ignore_ascii_case("_blank")) {
+                if let Some(dom) = b.doc(page).and_then(|p| p.main_frame.page_dom.clone()) {
+                    if let Some(target_dom) = pyro_webapi::named_popup_page(&dom, name) {
+                        if target_dom.origin_key() == dom.origin_key()
+                            && initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&request.url))
+                        {
+                            let same_doc = initiator.as_ref().is_some_and(|i| Rc::ptr_eq(&i.page, &target_dom));
+                            if !same_doc {
+                                let _ = pyro_webapi::csp::NavigationInitiator::of(&target_dom)
+                                    .allows_javascript_url(&request.url);
+                            }
+                        }
+                        return;
+                    }
+                }
+            }
             // A blocked script does not run; the popup still opens, on about:blank.
             let allowed = initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&request.url));
             let realm = request.popup.as_ref().and_then(|ticket| {
@@ -1576,6 +1594,13 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
         let target = named.unwrap_or(page);
         let realm = b.doc(target).and_then(|p| p.main_frame.main_realm().cloned());
         let target_dom = b.doc(target).and_then(|p| p.main_frame.page_dom.clone());
+        // CSP `script-src-elem` of the target document (if different from the initiator).
+        if let Some(target_dom) = &target_dom {
+            let same_doc = initiator.as_ref().is_some_and(|i| Rc::ptr_eq(&i.page, target_dom));
+            if !same_doc && !pyro_webapi::csp::NavigationInitiator::of(target_dom).allows_javascript_url(&request.url) {
+                return;
+            }
+        }
         let started = target_dom.as_ref().map(|d| d.navigation_started());
         let result = realm
             .as_ref()
@@ -1593,7 +1618,25 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
     let new_context = opens_context;
     // `_blank` (and any name that is not a frame of this page) opens a
     // popup page; the embedder creates and navigates it.
-    if new_context && request.method == "GET" {
+    if new_context {
+        if request.method == "POST" {
+            let post = (
+                request.body.unwrap_or_default(),
+                request.content_type.unwrap_or_else(|| "application/x-www-form-urlencoded".into()),
+            );
+            if b.popup_posts.len() >= 64 {
+                b.popup_posts.remove(0);
+            }
+            b.popup_posts.push((page.page, request.url.clone(), post));
+            // If targeting an existing named popup, navigate it instead of opening a new window.
+            if let Some(name) = request.target.as_deref().filter(|n| !n.eq_ignore_ascii_case("_blank")) {
+                if let Some(dom) = b.doc(page).and_then(|p| p.main_frame.page_dom.clone()) {
+                    if pyro_webapi::navigate_named_popup(&dom, name, &request.url, request.user_initiated) {
+                        return;
+                    }
+                }
+            }
+        }
         let frame = b.doc(page).map(|p| (p.main_frame.id.clone(), p.main_frame.sandbox.popups_blocked));
         // HTML "popup sandboxing flag set": the popup takes the sandbox of the document
         // that opened it unless that allows popups to escape it.

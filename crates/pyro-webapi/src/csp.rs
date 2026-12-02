@@ -490,7 +490,10 @@ pub fn style_element_allowed(page: &Rc<PageDom>, el: NodeId) -> bool {
         text
     };
     let nonce = element_nonce(page, el);
-    let location = parser_location(page, el);
+    let location = parser_location(page, el).or_else(|| {
+        page.main_world_realm()
+            .and_then(|realm| realm.scope().ok().and_then(|s| SourceLocation::running(&s)))
+    });
     let allowed = inline_allowed_in_at(page, policy_list(page).as_deref(), InlineKind::Style, &nonce, &text, Some(el), location.as_ref());
     page.dom.borrow_mut().set_style_element_blocked(el, !allowed);
     allowed
@@ -908,6 +911,21 @@ pub fn dispatch(s: &Scope<'_>, page: &Rc<PageDom>, violation: &Violation, target
     init.set_atom("statusCode", s.number(f64::from(violation.status_code)))?;
     init.set_atom("lineNumber", s.number(f64::from(violation.line)))?;
     init.set_atom("columnNumber", s.number(f64::from(violation.column)))?;
+    // For document targets (not workers), construct the event and dispatch natively so no JS frame
+    // sits on the stack during dispatch (allowing per-listener microtask checkpoints, e.g. shadow DOM retargeting).
+    let has_document = s.global().get_atom("document").ok().is_some_and(|v| v.is_object());
+    if has_document {
+        if let Some(make) = module.get_atom("makeViolationEvent").ok().and_then(|v| v.as_object()) {
+            let ev_val = make.call(None, &[init.value()])?;
+            if let Some(ev) = s.unwrap::<crate::event::Event>(ev_val).map(|e| e.clone()) {
+                ev.state.borrow_mut().is_trusted = true;
+                let node = connected.unwrap_or_else(|| page.document());
+                let key = pyro_dom::events::TargetKey::Node(node.index());
+                let _ = crate::target::fire(page, key, &ev);
+                return Ok(());
+            }
+        }
+    }
     fire.call(None, &[at, init.value()])?;
     Ok(())
 }

@@ -629,6 +629,7 @@ impl JsClass for Node {
             dom.append_child(n.id, c).js()?;
             drop(dom);
             crate::css::drain_cleared_adopted_sheets(s, page);
+            page.resolve_inline_styles();
             Ok(a.get(0))
         });
         def.method("insertBefore", 2, |s, n, a| {

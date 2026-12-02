@@ -397,8 +397,21 @@ impl PopupData {
         let parsed = pyro_net::Url::parse(&resolved)
             .map_err(|_| JsError::dom("SyntaxError", format!("'{url}' is not a valid URL.")))?;
         // A javascript: URL would run the opener's script in the popup's
-        // document, which the popup's origin may not allow.
-        if parsed.scheme() != "javascript" && !self.popup.is_closed() {
+        // document, which the popup's origin or CSP may not allow.
+        if parsed.scheme() == "javascript" {
+            if !self.popup.is_closed() && self.same_origin() {
+                let initiator = incumbent.as_ref().unwrap_or(&self.page);
+                if crate::csp::NavigationInitiator::of(initiator).allows_javascript_url(&resolved) {
+                    if let Some(target) = self.popup.page() {
+                        if !Rc::ptr_eq(initiator, &target) {
+                            let _ = crate::csp::NavigationInitiator::of(&target).allows_javascript_url(&resolved);
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if !self.popup.is_closed() {
             // Connection-Allowlist: the navigation is a connection of the opener's document, as
             // `window.open`'s is; a refused URL leaves the popup where it is.
             if crate::csp::allowlist_refuses_navigation(&self.page, &resolved) {
@@ -993,16 +1006,24 @@ pub(crate) fn find_named_popup(page: &Rc<PageDom>, name: &str) -> Option<(Rc<Pag
     None
 }
 
+/// Returns the active document of an open popup matching `name` reachable from `page`.
+pub fn named_popup_page(page: &Rc<PageDom>, name: &str) -> Option<Rc<PageDom>> {
+    find_named_popup(page, name).and_then(|(_, popup)| popup.page())
+}
+
 /// A link or form of `page` targeting window name `name` (HTML "rules for choosing a navigable":
 /// an existing navigable of that name), when `page` (or a popup it opened) has an open popup of
 /// that name: that popup navigates to `url`, as `window.open` with the same name does. False when
 /// there is none, and the caller opens a new window.
-pub fn navigate_named_popup(page: &Rc<PageDom>, name: &str, url: &str) -> bool {
+pub fn navigate_named_popup(page: &Rc<PageDom>, name: &str, url: &str, user_activated: bool) -> bool {
     let Some((owner, popup)) = find_named_popup(page, name) else { return false };
     // Connection-Allowlist: the link's navigation is a connection of this document; a refused one
     // leaves the popup where it is (and opens no other window).
     if crate::csp::allowlist_refuses_navigation(page, url) {
         return true;
+    }
+    if let Some(target) = popup.page() {
+        target.set_next_navigation_user_activated(user_activated);
     }
     popup.note_navigator(page, url);
     owner.popup_command(

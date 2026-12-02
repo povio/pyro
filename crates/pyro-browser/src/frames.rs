@@ -3483,9 +3483,16 @@ impl Browser {
                     });
                     // A string result replaces the initial document (HTML "evaluate a javascript: URL").
                     let mut result = None;
-                    // CSP `script-src-elem` of the initiator: blocked, no script runs (the load
+                    // CSP `script-src-elem` of the initiator and target frame: blocked, no script runs (the load
                     // of the initial document still follows).
-                    let allowed = initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&js_url));
+                    let target_allowed = b
+                        .doc(key)
+                        .and_then(|d| d.main_frame.page_dom.clone())
+                        .is_none_or(|dom| {
+                            let same_doc = initiator.as_ref().is_some_and(|i| Rc::ptr_eq(&i.page, &dom));
+                            same_doc || pyro_webapi::csp::NavigationInitiator::of(&dom).allows_javascript_url(&js_url)
+                        });
+                    let allowed = initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&js_url)) && target_allowed;
                     if let (true, Some(realm), Some((parent_realm, parent_dom))) = (allowed, realm, checker) {
                         if let (Ok(scope), Ok(parent_scope)) = (realm.scope(), parent_realm.scope()) {
                             let script = pyro_webapi::trusted_types::javascript_url_script(&parent_scope, &parent_dom, &source);

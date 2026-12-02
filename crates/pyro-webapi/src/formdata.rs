@@ -554,14 +554,15 @@ pub(crate) fn form_submission(
         }
         _ => ("application/x-www-form-urlencoded".to_owned(), urlencode(&entries, enc).into_bytes()),
     };
+    let popup = crate::window::element_popup_ticket(page, target.as_deref(), noopener, url.as_str());
     Some(NavigationRequest {
         url: url.to_string(),
         target,
         method: "POST".into(),
         body: Some(body),
         content_type: Some(ct),
-        opener: false,
-        popup: None,
+        opener: popup.is_some(),
+        popup,
         window_features: Default::default(),
         referrer_policy,
         source: Some(submitter.unwrap_or(form)),

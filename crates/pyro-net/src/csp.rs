@@ -549,8 +549,29 @@ impl PolicyList {
         if self.policies.is_empty() {
             return outcome;
         }
-        let Some(effective) = effective_directive(request.dest) else { return outcome };
+        let effective = effective_directive(request.dest);
         for policy in &self.policies {
+            // Mixed Content / CSP `block-all-mixed-content`: when a trustworthy document loads a
+            // non-trustworthy URL (e.g. an HTTPS iframe redirecting to HTTP), report and block it.
+            if policy.directive("block-all-mixed-content").is_some()
+                && self.self_origin.as_ref().is_some_and(|o| o.scheme == "https")
+                && !crate::cookies::is_trustworthy(url)
+            {
+                let directive = policy.directive("block-all-mixed-content").unwrap();
+                let blocked = if request.redirected { &request.original_url } else { url };
+                outcome.violations.push(self.violation(
+                    policy,
+                    directive,
+                    "block-all-mixed-content",
+                    blocked.as_str(),
+                    url.as_str(),
+                    "",
+                ));
+                if policy.disposition == Disposition::Enforce {
+                    outcome.blocked = true;
+                }
+            }
+            let Some(effective) = effective else { continue };
             let Some(directive) = policy.directive_for(effective) else { continue };
             if self.request_allowed_by(directive, request, url) {
                 continue;
