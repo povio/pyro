@@ -2013,15 +2013,19 @@
     set rangeStart(v) {
       const a = brand(animations, this, 'an Animation');
       a.rangeStart = parseRange(v, false, 'rangeStart');
+      a.scripted = true;
       override(a, 'rangeStart');
       rangeChanged(a);
+      track(a);
     }
     get rangeEnd() { return rangeValue(brand(animations, this, 'an Animation').rangeEnd || 'normal'); }
     set rangeEnd(v) {
       const a = brand(animations, this, 'an Animation');
       a.rangeEnd = parseRange(v, true, 'rangeEnd');
+      a.scripted = true;
       override(a, 'rangeEnd');
       rangeChanged(a);
+      track(a);
     }
     get playbackRate() { return brand(animations, this, 'an Animation').rate; }
     set playbackRate(v) {
@@ -2387,7 +2391,7 @@
     a.cssOwner = id == null ? null : target;
     a.cssPaused = held !== null;
     a.cssPseudoOrder = pseudo === '::marker' ? 1 : pseudo === '::before' ? 2 : pseudo === '::after' ? 3 : 0;
-    a.cssTimelineKey = scrollDriven ? JSON.stringify(timelineText) : null;
+    a.cssTimelineKey = scrollDriven ? timelineText[0] : null;
     if (trigger !== null && trigger !== undefined && !scrollDriven) {
       armTrigger(a, trigger, held);
       return object;
@@ -2960,7 +2964,7 @@
     }
     const scrollDriven = timelineText !== null && timelineText !== undefined;
     // The timeline (Web Animations 2, "setting the timeline of an animation").
-    const key = scrollDriven ? JSON.stringify(timelineText) : null;
+    const key = scrollDriven ? timelineText[0] : null;
     if (key !== a.cssTimelineKey && !ov.has('timeline')) {
       const wasProgress = a.scrollDriven === true;
       a.cssTimelineKey = key;
@@ -3100,10 +3104,10 @@
       if (a.holdTime !== null && a.pending === null && timelineTime(a.timeline) !== null) {
         a.holdTime = null;
       }
-      if (a.holdTime === null && (!a.scripted || a.alignedStart === a.startTime)) {
+      if (a.holdTime === null && (!a.scripted || a.alignedStart !== false)) {
         const range = rangeOffsets(a) || [0, 100];
         a.startTime = a.rate >= 0 ? range[0] : range[1];
-        if (a.alignedStart !== undefined) a.alignedStart = a.startTime;
+        a.alignedStart = a.startTime;
       }
       a.previousTime = null;
     }

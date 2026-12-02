@@ -70955,7 +70955,7 @@ diff --git a/packages/blitz-dom/src/scroll_timeline.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/scroll_timeline.rs
-@@ -0,0 +1,851 @@
+@@ -0,0 +1,865 @@
 +//! pyro: scroll-driven animations (CSS Scroll-driven Animations 1). An animation whose
 +//! `animation-timeline` is `scroll()`, `view()` or a timeline name takes its progress from a scroll
 +//! position, not from time: this module resolves the timeline (its scroll container, axis and, for a
@@ -71268,22 +71268,27 @@ new file mode 100644
 +        None => 0.0,
 +    };
 +    let (start, end) = (subject_start - port_start, subject_start - port_start + subject_size);
-+    // pyro: from a scroll origin at the right edge the subject's edges count from there.
-+    let from_right = !resolved.vertical && origin_at_right(doc, resolved.source.and_then(|id| doc.get_node(id)));
-+    let (start, end) = if from_right { (scroll.port - end, scroll.port - start) } else { (start, end) };
++    // pyro: from a scroll origin at the right or bottom edge the subject's edges count from there.
++    let scroller_node = resolved.source.and_then(|id| doc.get_node(id));
++    let from_end = if resolved.vertical {
++        origin_at_bottom(doc, scroller_node)
++    } else {
++        origin_at_right(doc, scroller_node)
++    };
++    let (start, end) = if from_end { (scroll.port - end, scroll.port - start) } else { (start, end) };
 +    let (inset_start, inset_end) = match &resolved.inset {
 +        Some(inset) => {
 +            // An `auto` inset is the scroll container's `scroll-padding` on that side: the snapport
 +            // is the view progress visibility range (Scroll-driven Animations 1).
-+            let padding = resolved.source.and_then(|id| doc.get_node(id)).or_else(|| doc.try_root_element()).and_then(|n| n.primary_styles()).map(|style| {
++            let padding = scroller_node.or_else(|| doc.try_root_element()).and_then(|n| n.primary_styles()).map(|style| {
 +                let padding = style.get_padding();
 +                let basis = app_units::Au::from_f64_px(scroll.port);
 +                let sides = if resolved.vertical { [&padding.scroll_padding_top, &padding.scroll_padding_bottom] } else { [&padding.scroll_padding_left, &padding.scroll_padding_right] };
 +                sides.map(|value| value.to_used_value(basis).map_or(0.0, app_units::Au::to_f64_px))
 +            });
-+            // (Measured from the scroll origin: where that is the right edge, its padding is the start's.)
++            // (Measured from the scroll origin: where that is the right/bottom edge, its padding is the start's.)
 +            let [first, second] = padding.unwrap_or([0.0, 0.0]);
-+            let [auto_start, auto_end] = if from_right { [second, first] } else { [first, second] };
++            let [auto_start, auto_end] = if from_end { [second, first] } else { [first, second] };
 +            (inset_px(&inset.start, scroll.port, auto_start), inset_px(&inset.end, scroll.port, auto_end))
 +        }
 +        None => (0.0, 0.0),
@@ -71292,7 +71297,7 @@ new file mode 100644
 +    // pyro: a sticky subject (or one in a sticky box) moves while it is stuck: its start edge is
 +    // `start + shift(scroll offset)`, and each range edge is where that moving edge meets the
 +    // port's (Scroll-driven Animations 1 § "view progress timeline", Chrome's sticky ranges).
-+    if let Some(sticky) = sticky_travel(doc, subject, resolved, port, port_start).filter(|_| !from_right) {
++    if let Some(sticky) = sticky_travel(doc, subject, resolved, port, port_start).filter(|_| !from_end) {
 +        let edges = (
 +            sticky.first(start, port - inset_end),
 +            sticky.first(start, port - inset_end - subject_size),
@@ -71615,6 +71620,15 @@ new file mode 100644
 +            n.primary_styles().is_some_and(|s| crate::resolve::scrolls_leftward(s.writing_mode))
 +        }
 +        _ => doc.viewport_scrolls_leftward(),
++    }
++}
++
++fn origin_at_bottom(doc: &BaseDocument, scroller: Option<&Node>) -> bool {
++    match scroller {
++        Some(n) if doc.try_root_element().is_none_or(|root| root.id != n.id) => {
++            n.final_layout().scrollable_overflow_rect.is_reversed().y
++        }
++        _ => doc.try_root_element().is_some_and(|n| n.final_layout().scrollable_overflow_rect.is_reversed().y),
 +    }
 +}
 +

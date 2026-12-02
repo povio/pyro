@@ -1916,63 +1916,59 @@ impl Layout {
         // A fixed box has no offset parent unless an ancestor establishes its containing block (a transform,
         // filter, containment ...; CSSOM View §offsetParent, as Chromium does); then it is the nearest ancestor
         // that can hold an absolutely positioned box (WPT css-grid abspos/positioned-grid-items-should-not-take-up-space-001).
-        let fixed = self_position == Position::Fixed;
-        if fixed {
-            // The flat tree, so a fixed box in a shadow tree under a transformed host finds the host.
-            let mut ancestor = crate::style::flat_tree_parent_element(dom, idx);
-            loop {
-                let Some(i) = ancestor else { return None };
-                let a = dom.id_of(i);
-                if self.is_root_container(dom, a) {
-                    return None;
-                }
-                if self.computed(dom, a).contains_fixed {
-                    break;
-                }
-                ancestor = crate::style::flat_tree_parent_element(dom, i);
-            }
+        if self_position == Position::Fixed && !self.has_fixed_containing_block(dom, idx) {
+            return None;
         }
         let self_static = !self_position.is_positioned();
-        let mut node = dom.n(idx).parent;
-        while node != NIL {
-            match &dom.n(node).kind {
-                // this always pokes through the shadow dom
-                NodeKind::Fragment(f) if f.shadow.is_some() => {
-                    node = f.host;
-                    continue;
+        // Walk flat-tree ancestors so slotted elements see shadow-tree fixed ancestors (returning
+        // null when a viewport-fixed ancestor has no fixed containing block), while only returning
+        // candidates that are shadow-including ancestors of `el` (CSSOM View §offsetParent).
+        let mut cur = crate::style::flat_tree_parent_element(dom, idx);
+        while let Some(node) = cur {
+            let id = dom.id_of(node);
+            if self.position_of(dom, id) == Position::Fixed && !self.has_fixed_containing_block(dom, node) {
+                return None;
+            }
+            if dom.shadow_including_contains(id, el) {
+                let tag = self.html_local(dom, node);
+                if tag == Some("body") {
+                    return Some(id);
                 }
-                NodeKind::Element(_) => {}
-                _ => break,
+                if self.position_of(dom, id).is_positioned() {
+                    return Some(id);
+                }
+                // An ancestor that is the containing block of absolute descendants (a transform, filter,
+                // containment, `perspective`, `transform-style: preserve-3d` ...) is a candidate for any
+                // element, as Chromium's `CanContainAbsolutePositionObjects` (WPT offsetParent_element_test).
+                let holds_absolute = self.computed(dom, id).contains_absolute
+                    || self.style.stylo_style(dom, id).is_some_and(|style| {
+                        style.get_box().transform_style == style::computed_values::transform_style::T::Preserve3d
+                    });
+                if holds_absolute {
+                    return Some(id);
+                }
+                if self_static && matches!(tag, Some("td" | "th" | "table")) {
+                    return Some(id);
+                }
             }
-            let tag = self.html_local(dom, node);
-            if tag == Some("body") {
-                return Some(dom.id_of(node));
-            }
-            if self.position_of(dom, dom.id_of(node)).is_positioned() {
-                return Some(dom.id_of(node));
-            }
-            // An ancestor that is the containing block of absolute descendants (a transform, filter,
-            // containment, `perspective`, `transform-style: preserve-3d` ...) is a candidate for any
-            // element, as Chromium's `CanContainAbsolutePositionObjects` (WPT offsetParent_element_test).
-            let holds_absolute = self.computed(dom, dom.id_of(node)).contains_absolute
-                || self.style.stylo_style(dom, dom.id_of(node)).is_some_and(|style| {
-                    style.get_box().transform_style == style::computed_values::transform_style::T::Preserve3d
-                });
-            if holds_absolute {
-                return Some(dom.id_of(node));
-            }
-            // An absolutely positioned box too: its containing block is the ancestor a transform,
-            // `preserve-3d`, filter or containment makes one, as Chromium reports it (WPT css-transforms
-            // `preserve-3d-flat-grouping-properties-containing-block`).
-            if self_position == Position::Absolute && self.computed(dom, dom.id_of(node)).contains_absolute {
-                return Some(dom.id_of(node));
-            }
-            if self_static && matches!(tag, Some("td" | "th" | "table")) {
-                return Some(dom.id_of(node));
-            }
-            node = dom.n(node).parent;
+            cur = crate::style::flat_tree_parent_element(dom, node);
         }
         None
+    }
+
+    fn has_fixed_containing_block(&self, dom: &Dom, idx: u32) -> bool {
+        let mut ancestor = crate::style::flat_tree_parent_element(dom, idx);
+        while let Some(i) = ancestor {
+            let a = dom.id_of(i);
+            if self.is_root_container(dom, a) {
+                return false;
+            }
+            if self.computed(dom, a).contains_fixed {
+                return true;
+            }
+            ancestor = crate::style::flat_tree_parent_element(dom, i);
+        }
+        false
     }
 
     /// `el`'s computed `position` (`Static` without a style).
