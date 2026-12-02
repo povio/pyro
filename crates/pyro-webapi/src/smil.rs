@@ -474,7 +474,7 @@ fn fails_conditions(dom: &Dom, id: NodeId) -> bool {
 
 /// The element animation element `id` animates: `href`, `xlink:href`, else its parent.
 fn target_of(dom: &Dom, doc: NodeId, id: NodeId) -> Option<NodeId> {
-    let attr = |name: &str| dom.get_attribute(id, name).ok().flatten();
+    let attr = |name: &str| dom.get_attribute_qualified(id, name).ok().flatten();
     match attr("href").or_else(|| attr("xlink:href")) {
         Some(href) => dom.get_element_by_id(doc, href.trim().strip_prefix('#')?).ok().flatten(),
         None => dom.parent(id).ok().flatten().filter(|p| dom.element(*p).is_ok()),
@@ -1128,7 +1128,11 @@ fn read_motion(dom: &Dom, doc: NodeId, id: NodeId) -> Option<Motion> {
     let mpath = dom.element_children(id).ok()?.find(|c| dom.element(*c).is_ok_and(|e| e.name.ns == ns!(svg) && &*e.name.local == "mpath"));
     let mut by_only = false;
     let track = if let Some(mpath) = mpath {
-        let href = dom.get_attribute(mpath, "href").ok().flatten().or_else(|| dom.get_attribute(mpath, "xlink:href").ok().flatten());
+        let href = dom
+            .get_attribute_qualified(mpath, "href")
+            .ok()
+            .flatten()
+            .or_else(|| dom.get_attribute_qualified(mpath, "xlink:href").ok().flatten());
         let referenced = href.and_then(|h| dom.get_element_by_id(doc, h.trim().strip_prefix('#')?).ok().flatten())?;
         Track::Path(pyro_dom::svg_geometry::MotionPath::of_element(dom, referenced)?)
     } else if let Some(data) = attr("path") {
@@ -1639,6 +1643,72 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
         if dom.is_alive(a.target) {
             visit(a.target, e);
         }
+    }
+    // `<animateMotion>` applies a supplemental transform matrix onto its target element.
+    let mut motion_found: Vec<(f64, NodeId, [f64; 6], bool)> = Vec::new();
+    for m in animations.motions.iter() {
+        let svg = outermost_svg(&dom, m.target);
+        let time = match now {
+            Some(now) => match svg_time(page, svg, now) {
+                Some(time) => Some(time),
+                None => {
+                    moving = true;
+                    continue;
+                }
+            },
+            None => None,
+        };
+        let paused = seek_of(page, svg).paused_ms.is_some();
+        let ivs = &intervals[m.timed];
+        let (progress, iteration, begin) = match time {
+            None => match ivs.last() {
+                Some(last) if last.end.is_finite() && m.freeze => {
+                    let (p, it) = end_state(m.dur_ms, last.end - last.begin);
+                    (p, it, last.begin)
+                }
+                _ => continue,
+            },
+            Some(time) => {
+                if ivs.iter().any(|i| i.begin > time) {
+                    moving |= !paused;
+                }
+                if ivs.iter().any(|i| i.begin <= time && time < i.end) && m.dur_ms.is_finite() {
+                    moving |= !paused;
+                }
+                match simple_state(m.dur_ms, m.freeze, time, ivs) {
+                    Some(state) => state,
+                    None => continue,
+                }
+            }
+        };
+        if dom.is_alive(m.target) {
+            motion_found.push((begin, m.target, m.matrix(progress, iteration), m.additive));
+        }
+    }
+    motion_found.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
+    let mut combined_motion: HashMap<NodeId, [f64; 6]> = HashMap::new();
+    for (_, target, matrix, additive) in motion_found {
+        let next = match combined_motion.get(&target) {
+            Some(under) if additive => pyro_dom::svg_geometry::multiply(*under, matrix),
+            _ => matrix,
+        };
+        combined_motion.insert(target, next);
+    }
+    for (target, [a, b, c, d, e, f]) in combined_motion {
+        let decl = format!("transform: matrix({a}, {b}, {c}, {d}, {e}, {f})");
+        let frame = |offset| TextKeyframe { offset, easing: None, composite: None, declarations: decl.clone() };
+        visit(
+            target,
+            Effect {
+                keyframes: Keyframes::Text(Arc::new(TextKeyframes { frames: vec![frame(0.0), frame(1.0)] })),
+                progress: 0.0,
+                before: false,
+                easing: None,
+                composite: Composite::Add,
+                iteration_accumulate: 0,
+                timeline: None,
+            },
+        );
     }
     moving
 }
