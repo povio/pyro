@@ -40,6 +40,13 @@ impl ElementCx<'_, '_> {
         let outer_pass = self.context.multicol_pass.replace(Some((self.node.id, false)));
         let row_spanners = self.context.dom.as_ref().column_spanners_in_order(self.node.id);
         let mut spanner_row = 0usize;
+        // pyro: when any paint child has a relative offset or transform (`subtree_has_post_frag_offset`),
+        // its post-fragmentation offset can move it into `clip_rect` from a column whose pre-offset
+        // `shown` rect lies outside `clip_rect` (WPT css-break `out-of-flow-in-multicolumn-058`, `-062`, `-090`).
+        let has_post_frag = self.node.paint_children.borrow().as_deref().is_some_and(|children| {
+            let tree = self.context.dom.as_ref().tree();
+            children.iter().any(|&c| super::subtree_has_post_frag_offset(tree, c, true))
+        });
         // pyro: and after them the table header and footer groups repeated in some of them
         // (`ColumnFragments::repeated`): each a piece of the strip painted as a column of its own.
         for fragment in columns.fragments.iter().chain(columns.repeated.iter()) {
@@ -94,10 +101,10 @@ impl ElementCx<'_, '_> {
             // The column's part of what is visible, for culling its content; a column out of
             // sight is not painted (`Rect::intersect` never gives a negative size: overlap it is).
             let shown = (screen * transform).transform_rect_bbox(range);
-            if !single && !clip_rect.overlaps(shown) {
+            if !single && !has_post_frag && !clip_rect.overlaps(shown) {
                 continue;
             }
-            let column_clip = clip_rect.intersect(shown);
+            let column_clip = if has_post_frag { clip_rect } else { clip_rect.intersect(shown) };
             let pushed = self.context.layer_manager.maybe_push_layer(
                 scene,
                 !single,
@@ -139,12 +146,7 @@ impl ElementCx<'_, '_> {
             // below; a box a break goes through is sliced; a box another column holds is left to
             // it (`PaintContext::column_range`, `draw_paint_child`). (Vertical writing modes keep
             // the clip.)
-            let has_vertical_post_frag = vertical.is_some()
-                && self.node.paint_children.borrow().as_deref().is_some_and(|children| {
-                    let tree = self.context.dom.as_ref().tree();
-                    children.iter().any(|&c| super::subtree_has_post_frag_offset(tree, c, true))
-                });
-            let unclipped = !single && (vertical.is_none() || !columns.first_after_spanner.is_empty() || has_vertical_post_frag);
+            let unclipped = !single && (vertical.is_none() || !columns.first_after_spanner.is_empty() || (vertical.is_some() && has_post_frag));
             if unclipped {
                 self.context.layer_manager.maybe_pop_layer(scene, pushed);
             }
