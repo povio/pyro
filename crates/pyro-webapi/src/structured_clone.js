@@ -365,7 +365,10 @@
                 }
                 if (kind === '[object RTCEncodedVideoFrame]' || kind === '[object RTCEncodedAudioFrame]') {
                     if (forStorage) fail('Object cannot be serialized for storage');
-                    const Ctor = kind === '[object RTCEncodedVideoFrame]' ? globalThis.RTCEncodedVideoFrame : globalThis.RTCEncodedAudioFrame;
+                    const expectedName = kind === '[object RTCEncodedVideoFrame]' ? 'RTCEncodedVideoFrame' : 'RTCEncodedAudioFrame';
+                    const Ctor = (typeof source.constructor === 'function' && source.constructor.name === expectedName)
+                        ? source.constructor
+                        : globalThis[expectedName];
                     if (typeof Ctor !== 'function') fail('Object type is not supported');
                     return remember(source, new Ctor(source));
                 }

@@ -1236,7 +1236,16 @@
           if (Q && !Q.closed) {
             const pairs = matchRemoteReceivers(Q, S.t);
             for (const { RT } of pairs) {
-              const meta = O.assign({}, fi.meta, { receiveTime: performance.now() });
+              const now = performance.now();
+              const hasAbsCap = !!(RT.currentExts && RT.currentExts.some((x) => x.uri === ABS_CAPTURE_TIME_URI));
+              const meta = O.assign({}, fi.meta, { receiveTime: now });
+              if (hasAbsCap) {
+                meta.captureTime = meta.captureTime !== undefined ? MathC.min(meta.captureTime, now) : now;
+                meta.senderCaptureTimeOffset = 0;
+              } else {
+                delete meta.captureTime;
+                delete meta.senderCaptureTimeOffset;
+              }
               const rf = isV ? new RTCEncodedVideoFrame(token, { type: fi.type, data: copyBuf.slice(0), meta })
                 : new RTCEncodedAudioFrame(token, { data: copyBuf.slice(0), meta });
               if (RT.receiver.transformPort) {
@@ -1655,11 +1664,17 @@
   ];
   // A header extension the peer did not take is `stopped` for this transceiver from now on (the app can
   // enable it again with setHeaderExtensionsToNegotiate()).
+  const ABS_CAPTURE_TIME_URI = 'http://www.webrtc.org/experiments/rtp-hdrext/abs-capture-time';
   const reflectExts = (T, s) => {
-    for (const p of headerExtPrefs(T)) {
+    const prefs = headerExtPrefs(T);
+    for (const p of prefs) {
       const m = s.extmaps.find((x) => x.uri === p.uri);
       if (m) p.id = m.id;
       else if (!p.mandatory) p.direction = 'stopped';
+    }
+    const abs = s.extmaps.find((x) => x.uri === ABS_CAPTURE_TIME_URI);
+    if (abs && !prefs.some((p) => p.uri === ABS_CAPTURE_TIME_URI)) {
+      prefs.push({ uri: ABS_CAPTURE_TIME_URI, id: abs.id, direction: 'sendrecv', mandatory: false });
     }
   };
   const headerExtPrefs = (T) => {
@@ -2777,16 +2792,24 @@
                 const sf = T.kind === 'video' ? new RTCEncodedVideoFrame(token, { type: isKey ? 'key' : 'delta', data: payload.buffer.slice(0), meta })
                   : new RTCEncodedAudioFrame(token, { data: payload.buffer.slice(0), meta });
                 try { T.sender.encReadableCtrl.enqueue(sf); } catch (_) {}
-              } else if (RT.receiver.transformPort) {
-                const rMeta = O.assign({}, meta, { receiveTime: performance.now() });
+              } else if (RT.receiver.transformPort || RT.receiver.encReadableCtrl) {
+                const now = performance.now();
+                const hasAbsCap = !!(RT.currentExts && RT.currentExts.some((x) => x.uri === ABS_CAPTURE_TIME_URI));
+                const rMeta = O.assign({}, meta, { receiveTime: now });
+                if (hasAbsCap) {
+                  rMeta.captureTime = rMeta.captureTime !== undefined ? MathC.min(rMeta.captureTime, now) : now;
+                  rMeta.senderCaptureTimeOffset = 0;
+                } else {
+                  delete rMeta.captureTime;
+                  delete rMeta.senderCaptureTimeOffset;
+                }
                 const rf = T.kind === 'video' ? new RTCEncodedVideoFrame(token, { type: isKey ? 'key' : 'delta', data: payload.buffer.slice(0), meta: rMeta })
                   : new RTCEncodedAudioFrame(token, { data: payload.buffer.slice(0), meta: rMeta });
-                try { RT.receiver.transformPort.postMessage({ __kind: 'frame', frame: rf }); } catch (_) {}
-              } else if (RT.receiver.encReadableCtrl) {
-                const rMeta = O.assign({}, meta, { receiveTime: performance.now() });
-                const rf = T.kind === 'video' ? new RTCEncodedVideoFrame(token, { type: isKey ? 'key' : 'delta', data: payload.buffer.slice(0), meta: rMeta })
-                  : new RTCEncodedAudioFrame(token, { data: payload.buffer.slice(0), meta: rMeta });
-                try { RT.receiver.encReadableCtrl.enqueue(rf); } catch (_) {}
+                if (RT.receiver.transformPort) {
+                  try { RT.receiver.transformPort.postMessage({ __kind: 'frame', frame: rf }); } catch (_) {}
+                } else {
+                  try { RT.receiver.encReadableCtrl.enqueue(rf); } catch (_) {}
+                }
               }
               const rtEntry = P.peer.transports.get(RT.mid) || P.peer.transports.values().next().value;
               if (rtEntry) { rtEntry.bytesReceived = (rtEntry.bytesReceived || 0) + bytes; rtEntry.packetsReceived = (rtEntry.packetsReceived || 0) + pkts; }
@@ -3273,7 +3296,8 @@
           const ad = s.direction || 'sendrecv';
           if ((sendOf(ad) && !recvOf(od)) || (recvOf(ad) && !sendOf(od))) throw dom('Failed to set remote answer sdp: The answer direction is not allowed by the offer.', 'InvalidAccessError');
           // The answer may only pick header extensions the offer made.
-          const offeredExts = new Set(e.exts.map((o) => `${o.id} ${o.uri}`));
+          const offerSec = P.pendingLocal.parsed && P.pendingLocal.parsed.sections[i];
+          const offeredExts = new Set([...e.exts, ...((offerSec && offerSec.extmaps) || [])].map((o) => `${o.id} ${o.uri}`));
           for (const x of s.extmaps) if (!offeredExts.has(`${x.id} ${x.uri}`)) throw dom('Failed to set remote answer sdp: The answer has a header extension the offer did not.', 'InvalidAccessError');
         }
       });
