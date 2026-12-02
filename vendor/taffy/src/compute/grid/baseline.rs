@@ -128,6 +128,10 @@ pub(super) fn resolve_baseline_shims(
                     baseline
                 }
             }
+            // pyro: in a vertical non-sideways grid (central dominant baseline: `synthesis.height == 0.5`),
+            // a same-axis item (`flow.is_none()`) aligned along the inline axis synthesizes its central
+            // baseline (`size * 0.5`, CSS Align 3 §9.3; WPT `grid-justify-baseline-003`, `-004`).
+            _ if axis == AbstractAxis::Inline && flow.is_none() && synthesis.height == 0.5 => size * 0.5,
             // pyro: an orthogonal item without a baseline in the inline axis synthesizes one at its line-under side:
             // the physical left of a vertical item in a horizontal grid (`synthesis.width`: its start in `ltr`; WPT
             // css-grid `grid-self-baseline-changes-grid-area-size-009/012`, `grid-self-baseline-006`), the bottom of
