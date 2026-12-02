@@ -66,6 +66,16 @@ pub fn post_message_args<'s>(
         ("/".to_owned(), s.undefined())
     } else if let Some(o) = second.as_object() {
         let t = o.get_atom("targetOrigin")?;
+        let d = o.get_atom("delegate")?;
+        if !d.is_undefined() {
+            let cap = crate::util::dom_string(d)?;
+            if !matches!(cap.as_str(), "fullscreen" | "payment" | "display-capture") {
+                return Err(JsError::dom(
+                    "NotSupportedError",
+                    format!("Capability '{cap}' is not supported for delegation."),
+                ));
+            }
+        }
         (if t.is_undefined() { "/".to_owned() } else { crate::util::dom_string(t)? }, second)
     } else {
         (crate::util::dom_string(second)?, s.undefined())

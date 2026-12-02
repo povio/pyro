@@ -802,6 +802,29 @@ impl PageHooks for Hooks {
         };
         (parse("marginwidth"), parse("marginheight"))
     }
+    fn autofocus_same_origin_ancestors(&self) -> bool {
+        let Some(host) = self.frames.upgrade() else { return true };
+        let Some(my_origin) = host.frame(self.page).map(|f| f.origin.clone()) else {
+            return true;
+        };
+        let mut cur = self.page;
+        for _ in 0..64 {
+            let Some(parent_id) = host.frame(cur).and_then(|f| f.parent.clone()) else {
+                return true;
+            };
+            let Some(parent_key) = host.key(&parent_id) else {
+                return false;
+            };
+            let Some(parent_origin) = host.frame(parent_key).map(|f| f.origin.clone()) else {
+                return false;
+            };
+            if parent_origin != my_origin {
+                return false;
+            }
+            cur = parent_key;
+        }
+        true
+    }
     fn sibling_realms(&self, scope: &pyro_js::Scope<'_>) -> Vec<pyro_js::Realm> {
         let Some(host) = self.frames.upgrade().filter(|h| h.has_children() || h.has_retired() || !h.dom_peers.borrow().is_empty()) else {
             return Vec::new();

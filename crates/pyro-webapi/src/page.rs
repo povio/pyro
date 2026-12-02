@@ -1226,6 +1226,11 @@ pub trait PageHooks {
     fn frame_margins(&self) -> (Option<f32>, Option<f32>) {
         (None, None)
     }
+    /// HTML § 6.6.6 "flush autofocus candidates": whether every ancestor navigable up to the
+    /// top-level traversable is same-origin with this document.
+    fn autofocus_same_origin_ancestors(&self) -> bool {
+        true
+    }
     /// This document's `window.opener` as the window running in `scope` sees it (null without
     /// one): the `source` of a message its opener posts through `window.open`'s result.
     fn opener_window<'s>(&self, scope: &pyro_js::Scope<'s>) -> pyro_js::JsResult<pyro_js::Value<'s>> {

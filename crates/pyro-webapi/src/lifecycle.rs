@@ -183,8 +183,11 @@ fn autofocus_target(page: &Rc<PageDom>, el: NodeId) -> Option<(Rc<PageDom>, Node
         return None;
     }
     // HTML "flush autofocus candidates": a candidate whose node document now belongs to another
-    // top-level browsing context's document is skipped (a child frame of this page's is fine).
-    if !Rc::ptr_eq(&owner, page) && !owner.is_nested_frame() {
+    // top-level browsing context's document is skipped (a child frame of this page's is fine,
+    // provided every ancestor up to the top-level document is same-origin).
+    if !Rc::ptr_eq(&owner, page)
+        && (!owner.is_nested_frame() || !owner.hooks().is_none_or(|h| h.autofocus_same_origin_ancestors()))
+    {
         return None;
     }
     let target = {
