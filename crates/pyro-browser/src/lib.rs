@@ -2513,7 +2513,8 @@ impl Browser {
         let cluster = p.frames.cluster_group.get();
         let frame = &mut p.main_frame;
         frame.sandbox = frames::Sandbox::from_bits(frame.sandbox.to_bits() | flags.to_bits());
-        if flags.opaque {
+        let was_opaque = frame.origin == "null";
+        if flags.opaque && !was_opaque {
             frame.origin = "null".to_owned();
             frame.opaque_origin = token;
             for realm in &frame.realms {
@@ -2521,7 +2522,7 @@ impl Browser {
             }
         }
         let sandbox = frame.sandbox;
-        let (opaque, key) = (flags.opaque, frames::frame_origin_key(frame));
+        let (opaque, key) = (flags.opaque && !was_opaque, frames::frame_origin_key(frame));
         if let Some(dom) = &frame.page_dom {
             if sandbox.scripts_disabled {
                 dom.set_scripting_disabled(true);

@@ -604,7 +604,18 @@ pub(crate) fn attach_blob(page: &PageDom, request: &mut Request) {
 /// Local Network Access permission check for a request from `page` to `target_url`.
 /// Returns `true` if no LNA permission is required or the required permission is granted.
 pub fn lna_allowed(page: &PageDom, target_url: &pyro_net::Url) -> bool {
-    let Some(source_url) = page.document_url_parsed() else { return true };
+    let Some(mut source_url) = page.document_url_parsed() else { return true };
+    if matches!(source_url.scheme(), "about" | "blob" | "data") {
+        let base = page
+            .dom
+            .try_borrow()
+            .ok()
+            .and_then(|dom| dom.document_base_url(page.document()).ok().and_then(|u| pyro_net::Url::parse(u).ok()));
+        match base {
+            Some(u) if matches!(u.scheme(), "http" | "https") => source_url = u,
+            _ => return true,
+        }
+    }
     let source_space = pyro_net::ip_address_space_of(&source_url);
     let target_space = pyro_net::ip_address_space_of(target_url);
     let Some(perm) = pyro_net::required_lna_permission(source_space, target_space) else {

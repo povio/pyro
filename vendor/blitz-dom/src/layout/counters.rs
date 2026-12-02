@@ -1222,19 +1222,21 @@ impl<'a> Lookup<'a> {
         while let Some(id) = cur {
             let n = &doc.nodes[id];
             if let Some(style) = n.primary_styles() {
-                for rule_node in style.rules().self_and_ancestors() {
-                    if let Some(source) = rule_node.style_source() {
-                        if source.read(&guard).get(PropertyDeclarationId::Longhand(LonghandId::ListStyleType)).is_some() {
-                            let mut from = n.containing_shadow_host_id();
-                            let order = rule_node.cascade_level().shadow_order();
-                            if order.is_in_same_or_containing_tree() {
-                                let mut step = style::rule_tree::ShadowCascadeOrder::for_same_tree();
-                                while step < order {
-                                    step.inc();
-                                    from = from.and_then(|h| doc.nodes[h].containing_shadow_host_id());
+                if let Some(rules) = style.rules.as_ref() {
+                    for rule_node in rules.self_and_ancestors() {
+                        if let Some(source) = rule_node.style_source() {
+                            if source.read(&guard).get(PropertyDeclarationId::Longhand(LonghandId::ListStyleType)).is_some() {
+                                let mut from = n.containing_shadow_host_id();
+                                let order = rule_node.cascade_level().shadow_order();
+                                if order.is_in_same_or_containing_tree() {
+                                    let mut step = style::rule_tree::ShadowCascadeOrder::for_same_tree();
+                                    while step < order {
+                                        step.inc();
+                                        from = from.and_then(|h| doc.nodes[h].containing_shadow_host_id());
+                                    }
                                 }
+                                return Lookup { doc, node, from };
                             }
-                            return Lookup { doc, node, from };
                         }
                     }
                 }

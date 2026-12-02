@@ -322,7 +322,7 @@ pub fn after_task(page: &PageDom) {
     // top-level viewport) is measured after every task.
     let has_observers = page.intersections.observers.borrow().iter().filter_map(Weak::upgrade).any(|o| o.live.get());
     if has_observers {
-        owner.update_animations();
+        owner.update_animations_pre_raf();
     }
     let animating = has_observers && page.moving_animation_frame_interval().is_some();
     let across = !matches!(page.container(), crate::page::FrameContainer::Top)

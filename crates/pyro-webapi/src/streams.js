@@ -973,39 +973,34 @@
       const e = new TypeErrorC('The destination writable stream closed before all data could be piped to it.');
       shutdown(preventCancel ? undefined : () => rsCancel(src, e), true, e);
     }
-    const doRead = () => {
-      if (shuttingDown) return;
-      readerRead(reader, {
-        // ReadableStreamPipeTo "chunk steps": the write happens in a queued microtask, so a source
-        // `enqueue()` returns before the destination's `write()` runs; the next read starts after it.
-        // `currentWrite` is set at once to a promise that follows the queued write, so a shutdown
-        // that starts in between still waits for this chunk ("wait until every chunk that has
-        // been read has been written") and never releases the writer under it.
-        chunk(value) {
-          const queued = defer();
-          currentWrite = queued.promise;
-          microtask(() => {
-            let write;
-            try {
-              write = writerWrite(writer, value);
-            } catch (e) {
-              write = rejected(e);
-            }
-            queued.resolve(then(write, undefined, noop));
-            step();
-          });
-        },
-        close: noop,
-        error: noop,
-      });
-    };
     const step = () => {
       if (shuttingDown) return;
-      if (!dest.backpressure && dest.state === 'writable' && !wsCloseQueued(dest)) {
-        doRead();
-      } else {
-        then(writer.ready.promise, doRead, noop);
-      }
+      then(writer.ready.promise, () => {
+        if (shuttingDown) return;
+        readerRead(reader, {
+          // ReadableStreamPipeTo "chunk steps": the write happens in a queued microtask, so a source
+          // `enqueue()` returns before the destination's `write()` runs; the next read starts after it.
+          // `currentWrite` is set at once to a promise that follows the queued write, so a shutdown
+          // that starts in between still waits for this chunk ("wait until every chunk that has
+          // been read has been written") and never releases the writer under it.
+          chunk(value) {
+            const queued = defer();
+            currentWrite = queued.promise;
+            microtask(() => {
+              let write;
+              try {
+                write = writerWrite(writer, value);
+              } catch (e) {
+                write = rejected(e);
+              }
+              queued.resolve(then(write, undefined, noop));
+              step();
+            });
+          },
+          close: noop,
+          error: noop,
+        });
+      }, noop);
     };
     step();
     return done.promise;

@@ -802,15 +802,9 @@
     return [both, both];
   }
   function stateOf(st) {
-    const epoch = timelineEpoch();
-    if (st.snapEpoch === epoch) return st.snapState;
     const [[sk, sv], [ek, ev]] = st.inset;
-    const state = st.subject === null && st.source === null
-      ? null
-      : timelineState(st.subject === null ? st.source : null, st.subject, AXES.indexOf(st.axis) + (st.nearest ? 4 : 0), sk, sv, ek, ev, st.subjectPseudo || 0);
-    st.snapEpoch = timelineEpoch();
-    st.snapState = state;
-    return state;
+    if (st.subject === null && st.source === null) return null;
+    return timelineState(st.subject === null ? st.source : null, st.subject, AXES.indexOf(st.axis) + (st.nearest ? 4 : 0), sk, sv, ek, ev, st.subjectPseudo || 0);
   }
   // ----- animation ranges (rangeStart / rangeEnd) -------------------------
 
@@ -3128,20 +3122,8 @@
     } else if (progress !== null) {
       a.autoAlign = false;
       a.alignedStart = false;
-      const newTime = progress * endOf(a);
-      if (next !== null && previous === 'running') {
-        a.startTime = null;
-        a.holdTime = newTime;
-        if (a.pending === null) a.ready = deferred();
-        cancelPending(a);
-        schedulePending(a, 'play');
-      } else if (a.pending === 'pause' || previous === 'paused') {
-        a.startTime = null;
-        a.holdTime = newTime;
-      } else {
-        if (a.startTime !== null) a.holdTime = null;
-        silentlySetCurrentTime(a, newTime);
-      }
+      if (a.startTime !== null) a.holdTime = null;
+      silentlySetCurrentTime(a, progress * endOf(a));
     }
     track(a);
     updateFinished(a, false, false);

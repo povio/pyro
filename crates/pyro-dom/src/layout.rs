@@ -7373,7 +7373,7 @@ impl Layout {
             let any = self.is_scroll_container(dom, node);
             let mut axes = ScrollAxes { x: any, y: any };
             let explicit = !script && self.element_scroll.contains_key(&node);
-            let target = self.scroll_margin_rect_clipped(dom, el, clip_box);
+            let target = self.scroll_margin_rect(dom, el);
             // From the scrollport (the padding box) in the container's own px, as
             // Blink's scroll into view measures for script and for an action's reveal alike.
             let (x, width, y, height) = self.rect_in_scrollport(dom, node, target);
@@ -7437,7 +7437,7 @@ impl Layout {
         if self.layout_box(dom, el).is_some_and(|b| b.fixed) {
             return moved;
         }
-        let target = self.scroll_margin_rect_clipped(dom, el, clip_box);
+        let target = self.scroll_margin_rect(dom, el);
         // pyro: into the viewport's scrollport: less its classic scrollbar gutters (Chrome: WPT
         // css-overflow `scrollbar-gutter-scroll-into-view`).
         let [gl, gt, gr, gb] =

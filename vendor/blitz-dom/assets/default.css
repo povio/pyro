@@ -577,7 +577,6 @@ option {
         min-inline-size: 24px;
         min-block-size: max(24px, 1lh);
         white-space: nowrap;
-        font-weight: inherit;
     }
 
     option::checkmark {
@@ -627,10 +626,6 @@ select[size]:not([size="0"], [size="1"], [size=""]) optgroup option {
 /* pyro: base-appearance overrides for optgroup / legend / listbox optgroup option;
    placed after the generic rules above so they win on equal specificity. */
 @appearance-base {
-    optgroup {
-        font-weight: inherit;
-    }
-
     optgroup::-servo-text-control-inner-container {
         font-weight: bolder;
         padding-block: 0;
@@ -1446,14 +1441,14 @@ canvas[content="drawable" i] [drawable] {
     outline: auto 1px;
 }
 
-iframe:focus-visible,
-body:focus-visible,
 /* pyro: the root's text color is CanvasText (CSS Color Adjust: its initial value), so it follows the
    page's color scheme (`<meta name=color-scheme>`, `color-scheme`); black in the light scheme. */
 :root {
   color: CanvasText;
 }
 
+iframe:focus-visible,
+body:focus-visible,
 html:focus-visible {
     /* These elements historically don't show outlines when focused by default.
    * We could consider changing that if needed. */
@@ -1947,7 +1942,7 @@ m|annotation-xml { display: none; }
 /* An `mspace` is an inline-block sized by its attributes' hints (`mathml_space`). It is a rule rather
  * than a hint so that the rule above, more specific, hides it as a later child of `maction`/`semantics`
  * (a presentational hint beats every user agent rule). */
-m|mspace { display: block math; }
+m|mspace { display: inline-block; }
 /* `math-shift` (cramped style): the radicand and index of a radical, a fraction's denominator, the
  * subscripts of scripts (the non-first children of `msub`, the second of `msubsup`, the even ones of
  * `mmultiscripts` before its `mprescripts` and the odd ones after it) and the base of an accented

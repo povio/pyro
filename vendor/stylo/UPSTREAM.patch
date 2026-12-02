@@ -17295,8 +17295,8 @@ diff -ruN a/values/generics/position.rs b/values/generics/position.rs
      Debug,
 diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 --- a/values/generics/text.rs	2026-11-11 19:55:57
-+++ b/values/generics/text.rs	2026-12-02 14:41:22
-@@ -7,8 +7,52 @@
++++ b/values/generics/text.rs	2026-11-29 00:17:19
+@@ -7,8 +7,21 @@
  use crate::Zero;
  use crate::derives::*;
  use std::fmt::{self, Write};
@@ -17307,7 +17307,7 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 +/// Text inflation control: a keyword or a non-negative percentage.
 +#[allow(missing_docs)]
 +#[derive(Animate, Clone, ComputeSquaredDistance, Copy, Debug, MallocSizeOf, Parse, PartialEq,
-+         SpecifiedValueInfo, ToAnimatedValue, ToAnimatedZero, ToCss,
++         SpecifiedValueInfo, ToAnimatedValue, ToAnimatedZero, ToComputedValue, ToCss,
 +         ToResolvedValue, ToShmem, ToTyped)]
 +#[repr(C, u8)]
 +pub enum GenericTextAdjustment<Percentage> {
@@ -17316,44 +17316,19 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 +    Percentage(Percentage),
 +}
 +
-+impl crate::values::computed::ToComputedValue
-+    for GenericTextAdjustment<crate::values::specified::NonNegativePercentage>
-+{
-+    type ComputedValue = GenericTextAdjustment<crate::values::computed::NonNegativePercentage>;
-+
-+    #[inline]
-+    fn to_computed_value(&self, context: &crate::values::computed::Context) -> Self::ComputedValue {
-+        match *self {
-+            Self::Auto => GenericTextAdjustment::Auto,
-+            // CSS Size Adjust 1: `none` computes to `100%`.
-+            Self::None => GenericTextAdjustment::Percentage(
-+                crate::values::computed::NonNegativePercentage::hundred(),
-+            ),
-+            Self::Percentage(ref p) => {
-+                GenericTextAdjustment::Percentage(p.to_computed_value(context))
-+            },
-+        }
-+    }
-+
-+    #[inline]
-+    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
-+        match *computed {
-+            GenericTextAdjustment::Auto => Self::Auto,
-+            GenericTextAdjustment::None => Self::None,
-+            GenericTextAdjustment::Percentage(ref p) => {
-+                Self::Percentage(crate::values::specified::NonNegativePercentage::from_computed_value(p))
-+            },
-+        }
-+    }
-+}
-+
  /// A generic value that is either a number or `auto`.
  #[derive(
      Animate,
-@@ -84,6 +128,159 @@
-     }
- }
- 
+@@ -78,8 +91,161 @@
+                 dest.write_char(' ')?;
+                 self.post_hyphen_length.to_css(dest)?;
+             }
++        }
++
++        Ok(())
++    }
++}
++
 +/// pyro: how `text-fit` (CSS Text 5) scales a block's text: not at all, up or down.
 +#[derive(
 +    Clone,
@@ -17477,9 +17452,9 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 +                other => other,
 +            },
 +            limit: self.limit.as_ref().map(|limit| limit.to_computed_value(context)),
-+        }
+         }
 +    }
-+
+ 
 +    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
 +        GenericTextFit {
 +            kind: computed.kind,
@@ -17503,14 +17478,10 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
 +            dest.write_char(' ')?;
 +            limit.to_css(dest)?;
 +        }
-+        Ok(())
-+    }
-+}
-+
- /// A generic value for the `initial-letter` property.
- #[derive(
-     Clone,
-@@ -103,8 +300,36 @@
+         Ok(())
+     }
+ }
+@@ -103,8 +269,36 @@
      pub size: Number,
      /// The sink, >=1, if specified, 0 otherwise.
      pub sink: Integer,
@@ -17547,7 +17518,7 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
  pub use self::GenericInitialLetter as InitialLetter;
  impl<N: Zero, I: Zero> InitialLetter<N, I> {
      /// Returns `normal`.
-@@ -113,6 +338,7 @@
+@@ -113,6 +307,7 @@
          InitialLetter {
              size: N::zero(),
              sink: I::zero(),
@@ -17555,7 +17526,7 @@ diff -ruN a/values/generics/text.rs b/values/generics/text.rs
          }
      }
  }
-@@ -126,6 +352,11 @@
+@@ -126,6 +321,11 @@
              return dest.write_str("normal");
          }
          self.size.to_css(dest)?;

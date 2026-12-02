@@ -268,6 +268,7 @@ fn location_object<'s>(s: &Scope<'s>, w: &WindowData) -> JsResult<Object<'s>> {
     if let Some(install) = install.and_then(|v| v.as_object()) {
         let target_frame = w.frame;
         let frames = w.frames.clone();
+        let target_page = Rc::downgrade(pyro_webapi::WindowHost::page(w));
         let check_origin = s.function("", move |s, _, _| {
             let (Some(target), Some(host)) = (target_frame, frames.upgrade()) else {
                 return Ok(s.boolean(true));
@@ -278,8 +279,32 @@ fn location_object<'s>(s: &Scope<'s>, w: &WindowData) -> JsResult<Object<'s>> {
             if Rc::ptr_eq(&inc_host, &host) && inc_key == target {
                 return Ok(s.boolean(true));
             }
-            let allowed = Rc::ptr_eq(&inc_host, &host) && host.same_origin_domain(inc_key, target);
-            Ok(s.boolean(allowed))
+            if Rc::ptr_eq(&inc_host, &host) && host.same_origin_domain(inc_key, target) {
+                return Ok(s.boolean(true));
+            }
+            // Active-but-not-fully-active documents or cross-browsing-context same-origin popups:
+            // if neither document modified `document.domain`, allow when they share the same origin
+            // (or if the target frame is no longer attached to `host`).
+            let inc_dom = inc_host.page_dom(inc_key);
+            let tgt_dom = target_page.upgrade().or_else(|| host.page_dom(target));
+            let domain_modified = inc_dom.as_ref().and_then(|p| p.document_domain()).is_some()
+                || tgt_dom.as_ref().and_then(|p| p.document_domain()).is_some();
+            if !domain_modified {
+                if let (Some(a), Some(b)) = (inc_dom.as_ref(), tgt_dom.as_ref()) {
+                    let ua = a.dom.borrow().document_url_parsed(a.document()).ok().flatten().cloned();
+                    let ub = b.dom.borrow().document_url_parsed(b.document()).ok().flatten().cloned();
+                    if let (Some(ua), Some(ub)) = (ua, ub) {
+                        if ua.origin() == ub.origin() || ua.scheme() == "about" || ub.scheme() == "about" {
+                            return Ok(s.boolean(true));
+                        }
+                    } else {
+                        return Ok(s.boolean(true));
+                    }
+                } else {
+                    return Ok(s.boolean(true));
+                }
+            }
+            Ok(s.boolean(false))
         })?;
         let deny = s.function("", |_s, _, a| {
             let name = a.get(0).to_string().unwrap_or_default();

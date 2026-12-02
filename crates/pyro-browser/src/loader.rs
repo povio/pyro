@@ -7592,12 +7592,12 @@ fn record_inline_module_static_imports(scope: &pyro_js::Scope<'_>, source: &str,
             continue;
         }
         // Look for `import` or `from` keyword followed by whitespace and a string literal.
-        let kw_len = if source[i..].starts_with("import")
+        let kw_len = if bytes[i..].starts_with(b"import")
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_' && bytes[i - 1] != b'$')
             && (i + 6 < len && (bytes[i + 6].is_ascii_whitespace() || bytes[i + 6] == b'\'' || bytes[i + 6] == b'"'))
         {
             6
-        } else if source[i..].starts_with("from")
+        } else if bytes[i..].starts_with(b"from")
             && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_' && bytes[i - 1] != b'$')
             && (i + 4 < len && (bytes[i + 4].is_ascii_whitespace() || bytes[i + 4] == b'\'' || bytes[i + 4] == b'"'))
         {

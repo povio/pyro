@@ -229,22 +229,6 @@ impl LocalFiles {
 
 impl Fetcher for LocalFiles {
     fn manages_image_bodies(&self) -> bool { self.loader.is_some() }
-    /// pyro: an HTTP(S) image whose layout body is not yet settled (not yet started or still in
-    /// flight) is deferred rather than failed immediately, so a synchronous layout query while the
-    /// image load task is scheduled does not mark the `<img>` as broken and show its `alt` text.
-    fn defers(&self, url: &str, options: &pyro_render::FetchOptions) -> bool {
-        let Some(loader) = self.loader.as_ref() else { return false };
-        if options.destination != pyro_render::Destination::Image {
-            return false;
-        }
-        if !(url.starts_with("http://") || url.starts_with("https://")) {
-            return false;
-        }
-        let document = options.client.clone().unwrap_or_else(|| loader.document());
-        let layout = layout_options(options);
-        let key = LayoutBodyKey::new(&document, url, &layout, subresource_kind(&layout, options.destination));
-        !loader.bodies().known(&key) || loader.bodies().pending(&key)
-    }
     /// pyro: by the document's timeline in its bodies.
     fn late(&self, url: &str, options: &pyro_render::FetchOptions, period: std::time::Duration) -> Option<bool> {
         let loader = self.loader.as_ref()?;

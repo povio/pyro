@@ -2616,7 +2616,7 @@ fn cross_window<'s>(
     let dynamic_host = data.host.clone();
     let dynamic_target = data.target;
     let stand_in = s.wrap::<CrossWindow>(data, Some(key))?;
-    let proxy = if let Some(source) = dynamic_source {
+    let proxy = if let Some(source) = dynamic_source.filter(|_| dynamic_target.child.is_none()) {
         let th = dynamic_host.clone();
         let target_fn = s.function("", move |s, _, _| {
             let Some(host) = th.upgrade() else { return Ok(s.string("null")) };
