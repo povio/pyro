@@ -153,22 +153,22 @@ pub(super) fn parse(data: &[u8]) -> Result<Parsed> {
         }
     }
     let mut encrypted = Vec::new();
-    if !kids.is_empty() || !pssh.is_empty() {
-        // The `pssh` boxes of the file, then a Common SystemID one (W3C cenc-format) naming the
-        // `tenc` key IDs, which is what a key system without its own box (Clear Key) reads.
-        if !kids.is_empty() {
-            pssh.extend_from_slice(&(32 + 16 * kids.len() as u32).to_be_bytes());
-            pssh.extend_from_slice(b"pssh");
-            pssh.extend_from_slice(&[1, 0, 0, 0]);
-            pssh.extend_from_slice(&[
-                0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2, 0xfb, 0x4b,
-            ]);
-            pssh.extend_from_slice(&(kids.len() as u32).to_be_bytes());
-            for kid in &kids {
-                pssh.extend_from_slice(kid);
-            }
-            pssh.extend_from_slice(&[0, 0, 0, 0]);
+    if !pssh.is_empty() {
+        encrypted.push(Encrypted { init_data_type: "cenc", init_data: pssh });
+    } else if !kids.is_empty() {
+        // Synthesize a Common SystemID box (W3C cenc-format) only when the init segment has
+        // protected tracks (`tenc`/`seig`) without any `pssh` boxes of its own.
+        pssh.extend_from_slice(&(32 + 16 * kids.len() as u32).to_be_bytes());
+        pssh.extend_from_slice(b"pssh");
+        pssh.extend_from_slice(&[1, 0, 0, 0]);
+        pssh.extend_from_slice(&[
+            0x10, 0x77, 0xef, 0xec, 0xc0, 0xb2, 0x4d, 0x02, 0xac, 0xe3, 0x3c, 0x1e, 0x52, 0xe2, 0xfb, 0x4b,
+        ]);
+        pssh.extend_from_slice(&(kids.len() as u32).to_be_bytes());
+        for kid in &kids {
+            pssh.extend_from_slice(kid);
         }
+        pssh.extend_from_slice(&[0, 0, 0, 0]);
         encrypted.push(Encrypted { init_data_type: "cenc", init_data: pssh });
     }
     Ok((tracks, duration, encrypted))
