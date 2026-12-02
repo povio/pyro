@@ -30,6 +30,7 @@ mod hybrid;
 #[cfg(test)]
 mod hybrid_vectors;
 mod keccak;
+mod mldsa;
 mod mlkem;
 #[cfg(test)]
 mod mlkem_vectors;
@@ -883,6 +884,31 @@ fn import_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, format: &str, data: V
             let (private, material) = kem_import(curve, format, &bytes_or_key(s, data)?)?;
             imported(s, private, &material, None)
         }
+        ("ML-DSA", "jwk") => {
+            let parts = jwk_parts(s, data, 2)?;
+            let public = required(&parts[0], "pub")?;
+            match &parts[1] {
+                Some(seed) => {
+                    let seed = mldsa::import_seed(seed)?;
+                    if mldsa::public_of(curve, &seed)? != public {
+                        return Err(data_error("The JWK pub member does not match priv"));
+                    }
+                    imported(s, true, &seed, None)
+                }
+                None => {
+                    mldsa::check_public(curve, &public)?;
+                    imported(s, false, &public, None)
+                }
+            }
+        }
+        ("ML-DSA", "raw-public") => {
+            let bytes = bytes_or_key(s, data)?;
+            mldsa::check_public(curve, &bytes)?;
+            imported(s, false, &bytes, None)
+        }
+        ("ML-DSA", "raw-seed") => imported(s, true, &mldsa::import_seed(&bytes_or_key(s, data)?)?, None),
+        ("ML-DSA", "spki") => imported(s, false, &mldsa::import_spki(curve, &bytes_or_key(s, data)?)?, None),
+        ("ML-DSA", "pkcs8") => imported(s, true, &mldsa::import_pkcs8(curve, &bytes_or_key(s, data)?)?, None),
         ("RSA", "pkcs8") => {
             let key = rsa_private(&bytes_or_key(s, data)?)?;
             imported(s, true, &key.to_pkcs8()?, Some(key.public()))
@@ -945,6 +971,11 @@ fn export_asym<'s>(
         ("KEM", "spki", false) if mlkem::is_ml_kem(curve) => buffer(s, &mlkem::spki(curve, material)?),
         ("KEM", "pkcs8", true) if mlkem::is_ml_kem(curve) => buffer(s, &mlkem::pkcs8(curve, material)?),
         ("KEM", "raw-public", false) | ("KEM", "raw-seed", true) => buffer(s, material),
+        ("ML-DSA", "jwk", false) => strings(s, &[material]),
+        ("ML-DSA", "jwk", true) => strings(s, &[&mldsa::public_of(curve, material)?, material]),
+        ("ML-DSA", "spki", false) => buffer(s, &mldsa::spki(curve, material)?),
+        ("ML-DSA", "pkcs8", true) => buffer(s, &mldsa::pkcs8(curve, material)?),
+        ("ML-DSA", "raw-public", false) | ("ML-DSA", "raw-seed", true) => buffer(s, material),
         ("RSA", "jwk", false) => {
             let key = rsa_public(material)?;
             strings(s, &[&key.n_bytes(), &key.e_bytes()])
@@ -974,6 +1005,11 @@ fn generate_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, bits: u32, exponent
             let public = kem_public_of(curve, &seed)?;
             (seed.to_vec(), public)
         }
+        "ML-DSA" => {
+            let seed = mldsa::random_seed()?;
+            let public = mldsa::public_of(curve, &seed)?;
+            (seed.to_vec(), public)
+        }
         "RSA" => {
             let key = RsaPrivateKey::generate(bits, exponent)?;
             (key.to_pkcs8()?, key.public().to_spki()?)
@@ -992,7 +1028,7 @@ fn rsa_oaep(encrypt: bool, hash: Hash, label: &[u8], der: &[u8], data: &[u8]) ->
     }
 }
 
-fn sign_asym(kind: &str, curve: &str, hash: Hash, salt: usize, der: &[u8], data: &[u8]) -> JsResult<Vec<u8>> {
+fn sign_asym(kind: &str, curve: &str, hash: Hash, salt: usize, der: &[u8], data: &[u8], context: &[u8]) -> JsResult<Vec<u8>> {
     match kind {
         "EC" => on_curve!(curve, sign(der, &ecdsa_prehash(curve, hash, data))),
         "Ed25519" => {
@@ -1000,6 +1036,7 @@ fn sign_asym(kind: &str, curve: &str, hash: Hash, salt: usize, der: &[u8], data:
             let seed: [u8; 32] = der.try_into().map_err(|_| data_error("Invalid Ed25519 private key"))?;
             Ok(ed25519_dalek::SigningKey::from_bytes(&seed).sign(data).to_bytes().to_vec())
         }
+        "ML-DSA" => mldsa::sign(curve, der, data, context),
         "PKCS1" | "PSS" => rsa::sign(kind, hash, salt, &rsa_private(der)?, data),
         _ => Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
     }
@@ -1013,6 +1050,7 @@ fn verify_asym(
     der: &[u8],
     signature: &[u8],
     data: &[u8],
+    context: &[u8],
 ) -> JsResult<bool> {
     match kind {
         "EC" => on_curve!(curve, verify(der, &ecdsa_prehash(curve, hash, data), signature)),
@@ -1023,6 +1061,7 @@ fn verify_asym(
             // Strict: small-order keys and R values do not verify, as in Chromium.
             Ok(key.verify_strict(data, &signature).is_ok())
         }
+        "ML-DSA" => mldsa::verify(curve, der, signature, data, context),
         "PKCS1" | "PSS" => Ok(rsa::verify(kind, hash, salt, &rsa_public(der)?, signature, data)),
         _ => Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
     }
@@ -1100,6 +1139,7 @@ pub fn public_material(kind: &str, curve: &str, material: &[u8]) -> JsResult<Vec
         "EC" => on_curve!(curve, public_of(material)),
         "RSA" => rsa_private(material)?.public().to_spki(),
         "KEM" => kem_public_of(curve, material),
+        "ML-DSA" => mldsa::public_of(curve, material),
         "Ed25519" | "X25519" => okp_public_of(kind, material),
         _ => Err(operation_error("Unsupported public key type")),
     }
@@ -1274,6 +1314,7 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     });
     native!("signAsym", |s, a| {
         let hash = if a.get(2).is_undefined() { Hash::Sha256 } else { Hash::parse(a.get(2))? };
+        let context = if a.get(6).is_undefined() { Vec::new() } else { bytes_arg(s, a.get(6))? };
         let out = sign_asym(
             &str_arg(a.get(0))?,
             &str_arg(a.get(1))?,
@@ -1281,11 +1322,13 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             u32_arg(a.get(3))? as usize,
             &key_bytes(s, a.get(4))?,
             &bytes_arg(s, a.get(5))?,
+            &context,
         )?;
         buffer(s, &out)
     });
     native!("verifyAsym", |s, a| {
         let hash = if a.get(2).is_undefined() { Hash::Sha256 } else { Hash::parse(a.get(2))? };
+        let context = if a.get(7).is_undefined() { Vec::new() } else { bytes_arg(s, a.get(7))? };
         let ok = verify_asym(
             &str_arg(a.get(0))?,
             &str_arg(a.get(1))?,
@@ -1294,6 +1337,7 @@ pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             &key_bytes(s, a.get(4))?,
             &bytes_arg(s, a.get(5))?,
             &bytes_arg(s, a.get(6))?,
+            &context,
         )?;
         Ok(s.boolean(ok))
     });
@@ -1452,10 +1496,10 @@ mod tests {
         for curve in ["P-256", "P-384", "P-521"] {
             let (private, public) = on_curve!(curve, generate()).unwrap();
             for hash in [Hash::Sha1, Hash::Sha256, Hash::Sha384, Hash::Sha512] {
-                let signature = sign_asym("EC", curve, hash, 0, &private, b"message").unwrap();
+                let signature = sign_asym("EC", curve, hash, 0, &private, b"message", &[]).unwrap();
                 assert_eq!(signature.len(), 2 * field_size(curve));
-                assert!(verify_asym("EC", curve, hash, 0, &public, &signature, b"message").unwrap());
-                assert!(!verify_asym("EC", curve, hash, 0, &public, &signature, b"other").unwrap());
+                assert!(verify_asym("EC", curve, hash, 0, &public, &signature, b"message", &[]).unwrap());
+                assert!(!verify_asym("EC", curve, hash, 0, &public, &signature, b"other", &[]).unwrap());
             }
             let (other_private, other_public) = on_curve!(curve, generate()).unwrap();
             assert_eq!(
@@ -1483,14 +1527,14 @@ mod tests {
         let private = key.to_pkcs8().unwrap();
         let public = key.public().to_spki().unwrap();
         for scheme in ["PKCS1", "PSS"] {
-            let signature = sign_asym(scheme, "", Hash::Sha256, 32, &private, b"data").unwrap();
-            assert!(verify_asym(scheme, "", Hash::Sha256, 32, &public, &signature, b"data").unwrap());
-            assert!(!verify_asym(scheme, "", Hash::Sha256, 32, &public, &signature, b"datum").unwrap());
+            let signature = sign_asym(scheme, "", Hash::Sha256, 32, &private, b"data", &[]).unwrap();
+            assert!(verify_asym(scheme, "", Hash::Sha256, 32, &public, &signature, b"data", &[]).unwrap());
+            assert!(!verify_asym(scheme, "", Hash::Sha256, 32, &public, &signature, b"datum", &[]).unwrap());
         }
         let c = rsa_oaep(true, Hash::Sha1, b"label", &public, b"secret").unwrap();
         assert_eq!(rsa_oaep(false, Hash::Sha1, b"label", &private, &c).unwrap(), b"secret");
         // A public key where a private key belongs (and the reverse) is a DataError.
-        assert!(sign_asym("PKCS1", "", Hash::Sha256, 0, &public, b"data").is_err());
+        assert!(sign_asym("PKCS1", "", Hash::Sha256, 0, &public, b"data", &[]).is_err());
         assert!(rsa_oaep(true, Hash::Sha1, b"", &private, b"secret").is_err());
     }
 }

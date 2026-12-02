@@ -376,6 +376,8 @@ pub struct Request {
     pub is_reload_navigation: bool,
     /// True for a history traversal navigation (`Request.isHistoryNavigation`).
     pub is_history_navigation: bool,
+    /// True for a user-activated document navigation (`Sec-Fetch-User: ?1`).
+    pub user_activated: bool,
 }
 
 /// One `Set-Cookie` header a cross-site prefetch's response carried, with what storing it needs.
@@ -542,6 +544,7 @@ impl Request {
             is_imageset: false,
             is_reload_navigation: false,
             is_history_navigation: false,
+            user_activated: false,
         }
     }
 }
@@ -706,24 +709,35 @@ pub fn parse_content_type(v: &str) -> (String, Option<String>) {
 /// winning, with a charset kept from an earlier value of the same essence; ("", None) when none
 /// parses.
 pub fn extract_mime_type(headers: &http::HeaderMap) -> (String, Option<String>) {
+    // Fetch "get, decode, and split": combine all Content-Type header values with ", " first
+    // so an unclosed quoted string in one header spans into the next.
+    let mut combined = String::new();
+    for line in headers.get_all(http::header::CONTENT_TYPE) {
+        if !combined.is_empty() {
+            combined.push_str(", ");
+        }
+        for &b in line.as_bytes() {
+            combined.push(b as char);
+        }
+    }
+    if combined.is_empty() {
+        return Default::default();
+    }
     let mut essence: Option<String> = None;
     let mut charset: Option<String> = None;
     let mut found: Option<(String, Option<String>)> = None;
-    for line in headers.get_all(http::header::CONTENT_TYPE) {
-        let Ok(line) = std::str::from_utf8(line.as_bytes()) else { continue };
-        for value in split_header_value(line) {
-            let Some((value_essence, value_charset)) = parse_mime_type(value) else { continue };
-            if value_essence == "*/*" {
-                continue;
-            }
-            if essence.as_deref() != Some(value_essence.as_str()) {
-                charset = value_charset.clone();
-                essence = Some(value_essence.clone());
-                found = Some((value_essence, value_charset));
-            } else {
-                let kept = value_charset.or_else(|| charset.clone());
-                found = Some((value_essence, kept));
-            }
+    for value in split_header_value(&combined) {
+        let Some((value_essence, value_charset)) = parse_mime_type(value) else { continue };
+        if value_essence == "*/*" {
+            continue;
+        }
+        if essence.as_deref() != Some(value_essence.as_str()) {
+            charset = value_charset.clone();
+            essence = Some(value_essence.clone());
+            found = Some((value_essence, value_charset));
+        } else {
+            let kept = value_charset.or_else(|| charset.clone());
+            found = Some((value_essence, kept));
         }
     }
     found.unwrap_or_default()

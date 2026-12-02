@@ -771,6 +771,9 @@ pub struct Page {
     /// A popup's sandboxing flags from the sandboxed document that opened it (HTML "popup
     /// sandboxing flag set"): its top-level documents take them.
     popup_sandbox: Option<frames::Sandbox>,
+    /// Embedded credentials `(origin, username, password)` of the top-level document's navigation URL,
+    /// used to allow same-origin subresources carrying matching credentials (Fetch embedded credentials).
+    top_credentials: Option<(url::Origin, String, Option<String>)>,
     user_agent_override: Option<pyro_webapi::UserAgentOverride>,
     /// `navigator.maxTouchPoints` of its documents (touch emulation).
     max_touch_points: u32,
@@ -1092,6 +1095,8 @@ pub struct Browser {
     /// the new document's cross-origin opener policy is its initiator's top-level document's), as
     /// (navigated frame, initiator), taken by that commit.
     blank_initiator: Option<(FrameKey, FrameKey)>,
+    /// CSP `form-action` redirect guard for a form submission navigation, as (target frame, submitting document, guard).
+    pending_form_action_guard: Option<(FrameKey, Rc<pyro_webapi::PageDom>, std::sync::Arc<pyro_net::csp::RequestCsp>)>,
     /// Speculation rules' document rules and eagerness triggers, per top-level document.
     pub(crate) document_rules: speculation_document_rules::DocumentRulesState,
     /// The speculation-rules prerenders of this browser's documents (`prerender`).
@@ -1496,6 +1501,7 @@ impl BrowserThread {
             view_transition_blocked_next: None,
             csp_sandbox_next: None,
             blank_initiator: None,
+            pending_form_action_guard: None,
             document_rules: Default::default(),
             prerenders: Default::default(),
             early_hints: std::collections::HashMap::new(),
@@ -2196,6 +2202,7 @@ impl Browser {
             opener_origin: None,
             popup_creator: None,
             popup_sandbox: None,
+            top_credentials: None,
             user_agent_override: None,
             max_touch_points: 0,
             window_hidden: false,
@@ -2894,13 +2901,18 @@ impl Browser {
             (self.coop_of_blank_navigation(initiator), initial_blank)
         });
         self.commit_document(page, &opts, loader_id.clone(), "null", history, None)?;
-        if opts.referrer.is_some() {
+        if opts.referrer.is_some() || opts.referrer_policy.is_some() {
             if let Some(dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
                 dom.set_document_referrer(
                     opts.referrer.as_deref(),
                     opts.referrer_policy.unwrap_or(pyro_net::ReferrerPolicy::StrictOriginWhenCrossOrigin),
-                    None,
+                    opts.referrer_policy,
                 );
+            }
+        }
+        if opts.referrer_policy.is_some() {
+            if let Some(p) = self.doc(page) {
+                p.nav.set_current_local_referrer_policy(opts.referrer_policy);
             }
         }
         if let Some((response, initial_blank)) = coop_blank {
@@ -3052,7 +3064,15 @@ impl Browser {
         host.retire_children(page);
         host.drain_retired();
         if page.child.is_none() {
-            self.page_mut(page.page).expect("page").main_frame.realms = host.root.borrow().realms.clone();
+            let p = self.page_mut(page.page).expect("page");
+            p.main_frame.realms = host.root.borrow().realms.clone();
+            if let Ok(u) = url::Url::parse(&opts.url) {
+                if !u.username().is_empty() || u.password().is_some() {
+                    p.top_credentials = Some((u.origin(), u.username().to_owned(), u.password().map(str::to_owned)));
+                } else if p.top_credentials.as_ref().is_some_and(|(orig, _, _)| *orig != u.origin()) {
+                    p.top_credentials = None;
+                }
+            }
         }
         let inherited = self
             .doc(page)
@@ -3333,7 +3353,15 @@ impl Browser {
             }
         }
         if page.child.is_none() {
-            self.page_mut(page.page).expect("page").main_frame.realms = host.root.borrow().realms.clone();
+            let p = self.page_mut(page.page).expect("page");
+            p.main_frame.realms = host.root.borrow().realms.clone();
+            if let Ok(u) = url::Url::parse(&opts.url) {
+                if !u.username().is_empty() || u.password().is_some() {
+                    p.top_credentials = Some((u.origin(), u.username().to_owned(), u.password().map(str::to_owned)));
+                } else if p.top_credentials.as_ref().is_some_and(|(orig, _, _)| *orig != u.origin()) {
+                    p.top_credentials = None;
+                }
+            }
         }
         self.emit(
             page.page,

@@ -196,12 +196,15 @@
   const CHACHA = 'ChaCha20-Poly1305';
   const AES = ['AES-CTR', 'AES-CBC', 'AES-GCM', 'AES-KW', 'AES-OCB'];
   const RSA = ['RSASSA-PKCS1-v1_5', 'RSA-PSS', 'RSA-OAEP'];
-  // Key encapsulation mechanisms: ML-KEM (FIPS 203) and the concrete hybrid KEMs. Their keys are "AKP" JWKs and
-  // import/export raw-public and raw-seed; only ML-KEM also has spki and pkcs8.
+  // Key encapsulation mechanisms: ML-KEM (FIPS 203) and the concrete hybrid KEMs, plus ML-DSA (FIPS 204).
+  // Their keys are "AKP" JWKs and import/export raw-public and raw-seed; ML-KEM and ML-DSA also have spki and pkcs8.
+  const MLDSA = ['ML-DSA-44', 'ML-DSA-65', 'ML-DSA-87'];
+  const isMlDsa = (name) => has(MLDSA, name);
   const MLKEM = ['ML-KEM-512', 'ML-KEM-768', 'ML-KEM-1024'];
   const KEMS = cat(MLKEM, ['MLKEM768-P256', 'MLKEM768-X25519', 'MLKEM1024-P384']);
   const isKem = (name) => has(KEMS, name);
-  const ASYMMETRIC = cat(RSA, ['ECDSA', 'ECDH', 'Ed25519', 'X25519'], KEMS);
+  const isAkp = (name) => isKem(name) || isMlDsa(name);
+  const ASYMMETRIC = cat(RSA, ['ECDSA', 'ECDH', 'Ed25519', 'X25519'], MLDSA, KEMS);
   const SHA = ['SHA-1', 'SHA-256', 'SHA-384', 'SHA-512'];
   const KMAC = ['KMAC128', 'KMAC256'];
   const isKmac = (name) => name === 'KMAC128' || name === 'KMAC256';
@@ -216,7 +219,7 @@
     return out;
   };
   const cipher = { [CHACHA]: 'AeadParams', 'RSA-OAEP': 'RsaOaepParams', 'AES-CTR': 'AesCtrParams', 'AES-CBC': 'AesCbcParams', 'AES-GCM': 'AesGcmParams', 'AES-OCB': 'AeadParams' };
-  const signer = { 'RSASSA-PKCS1-v1_5': '', 'RSA-PSS': 'RsaPssParams', ECDSA: 'EcdsaParams', Ed25519: '', HMAC: '', ...map(KMAC, 'KmacParams') };
+  const signer = { 'RSASSA-PKCS1-v1_5': '', 'RSA-PSS': 'RsaPssParams', ECDSA: 'EcdsaParams', Ed25519: '', ...map(MLDSA, 'ContextParams'), HMAC: '', ...map(KMAC, 'KmacParams') };
   const REGISTRY = {
     encrypt: cipher,
     decrypt: cipher,
@@ -224,12 +227,12 @@
     verify: signer,
     digest: { ...map(SHA, ''), ...XOF },
     generateKey: {
-      ...map(RSA, 'RsaHashedKeyGenParams'), ECDSA: 'EcKeyGenParams', ECDH: 'EcKeyGenParams', Ed25519: '', X25519: '', ...map(KEMS, ''),
+      ...map(RSA, 'RsaHashedKeyGenParams'), ECDSA: 'EcKeyGenParams', ECDH: 'EcKeyGenParams', Ed25519: '', X25519: '', ...map(MLDSA, ''), ...map(KEMS, ''),
       [CHACHA]: '', ...map(AES, 'AesKeyGenParams'), HMAC: 'HmacKeyGenParams', ...map(KMAC, 'KmacKeyGenParams'),
     },
     deriveBits: { ECDH: 'EcdhKeyDeriveParams', X25519: 'EcdhKeyDeriveParams', HKDF: 'HkdfParams', PBKDF2: 'Pbkdf2Params' },
     importKey: {
-      ...map(RSA, 'RsaHashedImportParams'), ECDSA: 'EcKeyImportParams', ECDH: 'EcKeyImportParams', Ed25519: '', X25519: '', ...map(KEMS, ''),
+      ...map(RSA, 'RsaHashedImportParams'), ECDSA: 'EcKeyImportParams', ECDH: 'EcKeyImportParams', Ed25519: '', X25519: '', ...map(MLDSA, ''), ...map(KEMS, ''),
       [CHACHA]: '', ...map(AES, ''), HMAC: 'HmacImportParams', HKDF: '', PBKDF2: '', ...map(KMAC, 'KmacImportParams'),
     },
     exportKey: map(cat(ASYMMETRIC, AES, [CHACHA, 'HMAC'], KMAC), ''),
@@ -266,6 +269,7 @@
     KmacKeyGenParams: [['length', ULONG_OPT]],
     KmacImportParams: [['length', ULONG_OPT]],
     KmacParams: [['customization', BS_OPT], ['outputLength', ULONG]],
+    ContextParams: [['context', BS_OPT]],
   };
   const algorithmName = (alg) => {
     if (!isObject(alg)) throw new TypeErrorC('Algorithm: the provided value is not an object');
@@ -419,11 +423,12 @@
   const asymKind = (name) => {
     if (name === 'ECDSA' || name === 'ECDH') return 'EC';
     if (name === 'Ed25519' || name === 'X25519') return name;
+    if (isMlDsa(name)) return 'ML-DSA';
     if (isKem(name)) return 'KEM';
     return 'RSA';
   };
-  // The `curve` argument of the natives: the named curve of an EC key, the full name of a KEM key.
-  const asymParam = (name, namedCurve) => namedCurve || (isKem(name) ? name : '');
+  // The `curve` argument of the natives: the named curve of an EC key, the full name of a KEM or ML-DSA key.
+  const asymParam = (name, namedCurve) => namedCurve || (isAkp(name) ? name : '');
   const SIGN_KEY = { public: ['verify'], private: ['sign'] };
   const CRYPT_KEY = { public: ['encrypt', 'wrapKey'], private: ['decrypt', 'unwrapKey'] };
   const DERIVE_KEY = { public: [], private: ['deriveKey', 'deriveBits'] };
@@ -533,12 +538,12 @@
     const name = normalized.name;
     const kind = asymKind(name);
     const allowed = pairUsages(name);
-    checkUsages(usages, (isKem(name) ? jwk.priv : jwk.d) !== undefined ? allowed.private : allowed.public);
-    if (isKem(name)) {
-      // Modern Algorithms 6.4.5: an AKP key whose `alg` names the parameter set.
+    checkUsages(usages, (isAkp(name) ? jwk.priv : jwk.d) !== undefined ? allowed.private : allowed.public);
+    if (isAkp(name)) {
+      // Modern Algorithms: an AKP key whose `alg` names the parameter set.
       if (jwk.kty !== 'AKP') throw data("The JWK 'kty' member must be 'AKP'");
       if (jwk.alg !== name) throw data(`The JWK 'alg' member must be '${name}'`);
-      jwkCommon(jwk, usages, extractable, 'enc');
+      jwkCommon(jwk, usages, extractable, isMlDsa(name) ? 'sig' : 'enc');
       return [jwk.pub, jwk.priv];
     }
     if (kind === 'EC') {
@@ -588,34 +593,37 @@
     return makeKey(type, extractable, alg, usages, result[1]);
   }
 
-  // A CryptoKey's algorithm name, and the byte length of a KEM key's material (seed or encapsulation key).
+  // A CryptoKey's algorithm name, and the byte length of an AKP (ML-KEM, hybrid KEM, ML-DSA) key's material.
   const KNOWN_KEYS = cat(ASYMMETRIC, AES, [CHACHA, 'HMAC', 'HKDF', 'PBKDF2'], KMAC);
-  const KEM_MATERIAL = {
+  const AKP_MATERIAL = {
+    'ML-DSA-44': { private: [32], public: [1312] }, 'ML-DSA-65': { private: [32], public: [1952] },
+    'ML-DSA-87': { private: [32], public: [2592] },
     'ML-KEM-512': { private: [64], public: [800] }, 'ML-KEM-768': { private: [64], public: [1184] },
     'ML-KEM-1024': { private: [64], public: [1568] }, 'MLKEM768-P256': { private: [32], public: [1249] },
     'MLKEM768-X25519': { private: [32], public: [1216] }, 'MLKEM1024-P384': { private: [32], public: [1665] },
   };
-  const KEM_FORMATS = ['raw-public', 'raw-seed', 'jwk'];
-  const kemFormats = (name) => (has(MLKEM, name) ? cat(['spki', 'pkcs8'], KEM_FORMATS) : KEM_FORMATS);
-  function importKem(format, keyData, normalized, extractable, usages) {
+  const AKP_FORMATS = ['raw-public', 'raw-seed', 'jwk'];
+  const akpFormats = (name) => (has(MLKEM, name) || isMlDsa(name) ? cat(['spki', 'pkcs8'], AKP_FORMATS) : AKP_FORMATS);
+  function importAkp(format, keyData, normalized, extractable, usages) {
     const name = normalized.name;
     const kind = asymKind(name);
+    const allowed = pairUsages(name);
     let input;
     if (format === 'jwk') {
       input = asymJwk(keyData.jwk, normalized, extractable, usages);
     } else {
-      if (!has(kemFormats(name), format)) throw notSupported(`${name} keys cannot be imported as '${format}'`);
+      if (!has(akpFormats(name), format)) throw notSupported(`${name} keys cannot be imported as '${format}'`);
       const priv = format === 'pkcs8' || format === 'raw-seed';
-      checkUsages(usages, priv ? KEM_KEY.private : KEM_KEY.public);
+      checkUsages(usages, priv ? allowed.private : allowed.public);
       input = keyInput(keyData);
     }
     const result = N.importAsym(kind, name, format, input);
     return makeKey(result[0], extractable, { name }, usages, result[1]);
   }
-  function exportKem(format, k) {
+  function exportAkp(format, k) {
     const name = k.alg.name;
     const kind = asymKind(name);
-    if (!has(kemFormats(name), format)) throw notSupported(`${name} keys cannot be exported as '${format}'`);
+    if (!has(akpFormats(name), format)) throw notSupported(`${name} keys cannot be exported as '${format}'`);
     if ((format === 'spki' || format === 'raw-public') && k.type !== 'public') throw access(`Only public keys can be exported as '${format}'`);
     if ((format === 'pkcs8' || format === 'raw-seed') && k.type !== 'private') throw access(`Only private keys can be exported as '${format}'`);
     const out = N.exportAsym(kind, name, k.type, format, k.material);
@@ -629,7 +637,7 @@
   // Modern Web Crypto names raw formats by key type. Classic symmetric
   // and asymmetric algorithms retain raw as an alias for their existing format.
   function resolveKeyFormat(format, name) {
-    if (isKem(name)) return format;
+    if (isAkp(name)) return format;
     if (format === 'raw-secret' && !rawSecretOnly(name) && SECRET_USAGES[name]) return 'raw';
     if (format === 'raw-public' && !SECRET_USAGES[name]) return 'raw';
     return format;
@@ -641,7 +649,7 @@
     }
     format = resolveKeyFormat(format, name);
     const key = SECRET_USAGES[name] ? importSecret(format, keyData, normalized, extractable, usages)
-      : isKem(name) ? importKem(format, keyData, normalized, extractable, usages) : importAsym(format, keyData, normalized, extractable, usages);
+      : isAkp(name) ? importAkp(format, keyData, normalized, extractable, usages) : importAsym(format, keyData, normalized, extractable, usages);
     const k = slotsOf(key);
     if ((k.type === 'secret' || k.type === 'private') && k.usages.length === 0) throw syntax('Usages cannot be empty when creating a key.');
     return key;
@@ -662,7 +670,7 @@
       else alg = `A${N.keyLength(k.material) * 8}${tail(name)}`;
       return { alg, ext: k.extractable, k: N.revealBase64(k.material), key_ops: copyList(k.usages), kty: 'oct' };
     }
-    if (isKem(name)) return exportKem(format, k);
+    if (isAkp(name)) return exportAkp(format, k);
     const kind = asymKind(name);
     if (format !== 'raw' && format !== 'pkcs8' && format !== 'spki' && format !== 'jwk') throw notSupported(`${name} keys cannot be exported as '${format}'`);
     if (format === 'raw' && kind === 'RSA') throw notSupported('RSA keys cannot be exported as raw');
@@ -824,7 +832,7 @@
     if (isKmac(name)) return keccak(name, bytes, normalized.outputLength, k.material, normalized.customization);
     if (k.type !== 'private') throw access('Signing needs a private key');
     const hash = name === 'ECDSA' ? normalized.hash.name : k.alg.hash;
-    return N.signAsym(signKind(name), k.alg.namedCurve || '', hash, normalized.saltLength || 0, k.material, bytes);
+    return N.signAsym(signKind(name), asymParam(name, k.alg.namedCurve), hash, normalized.saltLength || 0, k.material, bytes, normalized.context);
   }
   function verifyStep(normalized, k, signature, bytes) {
     const name = normalized.name;
@@ -832,7 +840,7 @@
     if (isKmac(name)) return keccak(name, bytes, normalized.outputLength, k.material, normalized.customization, 0, signature);
     if (k.type !== 'public') throw access('Verifying needs a public key');
     const hash = name === 'ECDSA' ? normalized.hash.name : k.alg.hash;
-    return N.verifyAsym(signKind(name), k.alg.namedCurve || '', hash, normalized.saltLength || 0, k.material, signature, bytes);
+    return N.verifyAsym(signKind(name), asymParam(name, k.alg.namedCurve), hash, normalized.saltLength || 0, k.material, signature, bytes, normalized.context);
   }
 
   const digestBytes = {'SHA-1': 20, 'SHA-256': 32, 'SHA-384': 48, 'SHA-512': 64};
@@ -889,9 +897,10 @@
     }
     const name = n.name;
     if (op === 'digest' || op === 'sign' || op === 'verify') {
-      // The parameter checks digestStep and the KMAC steps make before computing anything.
+      // The parameter checks digestStep, KMAC and ML-DSA make before computing anything.
       if (n.outputLength !== undefined && n.outputLength % 8 !== 0) return false;
       if (n.domainSeparation !== undefined && (n.domainSeparation < 0x01 || n.domainSeparation > 0x7f)) return false;
+      if (n.context !== undefined && n.context.length > 255) return false;
     }
     if (op === 'encrypt' || op === 'decrypt') validateCipher(n);
     if (op === 'get key length') { keyLength(n); return true; }
@@ -1184,9 +1193,9 @@
       if (!named || typeof named.value !== 'string') throw bad();
       if (!isObject(usages) || !N.isKey(given)) throw bad();
       const material = given;
-      // The name must be an algorithm of this registry, and KEM key material must have its parameter set's length.
+      // The name must be an algorithm of this registry, and AKP key material must have its parameter set's length.
       if (!has(KNOWN_KEYS, named.value)) throw bad();
-      if (isKem(named.value) && !has(KEM_MATERIAL[named.value][type] || [], N.keyLength(material))) throw bad();
+      if (isAkp(named.value) && !has(AKP_MATERIAL[named.value][type] || [], N.keyLength(material))) throw bad();
       const list = [];
       for (let i = 0; i < usages.length; i++) {
         if (!has(ALL_USAGES, usages[i])) throw bad();

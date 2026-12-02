@@ -1,0 +1,1047 @@
+//! ML-DSA-44, ML-DSA-65 and ML-DSA-87 (FIPS 204) for Web Crypto, over `keccak.rs`'s SHAKE128 and
+//! SHAKE256 sponge. Byte-in, byte-out like `mlkem.rs`: a private key's material is its 32-byte
+//! seed `xi` (the form `raw-seed` exports and the only one `pkcs8` exports), a public key's
+//! material is the encoded verification key `pk`.
+//!
+//! Formats follow the Web Crypto Modern Algorithms spec and RFC 9881: `spki` and `pkcs8` with the
+//! 2.16.840.1.101.3.4.3.{17,18,19} OIDs, `raw-public`, `raw-seed`, and the AKP JWK.
+
+use super::{data_error, keccak, operation_error};
+use crypto_bigint::zeroize::Zeroizing;
+use p256::pkcs8::der::Decode as _;
+use p256::pkcs8::ObjectIdentifier;
+use pyro_js::{JsError, JsResult};
+
+const Q: i32 = 8_380_417; // 2^23 - 2^13 + 1
+const Q_I64: i64 = Q as i64;
+const N: usize = 256;
+const D: u32 = 13;
+const INV_N: i64 = 8_347_681; // 256^-1 mod Q
+
+type Poly = [i32; N];
+
+/// The three FIPS 204 parameter sets: names, OID arc, cryptographic parameters, and byte sizes.
+struct Params {
+    name: &'static str,
+    arc: u8,
+    k: usize,
+    l: usize,
+    tau: usize,
+    c_tilde_len: usize,
+    gamma1: i32,
+    gamma1_bits: usize,
+    gamma2: i32,
+    eta: i32,
+    eta_bits: usize,
+    beta: i32,
+    omega: usize,
+    public: usize,
+    expanded: usize,
+    signature: usize,
+}
+
+const SETS: [Params; 3] = [
+    Params {
+        name: "ML-DSA-44",
+        arc: 17,
+        k: 4,
+        l: 4,
+        tau: 39,
+        c_tilde_len: 32,
+        gamma1: 1 << 17,
+        gamma1_bits: 18,
+        gamma2: (Q - 1) / 88,
+        eta: 2,
+        eta_bits: 3,
+        beta: 78,
+        omega: 80,
+        public: 1312,
+        expanded: 2560,
+        signature: 2420,
+    },
+    Params {
+        name: "ML-DSA-65",
+        arc: 18,
+        k: 6,
+        l: 5,
+        tau: 49,
+        c_tilde_len: 48,
+        gamma1: 1 << 19,
+        gamma1_bits: 20,
+        gamma2: (Q - 1) / 32,
+        eta: 4,
+        eta_bits: 4,
+        beta: 196,
+        omega: 55,
+        public: 1952,
+        expanded: 4032,
+        signature: 3309,
+    },
+    Params {
+        name: "ML-DSA-87",
+        arc: 19,
+        k: 8,
+        l: 7,
+        tau: 60,
+        c_tilde_len: 64,
+        gamma1: 1 << 19,
+        gamma1_bits: 20,
+        gamma2: (Q - 1) / 32,
+        eta: 2,
+        eta_bits: 3,
+        beta: 120,
+        omega: 75,
+        public: 2592,
+        expanded: 4896,
+        signature: 4627,
+    },
+];
+
+fn params(name: &str) -> JsResult<&'static Params> {
+    SETS.iter()
+        .find(|s| s.name == name)
+        .ok_or_else(|| JsError::dom("NotSupportedError", format!("Unsupported algorithm '{name}'")))
+}
+
+// ----- Modular arithmetic & NTT (FIPS 204 Algorithms 41-42) ----------------
+
+const fn pow_mod(mut base: u64, mut exp: u32) -> i32 {
+    let mut acc = 1u64;
+    while exp > 0 {
+        if exp & 1 != 0 {
+            acc = (acc * base) % (Q as u64);
+        }
+        base = (base * base) % (Q as u64);
+        exp >>= 1;
+    }
+    acc as i32
+}
+
+const fn compute_zetas() -> [i32; N] {
+    let mut out = [0i32; N];
+    let mut i = 0usize;
+    while i < N {
+        let br = (i as u8).reverse_bits() as u32;
+        out[i] = pow_mod(1753, br);
+        i += 1;
+    }
+    out
+}
+
+const ZETAS: [i32; N] = compute_zetas();
+
+#[inline]
+fn add_mod(a: i32, b: i32) -> i32 {
+    let s = a + b;
+    if s >= Q { s - Q } else { s }
+}
+
+#[inline]
+fn sub_mod(a: i32, b: i32) -> i32 {
+    let d = a - b;
+    if d < 0 { d + Q } else { d }
+}
+
+#[inline]
+fn mul_mod(a: i32, b: i32) -> i32 {
+    (((a as i64) * (b as i64)) % Q_I64) as i32
+}
+
+#[inline]
+fn reduce_q(a: i32) -> i32 {
+    a.rem_euclid(Q)
+}
+
+/// Centered remainder `r mod+- alpha` in `(-alpha/2, alpha/2]`.
+#[inline]
+fn mod_pm(r: i32, alpha: i32) -> i32 {
+    let mut v = r.rem_euclid(alpha);
+    if v > alpha / 2 {
+        v -= alpha;
+    }
+    v
+}
+
+/// Forward NTT (FIPS 204 Algorithm 41). Expects inputs in `[0, Q)`.
+fn ntt(f: &Poly) -> Poly {
+    let mut w = *f;
+    let mut m = 0usize;
+    let mut len = 128usize;
+    while len >= 1 {
+        let mut start = 0usize;
+        while start < N {
+            m += 1;
+            let z = ZETAS[m];
+            for j in start..start + len {
+                let t = mul_mod(z, w[j + len]);
+                w[j + len] = sub_mod(w[j], t);
+                w[j] = add_mod(w[j], t);
+            }
+            start += 2 * len;
+        }
+        len >>= 1;
+    }
+    w
+}
+
+/// Inverse NTT (FIPS 204 Algorithm 42). Returns coefficients in `[0, Q)`.
+fn inv_ntt(f: &Poly) -> Poly {
+    let mut w = *f;
+    let mut m = N;
+    let mut len = 1usize;
+    while len < N {
+        let mut start = 0usize;
+        while start < N {
+            m -= 1;
+            let z = Q - ZETAS[m];
+            for j in start..start + len {
+                let t = w[j];
+                w[j] = add_mod(t, w[j + len]);
+                w[j + len] = mul_mod(z, sub_mod(t, w[j + len]));
+            }
+            start += 2 * len;
+        }
+        len <<= 1;
+    }
+    for c in &mut w {
+        *c = (((*c as i64) * INV_N) % Q_I64) as i32;
+    }
+    w
+}
+
+fn poly_from_signed(p: &Poly) -> Poly {
+    let mut out = [0i32; N];
+    for i in 0..N {
+        out[i] = reduce_q(p[i]);
+    }
+    out
+}
+
+fn poly_mul_ntt(a: &Poly, b: &Poly) -> Poly {
+    let mut out = [0i32; N];
+    for i in 0..N {
+        out[i] = mul_mod(a[i], b[i]);
+    }
+    out
+}
+
+fn poly_add_mod(a: &Poly, b: &Poly) -> Poly {
+    let mut out = [0i32; N];
+    for i in 0..N {
+        out[i] = add_mod(a[i], b[i]);
+    }
+    out
+}
+
+fn poly_sub_mod(a: &Poly, b: &Poly) -> Poly {
+    let mut out = [0i32; N];
+    for i in 0..N {
+        out[i] = sub_mod(a[i], b[i]);
+    }
+    out
+}
+
+fn mat_vec_mul_ntt(a_hat: &[Vec<Poly>], v_hat: &[Poly]) -> Vec<Poly> {
+    let mut out = vec![[0i32; N]; a_hat.len()];
+    for (r, row) in a_hat.iter().enumerate() {
+        let mut acc = [0i32; N];
+        for (s, a_rs) in row.iter().enumerate() {
+            let prod = poly_mul_ntt(a_rs, &v_hat[s]);
+            acc = poly_add_mod(&acc, &prod);
+        }
+        out[r] = acc;
+    }
+    out
+}
+
+fn inf_norm(polys: &[Poly]) -> i32 {
+    let mut max = 0i32;
+    for p in polys {
+        for &c in p {
+            let a = c.abs();
+            if a > max {
+                max = a;
+            }
+        }
+    }
+    max
+}
+
+// ----- Rounding & hints (FIPS 204 Algorithms 35-40) ------------------------
+
+fn power2round(r: i32) -> (i32, i32) {
+    let r = reduce_q(r);
+    let r0 = mod_pm(r, 1 << D);
+    ((r - r0) >> D, r0)
+}
+
+fn decompose(r: i32, gamma2: i32) -> (i32, i32) {
+    let r = reduce_q(r);
+    let r0 = mod_pm(r, 2 * gamma2);
+    if r - r0 == Q - 1 {
+        (0, r0 - 1)
+    } else {
+        ((r - r0) / (2 * gamma2), r0)
+    }
+}
+
+fn high_bits(r: i32, gamma2: i32) -> i32 {
+    decompose(r, gamma2).0
+}
+
+fn low_bits(r: i32, gamma2: i32) -> i32 {
+    decompose(r, gamma2).1
+}
+
+fn make_hint(z: i32, r: i32, gamma2: i32) -> bool {
+    let r1 = high_bits(r, gamma2);
+    let v1 = high_bits(reduce_q(r + z), gamma2);
+    r1 != v1
+}
+
+fn use_hint(h: bool, r: i32, gamma2: i32) -> i32 {
+    let m = (Q - 1) / (2 * gamma2);
+    let (r1, r0) = decompose(r, gamma2);
+    if h && r0 > 0 {
+        (r1 + 1) % m
+    } else if h && r0 <= 0 {
+        (r1 - 1).rem_euclid(m)
+    } else {
+        r1
+    }
+}
+
+// ----- SHAKE helpers & sampling (FIPS 204 Algorithms 29-34) ----------------
+
+fn shake256_parts(parts: &[&[u8]], length: usize) -> Vec<u8> {
+    let mut s = keccak::Sponge::shake256();
+    for part in parts {
+        s.absorb(part);
+    }
+    s.finish_shake();
+    let mut out = vec![0u8; length];
+    s.squeeze(&mut out);
+    out
+}
+
+/// Algorithm 29: SampleInBall(rho).
+fn sample_in_ball(rho: &[u8], tau: usize) -> Poly {
+    let mut s = keccak::Sponge::shake256();
+    s.absorb(rho);
+    s.finish_shake();
+    let mut sign_bytes = [0u8; 8];
+    s.squeeze(&mut sign_bytes);
+    let signs = u64::from_le_bytes(sign_bytes);
+    let mut c = [0i32; N];
+    let mut byte = [0u8; 1];
+    for i in (N - tau)..N {
+        let j = loop {
+            s.squeeze(&mut byte);
+            if (byte[0] as usize) <= i {
+                break byte[0] as usize;
+            }
+        };
+        c[i] = c[j];
+        let bit = (signs >> (i + tau - N)) & 1;
+        c[j] = if bit == 1 { -1 } else { 1 };
+    }
+    c
+}
+
+/// Algorithm 30 & 32: ExpandA(rho).
+fn expand_a(rho: &[u8; 32], k: usize, l: usize) -> Vec<Vec<Poly>> {
+    let mut a = vec![vec![[0i32; N]; l]; k];
+    for r in 0..k {
+        for s in 0..l {
+            let mut sponge = keccak::Sponge::shake128();
+            sponge.absorb(rho);
+            sponge.absorb(&[s as u8, r as u8]);
+            sponge.finish_shake();
+            let mut j = 0usize;
+            let mut buf = [0u8; 3];
+            while j < N {
+                sponge.squeeze(&mut buf);
+                let z = (buf[0] as u32) | ((buf[1] as u32) << 8) | (((buf[2] & 0x7f) as u32) << 16);
+                if z < Q as u32 {
+                    a[r][s][j] = z as i32;
+                    j += 1;
+                }
+            }
+        }
+    }
+    a
+}
+
+fn coef_from_half_byte(b: u8, eta: i32) -> Option<i32> {
+    if eta == 2 {
+        (b < 15).then(|| 2 - (b % 5) as i32)
+    } else {
+        (b < 9).then(|| 4 - b as i32)
+    }
+}
+
+/// Algorithm 31: RejBoundedPoly(rho', counter).
+fn rej_bounded_poly(rho_prime: &[u8; 64], counter: u16, eta: i32) -> Poly {
+    let mut sponge = keccak::Sponge::shake256();
+    sponge.absorb(rho_prime);
+    sponge.absorb(&counter.to_le_bytes());
+    sponge.finish_shake();
+    let mut out = [0i32; N];
+    let mut j = 0usize;
+    let mut byte = [0u8; 1];
+    while j < N {
+        sponge.squeeze(&mut byte);
+        if let Some(z0) = coef_from_half_byte(byte[0] & 0x0f, eta) {
+            out[j] = z0;
+            j += 1;
+        }
+        if j < N {
+            if let Some(z1) = coef_from_half_byte(byte[0] >> 4, eta) {
+                out[j] = z1;
+                j += 1;
+            }
+        }
+    }
+    out
+}
+
+/// Algorithm 33: ExpandS(rho').
+fn expand_s(rho_prime: &[u8; 64], p: &Params) -> (Vec<Poly>, Vec<Poly>) {
+    let s1 = (0..p.l).map(|r| rej_bounded_poly(rho_prime, r as u16, p.eta)).collect();
+    let s2 = (0..p.k).map(|r| rej_bounded_poly(rho_prime, (p.l + r) as u16, p.eta)).collect();
+    (s1, s2)
+}
+
+/// Algorithm 34: ExpandMask(rho'', mu).
+fn expand_mask(rho_pp: &[u8; 64], mu: u16, p: &Params) -> Vec<Poly> {
+    let byte_len = 32 * p.gamma1_bits;
+    (0..p.l)
+        .map(|r| {
+            let ctr = mu.wrapping_add(r as u16).to_le_bytes();
+            let v = shake256_parts(&[rho_pp, &ctr], byte_len);
+            bit_unpack(&v, p.gamma1, p.gamma1_bits)
+        })
+        .collect()
+}
+
+// ----- Bit packing & encoding (FIPS 204 Algorithms 16-28) ------------------
+
+/// Packs 256 unsigned values of `bits` bits each into `32 * bits` bytes (little-endian bitstream).
+fn pack_unsigned(vals: &[u32; N], bits: usize, out: &mut Vec<u8>) {
+    let mut acc = 0u64;
+    let mut acc_bits = 0usize;
+    for &v in vals {
+        acc |= (v as u64) << acc_bits;
+        acc_bits += bits;
+        while acc_bits >= 8 {
+            out.push((acc & 0xff) as u8);
+            acc >>= 8;
+            acc_bits -= 8;
+        }
+    }
+}
+
+/// Unpacks `32 * bits` bytes into 256 unsigned values of `bits` bits each.
+fn unpack_unsigned(bytes: &[u8], bits: usize) -> [u32; N] {
+    let mask = (1u64 << bits) - 1;
+    let mut out = [0u32; N];
+    let mut acc = 0u64;
+    let mut acc_bits = 0usize;
+    let mut pos = 0usize;
+    for slot in &mut out {
+        while acc_bits < bits {
+            acc |= (bytes[pos] as u64) << acc_bits;
+            pos += 1;
+            acc_bits += 8;
+        }
+        *slot = (acc & mask) as u32;
+        acc >>= bits;
+        acc_bits -= bits;
+    }
+    out
+}
+
+/// Algorithm 16: SimpleBitPack(w, b).
+fn simple_bit_pack(w: &Poly, bits: usize, out: &mut Vec<u8>) {
+    let mut vals = [0u32; N];
+    for i in 0..N {
+        vals[i] = w[i] as u32;
+    }
+    pack_unsigned(&vals, bits, out);
+}
+
+/// Algorithm 18: SimpleBitUnpack(v, b).
+fn simple_bit_unpack(v: &[u8], bits: usize) -> Poly {
+    let vals = unpack_unsigned(v, bits);
+    let mut out = [0i32; N];
+    for i in 0..N {
+        out[i] = vals[i] as i32;
+    }
+    out
+}
+
+/// Algorithm 17: BitPack(w, a, b) where each coefficient is stored as `b - w[i]` in `bits` bits.
+fn bit_pack(w: &Poly, b: i32, bits: usize, out: &mut Vec<u8>) {
+    let mut vals = [0u32; N];
+    for i in 0..N {
+        vals[i] = (b - w[i]) as u32;
+    }
+    pack_unsigned(&vals, bits, out);
+}
+
+/// Algorithm 19: BitUnpack(v, a, b).
+fn bit_unpack(v: &[u8], b: i32, bits: usize) -> Poly {
+    let vals = unpack_unsigned(v, bits);
+    let mut out = [0i32; N];
+    for i in 0..N {
+        out[i] = b - vals[i] as i32;
+    }
+    out
+}
+
+/// Algorithm 20: HintBitPack(h).
+fn hint_bit_pack(h: &[[bool; N]], omega: usize, out: &mut Vec<u8>) {
+    let k = h.len();
+    let mut y = vec![0u8; omega + k];
+    let mut index = 0usize;
+    for i in 0..k {
+        for j in 0..N {
+            if h[i][j] {
+                y[index] = j as u8;
+                index += 1;
+            }
+        }
+        y[omega + i] = index as u8;
+    }
+    out.extend_from_slice(&y);
+}
+
+/// Algorithm 21: HintBitUnpack(y). Strictly validates canonical encoding.
+fn hint_bit_unpack(y: &[u8], omega: usize, k: usize) -> Option<Vec<[bool; N]>> {
+    if y.len() != omega + k {
+        return None;
+    }
+    let mut h = vec![[false; N]; k];
+    let mut index = 0usize;
+    for i in 0..k {
+        let limit = y[omega + i] as usize;
+        if limit < index || limit > omega {
+            return None;
+        }
+        let first = index;
+        while index < limit {
+            if index > first && y[index - 1] >= y[index] {
+                return None;
+            }
+            h[i][y[index] as usize] = true;
+            index += 1;
+        }
+    }
+    for &b in &y[index..omega] {
+        if b != 0 {
+            return None;
+        }
+    }
+    Some(h)
+}
+
+/// Algorithm 22: pkEncode(rho, t1).
+fn pk_encode(rho: &[u8; 32], t1: &[Poly]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(32 + 320 * t1.len());
+    out.extend_from_slice(rho);
+    for p in t1 {
+        simple_bit_pack(p, 10, &mut out);
+    }
+    out
+}
+
+/// Algorithm 23: pkDecode(pk).
+fn pk_decode(pk: &[u8], k: usize) -> ([u8; 32], Vec<Poly>) {
+    let mut rho = [0u8; 32];
+    rho.copy_from_slice(&pk[..32]);
+    let t1 = (0..k).map(|i| simple_bit_unpack(&pk[32 + 320 * i..32 + 320 * (i + 1)], 10)).collect();
+    (rho, t1)
+}
+
+/// Algorithm 24: skEncode(rho, K, tr, s1, s2, t0).
+fn sk_encode(
+    rho: &[u8; 32],
+    k_seed: &[u8; 32],
+    tr: &[u8; 64],
+    s1: &[Poly],
+    s2: &[Poly],
+    t0: &[Poly],
+    p: &Params,
+) -> Zeroizing<Vec<u8>> {
+    let mut out = Zeroizing::new(Vec::with_capacity(p.expanded));
+    out.extend_from_slice(rho);
+    out.extend_from_slice(k_seed);
+    out.extend_from_slice(tr);
+    for poly in s1 {
+        bit_pack(poly, p.eta, p.eta_bits, &mut out);
+    }
+    for poly in s2 {
+        bit_pack(poly, p.eta, p.eta_bits, &mut out);
+    }
+    for poly in t0 {
+        bit_pack(poly, 1 << (D - 1), D as usize, &mut out);
+    }
+    out
+}
+
+/// Algorithm 28: w1Encode(w1).
+fn w1_encode(w1: &[Poly], gamma2: i32) -> Vec<u8> {
+    let bits = if gamma2 == (Q - 1) / 88 { 6 } else { 4 };
+    let mut out = Vec::with_capacity(32 * bits * w1.len());
+    for poly in w1 {
+        simple_bit_pack(poly, bits, &mut out);
+    }
+    out
+}
+
+/// Algorithm 26: sigEncode(c_tilde, z, h).
+fn sig_encode(c_tilde: &[u8], z: &[Poly], h: &[[bool; N]], p: &Params) -> Vec<u8> {
+    let mut out = Vec::with_capacity(p.signature);
+    out.extend_from_slice(c_tilde);
+    for poly in z {
+        bit_pack(poly, p.gamma1, p.gamma1_bits, &mut out);
+    }
+    hint_bit_pack(h, p.omega, &mut out);
+    out
+}
+
+/// Algorithm 27: sigDecode(sigma).
+fn sig_decode<'a>(sigma: &'a [u8], p: &Params) -> Option<(&'a [u8], Vec<Poly>, Vec<[bool; N]>)> {
+    if sigma.len() != p.signature {
+        return None;
+    }
+    let c_tilde = &sigma[..p.c_tilde_len];
+    let z_poly_len = 32 * p.gamma1_bits;
+    let mut pos = p.c_tilde_len;
+    let mut z = Vec::with_capacity(p.l);
+    for _ in 0..p.l {
+        z.push(bit_unpack(&sigma[pos..pos + z_poly_len], p.gamma1, p.gamma1_bits));
+        pos += z_poly_len;
+    }
+    let h = hint_bit_unpack(&sigma[pos..], p.omega, p.k)?;
+    Some((c_tilde, z, h))
+}
+
+// ----- Core ML-DSA operations (FIPS 204 Algorithms 1-3, 6-8) ---------------
+
+struct ExpandedKey {
+    rho: [u8; 32],
+    k_seed: [u8; 32],
+    tr: [u8; 64],
+    s1: Vec<Poly>,
+    s2: Vec<Poly>,
+    t0: Vec<Poly>,
+    pk: Vec<u8>,
+}
+
+/// Algorithm 6: ML-DSA.KeyGen_internal(xi).
+fn expand_seed(p: &Params, seed: &[u8]) -> JsResult<ExpandedKey> {
+    if seed.len() != 32 {
+        return Err(data_error("An ML-DSA seed must be 32 bytes"));
+    }
+    let expanded = Zeroizing::new(shake256_parts(&[seed, &[p.k as u8, p.l as u8]], 128));
+    let mut rho = [0u8; 32];
+    let mut rho_prime = Zeroizing::new([0u8; 64]);
+    let mut k_seed = [0u8; 32];
+    rho.copy_from_slice(&expanded[..32]);
+    rho_prime.copy_from_slice(&expanded[32..96]);
+    k_seed.copy_from_slice(&expanded[96..128]);
+
+    let a_hat = expand_a(&rho, p.k, p.l);
+    let (s1, s2) = expand_s(&rho_prime, p);
+    let s1_hat: Vec<Poly> = s1.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
+    let as1_hat = mat_vec_mul_ntt(&a_hat, &s1_hat);
+
+    let mut t1 = vec![[0i32; N]; p.k];
+    let mut t0 = vec![[0i32; N]; p.k];
+    for r in 0..p.k {
+        let as1 = inv_ntt(&as1_hat[r]);
+        let s2_mod = poly_from_signed(&s2[r]);
+        let t = poly_add_mod(&as1, &s2_mod);
+        for i in 0..N {
+            let (hi, lo) = power2round(t[i]);
+            t1[r][i] = hi;
+            t0[r][i] = lo;
+        }
+    }
+    let pk = pk_encode(&rho, &t1);
+    let tr_vec = shake256_parts(&[&pk], 64);
+    let mut tr = [0u8; 64];
+    tr.copy_from_slice(&tr_vec);
+    Ok(ExpandedKey { rho, k_seed, tr, s1, s2, t0, pk })
+}
+
+/// Algorithm 7: ML-DSA.Sign_internal(sk, M', rnd).
+fn sign_internal(p: &Params, key: &ExpandedKey, m_prime: &[u8], rnd: &[u8; 32]) -> Vec<u8> {
+    let a_hat = expand_a(&key.rho, p.k, p.l);
+    let s1_hat: Vec<Poly> = key.s1.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
+    let s2_hat: Vec<Poly> = key.s2.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
+    let t0_hat: Vec<Poly> = key.t0.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
+
+    let mu = shake256_parts(&[&key.tr, m_prime], 64);
+    let rho_pp_vec = Zeroizing::new(shake256_parts(&[&key.k_seed, rnd, &mu], 64));
+    let mut rho_pp = Zeroizing::new([0u8; 64]);
+    rho_pp.copy_from_slice(&rho_pp_vec);
+
+    let mut kappa = 0u16;
+    loop {
+        let y = expand_mask(&rho_pp, kappa, p);
+        kappa = kappa.wrapping_add(p.l as u16);
+
+        let y_hat: Vec<Poly> = y.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
+        let w_hat = mat_vec_mul_ntt(&a_hat, &y_hat);
+        let w: Vec<Poly> = w_hat.iter().map(inv_ntt).collect();
+
+        let mut w1 = vec![[0i32; N]; p.k];
+        for r in 0..p.k {
+            for i in 0..N {
+                w1[r][i] = high_bits(w[r][i], p.gamma2);
+            }
+        }
+        let w1_bytes = w1_encode(&w1, p.gamma2);
+        let c_tilde = shake256_parts(&[&mu, &w1_bytes], p.c_tilde_len);
+        let c = sample_in_ball(&c_tilde, p.tau);
+        let c_hat = ntt(&poly_from_signed(&c));
+
+        let mut z = vec![[0i32; N]; p.l];
+        for r in 0..p.l {
+            let cs1 = inv_ntt(&poly_mul_ntt(&c_hat, &s1_hat[r]));
+            for i in 0..N {
+                z[r][i] = y[r][i] + mod_pm(cs1[i], Q);
+            }
+        }
+        if inf_norm(&z) >= p.gamma1 - p.beta {
+            continue;
+        }
+
+        let mut w_minus_cs2 = vec![[0i32; N]; p.k];
+        let mut r0 = vec![[0i32; N]; p.k];
+        for r in 0..p.k {
+            let cs2 = inv_ntt(&poly_mul_ntt(&c_hat, &s2_hat[r]));
+            w_minus_cs2[r] = poly_sub_mod(&w[r], &cs2);
+            for i in 0..N {
+                r0[r][i] = low_bits(w_minus_cs2[r][i], p.gamma2);
+            }
+        }
+        if inf_norm(&r0) >= p.gamma2 - p.beta {
+            continue;
+        }
+
+        let mut ct0 = vec![[0i32; N]; p.k];
+        for r in 0..p.k {
+            let raw = inv_ntt(&poly_mul_ntt(&c_hat, &t0_hat[r]));
+            for i in 0..N {
+                ct0[r][i] = mod_pm(raw[i], Q);
+            }
+        }
+        if inf_norm(&ct0) >= p.gamma2 {
+            continue;
+        }
+
+        let mut h = vec![[false; N]; p.k];
+        let mut weight = 0usize;
+        for r in 0..p.k {
+            for i in 0..N {
+                let r_arg = reduce_q(w_minus_cs2[r][i] + ct0[r][i]);
+                if make_hint(-ct0[r][i], r_arg, p.gamma2) {
+                    h[r][i] = true;
+                    weight += 1;
+                }
+            }
+        }
+        if weight > p.omega {
+            continue;
+        }
+
+        return sig_encode(&c_tilde, &z, &h, p);
+    }
+}
+
+/// Algorithm 8: ML-DSA.Verify_internal(pk, M', sigma).
+fn verify_internal(p: &Params, pk: &[u8], m_prime: &[u8], sigma: &[u8]) -> bool {
+    if pk.len() != p.public || sigma.len() != p.signature {
+        return false;
+    }
+    let (rho, t1) = pk_decode(pk, p.k);
+    let Some((c_tilde, z, h)) = sig_decode(sigma, p) else {
+        return false;
+    };
+    if inf_norm(&z) >= p.gamma1 - p.beta {
+        return false;
+    }
+
+    let a_hat = expand_a(&rho, p.k, p.l);
+    let tr = shake256_parts(&[pk], 64);
+    let mu = shake256_parts(&[&tr, m_prime], 64);
+    let c = sample_in_ball(c_tilde, p.tau);
+    let c_hat = ntt(&poly_from_signed(&c));
+    let z_hat: Vec<Poly> = z.iter().map(|poly| ntt(&poly_from_signed(poly))).collect();
+    let az_hat = mat_vec_mul_ntt(&a_hat, &z_hat);
+
+    let mut w1_prime = vec![[0i32; N]; p.k];
+    for r in 0..p.k {
+        let mut t1_shifted = [0i32; N];
+        for i in 0..N {
+            t1_shifted[i] = t1[r][i] << D;
+        }
+        let ct1_hat = poly_mul_ntt(&c_hat, &ntt(&t1_shifted));
+        let w_approx = inv_ntt(&poly_sub_mod(&az_hat[r], &ct1_hat));
+        for i in 0..N {
+            w1_prime[r][i] = use_hint(h[r][i], w_approx[i], p.gamma2);
+        }
+    }
+    let w1_bytes = w1_encode(&w1_prime, p.gamma2);
+    let c_tilde_prime = shake256_parts(&[&mu, &w1_bytes], p.c_tilde_len);
+    keccak::equal(c_tilde, &c_tilde_prime)
+}
+
+fn build_m_prime(message: &[u8], context: &[u8]) -> JsResult<Vec<u8>> {
+    if context.len() > 255 {
+        return Err(operation_error("The ML-DSA context must be at most 255 bytes"));
+    }
+    let mut out = Vec::with_capacity(2 + context.len() + message.len());
+    out.push(0);
+    out.push(context.len() as u8);
+    out.extend_from_slice(context);
+    out.extend_from_slice(message);
+    Ok(out)
+}
+
+// ----- Public API for lib.rs -----------------------------------------------
+
+pub(super) fn random_seed() -> JsResult<Zeroizing<Vec<u8>>> {
+    let mut seed = Zeroizing::new(vec![0u8; 32]);
+    getrandom::fill(&mut seed).map_err(|e| operation_error(e.to_string()))?;
+    Ok(seed)
+}
+
+pub(super) fn import_seed(seed: &[u8]) -> JsResult<Zeroizing<Vec<u8>>> {
+    if seed.len() != 32 {
+        return Err(data_error("An ML-DSA seed must be 32 bytes"));
+    }
+    Ok(Zeroizing::new(seed.to_vec()))
+}
+
+pub(super) fn public_of(name: &str, seed: &[u8]) -> JsResult<Vec<u8>> {
+    Ok(expand_seed(params(name)?, seed)?.pk)
+}
+
+pub(super) fn check_public(name: &str, public: &[u8]) -> JsResult<()> {
+    if public.len() != params(name)?.public {
+        return Err(data_error("Invalid ML-DSA public key length"));
+    }
+    Ok(())
+}
+
+/// Algorithm 2: ML-DSA.Sign(sk, M, ctx) with hedged randomness.
+pub(super) fn sign(name: &str, seed: &[u8], message: &[u8], context: &[u8]) -> JsResult<Vec<u8>> {
+    let p = params(name)?;
+    let m_prime = build_m_prime(message, context)?;
+    let key = expand_seed(p, seed)?;
+    let mut rnd = Zeroizing::new([0u8; 32]);
+    getrandom::fill(&mut *rnd).map_err(|e| operation_error(e.to_string()))?;
+    Ok(sign_internal(p, &key, &m_prime, &rnd))
+}
+
+/// Algorithm 3: ML-DSA.Verify(pk, M, sigma, ctx).
+pub(super) fn verify(name: &str, public: &[u8], signature: &[u8], message: &[u8], context: &[u8]) -> JsResult<bool> {
+    let p = params(name)?;
+    let m_prime = build_m_prime(message, context)?;
+    Ok(verify_internal(p, public, &m_prime, signature))
+}
+
+// ----- DER (RFC 9881) ------------------------------------------------------
+
+fn oid(name: &str) -> JsResult<ObjectIdentifier> {
+    let text = format!("2.16.840.1.101.3.4.3.{}", params(name)?.arc);
+    ObjectIdentifier::new(&text).map_err(|_| data_error("Invalid algorithm identifier"))
+}
+
+fn der(tag: u8, content: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag];
+    match content.len() {
+        n if n < 0x80 => out.push(n as u8),
+        n if n < 0x100 => out.extend_from_slice(&[0x81, n as u8]),
+        n => out.extend_from_slice(&[0x82, (n >> 8) as u8, n as u8]),
+    }
+    out.extend_from_slice(content);
+    out
+}
+
+fn algorithm_identifier(name: &str) -> JsResult<Vec<u8>> {
+    Ok(der(0x30, &der(0x06, oid(name)?.as_bytes())))
+}
+
+pub(super) fn spki(name: &str, public: &[u8]) -> JsResult<Vec<u8>> {
+    let mut bits = vec![0u8];
+    bits.extend_from_slice(public);
+    let mut body = algorithm_identifier(name)?;
+    body.extend_from_slice(&der(0x03, &bits));
+    Ok(der(0x30, &body))
+}
+
+/// PrivateKeyInfo with the seed-only `ML-DSA-*-PrivateKey` (`[0] IMPLICIT OCTET STRING`, RFC 9881).
+pub(super) fn pkcs8(name: &str, seed: &[u8]) -> JsResult<Zeroizing<Vec<u8>>> {
+    let mut body = der(0x02, &[0]);
+    body.extend_from_slice(&algorithm_identifier(name)?);
+    body.extend_from_slice(&der(0x04, &der(0x80, seed)));
+    Ok(Zeroizing::new(der(0x30, &body)))
+}
+
+fn element(input: &[u8]) -> Option<(u8, &[u8], &[u8])> {
+    let (&tag, rest) = input.split_first()?;
+    let (&first, rest) = rest.split_first()?;
+    let (length, rest) = match first {
+        0..=0x7f => (first as usize, rest),
+        0x81 => {
+            let (&n, rest) = rest.split_first()?;
+            if n < 0x80 {
+                return None;
+            }
+            (n as usize, rest)
+        }
+        0x82 => {
+            let [a, b, rest @ ..] = rest else { return None };
+            let n = u16::from_be_bytes([*a, *b]) as usize;
+            if n < 0x100 {
+                return None;
+            }
+            (n, rest)
+        }
+        _ => return None,
+    };
+    (rest.len() >= length).then(|| (tag, &rest[..length], &rest[length..]))
+}
+
+pub(super) fn import_spki(name: &str, der_bytes: &[u8]) -> JsResult<Vec<u8>> {
+    let info =
+        p256::pkcs8::spki::SubjectPublicKeyInfoRef::from_der(der_bytes).map_err(|_| data_error("Invalid SPKI key data"))?;
+    if info.algorithm.oid != oid(name)? || info.algorithm.parameters.is_some() {
+        return Err(data_error(format!("The key is not an {name} key")));
+    }
+    let key = info.subject_public_key.as_bytes().ok_or_else(|| data_error("Invalid SPKI key data"))?;
+    check_public(name, key)?;
+    Ok(key.to_vec())
+}
+
+/// `ML-DSA-*-PrivateKey ::= CHOICE { seed [0] OCTET STRING (SIZE (32)), expandedKey OCTET STRING,
+/// both SEQUENCE { seed, expandedKey } }` (RFC 9881). Only the seed forms import: `expandedKey`
+/// alone is a NotSupportedError, and `both` is accepted once its expanded key matches the seed.
+pub(super) fn import_pkcs8(name: &str, der_bytes: &[u8]) -> JsResult<Zeroizing<Vec<u8>>> {
+    let info = p256::pkcs8::PrivateKeyInfo::from_der(der_bytes).map_err(|_| data_error("Invalid PKCS #8 key data"))?;
+    if info.algorithm.oid != oid(name)? || info.algorithm.parameters.is_some() {
+        return Err(data_error(format!("The key is not an {name} key")));
+    }
+    let bad = || data_error("Invalid ML-DSA private key");
+    let p = params(name)?;
+    let (tag, body, rest) = element(info.private_key).ok_or_else(bad)?;
+    if !rest.is_empty() {
+        return Err(bad());
+    }
+    match tag {
+        0x80 if body.len() == 32 => Ok(Zeroizing::new(body.to_vec())),
+        0x04 if body.len() == p.expanded => {
+            Err(JsError::dom("NotSupportedError", "ML-DSA private keys in the expandedKey format are not supported"))
+        }
+        0x30 => {
+            let (seed_tag, seed, rest) = element(body).ok_or_else(bad)?;
+            let (key_tag, key, rest) = element(rest).ok_or_else(bad)?;
+            if seed_tag != 0x04 || seed.len() != 32 || key_tag != 0x04 || key.len() != p.expanded || !rest.is_empty() {
+                return Err(bad());
+            }
+            let expanded = expand_seed(p, seed)?;
+            let derived = sk_encode(&expanded.rho, &expanded.k_seed, &expanded.tr, &expanded.s1, &expanded.s2, &expanded.t0, p);
+            if !keccak::equal(&derived, key) {
+                return Err(data_error("The ML-DSA seed does not correspond to the expanded key"));
+            }
+            Ok(Zeroizing::new(seed.to_vec()))
+        }
+        _ => Err(bad()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ntt_round_trips() {
+        let mut poly = [0i32; N];
+        for i in 0..N {
+            poly[i] = ((i * 31337 + 17) as i32) % Q;
+        }
+        let hat = ntt(&poly);
+        assert_eq!(inv_ntt(&hat), poly);
+    }
+
+    #[test]
+    fn keygen_sign_verify_and_der_round_trip() {
+        for name in ["ML-DSA-44", "ML-DSA-65", "ML-DSA-87"] {
+            let seed = random_seed().unwrap();
+            let pk = public_of(name, &seed).unwrap();
+            assert_eq!(pk.len(), params(name).unwrap().public);
+
+            // Empty context
+            let sig = sign(name, &seed, b"hello ML-DSA", b"").unwrap();
+            assert_eq!(sig.len(), params(name).unwrap().signature);
+            assert!(verify(name, &pk, &sig, b"hello ML-DSA", b"").unwrap());
+            assert!(!verify(name, &pk, &sig, b"hello ML-DSA!", b"").unwrap());
+            assert!(!verify(name, &pk, &sig, b"hello ML-DSA", b"ctx").unwrap());
+
+            // Non-empty context (up to 255 bytes)
+            let ctx = [0x42u8; 255];
+            let sig_ctx = sign(name, &seed, b"msg", &ctx).unwrap();
+            assert!(verify(name, &pk, &sig_ctx, b"msg", &ctx).unwrap());
+            assert!(!verify(name, &pk, &sig_ctx, b"msg", &[]).unwrap());
+            assert!(sign(name, &seed, b"msg", &[0u8; 256]).is_err());
+            assert!(verify(name, &pk, &sig_ctx, b"msg", &[0u8; 256]).is_err());
+
+            // Bit flip in signature fails verification
+            let mut bad_sig = sig.clone();
+            bad_sig[0] ^= 1;
+            assert!(!verify(name, &pk, &bad_sig, b"hello ML-DSA", b"").unwrap());
+
+            // SPKI / PKCS#8 round-trip
+            let spki_der = spki(name, &pk).unwrap();
+            assert_eq!(import_spki(name, &spki_der).unwrap(), pk);
+            let pkcs8_der = pkcs8(name, &seed).unwrap();
+            assert_eq!(&*import_pkcs8(name, &pkcs8_der).unwrap(), &*seed);
+
+            // Wrong parameter set OID is rejected
+            let other = if name == "ML-DSA-44" { "ML-DSA-65" } else { "ML-DSA-44" };
+            assert!(import_spki(other, &spki_der).is_err());
+            assert!(import_pkcs8(other, &pkcs8_der).is_err());
+        }
+    }
+
+    #[test]
+    fn wpt_fixture_seed_matches_public_key_and_pkcs8() {
+        // ML-DSA-44 seed from WPT ML-DSA_importKey_fixtures.js
+        let seed: [u8; 32] = [
+            153, 21, 95, 99, 48, 150, 218, 124, 190, 8, 122, 137, 72, 184, 79, 118,
+            123, 16, 249, 1, 200, 35, 194, 64, 177, 221, 43, 200, 112, 5, 201, 62,
+        ];
+        let pk = public_of("ML-DSA-44", &seed).unwrap();
+        assert_eq!(pk.len(), 1312);
+        // First 16 bytes of WPT raw-public for ML-DSA-44: 5598d544c614b154c8bc216824a1c17f
+        assert_eq!(
+            &pk[..16],
+            &[0x55, 0x98, 0xd5, 0x44, 0xc6, 0x14, 0xb1, 0x54, 0xc8, 0xbc, 0x21, 0x68, 0x24, 0xa1, 0xc1, 0x7f]
+        );
+        // Last 8 bytes: 28ef031f9b44e45 -> 0x28, 0xef, 0x03, 0x1f, 0x9b, 0x44, 0xe4, 0x5 -> wait: 528ef031f9b44e45
+        assert_eq!(&pk[1304..], &[0x52, 0x8e, 0xf0, 0x31, 0xf9, 0xb4, 0x4e, 0x45]);
+
+        // PKCS#8 matches WPT mldsa_key_fixtures.js byte-for-byte
+        let expected_pkcs8: [u8; 54] = [
+            48, 52, 2, 1, 0, 48, 11, 6, 9, 96, 134, 72, 1, 101, 3, 4, 3, 17, 4, 34, 128,
+            32, 153, 21, 95, 99, 48, 150, 218, 124, 190, 8, 122, 137, 72, 184, 79, 118,
+            123, 16, 249, 1, 200, 35, 194, 64, 177, 221, 43, 200, 112, 5, 201, 62,
+        ];
+        assert_eq!(&*pkcs8("ML-DSA-44", &seed).unwrap(), &expected_pkcs8[..]);
+    }
+}

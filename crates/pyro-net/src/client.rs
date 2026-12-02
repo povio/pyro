@@ -637,6 +637,9 @@ impl Shared {
             "gzip, deflate, br, zstd"
         };
         h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(encodings));
+        if req.body.is_none() && matches!(req.method, Method::POST | Method::PUT) {
+            h.entry(header::CONTENT_LENGTH).or_insert(HeaderValue::from_static("0"));
+        }
         if let Some(origin) = &req.origin {
             if cors_cross || !matches!(req.method, Method::GET | Method::HEAD) {
                 if let Ok(v) = HeaderValue::from_str(origin) {
@@ -663,7 +666,10 @@ impl Shared {
             };
             h.insert(SEC_FETCH_DEST, HeaderValue::from_static(dest));
             // (A prefetch is not a user's navigation: no `Sec-Fetch-User`.)
-            if site == FetchSite::None && req.destination == Destination::Document && !h.contains_key(SEC_PURPOSE) {
+            if (req.user_activated || (site == FetchSite::None && !req.is_history_navigation))
+                && req.destination == Destination::Document
+                && !h.contains_key(SEC_PURPOSE)
+            {
                 h.insert(SEC_FETCH_USER, HeaderValue::from_static("?1"));
             }
         }
@@ -2476,10 +2482,14 @@ fn hop_site(req: &Request, origin_url: Option<&Url>) -> FetchSite {
     if req.destination == Destination::WebIdentity && req.cross_site_ancestor {
         return FetchSite::CrossSite;
     }
-    match (&req.origin, &req.referrer) {
-        (Some(_), _) => FetchSite::of(origin_url, &req.url),
-        (None, Some(referrer)) => FetchSite::of(Some(referrer), &req.url),
-        (None, None) => FetchSite::None,
+    match (&req.origin, &req.referrer, &req.initiator_origin) {
+        (Some(_), _, _) => FetchSite::of(origin_url, &req.url),
+        (None, Some(referrer), _) => FetchSite::of(Some(referrer), &req.url),
+        (None, None, Some(init)) => {
+            let init_url = Url::parse(init).ok();
+            FetchSite::of(init_url.as_ref(), &req.url)
+        }
+        (None, None, None) => FetchSite::None,
     }
 }
 

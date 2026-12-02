@@ -137,6 +137,7 @@ pub enum Purpose {
         reload: bool,
         history: bool,
         prerender: bool,
+        user_activated: bool,
     },
 }
 
@@ -767,9 +768,10 @@ impl ResourceLoader for NetLoader {
             Some(Purpose::Prefetch { head, .. }) => Some(head.clone()),
             _ => None,
         };
-        if let Some(Purpose::Navigation { reload, history, prerender }) = &request.purpose {
+        if let Some(Purpose::Navigation { reload, history, prerender, user_activated }) = &request.purpose {
             req.is_reload_navigation = *reload;
             req.is_history_navigation = *history;
+            req.user_activated = *user_activated;
             if *prerender {
                 req.headers.insert(
                     pyro_net::http::HeaderName::from_static("sec-purpose"),
@@ -3495,6 +3497,14 @@ impl Browser {
             return Err(JsError::Unsupported(&"navigation without a resource loader"));
         };
         let frame_id = self.doc(page).map(|p| p.main_frame.id.0.clone());
+        if page.child.is_none() {
+            if let Some(p) = self.page_mut(page.page) {
+                p.top_credentials = url::Url::parse(&opts.url)
+                    .ok()
+                    .filter(|u| !u.username().is_empty() || u.password().is_some())
+                    .map(|u| (u.origin(), u.username().to_owned(), u.password().map(str::to_owned)));
+            }
+        }
         // Not an automation client's (`Page.navigate`) or a traversal, which
         // `document.open()` does not stop.
         let script = opts.cdp_request_id.is_none()
@@ -3554,6 +3564,11 @@ impl Browser {
         // A prerender's first request: the initiator's CSP and allowlist guard from its start.
         let nav_guard = self.take_prerender_guard(page).or(nav_guard);
         let nav_guard = nav_guard.or_else(|| self.take_popup_guard(page, &opts.url));
+        let nav_guard = self
+            .pending_form_action_guard
+            .take_if(|(target, _, _)| *target == page)
+            .map(|(_, dom, guard)| (dom, guard))
+            .or(nav_guard);
         let delayed_prerender = self.delayed_prerender_frames.remove(&page);
         let req = FetchRequest {
             csp: nav_guard.as_ref().map(|(_, guard)| guard.clone()),
@@ -3564,6 +3579,7 @@ impl Browser {
                 reload: matches!(history, HistoryHandling::Reload),
                 history: opts.reason == crate::NavigationReason::History || matches!(history, HistoryHandling::Traverse),
                 prerender: delayed_prerender,
+                user_activated: self.doc(page).is_some_and(|p| p.nav.directive_gesture.get() == Some(true)),
             }),
             parser_priority: false,
             credentials: None,

@@ -58,6 +58,8 @@ struct DocFacts {
     /// traversal back to a local-scheme document reloads its stored policies, not the iframe's
     /// current `csp` attribute).
     local_required_csp: Option<String>,
+    /// Inherited referrer policy stored with a local-scheme (`about:blank`) session history entry.
+    local_referrer_policy: Option<pyro_net::ReferrerPolicy>,
 }
 impl PartialEq for DocFacts {
     fn eq(&self, _: &Self) -> bool {
@@ -743,7 +745,8 @@ impl PageNav {
             let doc = st.doc_seq;
             for e in st.entries.iter_mut().filter(|e| e.doc == doc) {
                 let local_required_csp = e.facts.local_required_csp.take();
-                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp };
+                let local_referrer_policy = e.facts.local_referrer_policy;
+                e.facts = DocFacts { origin: origin.clone().or_else(|| e.facts.origin.take()), no_referrer, local_required_csp, local_referrer_policy };
             }
         }
         // The entry this navigation leaves (HTML `navigation.activation.from`): a traversal's is
@@ -994,7 +997,8 @@ impl PageNav {
                 let doc = old_st.doc_seq;
                 for e in entries.iter_mut().filter(|e| e.doc == doc) {
                     let local_required_csp = e.facts.local_required_csp.take();
-                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp };
+                    let local_referrer_policy = e.facts.local_referrer_policy;
+                    e.facts = DocFacts { origin: old_origin.clone().or_else(|| e.facts.origin.take()), no_referrer: old_no_referrer, local_required_csp, local_referrer_policy };
                 }
             }
             let left = entries.get(index).cloned().filter(|_| !initial);
@@ -1110,6 +1114,14 @@ impl PageNav {
         let idx = st.index;
         if let Some(entry) = st.entries.get_mut(idx) {
             entry.facts.local_required_csp = policy;
+        }
+    }
+
+    pub(crate) fn set_current_local_referrer_policy(&self, policy: Option<pyro_net::ReferrerPolicy>) {
+        let mut st = self.state.borrow_mut();
+        let idx = st.index;
+        if let Some(entry) = st.entries.get_mut(idx) {
+            entry.facts.local_referrer_policy = policy;
         }
     }
 
@@ -1682,9 +1694,10 @@ impl PageNav {
         let page = self.page;
         let frame_id = self.frame_id.clone();
         let joint = self.joint.clone();
+        let initiator_origin = entry_realm_initiator_origin();
         self.sched.post(TaskSource::Navigation, move |b| {
             let step = entry.step;
-            if apply_traversal(b, page, &frame_id, index, entry, current_doc, joint.current.get()) {
+            if apply_traversal(b, page, &frame_id, index, entry, current_doc, joint.current.get(), initiator_origin) {
                 joint.current.set(step);
                 // A `history.go()` asked for before this applied loses (first wins).
                 joint.traversals.set(joint.traversals.get() + 1);
@@ -1699,6 +1712,7 @@ impl PageNav {
         let joint = self.joint.clone();
         let in_trav = joint.in_traversal.get();
         let self_nav = Rc::clone(self);
+        let initiator_origin = entry_realm_initiator_origin();
         let run = move |b: &mut Browser| {
             if !self_nav.fully_active() {
                 return;
@@ -1779,7 +1793,7 @@ impl PageNav {
             let mut applied_any = false;
             for (nav, (index, entry, current_doc)) in changes {
                 let is_self = Rc::ptr_eq(&nav, &self_nav);
-                let ok = apply_traversal(b, nav.page, &nav.frame_id, index, entry, current_doc, prev);
+                let ok = apply_traversal(b, nav.page, &nav.frame_id, index, entry, current_doc, prev, initiator_origin.clone());
                 if !ok {
                     if !applied_any {
                         joint.current.set(prev);
@@ -1829,6 +1843,7 @@ impl PageNav {
         // (None: no such step now; a traversal queued before this one may make one by then, see below.)
         let traversals = joint.traversals.get();
         let source = (self.page, self.frame_id.clone());
+        let initiator_origin = entry_realm_initiator_origin();
         self.sched.post(TaskSource::Navigation, move |b| {
             // The target was computed when the traversal was asked for (HTML: from the original
             // placement): a same-document navigation since does not cancel it, as long as the
@@ -1902,7 +1917,7 @@ impl PageNav {
             changes.sort_by_key(|(nav, _)| if top_id.as_ref() == Some(&nav.frame_id) { 0u8 } else { 1u8 });
             let mut applied_any = false;
             for (nav, (index, entry, current_doc)) in changes {
-                if !apply_traversal(b, nav.page, &nav.frame_id, index, entry, current_doc, prev) && !applied_any {
+                if !apply_traversal(b, nav.page, &nav.frame_id, index, entry, current_doc, prev, initiator_origin.clone()) && !applied_any {
                     joint.current.set(prev);
                     return;
                 }
@@ -2472,6 +2487,12 @@ fn planned_navigation_begun(b: &Browser, page: PageId, frame_id: &FrameId) -> bo
 /// same-document at once (`popstate`), otherwise by loading it. False when
 /// the frame or its history changed since, or a same-document traversal was
 /// canceled.
+fn entry_realm_initiator_origin() -> Option<String> {
+    pyro_js::entry_realm()
+        .and_then(|realm| realm.scope().ok().and_then(|scope| pyro_webapi::target::page_of(&scope).ok()))
+        .map(|page| page.navigation_initiator_origin())
+}
+
 fn apply_traversal(
     b: &mut Browser,
     page: PageId,
@@ -2480,6 +2501,7 @@ fn apply_traversal(
     entry: Entry,
     current_doc: u64,
     prev_step: u64,
+    initiator_origin: Option<String>,
 ) -> bool {
     let Some(page) = b.page(page).and_then(|p| p.frames.key(frame_id)) else { return false };
     let Some(nav) = b.doc(page).map(|p| p.nav.clone()) else { return false };
@@ -2589,10 +2611,10 @@ fn apply_traversal(
             reason: NavigationReason::History,
             cdp_request_id: None,
             referrer: None,
-            referrer_policy: None,
-            // A traversal is the user agent's, not a document's: nobody initiates it (a frame's reload of
-            // an earlier entry is attributed to its parent by the loader).
-            initiator_origin: None,
+            referrer_policy: entry.facts.local_referrer_policy,
+            // Script-initiated history traversals carry the caller's origin for Fetch Metadata
+            // (`Sec-Fetch-Site`), while browser-initiated traversals have `None`.
+            initiator_origin,
             initiator_document: None,
             initiator_csp: None,
         };
@@ -2833,10 +2855,7 @@ impl NavSource {
     /// document goes into them.
     fn of_incumbent(page: Option<Rc<pyro_webapi::PageDom>>, target: &str) -> NavSource {
         NavSource {
-            referrer: page.as_ref().and_then(|page| {
-                let dom = page.dom.borrow();
-                dom.document_data(page.document()).ok().map(|d| d.url.to_string())
-            }),
+            referrer: page.as_ref().and_then(|page| page.client_referrer().map(|u| u.to_string())),
             document: page.as_ref().map(|page| page.id()),
             csp: page.as_ref().and_then(|page| crate::initiator_csp(target, page)),
             initiator: Some(page.as_ref().map_or_else(|| "null".into(), |page| page.navigation_initiator_origin())),
