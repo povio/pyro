@@ -346,7 +346,7 @@ fn asymmetric_algorithms_sign_derive_and_round_trip_keys() {
 }
 
 /// The WPT RSA vectors (one 2048-bit key) that rsa.rs's unit tests use.
-#[path = "../src/crypto_subtle/rsa/kat.rs"]
+#[path = "../../pyro-webapi-crypto/src/rsa/kat.rs"]
 #[allow(dead_code)]
 mod rsa_kat;
 

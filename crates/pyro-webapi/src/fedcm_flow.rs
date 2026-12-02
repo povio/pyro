@@ -94,7 +94,7 @@ impl Task {
             window: Cell::new(false),
             disconnect,
             started: Instant::now(),
-            delay: page.context_services().fedcm.borrow().rejection_delay(),
+            delay: crate::fedcm::state(&page.context_services()).borrow().rejection_delay(),
         })
     }
 
@@ -115,7 +115,8 @@ impl Task {
         let Some(page) = self.page.upgrade() else { return };
         {
             let services = page.context_services();
-            let mut state = services.fedcm.borrow_mut();
+            let fedcm = crate::fedcm::state(&services);
+            let mut state = fedcm.borrow_mut();
             if let Some(id) = self.dialog.borrow_mut().take() {
                 state.close_dialog(self.top, &id);
             }
@@ -184,7 +185,8 @@ fn ask(task: &Rc<Task>, info: Json, wait: bool, cont: Box<dyn FnOnce(Answer)>) {
     });
     let services = page.context_services();
     let (id, replaced, listening) = {
-        let mut state = services.fedcm.borrow_mut();
+        let fedcm = crate::fedcm::state(&services);
+            let mut state = fedcm.borrow_mut();
         let (id, replaced) = state.show(task.top, info, task.page.clone(), cont);
         (id, replaced, state.listening)
     };
@@ -218,7 +220,7 @@ fn open_window(task: &Rc<Task>, url: Url, idp_origin: String, cont: Box<dyn FnOn
             cont(closed);
         }
     });
-    let replaced = page.context_services().fedcm.borrow_mut().expect_window(
+    let replaced = crate::fedcm::state(&page.context_services()).borrow_mut().expect_window(
         task.top,
         Continuation { task: task.id, url: url.to_string(), idp_origin, page: task.page.clone(), cont: Some(cont) },
     );
@@ -258,7 +260,8 @@ pub(crate) fn answer_window(s: &Scope<'_>, page: &Rc<PageDom>, kind: &str, token
     let here = document.split('#').next().unwrap_or("").to_owned();
     let services = page.context_services();
     let taken = {
-        let mut state = services.fedcm.borrow_mut();
+        let fedcm = crate::fedcm::state(&services);
+            let mut state = fedcm.borrow_mut();
         let key = state
             .continuations
             .iter()
@@ -574,7 +577,8 @@ pub(crate) fn start_get(s: &Scope<'_>, page: &Rc<PageDom>, request: &str, mediat
     let services = page.context_services();
     // One request at a time; the user's own (active) request replaces a script's (passive) one.
     let replaced = {
-        let mut state = services.fedcm.borrow_mut();
+        let fedcm = crate::fedcm::state(&services);
+            let mut state = fedcm.borrow_mut();
         state.prune();
         let live = state.pending.get(&top).and_then(|p| p.task.upgrade().filter(|t| !t.is_done()).map(|t| (p.active, t)));
         match live {
@@ -602,7 +606,8 @@ pub(crate) fn start_get(s: &Scope<'_>, page: &Rc<PageDom>, request: &str, mediat
     let task = Task::new(s, page, top, rp.clone(), callback, false);
     let idps: Vec<String> = req.providers.iter().map(|p| p.origin.clone()).collect();
     let (cooling, silent_ok) = {
-        let mut state = services.fedcm.borrow_mut();
+        let fedcm = crate::fedcm::state(&services);
+            let mut state = fedcm.borrow_mut();
         state.pending.insert(top, Pending { id: task.id, active: req.active, task: Rc::downgrade(&task) });
         (state.in_cooldown(&rp), state.silent_possible(&rp, &idps))
     };
@@ -634,7 +639,7 @@ pub(crate) fn start_get(s: &Scope<'_>, page: &Rc<PageDom>, request: &str, mediat
 pub(crate) fn abort(s: &Scope<'_>, page: &Rc<PageDom>, handle: u64) -> bool {
     let (top, _, _) = top_of(s, page);
     let services = page.context_services();
-    let found = services.fedcm.borrow().pending.get(&top).filter(|p| p.id == handle).and_then(|p| p.task.upgrade());
+    let found = crate::fedcm::state(&services).borrow().pending.get(&top).filter(|p| p.id == handle).and_then(|p| p.task.upgrade());
     match found {
         Some(task) => {
             task.settle(Outcome::Abort);
@@ -660,7 +665,7 @@ fn provider_start(flow: &Rc<Flow>, i: usize) {
     // The login status is the IdP's to set (`Set-Login`, `navigator.login.setStatus()`): one that never said, or
     // said it logged the user out, is not logged in, and no request goes to it (a site must not learn from FedCM
     // whether the user has a session there).
-    if !page.context_services().fedcm.borrow().logged_in(&p.origin) {
+    if !crate::fedcm::state(&page.context_services()).borrow().logged_in(&p.origin) {
         return provider_done(flow, i, Err(late_fail("The user is not logged in at the identity provider.")));
     }
     let f = flow.clone();
@@ -793,7 +798,7 @@ fn mismatch_dialog(flow: &Rc<Flow>, cfg: Rc<Config>) {
 fn declined(flow: &Rc<Flow>, cooldown: bool) {
     if cooldown {
         if let Some(page) = flow.task.page.upgrade() {
-            page.context_services().fedcm.borrow_mut().start_cooldown(&flow.task.rp);
+            crate::fedcm::state(&page.context_services()).borrow_mut().start_cooldown(&flow.task.rp);
         }
     }
     flow.task.fail(late_fail("The user declined to use the identity provider."));
@@ -803,7 +808,7 @@ fn login_window(flow: &Rc<Flow>, cfg: Rc<Config>) {
     let Some(page) = flow.task.page.upgrade() else { return };
     flow.logins.set(flow.logins.get() + 1);
     // A mismatch means the status was wrong: the IdP has to set it again.
-    page.context_services().fedcm.borrow_mut().set_login(&cfg.origin, false);
+    crate::fedcm::state(&page.context_services()).borrow_mut().set_login(&cfg.origin, false);
     let f = flow.clone();
     let origin = cfg.origin.clone();
     let opened = open_window(
@@ -812,7 +817,7 @@ fn login_window(flow: &Rc<Flow>, cfg: Rc<Config>) {
         cfg.origin.clone(),
         Box::new(move |closed| {
             let Some(page) = f.task.page.upgrade() else { return };
-            if matches!(closed, Closed::Replaced) || !page.context_services().fedcm.borrow().logged_in(&origin) {
+            if matches!(closed, Closed::Replaced) || !crate::fedcm::state(&page.context_services()).borrow().logged_in(&origin) {
                 return f.task.fail(late_fail("The identity provider's login window did not log the user in."));
             }
             gather(&f, f.req.providers.len());
@@ -868,14 +873,14 @@ fn metadata(flow: &Rc<Flow>, entries: Rc<Vec<Entry>>) {
 fn is_approved(services: &crate::navigator_extras::ContextServices, rp: &str, p: &Provider, e: &Entry) -> bool {
     match &e.account.approved_clients {
         Some(list) => list.contains(&p.client_id),
-        None => services.fedcm.borrow().approved(rp, &e.cfg.origin, Some(&e.account.id)),
+        None => crate::fedcm::state(&services).borrow().approved(rp, &e.cfg.origin, Some(&e.account.id)),
     }
 }
 
 /// ... and this browser signed this account in at this site and was not asked to stop: then it may sign in again
 /// without the user.
 fn can_auto(services: &crate::navigator_extras::ContextServices, rp: &str, p: &Provider, e: &Entry) -> bool {
-    is_approved(services, rp, p, e) && services.fedcm.borrow().silent_ok(rp, &e.cfg.origin, &e.account.id)
+    is_approved(services, rp, p, e) && crate::fedcm::state(&services).borrow().silent_ok(rp, &e.cfg.origin, &e.account.id)
 }
 
 fn account_json(flow: &Flow, e: &Entry, state: &str) -> Json {
@@ -900,10 +905,10 @@ fn choose(flow: &Rc<Flow>, entries: Rc<Vec<Entry>>) {
     let auto = flow.mediation != Mediation::Required
         && !flow.req.active
         && returning.len() == 1
-        && !services.fedcm.borrow_mut().auto_blocked(&rp);
+        && !crate::fedcm::state(&services).borrow_mut().auto_blocked(&rp);
     if auto {
         let index = returning[0];
-        services.fedcm.borrow_mut().note_auto(&rp);
+        crate::fedcm::state(&services).borrow_mut().note_auto(&rp);
         let info = json!({
             "dialogType": "AutoReauthn",
             "title": title(&flow.req.context, &rp, &[entries[index].cfg.url.to_string()]),
@@ -995,7 +1000,7 @@ fn after_assertion(flow: &Rc<Flow>, entries: Rc<Vec<Entry>>, index: usize, auto:
     let error_free = |j: &Json| !j.get("error").is_some_and(Json::is_object);
     if let Some(j) = body.as_ref().filter(|j| j.is_object() && error_free(j)) {
         if let Some(token) = j.get("token") {
-            page.context_services().fedcm.borrow_mut().approve(&rp, &e.cfg.origin, &e.account.id);
+            crate::fedcm::state(&page.context_services()).borrow_mut().approve(&rp, &e.cfg.origin, &e.account.id);
             flow.task.settle(Outcome::Token { token: token.to_string(), auto, config_url: e.cfg.url.to_string() });
             return;
         }
@@ -1051,7 +1056,7 @@ fn continue_on(flow: &Rc<Flow>, entries: Rc<Vec<Entry>>, index: usize, auto: boo
                 return f.task.fail(net_fail("The identity provider's token is not valid."));
             };
             let account = account_id.unwrap_or_else(|| e.account.id.clone());
-            page.context_services().fedcm.borrow_mut().approve(&f.task.rp, &e.cfg.origin, &account);
+            crate::fedcm::state(&page.context_services()).borrow_mut().approve(&f.task.rp, &e.cfg.origin, &account);
             f.task.settle(Outcome::Token { token: token.to_string(), auto, config_url: e.cfg.url.to_string() });
         }),
     );
@@ -1094,7 +1099,8 @@ pub(crate) fn start_disconnect(s: &Scope<'_>, page: &Rc<PageDom>, options: &str,
     let (top, _, _) = top_of(s, page);
     let services = page.context_services();
     {
-        let mut state = services.fedcm.borrow_mut();
+        let fedcm = crate::fedcm::state(&services);
+            let mut state = fedcm.borrow_mut();
         if state.disconnecting.contains(&top) {
             return Err(JsError::dom("NetworkError", crate::fedcm::UNIFORM.to_owned()));
         }
@@ -1104,7 +1110,7 @@ pub(crate) fn start_disconnect(s: &Scope<'_>, page: &Rc<PageDom>, options: &str,
     let (client_id, hint) = (o[1].clone(), o[2].clone());
     let t = task.clone();
     // No account of this IdP connected to the site: nothing to disconnect, and no request to any IdP.
-    if !page.context_services().fedcm.borrow().approved(&rp, &config_url.origin().ascii_serialization(), None) {
+    if !crate::fedcm::state(&page.context_services()).borrow().approved(&rp, &config_url.origin().ascii_serialization(), None) {
         task.fail(late_fail("No account of this identity provider is connected to this site."));
         return Ok(());
     }
@@ -1119,7 +1125,7 @@ pub(crate) fn start_disconnect(s: &Scope<'_>, page: &Rc<PageDom>, options: &str,
                 Err(e) => return t.fail(e),
             };
             let Some(page) = t.page.upgrade() else { return };
-            if !page.context_services().fedcm.borrow().approved(&t.rp, &cfg.origin, None) {
+            if !crate::fedcm::state(&page.context_services()).borrow().approved(&t.rp, &cfg.origin, None) {
                 return t.fail(net_fail("No account of this identity provider is connected to this site."));
             }
             let Some(endpoint) = cfg.disconnect.clone().filter(|d| d.origin() == cfg.url.origin()) else {
@@ -1140,7 +1146,7 @@ pub(crate) fn start_disconnect(s: &Scope<'_>, page: &Rc<PageDom>, options: &str,
                     let (Some(account), Some(page)) = (account, t2.page.upgrade()) else {
                         return t2.fail(net_fail("The disconnect request failed."));
                     };
-                    page.context_services().fedcm.borrow_mut().forget(&t2.rp, &cfg.origin, &account);
+                    crate::fedcm::state(&page.context_services()).borrow_mut().forget(&t2.rp, &cfg.origin, &account);
                     t2.settle(Outcome::Json(Json::String(account).to_string()));
                 }),
             );
@@ -1173,7 +1179,7 @@ pub(crate) fn start_user_info(s: &Scope<'_>, page: &Rc<PageDom>, options: &str, 
     }
     let rp_url = Url::parse(&top_origin).map_err(|_| invalid("The origin is not a URL."))?;
     let task = Task::new(s, page, top, top_origin.clone(), callback, false);
-    if !page.context_services().fedcm.borrow().logged_in(&config_url.origin().ascii_serialization()) {
+    if !crate::fedcm::state(&page.context_services()).borrow().logged_in(&config_url.origin().ascii_serialization()) {
         task.fail(net_fail("The user is not logged in at the identity provider."));
         return Ok(());
     }
@@ -1199,7 +1205,8 @@ pub(crate) fn start_user_info(s: &Scope<'_>, page: &Rc<PageDom>, options: &str, 
                         return t2.fail(net_fail("The identity provider gave no accounts."));
                     };
                     let services = page.context_services();
-                    let state = services.fedcm.borrow();
+                    let fedcm = crate::fedcm::state(&services);
+                    let state = fedcm.borrow();
                     let list: Vec<Json> = accounts
                         .iter()
                         .filter(|a| a.approved_clients.as_ref().is_none_or(|l| l.contains(&client_id)) && state.approved(&t2.rp, &c.origin, Some(&a.id)))

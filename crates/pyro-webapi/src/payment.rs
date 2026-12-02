@@ -110,13 +110,24 @@ fn top_of(page: &Rc<PageDom>) -> Option<Rc<PageDom>> {
     None
 }
 
+#[derive(Default)]
+struct PaymentContext {
+    spc_mode: std::cell::Cell<SpcMode>,
+    sheets: std::cell::RefCell<Vec<Sheet>>,
+}
+
+fn payment_ctx(services: &ContextServices) -> Rc<PaymentContext> {
+    services.ext::<PaymentContext>()
+}
+
 /// Takes the payment sheet of `page`'s top-level page for `page`: false when another request shows
 /// one there (a sheet of another top-level page, in this context or any other, is not in the way).
 fn claim_sheet(page: &Rc<PageDom>) -> bool {
     let Some(top) = top_of(page) else { return false };
     let services = page.context_services();
+    let ctx = payment_ctx(&services);
     let now = Instant::now();
-    let mut sheets = services.payment_sheets.borrow_mut();
+    let mut sheets = ctx.sheets.borrow_mut();
     sheets.retain(|sheet| sheet.live(now));
     if sheets.iter().any(|sheet| sheet.top == top.id()) {
         return false;
@@ -129,8 +140,9 @@ fn claim_sheet(page: &Rc<PageDom>) -> bool {
 fn holds_sheet(page: &Rc<PageDom>) -> bool {
     let Some(top) = top_of(page) else { return false };
     let services = page.context_services();
+    let ctx = payment_ctx(&services);
     let now = Instant::now();
-    let sheets = services.payment_sheets.borrow();
+    let sheets = ctx.sheets.borrow();
     let held = sheets.iter().any(|sheet| sheet.top == top.id() && sheet.live(now) && sheet.owner.upgrade().is_some_and(|owner| Rc::ptr_eq(&owner, page)));
     held
 }
@@ -139,7 +151,7 @@ fn holds_sheet(page: &Rc<PageDom>) -> bool {
 pub(crate) fn release_document(page: &PageDom) {
     let services = page.context_services();
     let id = page.id();
-    services.payment_sheets.borrow_mut().retain(|sheet| sheet.owner.upgrade().is_some_and(|owner| owner.id() != id));
+    payment_ctx(&services).sheets.borrow_mut().retain(|sheet| sheet.owner.upgrade().is_some_and(|owner| owner.id() != id));
 }
 
 /// Why `show()` may not go on for this document, as the code payment.js maps to an error; empty if it may.
@@ -163,7 +175,7 @@ impl ContextServices {
     pub fn set_spc_transaction_mode(&self, mode: &str) -> bool {
         match SpcMode::parse(mode) {
             Some(mode) => {
-                self.spc_mode.set(mode);
+                payment_ctx(self).spc_mode.set(mode);
                 true
             }
             None => false,
@@ -255,7 +267,7 @@ fn not_allowed() -> JsError {
 /// payment sheet of its top-level page. Returns the `PublicKeyCredential`.
 fn spc_assert<'s>(s: &Scope<'s>, a: &pyro_js::Args<'s>) -> JsResult<Value<'s>> {
     let page = crate::target::page_of(s)?;
-    if page.context_services().spc_mode.get() != SpcMode::AutoAccept {
+    if payment_ctx(&page.context_services()).spc_mode.get() != SpcMode::AutoAccept {
         return Err(not_allowed());
     }
     if !page.is_fully_active() || !crate::permissions_policy::check_feature(s, &page, "payment") {
@@ -406,7 +418,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         "spcMode",
         s.function("spcMode", |s, _, _| {
             let services = crate::target::page_of(s)?.context_services();
-            Ok(s.string(services.spc_mode.get().as_str()))
+            Ok(s.string(payment_ctx(&services).spc_mode.get().as_str()))
         })?
         .value(),
     )?;
@@ -433,7 +445,7 @@ mod tests {
     #[test]
     fn transaction_modes_are_the_automation_modes() {
         let services = ContextServices::default();
-        assert_eq!(services.spc_mode.get(), SpcMode::None);
+        assert_eq!(payment_ctx(&services).spc_mode.get(), SpcMode::None);
         for (name, mode) in [
             ("autoAccept", SpcMode::AutoAccept),
             ("autoChooseToAuthAnotherWay", SpcMode::AutoChooseToAuthAnotherWay),
@@ -442,13 +454,13 @@ mod tests {
             ("none", SpcMode::None),
         ] {
             assert!(services.set_spc_transaction_mode(name));
-            assert_eq!(services.spc_mode.get(), mode);
+            assert_eq!(payment_ctx(&services).spc_mode.get(), mode);
             assert_eq!(mode.as_str(), name);
         }
         // A name that is no mode changes nothing.
         assert!(services.set_spc_transaction_mode("autoAccept"));
         assert!(!services.set_spc_transaction_mode("autoaccept"));
-        assert_eq!(services.spc_mode.get(), SpcMode::AutoAccept);
+        assert_eq!(payment_ctx(&services).spc_mode.get(), SpcMode::AutoAccept);
     }
 
     #[test]

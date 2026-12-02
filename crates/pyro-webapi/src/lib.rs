@@ -57,6 +57,7 @@ mod video_decoder;
 mod video_encoder;
 pub mod encoding;
 pub mod event;
+pub mod extensions;
 mod event_source;
 pub mod fetch;
 pub mod fetch_later;

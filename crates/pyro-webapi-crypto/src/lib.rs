@@ -1,0 +1,1496 @@
+//! The native half of `crypto.subtle` beyond `digest`: byte-in, byte-out
+//! primitives that subtle.js (the WebIDL and Web Crypto algorithm steps, made
+//! on a realm's first SubtleCrypto call or `CryptoKey` read) calls through a
+//! `natives` object. Key material is held here, in [`KeyHandle`] wrappers that
+//! subtle.js keeps in a CryptoKey's private slots and hands back to these
+//! primitives (raw secret bytes; PKCS #8 / SPKI DER for EC and RSA keys; the 32
+//! raw bytes for Ed25519 and X25519; the seed or encapsulation key for the
+//! KEMs): the bytes of a key never become a value script can observe, so a
+//! page that replaced `Uint8Array`, `Array.prototype` or `JSON.parse` before
+//! the first Web Crypto call learns nothing of a non-extractable key. A key is
+//! structured-cloned by sharing (same realm) or by moving its bytes across the
+//! realm boundary natively (crypto.rs `serialize_key`).
+//!
+//! Errors carry the Web Crypto exception names: DataError for key data that
+//! does not parse, OperationError for a failed operation.
+
+use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
+use base64::Engine as _;
+use ghash::universal_hash::UniversalHash;
+use hmac::{Hmac, Mac};
+use pyro_js::{JsError, JsResult, Object, Scope, Value};
+use rsa::{PrivateKey as RsaPrivateKey, PublicKey as RsaPublicKey};
+use sha1::Sha1;
+use sha2::{Digest, Sha256, Sha384, Sha512};
+use crypto_bigint::zeroize::Zeroizing;
+use std::rc::Rc;
+
+pub mod dbsc;
+mod hybrid;
+#[cfg(test)]
+mod hybrid_vectors;
+mod keccak;
+mod mlkem;
+#[cfg(test)]
+mod mlkem_vectors;
+mod ocb;
+mod rsa;
+
+/// Host callbacks for JS buffer conversions, installed once by `register`.
+#[derive(Clone, Copy)]
+pub struct BufferHost {
+    pub buffer_source_bytes: for<'s> fn(&Scope<'s>, Value<'s>) -> JsResult<Option<Vec<u8>>>,
+    pub array_buffer: for<'s> fn(&Scope<'s>, &[u8]) -> JsResult<Value<'s>>,
+    pub uint8_array: for<'s> fn(&Scope<'s>, &[u8]) -> JsResult<Value<'s>>,
+}
+
+static HOST: std::sync::OnceLock<BufferHost> = std::sync::OnceLock::new();
+
+fn host() -> &'static BufferHost {
+    HOST.get().expect("pyro_webapi_crypto::register must be called before SubtleCrypto")
+}
+
+fn data_error(message: impl Into<String>) -> JsError {
+    JsError::dom("DataError", message)
+}
+
+pub fn operation_error(message: impl Into<String>) -> JsError {
+    JsError::dom("OperationError", message)
+}
+
+fn bytes_arg(s: &Scope<'_>, v: Value<'_>) -> JsResult<Vec<u8>> {
+    (host().buffer_source_bytes)(s, v)?.ok_or_else(|| JsError::Type("expected a BufferSource".into()))
+}
+
+fn buffer<'s>(s: &Scope<'s>, bytes: &[u8]) -> JsResult<Value<'s>> {
+    (host().array_buffer)(s, bytes)
+}
+
+/// Key material held natively. A CryptoKey's bytes (secret bytes; PKCS #8 or SPKI DER for EC and RSA keys; the raw
+/// 32 bytes of Ed25519 and X25519; the seed or encapsulation key of the KEMs) live in one of these, behind a wrapper
+/// that no script can name: subtle.js keeps the wrapper in the key's private slots and hands it back to the natives
+/// below, so the bytes of a key, extractable or not, are never a value of the page's language (a typed array built by
+/// a constructor the page replaced, an array iterated through a replaced iterator, a JSON text parsed by a replaced
+/// `JSON.parse`). Only `reveal*` turn them into page-visible values, and subtle.js calls those for extractable keys
+/// and for the derived bits a caller asked for. The bytes are zeroed when the last reference goes.
+pub struct KeyHandle;
+
+impl pyro_js::JsClass for KeyHandle {
+    const NAME: &'static str = "KeyMaterial";
+    type Data = Rc<Zeroizing<Vec<u8>>>;
+    type Parent = pyro_js::NoParent;
+    fn define(def: &mut pyro_js::ClassDef<Self>) {
+        def.not_exposed();
+    }
+}
+
+pub fn register(engine: &pyro_js::Engine, buffer_host: BufferHost) {
+    let _ = HOST.set(buffer_host);
+    engine.register::<KeyHandle>();
+}
+
+/// A new key material wrapper over `bytes`.
+pub fn key_handle<'s>(s: &Scope<'s>, bytes: Vec<u8>) -> JsResult<Value<'s>> {
+    Ok(s.wrap::<KeyHandle>(Rc::new(Zeroizing::new(bytes)), None)?.value())
+}
+
+/// The bytes of a key material wrapper; anything else (an object the page made, a buffer) is a TypeError.
+pub fn key_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Rc<Zeroizing<Vec<u8>>>> {
+    let key = s.unwrap::<KeyHandle>(v).ok_or_else(|| JsError::Type("expected key material".into()))?;
+    Ok(Rc::clone(&*key))
+}
+
+/// A copy of the bytes a key material wrapper holds, for the structured clone of a CryptoKey.
+pub fn clone_bytes(s: &Scope<'_>, v: Value<'_>) -> JsResult<Vec<u8>> {
+    Ok(key_bytes(s, v)?.to_vec())
+}
+
+/// The key material a wrapper of this realm holds, to hand to another realm of the same thread (immutable: shared).
+pub fn shared_material(s: &Scope<'_>, v: Value<'_>) -> JsResult<Rc<Zeroizing<Vec<u8>>>> {
+    key_bytes(s, v)
+}
+
+/// A wrapper in this realm over key material `shared_material` took from another.
+pub fn material_handle<'s>(s: &Scope<'s>, material: Rc<Zeroizing<Vec<u8>>>) -> JsResult<Value<'s>> {
+    Ok(s.wrap::<KeyHandle>(material, None)?.value())
+}
+
+/// Key material over the bytes of the Uint8Array `v` (a DataCloneError for anything else).
+pub fn key_from_uint8_array<'s>(s: &Scope<'s>, v: Value<'s>) -> JsResult<Value<'s>> {
+    let bad = || JsError::dom("DataCloneError", "Malformed CryptoKey");
+    let object = v.as_object().ok_or_else(bad)?;
+    let mut exception = std::ptr::null();
+    // SAFETY: `object` is a live object of this realm, rooted by the caller's frame.
+    let kind = unsafe {
+        pyro_js::sys::JSValueGetTypedArrayType(s.ctx(), object.as_raw() as pyro_js::sys::JSValueRef, &mut exception)
+    };
+    if !exception.is_null() || kind != pyro_js::sys::kJSTypedArrayTypeUint8Array {
+        return Err(bad());
+    }
+    key_handle(s, bytes_arg(s, v)?)
+}
+
+/// The bytes of argument `v` of a native: a key material wrapper's, else a BufferSource's (what the page passed).
+fn bytes_or_key(s: &Scope<'_>, v: Value<'_>) -> JsResult<Vec<u8>> {
+    match s.unwrap::<KeyHandle>(v) {
+        Some(key) => Ok(key.to_vec()),
+        None => bytes_arg(s, v),
+    }
+}
+
+/// A native result as the caller asked for it: the output of a derivation as a key material wrapper when `keep`
+/// (the bytes become a key and never reach script), else an ArrayBuffer (a result the caller receives).
+fn emit<'s>(s: &Scope<'s>, bytes: Vec<u8>, keep: Value<'_>) -> JsResult<Value<'s>> {
+    if keep.to_bool() {
+        key_handle(s, bytes)
+    } else {
+        buffer(s, &bytes)
+    }
+}
+
+/// The first `bits` bits of `bytes` (all of them for no length), the unused low bits of the last byte zeroed.
+fn truncated(bytes: &[u8], bits: Value<'_>) -> JsResult<Vec<u8>> {
+    if bits.is_null() || bits.is_undefined() {
+        return truncate_bits(bytes, None);
+    }
+    truncate_bits(bytes, Some(u32_arg(bits)? as usize))
+}
+
+fn truncate_bits(bytes: &[u8], bits: Option<usize>) -> JsResult<Vec<u8>> {
+    let Some(bits) = bits else { return Ok(bytes.to_vec()) };
+    if bits > bytes.len() * 8 {
+        return Err(operation_error("The length is larger than the derived secret"));
+    }
+    let mut out = bytes[..bits.div_ceil(8)].to_vec();
+    if bits % 8 != 0 {
+        let last = out.len() - 1;
+        out[last] &= 0xffu8 << (8 - bits % 8);
+    }
+    Ok(out)
+}
+
+/// A JWK `k` member as `atob` reads it once the URL alphabet is mapped back: no padding, unused trailing bits dropped.
+fn unb64_forgiving(text: &str) -> JsResult<Vec<u8>> {
+    use base64::engine::general_purpose::{GeneralPurpose, GeneralPurposeConfig};
+    use base64::engine::DecodePaddingMode;
+    const ENGINE: GeneralPurpose = GeneralPurpose::new(
+        &base64::alphabet::URL_SAFE,
+        GeneralPurposeConfig::new()
+            .with_decode_allow_trailing_bits(true)
+            .with_decode_padding_mode(DecodePaddingMode::RequireNone),
+    );
+    ENGINE.decode(text).map_err(|_| data_error("The JWK member is not valid base64url"))
+}
+
+/// A JSON value as `ToString` makes it (the JWK members of an unwrapped key are converted as `jsonWebKey` converts them).
+fn json_to_string(v: &serde_json::Value) -> String {
+    use serde_json::Value as J;
+    match v {
+        J::String(s) => s.clone(),
+        J::Null => "null".into(),
+        J::Bool(b) => b.to_string(),
+        J::Number(n) => match n.as_f64() {
+            Some(f) if f.fract() == 0.0 && f.abs() < 1e21 => format!("{}", f as i128),
+            Some(f) => f.to_string(),
+            None => n.to_string(),
+        },
+        J::Array(items) => items.iter().map(|i| if i.is_null() { String::new() } else { json_to_string(i) }).collect::<Vec<_>>().join(","),
+        J::Object(_) => "[object Object]".into(),
+    }
+}
+
+/// The JWK members whose text is key material: an unwrapped key's stay native (a wrapper over the member's text,
+/// decoded when a key is made from it, as a string would be).
+const SECRET_JWK_MEMBERS: [&str; 8] = ["d", "dp", "dq", "k", "p", "priv", "q", "qi"];
+const JWK_MEMBERS: [&str; 20] = [
+    "alg", "crv", "d", "dp", "dq", "e", "ext", "k", "key_ops", "kty", "n", "oth", "p", "priv", "pub", "q", "qi", "use", "x", "y",
+];
+
+/// `parseJwk(bytes or key material)`: the JsonWebKey a wrapped key's plaintext holds, as the object subtle.js's
+/// `jsonWebKey` makes of a page's: strings for the members, a boolean `ext`, an array of strings `key_ops`, `oth`
+/// only as present. The members that are key material are wrappers, never strings.
+fn parse_jwk<'s>(s: &Scope<'s>, source: Value<'s>) -> JsResult<Value<'s>> {
+    let bytes = Zeroizing::new(bytes_or_key(s, source)?);
+    // TextDecoder('utf-8', {fatal: true}) drops one leading byte order mark.
+    let text: &[u8] = bytes.strip_prefix(&[0xEF, 0xBB, 0xBF][..]).unwrap_or(&bytes[..]);
+    let not_jwk = || data_error("The unwrapped key is not a JSON Web Key");
+    let parsed: serde_json::Value = serde_json::from_slice(text).map_err(|_| not_jwk())?;
+    let members = parsed.as_object().ok_or_else(not_jwk)?;
+    if !members.contains_key("kty") {
+        return Err(not_jwk());
+    }
+    let out = s.object();
+    // No prototype: nothing the page put on Object.prototype is reached when subtle.js looks a member up.
+    out.set_prototype(s.null());
+    for name in JWK_MEMBERS {
+        let Some(value) = members.get(name) else { continue };
+        let converted = match name {
+            "ext" => s.boolean(match value {
+                serde_json::Value::Null => false,
+                serde_json::Value::Bool(b) => *b,
+                serde_json::Value::Number(n) => n.as_f64().is_some_and(|f| f != 0.0 && !f.is_nan()),
+                serde_json::Value::String(t) => !t.is_empty(),
+                _ => true,
+            }),
+            "oth" => s.boolean(true),
+            "key_ops" => {
+                let items: Vec<String> = match value {
+                    serde_json::Value::Array(list) => list.iter().map(|i| if i.is_null() { "null".into() } else { json_to_string(i) }).collect(),
+                    _ => return Err(JsError::Type("The provided value cannot be converted to a sequence.".into())),
+                };
+                let values: Vec<Value<'s>> = items.iter().map(|i| s.string(i)).collect();
+                s.array(&values)?.value()
+            }
+            name if SECRET_JWK_MEMBERS.contains(&name) => {
+                key_handle(s, json_to_string(value).into_bytes())?
+            }
+            _ => s.string(&json_to_string(value)),
+        };
+        out.set(name, converted)?;
+    }
+    Ok(out.value())
+}
+
+fn str_arg(v: Value<'_>) -> JsResult<String> {
+    v.as_string().ok_or_else(|| JsError::Type("expected a string".into()))
+}
+
+fn b64(bytes: &[u8]) -> String {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
+}
+
+/// A JWK member: base64url without padding (RFC 7518).
+fn unb64(text: &str) -> JsResult<Vec<u8>> {
+    base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(text)
+        .map_err(|_| data_error("The JWK member is not valid base64url"))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Hash {
+    Sha1,
+    Sha256,
+    Sha384,
+    Sha512,
+}
+
+impl Hash {
+    fn parse(v: Value<'_>) -> JsResult<Hash> {
+        Ok(match str_arg(v)?.as_str() {
+            "SHA-1" => Hash::Sha1,
+            "SHA-256" => Hash::Sha256,
+            "SHA-384" => Hash::Sha384,
+            "SHA-512" => Hash::Sha512,
+            other => return Err(JsError::dom("NotSupportedError", format!("Unrecognized hash '{other}'"))),
+        })
+    }
+
+    fn digest(self, data: &[u8]) -> Vec<u8> {
+        match self {
+            Hash::Sha1 => Sha1::digest(data).to_vec(),
+            Hash::Sha256 => Sha256::digest(data).to_vec(),
+            Hash::Sha384 => Sha384::digest(data).to_vec(),
+            Hash::Sha512 => Sha512::digest(data).to_vec(),
+        }
+    }
+}
+
+/// Runs `$body` with `$d` naming the digest type of `$hash`.
+macro_rules! with_hash {
+    ($hash:expr, $d:ident => $body:expr) => {
+        match $hash {
+            Hash::Sha1 => {
+                type $d = Sha1;
+                $body
+            }
+            Hash::Sha256 => {
+                type $d = Sha256;
+                $body
+            }
+            Hash::Sha384 => {
+                type $d = Sha384;
+                $body
+            }
+            Hash::Sha512 => {
+                type $d = Sha512;
+                $body
+            }
+        }
+    };
+}
+
+// ----- AES ---------------------------------------------------------------
+
+enum Aes {
+    A128(aes::Aes128),
+    A192(aes::Aes192),
+    A256(aes::Aes256),
+}
+
+impl Aes {
+    fn new(key: &[u8]) -> JsResult<Aes> {
+        Ok(match key.len() {
+            16 => Aes::A128(aes::Aes128::new_from_slice(key).expect("16-byte key")),
+            24 => Aes::A192(aes::Aes192::new_from_slice(key).expect("24-byte key")),
+            32 => Aes::A256(aes::Aes256::new_from_slice(key).expect("32-byte key")),
+            _ => return Err(operation_error("AES key data must be 128, 192 or 256 bits")),
+        })
+    }
+
+    fn encrypt(&self, block: &mut [u8; 16]) {
+        let b = aes::Block::from_mut_slice(block);
+        match self {
+            Aes::A128(c) => c.encrypt_block(b),
+            Aes::A192(c) => c.encrypt_block(b),
+            Aes::A256(c) => c.encrypt_block(b),
+        }
+    }
+
+    fn decrypt(&self, block: &mut [u8; 16]) {
+        let b = aes::Block::from_mut_slice(block);
+        match self {
+            Aes::A128(c) => c.decrypt_block(b),
+            Aes::A192(c) => c.decrypt_block(b),
+            Aes::A256(c) => c.decrypt_block(b),
+        }
+    }
+}
+
+fn xor_into(out: &mut [u8], keystream: &[u8]) {
+    for (o, k) in out.iter_mut().zip(keystream) {
+        *o ^= k;
+    }
+}
+
+/// AES-CBC with PKCS #7 padding.
+fn aes_cbc(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8]) -> JsResult<Vec<u8>> {
+    let cipher = Aes::new(key)?;
+    let mut chain: [u8; 16] = iv.try_into().map_err(|_| operation_error("The AES-CBC iv must be 16 bytes"))?;
+    if encrypt {
+        let pad = 16 - data.len() % 16;
+        let mut out = Vec::with_capacity(data.len() + pad);
+        out.extend_from_slice(data);
+        out.resize(data.len() + pad, pad as u8);
+        for block in out.chunks_exact_mut(16) {
+            xor_into(block, &chain);
+            let b: &mut [u8; 16] = block.try_into().expect("16-byte chunk");
+            cipher.encrypt(b);
+            chain = *b;
+        }
+        Ok(out)
+    } else {
+        if data.is_empty() || !data.len().is_multiple_of(16) {
+            return Err(operation_error("The AES-CBC ciphertext is not a multiple of the block size"));
+        }
+        let mut out = data.to_vec();
+        for block in out.chunks_exact_mut(16) {
+            let b: &mut [u8; 16] = block.try_into().expect("16-byte chunk");
+            let next = *b;
+            cipher.decrypt(b);
+            xor_into(b, &chain);
+            chain = next;
+        }
+        let pad = *out.last().expect("non-empty") as usize;
+        if pad == 0 || pad > 16 || out[out.len() - pad..].iter().any(|&p| p as usize != pad) {
+            return Err(operation_error("The AES-CBC padding is invalid"));
+        }
+        out.truncate(out.len() - pad);
+        Ok(out)
+    }
+}
+
+/// AES-CTR: the rightmost `length` bits of `counter` count blocks, wrapping
+/// within those bits; a counter that would repeat is an OperationError.
+fn aes_ctr(key: &[u8], counter: &[u8], length: u32, data: &[u8]) -> JsResult<Vec<u8>> {
+    let cipher = Aes::new(key)?;
+    let counter: [u8; 16] = counter.try_into().map_err(|_| operation_error("The AES-CTR counter must be 16 bytes"))?;
+    if length == 0 || length > 128 {
+        return Err(operation_error("The AES-CTR length must be between 1 and 128"));
+    }
+    let blocks = data.len().div_ceil(16) as u128;
+    if length < 128 && blocks > (1u128 << length) {
+        return Err(operation_error("The AES-CTR counter would repeat"));
+    }
+    let mask = if length == 128 { u128::MAX } else { (1u128 << length) - 1 };
+    let mut value = u128::from_be_bytes(counter);
+    let mut out = data.to_vec();
+    for chunk in out.chunks_mut(16) {
+        let mut block = value.to_be_bytes();
+        cipher.encrypt(&mut block);
+        xor_into(chunk, &block);
+        value = (value & !mask) | (value.wrapping_add(1) & mask);
+    }
+    Ok(out)
+}
+
+fn gcm_ghash(h: &[u8; 16], aad: &[u8], data: &[u8]) -> [u8; 16] {
+    let mut g = ghash::GHash::new(h.into());
+    g.update_padded(aad);
+    g.update_padded(data);
+    let mut lengths = [0u8; 16];
+    lengths[..8].copy_from_slice(&((aad.len() as u64) * 8).to_be_bytes());
+    lengths[8..].copy_from_slice(&((data.len() as u64) * 8).to_be_bytes());
+    g.update(&[lengths.into()]);
+    g.finalize().into()
+}
+
+/// GCTR from counter block `j`, incrementing its last 32 bits.
+fn gcm_ctr(cipher: &Aes, mut j: [u8; 16], data: &mut [u8]) {
+    for chunk in data.chunks_mut(16) {
+        let n = u32::from_be_bytes(j[12..].try_into().expect("4 bytes")).wrapping_add(1);
+        j[12..].copy_from_slice(&n.to_be_bytes());
+        let mut block = j;
+        cipher.encrypt(&mut block);
+        xor_into(chunk, &block);
+    }
+}
+
+/// AES-GCM (NIST SP 800-38D) for any IV length and the tag lengths Web
+/// Crypto allows; the tag follows the ciphertext.
+fn aes_gcm(encrypt: bool, key: &[u8], iv: &[u8], data: &[u8], aad: &[u8], tag_bytes: usize) -> JsResult<Vec<u8>> {
+    let cipher = Aes::new(key)?;
+    if iv.is_empty() {
+        return Err(operation_error("The AES-GCM iv must not be empty"));
+    }
+    let mut h = [0u8; 16];
+    cipher.encrypt(&mut h);
+    let j0: [u8; 16] = if iv.len() == 12 {
+        let mut j = [0u8; 16];
+        j[..12].copy_from_slice(iv);
+        j[15] = 1;
+        j
+    } else {
+        gcm_ghash(&h, &[], iv)
+    };
+    let mut tag_mask = j0;
+    cipher.encrypt(&mut tag_mask);
+    if encrypt {
+        let mut out = data.to_vec();
+        gcm_ctr(&cipher, j0, &mut out);
+        let mut tag = gcm_ghash(&h, aad, &out);
+        xor_into(&mut tag, &tag_mask);
+        out.extend_from_slice(&tag[..tag_bytes]);
+        Ok(out)
+    } else {
+        if data.len() < tag_bytes {
+            return Err(operation_error("The AES-GCM ciphertext is shorter than its tag"));
+        }
+        let (body, given) = data.split_at(data.len() - tag_bytes);
+        let mut tag = gcm_ghash(&h, aad, body);
+        xor_into(&mut tag, &tag_mask);
+        let diff = tag[..tag_bytes].iter().zip(given).fold(0u8, |acc, (a, b)| acc | (a ^ b));
+        if diff != 0 {
+            return Err(operation_error("The AES-GCM authentication tag does not match"));
+        }
+        let mut out = body.to_vec();
+        gcm_ctr(&cipher, j0, &mut out);
+        Ok(out)
+    }
+}
+
+fn aes_kw(wrap: bool, key: &[u8], data: &[u8]) -> JsResult<Vec<u8>> {
+    macro_rules! kw {
+        ($kek:ty) => {{
+            let kek = <$kek>::try_from(key).map_err(|_| operation_error("Invalid AES-KW key"))?;
+            if wrap {
+                kek.wrap_vec(data).map_err(|_| operation_error("The data cannot be wrapped with AES-KW"))
+            } else {
+                kek.unwrap_vec(data).map_err(|_| operation_error("The data cannot be unwrapped with AES-KW"))
+            }
+        }};
+    }
+    if wrap && (data.len() < 16 || !data.len().is_multiple_of(8)) {
+        return Err(operation_error("AES-KW data must be a multiple of 8 bytes and at least 16 bytes"));
+    }
+    match key.len() {
+        16 => kw!(aes_kw::KekAes128),
+        24 => kw!(aes_kw::KekAes192),
+        32 => kw!(aes_kw::KekAes256),
+        _ => Err(operation_error("AES key data must be 128, 192 or 256 bits")),
+    }
+}
+
+// ----- HMAC and key derivation ---------------------------------------------
+
+fn hmac(hash: Hash, key: &[u8], data: &[u8]) -> Vec<u8> {
+    with_hash!(hash, D => {
+        let mut mac = <Hmac<D> as Mac>::new_from_slice(key).expect("HMAC takes keys of any length");
+        mac.update(data);
+        mac.finalize().into_bytes().to_vec()
+    })
+}
+
+fn hmac_verify(hash: Hash, key: &[u8], data: &[u8], signature: &[u8]) -> bool {
+    with_hash!(hash, D => {
+        let mut mac = <Hmac<D> as Mac>::new_from_slice(key).expect("HMAC takes keys of any length");
+        mac.update(data);
+        mac.verify_slice(signature).is_ok()
+    })
+}
+
+fn pbkdf2(hash: Hash, password: &[u8], salt: &[u8], iterations: u32, bytes: usize) -> Vec<u8> {
+    let mut out = vec![0u8; bytes];
+    with_hash!(hash, D => pbkdf2::pbkdf2_hmac::<D>(password, salt, iterations, &mut out));
+    out
+}
+
+fn hkdf(hash: Hash, ikm: &[u8], salt: &[u8], info: &[u8], bytes: usize) -> JsResult<Vec<u8>> {
+    let mut out = vec![0u8; bytes];
+    with_hash!(hash, D => hkdf::Hkdf::<D>::new(Some(salt), ikm)
+        .expand(info, &mut out)
+        .map_err(|_| operation_error("The HKDF length is too large for the hash"))?);
+    Ok(out)
+}
+
+// ----- Elliptic curves (NIST) ---------------------------------------------
+
+/// The NIST curve operations over SPKI (public) and PKCS #8 (private) DER.
+macro_rules! nist_curve {
+    ($m:ident, $c:ident) => {
+        mod $m {
+            use super::{data_error, operation_error};
+            use pyro_js::{JsError, JsResult};
+            use $c::ecdsa::signature::hazmat::{PrehashSigner, PrehashVerifier};
+            use $c::ecdsa::{Signature, SigningKey, VerifyingKey};
+            use $c::elliptic_curve::sec1::{FromEncodedPoint, ToEncodedPoint};
+            use $c::pkcs8::{DecodePrivateKey, DecodePublicKey, EncodePrivateKey, EncodePublicKey};
+            use $c::{AffinePoint, EncodedPoint, FieldBytes, PublicKey, SecretKey};
+
+            pub(super) const FIELD: usize = std::mem::size_of::<FieldBytes>();
+
+            fn spki(key: &PublicKey) -> JsResult<Vec<u8>> {
+                Ok(key.to_public_key_der().map_err(|_| operation_error("cannot encode the key"))?.as_bytes().to_vec())
+            }
+            fn pkcs8(key: &SecretKey) -> JsResult<Vec<u8>> {
+                Ok(key.to_pkcs8_der().map_err(|_| operation_error("cannot encode the key"))?.as_bytes().to_vec())
+            }
+            fn secret(der: &[u8]) -> JsResult<SecretKey> {
+                SecretKey::from_pkcs8_der(der).map_err(|_| data_error("Invalid EC private key"))
+            }
+            fn public(der: &[u8]) -> JsResult<PublicKey> {
+                PublicKey::from_public_key_der(der).map_err(|_| data_error("Invalid EC public key"))
+            }
+            pub(super) fn import_pkcs8(der: &[u8]) -> JsResult<Vec<u8>> {
+                pkcs8(&secret(der)?)
+            }
+            pub(super) fn import_spki(der: &[u8]) -> JsResult<Vec<u8>> {
+                spki(&public(der)?)
+            }
+            pub(super) fn import_raw(point: &[u8]) -> JsResult<Vec<u8>> {
+                spki(&PublicKey::from_sec1_bytes(point).map_err(|_| data_error("Invalid EC point"))?)
+            }
+            fn from_xy(x: &[u8], y: &[u8]) -> JsResult<PublicKey> {
+                if x.len() != FIELD || y.len() != FIELD {
+                    return Err(data_error("The JWK x and y members have the wrong length for the curve"));
+                }
+                let point = EncodedPoint::from_affine_coordinates(FieldBytes::from_slice(x), FieldBytes::from_slice(y), false);
+                Option::<AffinePoint>::from(AffinePoint::from_encoded_point(&point))
+                    .and_then(|p| PublicKey::from_affine(p).ok())
+                    .ok_or_else(|| data_error("The JWK point is not on the curve"))
+            }
+            pub(super) fn import_jwk_public(x: &[u8], y: &[u8]) -> JsResult<Vec<u8>> {
+                spki(&from_xy(x, y)?)
+            }
+            pub(super) fn import_jwk_private(d: &[u8], x: &[u8], y: &[u8]) -> JsResult<Vec<u8>> {
+                if d.len() != FIELD {
+                    return Err(data_error("The JWK d member has the wrong length for the curve"));
+                }
+                let key = SecretKey::from_slice(d).map_err(|_| data_error("Invalid EC private key"))?;
+                if key.public_key() != from_xy(x, y)? {
+                    return Err(data_error("The JWK d member does not match x and y"));
+                }
+                pkcs8(&key)
+            }
+            pub(super) fn raw(spki: &[u8]) -> JsResult<Vec<u8>> {
+                Ok(public(spki)?.to_encoded_point(false).as_bytes().to_vec())
+            }
+            fn xy(key: &PublicKey) -> (Vec<u8>, Vec<u8>) {
+                let point = key.to_encoded_point(false);
+                (point.x().expect("affine").to_vec(), point.y().expect("uncompressed").to_vec())
+            }
+            pub(super) fn jwk_public(spki: &[u8]) -> JsResult<(Vec<u8>, Vec<u8>)> {
+                Ok(xy(&public(spki)?))
+            }
+            pub(super) fn jwk_private(der: &[u8]) -> JsResult<(Vec<u8>, Vec<u8>, Vec<u8>)> {
+                let key = secret(der)?;
+                let (x, y) = xy(&key.public_key());
+                Ok((key.to_bytes().to_vec(), x, y))
+            }
+            pub(super) fn public_of(der: &[u8]) -> JsResult<Vec<u8>> {
+                spki(&secret(der)?.public_key())
+            }
+            pub(super) fn generate() -> JsResult<(Vec<u8>, Vec<u8>)> {
+                let key = SecretKey::random(&mut rand_core::OsRng);
+                Ok((pkcs8(&key)?, spki(&key.public_key())?))
+            }
+            /// `prehash` is the message digest, left-padded to the field size
+            /// when shorter (its integer value is what ECDSA signs).
+            pub(super) fn sign(der: &[u8], prehash: &[u8]) -> JsResult<Vec<u8>> {
+                let key = SigningKey::from_bytes(&secret(der)?.to_bytes())
+                    .map_err(|_| data_error("Invalid EC private key"))?;
+                let signature: Signature =
+                    key.sign_prehash(prehash).map_err(|e: $c::ecdsa::Error| JsError::dom("OperationError", e.to_string()))?;
+                Ok(signature.to_bytes().to_vec())
+            }
+            pub(super) fn verify(spki: &[u8], prehash: &[u8], signature: &[u8]) -> JsResult<bool> {
+                let key = VerifyingKey::from_sec1_bytes(public(spki)?.to_encoded_point(false).as_bytes())
+                    .map_err(|_| data_error("Invalid EC public key"))?;
+                let Ok(signature) = Signature::from_slice(signature) else { return Ok(false) };
+                Ok(key.verify_prehash(prehash, &signature).is_ok())
+            }
+            pub(super) fn derive(der: &[u8], spki: &[u8]) -> JsResult<Vec<u8>> {
+                let shared = $c::ecdh::diffie_hellman(secret(der)?.to_nonzero_scalar(), public(spki)?.as_affine());
+                Ok(shared.raw_secret_bytes().to_vec())
+            }
+        }
+    };
+}
+
+nist_curve!(p256_ops, p256);
+nist_curve!(p384_ops, p384);
+nist_curve!(p521_ops, p521);
+
+/// Dispatches `$f` to the curve named by `$curve`.
+macro_rules! on_curve {
+    ($curve:expr, $f:ident($($a:expr),*)) => {
+        match $curve {
+            "P-256" => p256_ops::$f($($a),*),
+            "P-384" => p384_ops::$f($($a),*),
+            "P-521" => p521_ops::$f($($a),*),
+            other => Err(JsError::dom("NotSupportedError", format!("Unsupported curve '{other}'"))),
+        }
+    };
+}
+
+fn field_size(curve: &str) -> usize {
+    match curve {
+        "P-384" => p384_ops::FIELD,
+        "P-521" => p521_ops::FIELD,
+        _ => p256_ops::FIELD,
+    }
+}
+
+/// The ECDSA input for `data`: its digest, left-padded with zeros to the
+/// field size when shorter (the same integer, which is what ECDSA signs).
+fn ecdsa_prehash(curve: &str, hash: Hash, data: &[u8]) -> Vec<u8> {
+    let digest = hash.digest(data);
+    let field = field_size(curve);
+    if digest.len() >= field {
+        return digest;
+    }
+    let mut padded = vec![0u8; field - digest.len()];
+    padded.extend_from_slice(&digest);
+    padded
+}
+
+// ----- Ed25519 / X25519 ----------------------------------------------------
+
+use p256::pkcs8::der::Decode as _;
+use p256::pkcs8::ObjectIdentifier;
+
+const OID_ED25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.112");
+const OID_X25519: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.3.101.110");
+
+fn okp_oid(kind: &str) -> ObjectIdentifier {
+    if kind == "Ed25519" {
+        OID_ED25519
+    } else {
+        OID_X25519
+    }
+}
+
+/// RFC 8410 SPKI of a 32-byte public key.
+fn okp_spki(kind: &str, public: &[u8]) -> Vec<u8> {
+    let last = if kind == "Ed25519" { 0x70 } else { 0x6e };
+    let mut out = vec![0x30, 0x2a, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, last, 0x03, 0x21, 0x00];
+    out.extend_from_slice(public);
+    out
+}
+
+/// RFC 8410 PKCS #8 (version 1, no public key) of a 32-byte private key.
+fn okp_pkcs8(kind: &str, private: &[u8]) -> Vec<u8> {
+    let last = if kind == "Ed25519" { 0x70 } else { 0x6e };
+    let mut out = vec![0x30, 0x2e, 0x02, 0x01, 0x00, 0x30, 0x05, 0x06, 0x03, 0x2b, 0x65, last, 0x04, 0x22, 0x04, 0x20];
+    out.extend_from_slice(private);
+    out
+}
+
+fn okp_import_pkcs8(kind: &str, der: &[u8]) -> JsResult<Vec<u8>> {
+    let info = p256::pkcs8::PrivateKeyInfo::from_der(der).map_err(|_| data_error("Invalid PKCS #8 key data"))?;
+    if info.algorithm.oid != okp_oid(kind) || info.algorithm.parameters.is_some() {
+        return Err(data_error(format!("The key is not an {kind} key")));
+    }
+    // CurvePrivateKey ::= OCTET STRING
+    let key = p256::pkcs8::der::asn1::OctetStringRef::from_der(info.private_key)
+        .map_err(|_| data_error("Invalid PKCS #8 key data"))?;
+    let key = key.as_bytes();
+    if key.len() != 32 {
+        return Err(data_error("Invalid private key length"));
+    }
+    Ok(key.to_vec())
+}
+
+fn okp_import_spki(kind: &str, der: &[u8]) -> JsResult<Vec<u8>> {
+    let info =
+        p256::pkcs8::spki::SubjectPublicKeyInfoRef::from_der(der).map_err(|_| data_error("Invalid SPKI key data"))?;
+    if info.algorithm.oid != okp_oid(kind) || info.algorithm.parameters.is_some() {
+        return Err(data_error(format!("The key is not an {kind} key")));
+    }
+    let key = info.subject_public_key.as_bytes().ok_or_else(|| data_error("Invalid SPKI key data"))?;
+    okp_check_public(kind, key)?;
+    Ok(key.to_vec())
+}
+
+/// Only the length: as in Chromium, any 32 bytes import, and a point that does
+/// not decode (or has small order) fails at verification instead.
+fn okp_check_public(_kind: &str, key: &[u8]) -> JsResult<()> {
+    if key.len() != 32 {
+        return Err(data_error("Invalid public key length"));
+    }
+    Ok(())
+}
+
+fn okp_public_of(kind: &str, private: &[u8]) -> JsResult<Vec<u8>> {
+    let bytes: [u8; 32] = private.try_into().map_err(|_| data_error("Invalid private key length"))?;
+    Ok(if kind == "Ed25519" {
+        ed25519_dalek::SigningKey::from_bytes(&bytes).verifying_key().to_bytes().to_vec()
+    } else {
+        x25519_dalek::PublicKey::from(&x25519_dalek::StaticSecret::from(bytes)).to_bytes().to_vec()
+    })
+}
+
+// ----- RSA (rsa.rs) -------------------------------------------------------
+
+/// A new RSA key pair for an RTCPeerConnection certificate (rtc.rs): the private key as PKCS #8 and the
+/// public key as SPKI DER, public exponent 65537.
+pub fn rsa_certificate_key(bits: u32) -> JsResult<(Vec<u8>, Vec<u8>)> {
+    let key = rsa::PrivateKey::generate(bits, &[1, 0, 1])?;
+    Ok((key.to_pkcs8()?, key.public().to_spki()?))
+}
+
+/// RSASSA-PKCS1-v1_5 with SHA-256 over `data` by a PKCS #8 key (the signature of that certificate).
+pub fn rsa_certificate_sign(pkcs8: &[u8], data: &[u8]) -> JsResult<Vec<u8>> {
+    rsa::sign("PKCS1", Hash::Sha256, 0, &rsa_private(pkcs8)?, data)
+}
+
+fn rsa_private(der: &[u8]) -> JsResult<RsaPrivateKey> {
+    RsaPrivateKey::from_pkcs8(der)
+}
+
+fn rsa_public(der: &[u8]) -> JsResult<RsaPublicKey> {
+    RsaPublicKey::from_spki(der)
+}
+
+// ----- The natives object --------------------------------------------------
+
+/// An `importKey` result for subtle.js: `[type, key material, modulusLength,
+/// publicExponent]`, the last two for RSA only. The material is a wrapper; the public exponent is public data, a
+/// Uint8Array the realm made.
+fn imported<'s>(s: &Scope<'s>, private: bool, material: &[u8], rsa: Option<&RsaPublicKey>) -> JsResult<Value<'s>> {
+    let mut items = vec![s.string(if private { "private" } else { "public" }), key_handle(s, material.to_vec())?];
+    if let Some(key) = rsa {
+        items.push(s.number(key.bits() as f64));
+        items.push((host().uint8_array)(s, &key.e_bytes())?);
+    }
+    Ok(s.array(&items)?.value())
+}
+
+fn strings<'s>(s: &Scope<'s>, parts: &[&[u8]]) -> JsResult<Value<'s>> {
+    let items: Vec<Value<'s>> = parts.iter().map(|p| s.string(&b64(p))).collect();
+    Ok(s.array(&items)?.value())
+}
+
+/// JWK members as subtle.js passes them: an array of strings (the page's) or key material wrappers (an unwrapped
+/// key's members) or undefined.
+fn jwk_parts(s: &Scope<'_>, v: Value<'_>, count: u32) -> JsResult<Vec<Option<Vec<u8>>>> {
+    let array = v.as_object().ok_or_else(|| JsError::Type("expected JWK members".into()))?;
+    (0..count)
+        .map(|i| {
+            let item = array.get_index(i)?;
+            if item.is_undefined() {
+                Ok(None)
+            } else if let Some(key) = s.unwrap::<KeyHandle>(item) {
+                unb64(&String::from_utf8_lossy(&key)).map(Some)
+            } else {
+                unb64(&str_arg(item)?).map(Some)
+            }
+        })
+        .collect()
+}
+
+fn required(part: &Option<Vec<u8>>, name: &str) -> JsResult<Vec<u8>> {
+    part.clone().ok_or_else(|| data_error(format!("The JWK '{name}' member is missing")))
+}
+
+/// `importAsym(kind, curve, format, data)`: kind is "EC", "RSA", "Ed25519",
+/// "X25519" or "KEM" (ML-KEM and the hybrid KEMs; `curve` is the algorithm name);
+/// for "jwk", `data` is the member strings ([d, x, y] for EC, [d, x] for OKP,
+/// [pub, priv] for the KEMs, [n, e, d, p, q, dp, dq, qi] for RSA).
+fn import_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, format: &str, data: Value<'s>) -> JsResult<Value<'s>> {
+    match (kind, format) {
+        ("EC", "pkcs8") => imported(s, true, &on_curve!(curve, import_pkcs8(&bytes_or_key(s, data)?))?, None),
+        ("EC", "spki") => imported(s, false, &on_curve!(curve, import_spki(&bytes_or_key(s, data)?))?, None),
+        ("EC", "raw") => imported(s, false, &on_curve!(curve, import_raw(&bytes_or_key(s, data)?))?, None),
+        ("EC", "jwk") => {
+            let parts = jwk_parts(s, data, 3)?;
+            let x = required(&parts[1], "x")?;
+            let y = required(&parts[2], "y")?;
+            match &parts[0] {
+                Some(d) => imported(s, true, &on_curve!(curve, import_jwk_private(d, &x, &y))?, None),
+                None => imported(s, false, &on_curve!(curve, import_jwk_public(&x, &y))?, None),
+            }
+        }
+        ("Ed25519" | "X25519", "pkcs8") => imported(s, true, &okp_import_pkcs8(kind, &bytes_or_key(s, data)?)?, None),
+        ("Ed25519" | "X25519", "spki") => imported(s, false, &okp_import_spki(kind, &bytes_or_key(s, data)?)?, None),
+        ("Ed25519" | "X25519", "raw") => {
+            let key = bytes_or_key(s, data)?;
+            okp_check_public(kind, &key)?;
+            imported(s, false, &key, None)
+        }
+        ("Ed25519" | "X25519", "jwk") => {
+            let parts = jwk_parts(s, data, 2)?;
+            let x = required(&parts[1], "x")?;
+            okp_check_public(kind, &x)?;
+            match &parts[0] {
+                Some(d) => {
+                    if d.len() != 32 || okp_public_of(kind, d)? != x {
+                        return Err(data_error("The JWK d member does not match x"));
+                    }
+                    imported(s, true, d, None)
+                }
+                None => imported(s, false, &x, None),
+            }
+        }
+        // The AKP JWK: `data` is `[pub, priv]`. A private key's `pub` must be the one its seed generates.
+        ("KEM", "jwk") => {
+            let parts = jwk_parts(s, data, 2)?;
+            let public = required(&parts[0], "pub")?;
+            match &parts[1] {
+                Some(seed) => {
+                    let seed = kem_import_seed(curve, seed)?;
+                    if kem_public_of(curve, &seed)? != public {
+                        return Err(data_error("The JWK pub member does not match priv"));
+                    }
+                    imported(s, true, &seed, None)
+                }
+                None => {
+                    kem_check_public(curve, &public)?;
+                    imported(s, false, &public, None)
+                }
+            }
+        }
+        ("KEM", _) => {
+            let (private, material) = kem_import(curve, format, &bytes_or_key(s, data)?)?;
+            imported(s, private, &material, None)
+        }
+        ("RSA", "pkcs8") => {
+            let key = rsa_private(&bytes_or_key(s, data)?)?;
+            imported(s, true, &key.to_pkcs8()?, Some(key.public()))
+        }
+        ("RSA", "spki") => {
+            let key = rsa_public(&bytes_or_key(s, data)?)?;
+            imported(s, false, &key.to_spki()?, Some(&key))
+        }
+        ("RSA", "jwk") => {
+            let p = jwk_parts(s, data, 8)?;
+            let n = required(&p[0], "n")?;
+            let e = required(&p[1], "e")?;
+            match &p[2] {
+                None => {
+                    let key = RsaPublicKey::from_components(&n, &e)?;
+                    imported(s, false, &key.to_spki()?, Some(&key))
+                }
+                Some(d) => {
+                    let names = ["p", "q", "dp", "dq", "qi"];
+                    let crt: Vec<Vec<u8>> = (0..5).map(|i| required(&p[3 + i], names[i])).collect::<JsResult<_>>()?;
+                    let key =
+                        RsaPrivateKey::from_components(&n, &e, d, &crt[0], &crt[1], Some([&crt[2], &crt[3], &crt[4]]))?;
+                    imported(s, true, &key.to_pkcs8()?, Some(key.public()))
+                }
+            }
+        }
+        _ => Err(JsError::dom("NotSupportedError", format!("Unsupported key format '{format}'"))),
+    }
+}
+
+/// `exportAsym(kind, curve, type, format, material)`: bytes, or for "jwk"
+/// the base64url member strings in `import_asym`'s order.
+fn export_asym<'s>(
+    s: &Scope<'s>,
+    kind: &str,
+    curve: &str,
+    private: bool,
+    format: &str,
+    material: &[u8],
+) -> JsResult<Value<'s>> {
+    match (kind, format, private) {
+        (_, "spki", false) | (_, "pkcs8", true) if kind == "EC" || kind == "RSA" => buffer(s, material),
+        ("EC", "raw", false) => buffer(s, &on_curve!(curve, raw(material))?),
+        ("EC", "jwk", false) => {
+            let (x, y) = on_curve!(curve, jwk_public(material))?;
+            strings(s, &[&x, &y])
+        }
+        ("EC", "jwk", true) => {
+            let (d, x, y) = on_curve!(curve, jwk_private(material))?;
+            strings(s, &[&d, &x, &y])
+        }
+        ("Ed25519" | "X25519", "raw", false) => buffer(s, material),
+        ("Ed25519" | "X25519", "spki", false) => buffer(s, &okp_spki(kind, material)),
+        ("Ed25519" | "X25519", "pkcs8", true) => buffer(s, &okp_pkcs8(kind, material)),
+        ("Ed25519" | "X25519", "jwk", false) => strings(s, &[material]),
+        ("Ed25519" | "X25519", "jwk", true) => strings(s, &[material, &okp_public_of(kind, material)?]),
+        // The AKP JWK members `[pub, priv]` (`priv`, the seed, only for a private key).
+        ("KEM", "jwk", false) => strings(s, &[material]),
+        ("KEM", "jwk", true) => strings(s, &[&kem_public_of(curve, material)?, material]),
+        ("KEM", "spki", false) if mlkem::is_ml_kem(curve) => buffer(s, &mlkem::spki(curve, material)?),
+        ("KEM", "pkcs8", true) if mlkem::is_ml_kem(curve) => buffer(s, &mlkem::pkcs8(curve, material)?),
+        ("KEM", "raw-public", false) | ("KEM", "raw-seed", true) => buffer(s, material),
+        ("RSA", "jwk", false) => {
+            let key = rsa_public(material)?;
+            strings(s, &[&key.n_bytes(), &key.e_bytes()])
+        }
+        ("RSA", "jwk", true) => {
+            let parts = rsa_private(material)?.components();
+            let parts: Vec<&[u8]> = parts.iter().map(Vec::as_slice).collect();
+            strings(s, &parts)
+        }
+        _ => Err(JsError::dom("InvalidAccessError", format!("The key cannot be exported as '{format}'"))),
+    }
+}
+
+/// `generateAsym(kind, curve, modulusLength, publicExponent)`:
+/// `[private key material, public key material]`, wrappers.
+fn generate_asym<'s>(s: &Scope<'s>, kind: &str, curve: &str, bits: u32, exponent: &[u8]) -> JsResult<Value<'s>> {
+    let (private, public) = match kind {
+        "EC" => on_curve!(curve, generate())?,
+        "Ed25519" | "X25519" => {
+            let mut seed = [0u8; 32];
+            getrandom::fill(&mut seed).map_err(|e| operation_error(e.to_string()))?;
+            let public = okp_public_of(kind, &seed)?;
+            (seed.to_vec(), public)
+        }
+        "KEM" => {
+            let seed = if hybrid::is_hybrid(curve) { hybrid::random_seed()? } else { mlkem::random_seed()? };
+            let public = kem_public_of(curve, &seed)?;
+            (seed.to_vec(), public)
+        }
+        "RSA" => {
+            let key = RsaPrivateKey::generate(bits, exponent)?;
+            (key.to_pkcs8()?, key.public().to_spki()?)
+        }
+        _ => return Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
+    };
+    Ok(s.array(&[key_handle(s, private)?, key_handle(s, public)?])?.value())
+}
+
+/// RSA-OAEP: encrypt with an SPKI key or decrypt with a PKCS #8 key.
+fn rsa_oaep(encrypt: bool, hash: Hash, label: &[u8], der: &[u8], data: &[u8]) -> JsResult<Vec<u8>> {
+    if encrypt {
+        rsa::oaep_encrypt(hash, label, &rsa_public(der)?, data)
+    } else {
+        rsa::oaep_decrypt(hash, label, &rsa_private(der)?, data)
+    }
+}
+
+fn sign_asym(kind: &str, curve: &str, hash: Hash, salt: usize, der: &[u8], data: &[u8]) -> JsResult<Vec<u8>> {
+    match kind {
+        "EC" => on_curve!(curve, sign(der, &ecdsa_prehash(curve, hash, data))),
+        "Ed25519" => {
+            use ed25519_dalek::Signer;
+            let seed: [u8; 32] = der.try_into().map_err(|_| data_error("Invalid Ed25519 private key"))?;
+            Ok(ed25519_dalek::SigningKey::from_bytes(&seed).sign(data).to_bytes().to_vec())
+        }
+        "PKCS1" | "PSS" => rsa::sign(kind, hash, salt, &rsa_private(der)?, data),
+        _ => Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
+    }
+}
+
+fn verify_asym(
+    kind: &str,
+    curve: &str,
+    hash: Hash,
+    salt: usize,
+    der: &[u8],
+    signature: &[u8],
+    data: &[u8],
+) -> JsResult<bool> {
+    match kind {
+        "EC" => on_curve!(curve, verify(der, &ecdsa_prehash(curve, hash, data), signature)),
+        "Ed25519" => {
+            let public: [u8; 32] = der.try_into().map_err(|_| data_error("Invalid Ed25519 public key"))?;
+            let Ok(key) = ed25519_dalek::VerifyingKey::from_bytes(&public) else { return Ok(false) };
+            let Ok(signature) = ed25519_dalek::Signature::from_slice(signature) else { return Ok(false) };
+            // Strict: small-order keys and R values do not verify, as in Chromium.
+            Ok(key.verify_strict(data, &signature).is_ok())
+        }
+        "PKCS1" | "PSS" => Ok(rsa::verify(kind, hash, salt, &rsa_public(der)?, signature, data)),
+        _ => Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
+    }
+}
+
+fn derive_asym(kind: &str, curve: &str, private: &[u8], public: &[u8]) -> JsResult<Vec<u8>> {
+    match kind {
+        "EC" => on_curve!(curve, derive(private, public)),
+        "X25519" => {
+            let secret: [u8; 32] = private.try_into().map_err(|_| data_error("Invalid X25519 private key"))?;
+            let peer: [u8; 32] = public.try_into().map_err(|_| data_error("Invalid X25519 public key"))?;
+            let shared = x25519_dalek::StaticSecret::from(secret).diffie_hellman(&x25519_dalek::PublicKey::from(peer));
+            if !shared.was_contributory() {
+                return Err(operation_error("The X25519 shared secret is all zeros"));
+            }
+            Ok(shared.as_bytes().to_vec())
+        }
+        _ => Err(JsError::dom("NotSupportedError", "Unsupported algorithm")),
+    }
+}
+
+// ----- KEMs: ML-KEM (mlkem.rs) and the hybrid KEMs (hybrid.rs), told apart by algorithm name -------------
+
+/// The encapsulation key of a private key's seed.
+fn kem_public_of(name: &str, seed: &[u8]) -> JsResult<Vec<u8>> {
+    if hybrid::is_hybrid(name) {
+        hybrid::public_of(name, seed)
+    } else {
+        mlkem::public_of(name, seed)
+    }
+}
+
+/// The import checks on an encapsulation key (its length; ML-KEM also its coefficient range).
+fn kem_check_public(name: &str, public: &[u8]) -> JsResult<()> {
+    if hybrid::is_hybrid(name) {
+        hybrid::check_public(name, public)
+    } else {
+        mlkem::check_public(name, public)
+    }
+}
+
+fn kem_import_seed(name: &str, seed: &[u8]) -> JsResult<Zeroizing<Vec<u8>>> {
+    if hybrid::is_hybrid(name) {
+        let seed = hybrid::import_seed(seed)?;
+        // DeriveKeyPair can fail (rejection sampling): an OperationError at import, as the spec says.
+        hybrid::public_of(name, &seed)?;
+        Ok(seed)
+    } else {
+        mlkem::import_seed(seed)
+    }
+}
+
+/// The material of a KEM key from non-JWK import data: `(is private, bytes)`. The hybrid KEMs have
+/// only the raw formats (subtle.js refuses the others first).
+fn kem_import(name: &str, format: &str, data: &[u8]) -> JsResult<(bool, Zeroizing<Vec<u8>>)> {
+    Ok(match format {
+        "raw-public" => {
+            kem_check_public(name, data)?;
+            (false, Zeroizing::new(data.to_vec()))
+        }
+        "raw-seed" => (true, kem_import_seed(name, data)?),
+        "spki" if mlkem::is_ml_kem(name) => (false, Zeroizing::new(mlkem::import_spki(name, data)?)),
+        "pkcs8" if mlkem::is_ml_kem(name) => (true, mlkem::import_pkcs8(name, data)?),
+        _ => return Err(JsError::dom("NotSupportedError", format!("Unsupported key format '{format}'"))),
+    })
+}
+
+fn u32_arg(v: Value<'_>) -> JsResult<u32> {
+    let n = v.to_number()?;
+    Ok(if n.is_finite() && n > 0.0 { n.min(u32::MAX as f64) as u32 } else { 0 })
+}
+
+pub fn public_material(kind: &str, curve: &str, material: &[u8]) -> JsResult<Vec<u8>> {
+    match kind {
+        "EC" => on_curve!(curve, public_of(material)),
+        "RSA" => rsa_private(material)?.public().to_spki(),
+        "KEM" => kem_public_of(curve, material),
+        "Ed25519" | "X25519" => okp_public_of(kind, material),
+        _ => Err(operation_error("Unsupported public key type")),
+    }
+}
+
+/// The object subtle.js receives: one function per primitive.
+pub fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
+    let n = s.object();
+    macro_rules! native {
+        ($name:literal, |$s:ident, $a:ident| $body:expr) => {
+            n.set($name, s.function($name, |$s, _this, $a| $body)?.value())?;
+        };
+    }
+    // ----- key material: made and read natively; see KeyHandle ------------------------------------
+    // randomKey(bytes) -> key material of that many random bytes.
+    native!("randomKey", |s, a| {
+        let mut bytes = vec![0u8; u32_arg(a.get(0))? as usize];
+        getrandom::fill(&mut bytes).map_err(|e| operation_error(e.to_string()))?;
+        key_handle(s, bytes)
+    });
+    // keyFromBase64(text) -> key material of a JWK member's bytes (DataError when it is not base64url).
+    // (An unwrapped key's member is key material holding the member's text.)
+    native!("keyFromBase64", |s, a| {
+        let text = match s.unwrap::<KeyHandle>(a.get(0)) {
+            Some(held) => String::from_utf8_lossy(&held).into_owned(),
+            None => str_arg(a.get(0))?,
+        };
+        key_handle(s, unb64_forgiving(&text)?)
+    });
+    native!("isKey", |s, a| Ok(s.boolean(s.unwrap::<KeyHandle>(a.get(0)).is_some())));
+    // keyFromUint8Array(view) -> key material over a Uint8Array's bytes (a key restored from a clone, or the page's
+    // key data copied by subtle.js), else a DataCloneError.
+    native!("keyFromUint8Array", |s, a| key_from_uint8_array(s, a.get(0)));
+    native!("keyLength", |s, a| Ok(s.number(key_bytes(s, a.get(0))?.len() as f64)));
+    // reveal(key, bits?) -> an ArrayBuffer of the key's bytes (the first `bits` bits when given). Called for an
+    // extractable key and for the bits of a derivation the caller asked for.
+    native!("reveal", |s, a| buffer(s, &truncated(&key_bytes(s, a.get(0))?, a.get(1))?));
+    native!("revealBase64", |s, a| Ok(s.string(&b64(&key_bytes(s, a.get(0))?))));
+    // truncate(key, bits) -> key material of the first `bits` bits.
+    native!("truncate", |s, a| key_handle(s, truncated(&key_bytes(s, a.get(0))?, a.get(1))?));
+    native!("utf8Encode", |s, a| buffer(s, a.get(0).to_string()?.as_bytes()));
+    // parseJwk(key material or bytes) -> the JsonWebKey a wrapped key's plaintext holds (see parse_jwk).
+    native!("parseJwk", |s, a| parse_jwk(s, a.get(0)));
+    native!("digest", |s, a| buffer(s, &Hash::parse(a.get(0))?.digest(&bytes_arg(s, a.get(1))?)));
+    // keccak(name, data, outputBytes, first, second, domain[, signature]): SHA-3, cSHAKE, TurboSHAKE,
+    // KangarooTwelve and KMAC (keccak.rs). With a signature it is KMAC verification: a boolean. KMAC's `first` is
+    // its key (key material), the other algorithms' a byte string.
+    native!("keccak", |s, a| {
+        let name = str_arg(a.get(0))?;
+        let data = bytes_arg(s, a.get(1))?;
+        let length = u32_arg(a.get(2))? as usize;
+        // The output is built in memory: 16 MiB is far beyond any use of a digest or MAC.
+        if length > 1 << 24 {
+            return Err(operation_error("The output length is too large"));
+        }
+        let first = if name.starts_with("KMAC") { key_bytes(s, a.get(3))?.to_vec() } else { bytes_arg(s, a.get(3))? };
+        let second = bytes_arg(s, a.get(4))?;
+        let domain = u32_arg(a.get(5))? as u8;
+        let out = keccak::compute(&name, &data, length, &first, &second, domain)
+            .ok_or_else(|| JsError::dom("NotSupportedError", format!("Unrecognized algorithm '{name}'")))?;
+        if a.get(6).is_undefined() {
+            buffer(s, &out)
+        } else {
+            Ok(s.boolean(keccak::equal(&out, &bytes_arg(s, a.get(6))?)))
+        }
+    });
+    native!("hmac", |s, a| {
+        let hash = Hash::parse(a.get(0))?;
+        let key = key_bytes(s, a.get(1))?;
+        let data = bytes_arg(s, a.get(2))?;
+        if a.get(3).is_undefined() {
+            buffer(s, &hmac(hash, &key, &data))
+        } else {
+            Ok(s.boolean(hmac_verify(hash, &key, &data, &bytes_arg(s, a.get(3))?)))
+        }
+    });
+    // The ciphers: (encrypt, key material, iv, data, [additional data, tag bytes,] keep). `keep`: the plaintext
+    // becomes a key (unwrapKey) and stays native.
+    native!("chacha20Poly1305", |s, a| {
+        use ring::aead::{Aad, LessSafeKey, Nonce, UnboundKey, CHACHA20_POLY1305};
+        let key = UnboundKey::new(&CHACHA20_POLY1305, &key_bytes(s, a.get(1))?)
+            .map_err(|_| operation_error("ChaCha20-Poly1305 requires a 256-bit key"))?;
+        // Web Crypto supplies the caller's IV for each operation.
+        let nonce = Nonce::try_assume_unique_for_key(&bytes_arg(s, a.get(2))?)
+            .map_err(|_| operation_error("ChaCha20-Poly1305 requires a 96-bit IV"))?;
+        let mut bytes = bytes_arg(s, a.get(3))?;
+        let aad = Aad::from(bytes_arg(s, a.get(4))?);
+        let key = LessSafeKey::new(key);
+        if a.get(0).to_bool() {
+            key.seal_in_place_append_tag(nonce, aad, &mut bytes)
+                .map_err(|_| operation_error("ChaCha20-Poly1305 encryption failed"))?;
+            emit(s, bytes, a.get(5))
+        } else {
+            let plaintext = key.open_in_place(nonce, aad, &mut bytes)
+                .map_err(|_| operation_error("ChaCha20-Poly1305 decryption failed"))?
+                .to_vec();
+            emit(s, plaintext, a.get(5))
+        }
+    });
+    native!("aesCbc", |s, a| {
+        let out =
+            aes_cbc(a.get(0).to_bool(), &key_bytes(s, a.get(1))?, &bytes_arg(s, a.get(2))?, &bytes_arg(s, a.get(3))?)?;
+        emit(s, out, a.get(4))
+    });
+    native!("aesCtr", |s, a| {
+        let out =
+            aes_ctr(&key_bytes(s, a.get(0))?, &bytes_arg(s, a.get(1))?, u32_arg(a.get(2))?, &bytes_arg(s, a.get(3))?)?;
+        emit(s, out, a.get(4))
+    });
+    native!("aesGcm", |s, a| {
+        let out = aes_gcm(
+            a.get(0).to_bool(),
+            &key_bytes(s, a.get(1))?,
+            &bytes_arg(s, a.get(2))?,
+            &bytes_arg(s, a.get(3))?,
+            &bytes_arg(s, a.get(4))?,
+            u32_arg(a.get(5))? as usize,
+        )?;
+        emit(s, out, a.get(6))
+    });
+    native!("aesOcb", |s, a| {
+        let out = ocb::ocb(
+            &Aes::new(&key_bytes(s, a.get(1))?)?,
+            a.get(0).to_bool(),
+            &bytes_arg(s, a.get(2))?,
+            &bytes_arg(s, a.get(4))?,
+            &bytes_arg(s, a.get(3))?,
+            u32_arg(a.get(5))? as usize,
+        )?;
+        emit(s, out, a.get(6))
+    });
+    native!("aesKw", |s, a| {
+        let out = aes_kw(a.get(0).to_bool(), &key_bytes(s, a.get(1))?, &bytes_arg(s, a.get(2))?)?;
+        emit(s, out, a.get(3))
+    });
+    // pbkdf2(hash, password key, salt, iterations, bytes, keep) and hkdf(hash, key, salt, info, bytes, keep).
+    native!("pbkdf2", |s, a| {
+        let out = pbkdf2(
+            Hash::parse(a.get(0))?,
+            &key_bytes(s, a.get(1))?,
+            &bytes_arg(s, a.get(2))?,
+            u32_arg(a.get(3))?,
+            u32_arg(a.get(4))? as usize,
+        );
+        emit(s, out, a.get(5))
+    });
+    native!("hkdf", |s, a| {
+        let out = hkdf(
+            Hash::parse(a.get(0))?,
+            &key_bytes(s, a.get(1))?,
+            &bytes_arg(s, a.get(2))?,
+            &bytes_arg(s, a.get(3))?,
+            u32_arg(a.get(4))? as usize,
+        )?;
+        emit(s, out, a.get(5))
+    });
+    native!("importAsym", |s, a| {
+        import_asym(s, &str_arg(a.get(0))?, &str_arg(a.get(1))?, &str_arg(a.get(2))?, a.get(3))
+    });
+    native!("exportAsym", |s, a| {
+        let private = str_arg(a.get(2))? == "private";
+        export_asym(s, &str_arg(a.get(0))?, &str_arg(a.get(1))?, private, &str_arg(a.get(3))?, &key_bytes(s, a.get(4))?)
+    });
+    native!("supportsRsaGeneration", |s, a| {
+        let bits = u32_arg(a.get(0))?;
+        let exponent = bytes_arg(s, a.get(1))?;
+        Ok(s.boolean(RsaPrivateKey::generation_exponent(bits, &exponent).is_ok()))
+    });
+    native!("generateAsym", |s, a| {
+        let exponent = if a.get(3).is_undefined() { Vec::new() } else { bytes_arg(s, a.get(3))? };
+        generate_asym(s, &str_arg(a.get(0))?, &str_arg(a.get(1))?, u32_arg(a.get(2))?, &exponent)
+    });
+    native!("signAsym", |s, a| {
+        let hash = if a.get(2).is_undefined() { Hash::Sha256 } else { Hash::parse(a.get(2))? };
+        let out = sign_asym(
+            &str_arg(a.get(0))?,
+            &str_arg(a.get(1))?,
+            hash,
+            u32_arg(a.get(3))? as usize,
+            &key_bytes(s, a.get(4))?,
+            &bytes_arg(s, a.get(5))?,
+        )?;
+        buffer(s, &out)
+    });
+    native!("verifyAsym", |s, a| {
+        let hash = if a.get(2).is_undefined() { Hash::Sha256 } else { Hash::parse(a.get(2))? };
+        let ok = verify_asym(
+            &str_arg(a.get(0))?,
+            &str_arg(a.get(1))?,
+            hash,
+            u32_arg(a.get(3))? as usize,
+            &key_bytes(s, a.get(4))?,
+            &bytes_arg(s, a.get(5))?,
+            &bytes_arg(s, a.get(6))?,
+        )?;
+        Ok(s.boolean(ok))
+    });
+    native!("rsaOaep", |s, a| {
+        let out = rsa_oaep(
+            a.get(0).to_bool(),
+            Hash::parse(a.get(1))?,
+            &bytes_arg(s, a.get(2))?,
+            &key_bytes(s, a.get(3))?,
+            &bytes_arg(s, a.get(4))?,
+        )?;
+        emit(s, out, a.get(5))
+    });
+    // kemEncapsulate(name, public key) -> [ciphertext, shared key material]; kemDecapsulate(name, private key,
+    // ciphertext, keep) -> the shared key (material when `keep`, else an ArrayBuffer).
+    native!("kemEncapsulate", |s, a| {
+        let name = str_arg(a.get(0))?;
+        let public = key_bytes(s, a.get(1))?;
+        let (shared, ciphertext) =
+            if hybrid::is_hybrid(&name) { hybrid::encapsulate(&name, &public)? } else { mlkem::encapsulate(&name, &public)? };
+        Ok(s.array(&[buffer(s, &ciphertext)?, key_handle(s, shared.to_vec())?])?.value())
+    });
+    native!("kemDecapsulate", |s, a| {
+        let private = key_bytes(s, a.get(1))?;
+        let name = str_arg(a.get(0))?;
+        let ciphertext = bytes_arg(s, a.get(2))?;
+        let shared = if hybrid::is_hybrid(&name) {
+            hybrid::decapsulate(&name, &private, &ciphertext)?
+        } else {
+            mlkem::decapsulate(&name, &private, &ciphertext)?
+        };
+        emit(s, shared.to_vec(), a.get(3))
+    });
+    // deriveAsym(kind, curve, private key, peer public key) -> the shared secret as key material.
+    native!("deriveAsym", |s, a| {
+        let out =
+            derive_asym(&str_arg(a.get(0))?, &str_arg(a.get(1))?, &key_bytes(s, a.get(2))?, &key_bytes(s, a.get(3))?)?;
+        key_handle(s, out)
+    });
+    Ok(n)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn hex(text: &str) -> Vec<u8> {
+        (0..text.len()).step_by(2).map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn truncation_keeps_whole_bytes_and_clears_the_unused_low_bits() {
+        assert_eq!(truncate_bits(&[0xff, 0xff], None).unwrap(), vec![0xff, 0xff]);
+        assert_eq!(truncate_bits(&[0xff, 0xff], Some(9)).unwrap(), vec![0xff, 0x80]);
+        assert_eq!(truncate_bits(&[0xff, 0xff], Some(8)).unwrap(), vec![0xff]);
+        assert_eq!(truncate_bits(&[0xff, 0xff], Some(0)).unwrap(), Vec::<u8>::new());
+        assert_eq!(truncate_bits(&[0xff, 0xff], Some(16)).unwrap(), vec![0xff, 0xff]);
+        assert!(truncate_bits(&[0xff], Some(9)).is_err());
+    }
+
+    #[test]
+    fn a_jwk_member_decodes_as_atob_reads_base64url() {
+        assert_eq!(unb64_forgiving("AQID").unwrap(), vec![1, 2, 3]);
+        assert_eq!(unb64_forgiving("AQI").unwrap(), vec![1, 2]);
+        assert_eq!(unb64_forgiving("").unwrap(), Vec::<u8>::new());
+        // Unused trailing bits are dropped, not an error; the URL alphabet only; no padding; no odd length.
+        assert_eq!(unb64_forgiving("AR").unwrap(), vec![1]);
+        assert_eq!(unb64_forgiving("-_8").unwrap(), vec![0xfb, 0xff]);
+        for bad in ["AQ==", "AQ=", "A", "AQ+/", "AQ/_", " AQID", "AQI D", "AQ\nID"] {
+            assert!(unb64_forgiving(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[test]
+    fn json_members_convert_as_to_string_does() {
+        let text = |v: serde_json::Value| json_to_string(&v);
+        assert_eq!(text(serde_json::json!("abc")), "abc");
+        assert_eq!(text(serde_json::json!(null)), "null");
+        assert_eq!(text(serde_json::json!(true)), "true");
+        assert_eq!(text(serde_json::json!(1)), "1");
+        assert_eq!(text(serde_json::json!(1.5)), "1.5");
+        assert_eq!(text(serde_json::json!([1, null, "a"])), "1,,a");
+        assert_eq!(text(serde_json::json!({"k": "v"})), "[object Object]");
+    }
+
+    #[test]
+    fn aes_gcm_matches_nist_test_case_4() {
+        // McGrew & Viega GCM spec, test case 4 (96-bit IV, AAD).
+        let key = hex("feffe9928665731c6d6a8f9467308308");
+        let iv = hex("cafebabefacedbaddecaf888");
+        let plain = hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+        let aad = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+        let out = aes_gcm(true, &key, &iv, &plain, &aad, 16).unwrap();
+        assert_eq!(&out[plain.len()..], &hex("5bc94fbc3221a5db94fae95ae7121a47")[..]);
+        assert_eq!(aes_gcm(false, &key, &iv, &out, &aad, 16).unwrap(), plain);
+        let mut bad = out.clone();
+        bad[0] ^= 1;
+        assert!(aes_gcm(false, &key, &iv, &bad, &aad, 16).is_err());
+    }
+
+    #[test]
+    fn aes_gcm_long_iv_matches_test_case_6() {
+        let key = hex("feffe9928665731c6d6a8f9467308308");
+        let iv = hex("9313225df88406e555909c5aff5269aa6a7a9538534f7da1e4c303d2a318a728c3c0c95156809539fcf0e2429a6b525416aedbf5a0de6a57a637b39b");
+        let plain = hex("d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a721c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39");
+        let aad = hex("feedfacedeadbeeffeedfacedeadbeefabaddad2");
+        let out = aes_gcm(true, &key, &iv, &plain, &aad, 16).unwrap();
+        assert_eq!(&out[plain.len()..], &hex("619cc5aefffe0bfa462af43c1699d050")[..]);
+    }
+
+    #[test]
+    fn aes_cbc_round_trips_and_rejects_bad_padding() {
+        let key = [7u8; 16];
+        let iv = [1u8; 16];
+        for len in [0, 1, 15, 16, 17, 40] {
+            let data: Vec<u8> = (0..len as u8).collect();
+            let c = aes_cbc(true, &key, &iv, &data).unwrap();
+            assert_eq!(c.len(), (len / 16 + 1) * 16);
+            assert_eq!(aes_cbc(false, &key, &iv, &c).unwrap(), data);
+        }
+        assert!(aes_cbc(false, &key, &iv, &[0u8; 15]).is_err());
+    }
+
+    #[test]
+    fn aes_ctr_wraps_within_its_counter_bits() {
+        let key = [3u8; 16];
+        let mut counter = [0u8; 16];
+        counter[15] = 0xff;
+        let data = [0u8; 32];
+        // Two blocks with a 1-bit counter: 0xff then 0xfe (the low bit wraps).
+        let out = aes_ctr(&key, &counter, 1, &data).unwrap();
+        let mut second = counter;
+        second[15] = 0xfe;
+        assert_eq!(&out[16..], &aes_ctr(&key, &second, 1, &[0u8; 16]).unwrap()[..]);
+        assert!(aes_ctr(&key, &counter, 1, &[0u8; 48]).is_err());
+    }
+
+    #[test]
+    fn hkdf_and_pbkdf2_match_rfc_vectors() {
+        // RFC 5869 test case 1.
+        let okm = hkdf(
+            Hash::Sha256,
+            &hex("0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b0b"),
+            &hex("000102030405060708090a0b0c"),
+            &hex("f0f1f2f3f4f5f6f7f8f9"),
+            42,
+        )
+        .unwrap();
+        assert_eq!(okm, hex("3cb25f25faacd57a90434f64d0362f2a2d2d0a90cf1a5a4c5db02d56ecc4c5bf34007208d5b887185865"));
+        // RFC 6070 test case 2.
+        assert_eq!(pbkdf2(Hash::Sha1, b"password", b"salt", 2, 20), hex("ea6c014dc72d6f8ccd1ed92ace1d41f0d8de8957"));
+    }
+
+    #[test]
+    fn ecdsa_signs_and_verifies_on_every_curve() {
+        for curve in ["P-256", "P-384", "P-521"] {
+            let (private, public) = on_curve!(curve, generate()).unwrap();
+            for hash in [Hash::Sha1, Hash::Sha256, Hash::Sha384, Hash::Sha512] {
+                let signature = sign_asym("EC", curve, hash, 0, &private, b"message").unwrap();
+                assert_eq!(signature.len(), 2 * field_size(curve));
+                assert!(verify_asym("EC", curve, hash, 0, &public, &signature, b"message").unwrap());
+                assert!(!verify_asym("EC", curve, hash, 0, &public, &signature, b"other").unwrap());
+            }
+            let (other_private, other_public) = on_curve!(curve, generate()).unwrap();
+            assert_eq!(
+                derive_asym("EC", curve, &private, &other_public).unwrap(),
+                derive_asym("EC", curve, &other_private, &public).unwrap()
+            );
+        }
+    }
+
+    #[test]
+    fn okp_der_round_trips() {
+        for kind in ["Ed25519", "X25519"] {
+            let seed = [9u8; 32];
+            let public = okp_public_of(kind, &seed).unwrap();
+            assert_eq!(okp_import_pkcs8(kind, &okp_pkcs8(kind, &seed)).unwrap(), seed);
+            assert_eq!(okp_import_spki(kind, &okp_spki(kind, &public)).unwrap(), public);
+            let other = if kind == "Ed25519" { "X25519" } else { "Ed25519" };
+            assert!(okp_import_pkcs8(other, &okp_pkcs8(kind, &seed)).is_err());
+        }
+    }
+
+    #[test]
+    fn rsa_signatures_and_oaep_round_trip() {
+        let key = RsaPrivateKey::generate(1024, &[1, 0, 1]).unwrap();
+        let private = key.to_pkcs8().unwrap();
+        let public = key.public().to_spki().unwrap();
+        for scheme in ["PKCS1", "PSS"] {
+            let signature = sign_asym(scheme, "", Hash::Sha256, 32, &private, b"data").unwrap();
+            assert!(verify_asym(scheme, "", Hash::Sha256, 32, &public, &signature, b"data").unwrap());
+            assert!(!verify_asym(scheme, "", Hash::Sha256, 32, &public, &signature, b"datum").unwrap());
+        }
+        let c = rsa_oaep(true, Hash::Sha1, b"label", &public, b"secret").unwrap();
+        assert_eq!(rsa_oaep(false, Hash::Sha1, b"label", &private, &c).unwrap(), b"secret");
+        // A public key where a private key belongs (and the reverse) is a DataError.
+        assert!(sign_asym("PKCS1", "", Hash::Sha256, 0, &public, b"data").is_err());
+        assert!(rsa_oaep(true, Hash::Sha1, b"", &private, b"secret").is_err());
+    }
+}
