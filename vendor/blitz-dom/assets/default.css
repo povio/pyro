@@ -14,13 +14,14 @@
 /* pyro: the scope of an active element-scoped view transition (css-view-transitions-2, as in
    Chrome): it takes part in its own transition as `root` (an author `view-transition-name` wins),
    and its names stay out of transitions its ancestors start. */
-*|*:-pyro-active-view-transition-scope { view-transition-name: root; view-transition-scope: all; }
+*|*:-pyro-active-view-transition-scope { view-transition-name: root; view-transition-scope: all; view-transition-group: contain; }
 
 *|*::view-transition { position: absolute; inset: 0; }
 *|*::view-transition-group(*) {
     position: absolute; top: 0; left: 0;
     animation-duration: 0.25s; animation-fill-mode: both;
 }
+*|*::view-transition-group-children(*) { position: absolute; inset: 0; }
 *|*::view-transition-image-pair(*) { position: absolute; inset: 0; }
 *|*::view-transition-old(*), *|*::view-transition-new(*) {
     display: block; position: absolute; inset-block-start: 0; inline-size: 100%; block-size: auto;

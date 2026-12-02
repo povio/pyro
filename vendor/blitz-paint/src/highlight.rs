@@ -47,12 +47,15 @@ pub(crate) struct Highlight {
     /// `background-color` but no `color`), or the colour of the highlight below.
     pub color: Option<Color>,
     /// The element whose highlight style this is (`None`: the system's highlight), and the
-    /// text decoration of that style: lines drawn over the highlighted text, as an element's own
-    /// are over its content.
+    /// text decorations of all active highlight layers (bottom to top), drawn over the
+    /// highlighted text.
     pub owner: Option<NodeId>,
-    pub decoration: Option<Rc<ResolvedDecoration>>,
+    pub decorations: SmallVec<[(NodeId, Rc<ResolvedDecoration>); 2]>,
     /// The top highlight's `text-shadow` (`None`: none).
     pub shadows: Option<Rc<Vec<crate::text::TextShadow>>>,
+    /// pyro: `-webkit-text-stroke` override from author highlight styles (`Some(None)` resets
+    /// the originating element's stroke to `0px`; `None` keeps the originating element's stroke).
+    pub stroke: Option<Option<(f32, Color)>>,
 }
 
 /// pyro: a highlight overlay (CSS Pseudo-Elements 4 § 3.5): custom highlights and the target
@@ -83,6 +86,8 @@ struct LayerStyle {
     decoration: Option<Rc<ResolvedDecoration>>,
     /// The nearest style of the highlight (for its `text-shadow`).
     style: Option<Style>,
+    /// pyro: `-webkit-text-stroke` override when this layer has an author style (`Some(None)` = 0px).
+    stroke: Option<Option<(f32, Color)>>,
 }
 
 /// The highlights an inline root is painted with, bottom first, the set drawn now (`mask`, bits
@@ -114,6 +119,7 @@ impl HighlightCache {
                 owner: None,
                 decoration: None,
                 style: None,
+                stroke: None,
             }),
         };
         self.styles.push(((node_id, layer), style.clone()));
@@ -126,6 +132,8 @@ impl HighlightCache {
         let mut backgrounds = SmallVec::new();
         let mut color: Option<Color> = None;
         let mut top: Option<LayerStyle> = None;
+        let mut decorations: SmallVec<[(NodeId, Rc<ResolvedDecoration>); 2]> = SmallVec::new();
+        let mut stroke: Option<Option<(f32, Color)>> = None;
         // pyro: each layer's shadows, the bottom layer's first (on top, as Chromium stacks them:
         // the reference lists the target text's shadow before the selection's; WPT css-pseudo
         // `highlight-painting-shadows-horizontal`).
@@ -148,6 +156,13 @@ impl HighlightCache {
                 Background::Color(c) => c,
                 Background::Current => color.unwrap_or_else(|| own_color(doc, node_id)),
             });
+            if let (Some(owner), Some(deco)) = (style.owner, &style.decoration) {
+                let effective_color = color.unwrap_or_else(|| own_color(doc, node_id));
+                decorations.push((owner, Rc::new((**deco).clone().with_current_color(effective_color))));
+            }
+            if let Some(s) = style.stroke {
+                stroke = Some(s);
+            }
             if style.decoration.is_some() || top.as_ref().is_none_or(|t| t.decoration.is_none()) {
                 top = Some(style);
             }
@@ -156,10 +171,9 @@ impl HighlightCache {
         let highlight = top.map(|top| Highlight {
             color,
             owner: top.owner,
-            decoration: top
-                .decoration
-                .map(|decoration| Rc::new((*decoration).clone().with_current_color(color.unwrap_or_else(|| own_color(doc, node_id))))),
+            decorations,
             shadows: (!shadows.is_empty()).then(|| Rc::new(shadows)),
+            stroke,
         });
         (backgrounds, highlight)
     }
@@ -226,6 +240,20 @@ fn resolve_layer(
     }
     let decoration = nearest.as_ref().and_then(|(_, style)| own_decoration(style));
     let owner = nearest.as_ref().map(|(id, _)| *id);
+    // pyro: `-webkit-text-stroke-width` / `-webkit-text-stroke-color` on highlight pseudo-elements
+    // do not inherit from the originating element (CSS Pseudo-Elements 4 § 3.2; WPT
+    // `custom-highlight-painting-021`). When a highlight style exists, use its own declared stroke
+    // (or `None` = 0px if undeclared).
+    let stroke = nearest.as_ref().map(|(_, style)| {
+        if doc.style_declares(style, &[LonghandId::WebkitTextStrokeWidth]) {
+            let itext = style.get_inherited_text();
+            let width = itext._webkit_text_stroke_width.to_f32_px();
+            let color = itext._webkit_text_stroke_color.resolve_to_absolute(&style.clone_color()).as_srgb_color();
+            (width > 0.0 && color.components[3] > 0.0).then_some((width, color))
+        } else {
+            None
+        }
+    });
     let nearest_style = nearest.map(|(_, style)| style);
     match (color, background, defaults) {
         (None, None, Some((background, text))) => LayerStyle {
@@ -234,6 +262,7 @@ fn resolve_layer(
             owner,
             decoration: decoration.map(|decoration| Rc::new(decoration.with_current_color(text))),
             style: nearest_style,
+            stroke,
         },
         (color, background, _) => {
             let color = color.and_then(|style| {
@@ -250,7 +279,7 @@ fn resolve_layer(
                 }
                 None => Background::Color(Color::TRANSPARENT),
             };
-            LayerStyle { color, background, owner, decoration: decoration.map(Rc::new), style: nearest_style }
+            LayerStyle { color, background, owner, decoration: decoration.map(Rc::new), style: nearest_style, stroke }
         }
     }
 }
@@ -372,6 +401,13 @@ fn line_pieces(
     if !ranges.iter().any(|&(_, start, end)| range.end > start && range.start < end) {
         return pieces;
     }
+    // pyro: trailing hanging whitespace at a wrapped line break is not painted by highlight
+    // backgrounds (WPT `custom-highlight-painting-line-wrap-001`).
+    let hang = metrics.hanging_advance;
+    let (content_start, content_end) = match line.is_rtl() {
+        true => (metrics.inline_min_coord + hang, metrics.inline_min_coord + metrics.advance),
+        false => (metrics.inline_min_coord, metrics.inline_min_coord + metrics.advance - hang),
+    };
     for item in line.items() {
         let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
         let run_range = glyph_run.run().text_range();
@@ -401,15 +437,20 @@ fn line_pieces(
                     }
                 }
             }
-            if mask != 0 && advance > 0.0 {
+            let (ax0, ax1) = if hang > 0.0 {
+                (pen.max(content_start), (pen + advance).min(content_end))
+            } else {
+                (pen, pen + advance)
+            };
+            if mask != 0 && ax1 > ax0 {
                 let (backgrounds, _) = cache.stack(doc, node_id, mask);
                 match pieces.last_mut() {
-                    Some(last) if (last.x1 - pen).abs() < 0.01 && last.mask == mask && last.backgrounds == backgrounds => {
-                        last.x1 = pen + advance;
+                    Some(last) if (last.x1 - ax0).abs() < 0.01 && last.mask == mask && last.backgrounds == backgrounds => {
+                        last.x1 = ax1;
                         last.top = last.top.min(top);
                         last.bottom = last.bottom.max(bottom);
                     }
-                    _ => pieces.push(Piece { x0: pen, x1: pen + advance, top, bottom, mask, backgrounds }),
+                    _ => pieces.push(Piece { x0: ax0, x1: ax1, top, bottom, mask, backgrounds }),
                 }
             }
             pen += advance;
@@ -722,6 +763,9 @@ pub(crate) fn stroke_highlighted_text<S: PaintScene>(
             }
             context.highlights.mask = mask;
             context.highlighting = true;
+            context.highlight_spans = Some(
+                pieces.iter().filter(|piece| piece.mask == mask).map(|piece| (piece.x0, piece.x1)).collect(),
+            );
             push_clip_path(scene, transform, &inside);
             let selected = TextPaintOptions { shadows: false, ..options };
             stroke_text(
@@ -736,6 +780,7 @@ pub(crate) fn stroke_highlighted_text<S: PaintScene>(
                 turned,
                 Some(layout),
             );
+            context.highlight_spans = None;
             context.highlighting = false;
             scene.pop_layer();
         }

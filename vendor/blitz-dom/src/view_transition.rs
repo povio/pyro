@@ -13,6 +13,12 @@ pub struct Participant {
     pub target: Option<NodeId>,
     pub old: Option<Geometry>,
     pub new: Option<Geometry>,
+    /// pyro: CSS View Transitions 2 nested group parent name (`view-transition-group`).
+    pub containing_group: Option<String>,
+    /// pyro: border declarations copied onto `::view-transition-group-children(...)` when this
+    /// participant has nested child groups, and `[border_left, border_top]` in CSS px.
+    pub children_border: String,
+    pub children_border_insets: [f64; 2],
 }
 
 #[derive(Default)]
@@ -56,6 +62,9 @@ struct BoxNode {
     declarations: Option<Arc<Locked<PropertyDeclarationBlock>>>,
     /// Whether it is its parent pseudo-element's only child (what `:only-child` matches).
     only_child: bool,
+    /// pyro: index into `activate_transition_paint`'s `images` vector (for `Old`/`New` boxes),
+    /// decoupling raster matching from topological descriptor ordering for nested groups.
+    image_slot: Option<usize>,
 }
 
 pub(crate) struct Tree {
@@ -101,15 +110,15 @@ impl BaseDocument {
         }
     }
 
-    pub fn activate_transition_paint(&mut self, origin: NodeId, images: Vec<Option<Raster>>) -> bool {
+    pub fn activate_transition_paint(&mut self, origin: NodeId, mut images: Vec<Option<Raster>>) -> bool {
         use PseudoElement::*;
         let Some(tree) = self.transition_trees.as_ref().and_then(|trees| trees.get(&origin)) else { return false };
-        let mut images = images.into_iter();
         let mut bindings = Vec::new();
         for item in &tree.nodes {
             if !matches!(item.pseudo, ViewTransitionOld(_) | ViewTransitionNew(_)) { continue; }
-            let Some(image) = images.next() else { return false; };
-            if let Some(image) = image { bindings.push((item.id, image)); }
+            let Some(slot) = item.image_slot else { return false; };
+            let Some(slot_opt) = images.get_mut(slot) else { return false; };
+            if let Some(image) = slot_opt.take() { bindings.push((item.id, image)); }
             else if matches!(item.pseudo, ViewTransitionNew(_)) {
                 let mut ancestor = Some(item.id);
                 let mut visible = true;
@@ -148,6 +157,43 @@ impl BaseDocument {
             if !value.is_empty() && value != initial { css.push_str(property); css.push(':'); css.push_str(&value); css.push(';'); }
         }
         css
+    }
+
+    /// pyro: CSS View Transitions 2: border properties copied from a parent participant onto its
+    /// `::view-transition-group-children(...)` pseudo-element, plus `[border_left, border_top]`
+    /// in CSS px (used to position nested child groups in the parent's padding box).
+    pub fn children_border_declarations(&self, target: NodeId) -> (String, [f64; 2]) {
+        let Some(node) = self.nodes.get(target) else { return (String::new(), [0.0, 0.0]) };
+        let layout = node.final_layout();
+        let insets = [f64::from(layout.border.left), f64::from(layout.border.top)];
+        let mut css = String::from("box-sizing:border-box;border-color:transparent;");
+        for (property, initial) in [
+            ("border-top-width", "0px"),
+            ("border-right-width", "0px"),
+            ("border-bottom-width", "0px"),
+            ("border-left-width", "0px"),
+            ("border-top-style", "none"),
+            ("border-right-style", "none"),
+            ("border-bottom-style", "none"),
+            ("border-left-style", "none"),
+            ("border-top-left-radius", "0px"),
+            ("border-top-right-radius", "0px"),
+            ("border-bottom-right-radius", "0px"),
+            ("border-bottom-left-radius", "0px"),
+            ("corner-top-left-shape", "round"),
+            ("corner-top-right-shape", "round"),
+            ("corner-bottom-right-shape", "round"),
+            ("corner-bottom-left-shape", "round"),
+        ] {
+            let value = self.resolved_style_value(target, property);
+            if !value.is_empty() && value != initial {
+                css.push_str(property);
+                css.push(':');
+                css.push_str(&value);
+                css.push(';');
+            }
+        }
+        (css, insets)
     }
 
     /// Remembers the group styles of the elements captured in the old state of the transition rooted at
@@ -306,10 +352,82 @@ impl BaseDocument {
             return None;
         }
         let scale = self.viewport().scale_f64();
-        let mut descriptors = vec![(ViewTransition, 0, String::new(), String::from("::view-transition"))];
+        // Pre-compute each participant's image slots (in `participants` order, matching
+        // `activate_transition_paint`'s `images` vector) and nested group parent links.
+        let mut image_slots: Vec<(Option<usize>, Option<usize>)> = Vec::with_capacity(participants.len());
+        let mut next_slot = 0usize;
+        let mut name_to_idx: style::FxHashMap<&str, usize> = style::FxHashMap::default();
+        for (i, part) in participants.iter().enumerate() {
+            let old_slot = part.old.map(|_| { let s = next_slot; next_slot += 1; s });
+            let new_slot = part.new.map(|_| { let s = next_slot; next_slot += 1; s });
+            image_slots.push((old_slot, new_slot));
+            name_to_idx.entry(part.name.as_str()).or_insert(i);
+        }
+        let mut parent_part: Vec<Option<usize>> = vec![None; participants.len()];
+        let mut has_children: Vec<bool> = vec![false; participants.len()];
+        for (i, part) in participants.iter().enumerate() {
+            if let Some(ref parent_name) = part.containing_group {
+                if let Some(&p) = name_to_idx.get(parent_name.as_str()) {
+                    if p != i {
+                        parent_part[i] = Some(p);
+                    }
+                }
+            }
+        }
+        // Break any cycles in `parent_part` defensively.
+        for i in 0..participants.len() {
+            let mut cur = parent_part[i];
+            let mut steps = 0usize;
+            while let Some(p) = cur {
+                if p == i || steps > participants.len() {
+                    parent_part[i] = None;
+                    break;
+                }
+                cur = parent_part[p];
+                steps += 1;
+            }
+        }
+        for &p in parent_part.iter().flatten() {
+            has_children[p] = true;
+        }
+        // Topological order (parents before children) preserving original order among siblings.
+        let mut order: Vec<usize> = Vec::with_capacity(participants.len());
+        let mut emitted: Vec<bool> = vec![false; participants.len()];
+        fn emit_order(idx: usize, parent_part: &[Option<usize>], emitted: &mut [bool], order: &mut Vec<usize>) {
+            if emitted[idx] { return; }
+            if let Some(p) = parent_part[idx] {
+                emit_order(p, parent_part, emitted, order);
+            }
+            emitted[idx] = true;
+            order.push(idx);
+        }
+        for i in 0..participants.len() {
+            emit_order(i, &parent_part, &mut emitted, &mut order);
+        }
+
+        let relative_geom = |child: Geometry, parent_idx: Option<usize>, use_old: bool| -> Geometry {
+            let Some(p) = parent_idx else { return child };
+            let p_part = &participants[p];
+            let p_geom = if use_old { p_part.old.or(p_part.new) } else { p_part.new.or(p_part.old) };
+            let Some(p_geom) = p_geom else { return child };
+            let p_aff = kurbo::Affine::new(p_geom.transform);
+            let c_aff = kurbo::Affine::new(child.transform);
+            let insets = p_part.children_border_insets;
+            let inset = kurbo::Affine::translate((-insets[0] * scale, -insets[1] * scale));
+            let local = inset * p_aff.inverse() * c_aff;
+            Geometry {
+                size: child.size,
+                transform: if local.is_finite() { local.as_coeffs() } else { child.transform },
+            }
+        };
+
+        let mut descriptors: Vec<(PseudoElement, usize, String, String, Option<usize>)> =
+            vec![(ViewTransition, 0, String::new(), String::from("::view-transition"), None)];
+        let mut group_children_desc: Vec<Option<usize>> = vec![None; participants.len()];
         let mut generated = Vec::new();
         let origin_scope = self.nodes.get(origin).and_then(|n| style::dom::TElement::containing_shadow(&n).map(|s| s.id));
-        for part in participants {
+        for &part_idx in &order {
+            let part = &participants[part_idx];
             let classes = part
                 .target
                 .and_then(|id| self.nodes.get(id))
@@ -333,7 +451,12 @@ impl BaseDocument {
                 })
                 .unwrap_or_default();
             let arg = PseudoElement::transition_box_argument(&part.name, &classes)?;
-            let geometry = part.new.or(part.old)?;
+            let parent_desc = parent_part[part_idx]
+                .and_then(|p| group_children_desc[p])
+                .unwrap_or(0);
+            let use_old_primary = part.new.is_none();
+            let raw_geometry = part.new.or(part.old)?;
+            let geometry = relative_geom(raw_geometry, parent_part[part_idx], use_old_primary);
             let mut css = geometry.declarations(scale);
             if let Some(target) = part.target {
                 css.push_str(&self.group_style_declarations(target));
@@ -348,7 +471,8 @@ impl BaseDocument {
             if both {
                 css.push_str("animation-name:-ua-view-transition-group-anim-");
                 cssparser::serialize_identifier(&part.name, &mut css).ok()?;
-                let mut from_css = part.old?.declarations(scale);
+                let old_rel = relative_geom(part.old?, parent_part[part_idx], true);
+                let mut from_css = old_rel.declarations(scale);
                 let old_filter = self
                     .transition_group_styles
                     .as_ref()
@@ -371,30 +495,52 @@ impl BaseDocument {
             let group = descriptors.len();
             let mut ident = String::new();
             cssparser::serialize_identifier(&part.name, &mut ident).ok()?;
-            descriptors.push((ViewTransitionGroup(arg.clone()), 0, css, format!("::view-transition-group({ident})")));
+            descriptors.push((ViewTransitionGroup(arg.clone()), parent_desc, css, format!("::view-transition-group({ident})"), None));
+            let pair = descriptors.len();
             descriptors.push((
                 ViewTransitionPair(arg.clone()),
                 group,
                 if both { "isolation:isolate".into() } else { String::new() },
                 format!("::view-transition-image-pair({ident})"),
+                None,
             ));
-            for (exists, pseudo, fade) in [
-                (part.old.is_some(), ViewTransitionOld(arg.clone()), "out"),
-                (part.new.is_some(), ViewTransitionNew(arg.clone()), "in"),
+            let (old_slot, new_slot) = image_slots[part_idx];
+            for (exists, pseudo, fade, slot) in [
+                (part.old.is_some(), ViewTransitionOld(arg.clone()), "out", old_slot),
+                (part.new.is_some(), ViewTransitionNew(arg.clone()), "in", new_slot),
             ] {
                 if exists {
                     let intrinsic = if fade == "out" { part.old? } else { part.new? };
                     descriptors.push((
                         pseudo,
-                        group + 1,
+                        pair,
                         format!(
                             "aspect-ratio:{} / {};animation-name:-ua-view-transition-fade-{fade}{}",
                             intrinsic.size.0, intrinsic.size.1,
                             if both { ",-ua-mix-blend-mode-plus-lighter" } else { "" }
                         ),
                         format!("::view-transition-{}({ident})", if fade == "out" {"old"} else {"new"}),
+                        slot,
                     ));
                 }
+            }
+            if has_children[part_idx] {
+                let children_idx = descriptors.len();
+                let children_css = if !part.children_border.is_empty() {
+                    part.children_border.clone()
+                } else if let Some(target) = part.target {
+                    self.children_border_declarations(target).0
+                } else {
+                    String::new()
+                };
+                descriptors.push((
+                    ViewTransitionGroupChildren(arg.clone()),
+                    group,
+                    children_css,
+                    format!("::view-transition-group-children({ident})"),
+                    None,
+                ));
+                group_children_desc[part_idx] = Some(children_idx);
             }
         }
         let mut nodes = Vec::<BoxNode>::with_capacity(descriptors.len());
@@ -402,7 +548,7 @@ impl BaseDocument {
         let only_children: Vec<bool> = (0..descriptors.len())
             .map(|index| index != 0 && descriptors.iter().skip(1).filter(|other| other.1 == descriptors[index].1).count() == 1)
             .collect();
-        for (index, (pseudo, parent, css, public_pseudo)) in descriptors.into_iter().enumerate() {
+        for (index, (pseudo, parent, css, public_pseudo, image_slot)) in descriptors.into_iter().enumerate() {
             let only_child = only_children[index];
             let parent = nodes.get(parent).map_or(origin, |node| node.id);
             let declarations = (!css.is_empty()).then(|| {
@@ -432,7 +578,7 @@ impl BaseDocument {
             self.note_tracked_style(id, &style);
             self.nodes[id].stylo_element_data_mut().ensure_init_mut().styles.primary = Some(style);
             self.nodes[id].update_layout_styles();
-            nodes.push(BoxNode { id, pseudo, declarations, samples: Vec::new(), scripted: String::new(), public_pseudo, only_child });
+            nodes.push(BoxNode { id, pseudo, declarations, samples: Vec::new(), scripted: String::new(), public_pseudo, only_child, image_slot });
         }
         let count = nodes.len();
         let group_frames = generated.into_iter().map(|(index, name, css)| (nodes[index].id, (name, css))).collect();
@@ -492,9 +638,7 @@ impl BaseDocument {
 
     pub(crate) fn transition_group_from(&self, group: NodeId, name: &style::Atom) -> Option<&str> {
         let trees = self.transition_trees.as_ref()?;
-        let root = self.nodes.get(group)?.parent?;
-        let origin = self.nodes.get(root)?.parent?;
-        let (expected, css) = trees.get(&origin)?.group_frames.get(&group)?;
+        let (expected, css) = trees.values().find_map(|tree| tree.group_frames.get(&group))?;
         (expected == name).then_some(css)
     }
 

@@ -3548,10 +3548,17 @@ impl Node {
 
         let root_layout = inline_root.unrounded_layout();
         let content_box_inset = root_layout.padding + root_layout.border;
-        let vertical = inline_root.vertical_block_axis();
+        // pyro: during layout (`root_physical_size.is_some()`), `layout_data().writing_mode` is
+        // not yet populated by `physicalise_and_round_layout`; read from `primary_styles()`.
+        let wm = if root_physical_size.is_some() {
+            inline_root.primary_styles().map_or(inline_root.layout_data().writing_mode, |s| s.writing_mode)
+        } else {
+            inline_root.layout_data().writing_mode
+        };
+        let vertical = wm.is_vertical().then(|| wm.is_vertical_lr());
         // pyro: `sideways-lr` lines run bottom to top from the content box's bottom (its
         // line-left side), their line-over side on the left: the content height they run up from.
-        let line_left_is_bottom = vertical.is_some() && inline_root.layout_data().writing_mode.line_left_is_bottom();
+        let line_left_is_bottom = vertical.is_some() && wm.line_left_is_bottom();
         let inline_extent = line_left_is_bottom.then(|| {
             let layout = inline_root.final_layout();
             let h = root_physical_size.map_or(layout.size.height, |s| s.height);

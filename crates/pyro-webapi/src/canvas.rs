@@ -831,7 +831,84 @@ fn css_filter(c: &ContextData, value: &str) -> Option<(Option<pyro_canvas::Canva
     {
         return None;
     }
+    if matches!(c.target, Target::PaintWorklet { .. }) {
+        let resolved = resolve_paint_worklet_filter_lengths(value);
+        return Some(canvas_filter(&c.page, &resolved));
+    }
     Some(canvas_filter(&c.page, value))
+}
+
+/// pyro: resolves CSS length units in a PaintRenderingContext2D `filter` string to `px`
+/// (PaintWorklet has no viewport, so viewport units resolve to `0px`; font-relative units use the
+/// initial `medium` 16px font size).
+fn resolve_paint_worklet_filter_lengths(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        // Don't rewrite inside `url(...)`.
+        if bytes[i..].len() >= 4 && input[i..i + 4].eq_ignore_ascii_case("url(") {
+            if let Some(close) = input[i..].find(')') {
+                out.push_str(&input[i..i + close + 1]);
+                i += close + 1;
+                continue;
+            }
+        }
+        // Match a number followed immediately by a length unit.
+        let is_num_start = bytes[i].is_ascii_digit()
+            || ((bytes[i] == b'.' || bytes[i] == b'-' || bytes[i] == b'+')
+                && i + 1 < bytes.len()
+                && (bytes[i + 1].is_ascii_digit() || (bytes[i + 1] == b'.' && i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit())));
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-' || bytes[i - 1] == b'_' || bytes[i - 1] == b'#');
+        if is_num_start && !prev_is_ident {
+            let num_start = i;
+            if bytes[i] == b'-' || bytes[i] == b'+' {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            let num_end = i;
+            let unit_start = i;
+            while i < bytes.len() && bytes[i].is_ascii_alphabetic() {
+                i += 1;
+            }
+            let unit = &input[unit_start..i];
+            if !unit.is_empty() {
+                if let Ok(n) = input[num_start..num_end].parse::<f64>() {
+                    let px = match unit.to_ascii_lowercase().as_str() {
+                        "vh" | "vw" | "vmin" | "vmax" | "vi" | "vb" | "svh" | "svw" | "lvh" | "lvw" | "dvh" | "dvw" => Some(0.0),
+                        "em" | "rem" => Some(n * 16.0),
+                        "ex" | "ch" => Some(n * 8.0),
+                        "in" => Some(n * 96.0),
+                        "cm" => Some(n * 96.0 / 2.54),
+                        "mm" => Some(n * 96.0 / 25.4),
+                        "pt" => Some(n * 96.0 / 72.0),
+                        "pc" => Some(n * 16.0),
+                        "q" => Some(n * 96.0 / 101.6),
+                        _ => None,
+                    };
+                    if let Some(px) = px {
+                        use std::fmt::Write as _;
+                        let _ = write!(out, "{px}px");
+                        continue;
+                    }
+                }
+            }
+            out.push_str(&input[num_start..i]);
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
 }
 
 /// pyro: the filter of a `CanvasFilter` object: `markup` is the `<filter>` canvas2d.js made of

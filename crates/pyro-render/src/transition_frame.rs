@@ -129,17 +129,37 @@ impl Resolved {
                     let auto = item.name == "match-element";
                     let index = *indices.entry((&item.name, auto.then_some(item.key))).or_insert_with(|| {
                         rasters.push((None, None));
-                        groups.push(Participant { name: if auto {format!("-ua-vt-{}",item.key)} else {item.name.clone()}, target: None, old: None, new: None });
+                        groups.push(Participant {
+                            name: if auto { format!("-ua-vt-{}", item.key) } else { item.name.clone() },
+                            target: None,
+                            old: None,
+                            new: None,
+                            containing_group: None,
+                            children_border: String::new(),
+                            children_border_insets: [0.0, 0.0],
+                        });
                         groups.len()-1
                     });
                     let part = &mut groups[index];
                     let geometry = Some(Geometry { size: item.size, transform: item.transform });
                     if before {
                         part.old = geometry;
+                        if part.containing_group.is_none() {
+                            part.containing_group = item.containing_group.clone();
+                        }
+                        if part.children_border.is_empty() && !item.children_border.is_empty() {
+                            part.children_border = item.children_border.clone();
+                            part.children_border_insets = item.children_border_insets;
+                        }
                         rasters[index].0 = item.rgba.as_ref().map(|pixels| opaque(Raster { pixels: pixels.clone(), ink: item.ink, size: item.size }, item.key));
                     } else {
                         part.new = geometry;
                         part.target = self.targets[offset];
+                        part.containing_group = item.containing_group.clone();
+                        if !item.children_border.is_empty() {
+                            part.children_border = item.children_border.clone();
+                            part.children_border_insets = item.children_border_insets;
+                        }
                         rasters[index].1 = part.target.and_then(|id|live.remove(&id)).map(|raster| opaque(raster, item.key));
                     }
                 }

@@ -764,6 +764,7 @@ impl crate::document::BaseDocument {
         // root element, as the UA sheet's `animation-duration: inherit` expects.
         let view_transition_parent = match pseudo {
             PseudoElement::ViewTransitionGroup(_) => Some(PseudoElement::ViewTransition),
+            PseudoElement::ViewTransitionGroupChildren(arg) => Some(PseudoElement::ViewTransitionGroup(arg.clone())),
             PseudoElement::ViewTransitionPair(arg) => Some(PseudoElement::ViewTransitionGroup(arg.clone())),
             PseudoElement::ViewTransitionOld(arg) | PseudoElement::ViewTransitionNew(arg) => Some(PseudoElement::ViewTransitionPair(arg.clone())),
             _ => None,

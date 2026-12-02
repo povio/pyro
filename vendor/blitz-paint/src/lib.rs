@@ -164,8 +164,9 @@ pub fn record_transition_boxes(
         } else {
             let size = node.final_layout().size;
             let parent = kurbo::Affine::translate(phase) * painter.node_transform(node, kurbo::Affine::IDENTITY).inverse();
-            if !parent.is_finite() { return None; }
-            painter.render_element(&mut capture::Recording(&mut scene, budget), id, parent, kurbo::Rect::new(-1e7, -1e7, 1e7, 1e7));
+            if parent.is_finite() {
+                painter.render_element(&mut capture::Recording(&mut scene, budget), id, parent, kurbo::Rect::new(-1e7, -1e7, 1e7, 1e7));
+            }
             kurbo::Rect::new(phase.0, phase.1, size.width as f64 * scale+phase.0, size.height as f64 * scale+phase.1)
         };
         if budget.exhausted.get() { return None; }

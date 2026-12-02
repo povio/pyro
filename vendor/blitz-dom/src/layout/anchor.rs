@@ -548,9 +548,9 @@ impl BaseDocument {
                 break;
             }
             let current = &self.nodes[cursor];
-            if current.is_out_of_flow() && let Some(origin) = check_order.take() && !self.compare_document_order(id, origin).is_lt() { return None; }
             let parent = if current.is_out_of_flow() { self.unhoisted_containing_block(current, container).or_else(|| current.containing_block()) } else { current.layout_parent.get() };
             let Some(parent) = parent else { break };
+            if current.is_out_of_flow() && parent == container.id && let Some(origin) = check_order.take() && !self.compare_document_order(cursor, origin).is_lt() { return None; }
             self.anchor_geometry_steps.set(self.anchor_geometry_steps.get().saturating_add(1));
             let layout = &self.anchor_physical_layout(current, &self.nodes[parent]);
             if self.anchor_transform_sources.borrow_mut().entry(container.id).or_default().insert(cursor)

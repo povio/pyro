@@ -1140,10 +1140,21 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         let low = offset + axis.inset.start.unwrap_or(0.) + margin.start;
         let high = offset + axis.cb_size - axis.inset.end.unwrap_or(0.) - margin.end - extent;
         let value = (center - shift) - (extent + margin.end - margin.start) * 0.5;
-        let clamped = if axis.safety == AlignmentSafety::Unsafe { value }
-        else if high < low && axis.safety == AlignmentSafety::Default {
-            axis.position(extent,margin) + offset
-        } else { value.min(high).max(low) };
+        let clamped = if axis.safety == AlignmentSafety::Unsafe {
+            value
+        } else if high < low && axis.safety == AlignmentSafety::Default {
+            // CSS Align 3 § 4.4 / CSS Anchor 1: auto-safety falls back to clamping within the
+            // original containing block when the box overflows the inset-modified containing block.
+            let cb_low = offset + margin.start;
+            let cb_high = offset + axis.cb_size - margin.end - extent;
+            if cb_high < cb_low {
+                axis.position(extent, margin) + offset
+            } else {
+                value.min(cb_high).max(cb_low)
+            }
+        } else {
+            value.min(high).max(low)
+        };
         clamped + shift
     };
     if let Some(center) = anchor_center {

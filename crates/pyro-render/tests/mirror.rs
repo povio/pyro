@@ -119,7 +119,7 @@ fn view_transition_old_paints_in_styled_group_and_suppresses_original() {
     use pyro_dom::{geometry::{TransitionBox, TransitionFrame}, snapshot::render_key};
     let page = Page::new("<!doctype html><style>*{margin:0}main{position:relative;width:80px;height:80px}b{display:block;background:red;width:20px;height:20px;view-transition-name:tile}main::view-transition-new(tile){display:none}main::view-transition-group(tile){transform:translateX(40px)}main::view-transition-old(tile){animation:none}</style><main><b></b></main>");
     let mut snap = page.snapshot(1, page.tree());
-    let image = TransitionBox { key: render_key(page.find("b")), name: "tile".into(), size: (20.,20.), transform: [1.,0.,0.,1.,0.,0.], ink: [0.,0.,20.,20.], rgba: Some(Arc::new([0,128,0,255].repeat(400))), group_styles: String::new(), group_classes: Vec::new() };
+    let image = TransitionBox { key: render_key(page.find("b")), name: "tile".into(), size: (20.,20.), transform: [1.,0.,0.,1.,0.,0.], ink: [0.,0.,20.,20.], rgba: Some(Arc::new([0,128,0,255].repeat(400))), group_styles: String::new(), group_classes: Vec::new(), containing_group: None, children_border: String::new(), children_border_insets: [0.0, 0.0] };
     snap.transition_frames.push(TransitionFrame { document: snap.frames.nonce.clone(), root: render_key(page.find("main")), old: vec![image.clone()].into(), new: vec![image].into(), samples: Default::default(), scripted: Default::default(), job: None, reservation: Arc::new(()) });
     let mut renderer = Renderer::new();
     for (original, shifted) in [([255,255,255,255],[0,128,0,255]), ([255,0,0,255],[255,255,255,255])] {
@@ -143,7 +143,7 @@ fn view_transition_live_samples_current_pixels_after_admission() {
     for (pixels, css, expected, count) in [(399,"red",[255,255,255,255],0), (400,"green",[0,128,0,255],1), (400,"blue",[0,0,255,255],1)] {
         page.dom.borrow_mut().set_attribute(target,"style",&format!("background:{css}")).unwrap();
         let mut snap = page.snapshot(1,page.tree());
-        let image = TransitionBox { key: render_key(target), name:"tile".into(), size:(20.,20.), transform:[1.,0.,0.,1.,0.,0.], ink:[0.,0.,20.,20.], rgba:None, group_styles: String::new(), group_classes: Vec::new() };
+        let image = TransitionBox { key: render_key(target), name:"tile".into(), size:(20.,20.), transform:[1.,0.,0.,1.,0.,0.], ink:[0.,0.,20.,20.], rgba:None, group_styles: String::new(), group_classes: Vec::new(), containing_group: None, children_border: String::new(), children_border_insets: [0.0, 0.0] };
         let job = Arc::new(TransitionJob {remaining: std::sync::Mutex::new(TransitionAllowance{pixels,work:8192}),lease:Arc::new(())});
         snap.transition_frames.push(TransitionFrame {document:snap.frames.nonce.clone(),root:render_key(page.find("main")),old:Default::default(),new:vec![image].into(),samples:Default::default(),scripted:Default::default(),job:Some(job),reservation:Arc::new(())});
         let scene = paint(&mut renderer,&snap);
@@ -173,7 +173,7 @@ fn view_transition_worker_resolves_only_the_snapshot_document_and_generation() {
     let body = page.find("body");
     let original = page.find("b");
     let mut queued = page.snapshot(1, page.tree());
-    let image = TransitionBox { key: render_key(original), name: "item".into(), size: (1.,1.), transform: [1.,0.,0.,1.,0.,0.], ink: [0.,0.,1.,1.], rgba: Some(Arc::new(vec![0;4])), group_styles: String::new(), group_classes: Vec::new() };
+    let image = TransitionBox { key: render_key(original), name: "item".into(), size: (1.,1.), transform: [1.,0.,0.,1.,0.,0.], ink: [0.,0.,1.,1.], rgba: Some(Arc::new(vec![0;4])), group_styles: String::new(), group_classes: Vec::new(), containing_group: None, children_border: String::new(), children_border_insets: [0.0, 0.0] };
     queued.transition_frames.push(TransitionFrame { document: queued.frames.nonce.clone(), root: render_key(body), old: vec![image.clone()].into(), new: vec![image].into(), samples: Default::default(), scripted: Default::default(), job: None, reservation: Arc::new(()) });
     {
         let mut dom = page.dom.borrow_mut();
@@ -213,7 +213,7 @@ fn view_transition_worker_resolves_child_keys_only_in_their_frame() {
     let child = FrameContent { html: format!("<!doctype html><body data-pyro-child-key='{key}'><b data-pyro-child-key='77'></b><b data-pyro-key='88'></b></body>"), frames: Arc::new(FrameTableData { nonce: "child".into(), ..Default::default() }), url: "http://test/child".into(), client: "F#L".into(), version: 1, ..Default::default() };
     let mut snap = page.snapshot(1,tree);
     snap.frames = Arc::new(FrameTableData { nonce: "n".into(), entries: [("1".into(), child)].into_iter().collect() });
-    let image = |key| TransitionBox { key, name: "item".into(), size: (1.,1.), transform: [1.,0.,0.,1.,0.,0.], ink: [0.,0.,1.,1.], rgba: None, group_styles: String::new(), group_classes: Vec::new() };
+    let image = |key| TransitionBox { key, name: "item".into(), size: (1.,1.), transform: [1.,0.,0.,1.,0.,0.], ink: [0.,0.,1.,1.], rgba: None, group_styles: String::new(), group_classes: Vec::new(), containing_group: None, children_border: String::new(), children_border_insets: [0.0, 0.0] };
     snap.transition_frames.push(TransitionFrame { document: "child".into(), root: key, new: vec![image(77),image(88)].into(), old: Default::default(), samples: Default::default(), scripted: Default::default(), job: None, reservation: Arc::new(()) });
     let mut worker = Renderer::new();
     assert_eq!(paint(&mut worker,&snap).timings.transition_live_targets,1);
@@ -343,7 +343,7 @@ fn view_transition_capture_charges_frame_tree_before_recording() {
     assert_eq!(recordings, 2);
     assert!((1 << 18) - work >= 2 * 256);
     use pyro_dom::geometry::{TransitionAllowance, TransitionBox, TransitionFrame, TransitionJob};
-    let image = TransitionBox { key:root, name:"root".into(),size:(640.,480.),transform:[1.,0.,0.,1.,0.,0.],ink:[0.,0.,640.,480.],rgba:None, group_styles: String::new(), group_classes: Vec::new() };
+    let image = TransitionBox { key:root, name:"root".into(),size:(640.,480.),transform:[1.,0.,0.,1.,0.,0.],ink:[0.,0.,640.,480.],rgba:None, group_styles: String::new(), group_classes: Vec::new(), containing_group: None, children_border: String::new(), children_border_insets: [0.0, 0.0] };
     for (pixels,work,expected) in [(0,8192,0),(1<<24,200,0),(640*480,1<<18,0),(1<<24,1<<18,1)] {
         let job = Arc::new(TransitionJob {remaining:std::sync::Mutex::new(TransitionAllowance{pixels,work}),lease:Arc::new(())});
         snapshot.transition_frames = vec![TransitionFrame {document:"n".into(),root,old:Default::default(),new:vec![image.clone()].into(),samples:Default::default(),scripted:Default::default(),reservation:Arc::new(()),job:Some(job)}];

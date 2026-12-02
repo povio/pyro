@@ -4198,7 +4198,9 @@ impl ElementCx<'_, '_> {
 
         let styles = layout.styles();
         // pyro: a root of text alone has no inline box, but for its `::first-line` box.
-        if styles.len() < 2 && text_layout.first_line.is_none() {
+        if (styles.is_empty() || (styles.len() == 1 && styles[0].brush.id == self.node.id))
+            && text_layout.first_line.is_none()
+        {
             return painted_fragments;
         }
         let dom = self.context.dom;

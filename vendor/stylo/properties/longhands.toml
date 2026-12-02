@@ -2562,15 +2562,6 @@ spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-name"
 rule_types_allowed = ["style"]
 affects = ""
 
-[view-transition-group]
-type = "ViewTransitionGroup"
-initial = "computed::ViewTransitionGroup::Normal"
-struct = "ui"
-servo_pref = "layout.css.view-transitions.enabled"
-animation_type = "discrete"
-spec = "https://drafts.csswg.org/css-view-transitions-2/#view-transition-group-prop"
-affects = ""
-
 [view-transition-class]
 type = "ViewTransitionClass"
 initial = "computed::ViewTransitionClass::none()"
@@ -2588,6 +2579,16 @@ engine = "servo"
 servo_pref = "layout.css.view-transitions.enabled"
 animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-view-transitions-2/#view-transition-scope-prop"
+affects = ""
+
+[view-transition-group]
+type = "ViewTransitionGroup"
+initial = "computed::ViewTransitionGroup::Normal"
+struct = "ui"
+engine = "servo"
+servo_pref = "layout.css.view-transitions.enabled"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-view-transitions-2/#view-transition-group-prop"
 affects = ""
 
 [view-transition-name]
