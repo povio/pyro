@@ -2995,7 +2995,18 @@ impl Renderer {
             } else {
                 (String::new(), Vec::new())
             };
-            let (children_border, children_border_insets) = doc.children_border_declarations(id);
+            let (mut children_border, children_border_insets) = doc.children_border_declarations(id);
+            // pyro: CSS View Transitions 2 (scoped auto-nesting): when the scope element clips
+            // overflow, its `::view-transition-group-children` clips nested participants too.
+            if scope == Some(id) {
+                for prop in ["overflow-x", "overflow-y"] {
+                    let val = doc.resolved_style_value(id, prop);
+                    if matches!(val.as_str(), "hidden" | "clip" | "scroll" | "auto") {
+                        children_border.push_str(prop);
+                        children_border.push_str(":clip;");
+                    }
+                }
+            }
             boxes.push(TransitionBox {
                 key,
                 name: name.to_owned(),
