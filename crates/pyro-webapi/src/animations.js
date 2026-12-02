@@ -1233,6 +1233,7 @@
     }
     getKeyframes() {
       const st = brand(effects, this, 'a KeyframeEffect');
+      if (st.animation && st.animation.cssOwner) native.flushPlayback();
       return exposedFrames(st).map(f => {
         const out = {
           offset: isRangeOffset(f.offset) ? { rangeName: f.offset.rangeName, offset: percent(f.offset.pct) } : f.offset,

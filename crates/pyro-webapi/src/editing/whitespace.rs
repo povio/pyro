@@ -9,7 +9,7 @@ fn space(c: char) -> bool {
     matches!(c, ' ' | '\u{a0}')
 }
 
-fn collapses(page: &PageDom, dom: &Dom, node: NodeId) -> bool {
+pub(super) fn collapses(page: &PageDom, dom: &Dom, node: NodeId) -> bool {
     let Some(el) = dom.parent_element(node).ok().flatten() else {
         return false;
     };

@@ -1680,26 +1680,29 @@ impl Layout {
 
     /// `scrollExtent` (Element.zig:1845-1858): how far `el` scrolls on
     /// `axis`; `None` for the root containers (the window scrolls).
-    fn scroll_extent(&self, dom: &Dom, el: NodeId, axis: Axis) -> Option<f64> {
-        if self.is_root_container(dom, el) && !self.body_potentially_scrollable(dom, el) {
-            return None;
-        }
-        // Only scroll containers scroll; others stay at 0 (as in Chrome).
+    /// Whether `el` is a scroll container on `axis` (clips overflow without `overflow: clip`, or is a
+    /// text control / `<textarea>`).
+    pub fn axis_scrolls(&self, dom: &Dom, el: NodeId, axis: Axis) -> bool {
         let clips = self.style.overflow_clip_axes(dom, el);
         let text_control = self.text_control_scroll_size(dom, el, axis).is_some();
-        // A `<textarea>` scrolls its text whatever its `overflow` computes to here (the UA
-        // sheet's `overflow: auto` in Chrome): lines that do not wrap scroll sideways.
         let textarea = dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "textarea");
         if !(if axis == Axis::Width { clips.x } else { clips.y }) && !text_control && !textarea {
-            return Some(0.0);
+            return false;
         }
-        // `overflow: clip` clips without making a scroll container: the axis does not scroll.
         let clip_only = self.style.stylo_style(dom, el).is_some_and(|s| {
             use style::values::computed::Overflow;
             let b = s.get_box();
             (if axis == Axis::Width { b.overflow_x } else { b.overflow_y }) == Overflow::Clip
         });
-        if clip_only && !text_control && !textarea {
+        !(clip_only && !text_control && !textarea)
+    }
+
+    fn scroll_extent(&self, dom: &Dom, el: NodeId, axis: Axis) -> Option<f64> {
+        if self.is_root_container(dom, el) && !self.body_potentially_scrollable(dom, el) {
+            return None;
+        }
+        // Only scroll containers scroll; others stay at 0 (as in Chrome).
+        if !self.axis_scrolls(dom, el, axis) {
             return Some(0.0);
         }
         // Chromium's maximum offset is its pixel-snapped scroll size less its
@@ -6263,8 +6266,8 @@ impl Layout {
                 continue;
             }
             let limit = |layout: &Self, axis: Axis, v: i32| {
-                if v == 0 {
-                    return 0;
+                if v == 0 || !layout.axis_scrolls(dom, el, axis) {
+                    return v;
                 }
                 layout.clamp_scroll(dom, el, axis, v as i64)
             };

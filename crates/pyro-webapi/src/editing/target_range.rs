@@ -76,6 +76,27 @@ pub(super) fn deletion_plan(
             }
             p.1 = offset;
             if let Some((from, to)) = span {
+                // When deleting backward a single leading collapsible ASCII space that is collapsed
+                // against a trailing ASCII space in the immediately preceding sibling text node,
+                // include that visible trailing space so Backspace removes a visible character.
+                if backward
+                    && from == 0
+                    && to == 1
+                    && text.starts_with(' ')
+                    && super::whitespace::collapses(page, dom, p.0)
+                {
+                    if let Some(prev) = dom.prev_sibling(p.0).ok().flatten().filter(|&n| {
+                        is_text(dom, n)
+                            && editing_host(dom, n) == Some(host)
+                            && dom.char_data(n).ok().is_some_and(|s| s.ends_with(' '))
+                            && super::whitespace::collapses(page, dom, n)
+                    }) {
+                        let prev_len = len(dom, prev);
+                        if prev_len > 0 {
+                            return (normalized, Some(((prev, prev_len - 1), (p.0, to))));
+                        }
+                    }
+                }
                 return (normalized, Some(((p.0, from), (p.0, to))));
             }
         }
@@ -161,6 +182,16 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
             node = dom.parent(node).ok()??;
         }
         let Some(candidate) = sibling else {
+            if backward {
+                let block = block_of(dom, p.0, host);
+                if block != host && placeholder_block(dom, block) {
+                    if let Some(parent) = dom.parent(block).ok().flatten() {
+                        if let Ok(idx) = dom.index_in_parent(block) {
+                            return Some(((parent, idx), (block, len(dom, block))));
+                        }
+                    }
+                }
+            }
             return skipped.then_some((p, p));
         };
         if !rendered(page, dom, candidate) {
