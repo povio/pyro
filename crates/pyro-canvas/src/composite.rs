@@ -304,11 +304,24 @@ pub(crate) fn blur_box(sigma: f64, side: usize) -> usize {
 
 fn blur(alpha: &mut [f32], w: usize, h: usize, sigma: f64) {
     let d = blur_box(sigma, w.max(h));
-    if d > 0 {
-        for _ in 0..3 {
-            box_blur(alpha, w, h, d, true);
-            box_blur(alpha, w, h, d, false);
-        }
+    if d == 0 {
+        return;
+    }
+    // W3C Filter Effects §feGaussianBlur: for even `d`, pass 1 is centered at
+    // `[i - d/2, i + d/2 - 1]`, pass 2 at `[i - (d/2 - 1), i + d/2]` (cancelling the
+    // half-pixel shift), and pass 3 has width `d + 1` centered at `[i - d/2, i + d/2]`.
+    let passes = if d % 2 == 1 {
+        let half = d / 2;
+        [(half, half), (half, half), (half, half)]
+    } else {
+        let half = d / 2;
+        [(half, half - 1), (half - 1, half), (half, half)]
+    };
+    for &(before, after) in &passes {
+        box_blur(alpha, w, h, before, after, true);
+    }
+    for &(before, after) in &passes {
+        box_blur(alpha, w, h, before, after, false);
     }
 }
 
@@ -326,12 +339,11 @@ fn colorize(alpha: &[f32], shadow: &Shadow) -> Vec<u8> {
     out
 }
 
-/// A box blur of width `d` along rows (`horizontal`) or columns, with a
-/// running sum: O(pixels) whatever `d`.
-fn box_blur(data: &mut [f32], w: usize, h: usize, d: usize, horizontal: bool) {
+/// A box blur with window `[i - before, i + after]` along rows (`horizontal`) or columns,
+/// with a running sum: O(pixels) whatever the window width.
+fn box_blur(data: &mut [f32], w: usize, h: usize, before: usize, after: usize, horizontal: bool) {
+    let d = before + after + 1;
     let (lines, len, stride, step) = if horizontal { (h, w, w, 1) } else { (w, h, 1, w) };
-    let before = d / 2;
-    let after = d - before - 1;
     let mut line = vec![0f32; len];
     for l in 0..lines {
         let base = l * stride;
