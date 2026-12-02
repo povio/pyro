@@ -157,6 +157,11 @@ fn evaluate<'s>(
             })?;
             {
                 let ws = realm.scope()?;
+                if let Ok(sab) = s.global().get_atom("SharedArrayBuffer") {
+                    if !sab.is_undefined() {
+                        let _ = ws.global().set_atom("SharedArrayBuffer", ws.rehome(sab));
+                    }
+                }
                 let install = ws.eval(PRELUDE, Some("pyro://internal/audio-worklet-global.js"), 1)?;
                 let install = install.as_object().expect("audio worklet prelude");
                 // An exception of a message listener or the like in the global is reported there (the

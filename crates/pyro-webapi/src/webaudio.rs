@@ -264,6 +264,19 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         crate::audio_worklet::make(s, &page, rate, quantum)
     })?;
     natives.set_atom("audioWorklet", audio_worklet.value())?;
+    // mediaElementAudio(el, sampleRate) -> Float32Array[] | null (decoded PCM for MediaElementAudioSourceNode).
+    let media_audio = s.function("mediaElementAudio", |s, _this, a| {
+        let Some(bytes) = crate::media::clean_audio_bytes(s, a.get(0)) else {
+            return Ok(s.null());
+        };
+        let rate = (a.get(1).to_number()? as u32).max(1);
+        let Ok((_, channels)) = self::decode(&bytes, rate) else {
+            return Ok(s.null());
+        };
+        let values = channels.iter().map(|ch| float32_array(s, ch)).collect::<JsResult<Vec<_>>>()?;
+        Ok(s.array(&values)?.value())
+    })?;
+    natives.set_atom("mediaElementAudio", media_audio.value())?;
     // BaseAudioContext.audioWorklet is [SecureContext].
     let page = crate::target::page_of(s)?;
     natives.set_atom("secureContext", s.boolean(crate::secure_context::secure(s, &page)))?;
