@@ -844,6 +844,8 @@ impl EngineHost {
             xml_document: s.xml_document,
             quirks_mode: s.quirks_mode,
             limited_quirks_mode: s.limited_quirks_mode,
+            frame_margin_width: None,
+            frame_margin_height: None,
             content_language: s.content_language,
             registered_properties: s.registered_properties,
             // The document selection, highlighted as Chromium paints it.

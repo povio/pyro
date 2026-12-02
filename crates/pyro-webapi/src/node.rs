@@ -767,6 +767,9 @@ fn define_parent_node<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
             focused.is_some_and(|f| dom.contains(c, f).unwrap_or(false))
         };
         n.page().dom.borrow_mut().move_before(n.id, c, r).js()?;
+        if n.page().hovered().is_some() {
+            n.page().hover_dirty_on_frame.set(true);
+        }
         if moves_focus {
             crate::input::schedule_focus_fixup(n.page());
         }

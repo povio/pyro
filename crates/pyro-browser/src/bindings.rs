@@ -764,6 +764,44 @@ impl PageHooks for Hooks {
         }
         host.document_value(scope, self.page, key).map(Some)
     }
+    fn frame_margins(&self) -> (Option<f32>, Option<f32>) {
+        let Some(host) = self.frames.upgrade() else { return (None, None) };
+        let Some((parent_id, owner)) = host
+            .frame(self.page)
+            .and_then(|f| Some((f.parent.clone()?, f.owner?)))
+        else {
+            return (None, None);
+        };
+        let Some(parent_key) = host.key(&parent_id) else { return (None, None) };
+        let Some(parent_page) = host.page_dom(parent_key) else { return (None, None) };
+        let Ok(dom) = parent_page.dom.try_borrow() else { return (None, None) };
+        let parse = |attr: &str| -> Option<f32> {
+            let val = dom.get_attribute(owner, attr).ok()??;
+            let bytes = val.trim_start_matches(|c: char| c.is_ascii_whitespace()).as_bytes();
+            let (neg, rest) = match bytes.first() {
+                Some(b'+') => (false, &bytes[1..]),
+                Some(b'-') => (true, &bytes[1..]),
+                _ => (false, bytes),
+            };
+            let mut acc: i64 = 0;
+            let mut any = false;
+            for &b in rest {
+                if !b.is_ascii_digit() {
+                    break;
+                }
+                any = true;
+                acc = acc.saturating_mul(10).saturating_add((b - b'0') as i64);
+            }
+            if !any {
+                return None;
+            }
+            if neg && acc > 0 {
+                return None;
+            }
+            Some(acc as f32)
+        };
+        (parse("marginwidth"), parse("marginheight"))
+    }
     fn sibling_realms(&self, scope: &pyro_js::Scope<'_>) -> Vec<pyro_js::Realm> {
         let Some(host) = self.frames.upgrade().filter(|h| h.has_children() || h.has_retired() || !h.dom_peers.borrow().is_empty()) else {
             return Vec::new();

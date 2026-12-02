@@ -4260,6 +4260,14 @@ pub(crate) fn update_hover_after_task(page: &Rc<PageDom>) {
     );
 }
 
+/// Refreshes `:hover` at the start of a rendering update after `moveBefore` moved elements under
+/// a stationary pointer (WPT `dom/nodes/moveBefore/hover-style-update.html`).
+pub fn flush_move_hover(page: &Rc<PageDom>) {
+    if page.hover_dirty_on_frame.replace(false) {
+        update_hover_now(page);
+    }
+}
+
 fn update_hover_now(page: &Rc<PageDom>) {
     // Pointer capture owns the target until release, even if layout changes.
     let capture = page.mouse_capture.get();

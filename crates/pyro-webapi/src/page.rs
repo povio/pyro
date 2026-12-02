@@ -500,6 +500,8 @@ pub struct PageDom {
     /// A deferred hover update after the hovered element was removed is
     /// scheduled (`crate::input::update_hover_after_task`).
     pub(crate) hover_update_queued: Cell<bool>,
+    /// `moveBefore` moved a node while a pointer was hovering: refresh `:hover` at the next frame.
+    pub(crate) hover_dirty_on_frame: Cell<bool>,
     /// The hovered node's ancestor chain, for boundary events after it was removed.
     pub(crate) hover_trail: RefCell<crate::input::HoverTrail>,
     press_target: Cell<Option<NodeId>>,
@@ -1220,6 +1222,10 @@ pub trait PageHooks {
     fn frame_document(&self, _iframe: NodeId) -> Option<NodeId> {
         None
     }
+    /// Container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths (HTML § 15.3.1).
+    fn frame_margins(&self) -> (Option<f32>, Option<f32>) {
+        (None, None)
+    }
     /// This document's `window.opener` as the window running in `scope` sees it (null without
     /// one): the `source` of a message its opener posts through `window.open`'s result.
     fn opener_window<'s>(&self, scope: &pyro_js::Scope<'s>) -> pyro_js::JsResult<pyro_js::Value<'s>> {
@@ -1469,6 +1475,7 @@ impl PageDom {
             media: Default::default(),
             pointer: RefCell::new(None),
             hover_update_queued: Cell::new(false),
+            hover_dirty_on_frame: Cell::new(false),
             hover_trail: RefCell::new(Default::default()),
             press_target: Cell::new(None),
             pressed_pseudo: Cell::new(None),
@@ -3096,9 +3103,23 @@ impl PageDom {
     /// Other top documents pay two empty checks.
     pub fn layout(&self) -> std::cell::Ref<'_, pyro_dom::layout::Layout> {
         self.sync_frame_viewport();
+        self.sync_frame_margins();
         self.sync_viewport_meta();
         self.resolve_inline_styles();
         self.layout.borrow()
+    }
+
+    /// Syncs the container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths onto
+    /// this document before styles are queried (HTML § 15.3.1).
+    fn sync_frame_margins(&self) {
+        if !self.is_nested_frame() {
+            return;
+        }
+        let Some(hooks) = self.hooks() else { return };
+        let margins = hooks.frame_margins();
+        if let Ok(mut dom) = self.dom.try_borrow_mut() {
+            dom.set_frame_margins(self.document(), margins);
+        }
     }
 
     /// pyro: runs the inline style CSP checks that wait ([`crate::csp::resolve_inline_styles`])

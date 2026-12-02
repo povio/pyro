@@ -99,6 +99,8 @@ pub struct DocumentData {
     /// The URL's fragment, percent-decoded, as an id (`:target`); `None`
     /// without one (or when it does not decode to UTF-8).
     pub(crate) url_target: Option<Atom>,
+    /// Container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths (HTML § 15.3.1).
+    pub(crate) frame_margins: (Option<f32>, Option<f32>),
     /// Elements of the document tree by id (`getElementById`) and labels
     /// by `for`.
     pub(crate) ids: crate::tree_scope::ScopeIndex,
