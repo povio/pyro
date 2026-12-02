@@ -2527,6 +2527,85 @@ impl Node {
             }
         }
 
+        // pyro: HTML § 15.4.1 "The picture element": if an <img> is a child of a <picture>,
+        // its matching preceding <source> (if it has `width` or `height`) supplies the
+        // `width`, `height`, and `aspect-ratio` presentational hints in place of the <img>'s own.
+        let picture_source: Option<&crate::node::ElementData> = if elem.name.ns == ns!(html)
+            && *tag == local_name!("img")
+        {
+            self.parent_node()
+                .filter(|p| {
+                    p.element_data()
+                        .is_some_and(|e| e.name.ns == ns!(html) && e.name.local == local_name!("picture"))
+                })
+                .and_then(|picture| {
+                    let tree = self.tree();
+                    for &child_id in &picture.children {
+                        if child_id == self.id {
+                            break;
+                        }
+                        let Some(src) = tree.get(child_id).and_then(|n| n.element_data()) else {
+                            continue;
+                        };
+                        if src.name.ns != ns!(html) || src.name.local != local_name!("source") {
+                            continue;
+                        }
+                        if src.attr(local_name!("srcset")).is_none() {
+                            continue;
+                        }
+                        if let Some(ty) = src.attr(local_name!("type")) {
+                            let mime = ty.split(';').next().unwrap_or("").trim();
+                            if !mime.is_empty()
+                                && !matches!(
+                                    mime.to_ascii_lowercase().as_str(),
+                                    "image/png"
+                                        | "image/jpeg"
+                                        | "image/jpg"
+                                        | "image/gif"
+                                        | "image/webp"
+                                        | "image/svg+xml"
+                                        | "image/avif"
+                                        | "image/apng"
+                                        | "image/bmp"
+                                        | "image/x-icon"
+                                        | "image/vnd.microsoft.icon"
+                                        | "image/jxl"
+                                )
+                            {
+                                continue;
+                            }
+                        }
+                        if let Some(media) = src.attr(local_name!("media")) {
+                            let trimmed = media.trim();
+                            if trimmed.eq_ignore_ascii_case("not all")
+                                || trimmed.eq_ignore_ascii_case("print")
+                            {
+                                continue;
+                            }
+                        }
+                        return (src.attr(local_name!("width")).is_some()
+                            || src.attr(local_name!("height")).is_some())
+                        .then_some(src);
+                    }
+                    None
+                })
+        } else {
+            None
+        };
+        if let Some(src) = picture_source {
+            use style::values::generics::{NonNegative, length::Size};
+            if let Some(val) = src.attr(local_name!("width")) {
+                if let Some(size) = parse_size_attr(val, false) {
+                    push_style(PropertyDeclaration::Width(Size::LengthPercentage(NonNegative(size))));
+                }
+            }
+            if let Some(val) = src.attr(local_name!("height")) {
+                if let Some(size) = parse_size_attr(val, false) {
+                    push_style(PropertyDeclaration::Height(Size::LengthPercentage(NonNegative(size))));
+                }
+            }
+        }
+
         // pyro: HTML § 15.4.1 "maps to the aspect-ratio property (using dimension rules)": an
         // img, video or image input whose width and height both parse as dimension values that
         // are not percentages has `aspect-ratio: auto w / h`, a ratio its natural one replaces
@@ -2537,8 +2616,9 @@ impl Node {
                 || *tag == local_name!("canvas")
                 || is_image_input)
         {
+            let dim_elem = picture_source.unwrap_or(elem);
             let dimension = |name: LocalName| -> Option<f32> {
-                let value = elem.attr(name)?;
+                let value = dim_elem.attr(name)?;
                 if *tag == local_name!("canvas") {
                     return style::servo::attr::parse_unsigned_integer(value.chars()).ok().map(|n| n as f32);
                 }
@@ -3048,7 +3128,7 @@ impl Node {
             } else {
                 false
             };
-            if maps_to_dimension {
+            if maps_to_dimension && picture_source.is_none() {
                 // Three of these use the "(ignoring zero)" variant of the
                 // mapping, where a zero is dropped instead of honoured:
                 // `table width`, and `td`/`th` in both axes.

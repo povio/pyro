@@ -1287,8 +1287,34 @@ impl DocumentMutator<'_> {
         if read_by_layout {
             node.mark_damaged();
         }
+        let picture_parent = if matches!(
+            *attr,
+            local_name!("width")
+                | local_name!("height")
+                | local_name!("srcset")
+                | local_name!("media")
+                | local_name!("type")
+        ) && node.data.is_element_with_tag_name(&local_name!("source"))
+        {
+            node.parent
+        } else {
+            None
+        };
         // Mark ancestors dirty so the style traversal visits this subtree.
         node.mark_ancestors_dirty();
+        if let Some(parent_id) = picture_parent {
+            if self.doc.nodes[parent_id]
+                .data
+                .is_element_with_tag_name(&local_name!("picture"))
+            {
+                if let Some(mut data) = self.doc.nodes[parent_id]
+                    .try_stylo_element_data_mut()
+                    .and_then(|s| s.get_mut())
+                {
+                    data.hint |= RestyleHint::RESTYLE_DESCENDANTS;
+                }
+            }
+        }
     }
 
     /// Restyle an in-document element whose child list changed, `changed` being the position
@@ -1360,6 +1386,12 @@ impl DocumentMutator<'_> {
         // text alone cannot (a text probe measured in a loop no longer walks the whole document).
         if element_changed {
             self.doc.counters_dirty = true;
+            if parent
+                .element_data()
+                .is_some_and(|e| e.name.ns == markup5ever::ns!(html) && e.name.local == local_name!("picture"))
+            {
+                hint |= RestyleHint::RESTYLE_DESCENDANTS;
+            }
         }
         // A change with no earlier element sibling restyles all children with one hint rather
         // than hinting each later sibling, so inserting or removing at the front stays linear.

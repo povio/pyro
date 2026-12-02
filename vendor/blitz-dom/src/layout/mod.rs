@@ -2312,6 +2312,21 @@ impl LayoutPassState<'_> {
                             },
                             DEFAULT_OBJECT_SIZE,
                         ),
+                        _ if is_image
+                            && !loaded
+                            && element_data.image_failed
+                            && element_data.attr(local_name!("alt")).is_none() =>
+                        {
+                            // HTML rendering: a broken <img> with no `alt` attribute displays a
+                            // broken-image icon (16x16), unlike `alt=""` which has intrinsic size 0.
+                            (
+                                intrinsic_sizes,
+                                taffy::Size {
+                                    width: 16.0,
+                                    height: 16.0,
+                                },
+                            )
+                        }
                         _ => (intrinsic_sizes, default_object_size),
                     };
 
