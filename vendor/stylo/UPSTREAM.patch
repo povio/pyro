@@ -20284,8 +20284,37 @@ diff -ruN a/values/specified/mod.rs b/values/specified/mod.rs
      /// Allow unitless angles, used for conic-gradients as specified by the spec.
 diff -ruN a/values/specified/number.rs b/values/specified/number.rs
 --- a/values/specified/number.rs	2026-11-11 19:55:57
-+++ b/values/specified/number.rs	2026-11-16 15:05:29
-@@ -487,6 +487,47 @@
++++ b/values/specified/number.rs	2026-12-02 02:18:47
+@@ -215,10 +215,24 @@
+         Some(match self.0.unpack() {
+             Unpacked::Inline((), n) => Percentage::new(n),
+             Unpacked::Boxed(calc) => {
+-                let n = calc.as_number()?.get();
+-                Percentage::new_calc(Box::new(calc.with_leaf_node(Leaf::Percentage(
+-                    CalcPercentageLeaf::new(n, Optional::Some(NumericBaseType::Percent)),
+-                ))))
++                if let Some(n) = calc.as_number() {
++                    Percentage::new_calc(Box::new(calc.with_leaf_node(Leaf::Percentage(
++                        CalcPercentageLeaf::new(n.get(), Optional::Some(NumericBaseType::Percent)),
++                    ))))
++                } else {
++                    let mut prod = smallvec::SmallVec::<[CalcNode; 2]>::new();
++                    prod.push(calc.node.clone());
++                    prod.push(CalcNode::Leaf(Leaf::Percentage(CalcPercentageLeaf::new(
++                        1.0,
++                        Optional::Some(NumericBaseType::Percent),
++                    ))));
++                    let mut node = CalcNode::Product(prod.into_boxed_slice().into());
++                    node.simplify_and_sort();
++                    Percentage::new_calc(Box::new(CalcNumeric {
++                        clamping_mode: calc.clamping_mode,
++                        node,
++                    }))
++                }
+             },
+         })
+     }
+@@ -487,6 +501,47 @@
          })
      }
  
