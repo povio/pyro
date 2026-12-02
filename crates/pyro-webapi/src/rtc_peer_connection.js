@@ -1491,6 +1491,14 @@
           }
         });
       } : null,
+      pullAudio: kind === 'audio' ? (count) => {
+        const st = source.senderTrack;
+        if (!st || st.readyState !== 'live') return null;
+        if (!st.enabled) return [new Float32Array(count)];
+        const src = ms().trackSource(st);
+        if (!src || !src.pullAudio) return [new Float32Array(count)];
+        return src.pullAudio(count);
+      } : null,
     };
     const track = ms().makeTrack(kind, source, { muted: true, label: '' });
     const R = { obj, P, t: T, track, source, jitterBufferTarget: null, playoutDelayHint: null, kind };
