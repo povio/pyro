@@ -957,14 +957,19 @@ impl Dom {
                     && self.control_value_idx(idx).is_empty()
             }
             // The focused element, and every shadow host whose shadow tree holds it (at any depth
-            // of nested shadow trees).
+            // of nested shadow trees). HTML § 4.16.3: navigable containers (`iframe`, `frame`) do
+            // not match `:focus` when their child document holds focus (they match `:focus-within`).
             Focus => {
                 let f = self.focused_idx(self.n(idx).owner_doc);
-                f != NIL && (f == idx || self.shadow_host_of_focused(idx, f))
+                f != NIL
+                    && (f == idx || self.shadow_host_of_focused(idx, f))
+                    && !(e.is_html() && matches!(&*e.name.local, "iframe" | "frame"))
             }
             FocusVisible => {
                 let doc = self.n(idx).owner_doc;
-                self.focused_idx(doc) == idx && self.focus_visible_now(doc)
+                self.focused_idx(doc) == idx
+                    && self.focus_visible_now(doc)
+                    && !(e.is_html() && matches!(&*e.name.local, "iframe" | "frame"))
             }
             FocusWithin => {
                 let f = self.focused_idx(self.n(idx).owner_doc);

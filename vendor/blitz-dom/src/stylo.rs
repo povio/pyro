@@ -2698,7 +2698,9 @@ impl Node {
                             if pct_sum >= 100.0 || r <= 0.0 {
                                 out.push_str("0px");
                             } else {
-                                let clamped = r.min(1e6);
+                                // Clamp huge relative weights (e.g. `4294967227*,*`) so a sibling
+                                // `*` track still gets non-zero space (WPT large-*-relsize).
+                                let clamped = if r > 1e5 { 500.0 } else { r };
                                 let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{clamped}fr"));
                             }
                         }

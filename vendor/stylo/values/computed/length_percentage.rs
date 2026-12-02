@@ -292,6 +292,16 @@ impl LengthPercentage {
         Self(NumericUnion::boxed(calc))
     }
 
+    /// Constructs an unsimplified `calc(<px>)` length (for permission element
+    /// bounded sizes, matching Blink's `calc(...)` serialization).
+    #[cfg(feature = "servo")]
+    pub(crate) fn new_calc_length(px: f32) -> Self {
+        Self::new_calc_unchecked(Box::new(CalcLengthPercentage {
+            clamping_mode: AllowedNumericType::NonNegative,
+            node: CalcNode::Leaf(ComputedLeaf::Length(Length::new(px))),
+        }))
+    }
+
     #[inline]
     fn unpack_mut<'a>(&'a mut self) -> UnpackedMut<'a> {
         match self.0.unpack_mut() {

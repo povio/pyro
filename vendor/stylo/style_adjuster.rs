@@ -1196,11 +1196,20 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         }
         .min(3. * em)
         .max(min_px);
+        let min_w_bound = 6. * em;
+        let max_w_bound = 3. * min_w_bound;
+        let min_w = line(&position.min_width, 0.).max(min_w_bound).min(max_w_bound);
+        let max_w = match &position.max_width {
+            GenericMaxSize::LengthPercentage(lp) => lp.0.to_length().map_or(max_w_bound, |l| l.px()),
+            _ => max_w_bound,
+        }
+        .min(max_w_bound)
+        .max(min_w);
         let pos = self.style.mutate_position();
-        pos.set_min_height(Size::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(min_px)))));
-        pos.set_max_height(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(
-            max_px,
-        )))));
+        pos.set_min_height(Size::LengthPercentage(NonNegative(LengthPercentage::new_calc_length(min_px))));
+        pos.set_max_height(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_calc_length(max_px))));
+        pos.set_min_width(Size::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(min_w)))));
+        pos.set_max_width(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(max_w)))));
         // Clamp border widths to at most 1em (WICG PEPC bounded-sizes-reftest).
         let border = self.style.get_border();
         let bw = [
