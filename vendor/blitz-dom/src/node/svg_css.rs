@@ -1750,10 +1750,16 @@ impl<'a> Writer<'a> {
                         .checked_sub(2)
                         .and_then(|i| self.viewports.get(i).copied())
                         .unwrap_or_else(|| self.view_box_size());
-                    if data.attr(local_name!("width")).is_none() && !author.contains(&LonghandId::Width) {
+                    if data.attr(local_name!("width")).is_none()
+                        && !author.contains(&LonghandId::Width)
+                        && !rewrites.iter().any(|r| r.name == "width")
+                    {
                         rewrites.push(Rewrite { name: "width", value: Some(num(parent_vp.0)), in_style: false });
                     }
-                    if data.attr(local_name!("height")).is_none() && !author.contains(&LonghandId::Height) {
+                    if data.attr(local_name!("height")).is_none()
+                        && !author.contains(&LonghandId::Height)
+                        && !rewrites.iter().any(|r| r.name == "height")
+                    {
                         rewrites.push(Rewrite { name: "height", value: Some(num(parent_vp.1)), in_style: false });
                     }
                 }

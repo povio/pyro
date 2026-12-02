@@ -1104,6 +1104,8 @@ pub(crate) struct Motion {
     accumulate: bool,
     rotate: Rotate,
     track: Track,
+    /// The element referenced by an `<mpath>` child, if any (for re-evaluating animated paths).
+    mpath_target: Option<NodeId>,
     /// A path animation: each key time's distance along the path, as a fraction of its length.
     key_points: Option<Vec<f64>>,
     /// Each position's time (a fraction of the simple duration).
@@ -1154,6 +1156,7 @@ fn read_motion(dom: &Dom, doc: NodeId, id: NodeId) -> Option<Motion> {
     // The path of an `<mpath>` child wins over `path`, which wins over the values.
     let mpath = dom.element_children(id).ok()?.find(|c| dom.element(*c).is_ok_and(|e| e.name.ns == ns!(svg) && &*e.name.local == "mpath"));
     let mut by_only = false;
+    let mut mpath_target = None;
     let track = if let Some(mpath) = mpath {
         let href = dom
             .get_attribute_qualified(mpath, "href")
@@ -1161,6 +1164,7 @@ fn read_motion(dom: &Dom, doc: NodeId, id: NodeId) -> Option<Motion> {
             .flatten()
             .or_else(|| dom.get_attribute_qualified(mpath, "xlink:href").ok().flatten());
         let referenced = href.and_then(|h| dom.get_element_by_id(doc, h.trim().strip_prefix('#')?).ok().flatten())?;
+        mpath_target = Some(referenced);
         Track::Path(pyro_dom::svg_geometry::MotionPath::of_element(dom, referenced)?)
     } else if let Some(data) = attr("path") {
         Track::Path(pyro_dom::svg_geometry::MotionPath::parse(data)?)
@@ -1250,6 +1254,7 @@ fn read_motion(dom: &Dom, doc: NodeId, id: NodeId) -> Option<Motion> {
         accumulate: attr("accumulate").map(str::trim) == Some("sum"),
         rotate,
         track,
+        mpath_target,
         key_points,
         key_times,
         key_splines,
@@ -1709,7 +1714,17 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
             }
         };
         if dom.is_alive(m.target) {
-            motion_found.push((begin, m.target, m.matrix(progress, iteration), m.additive));
+            // If `<mpath>` references an element whose geometry attributes are SMIL-animated
+            // (e.g. `<line x2="500"><set attributeName="x2" to="0" .../></line>`), re-evaluate
+            // the motion path with the animated geometry at `time`.
+            let matrix = m
+                .mpath_target
+                .and_then(|ref_id| {
+                    let t = time?;
+                    animated_line_motion_matrix(&dom, &animations, &intervals, ref_id, t, m, progress, iteration)
+                })
+                .unwrap_or_else(|| m.matrix(progress, iteration));
+            motion_found.push((begin, m.target, matrix, m.additive));
         }
     }
     motion_found.sort_by(|x, y| x.0.partial_cmp(&y.0).unwrap_or(std::cmp::Ordering::Equal));
@@ -1738,6 +1753,70 @@ pub(crate) fn walk(page: &PageDom, now: Option<f64>, visit: &mut dyn FnMut(NodeI
         );
     }
     moving
+}
+
+/// Re-evaluates `<animateMotion>` along an `<mpath>` referencing a `<line>` whose coordinates
+/// (`x1`/`y1`/`x2`/`y2`) are actively animated by SMIL at `time`.
+fn animated_line_motion_matrix(
+    dom: &Dom,
+    animations: &Read,
+    intervals: &[Vec<Interval>],
+    ref_id: NodeId,
+    time: f64,
+    m: &Motion,
+    progress: f64,
+    iteration: f64,
+) -> Option<[f64; 6]> {
+    let e = dom.element(ref_id).ok()?;
+    if e.name.ns != ns!(svg) || &*e.name.local != "line" {
+        return None;
+    }
+    let has_anim = animations.animates.iter().any(|a| a.target == ref_id && matches!(a.property.as_str(), "x1" | "y1" | "x2" | "y2"));
+    if !has_anim {
+        return None;
+    }
+    let coord = |name: &str| -> f64 {
+        let mut val = dom
+            .get_attribute(ref_id, name)
+            .ok()
+            .flatten()
+            .and_then(|v| v.trim().parse::<f64>().ok())
+            .unwrap_or(0.0);
+        for a in animations.animates.iter().filter(|a| a.target == ref_id && a.property == name) {
+            let ivs = &intervals[a.timed];
+            if let Some((p, _, _)) = a.simple_state(time, ivs) {
+                if let Some(css) = &a.css {
+                    let i = css.key_times.iter().rposition(|t| *t <= p).unwrap_or(0);
+                    if let Some(v) = css.values.get(i).and_then(|s| s.trim().trim_end_matches("px").parse::<f64>().ok()) {
+                        val = v;
+                    }
+                } else if let Some(raw) = a.to.as_deref().or_else(|| a.values.as_deref().and_then(|v| v.last().map(String::as_str))) {
+                    if let Ok(v) = raw.trim().trim_end_matches("px").parse::<f64>() {
+                        val = v;
+                    }
+                }
+            }
+        }
+        val
+    };
+    let (x1, y1, x2, y2) = (coord("x1"), coord("y1"), coord("x2"), coord("y2"));
+    let path = pyro_dom::svg_geometry::MotionPath::parse(&format!("M {x1} {y1} L {x2} {y2}"))?;
+    let temp = Motion {
+        target: m.target,
+        timed: m.timed,
+        dur_ms: m.dur_ms,
+        freeze: m.freeze,
+        calc: m.calc,
+        additive: m.additive,
+        accumulate: m.accumulate,
+        rotate: m.rotate,
+        track: Track::Path(path),
+        mpath_target: m.mpath_target,
+        key_points: m.key_points.clone(),
+        key_times: m.key_times.clone(),
+        key_splines: m.key_splines.clone(),
+    };
+    Some(temp.matrix(progress, iteration))
 }
 
 /// One value of an animation function, before it is parsed as the attribute's type.

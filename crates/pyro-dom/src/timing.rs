@@ -867,7 +867,7 @@ impl TimingRules {
             } else {
                 rule.shadow_targets(dom)
             };
-            if matches!(rule.shadow, Shadow::Own) && rule.scope.is_none() && !use_shadows.is_empty() {
+            if matches!(rule.shadow, Shadow::Own) && (rule.scope.is_none() || rule.scope == Some(doc)) && !use_shadows.is_empty() {
                 for &(sr_idx, _) in &use_shadows {
                     matched.extend(crate::stylo::select::query(dom, sr_idx, &rule.selectors, false));
                 }
@@ -930,9 +930,19 @@ impl TimingRules {
                 _ => Vec::new(),
             };
         // The rules that match, with their specificity, once for all longhands: those of the
-        // element's own tree.
-        let tree_root = dom.root_idx(idx);
-        let tree = dom.id_of(tree_root);
+        // element's own tree (or its host's tree for `<svg:use>` shadow trees, SVG 2 § 5.6).
+        let mut tree_root = dom.root_idx(idx);
+        let mut tree = dom.id_of(tree_root);
+        for _ in 0..16 {
+            let Ok(Some(h)) = dom.fragment_host(tree) else { break };
+            let Ok(he) = dom.element(h) else { break };
+            if he.name.ns != markup5ever::ns!(svg) || &*he.name.local != "use" {
+                break;
+            }
+            let Ok(h_idx) = dom.check(h) else { break };
+            tree_root = dom.root_idx(h_idx);
+            tree = dom.id_of(tree_root);
+        }
         // A part's host: the host of the shadow tree it is in.
         let host = dom.fragment_host(tree).ok().flatten().and_then(|host| dom.check(host).ok());
         let matching: Vec<(u32, usize, &Rule)> = self
