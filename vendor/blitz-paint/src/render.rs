@@ -5935,14 +5935,12 @@ impl ElementCx<'_, '_> {
                     shadows: true,
                 };
                 for line in placeholder.layout.lines() {
-                    // A wrapped (textarea) placeholder is aligned by its layout.
-                    let x = if input_data.is_multiline {
-                        0.0
-                    } else {
-                        placeholder.line_start(line.metrics().advance, box_width) as f64
-                    };
+                    // pyro: `placeholder.break_lines(Some(content_width * scale))` in
+                    // `layout/mod.rs` already aligns both single-line and multi-line
+                    // placeholders; adding `line_start` again double-shifted right-aligned
+                    // single-line placeholders (WPT `number-placeholder-right-aligned.html`).
                     let ph_transform = self.transform
-                        * Affine::translate((origin.x * self.scale + x, origin.y * self.scale));
+                        * Affine::translate((origin.x * self.scale, origin.y * self.scale));
                     let truncation = ellipsis.and_then(|(el, _)| {
                         let rtl = placeholder.layout.is_rtl() && line.metrics().offset < 0.0;
                         truncate_line(&line, el, box_width, self.scale as f32, rtl, false, 0.0)

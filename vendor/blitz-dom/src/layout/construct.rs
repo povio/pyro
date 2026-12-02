@@ -991,6 +991,18 @@ fn collect_layout_children_with_wrap(
             }
         }
 
+        // pyro: a non-drawable `<canvas>` is a replaced element; its fallback children
+        // generate no boxes regardless of the canvas's `display` (e.g. `display: table`;
+        // WPT html/rendering `canvas-fallback.html`).
+        if tag_name == "canvas" && !el.is_drawable_canvas() {
+            doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
+                if id != container_node_id {
+                    doc.nodes[id].remove_damage(CONSTRUCT_BOX | CONSTRUCT_DESCENDENT | CONSTRUCT_FC);
+                }
+            });
+            return;
+        }
+
         // pyro: a drop-down select is an atomic box sized from its
         // options (layout/mod.rs); as in Chromium's menu list, its children
         // generate no boxes (their computed `display` stays `block`). A list
