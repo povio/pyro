@@ -1438,6 +1438,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     // resolve the grid areas of out-of-flow boxes whose containing block is this grid
     let areas =
         name_resolver.populate_detailed_line_resolvers(&mut detailed_row_line_names, &mut detailed_column_line_names);
+    let table_row_edge_offsets = if table_rows && rows.len() > 2 {
+        Some((rows[1].offset, rows[rows.len() - 2].offset))
+    } else {
+        None
+    };
     let mut detailed_rows =
         DetailedGridTracksInfo::from_grid_tracks_and_track_count(final_row_counts, rows, detailed_row_line_names);
     let mut detailed_columns =
@@ -1490,6 +1495,11 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         };
         #[cfg(not(feature = "content_size"))]
         let mut output = LayoutOutput::from_outer_size(container_border_box);
+        // pyro: a table with at least one row (even if all rows are empty) exports the first
+        // row's block-start edge as its baseline (WPT css-tables `baseline-table`).
+        if let Some((first, last)) = table_row_edge_offsets.filter(|_| !contain.suppresses_baseline()) {
+            output.baselines = Baselines::new(Some(first), Some(last));
+        }
         output.oof_candidates = oof_candidates;
         output.oof_positioning_area = oof_positioning_area;
         return output;
@@ -1515,7 +1525,8 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         } else {
             first_row_items.find(|item| first_group(item)).unwrap_or(first_item)
         };
-        let mut first = item.y_position + item.baseline.unwrap_or(item.height);
+        let synth = baseline_synthesis.height;
+        let mut first = item.y_position + item.baseline.unwrap_or(item.height * synth);
         let mut dominant = item.dominant_baseline.map(|baseline| item.y_position + baseline);
         // pyro: when no item of the first row is in a first-baseline group but some are in a last-baseline group,
         // the container's first baseline is their shared (last) baseline, as in Blink (WPT css-flexbox
@@ -1524,7 +1535,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             if let Some(shared) = items
                 .iter()
                 .filter(|item| item.row_indexes.start == first_row && item.participates_in_baseline_alignment())
-                .map(|item| item.y_position + item.last_baseline.unwrap_or(item.height))
+                .map(|item| item.y_position + item.last_baseline.unwrap_or(item.height * synth))
                 .reduce(f32::max)
             {
                 first = shared;
@@ -1541,23 +1552,32 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         // pyro: a table's is its first row's: the lowest baseline of its baseline-aligned cells that have one,
         // else the bottom of the lowest content box of its cells (css-tables-3 § 3.10, CSS 2.1 § 17.5.3).
         if table_rows {
-            let row_cells = || {
-                items.iter().filter(|item| item.row_indexes.start == first_row && item.span(AbstractAxis::Block) == 1)
-            };
-            let lowest = |values: &mut dyn Iterator<Item = f32>| values.reduce(f32::max);
-            let aligned = lowest(&mut row_cells()
-                .filter(|item| item.table_baseline)
-                .filter_map(|item| item.baseline.map(|baseline| item.y_position + baseline)));
-            if let Some(baseline) = aligned.or_else(|| lowest(&mut row_cells().map(|item| item.y_position + item.content_bottom))) {
-                first = baseline;
-            }
-            let aligned_dom = lowest(&mut row_cells()
-                .filter(|item| item.table_baseline)
-                .filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline)));
-            if let Some(baseline) = aligned_dom
-                .or_else(|| lowest(&mut row_cells().filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline))))
-            {
-                dominant = Some(baseline);
+            if first_row > 1 {
+                if let Some((row_start, _)) = table_row_edge_offsets {
+                    // pyro: the table's first row is empty (no cells): its baseline is the empty
+                    // first row's block-start edge (WPT css-tables `baseline-table`).
+                    first = row_start;
+                    dominant = None;
+                }
+            } else {
+                let row_cells = || {
+                    items.iter().filter(|item| item.row_indexes.start == first_row && item.span(AbstractAxis::Block) == 1)
+                };
+                let lowest = |values: &mut dyn Iterator<Item = f32>| values.reduce(f32::max);
+                let aligned = lowest(&mut row_cells()
+                    .filter(|item| item.table_baseline)
+                    .filter_map(|item| item.baseline.map(|baseline| item.y_position + baseline)));
+                if let Some(baseline) = aligned.or_else(|| lowest(&mut row_cells().map(|item| item.y_position + item.content_bottom))) {
+                    first = baseline;
+                }
+                let aligned_dom = lowest(&mut row_cells()
+                    .filter(|item| item.table_baseline)
+                    .filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline)));
+                if let Some(baseline) = aligned_dom
+                    .or_else(|| lowest(&mut row_cells().filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline))))
+                {
+                    dominant = Some(baseline);
+                }
             }
         }
 
@@ -1569,7 +1589,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         };
         let last_row_items = || items.iter().filter(|item| item.row_indexes.end == last_row);
         let item = last_row_items().find(|item| last_group(item)).or_else(|| last_row_items().last()).unwrap();
-        let mut last = item.y_position + item.last_baseline.unwrap_or(item.height);
+        let mut last = item.y_position + item.last_baseline.unwrap_or(item.height * synth);
         let mut dominant_last = item.dominant_last_baseline.map(|baseline| item.y_position + baseline);
         // pyro: when no item of the last row is in a last-baseline group but some are in a first-baseline group,
         // the container's last baseline is their shared (first) baseline, as in Blink: the last row's
@@ -1578,7 +1598,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         if !last_group(item) && !table_rows {
             if let Some(shared) = last_row_items()
                 .filter(|item| item.participates_in_baseline_alignment())
-                .map(|item| item.y_position + item.baseline.unwrap_or(item.height))
+                .map(|item| item.y_position + item.baseline.unwrap_or(item.height * synth))
                 .reduce(f32::max)
             {
                 last = shared;
