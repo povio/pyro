@@ -63498,7 +63498,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
              #[cfg(feature = "tracing")]
              tracing::warn!("No DOM - not resolving");
              return;
-@@ -63,74 +182,213 @@
+@@ -63,74 +182,237 @@
              return;
          }
  
@@ -63539,6 +63539,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +        // deep-nested-inline-size-containers`; Chrome iterates style and layout per container,
 +        // with no pass count). A cycle that never settles stops here.
 +        const MAX_CONTAINER_PASSES: usize = 64;
++        let mut paint_only = false;
 +        for pass in 0..MAX_CONTAINER_PASSES {
 +            // we need to resolve stylist first since it will need to drive our layout bits
 +            self.resolve_stylist(current_time_for_animations);
@@ -63597,12 +63598,26 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 -        #[cfg(debug_assertions)]
 -        self.assert_layout_parents_consistent();
 -        timer.record_time("construct");
-+            // Fix up tree for layout (insert anonymous blocks as necessary, etc)
-+            self.resolve_layout_children();
-+            #[cfg(debug_assertions)]
-+            self.assert_layout_parents_consistent();
-+            timer.record_time("construct");
-+            phase_profile::mark(2, &mut phase_t);
++            // pyro: when an already-laid-out document only has pure paint damage
++            // (e.g. toggling `color`, `background-color`, `border-color`,
++            // `visibility` — no layout, construction, overflow, or stacking
++            // context damage), skip box construction, Taffy layout, rounding,
++            // transform propagation, and geometry_generation bump so layout and
++            // Geometry caches stay warm across non-geometric class/style toggles.
++            let root_damage = self.nodes[root_node_id].damage().unwrap_or_default();
++            if pass == 0
++                && self.incremental_layout
++                && self.nodes.geometry_generation() > 0
++                && !self.has_layout_damage
++                && !self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS)
++                && !self.scroll_markers_dirty
++                && (root_damage.is_empty() || root_damage == style::selector_parser::RestyleDamage::REPAINT)
++            {
++                self.resolve_deferred_tasks();
++                self.flush_pending_style_images();
++                paint_only = true;
++                break;
++            }
  
 -        self.resolve_deferred_tasks();
 -        // Flush background/mask images from style to dedicated storage on the
@@ -63610,6 +63625,16 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 -        // pseudo-element box construction), fetching any not-yet-loaded images.
 -        self.flush_pending_style_images();
 -        timer.record_time("pconstruct");
++            // Fix up tree for layout (insert anonymous blocks as necessary, etc)
++            self.resolve_layout_children();
++            #[cfg(debug_assertions)]
++            self.assert_layout_parents_consistent();
++            timer.record_time("construct");
++            phase_profile::mark(2, &mut phase_t);
+ 
+-        // Next we resolve layout with the data resolved by stlist
+-        self.resolve_layout();
+-        timer.record_time("layout");
 +            self.resolve_deferred_tasks();
 +            // Flush background/mask images from style to dedicated storage on the
 +            // nodes whose style changed (queued by the style traversal and by
@@ -63617,10 +63642,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +            self.flush_pending_style_images();
 +            timer.record_time("pconstruct");
 +            phase_profile::mark(3, &mut phase_t);
- 
--        // Next we resolve layout with the data resolved by stlist
--        self.resolve_layout();
--        timer.record_time("layout");
++
 +            // Next we resolve layout with the data resolved by stlist
 +            self.resolve_layout_in_flush();
 +            // pyro: boxes gone in this layout keep no used `anchor()` px to transition from.
@@ -63684,37 +63706,42 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +        }
          self.nodes.bump_geometry_generation();
  
-         // Resolve transforms
-         let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
-         self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
+-        // Resolve transforms
+-        let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
+-        self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
 -        self.resolve_transforms(root_node_id, resolve_all);
-+        self.resolve_transforms(root_node_id, resolve_all, ContainingTransform::default());
-+        for fo in self.foreign_object_roots() {
-+            self.resolve_transforms(fo, resolve_all, ContainingTransform::default());
++        if !paint_only {
++            // Resolve transforms
++            let resolve_all = self.flags.contains(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
++            self.flags.remove(DocumentFlags::RESOLVE_ALL_TRANSFORMS);
++            self.resolve_transforms(root_node_id, resolve_all, ContainingTransform::default());
++            for fo in self.foreign_object_roots() {
++                self.resolve_transforms(fo, resolve_all, ContainingTransform::default());
++            }
++            // pyro: classic scrollbars (`stylo_taffy::scrollbars`): an `overflow: auto` box's or the
++            // viewport's scrollbar shows when its scrollable overflow (with transforms and
++            // `overflow-clip-margin`, as resolved here) passes its scrollport, and stops showing when
++            // it no longer does with the scrollbar. A change lays the document out again (as Chrome
++            // does), a few times at most.
++            // Only a layout checks them. The first check may add and remove scrollbars; the relayouts
++            // a change makes may add more (the overflow a first bar causes: a 100px box with 95x200
++            // content gets both bars, as in Chrome) but remove none, so the passes end.
++            if self.nodes.classic_scrollbars
++                && std::mem::take(&mut self.layout_ran)
++            {
++                self.resolve_classic_scrollbars(root_node_id, !checked_query_scrollbars);
++                self.layout_ran = false;
++            }
++            // pyro: `content-visibility: auto` relevance with the transforms this pass placed (the
++            // layout passes saw the last ones): a change resolves once more.
++            if !self.cv_resolving && self.update_content_visibility() {
++                self.cv_resolving = true;
++                self.resolve_in_flush(current_time_for_animations);
++                self.cv_resolving = false;
++            }
++            #[cfg(feature = "svg")]
++            self.update_svg_image_documents();
 +        }
-+        // pyro: classic scrollbars (`stylo_taffy::scrollbars`): an `overflow: auto` box's or the
-+        // viewport's scrollbar shows when its scrollable overflow (with transforms and
-+        // `overflow-clip-margin`, as resolved here) passes its scrollport, and stops showing when
-+        // it no longer does with the scrollbar. A change lays the document out again (as Chrome
-+        // does), a few times at most.
-+        // Only a layout checks them. The first check may add and remove scrollbars; the relayouts
-+        // a change makes may add more (the overflow a first bar causes: a 100px box with 95x200
-+        // content gets both bars, as in Chrome) but remove none, so the passes end.
-+        if self.nodes.classic_scrollbars
-+            && std::mem::take(&mut self.layout_ran)
-+        {
-+            self.resolve_classic_scrollbars(root_node_id, !checked_query_scrollbars);
-+            self.layout_ran = false;
-+        }
-+        // pyro: `content-visibility: auto` relevance with the transforms this pass placed (the
-+        // layout passes saw the last ones): a change resolves once more.
-+        if !self.cv_resolving && self.update_content_visibility() {
-+            self.cv_resolving = true;
-+            self.resolve_in_flush(current_time_for_animations);
-+            self.cv_resolving = false;
-+        }
-+        #[cfg(feature = "svg")]
-+        self.update_svg_image_documents();
          timer.record_time("transform");
 +        phase_profile::mark(5, &mut phase_t);
  
@@ -63746,7 +63773,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
  
          // Re-resolve the hover node from the pointer position against the fresh
          // layout. This must run *after* the damage/dirty flags are cleared
-@@ -144,285 +402,2539 @@
+@@ -144,285 +426,2539 @@
          let mut subdoc_is_animating = false;
          for &node_id in &self.sub_document_nodes {
              let node = &mut self.nodes[node_id];
@@ -64637,8 +64664,6 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 -            })
 -            .collect();
 -
--        for result in results {
--            match result.data {
 +            }
 +            at = node.parent;
 +        }
@@ -66485,8 +66510,8 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
 +                .collect()
 +        };
 +
-+        for result in results {
-+            match result.data {
+         for result in results {
+             match result.data {
                  ConstructionTaskResultData::InlineLayout(layout) => {
                      self.nodes[result.node_id].clear_layout_cache();
 -                    self.nodes[result.node_id]
@@ -66497,7 +66522,7 @@ diff --git a/packages/blitz-dom/src/resolve.rs b/packages/blitz-dom/src/resolve.
                  }
              }
          }
-@@ -430,39 +2942,1243 @@
+@@ -430,39 +2966,1243 @@
          self.deferred_construction_nodes.clear();
      }
  

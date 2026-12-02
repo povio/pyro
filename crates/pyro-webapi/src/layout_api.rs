@@ -1580,6 +1580,25 @@ impl ComputedData {
     /// The computed value of `name` for the element or its pseudo-element.
     fn value(&self, name: &str) -> String {
         use pyro_dom::stylo::PseudoArg;
+        if matches!(self.pseudo, PseudoArg::Invalid) {
+            return String::new();
+        }
+        let home = &self.el.page;
+        if !home.is_nested_frame()
+            && home.dom.borrow().owner_document(self.el.id).ok().flatten() == Some(home.document())
+        {
+            return match &self.pseudo {
+                PseudoArg::Element => {
+                    crate::animation_events::observe(home, self.el.id);
+                    home.layout().computed_style_value(&home.dom.borrow(), self.el.id, name)
+                }
+                PseudoArg::Pseudo(pseudo) => {
+                    crate::animation_events::observe(home, self.el.id);
+                    home.layout().computed_pseudo_style_value(&home.dom.borrow(), self.el.id, pseudo, name)
+                }
+                PseudoArg::Invalid => String::new(),
+            };
+        }
         let Some(page) = self.rendered_document() else { return String::new() };
         match &self.pseudo {
             PseudoArg::Element => {

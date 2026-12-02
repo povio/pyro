@@ -156,7 +156,19 @@ where
 }
 
 pub(crate) fn rect_value<'s>(s: &Scope<'s>, page: &Rc<PageDom>, readonly: bool, rect: pyro_dom::layout::Rect) -> JsResult<Value<'s>> {
-    MODULE.helper(s, page, "rectValue", &[s.number(rect.x), s.number(rect.y), s.number(rect.width), s.number(rect.height), s.boolean(readonly)])
+    let args = [s.number(rect.x), s.number(rect.y), s.number(rect.width), s.number(rect.height), s.boolean(readonly)];
+    let realm_id = s.realm_id();
+    let cached = page.rect_value_fn.borrow().get(&realm_id).map(|p| p.get(s));
+    if let Some(f) = cached.and_then(|v| v.as_object()) {
+        return f.call(None, &args);
+    }
+    let module = MODULE.module(s, page)?;
+    let func_val = module.get("rectValue")?;
+    if let Some(f) = func_val.as_object() {
+        page.rect_value_fn.borrow_mut().insert(realm_id, pyro_js::Persistent::new(s, func_val));
+        return f.call(None, &args);
+    }
+    MODULE.helper(s, page, "rectValue", &args)
 }
 
 /// A `SVGRect` (`getBBox()`, `createSVGRect()`): a DOMRect whose members take finite numbers only.
