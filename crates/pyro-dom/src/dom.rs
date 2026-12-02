@@ -3097,9 +3097,9 @@ impl Dom {
         if !matches!(pk, NodeKind::Document(_) | NodeKind::Fragment(_) | NodeKind::Element(_)) {
             return Err(hierarchy("parent cannot have children"));
         }
-        // A detached node (tree_flags == 0) cannot be an ancestor of a
-        // connected or shadow-tree node (tree_flags != 0): skip the ancestor walk.
-        if (self.n(node).tree_flags() != 0 || self.n(parent).tree_flags() == 0)
+        // A disconnected node cannot be a host-including inclusive ancestor of a
+        // connected node (hosts of connected shadow roots are themselves connected).
+        if (self.n(node).is_connected() || !self.n(parent).is_connected())
             && self.is_host_including_inclusive_ancestor(node, parent)
         {
             return Err(hierarchy("the new child contains the parent"));
