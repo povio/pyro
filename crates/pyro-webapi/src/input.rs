@@ -1644,7 +1644,14 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
         // Without a target of its own (or an empty one, as browsers treat it), the first
         // `<base target>`'s.
         let own = dom.get_attribute(el, "target").ok().flatten().filter(|t| !t.is_empty()).map(str::to_owned);
-        let target = own.or_else(|| dom.node_document(el).ok().and_then(|doc| dom.base_target(doc)));
+        let target = own.or_else(|| dom.node_document(el).ok().and_then(|doc| dom.base_target(doc))).map(|t| {
+            // HTML "get an element's target": dangling markup (ASCII tab/newline + '<') resets to "_blank".
+            if t.contains('<') && t.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
+                "_blank".to_owned()
+            } else {
+                t
+            }
+        });
         // HTML "get an element's noopener": rel=noopener/noreferrer, or `_blank` without
         // rel=opener. A link to a named target keeps its opener.
         let rel = dom.get_attribute(el, "rel").ok().flatten().unwrap_or_default();

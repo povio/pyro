@@ -5895,7 +5895,7 @@ fn writes_blocked(page: &PageDom, doc: NodeId) -> bool {
 }
 
 /// `document.open()` (the two-argument form; three arguments open a window).
-pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
+pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, this: Object<'s>, a: Args<'s>) -> JsResult<Value<'s>> {
     let page = n.page();
     if a.len() >= 3 {
         // HTML `document.open(url, name, features)`: the window open steps of the document's
@@ -5909,9 +5909,13 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsR
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
     check_same_origin_for_open(page)?;
-    let document = node_value(s, page, Some(n.id))?;
+    let document = this.value();
     // From a script the active parser is running: no-op.
-    if (page.script_parser_active.get() || writes_to_network_parser(page, n.id)) && page.script_nesting.get() > 0 {
+    if n.id == page.document()
+        && ((page.script_parser_active.get() && page.script_parser_doc.get() == Some(n.id))
+            || writes_to_network_parser(page, n.id))
+        && page.script_nesting.get() > 0
+    {
         return Ok(document);
     }
     open_document(page, n.id)?;
@@ -5956,10 +5960,10 @@ fn open_document(page: &Rc<PageDom>, doc: NodeId) -> JsResult<()> {
     }
     page.written_scripts.borrow_mut().clear();
     page.written_pending.set(None);
-    // Erase all event listeners and handlers of the document's nodes and window.
+    // Erase all event listeners and handlers of the document's shadow-including descendants and window.
     let mut keys: Vec<TargetKey> = {
         let dom = page.dom.borrow();
-        dom.descendants(doc).js()?.filter_map(|id| dom.node_key(id)).collect()
+        dom.shadow_including_nodes(doc).js()?.into_iter().filter_map(|id| dom.node_key(id)).collect()
     };
     // An inactive document has no associated Window. Its creator's
     // listeners belong to the displayed document.
@@ -6091,7 +6095,7 @@ pub(crate) fn document_close<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<
     if !page.script_parser_active.get() || page.script_parser_doc.get() != Some(n.id) {
         return Ok(s.undefined());
     }
-    if page.script_nesting.get() > 0 || writes_blocked(page, n.id) {
+    if (n.id == page.document() && page.script_nesting.get() > 0) || writes_blocked(page, n.id) {
         // From a script the parser is running, or with a written script still
         // to come: close once the outer write returns or the script ran.
         page.script_parser_close.set(true);

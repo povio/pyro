@@ -197,6 +197,7 @@ impl Browser {
                 initiator_origin: Some(initiator),
                 initiator_document,
                 initiator_csp,
+                initiator_base_url: None,
             };
             let _ = b.navigate_frame_with_handling(page, opts, history);
         });

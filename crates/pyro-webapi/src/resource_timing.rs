@@ -756,6 +756,70 @@ fn post_report(poster: Option<&crate::page::RemotePoster>, inbox: &Inbox, page_i
     }
 }
 
+pub(crate) fn push_report(page: &Rc<PageDom>, report: FetchReport) {
+    page.resource_timings.inbox.lock().unwrap_or_else(|e| e.into_inner()).push(report);
+    page.add_finished_fetches();
+}
+
+/// Wraps `sink` to record a `FetchReport` and pass it to `on_report` when the fetch completes
+/// (used for dedicated worker main scripts, whose entry belongs to the creator's timeline).
+pub(crate) fn timed_sink_callback(
+    initiator: Initiator,
+    url: &pyro_net::Url,
+    on_report: impl FnOnce(FetchReport) + Send + 'static,
+    mut sink: ResponseSink,
+) -> ResponseSink {
+    if !matches!(url.scheme(), "http" | "https") {
+        return sink;
+    }
+    let start = Instant::now();
+    let mut report = Some(FetchReport {
+        url: url.as_str().to_owned(),
+        initiator,
+        start,
+        end: start,
+        response: None,
+        render_blocking: false,
+    });
+    let mut on_report = Some(on_report);
+    Box::new(move |event| {
+        match &event {
+            ResponseEvent::Response(head) => {
+                if let Some(report) = report.as_mut() {
+                    report.response = Some(ReportedResponse::of(head));
+                }
+            }
+            ResponseEvent::Finished { encoded_len, decoded_len } => {
+                if let Some(mut report) = report.take() {
+                    report.end = Instant::now();
+                    if let Some(r) = report.response.as_mut() {
+                        r.encoded = *encoded_len;
+                        r.decoded = *decoded_len;
+                    }
+                    if let Some(cb) = on_report.take() {
+                        cb(report);
+                    }
+                }
+            }
+            ResponseEvent::Failed(error) => {
+                if let Some(mut report) = report.take() {
+                    if *error != pyro_net::NetError::Aborted {
+                        report.end = Instant::now();
+                        if !matches!(error, pyro_net::NetError::Decode(_)) {
+                            report.response = None;
+                        }
+                        if let Some(cb) = on_report.take() {
+                            cb(report);
+                        }
+                    }
+                }
+            }
+            ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } | ResponseEvent::Data(_) => {}
+        }
+        sink(event)
+    })
+}
+
 /// `onresourcetimingbufferfull` of a `Performance` object (`target`).
 pub fn buffer_full_handler<'s>(
     s: &pyro_js::Scope<'s>,

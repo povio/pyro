@@ -36,6 +36,19 @@ impl pyro_js::NamedProperties for WindowNamedProperties {
         // their child window, which comes first: iframe, frame, and an object or embed showing a
         // document. An object or embed without one is a named element itself; an iframe or frame
         // without one names nothing.
+        // HTML "document-tree child navigable target name property set": check document-tree child
+        // navigables' target names first (including dynamically set `window.name`). If the first
+        // child with this name is cross-origin, it shadows any later same-origin child with the same name.
+        let mut child_shadowed = false;
+        if let Some(child_win) = page.named_child_window(s, name) {
+            match child_win {
+                Some(window) => {
+                    crate::popup::note_window_access(page, "named");
+                    return Ok(Some(window));
+                }
+                None => child_shadowed = true,
+            }
+        }
         let named = page.dom.borrow().window_named_elements(doc, name).js()?;
         let kinds: Vec<Option<bool>> = {
             let dom = page.dom.borrow();
@@ -53,12 +66,14 @@ impl pyro_js::NamedProperties for WindowNamedProperties {
                 })
                 .collect()
         };
-        for (&el, kind) in named.iter().zip(&kinds) {
-            if kind.is_some() {
-                if let Some(window) = page.frame_window(s, el)? {
-                    // COOP access reporting: another window read a named property of this one.
-                    crate::popup::note_window_access(page, "named");
-                    return Ok(Some(window));
+        if !child_shadowed {
+            for (&el, kind) in named.iter().zip(&kinds) {
+                if kind.is_some() {
+                    if let Some(window) = page.frame_window(s, el)? {
+                        // COOP access reporting: another window read a named property of this one.
+                        crate::popup::note_window_access(page, "named");
+                        return Ok(Some(window));
+                    }
                 }
             }
         }
@@ -494,7 +509,7 @@ where
     def.method("btoa", 1, |s, _w, a| Ok(s.string(&crate::encoding::btoa(&arg_string(&a, 0, "Window.btoa")?)?)));
     def.getter("frameElement", |s, _w| Ok(s.null()));
     def.getter("opener", |s, _w| Ok(s.null()));
-    def.getter("closed", |s, _w| Ok(s.boolean(false)));
+    def.getter("closed", |s, w| Ok(s.boolean(w.page().is_window_closed())));
     // `status`: the empty string until a script sets it (no status bar shows it); a set value
     // reads back, as an own data property of the window.
     def.accessor(
@@ -598,7 +613,12 @@ where
     // embedder decides and closes the page later. No-op elsewhere.
     def.method("close", 0, |s, w, _a| {
         crate::popup::note_window_call(w.page(), "close");
-        w.page().close_window();
+        let page = w.page().clone();
+        if page.is_script_closable() && !page.is_window_closed() {
+            crate::lifecycle::before_unload(&page);
+            page.set_window_closed(true);
+            page.close_window();
+        }
         Ok(s.undefined())
     });
     def.method("postMessage", 1, |s, w, a| post_message_to_self(s, w.page(), &a).map(|()| s.undefined()));
@@ -1458,6 +1478,9 @@ fn bar_prop<'s>(s: &Scope<'s>, page: &Rc<PageDom>, slot: u64) -> JsResult<Value<
         return Ok(existing.value());
     }
     let obj = s.wrap::<BarProp>(std::cell::RefCell::new(Rc::downgrade(page)), Some(key))?;
+    if let Some(slot_entry) = page.bar_props.borrow_mut().get_mut((slot.saturating_sub(5)) as usize) {
+        *slot_entry = Some(pyro_js::Persistent::new(s, obj.value()));
+    }
     Ok(obj.value())
 }
 

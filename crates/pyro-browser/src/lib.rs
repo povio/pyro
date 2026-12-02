@@ -268,6 +268,9 @@ pub struct NavigateOpts {
     /// policy), not its parent's or its creator's. `None`: no document started it (the address bar, a
     /// traversal, a frame's `src`, whose initiator is the embedder) or the URL is not local.
     pub initiator_csp: Option<std::sync::Arc<pyro_webapi::csp::InheritedCsp>>,
+    /// The document base URL of the initiator (for `about:blank`) or parent (for `about:srcdoc`),
+    /// snapshotted when the navigation starts or restored from history (`DocFacts::about_base_url`).
+    pub initiator_base_url: Option<String>,
 }
 
 /// [`NavigateOpts::initiator_csp`] of a navigation to `url` that `initiator`'s document starts: its
@@ -289,6 +292,7 @@ impl NavigateOpts {
             initiator_origin: None,
             initiator_document: None,
             initiator_csp: None,
+            initiator_base_url: None,
         }
     }
 }
@@ -2155,6 +2159,7 @@ impl Browser {
                 initiator_origin: None,
                 initiator_document: None,
                 initiator_csp: None,
+                initiator_base_url: None,
             },
         )?;
         Ok(id)
@@ -2316,6 +2321,9 @@ impl Browser {
         if let Some(p) = self.page_mut(page) {
             p.script_closable = true;
             p.popup_creator = Some(opener);
+            if let Some(dom) = &p.main_frame.page_dom {
+                dom.set_script_closable(true);
+            }
         }
         // Opening a popup transfers top-level window focus away from the opener.
         if let Some(opener_host) = self.page(opener).map(|p| p.frames.clone()) {
@@ -2838,7 +2846,7 @@ impl Browser {
             if let Some((frame_id, html)) = self.srcdoc_of(page) {
                 self.cancel_pending_document(page);
                 let referrer = opts.referrer.clone().unwrap_or_default();
-                return self.begin_srcdoc(page, frame_id, html, referrer, history);
+                return self.begin_srcdoc(page, frame_id, html, referrer, opts.initiator_base_url, history);
             }
         }
         let loader_id = LoaderId(format!("{:032X}", self.next()));
@@ -3123,9 +3131,24 @@ impl Browser {
             sandbox.opaque |= flags.opaque;
         }
         self.doc_mut(page).ok_or(JsError::ContextDestroyed)?.main_frame.sandbox = sandbox;
-        let inherit_url = (matches_about_blank(&opts.url) || opts.url == "about:srcdoc") && inherit_from.is_some();
+        let is_blank = matches_about_blank(&opts.url);
+        let is_srcdoc = opts.url == "about:srcdoc";
+        let popup_about = if is_blank && page.child.is_none() {
+            self.page(page.page)
+                .and_then(|p| p.popup.as_ref().and_then(|t| t.take_navigator_about_base(&opts.url)))
+        } else {
+            None
+        };
+        let inherit_url = (is_blank || is_srcdoc) && inherit_from.is_some();
         let actual_origin = if sandbox.opaque {
             "null".to_string()
+        } else if let Some((ref nav_origin, _)) = popup_about {
+            nav_origin.clone()
+        } else if is_blank && opts.initiator_base_url.is_some() {
+            opts.initiator_origin
+                .clone()
+                .or_else(|| inherit_from.as_ref().map(|c| c.0.clone()))
+                .unwrap_or_else(|| origin.to_string())
         } else if inherit_url {
             inherit_from.as_ref().expect("creator").0.clone()
         } else {
@@ -3133,7 +3156,15 @@ impl Browser {
         };
         let token =
             if inherit_url && !sandbox.opaque { inherit_from.as_ref().expect("creator").1 } else { self.next() };
-        let base_url = if inherit_url { inherit_from.as_ref().expect("creator").2.clone() } else { opts.url.clone() };
+        let base_url = if let Some((_, nav_base)) = popup_about {
+            nav_base
+        } else if (is_blank || is_srcdoc) && opts.initiator_base_url.is_some() {
+            opts.initiator_base_url.clone().unwrap()
+        } else if inherit_url {
+            inherit_from.as_ref().expect("creator").2.clone()
+        } else {
+            opts.url.clone()
+        };
         let previous_origin = self.doc(page).map(|d| d.main_frame.origin.clone());
         {
             let mut state = self.doc_mut(page).ok_or(JsError::ContextDestroyed)?;
@@ -3143,6 +3174,9 @@ impl Browser {
         }
         self.sync_root(page.page);
         let page_dom = self.create_document_bindings(page, &opts.url, &loader_id)?;
+        if page.child.is_none() && self.page(page.page).is_some_and(|p| p.script_closable) {
+            page_dom.set_script_closable(true);
+        }
         // Sub-resources of an external layout engine resolve against the
         // document's base (a srcdoc document inherits its parent's).
         page_dom.set_base_url(&base_url);
@@ -3232,6 +3266,9 @@ impl Browser {
             p.nav.commit_document_at(&opts.url, entry_url, history, None);
             if entry_url.starts_with("blob:") || entry_url.starts_with("data:") || entry_url.starts_with("about:") {
                 p.nav.set_current_local_required_csp(p.required_csp.clone());
+            }
+            if is_srcdoc || is_blank {
+                p.nav.set_current_about_base_url(Some(base_url.clone()));
             }
             p.nav.set_document(Some((page_dom.dom.clone(), page_dom.document())));
             p.nav.set_page_dom(&page_dom);

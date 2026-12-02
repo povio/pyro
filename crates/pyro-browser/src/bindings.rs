@@ -824,6 +824,9 @@ impl PageHooks for Hooks {
             Some(ancestor) => ancestor?,
             None => host.named_frame(self.page, name)?,
         };
+        if let Some(child) = key.child {
+            host.set_child_opener(child, self.page);
+        }
         match host.window_value(scope, self.page, key) {
             Ok(v) => Some(v),
             Err(e) => {
@@ -848,6 +851,29 @@ impl PageHooks for Hooks {
                 scope.report_exception(&e);
                 None
             }
+        }
+    }
+
+    fn named_child_window<'s>(&self, scope: &pyro_js::Scope<'s>, name: &str) -> Option<Option<pyro_js::Value<'s>>> {
+        if name.is_empty() {
+            return None;
+        }
+        let host = self.frames.upgrade()?;
+        if !host.matches(self.page, &self.loader) {
+            return None;
+        }
+        let child = host
+            .document_tree_child_keys(self.page)
+            .into_iter()
+            .find(|&c| !host.container_removed(c) && host.with_frame(c, |f| f.name == name).unwrap_or(false))?;
+        let has_name_attr = host
+            .with_frame(child, |f| f.owner)
+            .flatten()
+            .is_some_and(|owner| host.dom.borrow().get_attribute(owner, "name").ok().flatten() == Some(name));
+        if has_name_attr || host.same_origin_domain(self.page, child) {
+            host.window_value(scope, self.page, child).ok().map(Some)
+        } else {
+            Some(None)
         }
     }
 
@@ -1588,6 +1614,11 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                     Some((target, dom, guard))
                 });
         }
+        let initiator_base_url = b.doc(page).and_then(|p| {
+            p.main_frame.page_dom.as_ref().and_then(|dom| {
+                dom.dom.borrow().document_base_url(dom.document()).ok().map(str::to_owned)
+            })
+        });
         let navigated = b.navigate_frame_with_handling(
             target,
             NavigateOpts {
@@ -1610,6 +1641,7 @@ fn run_navigation(b: &mut Browser, task: NavigationTask, stops: Option<u64>, mut
                 initiator_origin: Some(b.doc(page).map_or_else(|| "null".into(), |p| p.main_frame.origin.clone())),
                 initiator_document: b.doc(page).and_then(|p| p.main_frame.page_dom.as_ref().map(|dom| dom.id())),
                 initiator_csp,
+                initiator_base_url,
             },
             if request.replace { crate::HistoryHandling::Replace } else { crate::HistoryHandling::Push },
         )

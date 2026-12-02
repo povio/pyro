@@ -515,6 +515,7 @@ impl EngineHost {
             initiator_origin: None,
             initiator_document: None,
             initiator_csp: None,
+            initiator_base_url: None,
         };
         let result = if native.parent.is_some() {
             self.thread.browser.navigate_frame(page_id, &frame, opts)

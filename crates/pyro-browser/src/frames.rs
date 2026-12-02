@@ -310,6 +310,8 @@ pub(crate) struct FrameHost {
     /// For a popup made by `window.open` (`prebuild_popup`): the frame of the opener page whose
     /// document called it, which the popup's `opener` is (a child frame's window, not the top's).
     pub(crate) opener_frame: Cell<Option<FrameKey>>,
+    /// Opener set on a child frame by `window.open(url, frameName)` (HTML embedded-opener).
+    pub(crate) child_openers: RefCell<std::collections::HashMap<u64, FrameKey>>,
     /// For such a popup, the ticket through which the opener's document
     /// reaches it (its `window.open` result is `event.source` there).
     pub(crate) popup: RefCell<Option<Rc<pyro_webapi::PopupTicket>>>,
@@ -615,6 +617,7 @@ impl FrameHost {
             // Its `window.opener` from the start (`Browser::adopt_popup` sets it again).
             opener: RefCell::new(Some(Rc::downgrade(self))),
             opener_frame: Cell::new(Some(opener)),
+            child_openers: RefCell::new(std::collections::HashMap::new()),
             popup: RefCell::new(None),
             creator_secure: Cell::new(None),
             creator_csp: RefCell::new(None),
@@ -730,6 +733,7 @@ impl FrameHost {
             shield_class: Cell::new(browser.engine.register::<WindowShield>()),
             opener: RefCell::new(None),
             opener_frame: Cell::new(None),
+            child_openers: RefCell::new(std::collections::HashMap::new()),
             popup: RefCell::new(None),
             creator_secure: Cell::new(None),
             creator_csp: RefCell::new(None),
@@ -2333,10 +2337,29 @@ impl FrameHost {
         s: &pyro_js::Scope<'s>,
         key: FrameKey,
     ) -> pyro_js::JsResult<pyro_js::Value<'s>> {
-        if key.child.is_some() {
-            return Ok(s.null());
+        if let Some(child) = key.child {
+            let opener = self.child_openers.borrow().get(&child).copied();
+            return match opener {
+                Some(opener_key) => self.window_value(s, key, opener_key),
+                None => Ok(s.null()),
+            };
         }
         self.opener_window_as(s, key)
+    }
+
+    pub(crate) fn set_child_opener(&self, child: u64, opener: FrameKey) {
+        self.child_openers.borrow_mut().insert(child, opener);
+    }
+
+    pub(crate) fn clear_opener(&self, key: FrameKey) {
+        if let Some(child) = key.child {
+            self.child_openers.borrow_mut().remove(&child);
+        } else {
+            *self.opener.borrow_mut() = None;
+            if let Some(ticket) = self.popup.borrow().as_ref() {
+                ticket.clear_opener();
+            }
+        }
     }
 
     /// `window.opener` of this page's top-level window, as the window `mine` of this page (the realm
@@ -2586,8 +2609,50 @@ fn cross_window<'s>(
             return Ok(proxy);
         }
     }
+    let dynamic_source = data.source;
+    let dynamic_host = data.host.clone();
+    let dynamic_target = data.target;
     let stand_in = s.wrap::<CrossWindow>(data, Some(key))?;
-    let proxy = s.cross_origin_window(stand_in)?;
+    let proxy = if let Some(source) = dynamic_source {
+        let th = dynamic_host.clone();
+        let target_fn = s.function("", move |s, _, _| {
+            let Some(host) = th.upgrade() else { return Ok(s.string("null")) };
+            if host.same_origin_domain(source, dynamic_target) {
+                let world = host.world_of(source, s.realm().id()).ok().flatten();
+                if let Ok(realm) = host.realm(dynamic_target, world.as_deref()) {
+                    if let Ok(ts) = realm.scope() {
+                        return Ok(s.rehome(ts.global().value()));
+                    }
+                }
+            }
+            let origin = host.with_frame(dynamic_target, frame_origin_key).unwrap_or_else(|| "null".into());
+            Ok(s.string(&origin))
+        })?;
+        let ch = dynamic_host;
+        let child_fn = s.function("", move |s, _, a| {
+            let Some(host) = ch.upgrade() else { return Ok(s.undefined()) };
+            let name = a.get(0).to_string()?;
+            let child = if let Ok(index) = name.parse::<usize>() {
+                host.document_tree_child_keys(dynamic_target).get(index).copied()
+            } else {
+                host.named_child(dynamic_target, &name)
+            };
+            match child {
+                Some(key) => host.window_value(s, source, key),
+                None => Ok(s.undefined()),
+            }
+        })?;
+        let deny_fn = s.function("", |_s, _, a| {
+            let name = a.get(0).to_string().unwrap_or_default();
+            Err(JsError::dom(
+                "SecurityError",
+                format!("Blocked a frame from accessing property \"{name}\" of a cross-origin window."),
+            ))
+        })?;
+        s.window_proxy(stand_in, target_fn, child_fn, deny_fn)?
+    } else {
+        s.cross_origin_window(stand_in)?
+    };
     s.set_hidden(stand_in, PROXY, proxy.value())?;
     Ok(proxy.value())
 }
@@ -3344,7 +3409,11 @@ impl Browser {
             if canceled {
                 Ok(())
             } else {
-                self.begin_srcdoc(key, frame.id.clone(), html, parent.url, handling).map(|_| ())
+                let about_base = parent
+                    .page_dom
+                    .as_ref()
+                    .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned));
+                self.begin_srcdoc(key, frame.id.clone(), html, parent.url, about_base, handling).map(|_| ())
             }
         } else {
             let has_src = src.is_some();
@@ -3523,6 +3592,10 @@ impl Browser {
                         initiator_document: None,
                         // (Its policies are the parent's, which a local-scheme document takes by default.)
                         initiator_csp: None,
+                        initiator_base_url: parent
+                            .page_dom
+                            .as_ref()
+                            .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned)),
                     },
                     handling,
                 )
@@ -3720,6 +3793,7 @@ impl Browser {
         frame_id: FrameId,
         html: String,
         referrer: String,
+        about_base_url: Option<String>,
         history: HistoryHandling,
     ) -> Result<LoaderId, JsError> {
         let loader = LoaderId(format!("{:032X}", self.next()));
@@ -3734,6 +3808,7 @@ impl Browser {
             initiator_origin: None,
             initiator_document: None,
             initiator_csp: None,
+            initiator_base_url: about_base_url,
         };
         self.emit(
             key.page,
@@ -3823,6 +3898,7 @@ impl Browser {
             initiator_origin: None,
             initiator_document: None,
             initiator_csp: None,
+            initiator_base_url: None,
         };
         self.emit(
             key.page,

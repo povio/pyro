@@ -289,6 +289,8 @@ pub(crate) enum Up {
     /// A shared worker refused the connection of the `SharedWorker` object this token names (its embedder
     /// policy is not compatible with the connecting document's).
     ConnectRefused(u64),
+    /// Resource Timing entry for a dedicated worker's main script, delivered to its creator.
+    ResourceTiming(crate::resource_timing::FetchReport),
 }
 
 enum State {
@@ -513,6 +515,9 @@ impl WorkerInner {
             Up::Closed => self.finish(),
             Up::Violations(violations) => crate::csp::report(&page, violations, None),
             Up::ConnectRefused(_) => {}
+            Up::ResourceTiming(report) => {
+                crate::resource_timing::push_report(&page, report);
+            }
         }
     }
 }
