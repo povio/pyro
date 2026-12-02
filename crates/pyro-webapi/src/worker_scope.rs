@@ -2419,6 +2419,7 @@ impl JsClass for WorkerNavigator {
         def.getter("connection", |s, _ua| crate::network_information::connection(s, &crate::target::page_of(s)?));
         // [SecureContext]: removed from the prototype of a non-secure worker (`install_worker_realm`).
         def.getter("deviceMemory", |s, _ua| Ok(s.number(crate::network_information::device_memory())));
+        def.getter("userAgentData", |s, _ua| crate::navigator_extras::member(s, &crate::target::page_of(s)?, "userAgentData"));
         def.promise_method("setAppBadge", 0, |s, _ua, a| crate::window::set_app_badge(s, a));
         def.promise_method("clearAppBadge", 0, |s, _ua, _a| crate::window::resolved_undefined(s));
     }

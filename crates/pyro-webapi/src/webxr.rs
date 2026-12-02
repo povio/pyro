@@ -44,6 +44,15 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         if let Ok(el) = crate::node::node_arg(s, a.get(0), "markDrawn") {
             let page = crate::target::page_of(s)?;
             page.webgl_drawn_canvases.borrow_mut().insert(el);
+            let w = a.get(2).to_number().unwrap_or(0.0) as u32;
+            let h = a.get(3).to_number().unwrap_or(0.0) as u32;
+            if w > 0 && h > 0 {
+                if let Ok(Some(bytes)) = crate::encoding::buffer_source_bytes(s, a.get(1)) {
+                    if bytes.len() == (w as usize) * (h as usize) * 4 {
+                        page.webgl_bitmaps.borrow_mut().insert(el, (w, h, std::sync::Arc::new(bytes)));
+                    }
+                }
+            }
         }
         Ok(s.undefined())
     })?;

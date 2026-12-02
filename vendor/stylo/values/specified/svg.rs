@@ -13,7 +13,8 @@ use crate::values::specified::LengthPercentage;
 use crate::values::specified::SVGPathData;
 use crate::values::specified::color::Color;
 use crate::values::specified::url::SpecifiedUrl;
-use crate::values::specified::{NonNegativeLengthPercentage, Opacity};
+use crate::values::specified::{NonNegativeLengthPercentage, NonNegativeNumber, Number, Opacity};
+use crate::values::computed::{self, Context, ToComputedValue};
 use cssparser::{Parser, Token};
 use std::fmt::{self, Write};
 use style_traits::{CommaWithSpace, CssWriter, ParseError, Separator};
@@ -22,14 +23,106 @@ use style_traits::{StyleParseErrorKind, ToCss};
 /// Specified SVG Paint value
 pub type SVGPaint = generic::GenericSVGPaint<Color, SpecifiedUrl>;
 
+/// `<length> | <percentage> | <number>` (preserves unitless `<number>` including `calc(3)` for
+/// specified serialization, while computing to `<length-percentage>` in user units).
+#[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
+pub enum SVGLengthOrNumber<LP, N> {
+    /// `<length-percentage>`
+    LengthPercentage(LP),
+    /// `<number>`
+    Number(N),
+}
+
+impl ToComputedValue for SVGLengthOrNumber<NonNegativeLengthPercentage, NonNegativeNumber> {
+    type ComputedValue = computed::NonNegativeLengthPercentage;
+
+    fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
+        match self {
+            Self::LengthPercentage(lp) => lp.to_computed_value(context),
+            Self::Number(n) => {
+                let px = n.to_computed_value(context).0.max(0.0);
+                crate::values::generics::NonNegative(
+                    computed::LengthPercentage::new_length(computed::CSSPixelLength::new(px)),
+                )
+            }
+        }
+    }
+
+    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
+        Self::LengthPercentage(ToComputedValue::from_computed_value(computed))
+    }
+}
+
 /// <length> | <percentage> | <number> | context-value
-pub type SVGLength = generic::GenericSVGLength<LengthPercentage>;
+#[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
+pub enum SVGLength {
+    /// `<length-percentage>`
+    LengthPercentage(LengthPercentage),
+    /// `<number>`
+    Number(Number),
+    /// `context-value`
+    ContextValue,
+}
+
+impl ToComputedValue for SVGLength {
+    type ComputedValue = computed::SVGLength;
+
+    fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
+        match self {
+            Self::LengthPercentage(lp) => generic::SVGLength::LengthPercentage(lp.to_computed_value(context)),
+            Self::Number(n) => generic::SVGLength::LengthPercentage(
+                computed::LengthPercentage::new_length(computed::CSSPixelLength::new(n.to_computed_value(context))),
+            ),
+            Self::ContextValue => generic::SVGLength::ContextValue,
+        }
+    }
+
+    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
+        match computed {
+            generic::SVGLength::LengthPercentage(lp) => Self::LengthPercentage(ToComputedValue::from_computed_value(lp)),
+            generic::SVGLength::ContextValue => Self::ContextValue,
+        }
+    }
+}
 
 /// A non-negative version of SVGLength.
-pub type SVGWidth = generic::GenericSVGLength<NonNegativeLengthPercentage>;
+#[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
+pub enum SVGWidth {
+    /// `<length-percentage>`
+    LengthPercentage(NonNegativeLengthPercentage),
+    /// `<number>`
+    Number(NonNegativeNumber),
+    /// `context-value`
+    ContextValue,
+}
+
+impl ToComputedValue for SVGWidth {
+    type ComputedValue = computed::SVGWidth;
+
+    fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
+        match self {
+            Self::LengthPercentage(lp) => generic::SVGLength::LengthPercentage(lp.to_computed_value(context)),
+            Self::Number(n) => {
+                let px = n.to_computed_value(context).0.max(0.0);
+                generic::SVGLength::LengthPercentage(crate::values::generics::NonNegative(
+                    computed::LengthPercentage::new_length(computed::CSSPixelLength::new(px)),
+                ))
+            }
+            Self::ContextValue => generic::SVGLength::ContextValue,
+        }
+    }
+
+    fn from_computed_value(computed: &Self::ComputedValue) -> Self {
+        match computed {
+            generic::SVGLength::LengthPercentage(lp) => Self::LengthPercentage(ToComputedValue::from_computed_value(lp)),
+            generic::SVGLength::ContextValue => Self::ContextValue,
+        }
+    }
+}
 
 /// [ <length> | <percentage> | <number> ]# | context-value
-pub type SVGStrokeDashArray = generic::GenericSVGStrokeDashArray<NonNegativeLengthPercentage>;
+pub type SVGStrokeDashArray =
+    generic::GenericSVGStrokeDashArray<SVGLengthOrNumber<NonNegativeLengthPercentage, NonNegativeNumber>>;
 
 /// Whether the `context-value` value is enabled.
 pub fn is_context_value_enabled() -> bool {
@@ -37,18 +130,21 @@ pub fn is_context_value_enabled() -> bool {
 }
 
 macro_rules! parse_svg_length {
-    ($ty:ty, $lp:ty) => {
+    ($ty:ty, $lp:ty, $num:ty) => {
         impl Parse for $ty {
             fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+                if let Ok(n) = input.try_parse(|i| <$num>::parse(context, i)) {
+                    return Ok(Self::Number(n));
+                }
                 if let Ok(lp) =
-                    input.try_parse(|i| <$lp>::parse_quirky(context, i, AllowQuirks::Always))
+                    input.try_parse(|i| <$lp>::parse_quirky(context, i, AllowQuirks::No))
                 {
-                    return Ok(generic::SVGLength::LengthPercentage(lp));
+                    return Ok(Self::LengthPercentage(lp));
                 }
 
                 try_match_ident_ignore_ascii_case! { input,
                     "context-value" if is_context_value_enabled() => {
-                        Ok(generic::SVGLength::ContextValue)
+                        Ok(Self::ContextValue)
                     },
                 }
             }
@@ -56,14 +152,18 @@ macro_rules! parse_svg_length {
     };
 }
 
-parse_svg_length!(SVGLength, LengthPercentage);
-parse_svg_length!(SVGWidth, NonNegativeLengthPercentage);
+parse_svg_length!(SVGLength, LengthPercentage, Number);
+parse_svg_length!(SVGWidth, NonNegativeLengthPercentage, NonNegativeNumber);
 
 impl Parse for SVGStrokeDashArray {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
         if let Ok(values) = input.try_parse(|i| {
             CommaWithSpace::parse(i, |i| {
-                NonNegativeLengthPercentage::parse_quirky(context, i, AllowQuirks::Always)
+                if let Ok(n) = i.try_parse(|i| NonNegativeNumber::parse(context, i)) {
+                    return Ok(SVGLengthOrNumber::Number(n));
+                }
+                NonNegativeLengthPercentage::parse_quirky(context, i, AllowQuirks::No)
+                    .map(SVGLengthOrNumber::LengthPercentage)
             })
         }) {
             return Ok(generic::SVGStrokeDashArray::Values(values.into()));

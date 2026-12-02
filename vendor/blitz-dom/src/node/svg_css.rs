@@ -2364,6 +2364,20 @@ impl<'a> Writer<'a> {
         let motion = !matches!(style.get_box().offset_path, style::values::generics::motion::GenericOffsetPath::None);
         let resolved = match resolved {
             ResolvedTransform::Flat(_) if motion => {
+                let url_path = match &style.get_box().offset_path {
+                    style::values::generics::motion::GenericOffsetPath::OffsetPath { path, .. } => match &**path {
+                        style::values::generics::motion::GenericOffsetPathFunction::Url(url) => url
+                            .url()
+                            .and_then(|u| u.fragment())
+                            .map(str::to_owned)
+                            .and_then(|frag| self.element_node(&frag))
+                            .and_then(|n| n.element_data())
+                            .and_then(crate::resolve::svg_shape_to_bezpath),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                let _url_path = url_path.map(|p| crate::resolve::MotionUrlPath::set(Some(p)));
                 let mut real = style.get_box().clone();
                 if !author.contains(&LonghandId::TransformOrigin) {
                     real.transform_origin = box_styles.transform_origin.clone();

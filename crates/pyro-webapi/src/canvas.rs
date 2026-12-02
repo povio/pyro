@@ -3879,6 +3879,10 @@ impl PageDom {
                 out.push((*canvas, w, h, rgba));
             }
         }
+        // WebGL canvases that presented a default drawing buffer.
+        for (canvas, (w, h, rgba)) in self.webgl_bitmaps.borrow().iter() {
+            out.push((*canvas, *w, *h, rgba.clone()));
+        }
         out
     }
 }
