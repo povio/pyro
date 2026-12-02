@@ -192,6 +192,8 @@ pub struct PageDom {
     /// How many windows that keep their opener this document's script has opened (`window.open` with
     /// a popup ticket): a prerender activation compares it before and after `pageswap`'s listeners.
     kept_opener_popups: Cell<u32>,
+    /// User-activation flag for an impending cross-page named-popup navigation (`Sec-Fetch-User`).
+    next_navigation_user_activated: Cell<Option<bool>>,
     pub(crate) selectors: RefCell<SelectorCache>,
     /// Attribute and tag names by JavaScript string identity (see `names`).
     pub(crate) names: crate::names::NameTable,
@@ -1346,6 +1348,7 @@ impl PageDom {
             revealed: Cell::new(false),
             inbound_transition: Cell::new(None),
             kept_opener_popups: Cell::new(0),
+            next_navigation_user_activated: Cell::new(None),
             selectors: RefCell::new(SelectorCache::default()),
             names: Default::default(),
             collection_members: RefCell::default(),
@@ -1820,6 +1823,14 @@ impl PageDom {
     /// How many windows with an opener this document has opened so far.
     pub fn kept_opener_popups(&self) -> u32 {
         self.kept_opener_popups.get()
+    }
+
+    pub fn set_next_navigation_user_activated(&self, v: bool) {
+        self.next_navigation_user_activated.set(Some(v));
+    }
+
+    pub fn take_next_navigation_user_activated(&self) -> Option<bool> {
+        self.next_navigation_user_activated.take()
     }
 
     /// Frees the old state still waiting for `pagereveal` (it expired: the document never revealed).
