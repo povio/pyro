@@ -364,17 +364,39 @@ impl BaseDocument {
         let endpoint = sizes.0.prepared_size();
         let size = sizes.1.prepared_size();
         let keyword = |value: &Size| matches!(value, Size::Auto | Size::MinContent | Size::MaxContent | Size::FitContent | Size::Stretch);
-        let intrinsic_calculation = matches!(endpoint, Size::CalcSizeAuto(_) | Size::CalcSizeMinContent(_) | Size::CalcSizeMaxContent(_) | Size::CalcSizeFitContent(_) | Size::CalcSizeStretch(_));
-        if keyword(size) && endpoint != size && (keyword(endpoint) || intrinsic_calculation) {
+        if keyword(size) && endpoint != size {
             let parent = node.layout_parent.get()?;
             let layout = self.physical_unrounded_layout(parent);
             let available = if width { layout.content_box_width() } else { layout.content_box_height() };
             return self.sampled_basis_in_block_flow(node_id, width, Some(available), size);
         }
+        if let Size::LengthPercentage(lp) = size {
+            if endpoint != size {
+                let parent = self.get_node(node.layout_parent.get()?)?;
+                let parent_style = parent.primary_styles()?;
+                let parent_position = parent_style.get_position();
+                let layout = self.physical_unrounded_layout(parent.id);
+                let available = if width {
+                    layout.content_box_width()
+                } else if matches!(&parent_position.height, Size::LengthPercentage(l) if l.0.to_length().is_some()) {
+                    layout.content_box_height()
+                } else {
+                    return None;
+                };
+                let node_layout = self.physical_unrounded_layout(node_id);
+                let floor = if live.box_sizing != BoxSizing::BorderBox { 0.0 } else if width {
+                    node_layout.padding.left + node_layout.padding.right + node_layout.border.left + node_layout.border.right
+                } else {
+                    node_layout.padding.top + node_layout.padding.bottom + node_layout.border.top + node_layout.border.bottom
+                };
+                return Some(lp.0.resolve(CSSPixelLength::new(available)).px().max(floor));
+            }
+        }
         let matching_keyword = matches!((endpoint, size),
             (Size::Auto, Size::CalcSizeAuto(_)) | (Size::MinContent, Size::CalcSizeMinContent(_)) |
             (Size::MaxContent, Size::CalcSizeMaxContent(_)) | (Size::FitContent, Size::CalcSizeFitContent(_)));
-        if matching_keyword || matches!(endpoint, Size::LengthPercentage(_)) {
+        let fallback_calc = node.layout_data().calc_size_inputs[usize::from(!width)].is_none();
+        if matching_keyword || matches!(endpoint, Size::LengthPercentage(_)) || fallback_calc {
             use style::values::computed::MaxSize;
             let (minimum, maximum) = if width { (&live.min_width, &live.max_width) } else { (&live.min_height, &live.max_height) };
             if !minimum.is_auto() { return None; }
@@ -399,7 +421,7 @@ impl BaseDocument {
             let floor = if live.box_sizing != BoxSizing::BorderBox { 0.0 } else if width {
                 layout.padding.left + layout.padding.right + layout.border.left + layout.border.right
             } else { layout.padding.top + layout.padding.bottom + layout.border.top + layout.border.bottom };
-            return Some(calculation.0.resolve_size_with_optional_basis(CSSPixelLength::new(basis), percent.map(CSSPixelLength::new))?.px().min(ceiling).max(floor));
+            return Some(calculation.0.resolve_size(CSSPixelLength::new(basis), CSSPixelLength::new(percent.unwrap_or_default())).px().min(ceiling).max(floor));
         }
         let (mut basis, percent, min, max) = node.layout_data().calc_size_inputs[usize::from(!width)]?;
         let calculation = match (sizes.0.prepared_size(), sizes.1.prepared_size()) {
@@ -433,13 +455,21 @@ impl BaseDocument {
                 && !values.get_column().is_multicol() && values.get_box().used_containment().is_empty()
                 && values.clone_overflow_x() == Overflow::Visible && values.clone_overflow_y() == Overflow::Visible
         };
+        let inline_block = |values: &ComputedValues| {
+            let display = values.clone_display();
+            display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::FlowRoot
+                && values.clone_position() == Position::Static && !values.clone_float().is_floating()
+                && values.writing_mode.is_horizontal() && values.effective_zoom.value() == 1.0
+                && !values.get_column().is_multicol() && values.get_box().used_containment().is_empty()
+                && values.clone_overflow_x() == Overflow::Visible && values.clone_overflow_y() == Overflow::Visible
+        };
         let node = self.get_node(id)?;
         let parent = self.get_node(node.layout_parent.get()?)?;
         let live = node.primary_styles()?;
         let container = parent.primary_styles()?;
         let position = live.get_position();
         let element = node.element_data()?;
-        if !block(&live) || !block(&container) || crate::layout::replaced::is_replaced(element)
+        if (!block(&live) && !(!width && inline_block(&live))) || !block(&container) || crate::layout::replaced::is_replaced(element)
             || matches!(element.name.local.as_ref(), "html" | "body" | "input" | "button" | "textarea" | "select" | "fieldset" | "legend" | "meter" | "progress")
             || !matches!(position.aspect_ratio.ratio, PreferredRatio::None)
         { return None; }
@@ -470,13 +500,24 @@ impl BaseDocument {
         }
         if node.flags.is_inline_root() { return None; }
         let children = node.layout_children.borrow();
-        let [child_id] = children.as_deref()? else { return None };
+        let children = children.as_deref()?;
+        let allows_max = |maximum: &MaxSize| matches!(maximum, MaxSize::None) || matches!(size, Size::CalcSizeMaxContent(_)) && matches!(maximum, MaxSize::LengthPercentage(value) if value.0.to_length().is_some());
+        if children.is_empty() {
+            if width {
+                if !position.min_width.is_auto() || !allows_max(&position.max_width) { return None; }
+                let inset = layout.padding.left + layout.padding.right + layout.border.left + layout.border.right;
+                return Some(if border_box { inset } else { 0.0 });
+            }
+            if !position.min_height.is_auto() || !allows_max(&position.max_height) { return None; }
+            let inset = layout.padding.top + layout.padding.bottom + layout.border.top + layout.border.bottom;
+            return Some(if border_box { inset } else { 0.0 });
+        }
+        let [child_id] = children else { return None };
         let child = self.get_node(*child_id)?;
         let child_style = child.primary_styles()?;
         let child_position = child_style.get_position();
         let margins = child_style.get_margin();
         let zero_margin = |value: &Margin| matches!(value, Margin::LengthPercentage(value) if !value.has_percentage() && value.resolve(CSSPixelLength::new(0.0)).px() == 0.0);
-        let allows_max = |maximum: &MaxSize| matches!(maximum, MaxSize::None) || matches!(size, Size::CalcSizeMaxContent(_)) && matches!(maximum, MaxSize::LengthPercentage(value) if value.0.to_length().is_some());
         if !block(&child_style) || child_style.clone_clear() != style::computed_values::clear::T::None { return None; }
         if width {
             let padding = child_style.get_padding();
