@@ -1071,8 +1071,10 @@ where
         return KleeneValue::True;
     };
     context.nest(|context| {
-        context.with_featureless(false, |context| {
-            matches_complex_selector(selector.iter(), element, context, rightmost)
+        context.with_shadow_host::<_, E, _>(None, |context| {
+            context.with_featureless(false, |context| {
+                matches_complex_selector(selector.iter(), element, context, rightmost)
+            })
         })
     })
 }
@@ -1092,22 +1094,24 @@ where
         return KleeneValue::False;
     }
     context.nest(|context| {
-        context.with_featureless(false, |context| {
-            let mut current = Some(element);
-            while let Some(candidate) = current {
-                let matched = matches_complex_selector(selector.iter(), candidate, context, rightmost);
-                if matched != KleeneValue::False {
-                    return matched;
-                }
-                current = candidate.parent_element().or_else(|| {
-                    if candidate.parent_node_is_shadow_root() {
-                        candidate.containing_shadow_host()
-                    } else {
-                        None
+        context.with_shadow_host::<_, E, _>(None, |context| {
+            context.with_featureless(false, |context| {
+                let mut current = Some(element);
+                while let Some(candidate) = current {
+                    let matched = matches_complex_selector(selector.iter(), candidate, context, rightmost);
+                    if matched != KleeneValue::False {
+                        return matched;
                     }
-                });
-            }
-            KleeneValue::False
+                    current = candidate.parent_element().or_else(|| {
+                        if candidate.parent_node_is_shadow_root() {
+                            candidate.containing_shadow_host()
+                        } else {
+                            None
+                        }
+                    });
+                }
+                KleeneValue::False
+            })
         })
     })
 }

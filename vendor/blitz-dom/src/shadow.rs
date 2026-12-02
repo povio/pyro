@@ -294,16 +294,27 @@ impl BaseDocument {
     }
 
     /// Adds `sheet`, the sheet of the `<style>` or `<link>` element `node_id` in the shadow tree
-    /// of `host`, to that shadow root's styles (in node order).
+    /// of `host`, to that shadow root's styles (in live tree order).
     pub(crate) fn add_shadow_stylesheet(&mut self, host: NodeId, node_id: NodeId, sheet: DocumentStyleSheet) {
+        let before = self
+            .nodes
+            .shadow_roots
+            .get(&host)
+            .and_then(|root| {
+                root.sheets
+                    .keys()
+                    .copied()
+                    .filter(|&id| id != node_id && self.compare_document_order(node_id, id).is_lt())
+                    .min_by(|&a, &b| self.compare_document_order(a, b))
+                    .and_then(|id| root.sheets.get(&id).cloned())
+            });
         let guard = self.guard.read();
         let root = self.nodes.shadow_roots.entry(host).or_insert_with(ShadowStyles::new);
         if let Some(old) = root.sheets.insert(node_id, sheet.clone()) {
             let custom_media = root.styles.data.custom_media_map();
             root.styles.stylesheets.remove_stylesheet(None, custom_media, old, &guard);
         }
-        let before = root.sheets.range((std::ops::Bound::Excluded(node_id), std::ops::Bound::Unbounded)).next();
-        match before.map(|(_, s)| s.clone()) {
+        match before {
             Some(before) => root.styles.stylesheets.insert_stylesheet_before(sheet, before, &guard),
             None => root.styles.stylesheets.append_stylesheet(sheet, &guard),
         }

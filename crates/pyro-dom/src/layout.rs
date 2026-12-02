@@ -7646,6 +7646,10 @@ impl Layout {
             if let Some(value) = crate::svg_geometry::resolved_geometry_value(dom, self, el, name, declared.as_deref()) {
                 return value;
             }
+            // `display: contents` generates no box: the computed value stands (CSSOM resolved value).
+            if self.computed(dom, el).display_contents {
+                return declared.unwrap_or_else(|| "auto".into());
+            }
             // A non-replaced inline box has no used width or height: the computed value stands (CSSOM
             // resolved value: the property does not apply; WPT cssom `getComputedStyle-resolved-min-max-clamping`).
             if self.style.computed_display(dom, el).as_deref() == Some("inline") {
