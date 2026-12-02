@@ -47,7 +47,7 @@ pub(crate) fn apply<B: Brush>(
     for index in 0..count {
         let character = shaped_text.characters()[index];
         let style = &styles[character.style_index as usize];
-        while atomic.next_if(|&position| position <= character.text_byte_start as u32).is_some() {
+        while atomic.next_if(|&position| position <= character.text_byte_start).is_some() {
             after_expansion = false;
         }
         let Some(ch) = text.get(character.text_byte_start as usize..).and_then(|rest| rest.chars().next()) else {

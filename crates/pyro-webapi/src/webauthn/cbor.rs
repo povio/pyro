@@ -6,6 +6,7 @@ pub(crate) enum Cbor {
     Int(i64),
     Bytes(Vec<u8>),
     Text(String),
+    #[cfg(test)]
     Array(Vec<Cbor>),
     Map(Vec<(Cbor, Cbor)>),
     Bool(bool),
@@ -30,6 +31,7 @@ impl Cbor {
                 head(out, 3, text.len() as u64);
                 out.extend_from_slice(text.as_bytes());
             }
+            #[cfg(test)]
             Cbor::Array(items) => {
                 head(out, 4, items.len() as u64);
                 for item in items {

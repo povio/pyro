@@ -6,9 +6,6 @@ use std::sync::Arc;
 
 use pyro_render::*;
 
-
-use pyro_render::*;
-
 /// Serves `data:image/svg+xml,` URLs (percent-encoded SVG), on another thread as a page's loads
 /// arrive; anything else fails.
 struct DataUrls;
@@ -39,9 +36,6 @@ fn percent_decode(s: &str) -> Vec<u8> {
     out
 }
 
-/// A 20x20 green square.
-const SQUARE: &str = "data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20'%3E%3Crect width='20' height='20' fill='%2300a000'/%3E%3C/svg%3E";
-
 fn render(body: &str) -> RgbaImage {
     let fetcher: Arc<dyn Fetcher> = Arc::new(DataUrls);
     let snapshot = Snapshot {
@@ -69,11 +63,6 @@ fn matches(test: &str, reference: &str, plain: &str) {
     assert_eq!(differing(&t, &r), 0, "{test}\n  differs from the reference\n{reference}");
     assert!(differing(&t, &p) > 0, "{test}\n  renders as the page without the feature\n{plain}");
 }
-
-const LETTER: &str = "<style>div::first-letter{color:#0a0;font-size:36px;line-height:2}
-  .ref{color:#0a0;font-size:36px;line-height:2}</style>";
-
-#[test]
 
 #[test]
 fn style_containment_scopes_counters_and_quotes() {

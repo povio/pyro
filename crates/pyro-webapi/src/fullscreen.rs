@@ -14,7 +14,7 @@ use pyro_dom::NodeId;
 use pyro_js::{Deferred, JsError, JsResult, Scope, Value, WeakRealm};
 
 use crate::event::{EventCore, EventInterface};
-use crate::page::{FrameContainer, PageDom, PageHooks};
+use crate::page::{FrameContainer, PageDom};
 
 /// Whether the document may use fullscreen ("fullscreen enabled": its permissions policy
 /// allows `fullscreen`), as the browser decided when it made the document

@@ -2414,7 +2414,7 @@ fn substitute_all(
                 }
                 let (next_var, fallback) = match next.function {
                     SubstitutionFunction::Custom(ref function) => {
-                        for arg in &function.arguments { check_declaration_value_cycle!(arg); }
+                        for arg in &function.arguments { let _ = check_declaration_value_cycle!(arg); }
                         // Locals and parameters shadow the element map. Let invocation identify
                         // the element properties actually read through the active bindings.
                         let deps = std::rc::Rc::new(std::cell::RefCell::new(Vec::new()));

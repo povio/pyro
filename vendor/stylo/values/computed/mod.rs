@@ -964,7 +964,7 @@ impl ToComputedValue for specified::AngleOrPercentage {
                 AngleOrPercentage::Angle(angle.to_computed_value(context))
             },
             specified::AngleOrPercentage::Calc(calc) => {
-                use specified::calc::{CalcNode, Leaf};
+                use specified::calc::Leaf;
                 let node = calc.node.map_leaves(|leaf| match leaf {
                     Leaf::Percentage(p) => Leaf::Angle(specified::NoCalcAngle::from_degrees(p.get() * 360.0)),
                     other => other.clone(),

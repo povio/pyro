@@ -32,7 +32,6 @@ default-members = [
 version = "0.0.17"
 edition = "2021"
 license = "AGPL-3.0-only"
-repository = "https://github.com/povio/pyro"
 rust-version = "1.85"
 
 [workspace.dependencies]

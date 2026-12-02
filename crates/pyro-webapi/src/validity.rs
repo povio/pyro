@@ -9,7 +9,6 @@ use pyro_js::{ClassDef, JsClass, JsResult, NoParent, Scope, Value};
 use crate::collections::NodeHold;
 use crate::node::NodeData;
 use crate::page::PageDom;
-use crate::util::*;
 
 pub struct ValidityState;
 /// The flags of the element a `ValidityState` belongs to, read when asked: the object is live

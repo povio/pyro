@@ -110,6 +110,7 @@ pub(crate) struct Progress {
 /// pyro: an animation's progress where it is in effect ([`Level::Animation`]), or, in its delay
 /// without a backwards fill while it plays forwards (a "current" effect in Web Animations 1;
 /// not when `settled`), none ([`Level::Current`]: the progress is not read).
+#[cfg(test)]
 fn in_effect_or_current(timing: &Timing, local: f64, rate: f64, settled: bool) -> Option<(Progress, Level)> {
     in_effect_or_current_bounded(timing, local, rate, settled, (false, false))
 }

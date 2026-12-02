@@ -101,7 +101,7 @@ pub(crate) struct NestedSlot;
 impl NestedSlot {
     fn take() -> Option<NestedSlot> {
         NESTED
-            .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_NESTED_WORKERS).then_some(n + 1))
+            .try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < MAX_NESTED_WORKERS).then_some(n + 1))
             .ok()
             .map(|_| NestedSlot)
     }
@@ -310,6 +310,8 @@ pub(crate) struct WorkerInner {
     /// Whether the embedder was told (`WorkerEvent::Created`).
     announced: Cell<bool>,
     /// The worker as a service worker client (a document's worker; `None` for a nested one).
+    /// Held for its strong `Rc` so `service_worker`'s `Weak<WorkerClient>` stays live.
+    #[allow(dead_code)]
     sw_client: Option<Rc<crate::service_worker::WorkerClient>>,
 }
 

@@ -85,15 +85,6 @@ struct ContextState {
     init_scripts: Vec<InitScript>,
 }
 
-/// A request for a sub-resource of `frame`'s document that the engine needs
-/// itself (a renderer's or layout's image, font or imported sheet): the
-/// document's frame and loader, its URL as referrer.
-/// With `cors`, in CORS mode with credentials only to the same origin (`crossorigin="anonymous"`).
-fn subresource_request(frame: &Frame, page: PageId, url: String, kind: ResourceKind, cors: bool) -> FetchRequest {
-    let options = SubresourceOptions { crossorigin: cors.then(|| "anonymous".to_owned()), ..Default::default() };
-    subresource_request_with(frame, page, url, kind, &options)
-}
-
 /// pyro: the client id of `frame`'s current document (`SubresourceOptions::client`).
 pub fn document_client(frame: &Frame) -> String {
     format!("{}#{}", frame.id.0, frame.loader_id.0)

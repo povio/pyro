@@ -786,7 +786,7 @@ impl Surface {
         composite::clear(pixmap.data_as_u8_slice_mut(), &coverage, mask.as_deref());
         // (An opaque canvas clears to opaque black: the premultiplied colour is 0 there. Only the
         // rectangle's pixels were touched, with a pixel to spare for its antialiased edge.)
-        let edge = |v: f64, limit: u16| (v.clamp(0.0, f64::from(limit)) as usize);
+        let edge = |v: f64, limit: u16| v.clamp(0.0, f64::from(limit)) as usize;
         self.force_opaque_in(Some((
             edge(device.x0.floor() - 1.0, w),
             edge(device.y0.floor() - 1.0, h),

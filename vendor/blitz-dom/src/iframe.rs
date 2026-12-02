@@ -10,7 +10,7 @@ use blitz_traits::shell::ShellProvider;
 
 use crate::document::DocumentEvent;
 use crate::net::{DocumentSrcHandler, ResourceHandler, stamped_request};
-use crate::{BaseDocument, DocumentConfig, UserAgentStylesheet, local_name};
+use crate::{BaseDocument, DocumentConfig, local_name};
 
 /// Maximum nesting depth of documents-within-documents. Iframes nested deeper
 /// than this are not loaded (this guards against infinitely recursive
@@ -183,12 +183,6 @@ impl BaseDocument {
             })
             .map(|(id, _)| id)
             .collect()
-    }
-
-    /// pyro: whether the frame element `node_id` names a frame table entry (it then shows that
-    /// entry's document or none, never its own attributes').
-    pub(crate) fn names_frame(&self, node_id: NodeId) -> bool {
-        self.get_node(node_id).is_some_and(|node| node.reserved_attr(crate::FRAME_ATTRIBUTE).is_some())
     }
 
     /// pyro: attach the frame table entry `frame` as `node_id`'s sub-document: its markup at its

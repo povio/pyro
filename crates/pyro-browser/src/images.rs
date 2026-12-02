@@ -416,10 +416,6 @@ fn rendered_as_laid_out(layout: &pyro_dom::layout::Layout, dom: &pyro_dom::Dom, 
 }
 
 impl Browser {
-    pub(crate) fn image_event(&mut self, page: FrameKey, node: NodeId) {
-        self.image_event_with(page, node, false);
-    }
-
     /// An `<img>`'s insertion alone (no other mutation queued it): insertion is no relevant
     /// mutation, so an image that already has a request for its `src` keeps it, even when the
     /// document's base URL changed since (it is not resolved again; WPT

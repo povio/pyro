@@ -239,7 +239,7 @@ impl TableTreeWrapper<'_, '_> {
                         && il.layout.inline_boxes().all(|b| b.kind.is_span_edge())
                     {
                         let cw = il.content_widths(0.0);
-                        let ceil_lu = |v: f32| ((v / scale * 64.0 - 0.01).ceil() / 64.0);
+                        let ceil_lu = |v: f32| (v / scale * 64.0 - 0.01).ceil() / 64.0;
                         let lo_raw = (ceil_lu(cw.min) + pbw).max(pbw);
                         let hi_raw = (ceil_lu(cw.max) + pbw).max(pbw);
                         let lo = cap(lo_raw).max(floor);
@@ -1078,7 +1078,7 @@ impl EdgeLine {
         let first = self.runs.partition_point(|run| run.1 <= a);
         let last = self.runs.partition_point(|run| run.0 < b);
         let mut pieces: Vec<(u32, u32, CollapsedEdge)> = Vec::new();
-        let mut push = |pieces: &mut Vec<(u32, u32, CollapsedEdge)>, s: u32, e: u32, edge: CollapsedEdge| {
+        let push = |pieces: &mut Vec<(u32, u32, CollapsedEdge)>, s: u32, e: u32, edge: CollapsedEdge| {
             if s >= e || edge == CollapsedEdge::NONE {
                 return;
             }
@@ -5049,7 +5049,7 @@ fn blink_distribute_auto(target: f32, columns: &[DistColumn], constrained_target
     let mut sizes = vec![0.0f32; n];
     // Spreads `amount` over the columns `pick` selects, by `weight`, from `base`; the last one takes
     // what rounding leaves (none here: f32 math).
-    let mut spread = |sizes: &mut Vec<f32>,
+    let spread = |sizes: &mut Vec<f32>,
                       pick: &dyn Fn(&DistColumn) -> bool,
                       weight: &dyn Fn(&DistColumn) -> f32,
                       total_weight: f32,

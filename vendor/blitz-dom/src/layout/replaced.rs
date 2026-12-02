@@ -533,7 +533,7 @@ pub fn compute_replaced_layout(
             style_size.height
         },
     };
-    let mut min_size = floor_zero(
+    let min_size = floor_zero(
         style
             .min_size()
             .maybe_resolve(parent_size, &resolve_calc_value)

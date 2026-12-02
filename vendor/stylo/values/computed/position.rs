@@ -150,7 +150,6 @@ pub type Inset = GenericInset<Percentage, LengthPercentage>;
 /// through a `calc()` of both, which layout resolves (Chrome interpolates their px).
 impl crate::values::animated::Animate for Inset {
     fn animate(&self, other: &Self, procedure: crate::values::animated::Procedure) -> Result<Self, ()> {
-        use crate::values::animated::Animate;
         use crate::values::computed::length_percentage::anchor_interpolation as anchor;
         match (self, other) {
             (Self::LengthPercentage(from), Self::LengthPercentage(to)) => {
