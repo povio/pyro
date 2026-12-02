@@ -149,16 +149,14 @@ jobs:
           "$GITHUB_WORKSPACE/.ci/nasm/nasm" -v
           echo "$GITHUB_WORKSPACE/.ci/nasm" >> "$GITHUB_PATH"
       - name: Build browser with rendering, and the comparison worker
+        timeout-minutes: 25
         env:
           RUST_TARGET: ${{ matrix.target }}
-          SCCACHE_GHA_ENABLED: 'true'
           RUSTC_WRAPPER: sccache
         run: cargo build --locked --release --package pyro --package pyro-render --features render --target "$RUST_TARGET"
       - name: Compiler-cache stats and shutdown
         if: always() && steps.rust.outcome == 'success'
-        run: |
-          sccache --show-stats || true
-          sccache --stop-server || true
+        run: bash scripts/ci/sccache-stop.sh
       - name: Verify and stage binary
         env:
           ARCH: ${{ matrix.arch }}
@@ -265,17 +263,15 @@ jobs:
           save-cache: 'true'
       - name: Build browser and comparison worker against the patched JavaScriptCore (non-PGO RC)
         if: needs.release.outputs.pgo != 'true'
+        timeout-minutes: 25
         env:
-          SCCACHE_GHA_ENABLED: 'true'
           RUSTC_WRAPPER: sccache
         run: |
           export PYRO_JSC_DIR="$GITHUB_WORKSPACE/patched-jsc"
           cargo build --locked --release --package pyro --package pyro-render --features render
       - name: Compiler-cache stats and shutdown
         if: always() && needs.release.outputs.pgo != 'true' && steps.rust.outcome == 'success'
-        run: |
-          sccache --show-stats || true
-          sccache --stop-server || true
+        run: bash scripts/ci/sccache-stop.sh
       - name: Verify and stage binaries
         env:
           VERSION: ${{ needs.release.outputs.version }}

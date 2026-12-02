@@ -217,8 +217,8 @@ jobs:
           cache-key: wpt-registry-macos-arm64
           save-cache: ${{ github.ref == 'refs/heads/main' || startsWith(github.head_ref, 'integration/') }}
       - name: Build the browser against the patched JavaScriptCore
+        timeout-minutes: 15
         env:
-          SCCACHE_GHA_ENABLED: 'true'
           RUSTC_WRAPPER: sccache
         run: |
           export PYRO_JSC_DIR="$GITHUB_WORKSPACE/jsc/$JSC_DIR"
@@ -227,9 +227,7 @@ jobs:
           cargo build --locked --profile wptiter --package pyro
       - name: Compiler-cache stats and shutdown
         if: always() && steps.rust.outcome == 'success'
-        run: |
-          sccache --show-stats || true
-          sccache --stop-server || true
+        run: bash scripts/ci/sccache-stop.sh
       - name: Stage and check the browser
         run: |
           mkdir browser
@@ -410,8 +408,8 @@ jobs:
       # The `build` job's wptiter profile, against the system framework.
       - name: Build the browser against the system JavaScriptCore
         if: steps.cache.outputs.cache-hit != 'true'
+        timeout-minutes: 15
         env:
-          SCCACHE_GHA_ENABLED: 'true'
           RUSTC_WRAPPER: sccache
         run: cargo build --locked --profile wptiter --package pyro
       # What the frame-window fix guarantees on this engine, which has no kept-window stand-in: the tests of
@@ -419,15 +417,13 @@ jobs:
       # the stand-in report as ignored). With the browser build above, so only when the browser key changed.
       - name: Frame-window tests against the system JavaScriptCore
         if: steps.cache.outputs.cache-hit != 'true'
+        timeout-minutes: 15
         env:
-          SCCACHE_GHA_ENABLED: 'true'
           RUSTC_WRAPPER: sccache
         run: cargo test --locked --profile wptiter --package pyro-browser --test integration frame_window_identity
       - name: Compiler-cache stats and shutdown
         if: always() && steps.rust.outcome == 'success'
-        run: |
-          sccache --show-stats || true
-          sccache --stop-server || true
+        run: bash scripts/ci/sccache-stop.sh
       - name: Stage and check the browser
         if: steps.cache.outputs.cache-hit != 'true'
         run: |
