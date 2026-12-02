@@ -4531,10 +4531,7 @@ impl Locator {
         limit: Option<usize>,
     ) -> CdpResult<Vec<NodeId>> {
         let effective_limit = match self.nth {
-            Some(n) if n >= 0 => {
-                let nth_lim = (n as usize).saturating_add(1);
-                Some(limit.map_or(nth_lim, |l| l.min(nth_lim)))
-            }
+            Some(n) if n >= 0 => Some((n as usize).saturating_add(1)),
             Some(_) => None,
             None => limit,
         };

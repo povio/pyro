@@ -1338,6 +1338,7 @@ impl Layout {
                     local,
                     "head" | "style" | "script" | "noscript" | "template" | "title" | "meta" | "link" | "base"
                         | "param" | "source" | "track" | "datalist" | "area" | "slot" | "dialog"
+                        | "option" | "optgroup"
                 ) || (local == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")))
                     || (!is_self && local == "details" && e.attr("open").is_none())
                 {
