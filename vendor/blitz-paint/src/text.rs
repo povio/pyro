@@ -670,9 +670,10 @@ struct DecorationRunGeometry {
 struct LineDecoration {
     node_id: NodeId,
     deco: ResolvedDecoration,
-    /// pyro: the line is a selection highlight's own (`::selection { text-decoration }`), drawn
-    /// over the selected text of `node_id`'s content next to the box's own decoration.
-    selection: bool,
+    /// pyro: `Some(layer_idx)` when the line is a highlight layer's own decoration
+    /// (`::selection` / `::highlight` / `::target-text`), drawn over the highlighted text next to
+    /// the box's own decoration.
+    selection: Option<usize>,
     /// pyro: the box is an ancestor of the inline root (a block whose decoration propagates
     /// into it): it is positioned from the line, as the root's own is.
     outer: bool,
@@ -775,6 +776,10 @@ pub(crate) struct DrawTextContext {
     /// pyro: the next `stroke_text` draws selected text (`highlight`): in the colours of its
     /// highlight, found once per inline root (`highlights`).
     pub(crate) highlighting: bool,
+    /// pyro: the `[x0, x1]` layout spans of the active highlight mask on this line, used to start
+    /// highlight decorations (dotted/wavy phase) at the highlighted stretch rather than the run's
+    /// origin (WPT `highlight-text-decorations`, `css-target-text-decoration-001`).
+    pub(crate) highlight_spans: Option<SmallVec<[(f32, f32); 4]>>,
     pub(crate) highlights: crate::highlight::HighlightCache,
     /// pyro: the next `stroke_text` draws the text's shadows alone (no glyphs, no decoration
     /// lines but their shadows): those of highlighted text, under the highlights' backgrounds.
@@ -1761,6 +1766,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
         first_line,
         first_line_styles,
         highlighting,
+        highlight_spans,
         highlights,
         shadows_only,
         glyphs_only,
@@ -2120,26 +2126,47 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
             let run_x1 = content_end.map_or(run_x1, |end| run_x1.min(end).max(run_x0));
             let run_x0 = content_start.map_or(run_x0, |start| run_x0.max(start).min(run_x1));
 
-            // pyro: the decoration of the selection's highlight goes over the selected text's own.
-            let selection_deco = match highlighting {
+            // pyro: the decorations of all active highlight layers go over the highlighted text's own.
+            let selection_decos = match highlighting {
                 true => crate::highlight::highlight_of(doc, run_node_id, highlights)
-                    .and_then(|highlight| Some((highlight.owner?, highlight.decoration?))),
-                false => None,
+                    .map(|highlight| highlight.decorations)
+                    .unwrap_or_default(),
+                false => SmallVec::new(),
             };
             // pyro: the decorations of blocks the root is in come first (outermost).
             let boxes = outer
                 .iter()
-                .map(|(node_id, deco)| (*node_id, deco, true, false))
-                .chain(stack.iter().filter_map(|entry| Some((entry.node_id, entry.decoration.as_ref()?, false, false))))
-                .chain(selection_deco.as_ref().map(|(owner, deco)| (*owner, &**deco, false, true)));
-            for (node_id, deco, is_outer, is_selection) in boxes {
-                let idx = match deco_boxes.iter().position(|d| d.node_id == node_id && d.selection == is_selection) {
+                .map(|(node_id, deco)| (*node_id, deco, true, None))
+                .chain(stack.iter().filter_map(|entry| Some((entry.node_id, entry.decoration.as_ref()?, false, None))))
+                .chain(selection_decos.iter().enumerate().map(|(layer_idx, (owner, deco))| (*owner, &**deco, false, Some(layer_idx))));
+            for (node_id, deco, is_outer, sel_layer) in boxes {
+                // pyro: for a highlight's own decoration, clamp the segment to the active
+                // highlight spans on this line so dotted/wavy phase starts at the highlighted
+                // stretch (WPT `highlight-text-decorations`, `css-target-text-decoration-001`).
+                let mut clamped_spans: SmallVec<[(f64, f64); 2]> = SmallVec::new();
+                if sel_layer.is_some()
+                    && let Some(spans) = highlight_spans.as_deref()
+                {
+                    for &(sx0, sx1) in spans {
+                        let x0 = run_x0.max(f64::from(sx0));
+                        let x1 = run_x1.min(f64::from(sx1));
+                        if x1 > x0 {
+                            clamped_spans.push((x0, x1));
+                        }
+                    }
+                    if clamped_spans.is_empty() {
+                        continue;
+                    }
+                } else {
+                    clamped_spans.push((run_x0, run_x1));
+                }
+                let idx = match deco_boxes.iter().position(|d| d.node_id == node_id && d.selection == sel_layer) {
                     Some(idx) => idx,
                     None => {
                         deco_boxes.push(LineDecoration {
                             node_id,
                             deco: deco.clone(),
-                            selection: is_selection,
+                            selection: sel_layer,
                             outer: is_outer,
                             segments: SmallVec::new(),
                             min_x: f64::INFINITY,
@@ -2157,9 +2184,11 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                     }
                 };
                 let acc = &mut deco_boxes[idx];
-                acc.min_x = acc.min_x.min(run_x0);
-                acc.max_x = acc.max_x.max(run_x1);
-                acc.segments.push((run_x0, run_x1, first_shadow..run_shadows.len()));
+                for &(seg_x0, seg_x1) in &clamped_spans {
+                    acc.min_x = acc.min_x.min(seg_x0);
+                    acc.max_x = acc.max_x.max(seg_x1);
+                    acc.segments.push((seg_x0, seg_x1, first_shadow..run_shadows.len()));
+                }
                 if acc.first.is_none() {
                     acc.first = Some(geometry.clone());
                 }
@@ -2188,12 +2217,12 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
         // decorations in that style's colour; WPT css-text-decor
         // `selection-pseudo-with-decoration-invalidation-001`).
         if highlighting {
-            for acc in deco_boxes.iter_mut().filter(|acc| !acc.selection) {
+            for acc in deco_boxes.iter_mut().filter(|acc| acc.selection.is_none()) {
                 let Some(highlight) = crate::highlight::highlight_of(doc, acc.node_id, highlights) else { continue };
                 let own_style = highlight.owner == Some(acc.node_id);
                 let recolour = acc.deco.current_color
                     || acc.deco.line == TextDecorationLine::LINE_THROUGH
-                    || highlight.decoration.is_some()
+                    || !highlight.decorations.is_empty()
                     || own_style;
                 // (A style of its own without a colour of its own, or `currentcolor`: the
                 // element's text colour.)
@@ -2249,7 +2278,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
 
         // pyro: what a glyph run draws: its glyphs in a colour (its own, or a shadow's) moved by
         // a transform.
-        let draw_run = |scene: &mut S, glyph_run: &parley::GlyphRun<'_, TextBrush>, paint: &RunPaint, shadow: Option<&TextShadow>, runs: &mut Option<Vec<crate::TextRun>>| {
+        let mut draw_run = |scene: &mut S, glyph_run: &parley::GlyphRun<'_, TextBrush>, paint: &RunPaint, shadow: Option<&TextShadow>, runs: &mut Option<Vec<crate::TextRun>>| {
             let run = glyph_run.run();
             // pyro: a colour font is drawn in the palette of the run's element (`font-palette`).
             let palette_font = crate::palette::palette_font(doc, glyph_run.style().brush.id, run.font());
@@ -2366,13 +2395,23 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                 None => {
                     // pyro: `-webkit-text-stroke`, an outline of the glyphs over their fill
                     // (centred on the outline, as Skia strokes; WPT css-text
-                    // `text-stroke-width-subpixel`).
-                    let stroke = doc.get_node(glyph_run.style().brush.id).and_then(|node| node.primary_styles()).and_then(|style| {
-                        let itext = style.get_inherited_text();
-                        let width = itext._webkit_text_stroke_width.to_f32_px();
-                        let color = itext._webkit_text_stroke_color.resolve_to_absolute(&style.clone_color()).as_srgb_color();
-                        (width > 0.0 && color.components[3] > 0.0).then_some((width, color))
-                    });
+                    // `text-stroke-width-subpixel`). Highlight styles override the originating
+                    // element's stroke (defaulting to none when undeclared).
+                    let highlight_stroke = if highlighting {
+                        crate::highlight::highlight_of(doc, glyph_run.style().brush.id, highlights)
+                            .and_then(|h| h.stroke)
+                    } else {
+                        None
+                    };
+                    let stroke = match highlight_stroke {
+                        Some(s) => s,
+                        None => doc.get_node(glyph_run.style().brush.id).and_then(|node| node.primary_styles()).and_then(|style| {
+                            let itext = style.get_inherited_text();
+                            let width = itext._webkit_text_stroke_width.to_f32_px();
+                            let color = itext._webkit_text_stroke_color.resolve_to_absolute(&style.clone_color()).as_srgb_color();
+                            (width > 0.0 && color.components[3] > 0.0).then_some((width, color))
+                        }),
+                    };
                     if fill_color.components[3] > 0.0 || runs.is_some() {
                         // Only drawn runs are recorded: the PDF matches each drawn glyph run to
                         // the next recorded one, so a run recorded but not drawn would stop the
