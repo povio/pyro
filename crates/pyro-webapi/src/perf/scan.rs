@@ -222,6 +222,15 @@ pub(crate) fn note_image_loaded(page: &PageDom, el: NodeId, src: &str) {
 /// (`PageDom::add_finished_fetches`). While the last walk awaited a poster or CSS image, that may
 /// be the one: the next walk is forced and its budget of waiting walks starts over (an image that
 /// finishes after the budget ran out, many frames into a slow load, must not be missed).
+pub(crate) fn mark_dirty(page: &PageDom) {
+    if !WANTED {
+        return;
+    }
+    if let Ok(mut state) = page.timeline().scan.try_borrow_mut() {
+        state.dirty = true;
+    }
+}
+
 pub(crate) fn note_fetch_finished(page: &PageDom) {
     if !WANTED {
         return;
