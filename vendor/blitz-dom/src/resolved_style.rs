@@ -426,7 +426,7 @@ impl BaseDocument {
         let (mut basis, percent, min, max) = node.layout_data().calc_size_inputs[usize::from(!width)]?;
         let calculation = match (sizes.0.prepared_size(), sizes.1.prepared_size()) {
             (Size::CalcSizeAny(_) | Size::CalcSizePercentage(_), Size::CalcSizeAny(value) | Size::CalcSizePercentage(value)) => value,
-            (Size::CalcSizeAny(_), Size::CalcSizeAuto(value) | Size::CalcSizeStretch(value) | Size::CalcSizeMinContent(value) | Size::CalcSizeMaxContent(value) | Size::CalcSizeFitContent(value)) => {
+            (Size::CalcSizeAny(_) | Size::CalcSizePercentage(_), Size::CalcSizeAuto(value) | Size::CalcSizeStretch(value) | Size::CalcSizeMinContent(value) | Size::CalcSizeMaxContent(value) | Size::CalcSizeFitContent(value)) => {
                 basis = self.sampled_basis_in_block_flow(node_id, width, percent, sizes.1.prepared_size());
                 value
             }

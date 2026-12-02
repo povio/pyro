@@ -243,6 +243,18 @@ impl Image {
         }
 
         if flags.contains(ParseImageFlags::FORBID_NON_URL) {
+            if crate::pref!("layout.css.light-dark.images.enabled", gecko = true) {
+                if let Ok(ld) = input.try_parse(|input| {
+                    input.expect_function_matching("light-dark")?;
+                    input.parse_nested_block(|input| {
+                        GenericLightDark::parse_args_with(input, |input| {
+                            Self::parse_with_cors_mode(context, input, cors_mode, flags)
+                        })
+                    })
+                }) {
+                    return Ok(Self::LightDark(Box::new(ld)));
+                }
+            }
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
         }
 
@@ -255,6 +267,7 @@ impl Image {
             #[cfg(feature = "servo")]
             "paint" => Self::PaintWorklet(Box::new(<PaintWorklet>::parse_args(context, input)?)),
             "cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(CrossFade::parse_args(context, input, cors_mode, flags)?)),
+            "-webkit-cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(CrossFade::parse_webkit_args(context, input, cors_mode, flags)?)),
             "image" => Self::Image(Box::new(Color::parse(context, input)?)),
             // pyro: `filter(<image>, <filter-value-list>)`.
             "filter" if !flags.contains(ParseImageFlags::FORBID_FILTER) => {
@@ -411,6 +424,47 @@ impl CrossFade {
         let elements = crate::OwnedSlice::from(input.parse_comma_separated(|input| {
             CrossFadeElement::parse(context, input, cors_mode, flags)
         })?);
+        Ok(Self { elements })
+    }
+
+    /// Legacy `-webkit-cross-fade(<image>, <image>, <percentage> | <number>)`
+    fn parse_webkit_args(
+        context: &ParserContext,
+        input: &mut Parser,
+        cors_mode: CorsMode,
+        flags: ParseImageFlags,
+    ) -> Result<Self, ParseError> {
+        let img1 = Image::parse_with_cors_mode(
+            context,
+            input,
+            cors_mode,
+            flags | ParseImageFlags::FORBID_NONE,
+        )?;
+        input.expect_comma()?;
+        let img2 = Image::parse_with_cors_mode(
+            context,
+            input,
+            cors_mode,
+            flags | ParseImageFlags::FORBID_NONE,
+        )?;
+        input.expect_comma()?;
+        let p = if let Ok(pct) = input.try_parse(|i| Percentage::parse_zero_to_a_hundred(context, i)) {
+            pct
+        } else {
+            let num = super::Number::parse_non_negative(context, input)?;
+            let v = num.get().unwrap_or(0.0).clamp(0.0, 1.0);
+            Percentage::new(v)
+        };
+        let elements = crate::OwnedSlice::from(vec![
+            CrossFadeElement {
+                percent: None.into(),
+                image: CrossFadeImage::Image(img1),
+            },
+            CrossFadeElement {
+                percent: Some(p).into(),
+                image: CrossFadeImage::Image(img2),
+            },
+        ]);
         Ok(Self { elements })
     }
 }

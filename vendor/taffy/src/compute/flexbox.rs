@@ -2133,6 +2133,7 @@ fn item_known_dimension_definiteness(constants: &AlgoConstants, item: &FlexItem)
         && (cross_size.is_stretch() || (item.align_self == AlignSelf::STRETCH && cross_size.is_auto()));
     let cross_is_definite = is_stretched
         || item.size.cross(dir).is_some()
+        || (main_is_definite && item.aspect_ratio.is_some())
         || (!dir.is_row() && constants.cross_axis_available_space_is_definite);
 
     Size { width: true, height: true }.with_main(dir, main_is_definite).with_cross(dir, cross_is_definite)
