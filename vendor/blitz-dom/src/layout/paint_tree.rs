@@ -1438,7 +1438,11 @@ impl Node {
         // inline`; anonymous table parts have their table displays.)
         let flow_block = (display.outside() == DisplayOutside::Block || self.is_anonymous())
             && matches!(display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot);
-        if !(flow_block || self.is_split_inline() || self.is_inline_with_only_block_children()) {
+        let math_child = self.layout_parent.get().and_then(|id| self.tree().get(id)).is_some_and(|parent| {
+            parent.flags.intersects(NodeFlags::IS_MATH_BOX | NodeFlags::IS_MATH_FRACTION)
+        }) && self.element_data().is_some_and(|element| element.name.ns == markup5ever::ns!(mathml))
+            && matches!(display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot);
+        if !(flow_block || math_child || self.is_split_inline() || self.is_inline_with_only_block_children()) {
             return false;
         }
         // (A plane of a 3D rendering context is recorded and drawn whole, sorted by depth.)

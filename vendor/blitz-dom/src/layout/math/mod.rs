@@ -549,8 +549,10 @@ impl LayoutPassState<'_> {
             *element.name.local == *"math"
                 && element.attr(LocalName::from("display")).is_some_and(|value| value.eq_ignore_ascii_case("block"))
         }) && self.nodes[dom_id].display_style().is_some_and(|display| display.outside() == DisplayOutside::Block))
-            // A table cell centres its content in the width the column gives it (`text-align: center`).
-            || kind == MathKind::Table(TableKind::Cell);
+            // A table cell centres its content in the width the column gives it (`text-align: center`),
+            // and munder/mover/munderover centre their content in their content box (MathML Core § 3.4.2).
+            || kind == MathKind::Table(TableKind::Cell)
+            || matches!(kind, MathKind::Under | MathKind::Over | MathKind::UnderOver);
         let centre = if centred { ((content_box_width - layout.content_width) / 2.0).max(0.0) } else { 0.0 };
         let mut placed_rects: Vec<(f32, f32, f32, f32)> = Vec::with_capacity(layout.children.len());
         for (order, placement) in layout.children.iter().enumerate() {
