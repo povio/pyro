@@ -3823,6 +3823,9 @@ impl PageDom {
     /// Whether the 2D surface of `canvas` has a bitmap (something was drawn on it or written to it): reading a
     /// canvas nothing was drawn on allocates none. A canvas with an offscreen placeholder shows its commits.
     pub(crate) fn canvas_has_pixels(&self, canvas: NodeId) -> bool {
+        if self.webgl_drawn_canvases.borrow().contains(&canvas) {
+            return true;
+        }
         if self.canvas_placeholders.borrow().iter().any(|(c, _)| *c == canvas) {
             return true;
         }

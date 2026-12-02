@@ -147,6 +147,8 @@
         // Only a message that transfers something pays for these lookups.
         const portIndex = ports.length ? new M() : undefined;
         const streamTrees = streams.length ? new M() : undefined;
+        const resourceSet = resources.length ? new M() : undefined;
+        for (let i = 0; i < resources.length; ++i) call(mapSet, resourceSet, [resources[i], true]);
         for (let i = 0; i < ports.length; ++i) call(mapSet, portIndex, [ports[i], i]);
         for (let i = 0, at = ports.length; i < streams.length; ++i) {
             const two = kinds[i] === 'T';
@@ -199,6 +201,10 @@
             // Read native WebCodecs slots without consulting public getters.
             const resource = host(source, 11);
             if (resource !== undefined) return '["Q",' + resource + ']';
+            if (resourceSet && call(mapHas, resourceSet, [source]) && host(source, 8) === 'H') {
+                const handleIdx = host(source, 25);
+                if (handleIdx !== undefined) return '["Q",' + handleIdx + ']';
+            }
             const kind = call(objectTag, source);
             switch (kind) {
                 // A WebAssembly.Module: the bytes it was made from travel with the sender's agent
@@ -306,10 +312,13 @@
         for (let i = 0; i < streams.length; ++i) host(streams[i], 5);
         for (let i = 0; i < resources.length; ++i) {
             // A frame is probed for being open by host(.., 8) itself.
-            if (host(resources[i], 8) === 'A' && !call(mapHas, memory, [resources[i]])) {
+            const kind = host(resources[i], 8);
+            if (kind === 'A' && !call(mapHas, memory, [resources[i]])) {
                 // Even a frame only in the transfer list must be readable in
                 // the destination agent cluster when deserializing the message.
                 host(resources[i], 11);
+            } else if (kind === 'H' && !call(mapHas, memory, [resources[i]])) {
+                host(resources[i], 25);
             }
         }
         for (let i = 0; i < transfer.length; ++i) call(abTransfer, transfer[i]);

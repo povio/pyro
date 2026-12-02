@@ -1,7 +1,7 @@
 //! Coded frame processing for fragmented MP4 SourceBuffers. Packets retain
 //! the decoder configuration in effect when they were appended.
 use std::mem::size_of;
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::mse::{Encrypted, Error, Event, Mp4Parser, MpegAudioParser, Sample, Track, WebmParser};
 
@@ -160,11 +160,11 @@ impl MediaType {
 #[derive(Clone)]
 pub struct BufferedSample {
     pub sample: Sample,
-    pub config: Rc<Track>,
+    pub config: Arc<Track>,
 }
 
 pub struct TrackBuffer {
-    config: Rc<Track>,
+    config: Arc<Track>,
     samples: Vec<BufferedSample>,
     need_key: bool,
     last_decode: Option<(f64, f64)>,
@@ -174,12 +174,13 @@ pub struct TrackBuffer {
     /// The longest frame this track has held: Chrome's fudge room around buffered data is twice
     /// the largest interbuffer distance seen (it never shrinks when frames are removed).
     max_duration: f64,
+    max_reorder: f64,
 }
 
 impl TrackBuffer {
     fn new(config: Track) -> Self {
         Self {
-            config: Rc::new(config),
+            config: Arc::new(config),
             samples: Vec::new(),
             need_key: true,
             last_decode: None,
@@ -187,13 +188,14 @@ impl TrackBuffer {
             end: 0.,
             sample_bytes: 0,
             max_duration: 0.,
+            max_reorder: 0.,
         }
     }
 
-    /// Twice the longest frame held so far: how far from buffered data a position still counts as
-    /// inside it (`SourceBufferRange::CanSeekTo`).
+    /// Twice the longest frame held so far (or the B-frame reorder depth for reordered video):
+    /// how far from buffered data a position still counts as inside it (`SourceBufferRange::CanSeekTo`).
     pub fn fudge_room(&self) -> f64 {
-        2. * self.max_duration
+        (2. * self.max_duration).max(self.max_reorder)
     }
 
     pub fn track(&self) -> &Track {
@@ -277,6 +279,7 @@ impl TrackBuffer {
         self.group_highest = Some(self.group_highest.unwrap_or(end).max(end));
         self.end = self.end.max(end);
         self.max_duration = self.max_duration.max(sample.duration);
+        self.max_reorder = self.max_reorder.max((sample.pts - sample.dts).abs());
         self.sample_bytes += sample.data.len();
         let index = self.samples.partition_point(|v| v.sample.dts <= sample.dts);
         self.samples.insert(index, BufferedSample { sample, config: self.config.clone() });
@@ -366,7 +369,7 @@ pub struct CodedBuffer {
     window: (f64, f64),
     group_start: Option<f64>,
     group_end: f64,
-    configs: Vec<Rc<Track>>,
+    configs: Vec<Arc<Track>>,
     pending_init: bool,
     first_init_duration: Option<f64>,
     /// Initialization data of the init segments appended, not yet reported (EME `encrypted`).
@@ -554,7 +557,7 @@ impl CodedBuffer {
             }
             for cfg in tracks {
                 let track = self.tracks.iter_mut().find(|t| (t.config.width > 0) == (cfg.width > 0)).unwrap();
-                track.config = Rc::new(cfg);
+                track.config = Arc::new(cfg);
                 track.need_key = true;
                 self.configs.push(track.config.clone());
             }
@@ -568,7 +571,7 @@ impl CodedBuffer {
         Ok(())
     }
     fn prune_configs(&mut self) {
-        self.configs.retain(|c| Rc::strong_count(c) > 1);
+        self.configs.retain(|c| Arc::strong_count(c) > 1);
     }
 
     fn process_sample(&mut self, mut s: Sample) -> Result<(), BufferError> {
