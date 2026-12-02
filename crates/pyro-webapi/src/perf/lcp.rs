@@ -70,6 +70,8 @@ struct State {
     largest: f64,
     /// A user input ended the search.
     stopped: bool,
+    /// A web font finished loading: reconsider painted text blocks on the next frame.
+    font_reconsider: bool,
 }
 
 thread_local! {
@@ -93,9 +95,37 @@ fn with_state<R>(page: &Rc<PageDom>, f: impl FnOnce(&mut State) -> R) -> R {
     STATES.with(|states| {
         let mut states = states.borrow_mut();
         states.retain(|_, s| s.page.upgrade().is_some_and(|p| !p.is_disposed()));
-        let state = states.entry(page.id()).or_insert_with(|| State { page: Rc::downgrade(page), largest: 0.0, stopped: false });
+        let state = states.entry(page.id()).or_insert_with(|| State { page: Rc::downgrade(page), largest: 0.0, stopped: false, font_reconsider: false });
         f(state)
     })
+}
+
+/// Whether the document declares a `@font-face` whose `font-display` paints fallback text before
+/// swapping (`swap` or `fallback`), so finishing a web font load can resize already-painted text.
+fn has_swap_font_face(page: &PageDom) -> bool {
+    page.css_font_faces().iter().any(|face| {
+        face.descriptors.iter().any(|(name, val)| {
+            *name == "font-display" && matches!(val.trim().to_ascii_lowercase().as_str(), "swap" | "fallback")
+        })
+    })
+}
+
+/// A web font finished loading: schedule a rendering update and reconsider painted text blocks
+/// whose swapped web font may have increased their size beyond the current LCP.
+pub fn note_web_font_loaded(page: &Rc<PageDom>) {
+    if !ENABLED || input_seen(page) || !has_swap_font_face(page) {
+        return;
+    }
+    let stopped = with_state(page, |s| {
+        if !s.stopped {
+            s.font_reconsider = true;
+        }
+        s.stopped
+    });
+    if !stopped {
+        scan::mark_dirty(page);
+        request_rendering(page);
+    }
 }
 
 /// Whether a trusted input happened: the search for the largest paint is over.
@@ -298,10 +328,15 @@ pub fn on_frame(page: &Rc<PageDom>, frame: &FrameInfo) {
         return;
     }
     let scan = scan::painted_candidates(page, frame);
-    let largest = with_state(page, |s| s.largest);
-    // The largest new candidate of this frame (the first of equals, document order).
+    let (largest, reconsider_text) = with_state(page, |s| {
+        (s.largest, std::mem::replace(&mut s.font_reconsider, false))
+    });
+    // The largest new candidate of this frame (the first of equals, document order), plus
+    // previously painted text blocks when a web font just swapped in.
     let mut best: Option<(f64, &Candidate)> = None;
-    for c in scan.newly_painted(frame) {
+    for c in scan.candidates.iter().filter(|c| {
+        c.first_painted == frame.presented || (reconsider_text && c.kind == Kind::Text)
+    }) {
         let Some(size) = size_of(page, c, scan.viewport) else { continue };
         if size > largest && best.is_none_or(|(b, _)| size > b) {
             best = Some((size, c));

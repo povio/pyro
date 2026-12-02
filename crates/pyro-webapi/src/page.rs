@@ -4079,6 +4079,10 @@ impl PageDom {
         self.css_image_dims.borrow().get(url).copied()
     }
 
+    pub fn note_web_font_loaded(self: &Rc<Self>) {
+        crate::perf::lcp::note_web_font_loaded(self);
+    }
+
     pub fn remember_available_image(&self, url: &str, cors: u8, image: AvailableImage) {
         let mut list = self.available_images.borrow_mut();
         list.retain(|(key, existing)| {

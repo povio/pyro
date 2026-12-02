@@ -1979,6 +1979,10 @@ impl Browser {
                                         bindings.record_css_image_dimensions(&final_url, dims);
                                     }
                                 }
+                            } else if kind == ResourceKind::Font {
+                                if let Some(bindings) = browser.page(frame.page).and_then(|p| p.frames.page_dom(frame)) {
+                                    bindings.note_web_font_loaded();
+                                }
                             }
                             let bytes = if kind == ResourceKind::Image { r.body } else { std::sync::Arc::new(r.render_body(environment.as_slice())) };
                             Ok(pyro_dom::layout::LayoutBody { image_lease: None, bytes, final_url, opaque, status, referrer_policy })
