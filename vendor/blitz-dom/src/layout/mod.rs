@@ -4122,7 +4122,41 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
         // pyro: Quirks Mode §3.5 applies to percentage heights, not `stretch`
         // (WPT css-flexbox `percentage-size-quirks-005`).
         let node = self.node_from_id(node_id);
-        node.is_split_inline() || node.is_inline_with_only_block_children()
+        node.is_split_inline() || node.is_inline_with_only_block_children() || node.is_anonymous()
+    }
+
+    fn block_container_stretch_margins_adjoin(&self, node_id: NodeId) -> Option<taffy::Line<bool>> {
+        let node = self.node_from_id(node_id);
+        if !(node.is_split_inline() || node.is_inline_with_only_block_children() || node.is_anonymous()) {
+            return None;
+        }
+        let mut cur = node.layout_parent.get()?;
+        loop {
+            let parent = self.get_node(cur)?;
+            if parent.is_split_inline() || parent.is_inline_with_only_block_children() || parent.is_anonymous() {
+                cur = parent.layout_parent.get()?;
+                continue;
+            }
+            let style = parent.primary_styles()?;
+            let display = style.clone_display();
+            let establishes_bfc = display.inside() != style::values::specified::box_::DisplayInside::Flow
+                || style.clone_position() != style::computed_values::position::T::Static
+                || style.clone_float().is_floating()
+                || style.clone_overflow_x().is_scrollable()
+                || style.clone_overflow_y().is_scrollable()
+                || style.get_column().is_multicol()
+                || !style.get_box().used_containment().is_empty();
+            let padding = style.get_padding();
+            let border = style.get_border();
+            let pad_top = padding.padding_top.0.to_length().map_or(1.0, |l| l.px());
+            let pad_bottom = padding.padding_bottom.0.to_length().map_or(1.0, |l| l.px());
+            let border_top = if border.border_top_style.none_or_hidden() { 0.0 } else { border.border_top_width.0.to_f32_px() };
+            let border_bottom = if border.border_bottom_style.none_or_hidden() { 0.0 } else { border.border_bottom_width.0.to_f32_px() };
+            return Some(taffy::Line {
+                start: !establishes_bfc && pad_top == 0.0 && border_top == 0.0,
+                end: !establishes_bfc && pad_bottom == 0.0 && border_bottom == 0.0,
+            });
+        }
     }
 
     fn block_container_restricts_percent_scrollers(&self, node_id: NodeId) -> bool {

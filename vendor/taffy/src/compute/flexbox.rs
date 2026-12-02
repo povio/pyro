@@ -314,6 +314,9 @@ struct AlgoConstants {
     has_definite_main_size: bool,
     /// Whether the node has a known cross size which is definite
     has_definite_cross_size: bool,
+    /// pyro: whether `stretch` cross-size items stretch to the container's definite cross size
+    /// during hypothetical cross-size measurement (CSSWG #11784; WPT `stretch/flex-line-003`, `-004`).
+    stretch_cross_during_measure: bool,
     /// Whether the cross-axis space that non-stretched items are fit-content sized into is
     /// definite (either the node's cross size is definite, or the cross-axis available space is).
     /// A size resolved by fit-content sizing against definite available space is itself definite
@@ -1115,6 +1118,22 @@ fn compute_constants(
     let container_size = Size::zero();
     let inner_container_size = Size::zero();
 
+    let min_size = style
+        .min_size()
+        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+        .maybe_apply_aspect_ratio(aspect_ratio)
+        .maybe_add(box_sizing_adjustment);
+    let max_size = style
+        .max_size()
+        .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
+        .maybe_apply_aspect_ratio(aspect_ratio)
+        .maybe_add(box_sizing_adjustment);
+    let cross_size_is_intrinsic_keyword =
+        style.size().cross(dir).is_sizing_keyword() && !style.size().cross(dir).is_stretch();
+    let stretch_cross_during_measure = has_definite_cross_size
+        && (!cross_size_is_intrinsic_keyword
+            || max_size.cross(dir).is_some_and(|m| node_outer_size.cross(dir).is_some_and(|o| o >= m - 0.01)));
+
     AlgoConstants {
         block_baseline_synthesis,
         inline_baseline_synthesis,
@@ -1129,16 +1148,8 @@ fn compute_constants(
         is_balance,
         #[cfg(feature = "flexbox_balance")]
         line_count,
-        min_size: style
-            .min_size()
-            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment),
-        max_size: style
-            .max_size()
-            .maybe_resolve(parent_size, |val, basis| tree.calc(val, basis))
-            .maybe_apply_aspect_ratio(aspect_ratio)
-            .maybe_add(box_sizing_adjustment),
+        min_size,
+        max_size,
         border,
         gap,
         content_box_inset,
@@ -1156,6 +1167,7 @@ fn compute_constants(
         known_main_size_is_definite,
         has_definite_main_size,
         has_definite_cross_size,
+        stretch_cross_during_measure,
         cross_axis_available_space_is_definite,
         container_size,
         inner_container_size,
@@ -2782,9 +2794,24 @@ fn determine_hypothetical_cross_size(
         let transferred_min_cross = transfer_through_ratio(child.min_size, child.aspect_ratio, child.ratio_inset).cross(constants.dir);
         let transferred_max_cross = transfer_through_ratio(child.max_size, child.aspect_ratio, child.ratio_inset).cross(constants.dir);
 
+        let cross_stretch_size = constants
+            .node_inner_size
+            .cross(constants.dir)
+            .map(|val| constants.divided_cross_space(val))
+            .maybe_sub(child.margin.cross_axis_sum(constants.dir))
+            .maybe_max(0.0);
+
         let child_cross = child
             .size
             .cross(constants.dir)
+            .or_else(|| {
+                (constants.stretch_cross_during_measure
+                    && child.size_style.cross(constants.dir).is_stretch()
+                    && !child.margin_is_auto.cross_start(constants.dir)
+                    && !child.margin_is_auto.cross_end(constants.dir))
+                .then_some(cross_stretch_size)
+                .flatten()
+            })
             .maybe_clamp(transferred_min_cross, transferred_max_cross)
             .maybe_max(padding_border_sum);
 
@@ -2798,14 +2825,6 @@ fn determine_hypothetical_cross_size(
 
         // A cross size that is a sizing keyword (min-content, max-content, fit-content,
         // fit-content(...)) determines the available space constraint the item is measured under.
-        // The `stretch` keyword is not resolved here: it stretches to the flex line, which is
-        // handled in `determine_used_cross_size`
-        let cross_stretch_size = constants
-            .node_inner_size
-            .cross(constants.dir)
-            .map(|val| constants.divided_cross_space(val))
-            .maybe_sub(child.margin.cross_axis_sum(constants.dir))
-            .maybe_max(0.0);
         let child_available_cross = match resolve_sizing_keyword(
             child.size_style.cross(constants.dir),
             cross_stretch_size,
