@@ -1199,6 +1199,30 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         pos.set_max_height(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(
             max_px,
         )))));
+        // Clamp border widths to at most 1em (WICG PEPC bounded-sizes-reftest).
+        let border = self.style.get_border();
+        let bw = [
+            border.border_top_width.0.to_f32_px(),
+            border.border_right_width.0.to_f32_px(),
+            border.border_bottom_width.0.to_f32_px(),
+            border.border_left_width.0.to_f32_px(),
+        ];
+        if bw.iter().any(|&w| w > em) {
+            let max_bw = crate::values::computed::BorderSideWidth(app_units::Au::from_f32_px(em));
+            let b = self.style.mutate_border();
+            if bw[0] > em {
+                b.set_border_top_width(max_bw.clone());
+            }
+            if bw[1] > em {
+                b.set_border_right_width(max_bw.clone());
+            }
+            if bw[2] > em {
+                b.set_border_bottom_width(max_bw.clone());
+            }
+            if bw[3] > em {
+                b.set_border_left_width(max_bw);
+            }
+        }
     }
 
     /// pyro: a `::scroll-marker-group` contains its layout always, and its size unless it is

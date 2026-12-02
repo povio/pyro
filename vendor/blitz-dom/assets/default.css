@@ -1738,7 +1738,8 @@ geolocation, install, usermedia, camera, microphone {
    (`adjust_for_permission_element`). WPT html/semantics/permission-element. */
 geolocation, install, usermedia, camera, microphone {
     display: inline-block;
-    box-sizing: border-box;
+    box-sizing: content-box;
+    align-content: center;
     margin: 0;
     padding: 0.5em 1em;
     border: 1px solid rgb(118, 118, 118);

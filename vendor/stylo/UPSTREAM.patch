@@ -9364,7 +9364,7 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-12-01 23:17:22
++++ b/style_adjuster.rs	2026-12-02 01:04:05
 @@ -184,8 +184,89 @@
          self.style
              .mutate_box()
@@ -9612,10 +9612,19 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
      }
  
-@@ -502,6 +680,31 @@
+@@ -493,6 +671,31 @@
+             return;
          }
-     }
  
++        let pos = self.style.mutate_position();
++        if let Some(width) = new_width {
++            pos.set_contain_intrinsic_width(width);
++        }
++        if let Some(height) = new_height {
++            pos.set_contain_intrinsic_height(height);
++        }
++    }
++
 +    /// pyro: the servo build's twin of the gecko adjustment above: `content-visibility: auto`
 +    /// gives `contain-intrinsic-width` and `-height` an `auto` (computed `auto 1000vmax`, not
 +    /// `1000vmax`), whose last remembered size a skipped box then takes (WPT css-sizing
@@ -9632,18 +9641,9 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        if new_width.is_none() && new_height.is_none() {
 +            return;
 +        }
-+        let pos = self.style.mutate_position();
-+        if let Some(width) = new_width {
-+            pos.set_contain_intrinsic_width(width);
-+        }
-+        if let Some(height) = new_height {
-+            pos.set_contain_intrinsic_height(height);
-+        }
-+    }
-+
-     /// Handles the relevant sections in:
-     ///
-     /// https://drafts.csswg.org/css-display/#unbox-html
+         let pos = self.style.mutate_position();
+         if let Some(width) = new_width {
+             pos.set_contain_intrinsic_width(width);
 @@ -793,7 +996,9 @@
              a => a,
          };
@@ -9655,7 +9655,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              if *self.style.get_font().get_line_height() == LineHeight::normal() {
                  return;
              }
-@@ -821,6 +1026,200 @@
+@@ -821,6 +1026,224 @@
      /// for web-compat reasons.
      /// We intentionally don't check 'list-style-image' below since we want it to use
      /// the same font as its fallback ('list-style-type') in case it fails to load.
@@ -9832,6 +9832,30 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        pos.set_max_height(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(
 +            max_px,
 +        )))));
++        // Clamp border widths to at most 1em (WICG PEPC bounded-sizes-reftest).
++        let border = self.style.get_border();
++        let bw = [
++            border.border_top_width.0.to_f32_px(),
++            border.border_right_width.0.to_f32_px(),
++            border.border_bottom_width.0.to_f32_px(),
++            border.border_left_width.0.to_f32_px(),
++        ];
++        if bw.iter().any(|&w| w > em) {
++            let max_bw = crate::values::computed::BorderSideWidth(app_units::Au::from_f32_px(em));
++            let b = self.style.mutate_border();
++            if bw[0] > em {
++                b.set_border_top_width(max_bw.clone());
++            }
++            if bw[1] > em {
++                b.set_border_right_width(max_bw.clone());
++            }
++            if bw[2] > em {
++                b.set_border_bottom_width(max_bw.clone());
++            }
++            if bw[3] > em {
++                b.set_border_left_width(max_bw);
++            }
++        }
 +    }
 +
 +    /// pyro: a `::scroll-marker-group` contains its layout always, and its size unless it is
@@ -9856,10 +9880,13 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      #[cfg(feature = "gecko")]
      fn adjust_for_marker_pseudo(&mut self, author_or_user_specified_properties: &LonghandIdSet) {
          use crate::values::computed::counters::Content;
-@@ -1032,6 +1431,31 @@
-         }
-     }
- 
+@@ -1029,7 +1452,32 @@
+             pos.set_align_self(flipped);
+         } else {
+             pos.set_justify_self(flipped);
++        }
++    }
++
 +    /// pyro: `backface-visibility: hidden` on an element participating in a 3D rendering context
 +    /// (its layout parent `preserve-3d`) makes it the containing block of its absolutely and
 +    /// fixed positioned descendants, as in Chromium (WPT css-transforms
@@ -9881,14 +9908,12 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        let display = *box_style.get_display();
 +        if display.is_none() || display.is_contents() || display.is_inline_flow() {
 +            return;
-+        }
+         }
 +        self.style.mutate_box().will_change.bits |= WillChangeBits::FIXPOS_CB_NON_SVG;
-+    }
-+
+     }
+ 
      /// Adjusts the style to account for various fixups that don't fit naturally into the cascade.
-     #[allow(unused_variables)]
-     pub fn adjust<E>(
-@@ -1064,7 +1488,20 @@
+@@ -1064,7 +1512,20 @@
          //     "Should always have an element around for non-pseudo styles"
          // );
  
@@ -9909,7 +9934,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.adjust_for_prohibited_display_contents(element);
          #[cfg(feature = "gecko")]
          {
-@@ -1072,6 +1509,8 @@
+@@ -1072,6 +1533,8 @@
              self.adjust_for_text_control_editing_root();
          }
          self.adjust_for_top_layer();
@@ -9918,7 +9943,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.blockify_if_necessary(layout_parent_style, element);
          #[cfg(feature = "gecko")]
          self.adjust_for_webkit_line_clamp();
-@@ -1082,14 +1521,25 @@
+@@ -1082,14 +1545,25 @@
              self.adjust_for_contain();
              self.adjust_for_contain_intrinsic_size();
          }
