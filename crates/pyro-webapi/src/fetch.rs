@@ -639,6 +639,11 @@ pub(crate) fn parse_request<'s>(
             None => default.to_owned(),
         }
     };
+    // Fetch "potentially dangling markup" (as Chrome): a URL written with a newline or tab
+    // (which the URL parser strips) and a `<` is blocked as a network error.
+    if input.contains(['\n', '\r', '\t']) && input.contains('<') {
+        return Err(JsError::Type("Blocked potentially dangling markup URL".into()));
+    }
     let resolved = crate::html::resolve_url_utf8(&page.dom.borrow(), page.document(), &input);
     let mut url = pyro_net::Url::parse(&resolved).map_err(|_| JsError::Type("Invalid fetch URL".into()))?;
     if !url.username().is_empty() || url.password().is_some() {
@@ -1073,6 +1078,10 @@ pub(crate) fn install(s: &Scope<'_>) -> JsResult<()> {
     // WebIDL `fetch(input, optional init)`: length 1.
     function.set_atom("length", s.number(1.0))?;
     s.global().set_atom("fetch", function.value())
+}
+
+pub(crate) fn invoke<'s>(s: &Scope<'s>, args: &pyro_js::Args<'s>) -> JsResult<Value<'s>> {
+    fetch_call(s, args, None, None)
 }
 
 /// The fetch streams.js `fetchBuffered` makes once it has settled a stream body (its

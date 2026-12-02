@@ -732,7 +732,9 @@ pub(crate) fn eval_level(page: &PageDom) -> u8 {
     let mut level = 0;
     for policy in &list.policies {
         let Some(directive) = policy.directive_for("script-src") else { continue };
-        if directive.value.iter().any(|v| v.eq_ignore_ascii_case("'unsafe-eval'")) {
+        if !pyro_net::csp::has_eval_hash(&directive.value)
+            && directive.value.iter().any(|v| v.eq_ignore_ascii_case("'unsafe-eval'"))
+        {
             continue;
         }
         level = level.max(if policy.disposition == Disposition::Report { 1 } else { 2 });

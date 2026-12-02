@@ -137,6 +137,7 @@ pub enum Purpose {
         reload: bool,
         history: bool,
         prerender: bool,
+        user_activated: bool,
     },
 }
 
@@ -767,9 +768,10 @@ impl ResourceLoader for NetLoader {
             Some(Purpose::Prefetch { head, .. }) => Some(head.clone()),
             _ => None,
         };
-        if let Some(Purpose::Navigation { reload, history, prerender }) = &request.purpose {
+        if let Some(Purpose::Navigation { reload, history, prerender, user_activated }) = &request.purpose {
             req.is_reload_navigation = *reload;
             req.is_history_navigation = *history;
+            req.user_activated = *user_activated;
             if *prerender {
                 req.headers.insert(
                     pyro_net::http::HeaderName::from_static("sec-purpose"),
@@ -3564,6 +3566,7 @@ impl Browser {
                 reload: matches!(history, HistoryHandling::Reload),
                 history: opts.reason == crate::NavigationReason::History || matches!(history, HistoryHandling::Traverse),
                 prerender: delayed_prerender,
+                user_activated: self.doc(page).is_some_and(|p| p.nav.directive_gesture.get() == Some(true)),
             }),
             parser_priority: false,
             credentials: None,

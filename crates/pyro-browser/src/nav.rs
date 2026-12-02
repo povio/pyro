@@ -1682,9 +1682,10 @@ impl PageNav {
         let page = self.page;
         let frame_id = self.frame_id.clone();
         let joint = self.joint.clone();
+        let initiator_origin = entry_realm_initiator_origin();
         self.sched.post(TaskSource::Navigation, move |b| {
             let step = entry.step;
-            if apply_traversal(b, page, &frame_id, index, entry, current_doc, joint.current.get()) {
+            if apply_traversal(b, page, &frame_id, index, entry, current_doc, joint.current.get(), initiator_origin) {
                 joint.current.set(step);
                 // A `history.go()` asked for before this applied loses (first wins).
                 joint.traversals.set(joint.traversals.get() + 1);
@@ -1699,6 +1700,7 @@ impl PageNav {
         let joint = self.joint.clone();
         let in_trav = joint.in_traversal.get();
         let self_nav = Rc::clone(self);
+        let initiator_origin = entry_realm_initiator_origin();
         let run = move |b: &mut Browser| {
             if !self_nav.fully_active() {
                 return;
@@ -1779,7 +1781,7 @@ impl PageNav {
             let mut applied_any = false;
             for (nav, (index, entry, current_doc)) in changes {
                 let is_self = Rc::ptr_eq(&nav, &self_nav);
-                let ok = apply_traversal(b, nav.page, &nav.frame_id, index, entry, current_doc, prev);
+                let ok = apply_traversal(b, nav.page, &nav.frame_id, index, entry, current_doc, prev, initiator_origin.clone());
                 if !ok {
                     if !applied_any {
                         joint.current.set(prev);
@@ -1829,6 +1831,7 @@ impl PageNav {
         // (None: no such step now; a traversal queued before this one may make one by then, see below.)
         let traversals = joint.traversals.get();
         let source = (self.page, self.frame_id.clone());
+        let initiator_origin = entry_realm_initiator_origin();
         self.sched.post(TaskSource::Navigation, move |b| {
             // The target was computed when the traversal was asked for (HTML: from the original
             // placement): a same-document navigation since does not cancel it, as long as the
@@ -1902,7 +1905,7 @@ impl PageNav {
             changes.sort_by_key(|(nav, _)| if top_id.as_ref() == Some(&nav.frame_id) { 0u8 } else { 1u8 });
             let mut applied_any = false;
             for (nav, (index, entry, current_doc)) in changes {
-                if !apply_traversal(b, nav.page, &nav.frame_id, index, entry, current_doc, prev) && !applied_any {
+                if !apply_traversal(b, nav.page, &nav.frame_id, index, entry, current_doc, prev, initiator_origin.clone()) && !applied_any {
                     joint.current.set(prev);
                     return;
                 }
@@ -2472,6 +2475,12 @@ fn planned_navigation_begun(b: &Browser, page: PageId, frame_id: &FrameId) -> bo
 /// same-document at once (`popstate`), otherwise by loading it. False when
 /// the frame or its history changed since, or a same-document traversal was
 /// canceled.
+fn entry_realm_initiator_origin() -> Option<String> {
+    pyro_js::entry_realm()
+        .and_then(|realm| realm.scope().ok().and_then(|scope| pyro_webapi::target::page_of(&scope).ok()))
+        .map(|page| page.navigation_initiator_origin())
+}
+
 fn apply_traversal(
     b: &mut Browser,
     page: PageId,
@@ -2480,6 +2489,7 @@ fn apply_traversal(
     entry: Entry,
     current_doc: u64,
     prev_step: u64,
+    initiator_origin: Option<String>,
 ) -> bool {
     let Some(page) = b.page(page).and_then(|p| p.frames.key(frame_id)) else { return false };
     let Some(nav) = b.doc(page).map(|p| p.nav.clone()) else { return false };
@@ -2590,9 +2600,9 @@ fn apply_traversal(
             cdp_request_id: None,
             referrer: None,
             referrer_policy: None,
-            // A traversal is the user agent's, not a document's: nobody initiates it (a frame's reload of
-            // an earlier entry is attributed to its parent by the loader).
-            initiator_origin: None,
+            // Script-initiated history traversals carry the caller's origin for Fetch Metadata
+            // (`Sec-Fetch-Site`), while browser-initiated traversals have `None`.
+            initiator_origin,
             initiator_document: None,
             initiator_csp: None,
         };

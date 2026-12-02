@@ -501,13 +501,13 @@ impl PolicyList {
         let mut out = Vec::new();
         for policy in &self.policies {
             let Some(directive) = policy.directive_for("script-src-elem") else { continue };
-            let algorithms: Vec<&'static str> = [("'report-sha256'", "sha256"), ("'report-sha384'", "sha384"), ("'report-sha512'", "sha512")]
+            // CSP Integrity: report only the strongest algorithm requested by the policy.
+            let strongest = [("'report-sha512'", "sha512"), ("'report-sha384'", "sha384"), ("'report-sha256'", "sha256")]
                 .into_iter()
-                .filter(|(keyword, _)| has_keyword(&directive.value, keyword))
-                .map(|(_, algorithm)| algorithm)
-                .collect();
-            if !algorithms.is_empty() {
-                out.push((policy.report_to(), algorithms));
+                .find(|(keyword, _)| has_keyword(&directive.value, keyword))
+                .map(|(_, algorithm)| algorithm);
+            if let Some(algorithm) = strongest {
+                out.push((policy.report_to(), vec![algorithm]));
             }
         }
         out
@@ -670,7 +670,11 @@ impl PolicyList {
         let mut outcome = CheckOutcome::default();
         for policy in &self.policies {
             let Some(directive) = policy.directive_for("script-src") else { continue };
-            if allow.iter().any(|k| has_keyword(&directive.value, k)) {
+            if blocked == "eval" && has_eval_hash(&directive.value) {
+                if eval_hash_matches(&directive.value, source.as_bytes()) {
+                    continue;
+                }
+            } else if allow.iter().any(|k| has_keyword(&directive.value, k)) {
                 continue;
             }
             let sample = sample_of(directive, source);
@@ -987,6 +991,27 @@ pub fn hash_expression(algorithm: &str, data: &[u8]) -> Option<String> {
     Some(format!("{name}-{}", algorithm.digest(data)))
 }
 
+/// An eval-hash-source (`'eval-sha256-<base64>'`): its algorithm and value.
+fn eval_hash_source(expression: &str) -> Option<(HashAlgorithm, &str)> {
+    let inner = expression.strip_prefix('\'')?.strip_suffix('\'')?;
+    let rest = inner.strip_prefix("eval-").or_else(|| {
+        (inner.len() >= 5 && inner[..5].eq_ignore_ascii_case("eval-")).then(|| &inner[5..])
+    })?;
+    let (algorithm, value) = rest.split_once('-')?;
+    Some((HashAlgorithm::parse(algorithm)?, value))
+}
+
+/// Whether `list` contains any `'eval-sha256-...'` / `'eval-sha384-...'` / `'eval-sha512-...'` expression.
+pub fn has_eval_hash(list: &[String]) -> bool {
+    list.iter().any(|e| eval_hash_source(e).is_some())
+}
+
+fn eval_hash_matches(list: &[String], data: &[u8]) -> bool {
+    list.iter()
+        .filter_map(|e| eval_hash_source(e))
+        .any(|(algorithm, expected)| normalize_base64(&algorithm.digest(data)) == normalize_base64(expected))
+}
+
 /// A hash-source (`'sha256-<base64>'`): its algorithm and value.
 fn hash_source(expression: &str) -> Option<(HashAlgorithm, &str)> {
     let inner = expression.strip_prefix('\'')?.strip_suffix('\'')?;
@@ -1272,7 +1297,7 @@ mod tests {
         let reports = |policy: &str| list(policy, "https://a.test/page.html").script_hash_reports();
         assert_eq!(
             reports("script-src 'self' 'report-sha256' 'report-SHA512'; report-to g"),
-            [(Some("g".to_owned()), vec!["sha256", "sha512"])]
+            [(Some("g".to_owned()), vec!["sha512"])]
         );
         assert_eq!(reports("default-src 'report-sha384'"), [(None, vec!["sha384"])]);
         assert!(reports("script-src-elem 'self'; script-src 'report-sha256'").is_empty());

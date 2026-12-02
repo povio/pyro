@@ -2213,6 +2213,7 @@ impl JsClass for WorkerGlobalScope {
             "BackgroundFetchRegistration",
             "BackgroundFetchRecord",
         );
+        def.method("fetch", 1, |s, _g, args| crate::fetch::invoke(s, &args));
     }
 }
 
@@ -2591,7 +2592,6 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     crate::headers::install(s, helpers.get_atom("headers")?)?;
     crate::url_search_params::install(s, helpers.get_atom("urlSearchParams")?)?;
     crate::form_data::install(s, helpers.get_atom("formData")?)?;
-    crate::fetch::install(s)?;
     crate::fetch::install_wasm_streaming(s, helpers.get_atom("wasmStreaming")?)?;
     crate::xhr::install(s, page)?;
     crate::structured_clone::install(s, page, helpers.get_atom("structuredClone")?)?;

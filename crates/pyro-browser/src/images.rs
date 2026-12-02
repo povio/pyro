@@ -689,6 +689,7 @@ impl Browser {
             dom.set_image_lazy(node, lazy || from_deferral);
             dom.set_image_source(node, picture_source.as_deref());
         }
+        let top_url = self.page(page.page).and_then(|p| url::Url::parse(&p.main_frame.base_url).ok());
         let source = {
             let dom = bindings.dom.borrow();
             match picture_source.as_deref().or(dom.get_attribute(node, "src").ok().flatten()) {
@@ -698,6 +699,19 @@ impl Browser {
                 Some(v) => url::Url::parse(&crate::loader::node_base_url(&dom, node).unwrap_or_else(|| base.clone()))
                     .ok()
                     .and_then(|b| b.join(v.trim()).ok())
+                    .filter(|u| {
+                        // Fetch "potentially dangling markup" (as Chrome): an HTTP(S) URL written with a
+                        // newline or tab (which the URL parser strips) and a `<` is blocked.
+                        if matches!(u.scheme(), "http" | "https") && v.contains(['\n', '\r', '\t']) && v.contains('<') {
+                            return false;
+                        }
+                        if u.username().is_empty() && u.password().is_none() {
+                            return true;
+                        }
+                        top_url.as_ref().is_some_and(|top| {
+                            u.origin() == top.origin() && u.username() == top.username() && u.password() == top.password()
+                        })
+                    })
                     .map_or(Source::Invalid, |u| Source::Url(u.to_string())),
             }
         };
