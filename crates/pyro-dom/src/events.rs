@@ -93,6 +93,20 @@ impl ListenerStore {
         }
     }
 
+    /// Faster [`forget`] for a DOM node: only touches `windows` when `is_doc` is true.
+    #[inline]
+    pub(crate) fn forget_node(&mut self, i: u32, is_doc: bool) {
+        if !self.map.is_empty() {
+            self.erase(TargetKey::Node(i));
+        }
+        if is_doc && !self.windows.is_empty() {
+            self.windows.remove(&i);
+        }
+        if !self.pin_on_connect.is_empty() {
+            self.pin_on_connect.remove(&i);
+        }
+    }
+
     pub(crate) fn forget(&mut self, key: TargetKey) {
         // Called for every freed node (a closed document's whole tree), most
         // of which never had a listener: skip the lookups in empty tables.
@@ -373,11 +387,17 @@ impl Dom {
         if self.events.map.is_empty() && self.events.pin_on_connect.is_empty() {
             return;
         }
-        // Only a node of an active document is kept at once: the safe point keeps no other
-        // (`reconcile_pins`), and so would release no pin made here (a node connected in a
-        // `createHTMLDocument` or DOMParser document).
-        let active = self.is_in_active_document(self.id_of(root));
-        let hook = self.events.connected_hook.clone().filter(|_| active);
+        // Fast path for a single leaf node (the common `createElement` + `appendChild` case):
+        if self.n(root).first_child == NIL
+            && self.n(root).element().is_none_or(|e| e.shadow_root == NIL)
+            && !self.events.map.contains_key(&TargetKey::Node(root))
+            && !self.events.pin_on_connect.contains(&root)
+        {
+            return;
+        }
+        // Resolve `active` and `connected_hook` lazily: most inserted subtrees
+        // (e.g. `<p>text</p>`) have no listeners or pins at all.
+        let mut hook_resolved: Option<Option<ListenerConnectedHook>> = None;
         let mut callbacks = Vec::new();
         let mut i = root;
         while i != NIL {
@@ -385,7 +405,11 @@ impl Dom {
             let pin = self.events.pin_on_connect.contains(&i);
             if listeners.is_some() || pin {
                 self.events.reconnected.push(i);
-                if let Some(hook) = &hook {
+                let hook = hook_resolved.get_or_insert_with(|| {
+                    let active = self.is_in_active_document(self.id_of(root));
+                    self.events.connected_hook.clone().filter(|_| active)
+                });
+                if let Some(hook) = hook {
                     callbacks.clear();
                     callbacks.extend(listeners.into_iter().flatten().map(|l| l.callback));
                     hook(self.id_of(i), pin, &callbacks);

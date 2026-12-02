@@ -264,7 +264,7 @@ impl Dom {
         }
     }
     pub(crate) fn iframes_before_remove(&mut self, idx: u32) {
-        if !self.is_connected_idx(idx) {
+        if !self.iframe_seen || !self.is_connected_idx(idx) {
             return;
         }
         let frames = self.iframe_subtree(idx);

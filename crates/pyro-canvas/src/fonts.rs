@@ -35,8 +35,22 @@ pub fn add_startup_font(font: parley::fontique::Blob<u8>) {
 
 static FORK_SAFE_FONTS: AtomicBool = AtomicBool::new(false);
 
+static PREWARMED: AtomicBool = AtomicBool::new(false);
+
+/// Starts the one-time system font scan on a background thread (at most once
+/// per process) so it overlaps with network/asset loading on the first
+/// styled/asset-bearing page while idle and DOM-only pages pay zero cost.
+pub fn prewarm_async() {
+    if !PREWARMED.swap(true, Ordering::Relaxed) {
+        let _ = std::thread::Builder::new().name("pyro-font-warm".into()).spawn(|| {
+            drop(font_context());
+        });
+    }
+}
+
 /// A clone of the process's font context.
 pub fn font_context() -> FontContext {
+    PREWARMED.store(true, Ordering::Relaxed);
     FONTS.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 

@@ -559,6 +559,7 @@ fn marker_style_node(
             node_id
         }
     };
+    doc.note_tracked_style(node_id, &style);
     let node = &mut doc.nodes[node_id];
     node.parent = Some(item);
     let mut data = style::data::ElementData::default();

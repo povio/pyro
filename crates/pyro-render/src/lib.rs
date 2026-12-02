@@ -301,6 +301,10 @@ pub struct Snapshot {
     pub caret: Option<(u64, u32)>,
     /// The element `:target` matches (its key).
     pub url_target: Option<u64>,
+    /// Optional incremental delta against the page's existing [`Live`] mirror.
+    /// When `Some`, [`Renderer::mirror`] applies these ops via `Mirror::apply_delta`
+    /// instead of diffing `live.tree`, avoiding full-tree serialization on mutations.
+    pub delta: Option<Vec<DeltaOp>>,
 }
 
 /// A highlight of a page ([`Snapshot::highlights`]): a custom highlight's name (`None`: the
@@ -794,7 +798,11 @@ static HTML_ONLY: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> = std::syn
 /// Chrome's `<input type=file>` box ("Choose File · No file chosen"): Blitz
 /// lays the control out with no content to size it by, so it would be
 /// zero-sized and never visible or clickable.
-const FILE_INPUT: &str = r#"input[type="file" i] { box-sizing: border-box; width: 253px; height: 21px; }"#;
+static FILE_INPUT: std::sync::LazyLock<blitz_dom::UserAgentStylesheet> = std::sync::LazyLock::new(|| {
+    blitz_dom::UserAgentStylesheet::parse(
+        r#"input[type="file" i] { box-sizing: border-box; width: 253px; height: 21px; }"#,
+    )
+});
 
 static HYPHEN_DIGIT_BREAKS: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
@@ -863,7 +871,14 @@ struct TimelineScroll {
 
 /// Fonts and raster backends, reused across renders on one thread.
 pub struct Renderer {
-    font_ctx: FontContext,
+    /// Lazily initialized system `FontContext` (`process_fonts()`): deferred
+    /// until the first geometry/layout/paint/PDF query so style-only Tier 1
+    /// queries (`getComputedStyle`, `getByRole`, `toHaveCSS`) never pay for
+    /// system font enumeration.
+    font_ctx: Option<FontContext>,
+    /// Fonts registered via [`Renderer::register_font`] before `font_ctx` was
+    /// initialized (and also registered into lightweight style-only contexts).
+    extra_fonts: Vec<Blob<u8>>,
     /// Content hashes of font and image blobs (`scene_hash`).
     blob_hashes: HashMap<u64, u64>,
     cpu: Option<(VelloCpuImageRenderer, (u32, u32))>,
@@ -931,7 +946,46 @@ pub struct Renderer {
     /// WPT reftests are judged with. Other drawing is antialiased either way,
     /// and PDFs are not rasterized. Defaults to [`text_antialiasing`].
     pub text_antialiasing: bool,
+    /// Scratch framebuffer reused across [`Renderer::raster`] calls to avoid
+    /// allocating and zero-filling 33 MB on every 4K frame.
+    scratch_rgba: Vec<u8>,
+    /// Persistent CPU framebuffer for the last `Area::Viewport` render of a live page,
+    /// enabling dirty-rect partial paint + rasterization on small text-node deltas.
+    cached_fb: Option<CachedFramebuffer>,
+    /// Small reusable CPU rasterizer for dirty-rect tiles so the full-viewport
+    /// `self.cpu` renderer is never resized.
+    cpu_dirty: Option<(VelloCpuImageRenderer, (u32, u32))>,
+    /// Scratch pixel buffer for dirty-rect tile rasterization.
+    dirty_rgba: Vec<u8>,
+    /// When true (`pyro-layout`), failed image/font fetches on mirrored documents
+    /// are deferred so arriving sub-resources can be delivered incrementally via
+    /// [`Renderer::retry_pending_resources`] without tearing down the document.
+    defer_failed_subresources: bool,
     pub subpixel_text_positioning: bool,
+}
+
+struct CachedFramebuffer {
+    page: u64,
+    width: u32,
+    height: u32,
+    dpr_bits: u64,
+    scroll_x_bits: u64,
+    scroll_y_bits: u64,
+    opaque: bool,
+    background: Option<[u8; 4]>,
+    viewport_key: ViewportKey,
+    page_dark: bool,
+    text_antialiasing: bool,
+    subpixel: bool,
+    url_target: Option<u64>,
+    interaction: Option<(Option<u64>, Option<u64>)>,
+    element_scroll: Option<Vec<(u64, (f64, f64))>>,
+    sticky_offsets: Option<Vec<(u64, (f64, f64))>>,
+    scroll_targets: Option<Vec<(u64, u64)>>,
+    popover_anchors: Vec<(u64, u64)>,
+    content_visibility: Option<Vec<(u64, bool, [Option<f32>; 2])>>,
+    scene_hash: u64,
+    pixels: Vec<u8>,
 }
 
 impl Default for Renderer {
@@ -958,7 +1012,7 @@ fn svg_shape_alpha(tree: &anyrender_svg::usvg::Tree, width: u32, height: u32, pa
     let _scope = anyrender_svg::PageRasterScope::enter(page);
     let _rgba_charge = page.reserve(width as usize * height as usize * 4).ok()?;
     let scale = kurbo::Affine::scale_non_uniform(width as f64 / size.width() as f64, height as f64 / size.height() as f64);
-    let mut renderer = <VelloCpuImageRenderer as anyrender::ImageRenderer>::new(width, height);
+    let mut renderer = VelloCpuImageRenderer::with_threads(width, height, 0);
     let mut rgba = Vec::new();
     anyrender::ImageRenderer::render_to_vec(&mut renderer, |scene| anyrender_svg::render_svg_tree(scene, tree, scale), &mut rgba);
     Some(rgba.chunks_exact(4).map(|px| px[3]).collect())
@@ -1010,7 +1064,7 @@ fn svg_canvas_image(bytes: &[u8], page: &pyro_raster::PageRasters) -> Option<(Ve
         anyrender::PaintScene::fill(&mut scene, peniko::Fill::NonZero, kurbo::Affine::IDENTITY, color, None, &rect);
     }
     anyrender_svg::render_svg_tree(&mut scene, &svg.tree, viewport);
-    let mut renderer = <VelloCpuImageRenderer as anyrender::ImageRenderer>::new(w, h);
+    let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
     let mut rgba = Vec::new();
     let fit = kurbo::Affine::scale_non_uniform(f64::from(w) / f64::from(width), f64::from(h) / f64::from(height));
     anyrender::ImageRenderer::render_to_vec(&mut renderer, |p| p.append_scene(scene, fit), &mut rgba);
@@ -1032,10 +1086,153 @@ pub fn register_hooks() {
     pyro_canvas::set_filter_renderer(canvas_filter);
 }
 
+/// Parses a whitespace-separated list of standard CSS filter functions into an
+/// `anyrender::Filter` so `canvas_filter` can filter the RGBA pixmap directly
+/// without PNG-encoding into an SVG document and re-parsing with `usvg`.
+/// Returns `None` for `url(...)` references, unknown functions, or complex units
+/// so the caller falls back to the SVG filter path.
+fn parse_css_canvas_filter(value: &str) -> Option<anyrender::Filter> {
+    use anyrender::filters::FilterEffect;
+    let s = value.trim();
+    if s.is_empty() || s.eq_ignore_ascii_case("none") {
+        return None;
+    }
+    let parse_amount = |arg: &str, default: f32, clamp_max: Option<f32>| -> Option<f32> {
+        let a = arg.trim();
+        let v = if a.is_empty() {
+            default
+        } else if let Some(p) = a.strip_suffix('%') {
+            p.trim().parse::<f32>().ok()? / 100.0
+        } else {
+            a.parse::<f32>().ok()?
+        };
+        if !v.is_finite() || v < 0.0 {
+            return None;
+        }
+        Some(match clamp_max {
+            Some(max) => v.min(max),
+            None => v,
+        })
+    };
+    let parse_px = |arg: &str| -> Option<f32> {
+        let a = arg.trim();
+        if a.is_empty() {
+            return Some(0.0);
+        }
+        let v = if let Some(px) = a.strip_suffix("px").or_else(|| a.strip_suffix("PX")) {
+            px.trim().parse::<f32>().ok()?
+        } else if a == "0" || a == "0.0" {
+            0.0
+        } else {
+            return None;
+        };
+        (v.is_finite() && v >= 0.0).then_some(v)
+    };
+    let parse_deg = |arg: &str| -> Option<f32> {
+        let a = arg.trim();
+        if a.is_empty() || a == "0" || a == "0.0" {
+            return Some(0.0);
+        }
+        let lower = a.to_ascii_lowercase();
+        let deg = if let Some(v) = lower.strip_suffix("deg") {
+            v.trim().parse::<f32>().ok()?
+        } else if let Some(v) = lower.strip_suffix("grad") {
+            v.trim().parse::<f32>().ok()? * 0.9
+        } else if let Some(v) = lower.strip_suffix("rad") {
+            v.trim().parse::<f32>().ok()?.to_degrees()
+        } else if let Some(v) = lower.strip_suffix("turn") {
+            v.trim().parse::<f32>().ok()? * 360.0
+        } else {
+            return None;
+        };
+        deg.is_finite().then_some(deg)
+    };
+
+    let mut effects = Vec::new();
+    let mut rest = s;
+    while !rest.is_empty() {
+        rest = rest.trim_start();
+        if rest.is_empty() {
+            break;
+        }
+        let open = rest.find('(')?;
+        let name = rest[..open].trim();
+        let after_open = &rest[open + 1..];
+        let close = after_open.find(')')?;
+        let arg = &after_open[..close];
+        // Nested parens (e.g. rgb(...) inside drop-shadow) fall back to SVG.
+        if arg.contains('(') {
+            return None;
+        }
+        rest = &after_open[close + 1..];
+        let effect = if name.eq_ignore_ascii_case("blur") {
+            FilterEffect::blur(parse_px(arg)?)
+        } else if name.eq_ignore_ascii_case("brightness") {
+            FilterEffect::brightness(parse_amount(arg, 1.0, None)?)
+        } else if name.eq_ignore_ascii_case("contrast") {
+            FilterEffect::contrast(parse_amount(arg, 1.0, None)?)
+        } else if name.eq_ignore_ascii_case("grayscale") {
+            FilterEffect::grayscale(parse_amount(arg, 1.0, Some(1.0))?)
+        } else if name.eq_ignore_ascii_case("hue-rotate") {
+            FilterEffect::hue_rotate(parse_deg(arg)?)
+        } else if name.eq_ignore_ascii_case("invert") {
+            FilterEffect::invert(parse_amount(arg, 1.0, Some(1.0))?)
+        } else if name.eq_ignore_ascii_case("opacity") {
+            FilterEffect::opacity(parse_amount(arg, 1.0, Some(1.0))?)
+        } else if name.eq_ignore_ascii_case("saturate") {
+            FilterEffect::saturate(parse_amount(arg, 1.0, None)?)
+        } else if name.eq_ignore_ascii_case("sepia") {
+            FilterEffect::sepia(parse_amount(arg, 1.0, Some(1.0))?)
+        } else {
+            return None;
+        };
+        effects.push(effect);
+    }
+    if effects.is_empty() {
+        return None;
+    }
+    Some(anyrender::Filter::linear_list(effects.into_iter()))
+}
+
 fn canvas_filter(source: &pyro_canvas::Pixmap, filter: &pyro_canvas::CanvasFilter) -> Option<pyro_canvas::Pixmap> {
     let _scope = anyrender_svg::PageRasterScope::enter(&filter.page);
     let (w, h) = (u32::from(source.width()), u32::from(source.height()));
     let _scratch = filter.page.reserve(w as usize * h as usize * 12).ok()?;
+    // Fast path: standard CSS filter functions directly on the premultiplied RGBA pixmap,
+    // avoiding PNG encode -> SVG build -> usvg parse -> PNG decode.
+    if filter.defs.is_empty() {
+        if let Some(parsed) = parse_css_canvas_filter(&filter.value) {
+            let mut scene = Scene::new();
+            let rect = kurbo::Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
+            anyrender::PaintScene::push_layer(
+                &mut scene,
+                peniko::Fill::NonZero,
+                peniko::Mix::Normal,
+                1.0,
+                kurbo::Affine::IDENTITY,
+                &rect,
+                Some(Arc::new(parsed)),
+                None,
+            );
+            let brush = peniko::ImageBrush::new(peniko::ImageData {
+                data: peniko::Blob::new(Arc::new(source.data_as_u8_slice().to_vec())),
+                format: peniko::ImageFormat::Rgba8,
+                width: w,
+                height: h,
+                alpha_type: peniko::ImageAlphaType::AlphaPremultiplied,
+            });
+            anyrender::PaintScene::draw_image(&mut scene, brush.as_ref(), kurbo::Affine::IDENTITY);
+            anyrender::PaintScene::pop_layer(&mut scene);
+            let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
+            let mut rgba = Vec::new();
+            anyrender::ImageRenderer::render_to_vec(
+                &mut renderer,
+                |p| p.append_scene(scene, kurbo::Affine::IDENTITY),
+                &mut rgba,
+            );
+            return pyro_canvas::pixmap_from_premultiplied(rgba, w, h);
+        }
+    }
     let mut straight = source.data_as_u8_slice().to_vec();
     pyro_canvas::unpremultiply(&mut straight);
     let png = blitz_dom::util::SvgResource::new(pyro_canvas::codec::encode(&straight, w, h, pyro_canvas::Encoding::Png)?, false, &filter.page)?;
@@ -1051,7 +1248,7 @@ fn canvas_filter(source: &pyro_canvas::Pixmap, filter: &pyro_canvas::CanvasFilte
     let svg = blitz_dom::util::parse_svg_resources(source.as_bytes(), Some(&resources), &filter.page).ok()?;
     let mut scene = Scene::new();
     anyrender_svg::render_svg_tree(&mut scene, &svg.tree, kurbo::Affine::IDENTITY);
-    let mut renderer = <VelloCpuImageRenderer as anyrender::ImageRenderer>::new(w, h);
+    let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
     let mut rgba = Vec::new();
     anyrender::ImageRenderer::render_to_vec(&mut renderer, |p| p.append_scene(scene, kurbo::Affine::IDENTITY), &mut rgba);
     pyro_canvas::pixmap_from_premultiplied(rgba, w, h)
@@ -1061,7 +1258,8 @@ impl Renderer {
     pub fn new() -> Self {
         register_hooks();
         Self {
-            font_ctx: process_fonts(),
+            font_ctx: None,
+            extra_fonts: Vec::new(),
             blob_hashes: HashMap::new(),
             cpu: None,
             cpu_threaded: None,
@@ -1086,6 +1284,11 @@ impl Renderer {
             first_layout_wait: Duration::from_secs(3),
             hyphen_digit_breaks: hyphen_digit_breaks(),
             text_antialiasing: text_antialiasing(),
+            scratch_rgba: Vec::new(),
+            cached_fb: None,
+            cpu_dirty: None,
+            dirty_rgba: Vec::new(),
+            defer_failed_subresources: false,
             subpixel_text_positioning: std::env::var_os("PYRO_SUBPIXEL_TEXT_POSITIONING").is_none_or(|mode| mode != "off"),
         }
     }
@@ -1093,7 +1296,67 @@ impl Renderer {
     /// Registers font bytes (TTF/OTF) for every later render, e.g. a font a
     /// test suite pins so baselines do not depend on the machine's fonts.
     pub fn register_font(&mut self, bytes: Vec<u8>) {
-        self.font_ctx.collection.register_fonts(Blob::new(Arc::new(bytes)), None);
+        let blob = Blob::new(Arc::new(bytes));
+        if let Some(ctx) = self.font_ctx.as_mut() {
+            ctx.collection.register_fonts(blob.clone(), None);
+        }
+        self.extra_fonts.push(blob);
+    }
+
+    fn ensure_fonts(&mut self) -> FontContext {
+        if self.font_ctx.is_none() {
+            let mut ctx = process_fonts();
+            for blob in &self.extra_fonts {
+                ctx.collection.register_fonts(blob.clone(), None);
+            }
+            self.font_ctx = Some(ctx);
+        }
+        self.font_ctx.as_ref().unwrap().clone()
+    }
+
+    fn style_only_fonts(&self) -> FontContext {
+        use parley::fontique::{Collection, CollectionOptions, SourceCache};
+        let mut ctx = FontContext {
+            source_cache: SourceCache::new_shared(),
+            collection: Collection::new(CollectionOptions { shared: false, system_fonts: false }),
+        };
+        for blob in &self.extra_fonts {
+            ctx.collection.register_fonts(blob.clone(), None);
+        }
+        ctx
+    }
+
+    fn ensure_mirror_fonts(&mut self, page: u64) {
+        if self.mirrors.get(&page).is_some_and(|m| !m.has_system_fonts) {
+            let fonts = self.ensure_fonts();
+            if let Some(m) = self.mirrors.get_mut(&page) {
+                m.doc.replace_font_ctx(fonts);
+                m.has_system_fonts = true;
+            }
+        }
+    }
+
+    /// Enables incremental sub-resource retry on mirrored documents so arriving
+    /// images/fonts can be delivered via [`Renderer::retry_pending_resources`]
+    /// instead of rebuilding the entire document.
+    pub fn set_defer_failed_subresources(&mut self, defer: bool) {
+        self.defer_failed_subresources = defer;
+    }
+
+    /// Re-checks deferred image/font fetches for `page` against `fetcher`,
+    /// delivering any newly arrived resources directly into the existing
+    /// `BaseDocument`. Returns `true` if handled incrementally (no rebuild
+    /// needed), or `false` if the caller should fall back to `forget_document`.
+    pub fn retry_pending_resources(&mut self, page: u64, fetcher: &Arc<dyn Fetcher>) -> bool {
+        let Some(m) = self.mirrors.get_mut(&page) else {
+            return false;
+        };
+        if !m.bridge.retry_pending(fetcher) {
+            return false;
+        }
+        m.doc.handle_messages();
+        self.invalidate_fb(page);
+        true
     }
 
     /// Drops the persistent document of `page` (closed, or gone) and what was told for it.
@@ -1107,11 +1370,29 @@ impl Renderer {
         self.snapped.remove(&page);
         self.scroll_targets.remove(&page);
         self.stuck.remove(&page);
+        // Auto-trim transient raster buffers and CPU renderers when all pages
+        // on this thread have closed so RSS does not ratchet across sequential
+        // tests/contexts.
+        if self.mirrors.is_empty() {
+            self.scratch_rgba = Vec::new();
+            self.dirty_rgba = Vec::new();
+            self.cached_fb = None;
+            self.cpu = None;
+            self.cpu_threaded = None;
+            self.cpu_dirty = None;
+        }
+    }
+
+    fn invalidate_fb(&mut self, page: u64) {
+        if self.cached_fb.as_ref().is_some_and(|fb| fb.page == page) {
+            self.cached_fb = None;
+        }
     }
 
     /// Drops the persistent document of a page that lives on: its next sync builds it again (a
     /// sub-resource arrived, a sync panicked). The page's scroll offsets stay, for that document.
     pub fn forget_document(&mut self, page: u64) {
+        self.invalidate_fb(page);
         self.mirrors.remove(&page);
         self.geometry.remove(&page);
         self.animations.remove(&page);
@@ -1125,6 +1406,7 @@ impl Renderer {
     /// animated element, keyed as the page's tree. Elements left out lose
     /// theirs.
     pub fn set_animations(&mut self, page: u64, frame: Arc<AnimationFrame>) {
+        self.invalidate_fb(page);
         self.animations.insert(page, frame);
     }
 
@@ -1436,7 +1718,8 @@ impl Renderer {
         self.mirrors.get(&page).map(|m| m.doc.try_root_element().map(|root| root.outer_html()).unwrap_or_default())
     }
 
-    fn config(&self, snap: &Snapshot, provider: Arc<dyn blitz_traits::net::NetProvider>) -> DocumentConfig {
+    fn config(&mut self, snap: &Snapshot, provider: Arc<dyn blitz_traits::net::NetProvider>, style_only: bool) -> DocumentConfig {
+        let font_ctx = if style_only { self.style_only_fonts() } else { self.ensure_fonts() };
         let mut config = DocumentConfig {
             raster_budget: snap.raster_budget.clone(),
             base_url: Some(snap.base_url.clone()),
@@ -1444,7 +1727,7 @@ impl Renderer {
             net_provider: Some(provider),
             viewport: Some(viewport_of(snap)),
             media_environment: snap.media_environment,
-            font_ctx: Some(self.font_ctx.clone()),
+            font_ctx: Some(font_ctx),
             style_threading: StyleThreading::Sequential,
             media_type: Some(media_type(snap.print)),
             line_break_override: self.hyphen_digit_breaks.then_some(parley::HYPHEN_DIGIT_LINE_BREAK_OVERRIDE),
@@ -1460,7 +1743,7 @@ impl Renderer {
         // would stay at its first frame (a drawer sliding in stays off
         // screen). Layout queries, screenshots and PDFs take the end state.
         config.ua_stylesheets.push(NO_TRANSITIONS.clone());
-        config.ua_stylesheets.push(blitz_dom::UserAgentStylesheet::parse(FILE_INPUT));
+        config.ua_stylesheets.push(FILE_INPUT.clone());
         if !config.xml_document {
             config.ua_stylesheets.push(HTML_ONLY.clone());
         }
@@ -1468,7 +1751,7 @@ impl Renderer {
     }
 
     /// The page's persistent document, brought up to `live.tree`.
-    fn mirror(&mut self, snap: &Snapshot, live: &Live, fetcher: &Arc<dyn Fetcher>) -> MirrorStats {
+    fn mirror(&mut self, snap: &Snapshot, live: &Live, fetcher: &Arc<dyn Fetcher>, style_only: bool) -> MirrorStats {
         let key = viewport_key(snap);
         let reason = match self.mirrors.get_mut(&live.page) {
             None => Some(Rebuild::First),
@@ -1493,7 +1776,11 @@ impl Renderer {
                     m.viewport = key;
                 }
                 m.doc.set_frame_table(snap.frames.clone());
-                match m.apply(&live.tree, &snap.sheets) {
+                let res = match &snap.delta {
+                    Some(ops) => m.apply_delta(ops),
+                    None => m.apply(&live.tree, &snap.sheets),
+                };
+                match res {
                     Ok(mutations) => return MirrorStats { rebuilt: None, mutations, pages: self.mirrors.len() as u32 },
                     Err(reason) => Some(reason),
                 }
@@ -1504,8 +1791,8 @@ impl Renderer {
         if let Some(scroll) = self.timeline_scroll.get_mut(&live.page) {
             scroll.applied = false;
         }
-        let bridge = net::Bridge::new(snap, fetcher.clone(), net::new_cache());
-        let config = self.config(snap, bridge.provider());
+        let bridge = net::Bridge::new_with_defer(snap, fetcher.clone(), net::new_cache(), self.defer_failed_subresources);
+        let config = self.config(snap, bridge.provider(), style_only);
         let mutations = live.tree.nodes.len() as u32;
         match mirror::Mirror::build(
             live.tree.clone(),
@@ -1515,7 +1802,8 @@ impl Renderer {
             snap.sheets.clone(),
             key,
         ) {
-            Ok(m) => {
+            Ok(mut m) => {
+                m.has_system_fonts = !style_only;
                 self.mirrors.insert(live.page, m);
                 MirrorStats { rebuilt: reason, mutations, pages: self.mirrors.len() as u32 }
             }
@@ -1535,6 +1823,18 @@ impl Renderer {
         timings: &mut Timings,
         selection: bool,
     ) -> Result<(&'a mut blitz_dom::BaseDocument, Option<blitz_dom::NodeId>, Vec<transition_frame::Resolved>), RenderError> {
+        self.prepare_inner(snap, fetcher, fresh, timings, selection, false)
+    }
+
+    fn prepare_inner<'a>(
+        &'a mut self,
+        snap: &Snapshot,
+        fetcher: &Arc<dyn Fetcher>,
+        fresh: &'a mut Option<(blitz_dom::BaseDocument, net::Bridge)>,
+        timings: &mut Timings,
+        selection: bool,
+        style_only: bool,
+    ) -> Result<(&'a mut blitz_dom::BaseDocument, Option<blitz_dom::NodeId>, Vec<transition_frame::Resolved>), RenderError> {
         let started = Instant::now();
         // The focused text control's selection, set once laid out (its editor is made then).
         let mut control = None;
@@ -1542,7 +1842,10 @@ impl Renderer {
         let mut pseudo_scrolls: Vec<(blitz_dom::NodeId, u8, (f64, f64))> = Vec::new();
         let (doc, bridge, clip) = match &snap.live {
             Some(live) => {
-                let stats = self.mirror(snap, live, fetcher);
+                let stats = self.mirror(snap, live, fetcher, style_only);
+                if !style_only {
+                    self.ensure_mirror_fonts(live.page);
+                }
                 timings.mirror = Some(stats);
                 if let Some(offsets) = &snap.element_scroll {
                     self.timeline_scroll.insert(
@@ -1674,7 +1977,7 @@ impl Renderer {
             }
             None => {
                 let bridge = net::Bridge::new(snap, fetcher.clone(), self.resources.scoped(&snap.resource_scope));
-                let doc = blitz_html::HtmlDocument::from_html(&snap.html, self.config(snap, bridge.provider()));
+                let doc = blitz_html::HtmlDocument::from_html(&snap.html, self.config(snap, bridge.provider(), style_only));
                 let mut doc = doc.into_inner();
                 // pyro: the scrolled elements and stuck sticky boxes, by their engine attributes
                 // (with this snapshot's nonce: `engine_nodes`; selectors never see the reserved
@@ -1710,12 +2013,16 @@ impl Renderer {
         }
         let profiling = profiling::on();
         let mirrored = profiling.then(|| started.elapsed());
+        let style_only = style_only && !doc.has_scroll_driven_animations() && !doc.uses_scroll_markers();
         let (fetch, passes, resolved_latest) =
-            bridge.settle(doc, started + self.fetch_timeout, self.first_layout_wait, false);
+            bridge.settle(doc, started + self.fetch_timeout, self.first_layout_wait, style_only);
         timings.layout_passes = passes;
         let resolving = profiling.then(Instant::now);
         if !resolved_latest {
-            doc.resolve(0.0);
+            match style_only {
+                true => doc.resolve_style(0.0),
+                false => doc.resolve(0.0),
+            }
         }
         if let Some((id, start, end)) = control {
             doc.set_text_input_selection(id, start, end);
@@ -1760,6 +2067,7 @@ impl Renderer {
         // pyro: a frame determines `content-visibility: auto` relevance anew: what queries
         // forced to render since the last one is no longer (CSS Contain 2 § 4.1).
         if let Some(live) = &snap.live {
+            self.invalidate_fb(live.page);
             if let Some(m) = self.mirrors.get_mut(&live.page) {
                 m.doc.clear_content_visibility_forcing();
             }
@@ -1859,36 +2167,75 @@ impl Renderer {
             let color = Color::from_rgba8(r, g, b, a);
             scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &Rect::new(0.0, 0.0, w as f64, h as f64));
         }
-        let mut page = Scene::new();
         let extent_w = ((origin.0 * dpr) as u32).saturating_add((w as f64 * dpr / scale).ceil() as u32);
         let extent_h = ((origin.1 * dpr) as u32).saturating_add((h as f64 * dpr / scale).ceil() as u32);
         let transform = Affine::scale(scale / dpr) * Affine::translate((-origin.0 * dpr, -origin.1 * dpr));
-        // (Painting knows where the page lands in the image's pixels: see `paint_scene_for_device`.)
-        anyrender_svg::with_text_threshold(threshold, || {
-            blitz_paint::with_glyph_grid(transform, subpixel, || {
-                for transition in &mut transitions { transition.capture(doc, &mut timings.transition_live_recordings, threshold); }
-                for transition in &mut transitions { transition.install(doc); }
-                blitz_paint::paint_scene_for_device(&mut page, doc, dpr, extent_w, extent_h, 0, 0, transform);
+        if transform == Affine::IDENTITY {
+            // Paint directly into `scene` to avoid allocating and copying a second `Scene`
+            // on every `Area::Viewport` / `Area::FullPage` frame.
+            let bg_cmds = scene.commands.len();
+            anyrender_svg::with_text_threshold(threshold, || {
+                blitz_paint::with_glyph_grid(transform, subpixel, || {
+                    for transition in &mut transitions { transition.capture(doc, &mut timings.transition_live_recordings, threshold); }
+                    for transition in &mut transitions { transition.install(doc); }
+                    blitz_paint::paint_scene_for_device(&mut scene, doc, dpr, extent_w, extent_h, 0, 0, transform);
+                });
             });
-        });
-        for transition in &transitions { transition.clear(doc); }
-        doc.set_dom_selection(None);
-        doc.set_dom_highlights(Vec::new());
-        // pyro: a backdrop filter's output takes the place of its backdrop where the page painted
-        // nothing (anyrender_vello_cpu `draw_backdrop`, a source copy): the page goes in a layer
-        // over the canvas's base colour, which it cannot clear, as Chromium's base background lies
-        // under the page (WPT filter-effects `backdrop-filter-svg-displacement`). Only then: a
-        // layer over the whole frame costs every frame.
-        let backdrops = page.commands.iter().any(|command| {
-            matches!(command, anyrender::recording::RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
-        });
-        if backdrops {
-            let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
-            scene.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
-            scene.append_scene(page, transform);
-            scene.pop_layer();
+            for transition in &transitions { transition.clear(doc); }
+            doc.set_dom_selection(None);
+            doc.set_dom_highlights(Vec::new());
+            // pyro: a backdrop filter's output takes the place of its backdrop where the page painted
+            // nothing (anyrender_vello_cpu `draw_backdrop`, a source copy): the page goes in a layer
+            // over the canvas's base colour, which it cannot clear, as Chromium's base background lies
+            // under the page (WPT filter-effects `backdrop-filter-svg-displacement`). Only then: a
+            // layer over the whole frame costs every frame.
+            let backdrops = scene.commands[bg_cmds..].iter().any(|command| {
+                matches!(command, anyrender::recording::RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
+            });
+            if backdrops {
+                let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
+                let mut wrapper = Scene::new();
+                wrapper.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
+                let push = wrapper.commands.pop().expect("push layer");
+                scene.commands.insert(bg_cmds, push);
+                scene.pop_layer();
+            }
         } else {
-            scene.append_scene(page, transform);
+            let mut page = Scene::new();
+            // (Painting knows where the page lands in the image's pixels: see `paint_scene_for_device`.)
+            let clip_rect = Rect::new(
+                ((origin.0 * dpr).floor() - 2.0).max(0.0),
+                ((origin.1 * dpr).floor() - 2.0).max(0.0),
+                (origin.0 * dpr + (w as f64) * (dpr / scale)).ceil() + 2.0,
+                (origin.1 * dpr + (h as f64) * (dpr / scale)).ceil() + 2.0,
+            );
+            anyrender_svg::with_text_threshold(threshold, || {
+                blitz_paint::with_glyph_grid(transform, subpixel, || {
+                    for transition in &mut transitions { transition.capture(doc, &mut timings.transition_live_recordings, threshold); }
+                    for transition in &mut transitions { transition.install(doc); }
+                    if transitions.is_empty() {
+                        blitz_paint::paint_scene_for_device_clipped(
+                            &mut page, doc, dpr, extent_w, extent_h, 0, 0, transform, clip_rect,
+                        );
+                    } else {
+                        blitz_paint::paint_scene_for_device(&mut page, doc, dpr, extent_w, extent_h, 0, 0, transform);
+                    }
+                });
+            });
+            for transition in &transitions { transition.clear(doc); }
+            doc.set_dom_selection(None);
+            doc.set_dom_highlights(Vec::new());
+            let backdrops = page.commands.iter().any(|command| {
+                matches!(command, anyrender::recording::RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
+            });
+            if backdrops {
+                let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
+                scene.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
+                scene.append_scene(page, transform);
+                scene.pop_layer();
+            } else {
+                scene.append_scene(page, transform);
+            }
         }
         let hash = scene_hash(&scene, w, h, &mut self.blob_hashes);
         timings.scene = t.elapsed();
@@ -1901,6 +2248,7 @@ impl Renderer {
     pub fn sync_layout(&mut self, snap: &Snapshot, fetcher: &Arc<dyn Fetcher>) -> Result<Timings, RenderError> {
         let live =
             snap.live.as_ref().ok_or_else(|| RenderError::BadArea("layout queries need a live snapshot".into()))?;
+        self.invalidate_fb(live.page);
         let mut timings = Timings::default();
         let mut fresh = None;
         // pyro: a new state of the page determines `content-visibility: auto` relevance anew.
@@ -1909,6 +2257,32 @@ impl Renderer {
         }
         self.prepare(snap, fetcher, &mut fresh, &mut timings, false)?;
         self.geometry.entry(live.page).or_default();
+        Ok(timings)
+    }
+
+    /// Style-only Tier 1 sync: builds/updates the mirror with an empty
+    /// `FontContext` (skipping macOS/system font enumeration) and runs Stylo
+    /// cascade only (`resolve_style`), deferring `FontContext` + Parley + Taffy
+    /// until the first geometry/layout/paint query.
+    pub fn sync_style(&mut self, snap: &Snapshot, fetcher: &Arc<dyn Fetcher>) -> Result<Timings, RenderError> {
+        let live =
+            snap.live.as_ref().ok_or_else(|| RenderError::BadArea("style queries need a live snapshot".into()))?;
+        self.invalidate_fb(live.page);
+        let mut timings = Timings::default();
+        let mut fresh = None;
+        if let Some(m) = self.mirrors.get_mut(&live.page) {
+            m.doc.clear_content_visibility_forcing();
+        }
+        let geometry_generation =
+            self.mirrors.get(&live.page).map_or(0, |m| m.doc.root_node().tree().geometry_generation());
+        self.prepare_inner(snap, fetcher, &mut fresh, &mut timings, false, true)?;
+        if self
+            .mirrors
+            .get(&live.page)
+            .is_some_and(|m| m.doc.root_node().tree().geometry_generation() != geometry_generation)
+        {
+            self.geometry.entry(live.page).or_default();
+        }
         Ok(timings)
     }
 
@@ -1944,6 +2318,7 @@ impl Renderer {
         style_only: bool,
         anchors: &[(u64, u64)],
     ) -> Result<Timings, RenderError> {
+        self.invalidate_fb(page);
         let started = Instant::now();
         let mut timings = Timings::default();
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
@@ -1957,14 +2332,22 @@ impl Renderer {
         // pyro: a new state of the page determines `content-visibility: auto` relevance anew.
         m.doc.clear_content_visibility_forcing();
         self.apply_animations(page);
+        // (Scroll-driven animations' values follow the layout: a style read lays the document out
+        // too, else a new view timeline subject samples the last layout, which lacks it. So do the
+        // active scroll marker's and the buttons' states.)
+        let need_layout = !style_only
+            || self
+                .mirrors
+                .get(&page)
+                .is_some_and(|m| m.doc.has_scroll_driven_animations() || m.doc.uses_scroll_markers());
+        if need_layout {
+            self.ensure_mirror_fonts(page);
+        }
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
         let profiling = profiling::on();
         let mirrored = profiling.then(|| started.elapsed());
         let mirror::Mirror { doc, bridge, .. } = m;
-        // (Scroll-driven animations' values follow the layout: a style read lays the document out
-        // too, else a new view timeline subject samples the last layout, which lacks it. So do the
-        // active scroll marker's and the buttons' states.)
-        let style_only = style_only && !doc.has_scroll_driven_animations() && !doc.uses_scroll_markers();
+        let style_only = !need_layout;
         let geometry_generation = doc.root_node().tree().geometry_generation();
         let (fetch, passes, resolved_latest) =
             bridge.settle(doc, started + self.fetch_timeout, self.first_layout_wait, style_only);
@@ -1995,6 +2378,7 @@ impl Renderer {
     /// a node list does not carry), restyling and relaying out what that
     /// changes.
     pub fn set_interaction(&mut self, page: u64, hovered: Option<u64>, focused: Option<u64>, style_only: bool) {
+        self.invalidate_fb(page);
         let changed = self.mark_interaction(page, hovered, focused);
         self.settle_interaction(page, changed, style_only);
     }
@@ -2289,7 +2673,7 @@ impl Renderer {
                 if !pyro_canvas::valid_size(width, height) { return None; }
                 remaining = remaining.checked_sub(u64::from(width) * u64::from(height))?;
                 if !pyro_raster::capture::surface(width.into(), height.into(), 2) { return None; }
-                let mut renderer = VelloCpuImageRenderer::new(width, height);
+                let mut renderer = VelloCpuImageRenderer::with_threads(width, height, 0);
                 renderer.set_text_aliasing_threshold(threshold);
                 let mut data = Vec::new();
                 renderer.render_to_vec(|out| out.append_scene(scene, Affine::translate((-ink.x0, -ink.y0))), &mut data);
@@ -3318,10 +3702,23 @@ impl Renderer {
         Some((self.raster(painted, Backend::Cpu).0, taints, (size.width / scale, size.height / scale)))
     }
 
+    /// Returns a previously rasterized RGBA buffer to this renderer so the next
+    /// [`Renderer::raster`] call reuses its allocation without zero-filling.
+    pub fn recycle_rgba(&mut self, buf: Vec<u8>) {
+        // Keep at most ~64 MiB cached so one-off huge captures don't pin RAM forever.
+        if buf.capacity() <= 64 * 1024 * 1024 {
+            self.scratch_rgba = buf;
+        }
+    }
+
     /// Stage 3.
     pub fn raster(&mut self, painted: Painted, backend: Backend) -> (RgbaImage, Timings) {
         let Painted { scene, opaque, width, height, mut timings, .. } = painted;
-        let mut data = vec![0u8; width as usize * height as usize * 4];
+        let len = width as usize * height as usize * 4;
+        let mut data = std::mem::take(&mut self.scratch_rgba);
+        if data.len() != len {
+            data.resize(len, 0);
+        }
         let t = Instant::now();
         match backend {
             #[cfg(feature = "gpu")]
@@ -3357,6 +3754,409 @@ impl Renderer {
         (RgbaImage { width, height, data }, timings)
     }
 
+    /// Returns true if `snap` has no dynamic overlays, animations, canvases, or other
+    /// out-of-delta inputs that could change pixels outside `snap.delta`.
+    fn snapshot_eligible_for_fb_cache(snap: &Snapshot, _live: &Live) -> bool {
+        snap.transition_frames.is_empty()
+            && snap.selection.is_none()
+            && snap.highlights.is_empty()
+            && snap.control_selection.is_none()
+            && snap.selected_replaced.is_empty()
+            && snap.caret.is_none()
+            && snap.canvases.is_empty()
+            && snap.animations.as_ref().is_none_or(|a| a.is_empty())
+            && snap.frame_animations.is_empty()
+            && snap.registered_properties.is_empty()
+            && snap.frames.entries.is_empty()
+    }
+
+    /// Attempts a bit-exact dirty-rect partial paint and incremental tile rasterization
+    /// for a small text-node `DeltaOp` batch on a live viewport with a valid cached
+    /// framebuffer. Returns `Some(...)` if handled (either via dirty-rect fast path or
+    /// clean full-viewport fallback after `prepare`), or `None` if `prepare` was not run.
+    fn try_render_dirty(
+        &mut self,
+        snap: &Snapshot,
+        area: Area,
+        backend: Backend,
+        fetcher: &Arc<dyn Fetcher>,
+    ) -> Option<Result<(RgbaImage, u64, Timings), RenderError>> {
+        if backend != Backend::Cpu || !matches!(area, Area::Viewport) {
+            return None;
+        }
+        let live = snap.live.as_ref()?;
+        let ops = snap.delta.as_ref()?;
+        if ops.is_empty() || ops.len() > 16 || !Self::snapshot_eligible_for_fb_cache(snap, live) {
+            return None;
+        }
+        // Handle small batches of non-empty text-node content edits and safe HTML
+        // element attribute/style/class edits.
+        let mut has_element_ops = false;
+        for op in ops {
+            match op {
+                DeltaOp::Node { kind: TreeKind::Text(text), .. } if !text.is_empty() => {}
+                DeltaOp::Node { kind: TreeKind::Element { name, .. }, .. }
+                    if is_safe_dirty_element_name(name) =>
+                {
+                    has_element_ops = true;
+                }
+                _ => return None,
+            }
+        }
+        let dpr = snap.device_scale_factor.clamp(0.1, 16.0);
+        let (vw, vh) = (snap.width.max(1), snap.height.max(1));
+        let w = (vw as f64 * dpr).round() as u32;
+        let h = (vh as f64 * dpr).round() as u32;
+        if w == 0 || h == 0 || w > MAX_WIDTH || h > MAX_HEIGHT {
+            return None;
+        }
+        let vp_key = viewport_key(snap);
+        let (fb_page_dark, fb_opaque) = {
+            let fb = self.cached_fb.as_ref()?;
+            if fb.page != live.page
+                || fb.width != w
+                || fb.height != h
+                || fb.dpr_bits != dpr.to_bits()
+                || fb.scroll_x_bits != snap.scroll_x.to_bits()
+                || fb.scroll_y_bits != snap.scroll_y.to_bits()
+                || fb.background != snap.background
+                || fb.viewport_key != vp_key
+                || fb.text_antialiasing != self.text_antialiasing
+                || fb.subpixel != self.subpixel_text_positioning
+                || fb.url_target != snap.url_target
+                || fb.interaction != live.interaction
+                || fb.element_scroll != snap.element_scroll
+                || fb.sticky_offsets != snap.sticky_offsets
+                || fb.scroll_targets != snap.scroll_targets
+                || fb.popover_anchors != snap.popover_anchors
+                || fb.content_visibility != snap.content_visibility
+            {
+                return None;
+            }
+            (fb.page_dark, fb.opaque)
+        };
+        // Collect pre-mutation layout & screen ink bounds of each affected target
+        // (inline root for text/inline elements, or the element itself for blocks),
+        // plus pre-mutation style pointers for element subtrees so we can prove
+        // post-layout that no outside element was restyled by selector invalidation.
+        let mut tracked: Vec<(blitz_dom::NodeId, bool, (f32, f32), (f32, f32), Rect, Rect)> = Vec::new();
+        let mut tracked_styles: Vec<(blitz_dom::NodeId, usize, bool)> = Vec::new();
+        let mut mutated_els: Vec<blitz_dom::NodeId> = Vec::new();
+        {
+            let m = self.mirrors.get(&live.page)?;
+            for op in ops {
+                let target_id = match op {
+                    DeltaOp::Node { key, kind: TreeKind::Text(_) } => {
+                        let text_id = m.node(*key)?;
+                        let text_node = m.doc.get_node(text_id)?;
+                        if text_node.text_data().is_none_or(|t| t.content.is_empty()) {
+                            return None;
+                        }
+                        find_safe_inline_root(&m.doc, text_id)?
+                    }
+                    DeltaOp::Node { key, kind: TreeKind::Element { attrs, .. } } => {
+                        // Reject attributes that trigger global counter/language invalidation.
+                        if attrs.iter().any(|(n, _)| {
+                            matches!(&*n.local, "lang" | "start" | "reversed" | "value")
+                        }) {
+                            return None;
+                        }
+                        let el_id = m.node(*key)?;
+                        if !mutated_els.contains(&el_id) {
+                            mutated_els.push(el_id);
+                        }
+                        find_safe_dirty_target(&m.doc, el_id)?
+                    }
+                    _ => return None,
+                };
+                if tracked.iter().any(|(id, ..)| *id == target_id) {
+                    continue;
+                }
+                let node = m.doc.get_node(target_id)?;
+                if has_element_ops && !collect_safe_subtree_styles(&m.doc, target_id, &mut tracked_styles) {
+                    return None;
+                }
+                let layout = *node.final_layout();
+                let bounds = element_bounds(&m.doc, target_id, dpr)?;
+                let ink = node_ink_screen_bbox(&m.doc, target_id, dpr, snap.scroll_x, snap.scroll_y)?;
+                tracked.push((
+                    target_id,
+                    node.flags.is_inline_root(),
+                    (layout.size.width, layout.size.height),
+                    (layout.location.x, layout.location.y),
+                    bounds,
+                    ink,
+                ));
+            }
+        }
+        if tracked.is_empty() {
+            return None;
+        }
+
+        let styled_before = blitz_style_stats()[0];
+
+        // Now apply the delta and settle layout once.
+        let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
+        let subpixel = self.subpixel_text_positioning;
+        let mut timings = Timings::default();
+        let mut fresh = None;
+        if let Some(m) = self.mirrors.get_mut(&live.page) {
+            m.doc.clear_content_visibility_forcing();
+        }
+        let (doc, _clip, _transitions) = match self.prepare(snap, fetcher, &mut fresh, &mut timings, true) {
+            Ok(v) => v,
+            Err(e) => {
+                self.cached_fb = None;
+                return Some(Err(e));
+            }
+        };
+        doc.commit_anchor_frame();
+        doc.set_viewport_scroll(blitz_dom::Point { x: snap.scroll_x, y: snap.scroll_y });
+        if doc.tracks_scroll_states() {
+            doc.resolve(0.0);
+        }
+
+        let default = if doc.page_color_scheme_is_dark() { [18, 18, 18, 255] } else { [255; 4] };
+        let [r, g, b, a] = snap.background.unwrap_or(default);
+        let opaque = a == 255;
+        let page_dark = doc.page_color_scheme_is_dark();
+
+        // Post-layout safety check: verify no global effects, no rebuild, no outside
+        // selector restyle, and no layout ripple.
+        let delta_styled = blitz_style_stats()[0].saturating_sub(styled_before);
+        let styles_contained = if has_element_ops {
+            let mut known_inside_styled = 0u64;
+            let mut all_safe = true;
+            for &(sub_id, old_ptr, is_target) in &tracked_styles {
+                let Some(sub_node) = doc.get_node(sub_id) else {
+                    all_safe = false;
+                    break;
+                };
+                if let Some(style) = sub_node.primary_styles() {
+                    if !style_is_dirty_safe(&style, is_target) {
+                        all_safe = false;
+                        break;
+                    }
+                    let new_ptr = (&*style as *const _) as usize;
+                    if new_ptr != old_ptr || mutated_els.contains(&sub_id) {
+                        known_inside_styled += 1;
+                    }
+                } else {
+                    all_safe = false;
+                    break;
+                }
+            }
+            all_safe && delta_styled <= known_inside_styled
+        } else {
+            delta_styled == 0
+        };
+
+        let mut dirty: Option<Rect> = None;
+        let safe = styles_contained
+            && timings.mirror.is_some_and(|m| m.rebuilt.is_none())
+            && timings.layout_passes <= 1
+            && doc.effect_nodes().is_empty()
+            && !doc.has_scroll_driven_animations()
+            && !doc.uses_scroll_markers()
+            && !doc.has_top_layer()
+            && !doc.viewport_scrollbars.any()
+            && fb_page_dark == page_dark
+            && fb_opaque == opaque
+            && tracked.iter().all(|&(target_id, was_inline_root, old_size, old_loc, old_bounds, old_ink)| {
+                let Some(node) = doc.get_node(target_id) else { return false };
+                if node.flags.is_inline_root() != was_inline_root {
+                    return false;
+                }
+                let layout = *node.final_layout();
+                if (layout.size.width, layout.size.height) != old_size
+                    || (layout.location.x, layout.location.y) != old_loc
+                {
+                    return false;
+                }
+                let Some(new_bounds) = element_bounds(doc, target_id, dpr) else { return false };
+                if new_bounds != old_bounds {
+                    return false;
+                }
+                let Some(new_ink) = node_ink_screen_bbox(doc, target_id, dpr, snap.scroll_x, snap.scroll_y) else {
+                    return false;
+                };
+                let u = old_ink.union(new_ink);
+                dirty = Some(match dirty {
+                    Some(d) => d.union(u),
+                    None => u,
+                });
+                true
+            });
+
+        if safe {
+            if let Some(dirty_rect) = dirty {
+                let dx0 = dirty_rect.x0.floor().max(0.0).min(w as f64) as u32;
+                let dy0 = dirty_rect.y0.floor().max(0.0).min(h as f64) as u32;
+                let dx1 = dirty_rect.x1.ceil().max(0.0).min(w as f64) as u32;
+                let dy1 = dirty_rect.y1.ceil().max(0.0).min(h as f64) as u32;
+                let dw = dx1.saturating_sub(dx0);
+                let dh = dy1.saturating_sub(dy0);
+                if dw == 0 || dh == 0 {
+                    // Mutated node is completely outside the viewport: pixels are unchanged!
+                    doc.set_dom_selection(None);
+                    doc.set_dom_highlights(Vec::new());
+                    let fb = self.cached_fb.as_ref().expect("checked above");
+                    let mut data = std::mem::take(&mut self.scratch_rgba);
+                    data.resize(fb.pixels.len(), 0);
+                    data.copy_from_slice(&fb.pixels);
+                    return Some(Ok((RgbaImage { width: w, height: h, data }, fb.scene_hash, timings)));
+                }
+                if (dw as u64 * dh as u64) * 100 < (w as u64 * h as u64) * 35 {
+                    let t_scene = Instant::now();
+                    let mut scene = Scene::new();
+                    if a > 0 {
+                        let color = Color::from_rgba8(r, g, b, a);
+                        scene.fill(
+                            Fill::NonZero,
+                            Affine::IDENTITY,
+                            color,
+                            None,
+                            &Rect::new(0.0, 0.0, dw as f64, dh as f64),
+                        );
+                    }
+                    let transform = Affine::translate((-(dx0 as f64), -(dy0 as f64)));
+                    let paint_clip = Rect::new(
+                        (dx0 as f64 - 2.0).max(0.0),
+                        (dy0 as f64 - 2.0).max(0.0),
+                        (dx1 as f64 + 2.0).min(w as f64),
+                        (dy1 as f64 + 2.0).min(h as f64),
+                    );
+                    let mut page = Scene::new();
+                    anyrender_svg::with_text_threshold(threshold, || {
+                        blitz_paint::with_glyph_grid(transform, subpixel, || {
+                            blitz_paint::paint_scene_for_device_clipped(
+                                &mut page, doc, dpr, w, h, 0, 0, transform, paint_clip,
+                            );
+                        });
+                    });
+                    doc.set_dom_selection(None);
+                    doc.set_dom_highlights(Vec::new());
+                    scene.append_scene(page, transform);
+                    let tile_hash = scene_hash(&scene, dw, dh, &mut self.blob_hashes);
+                    timings.scene = t_scene.elapsed();
+
+                    let t_raster = Instant::now();
+                    let tile_len = dw as usize * dh as usize * 4;
+                    if self.dirty_rgba.len() != tile_len {
+                        self.dirty_rgba.resize(tile_len, 0);
+                    }
+                    let r_tile = ensure_cpu(&mut self.cpu_dirty, dw, dh, 0);
+                    r_tile.set_text_aliasing_threshold(threshold);
+                    r_tile.render(
+                        |p| {
+                            p.reset();
+                            p.append_scene(scene, Affine::IDENTITY);
+                        },
+                        &mut self.dirty_rgba,
+                    );
+                    if !opaque {
+                        unpremultiply(&mut self.dirty_rgba);
+                    }
+                    let fb = self.cached_fb.as_mut().expect("checked above");
+                    let row_bytes = dw as usize * 4;
+                    let full_stride = w as usize * 4;
+                    let x_off = dx0 as usize * 4;
+                    for row in 0..dh as usize {
+                        let src_start = row * row_bytes;
+                        let dst_start = (dy0 as usize + row) * full_stride + x_off;
+                        fb.pixels[dst_start..dst_start + row_bytes]
+                            .copy_from_slice(&self.dirty_rgba[src_start..src_start + row_bytes]);
+                    }
+                    fb.scene_hash = fb.scene_hash.rotate_left(7) ^ tile_hash;
+                    let out_hash = fb.scene_hash;
+                    let mut data = std::mem::take(&mut self.scratch_rgba);
+                    data.resize(fb.pixels.len(), 0);
+                    data.copy_from_slice(&fb.pixels);
+                    timings.raster = t_raster.elapsed();
+                    return Some(Ok((RgbaImage { width: w, height: h, data }, out_hash, timings)));
+                }
+            }
+        }
+
+        // Post-layout fallback: `prepare()` already applied the delta, so paint and
+        // rasterize the full viewport directly and refresh `cached_fb`.
+        let t_scene = Instant::now();
+        let mut scene = Scene::new();
+        if a > 0 {
+            let color = Color::from_rgba8(r, g, b, a);
+            scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &Rect::new(0.0, 0.0, w as f64, h as f64));
+        }
+        let bg_cmds = scene.commands.len();
+        anyrender_svg::with_text_threshold(threshold, || {
+            blitz_paint::with_glyph_grid(Affine::IDENTITY, subpixel, || {
+                blitz_paint::paint_scene_for_device(&mut scene, doc, dpr, w, h, 0, 0, Affine::IDENTITY);
+            });
+        });
+        doc.set_dom_selection(None);
+        doc.set_dom_highlights(Vec::new());
+        self.cached_fb = None;
+        let backdrops = scene.commands[bg_cmds..].iter().any(|command| {
+            matches!(command, anyrender::recording::RenderCommand::PushLayer(layer) if layer.backdrop_filter.is_some())
+        });
+        if backdrops {
+            let frame = Rect::new(0.0, 0.0, w as f64, h as f64);
+            let mut wrapper = Scene::new();
+            wrapper.push_layer(Fill::NonZero, peniko::BlendMode::default(), 1.0, Affine::IDENTITY, &frame, None, None);
+            let push = wrapper.commands.pop().expect("push layer");
+            scene.commands.insert(bg_cmds, push);
+            scene.pop_layer();
+        }
+        let hash = scene_hash(&scene, w, h, &mut self.blob_hashes);
+        timings.scene = t_scene.elapsed();
+        let painted = Painted { scene, opaque, hash, width: w, height: h, timings };
+        let (image, timings) = self.raster(painted, backend);
+        self.store_fb_cache(snap, live, &image, opaque, page_dark, hash);
+        Some(Ok((image, hash, timings)))
+    }
+
+    fn store_fb_cache(
+        &mut self,
+        snap: &Snapshot,
+        live: &Live,
+        image: &RgbaImage,
+        opaque: bool,
+        page_dark: bool,
+        scene_hash: u64,
+    ) {
+        // Cap cached framebuffer size at 16 MiB (e.g. up to ~2048x2048) to keep RAM bounded.
+        if image.data.len() > 16 * 1024 * 1024 || !Self::snapshot_eligible_for_fb_cache(snap, live) {
+            self.cached_fb = None;
+            return;
+        }
+        let dpr = snap.device_scale_factor.clamp(0.1, 16.0);
+        let mut pixels = self.cached_fb.take().map(|fb| fb.pixels).unwrap_or_default();
+        pixels.resize(image.data.len(), 0);
+        pixels.copy_from_slice(&image.data);
+        self.cached_fb = Some(CachedFramebuffer {
+            page: live.page,
+            width: image.width,
+            height: image.height,
+            dpr_bits: dpr.to_bits(),
+            scroll_x_bits: snap.scroll_x.to_bits(),
+            scroll_y_bits: snap.scroll_y.to_bits(),
+            opaque,
+            background: snap.background,
+            viewport_key: viewport_key(snap),
+            page_dark,
+            text_antialiasing: self.text_antialiasing,
+            subpixel: self.subpixel_text_positioning,
+            url_target: snap.url_target,
+            interaction: live.interaction,
+            element_scroll: snap.element_scroll.clone(),
+            sticky_offsets: snap.sticky_offsets.clone(),
+            scroll_targets: snap.scroll_targets.clone(),
+            popover_anchors: snap.popover_anchors.clone(),
+            content_visibility: snap.content_visibility.clone(),
+            scene_hash,
+            pixels,
+        });
+    }
+
     pub fn render(
         &mut self,
         snap: &Snapshot,
@@ -3364,9 +4164,21 @@ impl Renderer {
         backend: Backend,
         fetcher: &Arc<dyn Fetcher>,
     ) -> Result<(RgbaImage, u64, Timings), RenderError> {
+        if let Some(res) = self.try_render_dirty(snap, area, backend, fetcher) {
+            return res;
+        }
         let painted = self.paint(snap, area, fetcher)?;
         let hash = painted.hash;
+        let opaque = painted.opaque;
         let (image, timings) = self.raster(painted, backend);
+        if backend == Backend::Cpu && matches!(area, Area::Viewport) {
+            if let Some(live) = &snap.live {
+                if let Some(m) = self.mirrors.get(&live.page) {
+                    let page_dark = m.doc.page_color_scheme_is_dark();
+                    self.store_fb_cache(snap, live, &image, opaque, page_dark, hash);
+                }
+            }
+        }
         Ok((image, hash, timings))
     }
 }
@@ -3420,13 +4232,24 @@ fn charge_transition_tree(doc: &blitz_dom::BaseDocument, depth: u64, nodes_left:
     Some(())
 }
 
+const UNPREMUL_RECIP: [u64; 256] = {
+    let mut lut = [0u64; 256];
+    let mut a = 1usize;
+    while a < 256 {
+        lut[a] = ((255u64 << 24) + (a as u64 - 1)) / (a as u64);
+        a += 1;
+    }
+    lut
+};
+
 fn unpremultiply(data: &mut [u8]) {
     for p in data.chunks_exact_mut(4) {
-        let a = p[3] as u32;
+        let a = p[3] as usize;
         if a != 0 && a != 255 {
-            for c in &mut p[..3] {
-                *c = ((*c as u32 * 255 + a / 2) / a).min(255) as u8;
-            }
+            let recip = UNPREMUL_RECIP[a];
+            p[0] = ((p[0] as u64 * recip + (1 << 23)) >> 24).min(255) as u8;
+            p[1] = ((p[1] as u64 * recip + (1 << 23)) >> 24).min(255) as u8;
+            p[2] = ((p[2] as u64 * recip + (1 << 23)) >> 24).min(255) as u8;
         }
     }
 }
@@ -4297,8 +5120,9 @@ fn pdf_extras(doc: &blitz_dom::BaseDocument, runs: &[blitz_paint::TextRun], dpr:
     let mut ex = pdf::Extras { tagged, ..pdf::Extras::default() };
     let root = doc.root_element();
     ex.lang = root.element_data().and_then(|e| e.attr(local_name!("lang"))).map(str::to_owned);
-    // Element to its structure element.
-    let mut structs: HashMap<blitz_dom::NodeId, u32> = HashMap::new();
+    // Element to its structure element (`None` cached too so text runs inside
+    // plain divs/tds/spans don't re-walk to the document root on every run).
+    let mut structs: rustc_hash::FxHashMap<blitz_dom::NodeId, Option<u32>> = rustc_hash::FxHashMap::default();
     let kind_of = |id: blitz_dom::NodeId| -> Option<pdf::StructKind> {
         let e = doc.get_node(id)?.element_data()?;
         match &*e.name.local {
@@ -4330,15 +5154,20 @@ fn pdf_extras(doc: &blitz_dom::BaseDocument, runs: &[blitz_paint::TextRun], dpr:
         id: blitz_dom::NodeId,
         doc: &blitz_dom::BaseDocument,
         ex: &mut pdf::Extras,
-        structs: &mut HashMap<blitz_dom::NodeId, u32>,
+        structs: &mut rustc_hash::FxHashMap<blitz_dom::NodeId, Option<u32>>,
         kind_of: &dyn Fn(blitz_dom::NodeId) -> Option<pdf::StructKind>,
         link_target: &dyn Fn(blitz_dom::NodeId) -> Option<pdf::LinkTarget>,
         dpr: f64,
     ) -> Option<u32> {
+        if let Some(&cached) = structs.get(&id) {
+            return cached;
+        }
+        let mut visited: Vec<blitz_dom::NodeId> = Vec::new();
         let mut cur = Some(id);
-        while let Some(c) = cur {
-            if let Some(&s) = structs.get(&c) {
-                return Some(s);
+        let result = loop {
+            let Some(c) = cur else { break None };
+            if let Some(&cached) = structs.get(&c) {
+                break cached;
             }
             if let Some(mut kind) = kind_of(c) {
                 let parent = doc.get_node(c).and_then(|n| n.parent).and_then(|p| {
@@ -4346,7 +5175,7 @@ fn pdf_extras(doc: &blitz_dom::BaseDocument, runs: &[blitz_paint::TextRun], dpr:
                 });
                 let index = ex.structs.len() as u32;
                 if let pdf::StructKind::Link(_) = kind {
-                    let node = doc.get_node(c)?;
+                    let Some(node) = doc.get_node(c) else { break None };
                     // Boxes of their own (block, inline-block): the border box;
                     // inline links get their text's.
                     let boxed = node.primary_styles().is_some_and(|s| !s.clone_display().is_inline_flow());
@@ -4359,19 +5188,24 @@ fn pdf_extras(doc: &blitz_dom::BaseDocument, runs: &[blitz_paint::TextRun], dpr:
                         }
                         // Not a link we can write: its content goes to its parent.
                         None => {
-                            structs.insert(c, parent?);
-                            return parent;
+                            structs.insert(c, parent);
+                            break parent;
                         }
                     }
                 }
                 ex.structs.push(pdf::Struct { kind, parent });
-                structs.insert(c, index);
-                return Some(index);
+                structs.insert(c, Some(index));
+                break Some(index);
             }
+            visited.push(c);
             cur = doc.get_node(c).and_then(|n| n.parent);
+        };
+        for v in visited {
+            structs.insert(v, result);
         }
-        None
+        result
     }
+    ex.run_struct.reserve(runs.len());
     for run in runs {
         let s = structure(run.node, doc, &mut ex, &mut structs, &kind_of, &link_target, dpr);
         ex.run_struct.push(s);
@@ -4397,10 +5231,13 @@ fn pdf_extras(doc: &blitz_dom::BaseDocument, runs: &[blitz_paint::TextRun], dpr:
         }
     }
     // Links with no text (images, empty boxes) that have a box.
-    for id in doc.query_selector_all("a[href]").unwrap_or_default() {
-        if !structs.contains_key(&id) {
-            let boxed =
-                doc.get_node(id).and_then(|n| n.primary_styles()).is_some_and(|s| !s.clone_display().is_inline_flow());
+    for (id, node) in doc.tree().iter() {
+        let Some(el) = node.element_data() else { continue };
+        if el.name.local == local_name!("a")
+            && el.attr(local_name!("href")).is_some()
+            && !structs.contains_key(&id)
+        {
+            let boxed = node.primary_styles().is_some_and(|s| !s.clone_display().is_inline_flow());
             if boxed {
                 structure(id, doc, &mut ex, &mut structs, &kind_of, &link_target, dpr);
             }
@@ -4512,6 +5349,272 @@ fn bounds_of(doc: &blitz_dom::BaseDocument, id: blitz_dom::NodeId, dpr: f64, sna
     Some(transform.transform_rect_bbox(Rect::new(0.0, 0.0, size.width as f64 * dpr, size.height as f64 * dpr)))
 }
 
+/// Whether an HTML element's attribute/style/class mutation is eligible for the
+/// dirty-rect partial-paint fast path (excludes document roots, replaced/media/form
+/// elements, and table structural containers whose attributes can affect external layout).
+fn is_safe_dirty_element_name(name: &blitz_dom::QualName) -> bool {
+    if name.ns != blitz_dom::ns!(html) {
+        return false;
+    }
+    !matches!(
+        &*name.local,
+        "html"
+            | "body"
+            | "head"
+            | "style"
+            | "link"
+            | "script"
+            | "title"
+            | "meta"
+            | "base"
+            | "img"
+            | "picture"
+            | "source"
+            | "svg"
+            | "math"
+            | "canvas"
+            | "video"
+            | "audio"
+            | "iframe"
+            | "object"
+            | "embed"
+            | "input"
+            | "textarea"
+            | "select"
+            | "option"
+            | "optgroup"
+            | "button"
+            | "progress"
+            | "meter"
+            | "details"
+            | "summary"
+            | "dialog"
+            | "fieldset"
+            | "legend"
+            | "table"
+            | "thead"
+            | "tbody"
+            | "tfoot"
+            | "colgroup"
+            | "col"
+    )
+}
+
+/// Checks that `style` has no effects (`filter`, `backdrop-filter`, `mix-blend-mode`)
+/// or out-of-flow positioning that could escape the tracked dirty bounding box.
+fn style_is_dirty_safe(style: &style::properties::ComputedValues, is_target: bool) -> bool {
+    let effects = style.get_effects();
+    if !effects.filter.0.is_empty()
+        || !effects.backdrop_filter.0.is_empty()
+        || effects.mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal
+    {
+        return false;
+    }
+    let pos = style.get_box().position;
+    if pos == style::computed_values::position::T::Fixed {
+        return false;
+    }
+    if !is_target && pos == style::computed_values::position::T::Absolute {
+        return false;
+    }
+    true
+}
+
+/// Finds the paint target for an element mutation: if the element sits inside an
+/// inline root (e.g. a `<span>` inside `<p>`), returns that enclosing inline root;
+/// otherwise returns the element itself. Rejects elements under `<svg>`, `<math>`,
+/// `<style>`, `<script>`, `<textarea>`, `<option>`, or any ancestor with CSS
+/// `filter`, `backdrop-filter`, or `mix-blend-mode`.
+fn find_safe_dirty_target(doc: &blitz_dom::BaseDocument, el_id: blitz_dom::NodeId) -> Option<blitz_dom::NodeId> {
+    let node = doc.get_node(el_id)?;
+    let el = node.element_data()?;
+    if !is_safe_dirty_element_name(&el.name) {
+        return None;
+    }
+    let style = node.primary_styles()?;
+    if !style_is_dirty_safe(&style, true) {
+        return None;
+    }
+    let mut inline_root = None;
+    let mut cur = node.parent;
+    while let Some(id) = cur {
+        let ancestor = doc.get_node(id)?;
+        if let Some(ael) = ancestor.element_data() {
+            if ael.name.ns == blitz_dom::ns!(svg) || ael.name.ns == blitz_dom::ns!(mathml) {
+                return None;
+            }
+            if matches!(&*ael.name.local, "style" | "script" | "title" | "textarea" | "option") {
+                return None;
+            }
+        }
+        if let Some(style) = ancestor.primary_styles() {
+            let effects = style.get_effects();
+            if !effects.filter.0.is_empty()
+                || !effects.backdrop_filter.0.is_empty()
+                || effects.mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal
+            {
+                return None;
+            }
+        }
+        if inline_root.is_none() && ancestor.flags.is_inline_root() {
+            inline_root = Some(id);
+        }
+        cur = ancestor.parent;
+    }
+    Some(inline_root.unwrap_or(el_id))
+}
+
+/// Walks `target_id`'s element subtree (capped at 64 elements), verifying every
+/// element is dirty-safe and recording `(node_id, primary_style_ptr, is_target)`
+/// so post-layout we can prove no outside element was restyled.
+fn collect_safe_subtree_styles(
+    doc: &blitz_dom::BaseDocument,
+    target_id: blitz_dom::NodeId,
+    out: &mut Vec<(blitz_dom::NodeId, usize, bool)>,
+) -> bool {
+    const MAX_SUBTREE_ELEMENTS: usize = 64;
+    let mut stack = vec![target_id];
+    let mut count = 0usize;
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.get_node(id) else { return false };
+        if let Some(el) = node.element_data() {
+            count += 1;
+            if count > MAX_SUBTREE_ELEMENTS {
+                return false;
+            }
+            if el.name.ns == blitz_dom::ns!(svg)
+                || el.name.ns == blitz_dom::ns!(mathml)
+                || matches!(&*el.name.local, "style" | "script" | "iframe" | "canvas" | "video")
+            {
+                return false;
+            }
+            let is_target = id == target_id;
+            let Some(style) = node.primary_styles() else { return false };
+            if !style_is_dirty_safe(&style, is_target) {
+                return false;
+            }
+            if !out.iter().any(|&(existing, ..)| existing == id) {
+                let ptr = (&*style as *const _) as usize;
+                out.push((id, ptr, is_target));
+            }
+        }
+        for &child in &node.children {
+            stack.push(child);
+        }
+    }
+    true
+}
+
+/// Walks up from a text node to its enclosing inline root, rejecting text inside
+/// `<style>`, `<script>`, `<title>`, `<textarea>`, `<option>`, `<svg>`, or `<math>`,
+/// or under any element with CSS `filter`, `backdrop-filter`, or `mix-blend-mode`.
+fn find_safe_inline_root(doc: &blitz_dom::BaseDocument, text_id: blitz_dom::NodeId) -> Option<blitz_dom::NodeId> {
+    let mut cur = doc.get_node(text_id)?.parent;
+    let mut inline_root = None;
+    while let Some(id) = cur {
+        let node = doc.get_node(id)?;
+        if let Some(el) = node.element_data() {
+            if el.name.ns == blitz_dom::ns!(svg) || el.name.ns == blitz_dom::ns!(mathml) {
+                return None;
+            }
+            if matches!(&*el.name.local, "style" | "script" | "title" | "textarea" | "option") {
+                return None;
+            }
+        }
+        if let Some(style) = node.primary_styles() {
+            let effects = style.get_effects();
+            if !effects.filter.0.is_empty()
+                || !effects.backdrop_filter.0.is_empty()
+                || effects.mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal
+            {
+                return None;
+            }
+        }
+        if inline_root.is_none() && node.flags.is_inline_root() {
+            inline_root = Some(id);
+        }
+        cur = node.parent;
+    }
+    inline_root
+}
+
+/// Screen-space (viewport-scrolled) ink bounding box of `id` in device pixels,
+/// expanded for scrollable overflow, box-shadow, outline, text-shadow, and AA margin.
+/// Returns `None` if `id` or any containing block is `position: fixed` or has a
+/// non-finite transform.
+fn node_ink_screen_bbox(
+    doc: &blitz_dom::BaseDocument,
+    id: blitz_dom::NodeId,
+    dpr: f64,
+    scroll_x: f64,
+    scroll_y: f64,
+) -> Option<Rect> {
+    let node = doc.get_node(id)?;
+    let size = node.final_layout().size;
+    let mut chain = Vec::new();
+    let mut current = Some(id);
+    while let Some(current_id) = current {
+        let current_node = doc.get_node(current_id)?;
+        if current_node
+            .primary_styles()
+            .is_some_and(|s| s.get_box().position == style::computed_values::position::T::Fixed)
+        {
+            return None;
+        }
+        chain.push(current_id);
+        current = current_node.containing_block();
+    }
+    let mut transform = Affine::IDENTITY;
+    for current_id in chain.into_iter().rev() {
+        let current_node = doc.get_node(current_id)?;
+        let location = current_node.final_layout().location;
+        transform = transform
+            * Affine::translate((location.x as f64 * dpr, location.y as f64 * dpr))
+            * current_node.transform().as_deref().copied().unwrap_or_default();
+        if current_id != id {
+            let scroll = current_node.scroll_offset();
+            transform *= Affine::translate((-scroll.x * dpr, -scroll.y * dpr));
+        }
+    }
+    if !transform.is_finite() {
+        return None;
+    }
+    let mut local =
+        Rect::new(0.0, 0.0, size.width as f64 * dpr, size.height as f64 * dpr).union(*node.scrollable_overflow());
+    let mut ox = 4.0 * dpr;
+    let mut oy = 4.0 * dpr;
+    if let Some(style) = node.primary_styles() {
+        for s in style.get_effects().box_shadow.0.iter() {
+            if !s.inset {
+                let extra = s.spread.px().max(0.0) as f64 + s.base.blur.px().max(0.0) as f64 * 2.0;
+                ox = ox.max((s.base.horizontal.px().abs() as f64 + extra) * dpr + 4.0 * dpr);
+                oy = oy.max((s.base.vertical.px().abs() as f64 + extra) * dpr + 4.0 * dpr);
+            }
+        }
+        let outline = style.get_outline();
+        let w = outline.outline_width.0.to_f64_px();
+        if w > 0.0 {
+            let reach = (w + outline.outline_offset.px(w).max(0.0) + 2.0) * dpr;
+            ox = ox.max(reach);
+            oy = oy.max(reach);
+        }
+        for s in style.get_inherited_text().text_shadow.0.iter() {
+            let blur = s.blur.px().max(0.0) as f64 * 2.0;
+            ox = ox.max((s.horizontal.px().abs() as f64 + blur) * dpr + 4.0 * dpr);
+            oy = oy.max((s.vertical.px().abs() as f64 + blur) * dpr + 4.0 * dpr);
+        }
+    }
+    local = local.inflate(ox, oy);
+    let doc_bbox = transform.transform_rect_bbox(local);
+    let screen = Rect::new(
+        doc_bbox.x0 - scroll_x * dpr,
+        doc_bbox.y0 - scroll_y * dpr,
+        doc_bbox.x1 - scroll_x * dpr,
+        doc_bbox.y1 - scroll_y * dpr,
+    );
+    screen.x0.is_finite().then_some(screen).filter(|r| r.y0.is_finite() && r.x1.is_finite() && r.y1.is_finite())
+}
+
 fn viewport_of(snap: &Snapshot) -> BlitzViewport {
     let dpr = snap.device_scale_factor.clamp(0.1, 16.0);
     let physical = |css: u32| (css as f64 * dpr).round() as u32;
@@ -4539,10 +5642,10 @@ fn media_type(print: bool) -> style::media_queries::MediaType {
 }
 
 /// Frames of at least this many device px (3840x2160 is 8.3 M) are rasterized
-/// on [`raster_threads`] threads. vello_cpu's threads cost CPU time for the
-/// hand-offs: a 3840x2160 page took 20-60 % more of it, in 0.35-0.45 of the
-/// time; at 1280x720 twice the CPU for little time saved (M1 Max).
-const THREADED_RASTER_PIXELS: usize = 4_000_000;
+/// on [`raster_threads`] threads. At 1280x720 (921 K px) worker hand-offs cost
+/// extra CPU and IPC contention, so 2M+ px frames use threads while 720p stays
+/// single-threaded.
+const THREADED_RASTER_PIXELS: usize = 2_000_000;
 
 /// Raster threads for large frames: `PYRO_RASTER_THREADS` (0: none, every
 /// frame on the render thread), else vello_cpu's default, one less than the
@@ -5293,7 +6396,7 @@ impl blitz_dom::HtmlParserProvider for SvgImageParser {
     /// A frame's document (the render snapshot's `srcdoc`), with the page's own UA additions.
     fn parse_document(&self, html: &str, mut config: DocumentConfig) -> Box<dyn blitz_dom::Document> {
         config.ua_stylesheets.push(NO_TRANSITIONS.clone());
-        config.ua_stylesheets.push(blitz_dom::UserAgentStylesheet::parse(FILE_INPUT));
+        config.ua_stylesheets.push(FILE_INPUT.clone());
         // A frame is rebuilt from its HTML serialization (`xml_document` is false here) and
         // inherits its parent's sheets: an HTML parent's already hold HTML_ONLY.
         if !config.xml_document && !config.ua_stylesheets.contains(&HTML_ONLY) {
@@ -5337,6 +6440,34 @@ mod svg_shape_alpha_tests {
         );
         assert!(a[50 * 200 + 40] > 200, "left half, scaled to 200px wide");
         assert_eq!(a[50 * 200 + 150], 0, "masked out");
+    }
+
+    #[test]
+    fn unpremultiply_lut_exact_8bit_parity() {
+        for a in 0u32..=255 {
+            for c in 0u32..=255 {
+                let mut px = [c as u8, c as u8, c as u8, a as u8];
+                super::unpremultiply(&mut px);
+                let expected = if a == 0 || a == 255 {
+                    c as u8
+                } else {
+                    ((c * 255 + a / 2) / a).min(255) as u8
+                };
+                assert_eq!(px[0], expected, "mismatch for c={c}, a={a}");
+                assert_eq!(px[1], expected);
+                assert_eq!(px[2], expected);
+                assert_eq!(px[3], a as u8);
+            }
+        }
+    }
+
+    #[test]
+    fn parse_css_canvas_filter_cases() {
+        assert!(super::parse_css_canvas_filter("blur(4px) brightness(120%) contrast(0.8)").is_some());
+        assert!(super::parse_css_canvas_filter("grayscale(1) sepia(50%) saturate(2) invert(100%) opacity(0.5) hue-rotate(90deg)").is_some());
+        assert!(super::parse_css_canvas_filter("url(#my-filter)").is_none());
+        assert!(super::parse_css_canvas_filter("none").is_none());
+        assert!(super::parse_css_canvas_filter("drop-shadow(2px 2px 4px rgb(0, 0, 0))").is_none());
     }
 }
 

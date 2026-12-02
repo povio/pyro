@@ -184,6 +184,49 @@ impl<'s> Value<'s> {
         Ok(unsafe { JsString::from_raw_owned(s) })
     }
 
+    /// Like [`Value::with_str`] when the caller has already verified `self.is_string()`,
+    /// avoiding a redundant `JSValueIsString` FFI call.
+    #[inline]
+    pub fn with_known_str<R>(&self, f: impl FnOnce(&str) -> JsResult<R>) -> JsResult<R> {
+        if !crate::engine::callback_tls().terminating.get() {
+            if let Some(crate::StringUnits::Latin1(bytes)) = self.string_units() {
+                if bytes.is_ascii() {
+                    // SAFETY: ASCII bytes are UTF-8.
+                    return f(unsafe { std::str::from_utf8_unchecked(bytes) });
+                }
+            }
+            let mut exc = ptr::null();
+            let s = unsafe { sys::JSValueToStringCopy(self.ctx, self.raw, &mut exc) };
+            check(self.ctx, exc)?;
+            return unsafe { crate::string::with_js_string_owned(s, f) };
+        }
+        let owned = self.to_string()?;
+        f(&owned)
+    }
+
+    /// ToString converted to UTF-8 and passed to `f` without heap allocation
+    /// for ASCII strings: borrows directly from patched JSC, or decodes into a
+    /// 256-byte stack buffer on system JSC.
+    #[inline]
+    pub fn with_str<R>(&self, f: impl FnOnce(&str) -> JsResult<R>) -> JsResult<R> {
+        if !crate::engine::callback_tls().terminating.get() {
+            if let Some(crate::StringUnits::Latin1(bytes)) = self.string_units() {
+                if bytes.is_ascii() {
+                    // SAFETY: ASCII bytes are UTF-8.
+                    return f(unsafe { std::str::from_utf8_unchecked(bytes) });
+                }
+            }
+            if self.is_string() {
+                let mut exc = ptr::null();
+                let s = unsafe { sys::JSValueToStringCopy(self.ctx, self.raw, &mut exc) };
+                check(self.ctx, exc)?;
+                return unsafe { crate::string::with_js_string_owned(s, f) };
+            }
+        }
+        let owned = self.to_string()?;
+        f(&owned)
+    }
+
     /// ToString converted to UTF-8.
     pub fn to_string(&self) -> JsResult<String> {
         // A string's own characters, copied once (patched JSC): no

@@ -194,6 +194,19 @@ impl InvokerTarget {
     }
 }
 
+/// Recording state of the DOM's change/render journal.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+enum JournalMode {
+    /// No consumer has queried `version()` yet: skip journal pushes during initial
+    /// parsing/construction, and auto-activate on the first `version()` call.
+    Lazy,
+    /// Actively recording `Change` entries into `Dom::journal`.
+    Active,
+    /// Explicitly disabled via `Dom::set_journal_enabled(false)` (e.g. headless/layout-free
+    /// pages with no render observer attached).
+    Disabled,
+}
+
 pub struct Dom {
     pub(crate) blob_hyperlinks: Option<Box<crate::blob_hyperlinks::BlobHyperlinks>>,
     /// Process-unique id (caches keyed by DOM identity and `version`).
@@ -201,7 +214,20 @@ pub struct Dom {
     slots: Vec<Slot>,
     /// One [`Walk`] per slot, kept in step with the node in it.
     walk: Vec<Walk>,
+    /// Lazily-built Euler-tour `(enter, exit)` + `subtree_mask` cache (`select_query::EulerWalk`).
+    pub(crate) euler_cache: std::cell::RefCell<Option<crate::select_query::EulerWalk>>,
+    /// True once any tree scope has lazily materialized its [`SemanticIndex`].
+    /// False by default so non-semantic pages pay a single bool check on mutations.
+    pub(crate) has_semantic_index: std::cell::Cell<bool>,
     free: Vec<u32>,
+    /// Recycled `Box<ElementData>` from freed element slots (capped at 1024).
+    free_elements: Vec<Box<ElementData>>,
+    /// Recycled `String` buffers from freed text slots (capped at 1024, cap <= 64).
+    free_texts: Vec<String>,
+    /// True once any `<iframe>`, `<frame>`, `<object>`, or `<embed>` was created.
+    pub(crate) iframe_seen: bool,
+    /// True once any `<style>`, `<link>`, or `<script>` was created.
+    pub(crate) removal_resource_seen: bool,
     /// The generation a new slot starts at: above that of every slot the
     /// store gave back (`release_free_tail`), so a `NodeId` of a node that
     /// lived at the index before never names the node made there after.
@@ -254,6 +280,10 @@ pub struct Dom {
     /// A `style` attribute that mentions `transition` was set or parsed: inline transitions to
     /// track (`Dom::inline_transitions_seen`).
     pub(crate) inline_transitions_seen: bool,
+    /// True once any element carried a `style` attribute containing `url(` or
+    /// `image-set(` (case-insensitive): used to skip eager pre-load layout when
+    /// no CSS image or font can possibly delay `load`.
+    pub(crate) inline_url_seen: bool,
     pub(crate) media: crate::media_element::MediaQueue,
     live: u32,
     /// Bumped whenever a node is removed from its parent.
@@ -290,12 +320,16 @@ pub struct Dom {
     /// renderer samples them into the frame's document (`data-pyro-key` elements).
     pub frame_animations: rustc_hash::FxHashMap<String, std::sync::Arc<crate::animation::AnimationFrame>>,
     /// Versions at or below this have no complete journal.
-    journal_floor: u64,
+    journal_floor: std::cell::Cell<u64>,
+    /// Lazy/Active/Disabled state of the change journal.
+    journal_mode: std::cell::Cell<JournalMode>,
     /// Old values of attributes selectors read, from their first change
     /// since the style cascade last read styles (Stylo's invalidation
     /// snapshots). `None` until a cascade asks for them, so a page that
     /// never reads styles pays nothing.
     style_snapshots: std::cell::RefCell<Option<StyleSnapshots>>,
+    /// Fast guard avoiding `RefCell::borrow_mut()` in `note_style_attr` when `style_snapshots` is `None`.
+    has_style_snapshots: std::cell::Cell<bool>,
     /// Custom element names whose definitions disable shadow roots.
     shadow_disabled: Vec<(Option<NodeId>, RegistryAssociation, LocalName, LocalName)>,
     scoped_registry_docs: rustc_hash::FxHashMap<u64, Vec<(u64, NodeId)>>,
@@ -421,7 +455,13 @@ impl Dom {
             uid: NEXT_UID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             slots: Vec::new(),
             walk: Vec::new(),
+            euler_cache: std::cell::RefCell::new(None),
+            has_semantic_index: std::cell::Cell::new(false),
             free: Vec::new(),
+            free_elements: Vec::new(),
+            free_texts: Vec::new(),
+            iframe_seen: false,
+            removal_resource_seen: false,
             version: 0,
             tree_version: 0,
             style_text_revision: 0,
@@ -448,8 +488,10 @@ impl Dom {
             sheet_policies: Default::default(),
             sheet_tainted: Default::default(),
             frame_animations: Default::default(),
-            journal_floor: 0,
+            journal_floor: std::cell::Cell::new(0),
+            journal_mode: std::cell::Cell::new(JournalMode::Lazy),
             style_snapshots: Default::default(),
+            has_style_snapshots: std::cell::Cell::new(false),
             shadow_disabled: Vec::new(),
             scoped_registry_docs: Default::default(),
             registry_associations: Default::default(),
@@ -464,6 +506,7 @@ impl Dom {
             drawable_canvas_seen: false,
             smil_seen: false,
             inline_transitions_seen: false,
+            inline_url_seen: false,
             media: Default::default(),
             mutation: MutationState::default(),
             live_ranges: Vec::new(),
@@ -528,6 +571,10 @@ impl Dom {
             );
         }
         w
+    }
+    #[inline(always)]
+    pub(crate) fn walk_slice(&self) -> &[Walk] {
+        &self.walk
     }
     /// Recomputes element `idx`'s [`summary`] after its classes changed.
     pub(crate) fn resummarize(&mut self, idx: u32) {
@@ -598,6 +645,9 @@ impl Dom {
     /// `transition` inline).
     pub fn inline_transitions_seen(&self) -> bool {
         self.inline_transitions_seen
+    }
+    pub fn inline_url_seen(&self) -> bool {
+        self.inline_url_seen
     }
     /// Natural (intrinsic) size of a loaded image element, in CSS px.
     pub fn natural_size(&self, el: NodeId) -> Option<(f64, f64)> {
@@ -683,9 +733,55 @@ impl Dom {
             self.note(Change::Attr(i, 0, false));
         }
     }
+    #[inline]
     pub fn version(&self) -> u64 {
+        if self.journal_mode.get() == JournalMode::Lazy {
+            self.journal_mode.set(JournalMode::Active);
+            self.journal_floor.set(self.version);
+        }
         self.version
     }
+
+    /// The current DOM mutation version without activating the lazy change
+    /// journal. Use for stamp-equality checks that never call
+    /// [`Dom::changes_since`], [`Dom::render_delta`], or
+    /// [`Dom::only_detached_changes_since`].
+    #[inline]
+    pub fn version_raw(&self) -> u64 {
+        self.version
+    }
+
+    /// Enables or disables recording into the DOM change/render journal.
+    ///
+    /// When disabled (e.g. on pages with no layout or render mirror attached),
+    /// mutations still bump `version` / `tree_version` but skip allocating or
+    /// pushing `Change` entries; `changes_since` / `render_delta` safely return
+    /// `None` until re-enabled.
+    pub fn set_journal_enabled(&mut self, enabled: bool) {
+        if enabled {
+            if self.journal_mode.get() != JournalMode::Active {
+                self.journal_mode.set(JournalMode::Active);
+                self.journal_floor.set(self.version);
+            }
+        } else {
+            self.journal_mode.set(JournalMode::Disabled);
+            self.journal.clear();
+            self.journal_floor.set(self.version);
+        }
+    }
+
+    /// Whether the DOM change/render journal is currently recording mutations.
+    #[inline]
+    pub fn journal_enabled(&self) -> bool {
+        self.journal_mode.get() == JournalMode::Active
+    }
+
+    /// Number of entries currently buffered in the change journal.
+    #[inline]
+    pub fn journal_len(&self) -> usize {
+        self.journal.len()
+    }
+
     /// See the `hook_epoch` field: changes whenever a queue the
     /// post-callback hook drains may have work (conservative; never misses
     /// one). Work that follows any mutation follows `version` instead.
@@ -701,11 +797,16 @@ impl Dom {
         self.uid
     }
     #[track_caller]
+    #[inline]
     pub(crate) fn bump(&mut self) {
         self.version = self.version.wrapping_add(1);
-        // Unknown until a precise `note` refines it: an un-annotated bump
-        // (forms, parser, script state) makes consumers invalidate fully.
-        self.push_change(Change::Unknown(std::panic::Location::caller()));
+        if self.journal_mode.get() == JournalMode::Active {
+            // Unknown until a precise `note` refines it: an un-annotated bump
+            // (forms, parser, script state) makes consumers invalidate fully.
+            self.push_change(Change::Unknown(std::panic::Location::caller()));
+        } else {
+            self.journal_floor.set(self.version);
+        }
     }
     /// Bumped only by node insertion/removal, attribute changes and
     /// character-data changes (not by form-control state, focus or hover),
@@ -732,6 +833,9 @@ impl Dom {
     /// style read costs a lookup.
     #[inline]
     pub(crate) fn note_style_attr(&self, i: u32, name: &QualName, old: Option<&str>) {
+        if !self.has_style_snapshots.get() {
+            return;
+        }
         let mut all = self.style_snapshots.borrow_mut();
         let Some(state) = all.as_mut() else { return };
         let local = &name.local;
@@ -760,7 +864,7 @@ impl Dom {
             // Entries share a version within one bump: cut at a version
             // boundary so a version is either fully covered or not at all.
             let cut_version = self.journal[drop - 1].0;
-            self.journal_floor = cut_version;
+            self.journal_floor.set(cut_version);
             if cut_version == self.version {
                 // One bump filled the journal: it cannot cover its version.
                 self.journal.clear();
@@ -829,19 +933,25 @@ impl Dom {
 
     /// Refines what the latest `version` bump changed (replacing its
     /// `Unknown` entry).
+    #[inline]
     pub(crate) fn note(&mut self, change: Change) {
         // Before the journal: an overflow may have cleared it.
         self.note_style_text(change);
-        match self.journal.last_mut() {
-            Some((v, c)) if *v == self.version => *c = change,
-            _ => {}
+        if self.journal_mode.get() == JournalMode::Active {
+            match self.journal.last_mut() {
+                Some((v, c)) if *v == self.version => *c = change,
+                _ => {}
+            }
         }
     }
 
     /// Adds another change to the latest `version` bump (after `note`).
+    #[inline]
     fn note_more(&mut self, change: Change) {
         self.note_style_text(change);
-        if self.journal.last().is_some_and(|(v, _)| *v == self.version) {
+        if self.journal_mode.get() == JournalMode::Active
+            && self.journal.last().is_some_and(|(v, _)| *v == self.version)
+        {
             self.push_change(change);
         }
     }
@@ -849,7 +959,7 @@ impl Dom {
     /// The changes made after `version`, in order, or None when the journal
     /// no longer covers it (overflow): the caller must invalidate fully.
     pub fn changes_since(&self, version: u64) -> Option<impl Iterator<Item = Change> + '_> {
-        if version < self.journal_floor || version > self.version {
+        if version < self.journal_floor.get() || version > self.version {
             return None;
         }
         let start = self.journal.partition_point(|(v, _)| *v <= version);
@@ -1006,9 +1116,12 @@ impl Dom {
     }
 
     /// Parser allocation: no collection candidate (node is linked at once).
+    #[inline]
     pub(crate) fn alloc_raw(&mut self, kind: NodeKind, owner_doc: u32) -> u32 {
         let i = self.alloc(kind, owner_doc);
-        self.capture_hyperlink_blob(i);
+        if self.blob_hyperlinks.is_some() {
+            self.capture_hyperlink_blob(i);
+        }
         i
     }
     pub(crate) fn link_raw(&mut self, node: u32, parent: u32, before: u32) {
@@ -1830,7 +1943,11 @@ impl Dom {
         if self.doc_data(doc).has_global_registry { RegistryAssociation::Default } else { RegistryAssociation::Null }
     }
 
+    #[inline]
     pub(crate) fn registry_idx(&self, node: u32) -> RegistryAssociation {
+        if self.registry_associations.is_empty() {
+            return self.implicit_registry(node);
+        }
         self.registry_associations.get(&node).copied().unwrap_or_else(|| self.implicit_registry(node))
     }
 
@@ -1933,6 +2050,12 @@ impl Dom {
     /// Creates an element without name validation (parser / internal use).
     pub fn create_element_raw(&mut self, doc: NodeId, name: QualName) -> DomResult<NodeId> {
         let owner = self.owner_for(doc)?;
+        let idx = self.create_element_in_owner(owner, name, true);
+        Ok(self.id_of(idx))
+    }
+
+    #[inline]
+    fn create_element_in_owner(&mut self, owner: u32, name: QualName, push_candidate: bool) -> u32 {
         let is_template = name.ns == ns!(html) && name.local == local_name!("template");
         self.base_seen |= name.local == local_name!("base");
         match name.local {
@@ -1941,20 +2064,41 @@ impl Dom {
             local_name!("select") => self.select_seen = true,
             local_name!("dialog") => self.dialog_seen = true,
             local_name!("input") => self.input_seen = true,
+            local_name!("iframe") | local_name!("frame") | local_name!("object") | local_name!("embed") => {
+                self.iframe_seen = true;
+            }
+            local_name!("script") => {
+                self.iframe_seen = true;
+                self.removal_resource_seen = true;
+            }
+            local_name!("style") | local_name!("link") => {
+                self.removal_resource_seen = true;
+            }
             local_name!("animate") if name.ns == ns!(svg) => self.smil_seen = true,
             _ if name.ns == ns!(svg) && matches!(&*name.local, "animateTransform" | "set" | "animateMotion") => self.smil_seen = true,
             _ => {}
         }
         self.selectedcontent_seen |= name.ns == ns!(html) && &*name.local == "selectedcontent";
-        let idx = self.alloc_raw(NodeKind::Element(Box::new(ElementData::new(name))), owner);
-        self.set_registry_idx(idx, self.registry_idx(owner));
+        let data = match self.free_elements.pop() {
+            Some(mut recycled) => {
+                recycled.reset(name);
+                recycled
+            }
+            None => Box::new(ElementData::new(name)),
+        };
+        let idx = self.alloc_raw(NodeKind::Element(data), owner);
+        if !self.registry_associations.is_empty() {
+            self.set_registry_idx(idx, self.registry_idx(owner));
+        }
         if is_template {
             let inert = self.inert_doc_for(owner);
             let frag = self.alloc(NodeKind::Fragment(FragmentData::new(idx, None, 0)), inert);
             self.n_mut(idx).element_mut().unwrap().template_contents = frag;
         }
-        self.candidates.push(idx);
-        Ok(self.id_of(idx))
+        if push_candidate {
+            self.candidates.push(idx);
+        }
+        idx
     }
 
     /// `document.createElement(localName)`.
@@ -1975,7 +2119,8 @@ impl Dom {
             let ns = if &*self.doc_data(owner).content_type == "application/xhtml+xml" { ns!(html) } else { ns!() };
             (LocalName::from(local), ns)
         };
-        self.create_element_raw(doc, QualName::new(None, ns, local))
+        let idx = self.create_element_in_owner(owner, QualName::new(None, ns, local), true);
+        Ok(self.id_of(idx))
     }
 
     /// [`Dom::create_element`] for an interned name.
@@ -1990,7 +2135,35 @@ impl Dom {
             let ns = if &*self.doc_data(owner).content_type == "application/xhtml+xml" { ns!(html) } else { ns!() };
             (name.exact.clone(), ns)
         };
-        self.create_element_raw(doc, QualName::new(None, ns, local))
+        let idx = self.create_element_in_owner(owner, QualName::new(None, ns, local), true);
+        Ok(self.id_of(idx))
+    }
+
+    /// [`Dom::create_element_named`] that also adds one external reference
+    /// (for the JS wrapper being created right after) and returns whether the
+    /// element is in the HTML namespace, avoiding a second `Dom` borrow and
+    /// slot check.
+    pub fn create_element_named_held(&mut self, doc: NodeId, name: &ScriptName) -> DomResult<(NodeId, bool)> {
+        if !name.valid_element {
+            return Err(invalid_character());
+        }
+        let owner = self.owner_for(doc)?;
+        let (local, ns, is_html) = if self.doc_data(owner).kind == DocumentKind::Html {
+            (name.lower.clone(), ns!(html), true)
+        } else {
+            let is_xhtml = &*self.doc_data(owner).content_type == "application/xhtml+xml";
+            let ns = if is_xhtml { ns!(html) } else { ns!() };
+            (name.exact.clone(), ns, is_xhtml)
+        };
+        // Skip pushing to `candidates`: `ext_refs` is immediately set to 1 below,
+        // and `release()` will push to `candidates` once the wrapper drops.
+        let idx = self.create_element_in_owner(owner, QualName::new(None, ns, local), false);
+        // Hold one external reference on the brand-new node (ext_refs: 0 -> 1).
+        self.n_mut(idx).ext_refs = 1;
+        if owner != NIL {
+            self.doc_data_mut(owner).held += 1;
+        }
+        Ok((self.id_of(idx), is_html))
     }
 
     /// `document.createElementNS(namespace, qualifiedName)`.
@@ -2026,6 +2199,9 @@ impl Dom {
             return Err(DomError::new(DomErrorKind::InvalidCharacter, "processing instruction data contains '?>'"));
         }
         let owner = self.owner_for(doc)?;
+        if target == "xml-stylesheet" {
+            self.removal_resource_seen = true;
+        }
         let kind = NodeKind::ProcessingInstruction(Box::new(PiData { target: target.into(), data: data.to_owned() }));
         Ok(self.alloc_id(kind, owner))
     }
@@ -2936,7 +3112,11 @@ impl Dom {
         if !matches!(pk, NodeKind::Document(_) | NodeKind::Fragment(_) | NodeKind::Element(_)) {
             return Err(hierarchy("parent cannot have children"));
         }
-        if self.is_host_including_inclusive_ancestor(node, parent) {
+        // A disconnected node cannot be a host-including inclusive ancestor of a
+        // connected node (hosts of connected shadow roots are themselves connected).
+        if (self.n(node).is_connected() || !self.n(parent).is_connected())
+            && self.is_host_including_inclusive_ancestor(node, parent)
+        {
             return Err(hierarchy("the new child contains the parent"));
         }
         if child != NIL && self.n(child).parent != parent {
@@ -3300,7 +3480,9 @@ impl Dom {
         let prev = if child == NIL { self.n(parent).last_child } else { self.n(child).prev };
         let doc = self.n(parent).owner_doc;
         for &k in nodes {
-            self.adopt_idx(k, doc);
+            if self.n(k).owner_doc != doc {
+                self.adopt_idx(k, doc);
+            }
             self.link(k, parent, child);
         }
         let connected = self.is_connected_idx(parent);
@@ -3313,20 +3495,26 @@ impl Dom {
             }
             if connected {
                 self.note_connected_listeners(k);
-                self.enqueue_custom_reactions(k, crate::custom::CustomReaction::Connected);
+                if self.reactions.any_custom {
+                    self.enqueue_custom_reactions(k, crate::custom::CustomReaction::Connected);
+                }
                 self.upgrades_after_insert(k);
             }
         }
-        self.slots_after_child_change(parent, nodes);
+        if self.shadow_roots != 0 {
+            self.slots_after_child_change(parent, nodes);
+        }
         self.bump_tree();
         self.note(Change::Inserted(parent, nodes[0]));
         for &k in &nodes[1..] {
             self.note_more(Change::Inserted(parent, k));
         }
-        for &k in nodes {
-            self.announce_named_items(k);
+        if self.named_item_hook.is_some() {
+            for &k in nodes {
+                self.announce_named_items(k);
+            }
         }
-        if !suppress {
+        if !suppress && (self.mutation.any_registration() || self.touch_watch_on()) {
             self.queue_child_list(parent, nodes, &[], prev, child);
         }
         if connected {
@@ -4115,6 +4303,46 @@ impl Dom {
         Ok(())
     }
 
+    /// Fast path for `Element.className = value`: skips irrelevant attribute
+    /// checks (`id`, `for`, `style`, `href`, `type`, `value`, SVG lists,
+    /// invokers, `drives_element_behaviour`) when adding a `class` attribute.
+    pub fn set_class_name(&mut self, id: NodeId, value: &str) -> DomResult<()> {
+        if self.has_semantic_index.get() {
+            return self.set_attribute_local(id, &local_name!("class"), value);
+        }
+        let (i, el) = self.el(id)?;
+        if let Some(k) = el.attrs.iter().position(|a| a.name.local == local_name!("class") && a.name.ns == ns!()) {
+            self.change_attr(i, k, value);
+            return Ok(());
+        }
+        if self.has_style_snapshots.get() {
+            let name = QualName::new(None, ns!(), local_name!("class"));
+            self.note_style_attr(i, &name, None);
+        }
+        let el = self.n_mut(i).element_mut().expect("element");
+        let observes = el.flags & crate::node::element_flags::OBSERVES_ATTRIBUTES != 0;
+        el.push_class_attr(value);
+        debug_assert!(el.derived_in_step());
+        self.resummarize(i);
+        self.bump_tree();
+        if self.journal_mode.get() == JournalMode::Active {
+            self.note(Change::Attr(i, local_name!("class").get_hash(), false));
+        }
+        if self.mutation.any_registration() || observes || self.internals.faces != 0 {
+            let name = QualName::new(None, ns!(), local_name!("class"));
+            if self.mutation.any_registration() {
+                self.queue_attribute(i, &name, None);
+            }
+            if observes {
+                self.attribute_changed(i, &name, None, Some(value));
+            }
+            if self.internals.faces != 0 {
+                self.faces_after_attr(&name);
+            }
+        }
+        Ok(())
+    }
+
     /// `setAttributeNS(namespace, qualifiedName, value)`.
     pub fn set_attribute_ns(&mut self, id: NodeId, ns: Option<&str>, qualified: &str, value: &str) -> DomResult<()> {
         let qn = validate_and_extract(ns, qualified, NameContext::Attribute)?;
@@ -4166,7 +4394,7 @@ impl Dom {
                 self.svg_strings.remove(&(i, kind));
             }
         }
-        let tracked_input = plain && self.value_ranges.contains_key(&i)
+        let tracked_input = plain && !self.value_ranges.is_empty() && self.value_ranges.contains_key(&i)
             && self.html_local(i) == Some(&local_name!("input"));
         let old_range_type = (tracked_input && name.local == local_name!("type")).then(|| self.input_type_idx(i));
         let type_change = (plain && name.local == local_name!("type") && self.html_local(i) == Some(&local_name!("input")))
@@ -4174,6 +4402,7 @@ impl Dom {
         let old_range_value = (tracked_input && name.local == local_name!("value"))
             .then(|| self.value(self.id_of(i)).ok()).flatten();
         let track_href = self.blob_hyperlinks.is_some() && name.local == local_name!("href") && (plain || name.ns == ns!(xlink));
+        let semantic_snap = if plain { self.semantic_before_attr(i, &name.local) } else { None };
         let el = self.n_mut(i).element_mut().expect("element");
         let old_id = (plain && name.local == local_name!("id")).then(|| el.id_atom().cloned());
         let old_for = (plain && name.local == local_name!("for") && el.is_html() && el.name.local == local_name!("label"))
@@ -4234,6 +4463,9 @@ impl Dom {
         }
         if let Some(old) = old_for {
             self.label_for_attr_changed(i, old);
+        }
+        if let Some(snap) = semantic_snap {
+            self.semantic_after_attr(i, snap);
         }
         if base && self.n(i).in_document_tree() {
             let doc = self.n(i).owner_doc;
@@ -4321,30 +4553,50 @@ impl Dom {
     }
 
     pub(crate) fn change_attr(&mut self, i: u32, k: usize, value: &str) {
-        let el = self.n(i).element().unwrap();
-        let name = el.attrs[k].name.clone();
-        let old = self.edit_attrs(i, &name, |el| el.replace_attr_value(k, value.into()));
-        if *old != *value {
+        let unchanged = self.svg_strings.is_empty()
+            && self.invoker_targets.is_empty()
+            && self.svg_points.is_empty()
+            && self.svg_numbers.is_empty()
+            && self.svg_lengths.is_empty()
+            && self.svg_transforms.is_empty()
+            && {
+                let el = self.n(i).element().unwrap();
+                *el.attrs[k].value == *value
+            };
+        if unchanged {
+            // Same value: avoid allocating a new `Box<str>` or running `edit_attrs`,
+            // while still preserving CSP style checks, `tree_version`, mutation records,
+            // custom element reactions, named items, and resource hooks.
+            let name = self.n(i).element().unwrap().attrs[k].name.clone();
             if name.ns == ns!() && name.local == local_name!("style") {
-                let el = self.n_mut(i).element_mut().unwrap();
-                el.semantic_style = None;
-                el.checked_style_backing = false;
+                self.note_inline_style(i);
             }
-            self.note_style_attr(i, &name, Some(&old));
+            self.tree_version = self.tree_version.wrapping_add(1);
+            self.queue_attribute(i, &name, Some(value));
+            self.attribute_changed(i, &name, Some(value), Some(value));
+            if self.internals.faces != 0 {
+                self.faces_after_attr(&name);
+            }
+            self.announce_named_attr(i, &name);
+            if drives_element_behaviour(&name) {
+                self.resources_after_attr(i, &name.local, false);
+            }
+            return;
         }
+        let name = self.n(i).element().unwrap().attrs[k].name.clone();
+        let old = self.edit_attrs(i, &name, |el| el.replace_attr_value(k, value.into()));
+        if name.ns == ns!() && name.local == local_name!("style") {
+            let el = self.n_mut(i).element_mut().unwrap();
+            el.semantic_style = None;
+            el.checked_style_backing = false;
+        }
+        self.note_style_attr(i, &name, Some(&old));
         // pyro: CSP checks every write of a `style` attribute (Chrome: also an unchanged value).
         if name.ns == ns!() && name.local == local_name!("style") {
             self.note_inline_style(i);
         }
-        if *old == *value {
-            // Same value: still an attribute mutation (records, XPath
-            // iterators), but nothing that styles or geometry depend on
-            // changed, so caches keyed by `version` stay valid.
-            self.tree_version = self.tree_version.wrapping_add(1);
-        } else {
-            self.bump_tree();
-            self.note(Change::attr(i, &name));
-        }
+        self.bump_tree();
+        self.note(Change::attr(i, &name));
         self.queue_attribute(i, &name, Some(&old));
         self.attribute_changed(i, &name, Some(&old), Some(value));
         if self.internals.faces != 0 {
@@ -4355,10 +4607,8 @@ impl Dom {
             return;
         }
         self.resources_after_attr(i, &name.local, false);
-        if *old != *value {
-            self.slots_after_attr_change(i, &name.local);
-            self.details_after_attr(i, &name, None);
-        }
+        self.slots_after_attr_change(i, &name.local);
+        self.details_after_attr(i, &name, None);
     }
     pub(crate) fn append_attr(&mut self, i: u32, name: QualName, value: &str) {
         self.note_style_attr(i, &name, None);
@@ -4630,6 +4880,57 @@ impl Dom {
             NodeKind::Document(_) | NodeKind::Doctype(_) => Ok(()),
             NodeKind::Attr(_) => self.set_attr_node_value(id, value),
             k if k.char_data().is_some() => self.replace_data(id, 0, u32::MAX, value),
+            NodeKind::Element(e)
+                if !value.is_empty()
+                    && self.n(i).first_child == NIL
+                    && self.n(i).tree_flags() == 0
+                    && !self.mutation.any_registration()
+                    && self.shadow_root_count() == 0
+                    && self.internals.faces == 0
+                    && !matches!(
+                        e.name.local,
+                        local_name!("script")
+                            | local_name!("style")
+                            | local_name!("textarea")
+                            | local_name!("option")
+                            | local_name!("title")
+                    ) =>
+            {
+                // Fast path: detached empty ordinary element getting non-empty
+                // text (`const e = document.createElement('p'); e.textContent = ...`).
+                // No existing children to remove, not connected, no observers,
+                // no shadow roots, and not a text-sensitive element.
+                let owner = self.n(i).owner_doc;
+                let text = match self.free_texts.pop() {
+                    Some(mut s) => {
+                        s.push_str(value);
+                        s
+                    }
+                    None => value.to_owned(),
+                };
+                let t = self.alloc_raw(NodeKind::Text(text), owner);
+                {
+                    let tn = self.n_mut(t);
+                    tn.parent = i;
+                    tn.prev = NIL;
+                    tn.next = NIL;
+                    let tw = &mut self.walk[t as usize];
+                    tw.parent = i;
+                    tw.next = NIL;
+                }
+                {
+                    let pn = self.n_mut(i);
+                    pn.first_child = t;
+                    pn.last_child = t;
+                    pn.add_child_count();
+                    self.walk[i as usize].first_child = t;
+                }
+                self.bump_tree();
+                if self.journal_mode.get() == JournalMode::Active {
+                    self.note(Change::Inserted(i, t));
+                }
+                Ok(())
+            }
             _ => {
                 // "String replace all": an element whose one text child holds this text already gets a
                 // new text node and the records for it, as in Chrome.
@@ -4640,6 +4941,61 @@ impl Dom {
                     Some(self.create_text(doc, value)?)
                 };
                 self.replace_all(id, t)
+            }
+        }
+    }
+
+    /// `Node.prototype.textContent = value` (untrusted path: clears any
+    /// `[[ScriptText]]` if present, then runs [`Dom::set_text_content`]).
+    #[inline]
+    pub fn set_text_content_untrusted(&mut self, id: NodeId, value: &str) -> DomResult<()> {
+        if !self.script_texts.is_empty() {
+            self.set_script_text(id, "");
+        }
+        self.set_text_content(id, value)
+    }
+
+    /// Streams every descendant `Text` / `CData` slice under `root` in document
+    /// order to `f` without per-node generation checks or allocations.
+    /// Returns `Some(b)` if `f` returned `ControlFlow::Break(b)`, else `None`.
+    #[inline]
+    pub fn for_each_text_in(
+        &self,
+        root: NodeId,
+        mut f: impl FnMut(&str) -> std::ops::ControlFlow<bool>,
+    ) -> Option<bool> {
+        let r = self.check(root).ok()?;
+        let walk = &self.walk;
+        let mut cur = walk[r as usize].first_child;
+        if cur == NIL {
+            return None;
+        }
+        loop {
+            match &self.n(cur).kind {
+                NodeKind::Text(t) | NodeKind::CData(t) => {
+                    if let std::ops::ControlFlow::Break(b) = f(t) {
+                        return Some(b);
+                    }
+                }
+                NodeKind::Element(_) => {
+                    let fc = walk[cur as usize].first_child;
+                    if fc != NIL {
+                        cur = fc;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+            loop {
+                let w = walk[cur as usize];
+                if w.next != NIL {
+                    cur = w.next;
+                    break;
+                }
+                if w.parent == r || w.parent == NIL {
+                    return None;
+                }
+                cur = w.parent;
             }
         }
     }
@@ -5142,9 +5498,10 @@ impl Dom {
         // The journal of the documents that ended: what reads it starts over
         // on a new document anyway.
         if self.journal.capacity() > keep * 2 {
-            self.journal_floor = self.version;
+            self.journal_floor.set(self.version);
             self.journal = Vec::new();
         }
+        self.euler_cache.borrow_mut().take();
     }
 
     fn free_slot(&mut self, i: u32, component_root: u32) {
@@ -5183,7 +5540,7 @@ impl Dom {
             _ => NIL,
         };
         self.mutation.forget_node(i);
-        self.events.forget(crate::events::TargetKey::Node(i));
+        self.events.forget_node(i, owner == i);
         self.forget_attr_nodes(i);
         if !self.internals.is_empty() {
             self.forget_internals(i);
@@ -5192,7 +5549,18 @@ impl Dom {
             self.creation_docs.remove(&i);
         }
         let slot = &mut self.slots[i as usize];
-        slot.node = None;
+        match slot.node.take() {
+            Some(Node { kind: NodeKind::Element(el), .. }) if self.free_elements.len() < 1024 => {
+                self.free_elements.push(el);
+            }
+            Some(Node { kind: NodeKind::Text(mut s), .. })
+                if self.free_texts.len() < 1024 && s.capacity() > 0 && s.capacity() <= 64 =>
+            {
+                s.clear();
+                self.free_texts.push(s);
+            }
+            _ => {}
+        }
         slot.gen = slot.gen.wrapping_add(1).max(1);
         self.free.push(i);
         self.live -= 1;

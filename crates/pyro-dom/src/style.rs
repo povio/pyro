@@ -2157,8 +2157,66 @@ impl StyleEngine {
         self.computed(dom, el).map_or(Display::Other, |c| c.display)
     }
 
+    /// `true` when the document has no author stylesheets (neither registered,
+    /// adopted, unregistered `<style>` elements, nor an active style override).
+    pub fn has_no_author_sheets(&self, dom: &Dom) -> bool {
+        self.sheets.is_empty()
+            && self.adopted.is_empty()
+            && self.style_override.borrow().is_none()
+            && (!dom.has_resource_events() || self.unregistered_style_elements(dom).is_empty())
+    }
+
     /// StyleManager.zig:648-650.
     pub fn has_display_none(&self, dom: &Dom, el: NodeId) -> bool {
+        // Fast path when no author stylesheets exist and Blitz layout isn't already
+        // materialized: avoid booting Blitz/Stylo/Parley just to check `display: none`
+        // during semantic locator queries (`getByRole`, `getByLabel`, `getByTestId`).
+        if self.has_no_author_sheets(dom) && !self.engine_current(dom) {
+            if let Ok(e) = dom.element(el) {
+                if e.is_html() {
+                    if let Some(inline) = e.attr("style") {
+                        let parsed = InlineStyle::parse(inline);
+                        if let Some((val, _)) = parsed.get("display") {
+                            let v = val.trim();
+                            if v.eq_ignore_ascii_case("none") {
+                                return true;
+                            }
+                            if !v.eq_ignore_ascii_case("revert") && !v.eq_ignore_ascii_case("revert-layer") && !v.eq_ignore_ascii_case("unset") && !v.eq_ignore_ascii_case("initial") && !v.eq_ignore_ascii_case("inherit") {
+                                return false;
+                            }
+                        }
+                    }
+                    let local = &*e.name.local;
+                    if matches!(
+                        local,
+                        "head" | "style" | "script" | "noscript" | "template" | "title" | "meta" | "link" | "base" | "param" | "source" | "track" | "datalist" | "area"
+                    ) {
+                        return true;
+                    }
+                    if local == "dialog" && e.attr("open").is_none() {
+                        return true;
+                    }
+                    if local == "input" && e.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("hidden")) {
+                        return true;
+                    }
+                    if let Some(h) = e.attr("hidden") {
+                        if !h.eq_ignore_ascii_case("until-found") {
+                            return true;
+                        }
+                    }
+                    if e.attr("popover").is_none()
+                        && !dom
+                            .parent(el)
+                            .ok()
+                            .flatten()
+                            .and_then(|p| dom.element(p).ok())
+                            .is_some_and(|pe| pe.is_html() && &*pe.name.local == "details" && pe.attr("open").is_none())
+                    {
+                        return false;
+                    }
+                }
+            }
+        }
         self.display(dom, el) == Display::None
     }
 
@@ -2266,8 +2324,110 @@ impl StyleEngine {
     /// boxes and flex/grid items, so a `<span>` in a flex `<label>` reports
     /// `block` as in Chromium. `None` as for [`Self::computed_value`].
     pub fn computed_display(&self, dom: &Dom, el: NodeId) -> Option<String> {
-        // Stylo blockifies as it computes.
-        self.stylo_value(dom, el, "display")
+        if self.has_no_author_sheets(dom) {
+            if let Ok(e) = dom.element(el) {
+                if e.is_html()
+                    && e.attr("style").is_none()
+                    && e.attr("hidden").is_none()
+                    && e.attr("popover").is_none()
+                {
+                    let parent_plain = match dom.parent(el).ok().flatten() {
+                        Some(p) => match dom.element(p) {
+                            Ok(pe) => {
+                                pe.is_html()
+                                    && pe.attr("style").is_none()
+                                    && !(&*pe.name.local == "details" && pe.attr("open").is_none())
+                            }
+                            Err(_) => true, // Document parent (<html> root)
+                        },
+                        None => false,
+                    };
+                    if parent_plain {
+                        let ua = match &*e.name.local {
+                            "html" | "body" | "div" | "p" | "section" | "main" | "header" | "footer" | "nav"
+                            | "article" | "aside" | "form" | "ul" | "ol" | "dl" | "dt" | "dd" | "h1" | "h2"
+                            | "h3" | "h4" | "h5" | "h6" | "pre" | "blockquote" | "figure" | "figcaption"
+                            | "fieldset" | "hr" | "address" | "hgroup" | "search" => Some("block"),
+                            "span" | "a" | "label" | "strong" | "em" | "b" | "i" | "u" | "s" | "small"
+                            | "code" | "abbr" | "cite" | "dfn" | "kbd" | "mark" | "q" | "samp" | "sub"
+                            | "sup" | "time" | "var" | "bdi" | "bdo" | "data" | "wbr" => Some("inline"),
+                            "button" => Some("inline-block"),
+                            "table" => Some("table"),
+                            "tbody" => Some("table-row-group"),
+                            "thead" => Some("table-header-group"),
+                            "tfoot" => Some("table-footer-group"),
+                            "tr" => Some("table-row"),
+                            "td" | "th" => Some("table-cell"),
+                            "li" => Some("list-item"),
+                            "caption" => Some("table-caption"),
+                            "colgroup" => Some("table-column-group"),
+                            "col" => Some("table-column"),
+                            _ => None,
+                        };
+                        if let Some(val) = ua {
+                            return Some(val.into());
+                        }
+                    }
+                }
+            }
+        }
+        // Stylo blockifies as it computes; match common Display values directly
+        // to avoid PropertyId parsing and computed_value_to_string formatting.
+        let style = self.stylo_style(dom, el)?;
+        use style::values::specified::box_::Display as D;
+        let fast = match style.get_box().display {
+            D::Block => Some("block"),
+            D::Inline => Some("inline"),
+            D::InlineBlock => Some("inline-block"),
+            D::None => Some("none"),
+            D::Flex => Some("flex"),
+            D::InlineFlex => Some("inline-flex"),
+            D::Grid => Some("grid"),
+            D::InlineGrid => Some("inline-grid"),
+            D::Table => Some("table"),
+            D::TableRowGroup => Some("table-row-group"),
+            D::TableHeaderGroup => Some("table-header-group"),
+            D::TableFooterGroup => Some("table-footer-group"),
+            D::TableRow => Some("table-row"),
+            D::TableCell => Some("table-cell"),
+            D::TableColumn => Some("table-column"),
+            D::TableColumnGroup => Some("table-column-group"),
+            D::TableCaption => Some("table-caption"),
+            D::Contents => Some("contents"),
+            D::FlowRoot => Some("flow-root"),
+            _ => None,
+        };
+        match fast {
+            Some(s) => Some(s.into()),
+            None => crate::stylo::serialize(&style, "display"),
+        }
+    }
+
+    /// Computed `visibility`: direct enum read (bypassing `stylo::serialize`)
+    /// with a zero-Blitz fast path when no author stylesheets or inline styles
+    /// exist on the element or its flat-tree ancestors.
+    pub fn computed_visibility(&self, dom: &Dom, el: NodeId) -> Option<&'static str> {
+        if self.has_no_author_sheets(dom) {
+            let mut cur = dom.check(el).ok();
+            let mut plain = cur.is_some();
+            while let Some(idx) = cur {
+                if dom.n(idx).element().is_some_and(|e| e.attr("style").is_some()) {
+                    plain = false;
+                    break;
+                }
+                cur = flat_tree_parent_element(dom, idx);
+            }
+            if plain {
+                return Some("visible");
+            }
+        }
+        let style = self.stylo_style(dom, el)?;
+        use style::computed_values::visibility::T as V;
+        Some(match style.get_inherited_box().visibility {
+            V::Visible => "visible",
+            V::Hidden => "hidden",
+            V::Collapse => "collapse",
+        })
     }
 
     /// Like [`Self::computed_value`], but numbers and px lengths keep full

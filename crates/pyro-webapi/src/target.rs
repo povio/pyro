@@ -507,40 +507,52 @@ pub(crate) fn reconcile_pins(page: &PageDom, dom: &mut Dom) {
     let last = page.last_removals.replace(dom.removal_count());
     if last != dom.removal_count() {
         let mut pinned = page.pinned.borrow_mut();
-        match dom.nodes_removed_since(last) {
-            Some(nodes) => {
-                // Pins (the identity-map worlds' wrappers) are few: checked
-                // where they are rather than looked up for every removed node.
-                let realms: Vec<RealmId> = if pinned.len() <= nodes.len() {
-                    pinned.retain(|(_, key), _| match key {
-                        TargetKey::Node(_) => dom.key_node(*key).is_some_and(|id| still_kept(page, dom, id)),
-                        TargetKey::Other(_) => true,
-                    });
-                    Vec::new()
-                } else {
-                    page.realms.borrow().keys().copied().collect()
-                };
-                for id in nodes {
-                    let key = TargetKey::Node(id.index());
-                    let kept = page.node_kept(id.index());
-                    if (kept || realms.iter().any(|&r| pinned.contains_key(&(r, key)))) && !still_kept(page, dom, id) {
-                        for &r in &realms {
-                            pinned.remove(&(r, key));
-                        }
-                        if kept {
-                            page.unkeep_node(None, id.index());
-                        }
-                    }
-                }
-            }
-            None => {
+        // Fast path: when no owned wrappers exist (e.g. system JSC), only
+        // `pinned` can hold stale entries — avoid walking large removed
+        // subtrees via `dom.nodes_removed_since`.
+        if !page.has_owned_wrappers() {
+            if !pinned.is_empty() {
                 pinned.retain(|(_, key), _| match key {
                     TargetKey::Node(_) => dom.key_node(*key).is_some_and(|id| still_kept(page, dom, id)),
                     TargetKey::Other(_) => true,
                 });
-                for idx in page.kept_nodes() {
-                    if !dom.key_node(TargetKey::Node(idx)).is_some_and(|id| still_kept(page, dom, id)) {
-                        page.unkeep_node(None, idx);
+            }
+        } else {
+            match dom.nodes_removed_since(last) {
+                Some(nodes) => {
+                    // Pins (the identity-map worlds' wrappers) are few: checked
+                    // where they are rather than looked up for every removed node.
+                    let realms: Vec<RealmId> = if pinned.len() <= nodes.len() {
+                        pinned.retain(|(_, key), _| match key {
+                            TargetKey::Node(_) => dom.key_node(*key).is_some_and(|id| still_kept(page, dom, id)),
+                            TargetKey::Other(_) => true,
+                        });
+                        Vec::new()
+                    } else {
+                        page.realms.borrow().keys().copied().collect()
+                    };
+                    for id in nodes {
+                        let key = TargetKey::Node(id.index());
+                        let kept = page.node_kept(id.index());
+                        if (kept || realms.iter().any(|&r| pinned.contains_key(&(r, key)))) && !still_kept(page, dom, id) {
+                            for &r in &realms {
+                                pinned.remove(&(r, key));
+                            }
+                            if kept {
+                                page.unkeep_node(None, id.index());
+                            }
+                        }
+                    }
+                }
+                None => {
+                    pinned.retain(|(_, key), _| match key {
+                        TargetKey::Node(_) => dom.key_node(*key).is_some_and(|id| still_kept(page, dom, id)),
+                        TargetKey::Other(_) => true,
+                    });
+                    for idx in page.kept_nodes() {
+                        if !dom.key_node(TargetKey::Node(idx)).is_some_and(|id| still_kept(page, dom, id)) {
+                            page.unkeep_node(None, idx);
+                        }
                     }
                 }
             }

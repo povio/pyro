@@ -2687,13 +2687,61 @@ impl PageDom {
         pending && self.created.elapsed() < std::time::Duration::from_secs(10)
     }
 
+    /// Whether the document may reference CSS images, `@font-face` fonts, or
+    /// CSS transitions/animations that require an eager pre-load layout pass.
+    /// When `false`, skipping `synced_geometry_source` avoids instantiating
+    /// Blitz/Stylo/Parley on pages that never query layout or take screenshots.
+    fn may_have_layout_resources(&self, dom: &Dom, layout: &pyro_dom::layout::Layout) -> bool {
+        if self.font_loads.get() > 0 || dom.inline_url_seen() || dom.inline_transitions_seen() || layout.images_pending_as_laid_out() {
+            return true;
+        }
+        let style = layout.style();
+        if style.engine_current(dom) || style.track_style_changes() {
+            return true;
+        }
+        if !self.css_font_faces().is_empty() {
+            return true;
+        }
+        fn sheet_has_resource(css: &str) -> bool {
+            let b = css.as_bytes();
+            let mut i = 0;
+            while i + 4 <= b.len() {
+                if (b[i].eq_ignore_ascii_case(&b'u') && b[i..i + 4].eq_ignore_ascii_case(b"url("))
+                    || (i + 10 <= b.len() && b[i].eq_ignore_ascii_case(&b'i') && b[i..i + 10].eq_ignore_ascii_case(b"image-set("))
+                    || (i + 7 <= b.len() && b[i] == b'@' && (b[i..i + 7].eq_ignore_ascii_case(b"@import") || (i + 10 <= b.len() && b[i..i + 10].eq_ignore_ascii_case(b"@font-face"))))
+                    || (i + 10 <= b.len() && b[i].eq_ignore_ascii_case(&b't') && b[i..i + 10].eq_ignore_ascii_case(b"transition"))
+                {
+                    return true;
+                }
+                i += 1;
+            }
+            false
+        }
+        let mut found = false;
+        style.for_each_author_sheet(dom, &mut |css| {
+            if !found && sheet_has_resource(css) {
+                found = true;
+            }
+        });
+        if !found {
+            style.for_each_scoped_author_sheet(dom, &mut |_scope, css| {
+                if !found && sheet_has_resource(css) {
+                    found = true;
+                }
+            });
+        }
+        found
+    }
+
     /// Starts layout-dependent resource requests when a rendering opportunity observes changed styles.
     pub fn sync_frame_resources(&self) {
         self.sync_responsive_frames();
         if let (Ok(dom), Some(layout)) = (self.dom.try_borrow(), self.try_layout()) {
             let stamp = { let s = layout.style().observation_stamp(&dom); (s.0, s.1) };
             if stamp != self.load_layout_version.get() || self.load_layout_version.get() == (0, 0) {
-                layout.synced_geometry_source(&dom);
+                if self.may_have_layout_resources(&dom, &layout) {
+                    layout.synced_geometry_source(&dom);
+                }
                 self.load_layout_version.set(stamp);
             }
         }
@@ -2718,7 +2766,7 @@ impl PageDom {
         }
         let Some(layout) = self.try_layout() else { return false };
         let Ok(dom) = self.dom.try_borrow() else { return false };
-        let version = dom.version();
+        let version = dom.version_raw();
         if let Some((v, used)) = &*self.used_font_families.borrow() {
             if *v == version {
                 return loading.iter().any(|family| used.contains(family));
@@ -3435,7 +3483,7 @@ impl PageDom {
         // The DOM as this checkpoint saw it (the checkpoint's idle check
         // asks first, so asking does not consume a change).
         if let Ok(dom) = self.dom.try_borrow() {
-            self.after_task_stamp.set(Some((dom.version(), dom.removal_count())));
+            self.after_task_stamp.set(Some((dom.version_raw(), dom.removal_count())));
         }
         self.flush_iframe_events();
         self.update_render_blocking();
@@ -3493,7 +3541,7 @@ impl PageDom {
             return false;
         }
         let Ok(dom) = self.dom.try_borrow() else { return false };
-        if self.after_task_stamp.get() != Some((dom.version(), dom.removal_count())) {
+        if self.after_task_stamp.get() != Some((dom.version_raw(), dom.removal_count())) {
             return false;
         }
         !dom.has_iframe_events()
@@ -4471,6 +4519,12 @@ impl PageDom {
                     .or_insert_with(|| Persistent::new(s, object.value()));
             }
         }
+    }
+
+    /// Whether this page has any owned tracked node wrappers (`node_wrappers`).
+    #[inline]
+    pub(crate) fn has_owned_wrappers(&self) -> bool {
+        !self.node_wrappers.borrow().is_empty()
     }
 
     /// Whether some wrapper in node `idx`'s slot is kept.

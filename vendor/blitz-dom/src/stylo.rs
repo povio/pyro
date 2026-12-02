@@ -37,6 +37,58 @@ use style::global_style_data::STYLE_THREAD_POOL;
 /// flight on the shared pool at once panic with `already mutably borrowed`
 /// (<https://github.com/DioxusLabs/blitz/issues/430>).
 static PARALLEL_TRAVERSAL_LOCK: Mutex<()> = Mutex::new(());
+
+/// pyro: minimum number of dirty or unstyled elements before Stylo's parallel
+/// traversal pool is used. Below this threshold, sequential traversal avoids
+/// thread-pool wakeup overhead while keeping small mutations fast.
+const PARALLEL_STYLE_THRESHOLD: usize = 256;
+
+/// pyro: returns true if the subtree rooted at `root_id` has at least `limit`
+/// elements that are unstyled or carry a restyle hint. Walks only subtrees
+/// that need styling or have dirty descendants, stopping immediately once
+/// `limit` is reached.
+fn has_at_least_dirty_elements(nodes: &crate::tree::NodeTree, root_id: NodeId, limit: usize) -> bool {
+    if nodes.len() < limit {
+        return false;
+    }
+    let mut stack = Vec::with_capacity(64);
+    stack.push(root_id);
+    let mut count = 0usize;
+    while let Some(id) = stack.pop() {
+        let Some(node) = nodes.get(id) else {
+            continue;
+        };
+        if !node.is_element() {
+            continue;
+        }
+        let needs_self = node
+            .try_stylo_element_data()
+            .and_then(|d| d.get())
+            .is_none_or(|d| !d.hint.is_empty() || d.styles.primary.is_none());
+        let dirty_desc = node.has_dirty_descendants();
+        if needs_self {
+            count += 1;
+            if count >= limit {
+                return true;
+            }
+        }
+        if needs_self || dirty_desc {
+            for &child_id in &node.children {
+                if nodes.get(child_id).is_some_and(|c| c.is_element()) {
+                    stack.push(child_id);
+                }
+            }
+            if let Some(shadow) = node.shadow_root() {
+                for &child_id in &shadow.children {
+                    if nodes.get(child_id).is_some_and(|c| c.is_element()) {
+                        stack.push(child_id);
+                    }
+                }
+            }
+        }
+    }
+    false
+}
 use style::invalidation::element::restyle_hints::RestyleHint;
 use style::properties::ComputedValues;
 use style::properties::{Importance, PropertyDeclaration};
@@ -197,27 +249,66 @@ impl crate::document::BaseDocument {
         let mut first_styled = Vec::new();
         if token.should_traverse() {
             // Style the elements, resolving their data
+            let enough_work = has_at_least_dirty_elements(&self.nodes, root.id, PARALLEL_STYLE_THRESHOLD);
             let mut traverser = RecalcStyle::new(context);
             traverser.track_style_changes = self.track_style_changes;
             traverser.track_counters = self.generated_counters && !self.counters_dirty;
-            // `Sequential` bypasses Stylo's global pool. See `StyleThreading`.
-            let parallel = matches!(self.style_threading, StyleThreading::Parallel);
-            let _traversal_lock = parallel.then(|| {
-                PARALLEL_TRAVERSAL_LOCK
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-            });
+            // pyro: adaptive thresholded Stylo parallelism.
+            // - Below `PARALLEL_STYLE_THRESHOLD` dirty/unstyled elements: always sequential (zero pool wakeup).
+            // - Above threshold with `StyleThreading::Parallel`: acquire the global traversal lock.
+            // - Above threshold with `StyleThreading::Sequential`: `try_lock()` so a single-document
+            //   large layout uses Stylo's parallel pool while concurrent multi-document resolves
+            //   fall back to sequential with zero lock contention.
+            let traversal_lock = if !enough_work {
+                None
+            } else if matches!(self.style_threading, StyleThreading::Parallel) {
+                Some(
+                    PARALLEL_TRAVERSAL_LOCK
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner()),
+                )
+            } else {
+                match PARALLEL_TRAVERSAL_LOCK.try_lock() {
+                    Ok(guard) => Some(guard),
+                    Err(std::sync::TryLockError::Poisoned(e)) => Some(e.into_inner()),
+                    Err(std::sync::TryLockError::WouldBlock) => None,
+                }
+            };
+            let parallel = traversal_lock.is_some();
             let pool_guard = parallel.then(|| STYLE_THREAD_POOL.pool());
             let rayon_pool = pool_guard.as_ref().and_then(|g| g.as_ref());
             style::driver::traverse_dom(&traverser, token, rayon_pool);
+            drop(pool_guard);
+            drop(traversal_lock);
             nodes_needing_style_image_flush =
                 std::mem::take(traverser.nodes_needing_style_image_flush.get_mut().unwrap());
             self.sticky_nodes
                 .extend(std::mem::take(traverser.sticky_nodes.get_mut().unwrap()));
+            self.effect_nodes
+                .extend(std::mem::take(traverser.effect_nodes.get_mut().unwrap()));
+            self.container_unit_nodes
+                .extend(std::mem::take(traverser.container_unit_nodes.get_mut().unwrap()));
+            if traverser.has_layout_damage.into_inner() {
+                self.has_layout_damage = true;
+            }
             self.cis_auto
                 .extend(std::mem::take(traverser.cis_auto_nodes.get_mut().unwrap()));
             style_changes = std::mem::take(traverser.style_changes.get_mut().unwrap());
             first_styled = std::mem::take(traverser.first_styled.get_mut().unwrap());
+            let mut first_letter_changed =
+                std::mem::take(traverser.first_letter_changed.get_mut().unwrap());
+            let mut marker_items_restyled =
+                std::mem::take(traverser.marker_items_restyled.get_mut().unwrap());
+            let mut first_line_changed =
+                std::mem::take(traverser.first_line_changed.get_mut().unwrap());
+            if parallel {
+                nodes_needing_style_image_flush.sort_unstable();
+                style_changes.sort_unstable_by_key(|c| (c.node, c.pseudo));
+                first_styled.sort_unstable();
+                first_letter_changed.sort_unstable();
+                marker_items_restyled.sort_unstable();
+                first_line_changed.sort_unstable();
+            }
             // Sticky: set once an element is styled with a generated
             // `::before` / `::after`, never cleared.
             if traverser.generated_before_after.into_inner() {
@@ -251,14 +342,12 @@ impl crate::document::BaseDocument {
             if traverser.counters_changed.into_inner() {
                 self.counters_dirty = true;
             }
-            self.first_letter_changed
-                .extend(std::mem::take(traverser.first_letter_changed.get_mut().unwrap()));
-            self.marker_items_restyled
-                .extend(std::mem::take(traverser.marker_items_restyled.get_mut().unwrap()));
+            self.first_letter_changed.extend(first_letter_changed);
+            self.marker_items_restyled.extend(marker_items_restyled);
             if traverser.first_line_styles.into_inner() {
                 self.first_line_styles = true;
             }
-            self.first_line_changed.extend(std::mem::take(traverser.first_line_changed.get_mut().unwrap()));
+            self.first_line_changed.extend(first_line_changed);
         }
         // pyro: restyled nodes that stopped being sticky, and
         // removed ones, leave the set (only nodes that were sticky are in it).
@@ -266,6 +355,22 @@ impl crate::document::BaseDocument {
             let nodes = &self.nodes;
             self.sticky_nodes
                 .retain(|id| nodes.get(*id).is_some_and(|node| is_sticky(node)));
+        }
+        if !self.effect_nodes.is_empty() {
+            let nodes = &self.nodes;
+            self.effect_nodes.retain(|id| {
+                nodes
+                    .get(*id)
+                    .is_some_and(|node| node.primary_styles().is_some_and(|s| has_document_effects(&s)))
+            });
+        }
+        if !self.container_unit_nodes.is_empty() {
+            let nodes = &self.nodes;
+            self.container_unit_nodes.retain(|id| {
+                nodes
+                    .get(*id)
+                    .is_some_and(|node| node.primary_styles().is_some_and(|s| uses_container_units(&s)))
+            });
         }
         // pyro: restyled elements that lost `contain-intrinsic-size: auto` forget their remembered
         // size in that axis now (`BaseDocument::retain_contain_intrinsic_auto`).
@@ -3163,6 +3268,14 @@ pub struct RecalcStyle<'a> {
     /// pyro: elements styled `position: sticky` in this traversal
     /// (`BaseDocument::sticky_nodes`).
     sticky_nodes: Mutex<Vec<NodeId>>,
+    /// pyro: elements styled with `backdrop-filter` or `mix-blend-mode != normal`
+    /// in this traversal (`BaseDocument::effect_nodes`).
+    effect_nodes: Mutex<Vec<NodeId>>,
+    /// pyro: elements styled with `ComputedValueFlags::USES_CONTAINER_UNITS`
+    /// in this traversal (`BaseDocument::container_unit_nodes`).
+    container_unit_nodes: Mutex<Vec<NodeId>>,
+    /// pyro: whether any restyled element in this traversal produced layout damage.
+    has_layout_damage: std::sync::atomic::AtomicBool,
     /// pyro: elements styled with `contain-intrinsic-size: auto` in an axis (or
     /// `content-visibility: auto`) in this traversal (`BaseDocument::cis_auto`).
     cis_auto_nodes: Mutex<Vec<NodeId>>,
@@ -3201,6 +3314,13 @@ pub struct RecalcStyle<'a> {
     /// any (`counters_changed`).
     track_counters: bool,
     counters_changed: std::sync::atomic::AtomicBool,
+    /// pyro: per-worker traversal-scoped cache of `LayoutStyles::derive` keyed by
+    /// `(primary_style_ptr, collapsed_border_bits, is_fieldset)`. Reuses `Arc`-wrapped
+    /// `table_part` and `cell` styles across elements that Stylo's style-sharing cache
+    /// already gave the same `Arc<ComputedValues>` (e.g. hundreds of table cells/rows).
+    layout_styles_cache: thread_local::ThreadLocal<
+        std::cell::RefCell<rustc_hash::FxHashMap<(usize, Option<[u32; 4]>, bool), LayoutStyles>>,
+    >,
 }
 
 impl<'a> RecalcStyle<'a> {
@@ -3210,6 +3330,9 @@ impl<'a> RecalcStyle<'a> {
             nodes_needing_style_image_flush: Mutex::new(Vec::new()),
             generated_before_after: std::sync::atomic::AtomicBool::new(false),
             sticky_nodes: Mutex::new(Vec::new()),
+            effect_nodes: Mutex::new(Vec::new()),
+            container_unit_nodes: Mutex::new(Vec::new()),
+            has_layout_damage: std::sync::atomic::AtomicBool::new(false),
             cis_auto_nodes: Mutex::new(Vec::new()),
             style_changes: Mutex::new(Vec::new()),
             first_styled: Mutex::new(Vec::new()),
@@ -3227,6 +3350,7 @@ impl<'a> RecalcStyle<'a> {
             scroll_initial_target_styles: std::sync::atomic::AtomicBool::new(false),
             track_counters: false,
             counters_changed: std::sync::atomic::AtomicBool::new(false),
+            layout_styles_cache: thread_local::ThreadLocal::new(),
         }
     }
 }
@@ -3564,7 +3688,20 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
             drop(old_primary);
             if derive {
                 let derived = match new_primary {
-                    Some(style) => LayoutStyles::derive(style, el.collapsed_border(), el.is_fieldset()),
+                    Some(style) => {
+                        let collapsed = el.collapsed_border();
+                        let fieldset = el.is_fieldset();
+                        let key = (
+                            (&**style) as *const ComputedValues as usize,
+                            collapsed.map(|b| [b[0].to_bits(), b[1].to_bits(), b[2].to_bits(), b[3].to_bits()]),
+                            fieldset,
+                        );
+                        let mut cache = self.layout_styles_cache.get_or_default().borrow_mut();
+                        cache
+                            .entry(key)
+                            .or_insert_with(|| LayoutStyles::derive(style, collapsed, fieldset))
+                            .clone()
+                    }
                     None => LayoutStyles::default(),
                 };
                 // SAFETY: the traversal has exclusive access to `el`, and nothing reads its
@@ -3591,9 +3728,25 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 after.styles_reused - before.styles_reused,
             ]);
 
-            sync_pseudo_element_styles(el, &data, &self.nodes_needing_style_image_flush);
+            sync_pseudo_element_styles(
+                el,
+                &data,
+                &self.nodes_needing_style_image_flush,
+                &self.effect_nodes,
+                &self.container_unit_nodes,
+                &self.has_layout_damage,
+            );
+            if crate::layout::damage::reaches_layout(data.damage) {
+                self.has_layout_damage.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             if let Some(style) = data.styles.get_primary() {
                 el.record_out_of_flow(style);
+                if has_document_effects(style) {
+                    self.effect_nodes.lock().unwrap().push(el.id);
+                }
+                if uses_container_units(style) {
+                    self.container_unit_nodes.lock().unwrap().push(el.id);
+                }
                 if !style.slow_clone_text_box_trim().is_empty() {
                     self.text_box_trim_styles.store(true, std::sync::atomic::Ordering::Relaxed);
                 }
@@ -3747,6 +3900,22 @@ pub(crate) fn is_sticky(node: &Node) -> bool {
         .is_some_and(|style| style.clone_position() == style::computed_values::position::T::Sticky)
 }
 
+/// pyro: whether `style` has a non-empty `backdrop-filter` or `mix-blend-mode != normal`.
+#[inline]
+pub(crate) fn has_document_effects(style: &ComputedValues) -> bool {
+    let effects = style.get_effects();
+    !effects.backdrop_filter.0.is_empty()
+        || effects.mix_blend_mode != style::computed_values::mix_blend_mode::T::Normal
+}
+
+/// pyro: whether `style` uses container query length units.
+#[inline]
+pub(crate) fn uses_container_units(style: &ComputedValues) -> bool {
+    style
+        .flags
+        .contains(style::computed_value_flags::ComputedValueFlags::USES_CONTAINER_UNITS)
+}
+
 /// Flush updated pseudo-element (`::before`/`::after`) styles from the owning
 /// element's freshly-computed stylo data to the pseudo-element's anonymous node.
 ///
@@ -3773,6 +3942,9 @@ fn sync_pseudo_element_styles(
     el: &Node,
     data: &style::data::ElementData,
     nodes_needing_style_image_flush: &Mutex<Vec<NodeId>>,
+    effect_nodes: &Mutex<Vec<NodeId>>,
+    container_unit_nodes: &Mutex<Vec<NodeId>>,
+    has_layout_damage: &std::sync::atomic::AtomicBool,
 ) {
     let before_node_id = el.before();
     let after_node_id = el.after();
@@ -3828,6 +4000,15 @@ fn sync_pseudo_element_styles(
             stylo_data
                 .layout_styles()
                 .assert_current(&pe_style, pe_node.collapsed_border(), false, pe_node_id);
+        }
+        if crate::layout::damage::reaches_layout(diff.damage) {
+            has_layout_damage.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+        if has_document_effects(&pe_style) {
+            effect_nodes.lock().unwrap().push(pe_node_id);
+        }
+        if uses_container_units(&pe_style) {
+            container_unit_nodes.lock().unwrap().push(pe_node_id);
         }
         pe_node.record_out_of_flow(&pe_style);
         pe_data.styles.primary = Some(pe_style);

@@ -10,14 +10,13 @@ use parley::LayoutContext;
 use selectors::Element as _;
 use style::dom::TDocument;
 
-#[cfg(feature = "parallel-construct")]
 use rayon::prelude::*;
 
-// FIXME: static thread_local FontCtx isn't necessarily correct in multi-document context.
-// Should use thread_local crate with ThreadLocal value store in the Document.
-thread_local! {
-    pub(crate) static LAYOUT_CTX: RefCell<Option<Box<LayoutContext<TextBrush>>>> = const { RefCell::new(None) };
-}
+/// pyro: minimum number of deferred inline roots before `resolve_deferred_tasks`
+/// fans out Parley inline construction across rayon worker threads. Below this
+/// threshold, sequential construction avoids thread-pool wakeup and font-context
+/// cloning overhead.
+const PARALLEL_INLINE_THRESHOLD: usize = 16;
 
 use taffy::AvailableSpace;
 
@@ -30,7 +29,7 @@ use crate::{
         },
         damage::{ALL_DAMAGE, CONSTRUCT_BOX, CONSTRUCT_DESCENDENT, CONSTRUCT_FC},
         LayoutPassState,
-        inline::build_inline_layout_into,
+        inline::{build_inline_layout_into, prebreak_unwrapped_inline_layout},
     },
     node::{NodeFlags, TextBrush, TextLayout, TransformContext},
     BaseDocument,
@@ -109,18 +108,42 @@ impl BaseDocument {
     }
 
     fn has_queried_container_units(&self) -> bool {
-        use style::computed_value_flags::ComputedValueFlags;
-        !self.nodes.container_query_sizes.lock().unwrap().is_empty()
-            && self.nodes.iter().any(|(_, node)| {
-                node.primary_styles().is_some_and(|style| style.flags.contains(ComputedValueFlags::USES_CONTAINER_UNITS))
-            })
+        !self.container_unit_nodes.is_empty()
+            && !self.nodes.container_query_sizes.lock().unwrap().is_empty()
     }
 
     /// pyro: whether an element's restyle damage reaches layout (a box changed, not only what
     /// paints): the styles were resolved since the last layout ([`Self::resolve_style`]).
     pub(crate) fn has_layout_damage(&self) -> bool {
-        self.root_element().has_damaged_descendants()
-            && self.nodes.iter().any(|(_, node)| node.damage().is_some_and(crate::layout::damage::reaches_layout))
+        if !self.root_element().has_damaged_descendants() {
+            return false;
+        }
+        if self.has_layout_damage {
+            return true;
+        }
+        // Fallback for damage inserted outside `RecalcStyle`: walk only damaged subtrees.
+        let mut stack = vec![self.root_element().id];
+        while let Some(id) = stack.pop() {
+            let Some(node) = self.nodes.get(id) else { continue };
+            if node.damage().is_some_and(crate::layout::damage::reaches_layout) {
+                return true;
+            }
+            if !node.has_damaged_descendants() {
+                continue;
+            }
+            for &child in &node.children {
+                if self.nodes.get(child).is_some_and(|c| c.has_damaged_descendants() || c.damage().is_some_and(|d| !d.is_empty())) {
+                    stack.push(child);
+                }
+            }
+            if let Some(before) = node.before() {
+                stack.push(before);
+            }
+            if let Some(after) = node.after() {
+                stack.push(after);
+            }
+        }
+        false
     }
 
     pub fn resolve(&mut self, current_time_for_animations: f64) {
@@ -361,6 +384,7 @@ impl BaseDocument {
         // marked as (potentially) containing damage.
         let doc_node_id = self.root_node().id;
         self.clear_damage_and_dirty_flags(doc_node_id);
+        self.has_layout_damage = false;
         #[cfg(debug_assertions)]
         self.assert_no_damage_left();
         timer.record_time("c_damage");
@@ -1523,11 +1547,9 @@ impl BaseDocument {
                 && !node.is_anonymous()
                 && !(containing.refresh && node.is_preserve_3d())
         };
-        // pyro: the SVG shape an `offset-path: url()` names, for `set_transform`.
-        let url_path = self.motion_url_path(node_id);
-        let _url_path = MotionUrlPath::set(url_path);
         if unchanged {
             if containing.refresh {
+                let _url_path = self.motion_url_path(node_id).map(|p| MotionUrlPath::set(Some(p)));
                 self.nodes[node_id].set_transform(scale as f32, &containing.context);
             }
             let node = &self.nodes[node_id];
@@ -1536,7 +1558,10 @@ impl BaseDocument {
             return place_overflow(node, (location.x, location.y), scale, overflow);
         }
 
+        // pyro: the SVG shape an `offset-path: url()` names, for `set_transform`.
+        let _url_path = self.motion_url_path(node_id).map(|p| MotionUrlPath::set(Some(p)));
         let (_, accumulated) = self.nodes[node_id].set_transform(scale as f32, &containing.context);
+        drop(_url_path);
         self.nodes[node_id].layout_data_mut().hit_stale = true;
         // pyro: what this box gives the transforms of its children: they are resolved again
         // while it gives them a perspective or a 3D rendering context, and once more after.
@@ -2658,7 +2683,7 @@ impl BaseDocument {
                     }
                 }
 
-                *doc.nodes[node_id].layout_children.borrow_mut() = Some(layout_children.clone());
+                *doc.nodes[node_id].layout_children.borrow_mut() = Some(layout_children);
                 // *doc.nodes[node_id].paint_children.borrow_mut() = Some(layout_children);
 
                 damage.remove(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
@@ -2800,64 +2825,110 @@ impl BaseDocument {
             }
         }
 
-        #[cfg(feature = "parallel-construct")]
-        let iter = deferred_construction_nodes.into_par_iter();
-        #[cfg(not(feature = "parallel-construct"))]
-        let iter = deferred_construction_nodes.into_iter();
-
-        let results: Vec<ConstructionTaskResult> = iter
-            .map(|task: ConstructionTask| match task.data {
-                ConstructionTaskData::InlineLayout(mut layout) => {
-                    #[cfg(feature = "parallel-construct")]
-                    let mut layout_ctx = LAYOUT_CTX.take().unwrap_or_else(|| Box::new(LayoutContext::new()));
-                    #[cfg(feature = "parallel-construct")]
-                    layout_ctx.set_line_break_override(self.layout_ctx.line_break_override());
-                    #[cfg(feature = "parallel-construct")]
-                    let layout_ctx_mut = &mut layout_ctx;
-
-                    #[cfg(feature = "parallel-construct")]
-                    let mut font_ctx = self
-                        .thread_font_contexts
-                        .get_or(|| RefCell::new(Box::new(self.font_ctx.lock().unwrap().clone())))
+        let results: Vec<ConstructionTaskResult> = if deferred_construction_nodes.len() >= PARALLEL_INLINE_THRESHOLD {
+            let line_break_override = self.layout_ctx.line_break_override();
+            let scale = self.viewport.scale();
+            let nodes = &self.nodes;
+            // pyro: acquire the shared FontContext lock once up front so rayon workers
+            // clone their per-thread FontContext in parallel with zero mutex contention.
+            let base_font_ctx = self.font_ctx.lock().unwrap();
+            let base_font_ctx_ref: &parley::FontContext = &base_font_ctx;
+            let thread_font_contexts = &self.thread_font_contexts;
+            let thread_layout_contexts = &self.thread_layout_contexts;
+            // pyro: chunk deferred inline roots so rayon steals coarse batches instead of
+            // individual 1-word cells, and each worker borrows its thread-local `LayoutContext`
+            // and `FontContext` once per chunk instead of once per cell.
+            let num_threads = rayon::current_num_threads().max(1);
+            let chunk_size = (deferred_construction_nodes.len() / (num_threads * 2)).clamp(16, 128);
+            let mut task_slots: Vec<Option<ConstructionTask>> =
+                deferred_construction_nodes.into_iter().map(Some).collect();
+            let mut result_slots: Vec<Option<ConstructionTaskResult>> =
+                (0..task_slots.len()).map(|_| None).collect();
+            task_slots
+                .par_chunks_mut(chunk_size)
+                .zip(result_slots.par_chunks_mut(chunk_size))
+                .for_each(|(tasks, out)| {
+                    let mut layout_ctx = thread_layout_contexts
+                        .get_or(|| {
+                            let mut ctx = Box::new(LayoutContext::new());
+                            ctx.set_line_break_override(line_break_override);
+                            RefCell::new(ctx)
+                        })
                         .borrow_mut();
-                    #[cfg(feature = "parallel-construct")]
-                    let font_ctx_mut = &mut *font_ctx;
+                    layout_ctx.set_line_break_override(line_break_override);
 
-                    #[cfg(not(feature = "parallel-construct"))]
-                    let layout_ctx_mut = &mut self.layout_ctx;
-                    #[cfg(not(feature = "parallel-construct"))]
-                    let font_ctx_mut = &mut *self.font_ctx.lock().unwrap();
+                    let mut font_ctx = thread_font_contexts
+                        .get_or(|| RefCell::new(Box::new(base_font_ctx_ref.clone())))
+                        .borrow_mut();
 
-                    // Only the parley layout carries over (see `build_inline_layout_into`).
-                    *layout = TextLayout {
-                        layout: std::mem::take(&mut layout.layout),
-                        first_letter: layout.first_letter.take(),
-                        first_line: layout.first_line.take(),
-                        first_line_styles: std::mem::take(&mut layout.first_line_styles),
-                        ..TextLayout::new()
-                    };
-                    build_inline_layout_into(
-                        &self.nodes,
-                        layout_ctx_mut,
-                        font_ctx_mut,
-                        &mut layout,
-                        self.viewport.scale(),
-                        task.node_id,
-                    );
-                    phase_profile::rebuilt(layout.text.len());
+                    for (slot, out_slot) in tasks.iter_mut().zip(out.iter_mut()) {
+                        let task = slot.take().unwrap();
+                        match task.data {
+                            ConstructionTaskData::InlineLayout(mut layout) => {
+                                // Only the parley layout carries over (see `build_inline_layout_into`).
+                                *layout = TextLayout {
+                                    layout: std::mem::take(&mut layout.layout),
+                                    first_letter: layout.first_letter.take(),
+                                    first_line: layout.first_line.take(),
+                                    first_line_styles: std::mem::take(&mut layout.first_line_styles),
+                                    ..TextLayout::new()
+                                };
+                                build_inline_layout_into(
+                                    nodes,
+                                    &mut layout_ctx,
+                                    &mut font_ctx,
+                                    &mut layout,
+                                    scale,
+                                    task.node_id,
+                                );
+                                prebreak_unwrapped_inline_layout(nodes, task.node_id, &mut layout);
+                                phase_profile::rebuilt(layout.text.len());
 
-                    #[cfg(feature = "parallel-construct")]
-                    {
-                        LAYOUT_CTX.set(Some(layout_ctx));
+                                *out_slot = Some(ConstructionTaskResult {
+                                    node_id: task.node_id,
+                                    data: ConstructionTaskResultData::InlineLayout(layout),
+                                });
+                            }
+                        }
                     }
+                });
+            result_slots.into_iter().map(Option::unwrap).collect()
+        } else {
+            let scale = self.viewport.scale();
+            let mut font_ctx = self.font_ctx.lock().unwrap();
+            let font_ctx_mut = &mut *font_ctx;
+            let layout_ctx_mut = &mut self.layout_ctx;
+            let nodes = &self.nodes;
+            deferred_construction_nodes
+                .into_iter()
+                .map(|task: ConstructionTask| match task.data {
+                    ConstructionTaskData::InlineLayout(mut layout) => {
+                        // Only the parley layout carries over (see `build_inline_layout_into`).
+                        *layout = TextLayout {
+                            layout: std::mem::take(&mut layout.layout),
+                            first_letter: layout.first_letter.take(),
+                            first_line: layout.first_line.take(),
+                            first_line_styles: std::mem::take(&mut layout.first_line_styles),
+                            ..TextLayout::new()
+                        };
+                        build_inline_layout_into(
+                            nodes,
+                            layout_ctx_mut,
+                            font_ctx_mut,
+                            &mut layout,
+                            scale,
+                            task.node_id,
+                        );
+                        phase_profile::rebuilt(layout.text.len());
 
-                    ConstructionTaskResult {
-                        node_id: task.node_id,
-                        data: ConstructionTaskResultData::InlineLayout(layout),
+                        ConstructionTaskResult {
+                            node_id: task.node_id,
+                            data: ConstructionTaskResultData::InlineLayout(layout),
+                        }
                     }
-                }
-            })
-            .collect();
+                })
+                .collect()
+        };
 
         for result in results {
             match result.data {

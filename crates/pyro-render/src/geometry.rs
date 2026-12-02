@@ -198,8 +198,16 @@ impl LayoutBox {
 /// Layout queries of one persistent document. Every query reads the document; the only state
 /// is [`InlineCache`], which is keyed by the document's geometry generation.
 #[derive(Default)]
+struct TransformCache {
+    generation: u64,
+    scale_bits: u64,
+    transforms: FxHashMap<NodeId, (Affine, bool, bool)>,
+}
+
+#[derive(Default)]
 pub(crate) struct Geometry {
     inline_cache: std::cell::RefCell<InlineCache>,
+    transform_cache: std::cell::RefCell<TransformCache>,
 }
 
 /// An inline root's text at least this long (bytes) has the fragments of its elements indexed
@@ -314,8 +322,65 @@ impl Geometry {
 
     /// [`Self::transform`], and whether a plane on the chain is placed by its homography (drawn
     /// through a perspective, or in a context element placed so; then [`Self::projective`] places
-    /// the box).
+    /// the box). Cached per `(geometry_generation, scale)` so repeated queries on the same layout
+    /// resolve in O(1) instead of walking the containing-block chain.
     fn transform_and_planes(&self, doc: &BaseDocument, id: NodeId) -> Option<(Affine, bool, bool)> {
+        let generation = doc.root_node().tree().geometry_generation();
+        let scale = doc.viewport().scale_f64();
+        let scale_bits = scale.to_bits();
+        {
+            let mut cache = self.transform_cache.borrow_mut();
+            if cache.generation != generation || cache.scale_bits != scale_bits {
+                cache.transforms.clear();
+                cache.generation = generation;
+                cache.scale_bits = scale_bits;
+            } else if let Some(&hit) = cache.transforms.get(&id) {
+                return Some(hit);
+            }
+        }
+        let multicol = doc.has_multicol();
+        if !multicol {
+            // Walk up until we hit either the root or an already-cached ancestor,
+            // then compose downward and cache every node along the suffix.
+            let mut chain: Vec<&blitz_dom::Node> = Vec::new();
+            let mut cur = Some(id);
+            let mut base_state: Option<(NodeId, Affine, bool, bool)> = None;
+            {
+                let cache = self.transform_cache.borrow();
+                while let Some(i) = cur {
+                    if let Some(&(t, fixed, proj)) = cache.transforms.get(&i) {
+                        base_state = Some((i, t, fixed, proj));
+                        break;
+                    }
+                    let node = doc.get_node(i)?;
+                    chain.push(node);
+                    cur = node.containing_block();
+                }
+            }
+            let (mut t, mut fixed, mut projective, mut parent) = match base_state {
+                Some((pid, t, f, p)) => (t, f, p, Some(doc.get_node(pid)?)),
+                None => (Affine::IDENTITY, false, false, None),
+            };
+            let mut cache = self.transform_cache.borrow_mut();
+            for &node in chain.iter().rev() {
+                let base = match parent {
+                    Some(p) => {
+                        let scroll = p.scroll_offset();
+                        t * Affine::translate((-scroll.x, -scroll.y))
+                    }
+                    None => Affine::IDENTITY,
+                };
+                fixed = fixed
+                    || node
+                        .primary_styles()
+                        .is_some_and(|s| s.clone_position() == style::computed_values::position::T::Fixed);
+                projective |= node.plane_3d().is_some_and(is_projective_plane);
+                t = base * placement(doc, node, scale);
+                cache.transforms.insert(node.id, (t, fixed, projective));
+                parent = Some(node);
+            }
+            return Some((t, fixed, projective));
+        }
         let mut chain = Vec::new();
         let mut projective = false;
         let mut cur = Some(id);
@@ -325,8 +390,6 @@ impl Geometry {
             chain.push(node);
             cur = node.containing_block();
         }
-        let scale = doc.viewport().scale_f64();
-        let multicol = doc.has_multicol();
         let (mut t, mut fixed) = (Affine::IDENTITY, false);
         let mut parent: Option<&blitz_dom::Node> = None;
         for (index, &node) in chain.iter().enumerate().rev() {
@@ -349,6 +412,7 @@ impl Geometry {
             t = base * placement(doc, node, scale);
             parent = Some(node);
         }
+        self.transform_cache.borrow_mut().transforms.insert(id, (t, fixed, projective));
         Some((t, fixed, projective))
     }
 

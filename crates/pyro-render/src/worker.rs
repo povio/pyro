@@ -112,14 +112,18 @@ pub enum RawFormat {
 }
 
 impl ImageFormat {
-    fn encode(self, image: RgbaImage) -> Result<Vec<u8>, String> {
+    /// Encodes `image`, returning the encoded bytes and (when the format did
+    /// not consume `image.data` directly) the buffer so the renderer can reuse it.
+    fn encode_recycle(self, image: RgbaImage) -> Result<(Vec<u8>, Option<Vec<u8>>), String> {
         match self {
-            ImageFormat::Png => Ok(encode_png(&image)),
-            ImageFormat::Jpeg(q) => encode_jpeg(&image, q),
-            ImageFormat::Raw(RawFormat::Rgba) => Ok(image.data),
-            ImageFormat::Raw(RawFormat::Rgb24) => Ok(encode_rgb24(&image)),
-            ImageFormat::Raw(RawFormat::Yuv420p) => Ok(encode_yuv420p(&image, image.width, image.height)),
-            ImageFormat::Yuv420p { width, height } => Ok(encode_yuv420p(&image, width, height)),
+            ImageFormat::Png => Ok((encode_png(&image), Some(image.data))),
+            ImageFormat::Jpeg(q) => Ok((encode_jpeg(&image, q)?, Some(image.data))),
+            ImageFormat::Raw(RawFormat::Rgba) => Ok((image.data, None)),
+            ImageFormat::Raw(RawFormat::Rgb24) => Ok((encode_rgb24(&image), Some(image.data))),
+            ImageFormat::Raw(RawFormat::Yuv420p) => {
+                Ok((encode_yuv420p(&image, image.width, image.height), Some(image.data)))
+            }
+            ImageFormat::Yuv420p { width, height } => Ok((encode_yuv420p(&image, width, height), Some(image.data))),
         }
     }
 }
@@ -329,7 +333,10 @@ pub fn capture(
     let (image, scene_hash, mut timings) = r.render(snap, area, backend, fetcher).map_err(|e| e.to_string())?;
     let (width, height) = (image.width, image.height);
     let t = Instant::now();
-    let mut bytes = format.encode(image)?;
+    let (mut bytes, recycled) = format.encode_recycle(image)?;
+    if let Some(buf) = recycled {
+        r.recycle_rgba(buf);
+    }
     timings.encode = t.elapsed();
     let size = bytes.len();
     if let Some(path) = out {
@@ -408,7 +415,10 @@ pub fn frame(
     let (image, mut timings) = r.raster(painted, Backend::Cpu);
     let (width, height) = (image.width, image.height);
     let t = Instant::now();
-    let bytes = format.encode(image)?;
+    let (bytes, recycled) = format.encode_recycle(image)?;
+    if let Some(buf) = recycled {
+        r.recycle_rgba(buf);
+    }
     timings.encode = t.elapsed();
     Ok(Some(Captured { size: bytes.len(), bytes, width, height, scene_hash, timings }))
 }
@@ -446,6 +456,7 @@ pub fn match_baseline(
         let t = Instant::now();
         let actual = encode_png(&image);
         timings.encode = t.elapsed();
+        r.recycle_rgba(image.data);
         let mut o = outcome(true, false, 0, timings);
         o.recorded = true;
         o.actual = Some(actual);
@@ -463,6 +474,7 @@ pub fn match_baseline(
         b.scene_hash.store(scene_hash, Ordering::Release);
     }
     if pass {
+        r.recycle_rgba(image.data);
         return Ok(outcome(true, false, cmp.diff_pixels, timings));
     }
     // Failed: count every differing pixel for the report, then the images.
@@ -475,5 +487,6 @@ pub fn match_baseline(
     o.actual = Some(encode_png(&image));
     o.diff = Some(encode_png(&diff));
     o.timings.encode = t.elapsed();
+    r.recycle_rgba(image.data);
     Ok(o)
 }

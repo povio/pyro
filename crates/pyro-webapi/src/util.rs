@@ -192,9 +192,11 @@ pub fn with_arg_str<R>(a: &Args<'_>, i: usize, what: &str, f: impl FnOnce(&str) 
 }
 
 /// Runs `f` with `v` converted as [`dom_string`] does, borrowing the
-/// characters of an ASCII string (see [`with_arg_str`]).
+/// characters of an ASCII string (patched JSC) or decoding short ASCII strings
+/// into a stack buffer (system JSC) with zero heap allocation.
+#[inline]
 pub fn with_str<R>(v: Value<'_>, f: impl FnOnce(&str) -> JsResult<R>) -> JsResult<R> {
-    f(&str_of(&v)?)
+    v.with_str(f)
 }
 
 /// `v` converted as [`dom_string`] does: the characters of an ASCII string

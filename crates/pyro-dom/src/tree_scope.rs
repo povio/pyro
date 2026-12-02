@@ -11,14 +11,612 @@
 //! notices `<base>` elements entering or leaving a document tree.
 
 use std::borrow::Borrow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::hash::{Hash, Hasher};
 
-use markup5ever::local_name;
-use rustc_hash::FxHashMap;
+use markup5ever::{local_name, ns, LocalName};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use crate::dom::Dom;
-use crate::node::{tree_flags, Atom, NodeKind, NIL};
+use crate::error::DomResult;
+use crate::node::{tree_flags, Atom, ElementData, NodeId, NodeKind, NIL};
+
+// ============================================================================
+// RoleId + Lazy, mutation-maintained SemanticIndex on ScopeIndex
+// ============================================================================
+
+/// Compact 1-byte identifier covering all standard WAI-ARIA roles and implicit
+/// HTML-AAM roles recognized by Playwright's `getByRole`.
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[repr(u8)]
+pub enum RoleId {
+    Alert = 0,
+    Alertdialog,
+    Application,
+    Article,
+    Banner,
+    Blockquote,
+    Button,
+    Caption,
+    Cell,
+    Checkbox,
+    Code,
+    Columnheader,
+    Combobox,
+    Complementary,
+    Contentinfo,
+    Definition,
+    Deletion,
+    Dialog,
+    Directory,
+    Document,
+    Emphasis,
+    Feed,
+    Figure,
+    Form,
+    Generic,
+    Grid,
+    Gridcell,
+    Group,
+    Heading,
+    Img,
+    Insertion,
+    Link,
+    List,
+    Listbox,
+    Listitem,
+    Log,
+    Main,
+    Mark,
+    Marquee,
+    Math,
+    Meter,
+    Menu,
+    Menubar,
+    Menuitem,
+    Menuitemcheckbox,
+    Menuitemradio,
+    Navigation,
+    None,
+    Note,
+    Option,
+    Paragraph,
+    Presentation,
+    Progressbar,
+    Radio,
+    Radiogroup,
+    Region,
+    Row,
+    Rowgroup,
+    Rowheader,
+    Scrollbar,
+    Search,
+    Searchbox,
+    Separator,
+    Slider,
+    Spinbutton,
+    Status,
+    Strong,
+    Subscript,
+    Superscript,
+    Switch,
+    Tab,
+    Table,
+    Tablist,
+    Tabpanel,
+    Term,
+    Textbox,
+    Time,
+    Timer,
+    Toolbar,
+    Tooltip,
+    Tree,
+    Treegrid,
+    Treeitem,
+}
+
+impl RoleId {
+    /// Total number of `RoleId` variants.
+    pub const COUNT: usize = 83;
+
+    /// Parses a case-sensitive WAI-ARIA role token (matching Playwright's `VALID_ROLES`).
+    #[inline]
+    pub fn parse(s: &str) -> Option<RoleId> {
+        Some(match s {
+            "alert" => RoleId::Alert,
+            "alertdialog" => RoleId::Alertdialog,
+            "application" => RoleId::Application,
+            "article" => RoleId::Article,
+            "banner" => RoleId::Banner,
+            "blockquote" => RoleId::Blockquote,
+            "button" => RoleId::Button,
+            "caption" => RoleId::Caption,
+            "cell" => RoleId::Cell,
+            "checkbox" => RoleId::Checkbox,
+            "code" => RoleId::Code,
+            "columnheader" => RoleId::Columnheader,
+            "combobox" => RoleId::Combobox,
+            "complementary" => RoleId::Complementary,
+            "contentinfo" => RoleId::Contentinfo,
+            "definition" => RoleId::Definition,
+            "deletion" => RoleId::Deletion,
+            "dialog" => RoleId::Dialog,
+            "directory" => RoleId::Directory,
+            "document" => RoleId::Document,
+            "emphasis" => RoleId::Emphasis,
+            "feed" => RoleId::Feed,
+            "figure" => RoleId::Figure,
+            "form" => RoleId::Form,
+            "generic" => RoleId::Generic,
+            "grid" => RoleId::Grid,
+            "gridcell" => RoleId::Gridcell,
+            "group" => RoleId::Group,
+            "heading" => RoleId::Heading,
+            "img" => RoleId::Img,
+            "insertion" => RoleId::Insertion,
+            "link" => RoleId::Link,
+            "list" => RoleId::List,
+            "listbox" => RoleId::Listbox,
+            "listitem" => RoleId::Listitem,
+            "log" => RoleId::Log,
+            "main" => RoleId::Main,
+            "mark" => RoleId::Mark,
+            "marquee" => RoleId::Marquee,
+            "math" => RoleId::Math,
+            "meter" => RoleId::Meter,
+            "menu" => RoleId::Menu,
+            "menubar" => RoleId::Menubar,
+            "menuitem" => RoleId::Menuitem,
+            "menuitemcheckbox" => RoleId::Menuitemcheckbox,
+            "menuitemradio" => RoleId::Menuitemradio,
+            "navigation" => RoleId::Navigation,
+            "none" => RoleId::None,
+            "note" => RoleId::Note,
+            "option" => RoleId::Option,
+            "paragraph" => RoleId::Paragraph,
+            "presentation" => RoleId::Presentation,
+            "progressbar" => RoleId::Progressbar,
+            "radio" => RoleId::Radio,
+            "radiogroup" => RoleId::Radiogroup,
+            "region" => RoleId::Region,
+            "row" => RoleId::Row,
+            "rowgroup" => RoleId::Rowgroup,
+            "rowheader" => RoleId::Rowheader,
+            "scrollbar" => RoleId::Scrollbar,
+            "search" => RoleId::Search,
+            "searchbox" => RoleId::Searchbox,
+            "separator" => RoleId::Separator,
+            "slider" => RoleId::Slider,
+            "spinbutton" => RoleId::Spinbutton,
+            "status" => RoleId::Status,
+            "strong" => RoleId::Strong,
+            "subscript" => RoleId::Subscript,
+            "superscript" => RoleId::Superscript,
+            "switch" => RoleId::Switch,
+            "tab" => RoleId::Tab,
+            "table" => RoleId::Table,
+            "tablist" => RoleId::Tablist,
+            "tabpanel" => RoleId::Tabpanel,
+            "term" => RoleId::Term,
+            "textbox" => RoleId::Textbox,
+            "time" => RoleId::Time,
+            "timer" => RoleId::Timer,
+            "toolbar" => RoleId::Toolbar,
+            "tooltip" => RoleId::Tooltip,
+            "tree" => RoleId::Tree,
+            "treegrid" => RoleId::Treegrid,
+            "treeitem" => RoleId::Treeitem,
+            _ => return None,
+        })
+    }
+
+    /// Canonical WAI-ARIA role name (zero allocation).
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            RoleId::Alert => "alert",
+            RoleId::Alertdialog => "alertdialog",
+            RoleId::Application => "application",
+            RoleId::Article => "article",
+            RoleId::Banner => "banner",
+            RoleId::Blockquote => "blockquote",
+            RoleId::Button => "button",
+            RoleId::Caption => "caption",
+            RoleId::Cell => "cell",
+            RoleId::Checkbox => "checkbox",
+            RoleId::Code => "code",
+            RoleId::Columnheader => "columnheader",
+            RoleId::Combobox => "combobox",
+            RoleId::Complementary => "complementary",
+            RoleId::Contentinfo => "contentinfo",
+            RoleId::Definition => "definition",
+            RoleId::Deletion => "deletion",
+            RoleId::Dialog => "dialog",
+            RoleId::Directory => "directory",
+            RoleId::Document => "document",
+            RoleId::Emphasis => "emphasis",
+            RoleId::Feed => "feed",
+            RoleId::Figure => "figure",
+            RoleId::Form => "form",
+            RoleId::Generic => "generic",
+            RoleId::Grid => "grid",
+            RoleId::Gridcell => "gridcell",
+            RoleId::Group => "group",
+            RoleId::Heading => "heading",
+            RoleId::Img => "img",
+            RoleId::Insertion => "insertion",
+            RoleId::Link => "link",
+            RoleId::List => "list",
+            RoleId::Listbox => "listbox",
+            RoleId::Listitem => "listitem",
+            RoleId::Log => "log",
+            RoleId::Main => "main",
+            RoleId::Mark => "mark",
+            RoleId::Marquee => "marquee",
+            RoleId::Math => "math",
+            RoleId::Meter => "meter",
+            RoleId::Menu => "menu",
+            RoleId::Menubar => "menubar",
+            RoleId::Menuitem => "menuitem",
+            RoleId::Menuitemcheckbox => "menuitemcheckbox",
+            RoleId::Menuitemradio => "menuitemradio",
+            RoleId::Navigation => "navigation",
+            RoleId::None => "none",
+            RoleId::Note => "note",
+            RoleId::Option => "option",
+            RoleId::Paragraph => "paragraph",
+            RoleId::Presentation => "presentation",
+            RoleId::Progressbar => "progressbar",
+            RoleId::Radio => "radio",
+            RoleId::Radiogroup => "radiogroup",
+            RoleId::Region => "region",
+            RoleId::Row => "row",
+            RoleId::Rowgroup => "rowgroup",
+            RoleId::Rowheader => "rowheader",
+            RoleId::Scrollbar => "scrollbar",
+            RoleId::Search => "search",
+            RoleId::Searchbox => "searchbox",
+            RoleId::Separator => "separator",
+            RoleId::Slider => "slider",
+            RoleId::Spinbutton => "spinbutton",
+            RoleId::Status => "status",
+            RoleId::Strong => "strong",
+            RoleId::Subscript => "subscript",
+            RoleId::Superscript => "superscript",
+            RoleId::Switch => "switch",
+            RoleId::Tab => "tab",
+            RoleId::Table => "table",
+            RoleId::Tablist => "tablist",
+            RoleId::Tabpanel => "tabpanel",
+            RoleId::Term => "term",
+            RoleId::Textbox => "textbox",
+            RoleId::Time => "time",
+            RoleId::Timer => "timer",
+            RoleId::Toolbar => "toolbar",
+            RoleId::Tooltip => "tooltip",
+            RoleId::Tree => "tree",
+            RoleId::Treegrid => "treegrid",
+            RoleId::Treeitem => "treeitem",
+        }
+    }
+
+    #[inline(always)]
+    const fn index(self) -> usize {
+        self as u8 as usize
+    }
+}
+
+/// Extracted role-index entry for one element, derived purely from its own tag + attributes
+/// (so mutations only ever need to re-index the mutated element itself).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ElementRoles {
+    /// First valid token of the element's explicit `role` attribute, if any.
+    explicit: Option<RoleId>,
+    /// Up to 3 role buckets this element belongs to (deduplicated).
+    buckets: [Option<RoleId>; 3],
+}
+
+impl ElementRoles {
+    #[inline]
+    fn push_bucket(&mut self, r: RoleId) {
+        for slot in &mut self.buckets {
+            match *slot {
+                Some(existing) if existing == r => return,
+                None => {
+                    *slot = Some(r);
+                    return;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    #[inline]
+    fn iter_buckets(&self) -> impl Iterator<Item = RoleId> + '_ {
+        self.buckets.iter().copied().flatten()
+    }
+}
+
+/// Computes the explicit role and candidate role buckets for `e` purely from its tag + own attributes.
+pub(crate) fn compute_element_roles(e: &ElementData) -> ElementRoles {
+    let mut out = ElementRoles::default();
+    let explicit = e
+        .attr_local(&local_name!("role"))
+        .and_then(|r| r.split(' ').map(str::trim).find_map(RoleId::parse));
+    out.explicit = explicit;
+    if let Some(r) = explicit {
+        out.push_bucket(r);
+        // `none` / `presentation` can fall back to the implicit role via conflict resolution
+        // (focusable or global aria-*). Include implicit buckets so there are zero false negatives.
+        if !matches!(r, RoleId::None | RoleId::Presentation) {
+            return out;
+        }
+    }
+    add_implicit_role_buckets(e, &mut out);
+    out
+}
+
+fn add_implicit_role_buckets(e: &ElementData, out: &mut ElementRoles) {
+    if !e.is_html() {
+        if e.name.ns == ns!(svg) && e.name.local == local_name!("svg") {
+            out.push_bucket(RoleId::Img);
+        }
+        return;
+    }
+    let mut matched = true;
+    match &*e.name.local {
+        "a" | "area" => {
+            if e.attr_local(&local_name!("href")).is_some() {
+                out.push_bucket(RoleId::Link);
+            } else {
+                matched = false;
+            }
+        }
+        "address" | "hgroup" | "details" | "fieldset" | "optgroup" => out.push_bucket(RoleId::Group),
+        "article" => out.push_bucket(RoleId::Article),
+        "aside" => out.push_bucket(RoleId::Complementary),
+        "blockquote" => out.push_bucket(RoleId::Blockquote),
+        "button" | "geolocation" | "install" | "usermedia" | "camera" | "microphone" => {
+            out.push_bucket(RoleId::Button)
+        }
+        "caption" => out.push_bucket(RoleId::Caption),
+        "code" => out.push_bucket(RoleId::Code),
+        "datalist" => out.push_bucket(RoleId::Listbox),
+        "dd" => out.push_bucket(RoleId::Definition),
+        "del" => out.push_bucket(RoleId::Deletion),
+        "dfn" | "dt" => out.push_bucket(RoleId::Term),
+        "dialog" => out.push_bucket(RoleId::Dialog),
+        "em" => out.push_bucket(RoleId::Emphasis),
+        "figure" => out.push_bucket(RoleId::Figure),
+        "svg" => out.push_bucket(RoleId::Img),
+        "footer" => out.push_bucket(RoleId::Contentinfo),
+        "form" => out.push_bucket(RoleId::Form),
+        "h1" | "h2" | "h3" | "h4" | "h5" | "h6" => out.push_bucket(RoleId::Heading),
+        "header" => out.push_bucket(RoleId::Banner),
+        "hr" => out.push_bucket(RoleId::Separator),
+        "html" => out.push_bucket(RoleId::Document),
+        "img" => {
+            out.push_bucket(RoleId::Img);
+            if e.attr_local(&local_name!("alt")) == Some("") {
+                out.push_bucket(RoleId::Presentation);
+            }
+        }
+        "input" => {
+            let ty = e.attr_local(&local_name!("type")).unwrap_or("");
+            if ty.eq_ignore_ascii_case("search") {
+                out.push_bucket(RoleId::Searchbox);
+                if e.attr_local(&local_name!("list")).is_some() {
+                    out.push_bucket(RoleId::Combobox);
+                }
+            } else if ty.is_empty()
+                || ty.eq_ignore_ascii_case("text")
+                || ty.eq_ignore_ascii_case("email")
+                || ty.eq_ignore_ascii_case("tel")
+                || ty.eq_ignore_ascii_case("url")
+            {
+                out.push_bucket(RoleId::Textbox);
+                if e.attr_local(&local_name!("list")).is_some() {
+                    out.push_bucket(RoleId::Combobox);
+                }
+            } else if ty.eq_ignore_ascii_case("hidden")
+                || ty.eq_ignore_ascii_case("color")
+                || ty.eq_ignore_ascii_case("date")
+                || ty.eq_ignore_ascii_case("datetime-local")
+                || ty.eq_ignore_ascii_case("month")
+                || ty.eq_ignore_ascii_case("time")
+                || ty.eq_ignore_ascii_case("week")
+            {
+                matched = false;
+            } else if ty.eq_ignore_ascii_case("button")
+                || ty.eq_ignore_ascii_case("submit")
+                || ty.eq_ignore_ascii_case("reset")
+                || ty.eq_ignore_ascii_case("image")
+                || ty.eq_ignore_ascii_case("file")
+            {
+                out.push_bucket(RoleId::Button);
+            } else if ty.eq_ignore_ascii_case("checkbox") {
+                out.push_bucket(RoleId::Checkbox);
+            } else if ty.eq_ignore_ascii_case("radio") {
+                out.push_bucket(RoleId::Radio);
+            } else if ty.eq_ignore_ascii_case("range") {
+                out.push_bucket(RoleId::Slider);
+            } else if ty.eq_ignore_ascii_case("number") {
+                out.push_bucket(RoleId::Spinbutton);
+            } else {
+                out.push_bucket(RoleId::Textbox);
+            }
+        }
+        "ins" => out.push_bucket(RoleId::Insertion),
+        "li" => out.push_bucket(RoleId::Listitem),
+        "main" => out.push_bucket(RoleId::Main),
+        "mark" => out.push_bucket(RoleId::Mark),
+        "math" => out.push_bucket(RoleId::Math),
+        "menu" | "ol" | "ul" => out.push_bucket(RoleId::List),
+        "meter" => out.push_bucket(RoleId::Meter),
+        "nav" => out.push_bucket(RoleId::Navigation),
+        "option" => out.push_bucket(RoleId::Option),
+        "output" => out.push_bucket(RoleId::Status),
+        "p" => out.push_bucket(RoleId::Paragraph),
+        "progress" => out.push_bucket(RoleId::Progressbar),
+        "section" => out.push_bucket(RoleId::Region),
+        "search" => out.push_bucket(RoleId::Search),
+        "select" => {
+            let sized = e
+                .attr_local(&local_name!("size"))
+                .is_some_and(|s| s.trim().parse::<u32>().is_ok_and(|n| n > 1));
+            if e.attr_local(&local_name!("multiple")).is_some() || sized {
+                out.push_bucket(RoleId::Listbox);
+            } else {
+                out.push_bucket(RoleId::Combobox);
+            }
+        }
+        "strong" => out.push_bucket(RoleId::Strong),
+        "sub" => out.push_bucket(RoleId::Subscript),
+        "sup" => out.push_bucket(RoleId::Superscript),
+        "table" => out.push_bucket(RoleId::Table),
+        "tbody" | "tfoot" | "thead" => out.push_bucket(RoleId::Rowgroup),
+        "td" => out.push_bucket(RoleId::Cell),
+        "textarea" => out.push_bucket(RoleId::Textbox),
+        "th" => {
+            if e.attr_local(&local_name!("scope"))
+                .is_some_and(|s| s.eq_ignore_ascii_case("row") || s.eq_ignore_ascii_case("rowgroup"))
+            {
+                out.push_bucket(RoleId::Rowheader);
+            } else {
+                out.push_bucket(RoleId::Columnheader);
+            }
+        }
+        "time" => out.push_bucket(RoleId::Time),
+        "tr" => out.push_bucket(RoleId::Row),
+        _ => matched = false,
+    }
+    if !matched && e.attr_local(&local_name!("popover")).is_some() {
+        out.push_bucket(RoleId::Group);
+    }
+}
+
+/// Whether a no-namespace attribute local name can affect an element's indexed role buckets.
+#[inline]
+pub(crate) fn is_role_affecting_attr(local: &LocalName) -> bool {
+    matches!(
+        &**local,
+        "role" | "type" | "href" | "list" | "multiple" | "size" | "scope" | "alt" | "popover"
+    )
+}
+
+/// Lazy, incrementally-maintained semantic index for one tree scope (Document or ShadowRoot).
+///
+/// Costs **0 bytes and 0 ns** until the first semantic query (`nodes_with_role`,
+/// `nodes_with_testid`, `semantic_index_candidates`, etc.) is called on the scope.
+#[derive(Debug)]
+pub(crate) struct SemanticIndex {
+    /// Slot indices per [`RoleId`] (unordered; swap-removed in O(1)).
+    by_role: [Vec<u32>; RoleId::COUNT],
+    /// Attribute local name indexed in `by_testid` (default: `data-testid`).
+    testid_attr: LocalName,
+    /// Exact attribute value -> slot indices for `testid_attr`.
+    by_testid: FxHashMap<Box<str>, Vec<u32>>,
+    /// Slots carrying a valid explicit `role` attribute.
+    explicit_roles: FxHashSet<u32>,
+    /// Number of elements in this scope with explicit `role="grid"` or `role="treegrid"`.
+    grid_role_count: u32,
+}
+
+impl SemanticIndex {
+    fn new(testid_attr: LocalName) -> Self {
+        SemanticIndex {
+            by_role: std::array::from_fn(|_| Vec::new()),
+            testid_attr,
+            by_testid: FxHashMap::default(),
+            explicit_roles: FxHashSet::default(),
+            grid_role_count: 0,
+        }
+    }
+
+    #[inline]
+    fn add_roles(&mut self, slot: u32, roles: ElementRoles) {
+        if let Some(exp) = roles.explicit {
+            self.explicit_roles.insert(slot);
+            if matches!(exp, RoleId::Grid | RoleId::Treegrid) {
+                self.grid_role_count += 1;
+            }
+        }
+        for r in roles.iter_buckets() {
+            self.by_role[r.index()].push(slot);
+        }
+    }
+
+    #[inline]
+    fn remove_roles(&mut self, slot: u32, roles: ElementRoles) {
+        if let Some(exp) = roles.explicit {
+            self.explicit_roles.remove(&slot);
+            if matches!(exp, RoleId::Grid | RoleId::Treegrid) {
+                self.grid_role_count = self.grid_role_count.saturating_sub(1);
+            }
+        }
+        for r in roles.iter_buckets() {
+            let bucket = &mut self.by_role[r.index()];
+            if let Some(pos) = bucket.iter().position(|&x| x == slot) {
+                bucket.swap_remove(pos);
+            }
+        }
+    }
+
+    #[inline]
+    fn add_testid(&mut self, slot: u32, val: &str) {
+        self.by_testid.entry(Box::<str>::from(val)).or_default().push(slot);
+    }
+
+    #[inline]
+    fn remove_testid(&mut self, slot: u32, val: &str) {
+        if let Some(vec) = self.by_testid.get_mut(val) {
+            if let Some(pos) = vec.iter().position(|&x| x == slot) {
+                vec.swap_remove(pos);
+            }
+            if vec.is_empty() {
+                self.by_testid.remove(val);
+            }
+        }
+    }
+
+    #[inline]
+    pub(crate) fn add_element(&mut self, slot: u32, e: &ElementData) {
+        let roles = compute_element_roles(e);
+        self.add_roles(slot, roles);
+        if let Some(tid) = e.attr_local(&self.testid_attr) {
+            self.add_testid(slot, tid);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn update_roles(&mut self, slot: u32, old: ElementRoles, new: ElementRoles) {
+        if old == new {
+            return;
+        }
+        self.remove_roles(slot, old);
+        self.add_roles(slot, new);
+    }
+
+    #[inline]
+    pub(crate) fn update_testid(&mut self, slot: u32, old: Option<&str>, new: Option<&str>) {
+        if old == new {
+            return;
+        }
+        if let Some(o) = old {
+            self.remove_testid(slot, o);
+        }
+        if let Some(n) = new {
+            self.add_testid(slot, n);
+        }
+    }
+}
+
+/// Snapshot of an element's semantic state captured before an attribute edit.
+pub(crate) struct SemanticAttrSnapshot {
+    scope: u32,
+    old_roles: Option<ElementRoles>,
+    old_testid: Option<Option<Box<str>>>,
+}
 
 /// An id as a map key: the atom, hashed and compared as its text so the map
 /// is searched by `&str` without interning it.
@@ -48,8 +646,9 @@ struct IdEntry {
     count: u32,
 }
 
-/// One tree scope's index: its elements by (non-empty) id, and its HTML
-/// `<label>` elements by (non-empty) `for`.
+/// One tree scope's index: its elements by (non-empty) id, its HTML
+/// `<label>` elements by (non-empty) `for`, and its lazily-built
+/// [`SemanticIndex`] for O(1) role and test-id lookups.
 #[derive(Debug, Default)]
 pub(crate) struct ScopeIndex {
     ids: FxHashMap<IdKey, IdEntry>,
@@ -58,6 +657,9 @@ pub(crate) struct ScopeIndex {
     /// into tree order when read). Every tree or `for` write goes through
     /// `label_for_added` / `label_for_removed`.
     labels_for: FxHashMap<Box<str>, Vec<u32>>,
+    /// Lazily built on first semantic query (`nodes_with_role`, `nodes_with_testid`,
+    /// `semantic_index_candidates`); `None` until then so non-semantic pages pay 0 bytes / 0 ns.
+    semantic: RefCell<Option<Box<SemanticIndex>>>,
 }
 
 impl Dom {
@@ -109,10 +711,35 @@ impl Dom {
     /// are final: `html_base_changed` is not called from in here.
     fn retag(&mut self, node: u32, flags: u32) -> Option<u32> {
         let entering = flags != 0;
+        let check_semantic = self.has_semantic_index.get();
+        // Fast path: a single ordinary element with at most one non-element
+        // (e.g. text) child, no id, no shadow root, and no semantic index.
+        if !check_semantic {
+            let n = self.n(node);
+            if let NodeKind::Element(e) = &n.kind {
+                let fc = n.first_child;
+                let single_leaf_or_text = fc == NIL
+                    || (self.n(fc).next == NIL && self.n(fc).first_child == NIL && !self.n(fc).is_element());
+                if single_leaf_or_text
+                    && e.shadow_root == NIL
+                    && e.id_atom().is_none_or(|a| a.is_empty())
+                    && !matches!(e.name.local, local_name!("base") | local_name!("style") | local_name!("label"))
+                {
+                    self.n_mut(node).set_tree_flags(flags);
+                    if fc != NIL {
+                        self.n_mut(fc).set_tree_flags(flags);
+                    }
+                    return None;
+                }
+            }
+        }
         let old = self.n(node).tree_flags();
         // Light nodes of a document tree (not of a shadow tree).
         let doc_tree = if entering { flags } else { old } == tree_flags::CONNECTED;
         let mut scope = NIL;
+        // Lazily resolved once `scope` is known: `Some(testid_attr)` when the
+        // scope has an active `SemanticIndex`.
+        let mut semantic_testid_attr: Option<Option<LocalName>> = None;
         let mut base_moved = false;
         let mut shadows: Vec<(u32, u32)> = Vec::new();
         let mut cur = node;
@@ -126,6 +753,34 @@ impl Dom {
                 base_moved |= doc_tree && e.is_html() && e.name.local == local_name!("base");
                 if entering && doc_tree && e.name.local == local_name!("style") {
                     self.note_preferred_style(cur);
+                }
+                if check_semantic {
+                    if scope == NIL {
+                        scope = self.root_idx(node);
+                    }
+                    let attr = semantic_testid_attr.get_or_insert_with(|| {
+                        self.scope_index(scope)
+                            .and_then(|si| si.semantic.borrow().as_ref().map(|s| s.testid_attr.clone()))
+                    });
+                    if let Some(tid_attr) = attr.as_ref() {
+                        let (roles, tid) = {
+                            let el = self.n(cur).element().unwrap();
+                            (compute_element_roles(el), el.attr_local(tid_attr).map(Box::<str>::from))
+                        };
+                        if let Some(sem) = self.scope_index_mut(scope).semantic.get_mut().as_deref_mut() {
+                            if entering {
+                                sem.add_roles(cur, roles);
+                                if let Some(tid) = tid {
+                                    sem.add_testid(cur, &tid);
+                                }
+                            } else {
+                                sem.remove_roles(cur, roles);
+                                if let Some(tid) = tid {
+                                    sem.remove_testid(cur, &tid);
+                                }
+                            }
+                        }
+                    }
                 }
                 if let Some(id) = id {
                     if scope == NIL {
@@ -365,6 +1020,308 @@ impl Dom {
     pub(crate) fn labels_for_indexed(&self, root: u32, id: &str) -> Option<&[u32]> {
         let Some(index) = self.lookup_index(root)? else { return Some(&[]) };
         Some(index.labels_for.get(id).map(Vec::as_slice).unwrap_or(&[]))
+    }
+
+    // ----- lazy SemanticIndex (by_role, by_testid, explicit_roles) -------
+
+    /// Captures pre-edit semantic state for element `i` when `name` is written.
+    /// Zero cost when no `SemanticIndex` is active in this DOM.
+    #[inline]
+    pub(crate) fn semantic_before_attr(&self, i: u32, local: &LocalName) -> Option<SemanticAttrSnapshot> {
+        if !self.has_semantic_index.get() || self.n(i).tree_flags() == 0 {
+            return None;
+        }
+        let scope = self.root_idx(i);
+        let si = self.scope_index(scope)?;
+        let guard = si.semantic.borrow();
+        let sem = guard.as_deref()?;
+        let role_changed = is_role_affecting_attr(local);
+        let tid_changed = *local == sem.testid_attr;
+        if !role_changed && !tid_changed {
+            return None;
+        }
+        let el = self.n(i).element()?;
+        let old_roles = role_changed.then(|| compute_element_roles(el));
+        let old_testid = tid_changed.then(|| el.attr_local(&sem.testid_attr).map(Box::<str>::from));
+        Some(SemanticAttrSnapshot { scope, old_roles, old_testid })
+    }
+
+    /// Applies post-edit semantic updates captured by [`Dom::semantic_before_attr`].
+    #[inline]
+    pub(crate) fn semantic_after_attr(&mut self, i: u32, snap: SemanticAttrSnapshot) {
+        let new_roles = snap
+            .old_roles
+            .map(|_| self.n(i).element().map(compute_element_roles).unwrap_or_default());
+        let new_testid = snap.old_testid.as_ref().map(|_| {
+            let tid_attr = self
+                .scope_index(snap.scope)
+                .and_then(|si| si.semantic.borrow().as_ref().map(|s| s.testid_attr.clone()));
+            tid_attr.and_then(|attr| self.n(i).element().and_then(|e| e.attr_local(&attr)).map(Box::<str>::from))
+        });
+        if let Some(sem) = self.scope_index_mut(snap.scope).semantic.get_mut().as_deref_mut() {
+            if let (Some(old), Some(new)) = (snap.old_roles, new_roles) {
+                sem.update_roles(i, old, new);
+            }
+            if let (Some(old), Some(new)) = (snap.old_testid, new_testid) {
+                sem.update_testid(i, old.as_deref(), new.as_deref());
+            }
+        }
+    }
+
+    /// Lazily builds the [`SemanticIndex`] for tree scope `scope` (Document or ShadowRoot)
+    /// if absent, and optionally re-indexes `by_testid` if `wanted_testid_attr` differs.
+    /// Returns `true` if `scope` is an indexed tree scope, `false` for detached subtrees.
+    fn ensure_semantic_index(&self, scope: u32, wanted_testid_attr: Option<&str>) -> bool {
+        let Some(Some(si)) = self.lookup_index(scope) else {
+            return false;
+        };
+        let needs_build = si.semantic.borrow().is_none();
+        if needs_build {
+            let attr = wanted_testid_attr.map(LocalName::from).unwrap_or_else(|| LocalName::from("data-testid"));
+            let mut sem = Box::new(SemanticIndex::new(attr));
+            let mut cur = self.n(scope).first_child;
+            while cur != NIL {
+                if let Some(e) = self.n(cur).element() {
+                    sem.add_element(cur, e);
+                }
+                cur = self.following_in(cur, scope);
+            }
+            *si.semantic.borrow_mut() = Some(sem);
+            self.has_semantic_index.set(true);
+            return true;
+        }
+        if let Some(wanted) = wanted_testid_attr {
+            let needs_rekey = si
+                .semantic
+                .borrow()
+                .as_deref()
+                .is_some_and(|s| &*s.testid_attr != wanted);
+            if needs_rekey {
+                let new_attr = LocalName::from(wanted);
+                let mut guard = si.semantic.borrow_mut();
+                if let Some(sem) = guard.as_deref_mut() {
+                    sem.testid_attr = new_attr.clone();
+                    sem.by_testid.clear();
+                    let mut cur = self.n(scope).first_child;
+                    while cur != NIL {
+                        if let Some(e) = self.n(cur).element() {
+                            if let Some(val) = e.attr_local(&new_attr) {
+                                sem.add_testid(cur, val);
+                            }
+                        }
+                        cur = self.following_in(cur, scope);
+                    }
+                }
+            }
+        }
+        true
+    }
+
+    /// Whether `scope`'s tree scope currently has a materialized [`SemanticIndex`].
+    /// False until the first semantic query on that scope.
+    pub fn has_semantic_index(&self, scope: NodeId) -> bool {
+        let Ok(r) = self.check(scope) else { return false };
+        let root = self.root_idx(r);
+        self.scope_index(root).is_some_and(|si| si.semantic.borrow().is_some())
+    }
+
+    /// O(1) candidate count for `role` within `scope`'s tree scope (for cost-based
+    /// locator query planning). Lazily builds the scope's [`SemanticIndex`] on first call.
+    pub fn semantic_role_count(&self, scope: NodeId, role: RoleId) -> DomResult<usize> {
+        let r = self.check(scope)?;
+        let root = self.root_idx(r);
+        if !self.ensure_semantic_index(root, None) {
+            return Ok(self.walk_role_candidates(r, role).len());
+        }
+        let si = self.scope_index(root).unwrap();
+        let guard = si.semantic.borrow();
+        let sem = guard.as_deref().unwrap();
+        let mut count = sem.by_role[role.index()].len();
+        if role == RoleId::Gridcell && sem.grid_role_count > 0 {
+            count += sem.by_role[RoleId::Cell.index()].len();
+        }
+        Ok(count)
+    }
+
+    /// Returns candidate descendant elements of `root` matching `role` (both explicit
+    /// and implicit HTML-AAM candidates, zero false negatives), in DFS document order.
+    ///
+    /// Lazily builds `root`'s tree-scope [`SemanticIndex`] on first call and maintains
+    /// it incrementally on subsequent DOM mutations.
+    pub fn semantic_index_candidates(&self, root: NodeId, role: RoleId) -> DomResult<Vec<NodeId>> {
+        let r = self.check(root)?;
+        let scope = self.root_idx(r);
+        if !self.ensure_semantic_index(scope, None) {
+            return Ok(self.walk_role_candidates(r, role));
+        }
+        let raw_slots: Vec<u32> = {
+            let si = self.scope_index(scope).unwrap();
+            let guard = si.semantic.borrow();
+            let sem = guard.as_deref().unwrap();
+            let primary = &sem.by_role[role.index()];
+            if role == RoleId::Gridcell && sem.grid_role_count > 0 {
+                let cells = &sem.by_role[RoleId::Cell.index()];
+                let mut v = Vec::with_capacity(primary.len() + cells.len());
+                v.extend_from_slice(primary);
+                for &c in cells {
+                    if !primary.contains(&c) {
+                        v.push(c);
+                    }
+                }
+                v
+            } else {
+                primary.clone()
+            }
+        };
+        Ok(self.finalize_semantic_slots(scope, r, raw_slots))
+    }
+
+    /// Alias for [`Dom::semantic_index_candidates`]: returns all candidate descendant
+    /// elements of `root` with ARIA/implicit `role` in DFS document order.
+    #[inline]
+    pub fn nodes_with_role(&self, root: NodeId, role: RoleId) -> DomResult<Vec<NodeId>> {
+        self.semantic_index_candidates(root, role)
+    }
+
+    /// O(1) exact `data-testid` lookup among descendants of `root`, in DFS document order.
+    #[inline]
+    pub fn nodes_with_testid(&self, root: NodeId, value: &str) -> DomResult<Vec<NodeId>> {
+        self.nodes_with_testid_attr(root, "data-testid", value)
+    }
+
+    /// O(1) exact lookup for a configurable test-id attribute (e.g. `data-testid`,
+    /// `data-test-id`, `data-cy`) among descendants of `root`, in DFS document order.
+    pub fn nodes_with_testid_attr(&self, root: NodeId, attr_name: &str, value: &str) -> DomResult<Vec<NodeId>> {
+        let r = self.check(root)?;
+        let scope = self.root_idx(r);
+        if !self.ensure_semantic_index(scope, Some(attr_name)) {
+            let mut out = Vec::new();
+            let mut cur = self.n(r).first_child;
+            while cur != NIL {
+                if self.n(cur).element().and_then(|e| e.attr(attr_name)) == Some(value) {
+                    out.push(self.id_of(cur));
+                }
+                cur = self.following_in(cur, r);
+            }
+            return Ok(out);
+        }
+        let raw_slots: Vec<u32> = {
+            let si = self.scope_index(scope).unwrap();
+            let guard = si.semantic.borrow();
+            let sem = guard.as_deref().unwrap();
+            sem.by_testid.get(value).cloned().unwrap_or_default()
+        };
+        Ok(self.finalize_semantic_slots(scope, r, raw_slots))
+    }
+
+    /// Returns all descendant elements of `root` carrying `attr_name` (regardless of value),
+    /// in DFS document order. Useful for regex `getByTestId(/.../)` without walking the full DOM.
+    pub fn all_testid_nodes(&self, root: NodeId, attr_name: &str) -> DomResult<Vec<NodeId>> {
+        let r = self.check(root)?;
+        let scope = self.root_idx(r);
+        if !self.ensure_semantic_index(scope, Some(attr_name)) {
+            let mut out = Vec::new();
+            let mut cur = self.n(r).first_child;
+            while cur != NIL {
+                if self.n(cur).element().and_then(|e| e.attr(attr_name)).is_some() {
+                    out.push(self.id_of(cur));
+                }
+                cur = self.following_in(cur, r);
+            }
+            return Ok(out);
+        }
+        let raw_slots: Vec<u32> = {
+            let si = self.scope_index(scope).unwrap();
+            let guard = si.semantic.borrow();
+            let sem = guard.as_deref().unwrap();
+            sem.by_testid.values().flat_map(|v| v.iter().copied()).collect()
+        };
+        Ok(self.finalize_semantic_slots(scope, r, raw_slots))
+    }
+
+    /// Returns all descendant elements of `root` carrying a valid explicit `role` attribute,
+    /// in DFS document order.
+    pub fn explicit_role_nodes(&self, root: NodeId) -> DomResult<Vec<NodeId>> {
+        let r = self.check(root)?;
+        let scope = self.root_idx(r);
+        if !self.ensure_semantic_index(scope, None) {
+            let mut out = Vec::new();
+            let mut cur = self.n(r).first_child;
+            while cur != NIL {
+                if self.n(cur).element().is_some_and(|e| compute_element_roles(e).explicit.is_some()) {
+                    out.push(self.id_of(cur));
+                }
+                cur = self.following_in(cur, r);
+            }
+            return Ok(out);
+        }
+        let raw_slots: Vec<u32> = {
+            let si = self.scope_index(scope).unwrap();
+            let guard = si.semantic.borrow();
+            let sem = guard.as_deref().unwrap();
+            sem.explicit_roles.iter().copied().collect()
+        };
+        Ok(self.finalize_semantic_slots(scope, r, raw_slots))
+    }
+
+    /// Filters raw candidate slots from `scope` to strict descendants of `root` (when
+    /// `root != scope`) and sorts them into DFS document order.
+    fn finalize_semantic_slots(&self, scope: u32, root: u32, mut slots: Vec<u32>) -> Vec<NodeId> {
+        if slots.is_empty() {
+            return Vec::new();
+        }
+        if root != scope {
+            // If EulerWalk is already warm for `scope` or there are many candidates, use O(1) Euler ancestry.
+            let scope_id = self.id_of(scope);
+            if slots.len() > 8 {
+                if let Ok(walk) = self.euler_walk(scope_id) {
+                    if let Some(root_entry) = walk.entry_by_idx(root) {
+                        slots.retain(|&s| walk.entry_by_idx(s).is_some_and(|e| root_entry.is_ancestor_of(e)));
+                        if slots.len() > 1 {
+                            slots.sort_unstable_by_key(|&s| walk.walk_order_idx(s));
+                        }
+                        return slots.into_iter().map(|s| self.id_of(s)).collect();
+                    }
+                }
+            }
+            slots.retain(|&s| s != root && self.is_inclusive_ancestor(root, s));
+        }
+        if slots.len() > 1 {
+            // For small result sets (<= 8), pairwise `tree_order_before` avoids building a full EulerWalk;
+            // for larger sets, O(k log k) Euler-tour integer sort wins decisively.
+            if slots.len() <= 8 {
+                slots.sort_by(|&a, &b| {
+                    if a == b {
+                        std::cmp::Ordering::Equal
+                    } else if self.tree_order_before(a, b) {
+                        std::cmp::Ordering::Less
+                    } else {
+                        std::cmp::Ordering::Greater
+                    }
+                });
+            } else if let Ok(walk) = self.euler_walk(self.id_of(scope)) {
+                slots.sort_unstable_by_key(|&s| walk.walk_order_idx(s));
+            }
+        }
+        slots.into_iter().map(|s| self.id_of(s)).collect()
+    }
+
+    /// Fallback linear walk for detached subtrees (not in any tree scope).
+    fn walk_role_candidates(&self, root: u32, role: RoleId) -> Vec<NodeId> {
+        let mut out = Vec::new();
+        let mut cur = self.n(root).first_child;
+        while cur != NIL {
+            if let Some(e) = self.n(cur).element() {
+                let roles = compute_element_roles(e);
+                if roles.iter_buckets().any(|r| r == role)
+                    || (role == RoleId::Gridcell && roles.iter_buckets().any(|r| r == RoleId::Cell))
+                {
+                    out.push(self.id_of(cur));
+                }
+            }
+            cur = self.following_in(cur, root);
+        }
+        out
     }
 
     // ----- verification (tests) ------------------------------------------

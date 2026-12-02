@@ -60,6 +60,13 @@ pub struct TextLayout {
     /// same inputs again gives the same lines, so it is skipped. `None` when
     /// the layout was built again since.
     pub last_break: Option<u64>,
+    /// pyro: when the last float-free break produced no wrapped lines (every
+    /// line ended with `BreakReason::None` or `Explicit`, with no balance,
+    /// `text-fit`, `::first-line` layout or initial letter), stores
+    /// `(content_key_without_max_advance, required_max_advance)` so a width
+    /// change that still satisfies `max_advance >= required_max_advance` skips
+    /// Parley line breaking and only updates `inline_max_coord`.
+    pub last_break_nowrap: Option<(u64, f32)>,
     /// pyro: where the root's last final layout (`RunMode::PerformLayout`) left its lines;
     /// `None` until one ran since the last build. A measuring run that leaves them elsewhere
     /// makes that layout run again: see `LayoutPassState::mark_final_layout_stale`.

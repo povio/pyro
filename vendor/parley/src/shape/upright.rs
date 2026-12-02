@@ -57,10 +57,13 @@ pub(crate) fn apply<B: Brush>(layout: &mut Layout<B>, styles: &[ResolvedStyle<B>
             upright_runs.push((run_index, height));
         }
     }
-    for (index, advance) in changes {
-        layout.data.shaped_text.set_cluster_advance(index, advance);
-    }
-    for (run_index, advance) in upright_runs {
-        layout.data.shaped_text.set_run_upright_advance(run_index, advance);
+    if !changes.is_empty() || !upright_runs.is_empty() {
+        let shaped = layout.data.shaped_text_mut();
+        for (index, advance) in changes {
+            shaped.set_cluster_advance(index, advance);
+        }
+        for (run_index, advance) in upright_runs {
+            shaped.set_run_upright_advance(run_index, advance);
+        }
     }
 }

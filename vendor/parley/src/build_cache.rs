@@ -18,9 +18,21 @@ use core::ops::Range;
 use fontique::FamilyId;
 use parlance::{BaseDirection, FontFeature, FontVariation};
 
+use crate::inline_box::{InlineBoxKind, LayoutInlineBox};
 use crate::layout::data::LayoutData;
 use crate::resolve::{ResolveContext, ResolvedStyle, StyleRun};
 use crate::style::Brush;
+
+/// Compact key for a span edge (`SpanStart` / `SpanEnd`), leaving out `InlineBox::id`
+/// (which is swapped back in from the caller's `inline_boxes` on a cache hit, just like brushes).
+#[derive(PartialEq, Eq, Hash)]
+struct SpanEdgeKey {
+    is_start: bool,
+    index: usize,
+    width_bits: u32,
+    rtl: bool,
+    parent_style_index: u16,
+}
 
 /// One style as layout building sees it: its brushes left out and its
 /// resolved families, variations and features by value (their handles index
@@ -42,6 +54,7 @@ pub(crate) struct BuildKey<B: Brush> {
     /// The address of the context's `'static` line-break override, 0 without one.
     line_break_override: usize,
     runs: Vec<(u16, Range<usize>)>,
+    span_edges: Vec<SpanEdgeKey>,
     styles: Vec<StyleKey<B>>,
 }
 
@@ -50,6 +63,7 @@ impl<B: Brush> BuildKey<B> {
         rcx: &ResolveContext,
         style_table: &[ResolvedStyle<B>],
         style_runs: &[StyleRun],
+        inline_boxes: &[LayoutInlineBox],
         text: &str,
         scale: f32,
         quantize: bool,
@@ -74,6 +88,16 @@ impl<B: Brush> BuildKey<B> {
                 }
             })
             .collect();
+        let span_edges = inline_boxes
+            .iter()
+            .map(|b| SpanEdgeKey {
+                is_start: b.inline_box.kind == InlineBoxKind::SpanStart,
+                index: b.inline_box.index,
+                width_bits: b.inline_box.width.to_bits(),
+                rtl: b.inline_box.rtl,
+                parent_style_index: b.parent_style_index,
+            })
+            .collect();
         Self {
             text: text.into(),
             scale: scale.to_bits(),
@@ -81,6 +105,7 @@ impl<B: Brush> BuildKey<B> {
             base_direction,
             line_break_override,
             runs: style_runs.iter().map(|r| (r.style_index, r.range.clone())).collect(),
+            span_edges,
             styles,
         }
     }
@@ -89,23 +114,117 @@ impl<B: Brush> BuildKey<B> {
         let mut h = hasher.build_hasher();
         self.text.hash(&mut h);
         self.scale.hash(&mut h);
-        self.runs.hash(&mut h);
+        self.runs.len().hash(&mut h);
+        for r in &self.runs {
+            r.hash(&mut h);
+        }
+        self.span_edges.len().hash(&mut h);
+        for e in &self.span_edges {
+            e.hash(&mut h);
+        }
         self.styles.len().hash(&mut h);
         for s in &self.styles {
             s.style.font_size.to_bits().hash(&mut h);
-            s.families.hash(&mut h);
+            s.families.as_slice().hash(&mut h);
         }
         h.finish()
     }
 
-    fn matches(&self, other: &Self) -> bool {
-        self.text == other.text
-            && self.scale == other.scale
-            && self.quantize == other.quantize
-            && self.base_direction == other.base_direction
-            && self.line_break_override == other.line_break_override
-            && self.runs == other.runs
-            && self.styles == other.styles
+    fn hash_borrowed(
+        hasher: &hashbrown::DefaultHashBuilder,
+        rcx: &ResolveContext,
+        style_table: &[ResolvedStyle<B>],
+        style_runs: &[StyleRun],
+        inline_boxes: &[LayoutInlineBox],
+        text: &str,
+        scale: f32,
+    ) -> u64 {
+        let mut h = hasher.build_hasher();
+        text.hash(&mut h);
+        scale.to_bits().hash(&mut h);
+        style_runs.len().hash(&mut h);
+        for r in style_runs {
+            (r.style_index, r.range.clone()).hash(&mut h);
+        }
+        inline_boxes.len().hash(&mut h);
+        for b in inline_boxes {
+            SpanEdgeKey {
+                is_start: b.inline_box.kind == InlineBoxKind::SpanStart,
+                index: b.inline_box.index,
+                width_bits: b.inline_box.width.to_bits(),
+                rtl: b.inline_box.rtl,
+                parent_style_index: b.parent_style_index,
+            }
+            .hash(&mut h);
+        }
+        style_table.len().hash(&mut h);
+        for s in style_table {
+            s.font_size.to_bits().hash(&mut h);
+            rcx.stack(s.font_family).unwrap_or_default().hash(&mut h);
+        }
+        h.finish()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn matches_borrowed(
+        &self,
+        rcx: &ResolveContext,
+        style_table: &[ResolvedStyle<B>],
+        style_runs: &[StyleRun],
+        inline_boxes: &[LayoutInlineBox],
+        text: &str,
+        scale: f32,
+        quantize: bool,
+        base_direction: BaseDirection,
+        line_break_override: usize,
+    ) -> bool {
+        if self.text != text
+            || self.scale != scale.to_bits()
+            || self.quantize != quantize
+            || self.base_direction != base_direction
+            || self.line_break_override != line_break_override
+            || self.runs.len() != style_runs.len()
+            || self.span_edges.len() != inline_boxes.len()
+            || self.styles.len() != style_table.len()
+        {
+            return false;
+        }
+        for ((si, range), r) in self.runs.iter().zip(style_runs.iter()) {
+            if *si != r.style_index || *range != r.range {
+                return false;
+            }
+        }
+        for (edge, b) in self.span_edges.iter().zip(inline_boxes.iter()) {
+            let is_start = b.inline_box.kind == InlineBoxKind::SpanStart;
+            if edge.is_start != is_start
+                || edge.index != b.inline_box.index
+                || edge.width_bits != b.inline_box.width.to_bits()
+                || edge.rtl != b.inline_box.rtl
+                || edge.parent_style_index != b.parent_style_index
+            {
+                return false;
+            }
+        }
+        for (sk, s) in self.styles.iter().zip(style_table.iter()) {
+            if sk.style.font_size != s.font_size
+                || sk.families.as_slice() != rcx.stack(s.font_family).unwrap_or_default()
+                || sk.variations.as_slice() != rcx.variations(s.font_variations).unwrap_or_default()
+                || sk.features.as_slice() != rcx.features(s.font_features).unwrap_or_default()
+            {
+                return false;
+            }
+            let mut normalized = s.clone();
+            normalized.brush = B::default();
+            normalized.underline.brush = None;
+            normalized.strikethrough.brush = None;
+            normalized.font_family = Default::default();
+            normalized.font_variations = Default::default();
+            normalized.font_features = Default::default();
+            if sk.style != normalized {
+                return false;
+            }
+        }
+        true
     }
 }
 
@@ -127,11 +246,49 @@ impl<B: Brush> Default for BuildCache<B> {
 impl<B: Brush> BuildCache<B> {
     const MAX_ENTRIES: usize = 4096;
 
-    pub(crate) fn get(&self, key: &BuildKey<B>) -> Option<&LayoutData<B>> {
+    /// Zero-allocation lookup using borrowed slices; avoids constructing `BuildKey`
+    /// (and its heap-allocated `String` / `Vec`s) on cache hits.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_borrowed(
+        &self,
+        rcx: &ResolveContext,
+        style_table: &[ResolvedStyle<B>],
+        style_runs: &[StyleRun],
+        inline_boxes: &[LayoutInlineBox],
+        text: &str,
+        scale: f32,
+        quantize: bool,
+        base_direction: BaseDirection,
+        line_break_override: usize,
+    ) -> Option<&LayoutData<B>> {
+        if self.len == 0 {
+            return None;
+        }
+        let hash = BuildKey::hash_borrowed(
+            &self.hasher,
+            rcx,
+            style_table,
+            style_runs,
+            inline_boxes,
+            text,
+            scale,
+        );
         self.entries
-            .get(&key.hash(&self.hasher))?
+            .get(&hash)?
             .iter()
-            .find(|(k, _)| k.matches(key))
+            .find(|(k, _)| {
+                k.matches_borrowed(
+                    rcx,
+                    style_table,
+                    style_runs,
+                    inline_boxes,
+                    text,
+                    scale,
+                    quantize,
+                    base_direction,
+                    line_break_override,
+                )
+            })
             .map(|(_, data)| data)
     }
 

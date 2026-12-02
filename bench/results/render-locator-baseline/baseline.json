@@ -1,0 +1,767 @@
+{
+  "schema": "pyro-render-locator-ab/1",
+  "timestamp": "2026-12-01T22:19:59.155Z",
+  "rounds": 3,
+  "scale": 1,
+  "binaries": [
+    {
+      "label": "main",
+      "path": "/Users/xban1x/.gemini/antigravity/worktrees/6919585a-0ea7-40c5-88ec-b00055f0d51e/swarm-bench-baseline-001f1831/target/release/pyro",
+      "sha256": "230ed13c109e24f3cfbf5a7c8311eea46e8901942bef2fa4454d170f1ed466c0"
+    }
+  ],
+  "scenarios": {
+    "locator.getByRole.2k": {
+      "group": "locators",
+      "what": "getByRole(button, {name}) on 2,000-row table + hidden subtree pruning check",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            1.0601460000000031,
+            1.0741455000000144,
+            1.050896000000023
+          ],
+          "checks": {
+            "matched": "btn 1999",
+            "hiddenCss": 0,
+            "hiddenAria": 0
+          },
+          "error": null,
+          "summary": {
+            "n": 36,
+            "min": 1.0226,
+            "p10": 1.0385,
+            "median": 1.0682,
+            "p90": 1.6925,
+            "p95": 1.8997,
+            "max": 1.9238,
+            "mean": 1.1797,
+            "rsd": 0.0259
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 1.0509,
+            "p10": 1.0527,
+            "median": 1.0601,
+            "p90": 1.0713,
+            "p95": 1.0727,
+            "max": 1.0741,
+            "mean": 1.0617,
+            "rsd": 0.0129
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.getByLabel.500": {
+      "group": "locators",
+      "what": "getByLabel on 650-input form (for= and wrapped labels)",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            7.189000000000021,
+            7.234395999999947,
+            7.2116455000000315
+          ],
+          "checks": {
+            "field599": "val-599",
+            "wrapped49": "wval-49"
+          },
+          "error": null,
+          "summary": {
+            "n": 48,
+            "min": 6.9375,
+            "p10": 6.9733,
+            "median": 7.2089,
+            "p90": 7.3783,
+            "p95": 7.4023,
+            "max": 7.5279,
+            "mean": 7.191,
+            "rsd": 0.0268
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 7.189,
+            "p10": 7.1935,
+            "median": 7.2116,
+            "p90": 7.2298,
+            "p95": 7.2321,
+            "max": 7.2344,
+            "mean": 7.2117,
+            "rsd": 0.0047
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.text_testid_filter_or": {
+      "group": "locators",
+      "what": "getByTestId + getByText + locator.filter({has, hasText}) + .or() on 1,000 cards",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            1.6665420000000495,
+            1.6057710000000043,
+            1.6441249999999172
+          ],
+          "checks": {
+            "byText": 1,
+            "filtered": 1,
+            "orCount": 2,
+            "orFirst": "card-10"
+          },
+          "error": null,
+          "summary": {
+            "n": 36,
+            "min": 1.5232,
+            "p10": 1.5734,
+            "median": 1.648,
+            "p90": 2.3452,
+            "p95": 20.3522,
+            "max": 20.7982,
+            "mean": 3.2794,
+            "rsd": 0.0622
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 1.6058,
+            "p10": 1.6134,
+            "median": 1.6441,
+            "p90": 1.6621,
+            "p95": 1.6643,
+            "max": 1.6665,
+            "mean": 1.6388,
+            "rsd": 0.0202
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.click_and_hittest": {
+      "group": "locators",
+      "what": "locator.click() latency + hit-test coordinate correctness",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            7.114958499999943,
+            7.115125000000148,
+            7.092708500000072
+          ],
+          "checks": {
+            "expectedClicks": 18,
+            "actualClicks": 18,
+            "inBox": true
+          },
+          "error": null,
+          "summary": {
+            "n": 48,
+            "min": 6.2024,
+            "p10": 6.8124,
+            "median": 7.1082,
+            "p90": 7.2936,
+            "p95": 7.3474,
+            "max": 7.4126,
+            "mean": 7.0617,
+            "rsd": 0.0176
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 7.0927,
+            "p10": 7.0972,
+            "median": 7.115,
+            "p90": 7.1151,
+            "p95": 7.1151,
+            "max": 7.1151,
+            "mean": 7.1076,
+            "rsd": 0
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.fill_reads": {
+      "group": "locators",
+      "what": "locator.fill() + textContent() + getAttribute() + isVisible() + isChecked()",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            0.4664789999999357,
+            0.4893960000001698,
+            0.4275829999999132
+          ],
+          "checks": {
+            "text": "Order #4821 confirmed",
+            "attr": "ready",
+            "vis": true,
+            "checked": true
+          },
+          "error": null,
+          "summary": {
+            "n": 60,
+            "min": 0.3997,
+            "p10": 0.4185,
+            "median": 0.4639,
+            "p90": 0.6634,
+            "p95": 0.6917,
+            "max": 0.7947,
+            "mean": 0.4963,
+            "rsd": 0.1245
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 0.4276,
+            "p10": 0.4354,
+            "median": 0.4665,
+            "p90": 0.4848,
+            "p95": 0.4871,
+            "max": 0.4894,
+            "mean": 0.4612,
+            "rsd": 0.0728
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "locator.expect_matchers": {
+      "group": "locators",
+      "what": "expect() matchers: plain text, regex text/contain, regex attr, CSS, class",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            0.4698959999998351,
+            0.4859374999998636,
+            0.4472915000001194
+          ],
+          "checks": {
+            "allMatchersPassed": true
+          },
+          "error": null,
+          "summary": {
+            "n": 48,
+            "min": 0.412,
+            "p10": 0.4317,
+            "median": 0.4743,
+            "p90": 0.6518,
+            "p95": 0.9344,
+            "max": 1.2631,
+            "mean": 0.5294,
+            "rsd": 0.1081
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 0.4473,
+            "p10": 0.4518,
+            "median": 0.4699,
+            "p90": 0.4827,
+            "p95": 0.4843,
+            "max": 0.4859,
+            "mean": 0.4677,
+            "rsd": 0.0506
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "cdp.callFunctionOn.40kb": {
+      "group": "cdp",
+      "what": "Repeated Runtime.callFunctionOn with 40KB functionDeclaration (stock Playwright pattern)",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            0.1226249999999709,
+            0.12485449999985576,
+            0.11868750000007822
+          ],
+          "checks": {
+            "declBytes": 43804,
+            "result": 200
+          },
+          "error": null,
+          "summary": {
+            "n": 240,
+            "min": 0.1069,
+            "p10": 0.1131,
+            "median": 0.1229,
+            "p90": 0.1414,
+            "p95": 0.152,
+            "max": 2.3859,
+            "mean": 0.1534,
+            "rsd": 0.0716
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 0.1187,
+            "p10": 0.1195,
+            "median": 0.1226,
+            "p90": 0.1244,
+            "p95": 0.1246,
+            "max": 0.1249,
+            "mean": 0.1221,
+            "rsd": 0.027
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "dom.mutate.1k": {
+      "group": "dom",
+      "what": "Create, append 1,000 <p> elements with class+text, then remove container",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            1.2669795000001614,
+            1.2474374999999327,
+            1.2923124999997526
+          ],
+          "checks": {
+            "count": 1000
+          },
+          "error": null,
+          "summary": {
+            "n": 120,
+            "min": 1.0998,
+            "p10": 1.1395,
+            "median": 1.2653,
+            "p90": 1.802,
+            "p95": 1.8802,
+            "max": 2.2335,
+            "mean": 1.3692,
+            "rsd": 0.1268
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 1.2474,
+            "p10": 1.2513,
+            "median": 1.267,
+            "p90": 1.2872,
+            "p95": 1.2898,
+            "max": 1.2923,
+            "mean": 1.2689,
+            "rsd": 0.0229
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "dom.querySelectorAll.2k": {
+      "group": "dom",
+      "what": "document.querySelectorAll(\".item[data-k=\\\"3\\\"] span\").length over 2,000 rows",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            0.12008349999996426,
+            0.11856249999982538,
+            0.11143749999996544
+          ],
+          "checks": {
+            "count": 286
+          },
+          "error": null,
+          "summary": {
+            "n": 360,
+            "min": 0.0998,
+            "p10": 0.1066,
+            "median": 0.1169,
+            "p90": 0.1311,
+            "p95": 0.1389,
+            "max": 23.6057,
+            "mean": 0.309,
+            "rsd": 0.0814
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 0.1114,
+            "p10": 0.1129,
+            "median": 0.1186,
+            "p90": 0.1198,
+            "p95": 0.1199,
+            "max": 0.1201,
+            "mean": 0.1167,
+            "rsd": 0.019
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "render.fullpage.png": {
+      "group": "render",
+      "what": "Full-page layout + paint + PNG screenshot (dashboard.html, 1280x720)",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            39.90645800000016,
+            39.88499950000005,
+            40.24697849999984
+          ],
+          "checks": {
+            "bytes": 3484984
+          },
+          "error": null,
+          "summary": {
+            "n": 24,
+            "min": 39.5193,
+            "p10": 39.5903,
+            "median": 40.0623,
+            "p90": 41.5461,
+            "p95": 41.7914,
+            "max": 57.0472,
+            "mean": 40.9374,
+            "rsd": 0.011
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 39.885,
+            "p10": 39.8893,
+            "median": 39.9065,
+            "p90": 40.1789,
+            "p95": 40.2129,
+            "max": 40.247,
+            "mean": 40.0128,
+            "rsd": 0.0008
+          },
+          "stageMedians": {
+            "compare": 0,
+            "cpu": 77.017,
+            "decode": 0,
+            "encode": 8.541,
+            "fetch": 0,
+            "layout": 14.46,
+            "raster": 7.465,
+            "scene": 2.911,
+            "snapshot": 0.426,
+            "total": 35.904,
+            "write": 0
+          }
+        }
+      }
+    },
+    "render.fullpage.jpeg": {
+      "group": "render",
+      "what": "Repeated viewport JPEG screenshot (quality=85, tests unpremultiply + turbojpeg reuse)",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            8.542707999999493,
+            8.449125000000095,
+            8.652292000000216
+          ],
+          "checks": {
+            "jpegBytes": 95046
+          },
+          "error": null,
+          "summary": {
+            "n": 48,
+            "min": 3.9918,
+            "p10": 4.26,
+            "median": 8.6523,
+            "p90": 13.6495,
+            "p95": 15.5175,
+            "max": 16.4772,
+            "mean": 8.7698,
+            "rsd": 0.7064
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 8.4491,
+            "p10": 8.4678,
+            "median": 8.5427,
+            "p90": 8.6304,
+            "p95": 8.6413,
+            "max": 8.6523,
+            "mean": 8.548,
+            "rsd": 0.0162
+          },
+          "stageMedians": {
+            "compare": 0,
+            "cpu": 3.845,
+            "decode": 0,
+            "encode": 1.054,
+            "fetch": 0,
+            "layout": 0.515,
+            "raster": 0.905,
+            "scene": 1.092,
+            "snapshot": 0.589,
+            "total": 4.458,
+            "write": 0
+          }
+        }
+      }
+    },
+    "render.clip.deep_y": {
+      "group": "render",
+      "what": "Area::Clip PNG screenshot at deep Y offset (y=8000px on 10,000px page)",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            2.666583000000628,
+            2.6876044999999067,
+            2.6817289999999048
+          ],
+          "checks": {
+            "width": 600,
+            "height": 300
+          },
+          "error": null,
+          "summary": {
+            "n": 48,
+            "min": 2.528,
+            "p10": 2.5481,
+            "median": 2.6757,
+            "p90": 2.8051,
+            "p95": 2.8971,
+            "max": 2.9051,
+            "mean": 2.6691,
+            "rsd": 0.0595
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 2.6666,
+            "p10": 2.6696,
+            "median": 2.6817,
+            "p90": 2.6864,
+            "p95": 2.687,
+            "max": 2.6876,
+            "mean": 2.6786,
+            "rsd": 0.0032
+          },
+          "stageMedians": {
+            "compare": 0,
+            "cpu": 2.495,
+            "decode": 0,
+            "encode": 0.12,
+            "fetch": 0,
+            "layout": 0.013,
+            "raster": 1.449,
+            "scene": 0.85,
+            "snapshot": 0.004,
+            "total": 2.515,
+            "write": 0
+          }
+        }
+      }
+    },
+    "render.element.deep_y": {
+      "group": "render",
+      "what": "Area::Element PNG screenshot of #card-162 at y=8100px",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            2.375854000000345,
+            2.4756045000003724,
+            2.4000624999998763
+          ],
+          "checks": {
+            "width": 1280,
+            "height": 50
+          },
+          "error": null,
+          "summary": {
+            "n": 36,
+            "min": 2.2597,
+            "p10": 2.2906,
+            "median": 2.3979,
+            "p90": 2.5953,
+            "p95": 2.6777,
+            "max": 2.7958,
+            "mean": 2.4411,
+            "rsd": 0.0631
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 2.3759,
+            "p10": 2.3807,
+            "median": 2.4001,
+            "p90": 2.4605,
+            "p95": 2.4681,
+            "max": 2.4756,
+            "mean": 2.4172,
+            "rsd": 0.015
+          },
+          "stageMedians": {}
+        }
+      }
+    },
+    "render.repeat.tiny_mutation": {
+      "group": "render",
+      "what": "Repeated PNG screenshot after 1-text-node DOM mutation (repeat.ts style)",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            8.361042000000452,
+            8.416896000000179,
+            8.344187499999862
+          ],
+          "checks": {
+            "bytes": 212321
+          },
+          "error": null,
+          "summary": {
+            "n": 60,
+            "min": 3.8545,
+            "p10": 4.1186,
+            "median": 8.361,
+            "p90": 13.6886,
+            "p95": 13.9996,
+            "max": 15.6443,
+            "mean": 8.5803,
+            "rsd": 0.7265
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 8.3442,
+            "p10": 8.3476,
+            "median": 8.361,
+            "p90": 8.4057,
+            "p95": 8.4113,
+            "max": 8.4169,
+            "mean": 8.374,
+            "rsd": 0.003
+          },
+          "stageMedians": {
+            "compare": 0,
+            "cpu": 3.76,
+            "decode": 0,
+            "encode": 0.557,
+            "fetch": 0,
+            "layout": 0.594,
+            "raster": 0.942,
+            "scene": 1.131,
+            "snapshot": 0.657,
+            "total": 4.439,
+            "write": 0
+          }
+        }
+      }
+    },
+    "render.rich_spans.relayout": {
+      "group": "render",
+      "what": "200 styled-<span> rich-text paragraphs re-layout + screenshot (Parley span-edge cache)",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            16.659271000000444,
+            16.149062999999842,
+            17.26018750000003
+          ],
+          "checks": {
+            "bytes": 674750
+          },
+          "error": null,
+          "summary": {
+            "n": 36,
+            "min": 15.4039,
+            "p10": 15.8698,
+            "median": 16.7466,
+            "p90": 17.5106,
+            "p95": 17.6472,
+            "max": 18.7607,
+            "mean": 16.7562,
+            "rsd": 0.0338
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 16.1491,
+            "p10": 16.2511,
+            "median": 16.6593,
+            "p90": 17.14,
+            "p95": 17.2001,
+            "max": 17.2602,
+            "mean": 16.6895,
+            "rsd": 0.0454
+          },
+          "stageMedians": {
+            "compare": 0,
+            "cpu": 6.703,
+            "decode": 0,
+            "encode": 1.06,
+            "fetch": 0,
+            "layout": 1.755,
+            "raster": 2.352,
+            "scene": 0.446,
+            "snapshot": 1.708,
+            "total": 15.889,
+            "write": 0
+          }
+        }
+      }
+    },
+    "render.pdf.multipage": {
+      "group": "render",
+      "what": "12-page structured PDF generation via Page.printToPDF",
+      "binaries": {
+        "main": {
+          "roundMedians": [
+            8.857041500000378,
+            9.658771000000343,
+            9.203332999999475
+          ],
+          "checks": {
+            "pageCount": 12,
+            "pdfBytes": 72038
+          },
+          "error": null,
+          "summary": {
+            "n": 24,
+            "min": 8.1619,
+            "p10": 8.634,
+            "median": 9.187,
+            "p90": 10.1524,
+            "p95": 10.8532,
+            "max": 11.0952,
+            "mean": 9.2979,
+            "rsd": 0.0554
+          },
+          "roundSummary": {
+            "n": 3,
+            "min": 8.857,
+            "p10": 8.9263,
+            "median": 9.2033,
+            "p90": 9.5677,
+            "p95": 9.6132,
+            "max": 9.6588,
+            "mean": 9.2397,
+            "rsd": 0.0558
+          },
+          "stageMedians": {}
+        }
+      }
+    }
+  },
+  "verification": {
+    "passed": true,
+    "diffs": {},
+    "errors": []
+  },
+  "savedRefs": {
+    "full-page.png": {
+      "bytes": 3484984,
+      "width": 1280,
+      "height": 10518,
+      "sha256": "65e66a121245be2fee216ee4a654b7b963ed8368ba638ee73328b1402d3417fc"
+    },
+    "clip-deep-y.png": {
+      "bytes": 73542,
+      "width": 600,
+      "height": 300,
+      "sha256": "78edbe7dbdc041cc00369c91b870364dfa275d245c2fb61b641474b8add4d135"
+    },
+    "element-deep-y.png": {
+      "bytes": 13372,
+      "width": 1280,
+      "height": 50,
+      "sha256": "be06cb407f7e7ea0fdb766833b0b6a6fe4ab42843c00071b28c2ca4a7afd1b7d"
+    },
+    "repeat-mutated.png": {
+      "bytes": 212321,
+      "width": 1280,
+      "height": 720,
+      "sha256": "b9861aefa2013e69c5ae53237aa08cab99be4bd1d1001d77f829c33b9bdcd75c"
+    },
+    "rich-spans.png": {
+      "bytes": 674750,
+      "width": 1280,
+      "height": 720,
+      "sha256": "a0c8b59f152ef1d1ce0dc19d706fe4e6bd85edc058b1e5a4f2d272eb6f012430"
+    }
+  }
+}

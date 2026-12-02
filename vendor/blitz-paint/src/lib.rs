@@ -74,7 +74,7 @@ pub fn paint_scene(
 ) {
     // pyro: screenshots draw flat elements with a 3D transform as Chromium composites them
     // (`BlitzDomPainter::composite_3d`); printed output stays vector.
-    paint_scene_inner(scene, doc, scale, width, height, x_offset, y_offset, true, true, true, Some(kurbo::Affine::IDENTITY))
+    paint_scene_inner(scene, doc, scale, width, height, x_offset, y_offset, true, true, true, Some(kurbo::Affine::IDENTITY), None)
 }
 
 /// pyro: [`paint_scene`] for a scene drawn into device pixels with `device` (a screenshot's
@@ -91,7 +91,39 @@ pub fn paint_scene_for_device(
     y_offset: u32,
     device: kurbo::Affine,
 ) {
-    paint_scene_inner(scene, doc, scale, width, height, x_offset, y_offset, true, true, true, Some(device))
+    paint_scene_inner(scene, doc, scale, width, height, x_offset, y_offset, true, true, true, Some(device), None)
+}
+
+/// pyro: [`paint_scene_for_device`] restricted to `clip_rect` in screen device pixels (relative
+/// to `(x_offset, y_offset)`). Boxes completely outside `clip_rect` are culled before emitting
+/// scene commands, avoiding work for off-screen regions in deep-Y clip, element, and dirty-rect
+/// captures.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_scene_for_device_clipped(
+    scene: &mut impl PaintScene,
+    doc: &mut BaseDocument,
+    scale: f64,
+    width: u32,
+    height: u32,
+    x_offset: u32,
+    y_offset: u32,
+    device: kurbo::Affine,
+    clip_rect: kurbo::Rect,
+) {
+    paint_scene_inner(
+        scene,
+        doc,
+        scale,
+        width,
+        height,
+        x_offset,
+        y_offset,
+        true,
+        true,
+        true,
+        Some(device),
+        Some(clip_rect),
+    )
 }
 
 /// Record isolated named boxes in border-local device pixels. Each nested participant is omitted.
@@ -233,7 +265,7 @@ pub fn paint_scene_with(
     y_offset: u32,
     backgrounds: bool,
 ) {
-    paint_scene_inner(scene, doc, scale, width, height, x_offset, y_offset, backgrounds, true, false, None)
+    paint_scene_inner(scene, doc, scale, width, height, x_offset, y_offset, backgrounds, true, false, None, None)
 }
 
 /// [`paint_scene_with`] for print: text at its layout-unit x.
@@ -248,7 +280,7 @@ pub fn paint_scene_for_print(
     y_offset: u32,
     backgrounds: bool,
 ) {
-    paint_scene_inner(scene, doc, scale, width, height, x_offset, y_offset, backgrounds, true, false, None)
+    paint_scene_inner(scene, doc, scale, width, height, x_offset, y_offset, backgrounds, true, false, None, None)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -264,6 +296,7 @@ fn paint_scene_inner(
     fractional_text_x: bool,
     composite_3d: bool,
     device_pixels: Option<kurbo::Affine>,
+    clip_rect: Option<kurbo::Rect>,
 ) {
     // Painting walks `paint_children` and the stacking contexts, which a
     // resolve only marks stale.
@@ -291,6 +324,7 @@ fn paint_scene_inner(
     generator.fractional_text_x = fractional_text_x;
     generator.composite_3d = composite_3d;
     generator.device_pixels = device_pixels;
+    generator.clip_rect = clip_rect;
     generator.paint_scene(scene);
 
     // println!(

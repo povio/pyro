@@ -341,7 +341,7 @@
   // the names, and per interface [parent or -1, constructor length, flags]
   // (class.rs `SPEC_*`).
   let interfaceNames = null, interfaceData = null, interfaceObjectProto = null, interfaceLists = null;
-  const SPEC_EXPOSED = 1, SPEC_CALLBACK = 2, SPEC_STRIDE = 3;
+  const SPEC_EXPOSED = 1, SPEC_CALLBACK = 2, SPEC_EAGER = 4, SPEC_STRIDE = 3;
   // [LegacyFactoryFunction]s by interface id: their `prototype` is the
   // interface prototype object, defined when it is made. No prototype: a
   // read of an interface without any, after page script, meets no getter
@@ -382,7 +382,7 @@
       for (let i = 0; i < interfaceNames.length; i++) {
         const name = interfaceNames[i], k = i * SPEC_STRIDE;
         const parent = data[k], length = data[k + 1], flags = data[k + 2];
-        const exposed = (flags & SPEC_EXPOSED) !== 0, callback = (flags & SPEC_CALLBACK) !== 0;
+        const exposed = (flags & SPEC_EXPOSED) !== 0, callback = (flags & SPEC_CALLBACK) !== 0, eager = (flags & SPEC_EAGER) !== 0;
         const native = natives[i];
         const C = native
           ? nativeConstructor(name, native, length)
@@ -393,7 +393,7 @@
         if (!native && length !== 0) defineProperty(C, 'length', { value: length });
         if (parent >= 0) setPrototypeOf(C, ctors[parent]);
         classTargets[i] = C;
-        const P = lazyProxy(C, i);
+        const P = eager ? C : lazyProxy(C, i);
         if (exposed) {
           exposedValue.value = P;
           defineProperty(global, name, exposedValue);

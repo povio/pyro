@@ -132,8 +132,11 @@ before it. White space collapses through an edge as if it were not there (`tree.
 collapses into it; space kept before an end edge is inside the span, so the edge moves behind it
 (`deferred_edges`, `edge_moves`, `TreeBuilder::finish_tree`); white space before an edge does not hang.
 `TreeBuilder::scale` gives the builder's scale to the caller. blitz-dom pushes the edges
-(see its README). An edge is an inline box to the build cache and to line resume, which both leave out paragraphs with
-inline boxes: a paragraph with an edge is built and broken anew each time. On a reordered line
+(see its README). The build cache includes compact `SpanEdgeKey` descriptors (`build_cache.rs`,
+leaving out `InlineBox::id` and swapping the caller's sorted `inline_boxes` back in on a hit) and
+line-break resume tracks `LineStart::read_item_end` (`layout/resume.rs`, `layout/line_break.rs`),
+so paragraphs whose only inline boxes are span edges get full build-cache hits and (for LTR spans)
+line-break resume. On a reordered line
 the edges are put on their sides (`place_span_edges`, below). Covered by
 `crates/pyro-render/tests/inline_box_decorations.rs`.
 
@@ -471,3 +474,9 @@ Mongolian variation selectors and U+00AD are left out: they choose glyphs and fo
 with `vertical-align: -7.5px` and `margin-bottom: 7.5px` sits on the baseline (WPT CSS2
 `visudet/inline-block-baseline-011`, `-014`). Covered by `a_negative_half_pixel_shift_rounds_up` in
 `crates/pyro-render/tests/alignment_baseline.rs`.
+
+`layout/layout.rs` (`Layout::set_unwrapped_max_advance`): updates `layout_max_advance`, each line's `inline_max_coord`, and recorded `line_starts` when blitz-dom skips line breaking because no line wrapped and every line still fits within the new `max_advance`.
+
+`build_cache.rs` (`BuildCache::get_borrowed`), `builder.rs` (`build_into_layout`): zero-allocation borrowed lookup in `BuildCache` before constructing `BuildKey`, avoiding `String` and `Vec` heap allocations on cache hits; skips the `in_flow` inline-box glue scan when all inline boxes are span edges.
+
+`layout/data.rs` (`LayoutData::shaped_text`, `LayoutData::clone_from_cached`), `builder.rs` (`build_into_layout`), `shape/`, `layout/line_break.rs`: wrap `LayoutData::shaped_text` in `Arc<ShapedText>` with copy-on-write `shaped_text_mut()` at rare mutation sites, and add `clone_from_cached()` so `BuildCache` hits share immutable shaped text in O(1) and skip cloning `styles`, `inline_boxes`, and empty line vectors.

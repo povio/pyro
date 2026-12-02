@@ -12,6 +12,7 @@ mod css_syntax_r10;
 mod custom_reactions;
 mod detached_changes;
 mod dispatch_targets;
+mod dom_indexing;
 mod forms_values;
 mod fragment_context;
 mod html_selectedcontent_parsing;

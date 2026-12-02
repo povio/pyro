@@ -508,6 +508,7 @@ impl LayoutPassState<'_> {
             super::build_inline_layout_into(nodes, layout_ctx, &mut font_ctx, inline_layout, viewport.scale(), node_id);
             drop(font_ctx);
             inline_layout.last_break = None;
+            inline_layout.last_break_nowrap = None;
             inline_layout.final_lines = None;
             inline_layout.layout.set_text_indent(indent, indent_options);
         };
@@ -1708,27 +1709,46 @@ impl LayoutPassState<'_> {
         #[cfg(feature = "floats")]
         {
             // pyro: breaking again with the inputs of the last break (no floats
-            // involved) gives the same lines.
-            let break_key = {
+            // involved) gives the same lines. When no line wrapped and every
+            // line's advance still fits within the new `max_advance`, breaking
+            // can also be skipped (updating only `inline_max_coord`).
+            let (content_key, break_key) = {
                 use std::hash::{Hash, Hasher};
-                let mut h = std::hash::DefaultHasher::new();
+                let (content_key, mut h) = inline_break_content_key(
+                    &self.nodes,
+                    node_id,
+                    &inline_layout,
+                    resolved_text_indent,
+                    initial_letter.is_some(),
+                );
                 max_advance.to_bits().hash(&mut h);
-                resolved_text_indent.to_bits().hash(&mut h);
-                for ibox in inline_layout.layout.inline_boxes() {
-                    (ibox.id, ibox.width.to_bits(), ibox.height.to_bits(), ibox.baseline.map(f32::to_bits)).hash(&mut h);
-                }
-                // pyro: and `text-fit`.
-                if let Some(fit) = self.nodes[node_id].primary_styles().and_then(|s| stylo_to_parley::text_fit(&s)) {
-                    (fit.kind as u8, fit.target as u8, fit.limit.map(f32::to_bits)).hash(&mut h);
-                }
-                h.finish()
+                (content_key, h.finish())
             };
             let floats_involved = block_ctx.find_content_slot(0.0, 0.0, Clear::None, None).segment_id.is_some()
                 || inline_layout
                     .layout
                     .inline_boxes()
                     .any(|ibox| ibox.kind == parley::InlineBoxKind::CustomOutOfFlow);
-            if floats_involved || inline_layout.last_break != Some(break_key) {
+            let nowrap_reuse = !floats_involved
+                && inline_layout.last_break != Some(break_key)
+                && inline_layout.last_break_nowrap.is_some_and(|(ck, req)| ck == content_key && max_advance >= req);
+            if nowrap_reuse {
+                if inputs.run_mode != RunMode::PerformLayout
+                    && !self.nodes[node_id].flags.contains(NodeFlags::FINAL_LAYOUT_STALE)
+                    && inline_layout.final_lines.is_some_and(|laid_out| {
+                        laid_out.geometry.is_none()
+                            && laid_out.last_break.is_some()
+                            && laid_out.last_break == inline_layout.last_break
+                    })
+                {
+                    let geometry = inline_layout.line_geometry();
+                    if let Some(laid_out) = inline_layout.final_lines.as_mut() {
+                        laid_out.geometry = Some(geometry);
+                    }
+                }
+                inline_layout.layout.set_unwrapped_max_advance(max_advance);
+                inline_layout.last_break = Some(break_key);
+            } else if floats_involved || inline_layout.last_break != Some(break_key) {
                 // pyro: a measuring run breaks the lines of the last final layout again: note where
                 // they are first, to tell whether it leaves them elsewhere (see the end of this run).
                 if inputs.run_mode != RunMode::PerformLayout
@@ -2230,6 +2250,26 @@ impl LayoutPassState<'_> {
                 };
                 inline_layout.br_clears = br_clears;
                 inline_layout.last_break = (!floats_involved).then_some(break_key);
+                inline_layout.last_break_nowrap = if !floats_involved
+                    && !balance_wanted
+                    && text_fit.is_none()
+                    && initial_letter.is_none()
+                    && !inline_layout.first_line_layout
+                    && inline_layout.br_clears.is_empty()
+                    && inline_layout.layout.lines().all(|l| matches!(l.break_reason(), BreakReason::None | BreakReason::Explicit))
+                {
+                    let req = inline_layout
+                        .layout
+                        .lines()
+                        .map(|l| {
+                            let m = l.metrics();
+                            (m.indent + m.advance).max(0.0)
+                        })
+                        .fold(0.0f32, f32::max);
+                    Some((content_key, req))
+                } else {
+                    None
+                };
                 let resumed_at = match kept {
                     0 => 0,
                     kept => inline_layout.layout.get(kept - 1).map_or(0, |line| line.text_range().end),
@@ -2247,51 +2287,64 @@ impl LayoutPassState<'_> {
             container_pb.top + float_height_contribution,
         );
 
-        let (alignment, last_line_alignment) = self.nodes[node_id]
-            .primary_styles()
-            .map(|s| {
-                (
-                    stylo_to_parley::text_align(s.clone_text_align()),
+        // pyro: span edges (`SpanStart`/`SpanEnd`) have no box of their own and are
+        // skipped inside the inline-box placement loop below. Only non-span-edge inline
+        // boxes require walking line items or aligning during `ComputeSize`.
+        let has_inline_boxes = inline_layout
+            .layout
+            .inline_boxes()
+            .any(|ibox| !ibox.kind.is_span_edge());
+
+        // pyro: during initial `ComputeSize` (no prior `final_lines` to compare against,
+        // and no non-span-edge inline boxes to position), inline alignment only shifts
+        // glyph X coordinates and never affects block height; `PerformLayout` will align.
+        let skip_align = inputs.run_mode == RunMode::ComputeSize
+            && !has_inline_boxes
+            && inline_layout.final_lines.is_none();
+        if !skip_align {
+            let (alignment, last_line_alignment, group_left) = self.nodes[node_id]
+                .primary_styles()
+                .map(|s| {
+                    use style::values::computed::TextGroupAlign as G;
+                    let text_align = s.clone_text_align();
+                    let alignment = stylo_to_parley::text_align(text_align);
                     // pyro: `text-align: justify-all` justifies the last line too (unless
                     // `text-align-last` says otherwise).
-                    stylo_to_parley::text_align_last(s.clone_text_align_last()).or(
-                        (s.clone_text_align() == style::values::specified::TextAlignKeyword::JustifyAll)
+                    let last_line_alignment = stylo_to_parley::text_align_last(s.clone_text_align_last()).or(
+                        (text_align == style::values::specified::TextAlignKeyword::JustifyAll)
                             .then_some(parley::Alignment::Justify),
-                    ),
-                )
-            })
-            .unwrap_or((parley::layout::Alignment::Start, None));
+                    );
+                    let rtl = inline_layout.layout.is_rtl();
+                    let group_left = match s.get_text().text_group_align {
+                        G::None => None,
+                        G::Left => Some(0.0),
+                        G::Right => Some(1.0),
+                        G::Center => Some(0.5),
+                        G::Start => Some(if rtl { 1.0 } else { 0.0 }),
+                        G::End => Some(if rtl { 0.0 } else { 1.0 }),
+                    };
+                    (alignment, last_line_alignment, group_left)
+                })
+                .unwrap_or((parley::layout::Alignment::Start, None, None));
 
-        // pyro: aligning moves each line with its runs (the glyph
-        // reach is measured per line, `TextLayout::hit_reach`), except that
-        // justification spaces the runs out within it: justifying now or
-        // before measures again.
-        let justified = alignment == parley::layout::Alignment::Justify
-            || last_line_alignment == Some(parley::layout::Alignment::Justify);
-        if justified || inline_layout.justified {
-            inline_layout.hit_reach = None;
-        }
-        inline_layout.justified = justified;
-        // pyro: CSS Text 4 `text-group-align`: the lines align within the group of them first.
-        let group_left = self.nodes[node_id].primary_styles().and_then(|s| {
-            use style::values::computed::TextGroupAlign as G;
-            let rtl = inline_layout.layout.is_rtl();
-            match s.get_text().text_group_align {
-                G::None => None,
-                G::Left => Some(0.0),
-                G::Right => Some(1.0),
-                G::Center => Some(0.5),
-                G::Start => Some(if rtl { 1.0 } else { 0.0 }),
-                G::End => Some(if rtl { 0.0 } else { 1.0 }),
+            // pyro: aligning moves each line with its runs (the glyph
+            // reach is measured per line, `TextLayout::hit_reach`), except that
+            // justification spaces the runs out within it: justifying now or
+            // before measures again.
+            let justified = alignment == parley::layout::Alignment::Justify
+                || last_line_alignment == Some(parley::layout::Alignment::Justify);
+            if justified || inline_layout.justified {
+                inline_layout.hit_reach = None;
             }
-        });
-        let options = AlignmentOptions {
-            align_when_overflowing: false,
-            last_line_alignment,
-        };
-        match group_left {
-            Some(left) => inline_layout.layout.align_in_group(alignment, options, left),
-            None => inline_layout.layout.align(alignment, options),
+            inline_layout.justified = justified;
+            let options = AlignmentOptions {
+                align_when_overflowing: false,
+                last_line_alignment,
+            };
+            match group_left {
+                Some(left) => inline_layout.layout.align_in_group(alignment, options, left),
+                None => inline_layout.layout.align(alignment, options),
+            }
         }
 
         // Parley lays out empty text as a single strut-height line (text-editor semantics),
@@ -2518,10 +2571,9 @@ impl LayoutPassState<'_> {
         inline_layout.clamp = None;
 
         // Store sizes and positions of inline boxes. Walking a line's items builds every
-        // glyph run on it, so lines are only walked when there are boxes to find.
+        // glyph run on it, so lines are only walked when there are non-span-edge boxes to find.
         let mut ibox_order: u32 = 0;
         let mut span_cb_flags = StyleFlags::empty();
-        let has_inline_boxes = inline_layout.layout.inline_boxes().len() > 0;
         let lines = has_inline_boxes.then(|| inline_layout.layout.lines());
         for line in lines.into_iter().flatten() {
             let mut line_has_in_flow_content = false;
@@ -3317,5 +3369,98 @@ impl LayoutPassState<'_> {
             taffy::Size { width: (x1 - x0).max(0.0), height: (y1 - y0).max(0.0) },
             taffy::Point { x: x0 + relative.x, y: y0 + relative.y },
         ))
+    }
+}
+
+#[inline]
+fn inline_break_content_key(
+    nodes: &crate::NodeTree,
+    node_id: NodeId,
+    inline_layout: &crate::node::TextLayout,
+    resolved_text_indent: f32,
+    has_initial_letter: bool,
+) -> (u64, rustc_hash::FxHasher) {
+    use std::hash::{Hash, Hasher};
+    let mut h = rustc_hash::FxHasher::default();
+    resolved_text_indent.to_bits().hash(&mut h);
+    inline_layout.first_line_layout.hash(&mut h);
+    has_initial_letter.hash(&mut h);
+    for ibox in inline_layout.layout.inline_boxes() {
+        (ibox.id, ibox.width.to_bits(), ibox.height.to_bits(), ibox.baseline.map(f32::to_bits)).hash(&mut h);
+    }
+    // pyro: and `text-fit`.
+    if let Some(fit) = nodes[node_id].primary_styles().and_then(|s| stylo_to_parley::text_fit(&s)) {
+        (fit.kind as u8, fit.target as u8, fit.limit.map(f32::to_bits)).hash(&mut h);
+    }
+    (h.finish(), h)
+}
+
+/// pyro: pre-compute `content_widths(0.0)` and unwrapped line breaks (`max_advance = INFINITY`)
+/// on rayon worker threads during `resolve_deferred_tasks`. Short, simple inline roots (table
+/// cells, badges, labels) that fit on a single line without wrapping will then hit BOTH the
+/// `content_widths` cache during Taffy intrinsic sizing AND `nowrap_reuse` during Taffy row/block
+/// sizing, moving `BreakLines` off the single-threaded layout critical path onto all CPU cores.
+pub(crate) fn prebreak_unwrapped_inline_layout(
+    nodes: &crate::NodeTree,
+    node_id: NodeId,
+    inline_layout: &mut crate::node::TextLayout,
+) {
+    if inline_layout.first_line_layout
+        || inline_layout.first_letter.is_some()
+        || inline_layout.has_no_text()
+        || inline_layout.text.len() > 256
+        || !inline_layout.layout.inline_boxes().all(|b| b.kind.is_span_edge())
+    {
+        return;
+    }
+    let Some(styles) = nodes[node_id].primary_styles() else {
+        return;
+    };
+    if styles.writing_mode.is_vertical() {
+        return;
+    }
+    let inherited_text = styles.get_inherited_text();
+    let text_indent = &inherited_text.text_indent;
+    if text_indent.hanging
+        || text_indent.each_line
+        || text_indent.length.to_length().map_or(true, |l| l.px() != 0.0)
+    {
+        return;
+    }
+    if !inherited_text.hanging_punctuation.is_empty() {
+        return;
+    }
+    if stylo_to_parley::text_fit(&styles).is_some() {
+        return;
+    }
+    if styles.slow_clone_text_wrap_style() == style::values::computed::TextWrapStyle::Balance {
+        return;
+    }
+    if styles.slow_clone_line_clamp().max_lines.lines_value().is_some() {
+        return;
+    }
+    drop(styles);
+
+    // 1. Pre-populate `content_widths` cache in parallel (used by Taffy/table column sizing).
+    let _ = inline_layout.content_widths(0.0);
+
+    // 2. Break at infinite max_advance so single-line cells hit `nowrap_reuse` on the main thread.
+    inline_layout.layout.break_all_lines(None);
+    if inline_layout
+        .layout
+        .lines()
+        .all(|l| matches!(l.break_reason(), BreakReason::None | BreakReason::Explicit))
+    {
+        let req = inline_layout
+            .layout
+            .lines()
+            .map(|l| {
+                let m = l.metrics();
+                (m.indent + m.advance).max(0.0)
+            })
+            .fold(0.0f32, f32::max);
+        let (content_key, _) = inline_break_content_key(nodes, node_id, inline_layout, 0.0, false);
+        inline_layout.last_break = None;
+        inline_layout.last_break_nowrap = Some((content_key, req));
     }
 }

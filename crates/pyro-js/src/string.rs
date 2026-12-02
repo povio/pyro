@@ -204,6 +204,14 @@ pub(crate) fn latin1_to_string(b: &[u8]) -> String {
 /// string 16-bit) is narrowed a block at a time; only the blocks holding something else are
 /// decoded unit by unit.
 pub(crate) fn utf16_to_string(u: &[u16]) -> String {
+    // Fast path for short all-ASCII strings (below `BLOCK`): avoids
+    // `char::decode_utf16` iterator overhead on identifiers/text like "p123".
+    if u.len() < BLOCK && u.iter().all(|&unit| unit < 0x80) {
+        let mut bytes = Vec::with_capacity(u.len());
+        bytes.extend(u.iter().map(|&unit| unit as u8));
+        // SAFETY: every unit is < 0x80 (ASCII, valid UTF-8).
+        return unsafe { String::from_utf8_unchecked(bytes) };
+    }
     let mut out = String::with_capacity(u.len());
     let mut rest = u;
     while !rest.is_empty() {
@@ -221,6 +229,41 @@ pub(crate) fn utf16_to_string(u: &[u16]) -> String {
         rest = tail;
     }
     out
+}
+
+/// Decodes `s` into a stack buffer when it is short ASCII (<= 256 bytes),
+/// releases `s` immediately, and invokes `f` with the `&str` slice without
+/// any heap allocation. Falls back to `to_rust_string` for longer or non-ASCII
+/// strings.
+///
+/// # Safety
+/// `s` must be an owned +1 retained `JSStringRef`; this function releases it.
+#[inline]
+pub(crate) unsafe fn with_js_string_owned<R>(s: sys::JSStringRef, f: impl FnOnce(&str) -> R) -> R {
+    const STACK: usize = 256;
+    let u = unsafe { utf16_of(s) };
+    if u.len() <= STACK {
+        let mut buf = [MaybeUninit::<u8>::uninit(); STACK];
+        let mut all_ascii = true;
+        for (i, &unit) in u.iter().enumerate() {
+            if unit >= 0x80 {
+                all_ascii = false;
+                break;
+            }
+            buf[i].write(unit as u8);
+        }
+        if all_ascii {
+            let len = u.len();
+            unsafe { sys::JSStringRelease(s) };
+            // SAFETY: `buf[..len]` was initialized with ASCII bytes (< 0x80).
+            let slice = unsafe { std::slice::from_raw_parts(buf.as_ptr().cast::<u8>(), len) };
+            let text = unsafe { std::str::from_utf8_unchecked(slice) };
+            return f(text);
+        }
+    }
+    let owned = unsafe { to_rust_string(s) };
+    unsafe { sys::JSStringRelease(s) };
+    f(&owned)
 }
 
 /// The units or bytes checked and converted together ([`utf16_to_string`], [`utf16_units`]).

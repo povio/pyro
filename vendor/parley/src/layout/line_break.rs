@@ -1019,6 +1019,7 @@ impl BreakerState {
             line_max_advance: self.line_max_advance,
             line_max_height: self.line_max_height,
             read_end: 0,
+            read_item_end: 0,
         }
     }
 
@@ -1141,6 +1142,9 @@ pub struct BreakLines<'a, B: Brush> {
     /// The end of the shaped clusters the breaker has read so far (exclusive): every line ended
     /// so far was decided by clusters before it. Recorded in each [`LineStart`].
     read_end: u32,
+    /// The end of `LayoutData::items` the breaker has read so far (exclusive). Recorded in each
+    /// [`LineStart`].
+    read_item_end: usize,
 }
 
 impl<'a, B: Brush> BreakLines<'a, B> {
@@ -1177,6 +1181,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             line_open: false,
             resumable: true,
             read_end: 0,
+            read_item_end: 0,
         };
         this.reset_line();
         this
@@ -1238,6 +1243,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         state.items = self.lines.line_items.len();
         state.lines = kept;
         self.read_end = start.read_end;
+        self.read_item_end = start.read_item_end;
         self.reset_line();
         kept
     }
@@ -1275,17 +1281,21 @@ impl<'a, B: Brush> BreakLines<'a, B> {
     /// pyro: whether the line may wrap before the content that starts at item `item_idx`: text
     /// with a soft wrap opportunity before its first cluster, or an in-flow box. Span start
     /// edges and out-of-flow boxes before that content are passed over.
-    fn wraps_before_item(&self, item_idx: usize) -> bool {
+    fn wraps_before_item(&mut self, item_idx: usize) -> bool {
         let data = &self.layout.data;
-        for item in data.items.get(item_idx..).unwrap_or_default() {
+        let items = &data.items;
+        for (offset, item) in items.get(item_idx..).unwrap_or_default().iter().enumerate() {
+            let idx = item_idx + offset;
+            self.read_item_end = self.read_item_end.max(idx + 1);
             match item.kind {
                 LayoutItemKind::TextRun => {
-                    return data
-                        .shaped_text
-                        .run_slice(item.index as u32)
-                        .shaped_clusters()
-                        .first()
-                        .is_some_and(|cluster| cluster.is_soft_wrap_opportunity_before());
+                    let run = data.shaped_text.run_slice(item.index as u32);
+                    let run_start = data.shaped_text.runs()[item.index].shaped_clusters_range.start;
+                    if let Some(cluster) = run.shaped_clusters().first() {
+                        self.read_end = self.read_end.max(run_start + 1);
+                        return cluster.is_soft_wrap_opportunity_before();
+                    }
+                    return false;
                 }
                 LayoutItemKind::InlineBox => match data.inline_boxes[item.index].inline_box.kind {
                     InlineBoxKind::InFlow => return true,
@@ -1294,6 +1304,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                 },
             }
         }
+        self.read_item_end = self.read_item_end.max(items.len() + 1);
         false
     }
 
@@ -1500,7 +1511,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                 shown = true;
                 true
             } else if clusters.contains(&cluster) {
-                data.shaped_text.restore_cluster(cluster, saved);
+                alloc::sync::Arc::make_mut(&mut data.shaped_text).restore_cluster(cluster, saved);
                 false
             } else {
                 true
@@ -1515,12 +1526,13 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                 for index in core::iter::once(left).chain(right) {
                     let part = &data.broken_forms[index];
                     let cluster = part.clusters.start;
-                    let saved = data.shaped_text.set_fragment_placeholder(cluster, part.layout.full_width());
+                    let width = part.layout.full_width();
+                    let saved = data.shaped_text_mut().set_fragment_placeholder(cluster, width);
                     data.active_forms.push((shy.cluster, index, saved));
                 }
             }
             if !shown
-                && let Some(saved) = data.shaped_text.show_hyphen(shy.cluster, shy.glyph.as_slice(), shy.keep, shy.rtl)
+                && let Some(saved) = data.shaped_text_mut().show_hyphen(shy.cluster, shy.glyph.as_slice(), shy.keep, shy.rtl)
             {
                 data.shown_hyphens.push((shy.cluster, saved, shy.replacement.map(|index| (index, shy.keep))));
                 shown = true;
@@ -1530,8 +1542,11 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             }
         }
         // pyro: the line's tabs take the advances that reach their stops.
-        for (cluster, advance) in self.state.line.tabs.drain(..) {
-            self.layout.data.shaped_text.set_cluster_advance(cluster, advance);
+        if !self.state.line.tabs.is_empty() {
+            let shaped = self.layout.data.shaped_text_mut();
+            for (cluster, advance) in self.state.line.tabs.drain(..) {
+                shaped.set_cluster_advance(cluster, advance);
+            }
         }
         // pyro: and its edges their fullwidth punctuation trimming.
         if let Some((cluster, dx, d_advance)) = self.state.line.start_trim.take() {
@@ -1695,12 +1710,13 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             if cluster < self.state.cluster_idx {
                 return true;
             }
-            data.shaped_text.restore_cluster(cluster, saved);
+            alloc::sync::Arc::make_mut(&mut data.shaped_text).restore_cluster(cluster, saved);
             false
         });
         while data.active_forms.last().is_some_and(|entry| entry.0 >= self.state.cluster_idx) {
             let (_, index, saved) = data.active_forms.pop().unwrap();
-            data.shaped_text.restore_cluster(data.broken_forms[index].clusters.start, saved);
+            let start = data.broken_forms[index].clusters.start;
+            alloc::sync::Arc::make_mut(&mut data.shaped_text).restore_cluster(start, saved);
         }
         self.lines.truncate(self.state.lines);
         self.lines.line_items.truncate(self.state.items);
@@ -1759,6 +1775,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             if self.resumable {
                 let mut start = self.state.line_start();
                 start.read_end = self.read_end;
+                start.read_item_end = self.read_item_end;
                 self.lines.line_starts.push(start);
             }
         }
@@ -1787,13 +1804,17 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         // Iterate over remaining runs in the Layout
         let item_count = self.layout.data.items.len();
         while self.state.item_idx < item_count {
+            self.read_item_end = self.read_item_end.max(self.state.item_idx + 1);
             let item = &self.layout.data.items[self.state.item_idx];
 
             match item.kind {
                 LayoutItemKind::InlineBox => {
-                    // Inline boxes are sized by the caller: no line is kept past one.
-                    self.read_end = u32::MAX;
                     let inline_box = &self.layout.data.inline_boxes[item.index].inline_box;
+                    if !inline_box.kind.is_span_edge() {
+                        // Non-edge inline boxes are sized by the caller: no line is kept past one.
+                        self.read_end = u32::MAX;
+                        self.read_item_end = usize::MAX;
+                    }
 
                     // In-flow boxes are aligned relative to their containing style's span box
                     // (see `append_aligned_inline_box_to_line`). Out-of-flow boxes are not in-flow
@@ -2310,6 +2331,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         }
         // The end of the content was read.
         self.read_end = u32::MAX;
+        self.read_item_end = usize::MAX;
         self.done = true;
         self.start_new_line(BreakReason::None, max_advance, line_indent)
     }
