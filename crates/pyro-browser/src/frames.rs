@@ -3291,7 +3291,7 @@ impl Browser {
             let mut cancelled = host.lazy_cancelled.borrow_mut();
             cancelled.iter().position(|k| *k == key).map(|i| cancelled.remove(i)).is_some()
         };
-        let Some(frame) = host.frame(key).filter(|f| &f.loader_id == loader) else { return };
+        let Some(frame) = host.frame(key).filter(|f| &f.loader_id == loader || f.unreachable.is_some()) else { return };
         let Some(owner) = frame.owner else { return };
         let Some(parent) = frame.parent.as_ref().and_then(|id| host.key(id)).and_then(|key| host.frame(key)) else {
             return;
@@ -3433,7 +3433,8 @@ impl Browser {
                     }
                 });
                 Ok(())
-            } else if host.nav(key).is_some_and(|nav| {
+            } else if frame.unreachable.is_none()
+                && host.nav(key).is_some_and(|nav| {
                 // The container's document initiates: one of another origin than the frame's
                 // document does not make the frame's own URL a replace (it cannot see it).
                 let source =

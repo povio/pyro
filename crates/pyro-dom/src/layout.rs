@@ -6136,6 +6136,9 @@ impl Layout {
             if (x, y) != (0, 0) {
                 self.element_scroll.insert(el, (x, y));
                 self.scroll_generation = self.scroll_generation.wrapping_add(1);
+                if !self.initial_target_moves.contains(&ScrollTarget::Container(el)) {
+                    self.initial_target_moves.push(ScrollTarget::Container(el));
+                }
                 moved = true;
             }
         }
@@ -6151,7 +6154,12 @@ impl Layout {
             });
             if mandatory {
                 self.viewport_initially_snapped = true;
-                moved |= self.window_scroll_to(dom, Some(0), Some(0));
+                if self.window_scroll_to(dom, Some(0), Some(0)) {
+                    if !self.initial_target_moves.contains(&ScrollTarget::Viewport) {
+                        self.initial_target_moves.push(ScrollTarget::Viewport);
+                    }
+                    moved = true;
+                }
             }
         }
         moved

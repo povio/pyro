@@ -258,7 +258,12 @@ fn at_edge(page: &PageDom, dom: &Dom, host: NodeId, p: Point, backward: bool) ->
             return Some((p, p));
         }
         let edge = editable_edge(dom, (candidate, if backward { len(dom, candidate) } else { 0 }), !backward);
-        if !rendered(page, dom, edge.0) || (is_text(dom, edge.0) && len(dom, edge.0) == 0) {
+        let collapsed_inter_block_ws = is_text(dom, edge.0)
+            && block_of(dom, edge.0, host) != block_of(dom, p.0, host)
+            && super::whitespace::collapses(page, dom, edge.0)
+            && dom.char_data(edge.0).ok().is_some_and(|s| !s.is_empty() && s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')))
+            && page.layout().text_rect(dom, edge.0).is_none_or(|r| r.width == 0.0);
+        if !rendered(page, dom, edge.0) || (is_text(dom, edge.0) && len(dom, edge.0) == 0) || collapsed_inter_block_ws {
             skipped = true;
             node = edge.0;
             sibling = None;

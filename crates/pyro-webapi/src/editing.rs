@@ -1442,11 +1442,29 @@ fn merge_blocks(page: &PageDom, dom: &mut Dom, host: NodeId, from: Point, to: Po
         paragraph_join::join_first_line(page, dom, host, second, first, None, from)?;
     } else {
         // A single complete paragraph can move its existing nodes, keeping
-        // their identities, attributes and formatting elements.
+        // their identities, attributes and formatting elements. Stop before any
+        // unrendered element (e.g. `visibility: hidden` form control) so it
+        // remains in `second` (Chromium).
+        let mut stopped_hidden = false;
         while let Some(child) = dom.first_child(second).ok()? {
+            if dom.node_type(child).ok() == Some(NodeType::Element) && !target_range::rendered(page, dom, child) {
+                stopped_hidden = true;
+                break;
+            }
             dom.append_child(first, child).ok()?;
         }
-        dom.remove_node(second).ok()?;
+        if dom.child_count(second).ok() == Some(0) {
+            dom.remove_node(second).ok()?;
+        } else if stopped_hidden {
+            if let Ok(Some(ws)) = dom.next_sibling(first) {
+                if is_text(dom, ws)
+                    && dom.next_sibling(ws).ok().flatten() == Some(second)
+                    && dom.char_data(ws).ok().is_some_and(|s| s.bytes().all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c')))
+                {
+                    let _ = dom.remove_node(ws);
+                }
+            }
+        }
     }
     if let Some(br) = trailing {
         dom.remove_node(br).ok()?;
