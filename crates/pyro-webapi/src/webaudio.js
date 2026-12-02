@@ -16,7 +16,7 @@
 // clock skips ahead. The destination result is dropped.
 (natives => {
   'use strict';
-  const { decode, activated, timer, clearTimer: clearClock, audioWorklet: makeAudioWorklet, secureContext, mediaBlocked, fullyActive, foreignOutputTimestamp, makeAudioTrack, streamTrackSource, outputDeviceIds, speakerSelectionAllowed } = natives;
+  const { decode, activated, timer, clearTimer: clearClock, audioWorklet: makeAudioWorklet, secureContext, mediaBlocked, fullyActive, foreignOutputTimestamp, makeAudioTrack, streamTrackSource, outputDeviceIds, speakerSelectionAllowed, mediaElementAudio } = natives;
   const apply = Reflect.apply;
   const ET = EventTarget;
   const dispatch = ET.prototype.dispatchEvent;
@@ -2184,7 +2184,63 @@
       const n = nodeOf(this);
       n.mediaElement = el;
       applyNodeOptions(this, readNodeOptions(options, 'MediaElementAudioSourceNode'));
-      n.process = () => silentBus(n.blockSize);
+      n.pcmSrc = null;
+      n.pcm = null;
+      n.pcmPos = 0;
+      const drainOnEnd = () => {
+        const c = ctxOf(context);
+        if (c.state !== 'running' || !c.pumpOn || el.loop) return;
+        const src = el.currentSrc || el.src || '';
+        if (n.pcm === null || n.pcmSrc !== src) {
+          n.pcm = mediaElementAudio(el, c.rate) || false;
+          n.pcmSrc = src;
+          n.pcmPos = 0;
+        }
+        if (!n.pcm || !n.pcm.length || !n.pcm[0].length) return;
+        const rem = n.pcm[0].length - n.pcmPos;
+        if (rem <= 0) return;
+        const need = ceil(rem / n.blockSize) + 16;
+        c.graphEpoch = (c.graphEpoch ?? 0) + 1;
+        n.draining = true;
+        try {
+          for (let i = 0; i < need; i++) {
+            renderBlock(c, c.rendered);
+            c.rendered += c.quantum;
+          }
+        } finally {
+          n.draining = false;
+        }
+        flushEnded(c);
+      };
+      el.addEventListener('ended', drainOnEnd);
+      n.process = () => {
+        const src = el.currentSrc || el.src || '';
+        const draining = el.ended && !el.loop && n.pcm && n.pcmSrc === src && (n.draining || n.pcmPos > 0) && n.pcmPos < n.pcm[0].length;
+        if (!draining && (el.paused || el.ended || el.readyState < 2)) return silentBus(n.blockSize);
+        if (n.pcm === null || n.pcmSrc !== src) {
+          const rate = ctxOf(context).rate;
+          n.pcm = mediaElementAudio(el, rate) || false;
+          n.pcmSrc = src;
+          n.pcmPos = el.currentTime >= 0.5 ? Math.floor(el.currentTime * rate) : 0;
+        }
+        if (!n.pcm || !n.pcm.length || !n.pcm[0].length) return silentBus(n.blockSize);
+        const len = n.pcm[0].length;
+        if (!el.loop && n.pcmPos >= len) return silentBus(n.blockSize);
+        const out = [];
+        for (let c = 0; c < n.pcm.length; c++) {
+          const ch = n.pcm[c];
+          const buf = new Float32Array(n.blockSize);
+          for (let i = 0; i < n.blockSize; i++) {
+            const idx = n.pcmPos + i;
+            if (idx < len) buf[i] = ch[idx];
+            else if (el.loop) buf[i] = ch[idx % len];
+          }
+          out.push(buf);
+        }
+        n.pcmPos += n.blockSize;
+        if (el.loop && len > 0) n.pcmPos %= len;
+        return out;
+      };
     }
     get mediaElement() { return nodeOf(this).mediaElement; }
   }
@@ -2376,6 +2432,9 @@
       }
       // StructuredSerialize of the options (a DataCloneError for what cannot be cloned).
       const record = { numberOfInputs: inputs, numberOfOutputs: outputs };
+      if (inherited.channelCount !== undefined) record.channelCount = inherited.channelCount;
+      if (inherited.channelCountMode !== undefined) record.channelCountMode = inherited.channelCountMode;
+      if (inherited.channelInterpretation !== undefined) record.channelInterpretation = inherited.channelInterpretation;
       if (counts !== null) record.outputChannelCount = counts;
       if (data !== null) record.parameterData = data;
       if (processorOptions !== undefined) record.processorOptions = processorOptions;

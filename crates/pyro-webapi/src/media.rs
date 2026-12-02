@@ -194,6 +194,8 @@ struct MediaState {
     /// Whether every response this load fetched may be read back (not of another origin without CORS): kept per
     /// load, whatever decoders the build has, for `captureStream()` (the capture of a tainted resource is black).
     response_clean: bool,
+    /// Raw bytes of a clean audio-bearing media resource, for `MediaElementAudioSourceNode`.
+    audio_bytes: Option<Bytes>,
 }
 
 /// A `<video>`'s resource, kept to decode frames from: the bytes until the
@@ -269,6 +271,7 @@ impl Default for MediaState {
             stream_wait: None,
             stream_meta_wait: None,
             response_clean: true,
+            audio_bytes: None,
         }
     }
 }
@@ -1071,6 +1074,7 @@ fn load(page: &Rc<PageDom>, node: NodeId) {
         st.stream_wait = None;
         st.stream_meta_wait = None;
         st.response_clean = true;
+        st.audio_bytes = None;
     });
     update_pin(page, node);
     // The show poster flag is set again: no cue stays active.
@@ -1495,10 +1499,16 @@ fn fetched(
             // A video track a decoder of this build may read: its bytes
             // stay for the frames (decoded on first use).
             let decoders = pyro_media::video::AV1 || pyro_media::video::H264 || pyro_media::video::VPX;
-            if let Some((bytes, clean)) = body.filter(|_| decoders && info.video.is_some() && is_video(page, node)) {
-                with(page, node, |st| {
-                    st.frames = Some(Box::new(VideoFrames { bytes: Some(Bytes::from(bytes)), player: None, clean }))
-                });
+            if let Some((bytes, clean)) = body {
+                let bytes = Bytes::from(bytes);
+                if clean && info.audio {
+                    with(page, node, |st| st.audio_bytes = Some(bytes.clone()));
+                }
+                if decoders && info.video.is_some() && is_video(page, node) {
+                    with(page, node, |st| {
+                        st.frames = Some(Box::new(VideoFrames { bytes: Some(bytes), player: None, clean }))
+                    });
+                }
             }
             media_ready(page, node, generation, info)
         }
@@ -1579,6 +1589,17 @@ fn loaded_data(page: &Rc<PageDom>, node: NodeId, generation: u32) {
     if fire(page, node, generation, "loadeddata") {
         past_current_data(page, node, generation);
     }
+}
+
+/// Returns the raw bytes of a CORS-clean audio-bearing `HTMLMediaElement` for `MediaElementAudioSourceNode`.
+pub(crate) fn clean_audio_bytes(s: &Scope<'_>, value: Value<'_>) -> Option<Bytes> {
+    let n = s.unwrap::<crate::node::Node>(value)?;
+    peek(n.page(), n.id, |st| {
+        if !st.response_clean || st.ready < HAVE_METADATA {
+            return None;
+        }
+        st.audio_bytes.clone()
+    })
 }
 
 /// media_stream.js: the frame (straight RGBA, `w` x `h`) the element's `srcObject` MediaStream

@@ -451,7 +451,10 @@ fn matroska(body: &[u8]) -> Probe {
     if id != EBML {
         return Err(ProbeError::Unrecognized);
     }
-    let doc_type = elements(header).find(|(id, _)| *id == DOC_TYPE).map(|(_, v)| v).unwrap_or(b"matroska");
+    let mut doc_type = elements(header).find(|(id, _)| *id == DOC_TYPE).map(|(_, v)| v).unwrap_or(b"matroska");
+    while let Some(stripped) = doc_type.strip_suffix(&[0]) {
+        doc_type = stripped;
+    }
     let webm = match doc_type {
         b"webm" => true,
         b"matroska" => false,
