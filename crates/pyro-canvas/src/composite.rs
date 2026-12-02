@@ -303,25 +303,70 @@ pub(crate) fn blur_box(sigma: f64, side: usize) -> usize {
 }
 
 fn blur(alpha: &mut [f32], w: usize, h: usize, sigma: f64) {
-    let d = blur_box(sigma, w.max(h));
-    if d == 0 {
+    if !(sigma > 0.0) || w == 0 || h == 0 {
         return;
     }
-    // W3C Filter Effects §feGaussianBlur: for even `d`, pass 1 is centered at
-    // `[i - d/2, i + d/2 - 1]`, pass 2 at `[i - (d/2 - 1), i + d/2]` (cancelling the
-    // half-pixel shift), and pass 3 has width `d + 1` centered at `[i - d/2, i + d/2]`.
-    let passes = if d % 2 == 1 {
-        let half = d / 2;
-        [(half, half), (half, half), (half, half)]
-    } else {
-        let half = d / 2;
-        [(half, half - 1), (half - 1, half), (half, half)]
-    };
-    for &(before, after) in &passes {
-        box_blur(alpha, w, h, before, after, true);
+    // Exact separable 1D Gaussian blur for moderate sigmas (matches HTML Canvas
+    // shadowBlur Gaussian spec without triple-box-blur quantization error).
+    if sigma <= 32.0 {
+        let radius = (sigma * 3.0).ceil().max(1.0) as usize;
+        let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
+        let mut kernel = Vec::with_capacity(radius * 2 + 1);
+        let mut sum = 0.0f64;
+        for i in -(radius as isize)..=(radius as isize) {
+            let v = (-(i * i) as f64 * inv_2s2).exp();
+            kernel.push(v as f32);
+            sum += v;
+        }
+        let inv_sum = (1.0 / sum) as f32;
+        for k in &mut kernel {
+            *k *= inv_sum;
+        }
+        gaussian_1d(alpha, w, h, &kernel, radius, true);
+        gaussian_1d(alpha, w, h, &kernel, radius, false);
+        return;
     }
-    for &(before, after) in &passes {
-        box_blur(alpha, w, h, before, after, false);
+    let d = blur_box(sigma, w.max(h));
+    if d > 0 {
+        if d % 2 == 1 {
+            let half = d / 2;
+            for _ in 0..3 {
+                box_blur(alpha, w, h, half, half, d, true);
+                box_blur(alpha, w, h, half, half, d, false);
+            }
+        } else {
+            // W3C Filter Effects §feGaussianBlur even-d symmetric 3-pass sequence.
+            let half = d / 2;
+            box_blur(alpha, w, h, half, half - 1, d, true);
+            box_blur(alpha, w, h, half - 1, half, d, true);
+            box_blur(alpha, w, h, half, half, d + 1, true);
+            box_blur(alpha, w, h, half, half - 1, d, false);
+            box_blur(alpha, w, h, half - 1, half, d, false);
+            box_blur(alpha, w, h, half, half, d + 1, false);
+        }
+    }
+}
+
+fn gaussian_1d(data: &mut [f32], w: usize, h: usize, kernel: &[f32], radius: usize, horizontal: bool) {
+    let (lines, len, stride, step) = if horizontal { (h, w, w, 1) } else { (w, h, 1, w) };
+    let mut line = vec![0f32; len];
+    let r = radius as isize;
+    let len_i = len as isize;
+    for l in 0..lines {
+        let base = l * stride;
+        for (i, v) in line.iter_mut().enumerate() {
+            *v = data[base + i * step];
+        }
+        for i in 0..len {
+            let ii = i as isize;
+            let lo = (ii - r).max(0);
+            let hi = (ii + r).min(len_i - 1);
+            let mut acc = 0.0f32;
+            for j in lo..=hi {
+                acc += line[j as usize] * kernel[(j - ii + r) as usize];
+            }
+            data[base + i * step] = acc;
+        }
     }
 }
 
@@ -339,10 +384,9 @@ fn colorize(alpha: &[f32], shadow: &Shadow) -> Vec<u8> {
     out
 }
 
-/// A box blur with window `[i - before, i + after]` along rows (`horizontal`) or columns,
-/// with a running sum: O(pixels) whatever the window width.
-fn box_blur(data: &mut [f32], w: usize, h: usize, before: usize, after: usize, horizontal: bool) {
-    let d = before + after + 1;
+/// A box blur of window `[i - before, i + after]` divided by `d` along rows
+/// (`horizontal`) or columns, with a running sum: O(pixels) whatever `d`.
+fn box_blur(data: &mut [f32], w: usize, h: usize, before: usize, after: usize, d: usize, horizontal: bool) {
     let (lines, len, stride, step) = if horizontal { (h, w, w, 1) } else { (w, h, 1, w) };
     let mut line = vec![0f32; len];
     for l in 0..lines {

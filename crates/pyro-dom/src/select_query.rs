@@ -858,7 +858,10 @@ impl<'a> Cx<'a> {
     fn compound(&self, c: &Compound, e: &ElementData) -> bool {
         let html = || self.html_doc && e.is_html();
         if let Some(n) = &c.local {
-            if e.name.local != *n.pick(html) {
+            let want = n.pick(html);
+            if e.name.local != *want
+                && !(self.html_doc && e.name.ns == ns!(svg) && e.name.local.eq_ignore_ascii_case(want))
+            {
                 return false;
             }
         }
@@ -1037,7 +1040,10 @@ impl Dom {
                         let w = walk[cur as usize];
                         if (w.sum & crate::dom::SUM_NAME) == sum_name {
                             if let NodeKind::Element(e) = &self.n(cur).kind {
-                                if e.name.local == *local && !found(cur) {
+                                if (e.name.local == *local
+                                    || (cx.html_doc && e.name.ns == ns!(svg) && e.name.local.eq_ignore_ascii_case(local)))
+                                    && !found(cur)
+                                {
                                     return;
                                 }
                             }
@@ -1068,7 +1074,11 @@ impl Dom {
                         let w = walk[cur as usize];
                         if (w.sum & crate::dom::SUM_NAME) == sum_name && (w.sum & sum_class) == sum_class {
                             if let NodeKind::Element(e) = &self.n(cur).kind {
-                                if e.name.local == *local && e.classes().contains(class) && !found(cur) {
+                                if (e.name.local == *local
+                                    || (cx.html_doc && e.name.ns == ns!(svg) && e.name.local.eq_ignore_ascii_case(local)))
+                                    && e.classes().contains(class)
+                                    && !found(cur)
+                                {
                                     return;
                                 }
                             }

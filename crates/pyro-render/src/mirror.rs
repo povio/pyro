@@ -126,6 +126,10 @@ pub(crate) struct Mirror {
     /// Canvas and video elements given a bitmap by [`Mirror::set_canvases`],
     /// with it and, for a video, the poster image it replaced.
     canvases: Vec<CanvasEntry>,
+    /// External SVG `<image>`/`<feImage>` hrefs whose async fetch was still in flight.
+    pub(crate) pending_svg_images: Vec<String>,
+    /// External SVG `<use>` sprite hrefs whose async fetch was still in flight.
+    pub(crate) pending_sprites: Vec<String>,
     /// Styles and selector caches of `display: none` subtrees resolved on
     /// demand (`getComputedStyle`), kept until the embedder's next sync
     /// ([`crate::Renderer::clear_undisplayed`]).
@@ -312,6 +316,8 @@ impl Mirror {
             scrolled: Vec::new(),
             stuck: Vec::new(),
             canvases: Vec::new(),
+            pending_svg_images: Vec::new(),
+            pending_sprites: Vec::new(),
             undisplayed: Default::default(),
             transition_old_styles: Default::default(),
             transition_old_classes: Default::default(),

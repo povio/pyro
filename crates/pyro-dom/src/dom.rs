@@ -61,7 +61,12 @@ pub(crate) fn summary(kind: &NodeKind) -> u32 {
 /// [`summary`]'s name bits (and element bit) for an element named `local`.
 #[inline]
 pub(crate) fn name_hash(local: &markup5ever::LocalName) -> u32 {
-    SUM_ELEMENT | (mix(local.get_hash()) >> 49) as u32
+    let h = if local.bytes().any(|b| b.is_ascii_uppercase()) {
+        markup5ever::LocalName::from(local.to_ascii_lowercase()).get_hash()
+    } else {
+        local.get_hash()
+    };
+    SUM_ELEMENT | (mix(h) >> 49) as u32
 }
 
 /// The bit of [`summary`]'s class filter that class `class` sets.

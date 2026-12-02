@@ -675,7 +675,12 @@ impl Surface {
     /// (user space). `src` is clipped to the image, `dst` with it.
     pub fn draw_image(&mut self, image: &Bitmap, src: Rect, dst: Rect, state: &DrawState<'_>) {
         let size = (f64::from(image.width()), f64::from(image.height()));
-        let Some((dst, to_dst)) = image_placement(size, src, dst) else { return };
+        let Some((dst, mut to_dst)) = image_placement(size, src, dst) else { return };
+        if !state.smoothing {
+            // Break exact half-pixel ties downward when nearest-neighbor sampling
+            // (matches Skia/Blink, e.g. WPT drawimage_canvas scenario 12).
+            to_dst = Affine::translate((1e-5, 1e-5)) * to_dst;
+        }
         let pattern = Pattern { image: image.clone(), repeat_x: false, repeat_y: false, transform: to_dst };
         let paint = Paint::Pattern(Arc::new(pattern));
         let t = state.transform;
@@ -1013,7 +1018,10 @@ fn shadow_source(
     let side = u32::from(w.max(h));
     // Room for the blur (three box passes of `composite::blur_box` each),
     // bounded so the bitmap stays a valid canvas size.
-    let reach = (composite::blur_box(shadow.blur / 2.0, usize::try_from(side).unwrap_or(usize::MAX)) * 3 / 2 + 1) as u32;
+    let sigma = shadow.blur / 2.0;
+    let box_reach = (composite::blur_box(sigma, usize::try_from(side).unwrap_or(usize::MAX)) * 3 / 2 + 1) as u32;
+    let gauss_reach = if sigma > 0.0 && sigma <= 32.0 { (sigma * 3.0).ceil() as u32 + 1 } else { 0 };
+    let reach = box_reach.max(gauss_reach);
     let room = (MAX_SIDE - side) / 2;
     let mut pad = reach.min(room);
     while pad > 0 && !valid_size(u32::from(w) + 2 * pad, u32::from(h) + 2 * pad) {

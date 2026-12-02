@@ -366,6 +366,10 @@ pub(crate) struct Bridge {
 }
 
 impl Bridge {
+    pub(crate) fn fetcher(&self) -> Arc<dyn Fetcher> {
+        self.provider.fetcher.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
     pub(crate) fn new(snap: &Snapshot, fetcher: Arc<dyn Fetcher>, cache: Cache) -> Bridge {
         Self::new_inner(snap, fetcher, cache, false, false)
     }

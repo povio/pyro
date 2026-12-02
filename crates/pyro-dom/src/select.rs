@@ -801,7 +801,12 @@ impl selectors::Element for ElemRef<'_> {
         self.data().is_html() && self.dom.is_html_doc(self.dom.n(self.idx).owner_doc)
     }
     fn has_local_name(&self, name: &CssLocalName) -> bool {
-        self.data().name.local == name.0
+        if self.data().name.local == name.0 {
+            return true;
+        }
+        self.dom.is_html_doc(self.dom.n(self.idx).owner_doc)
+            && self.data().name.ns == ns!(svg)
+            && self.data().name.local.eq_ignore_ascii_case(&name.0)
     }
     fn has_namespace(&self, ns: &Namespace) -> bool {
         &self.data().name.ns == ns
