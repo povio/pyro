@@ -1204,6 +1204,31 @@ impl Geometry {
         }
     }
 
+    pub(crate) fn transition_inline_rect(
+        &self,
+        doc: &BaseDocument,
+        id: NodeId,
+        root: Option<NodeId>,
+    ) -> Option<Rect> {
+        if Some(id) == root {
+            return None;
+        }
+        let node = doc.get_node(id)?;
+        let bounds = node.final_layout().size;
+        if node.is_split_inline() {
+            let mut rect = self.inline_union(doc, id);
+            if let Some(lb) = self.laid_out(doc, id) {
+                let own = Rect::new(lb.x, lb.y, lb.x + lb.width, lb.y + lb.height);
+                rect = Some(rect.map_or(own, |r| r.union(own)));
+            }
+            rect.filter(|r| r.width() > 0.0 || r.height() > 0.0)
+        } else if bounds.width == 0.0 && bounds.height == 0.0 {
+            self.inline_union(doc, id).filter(|r| r.width() > 0.0 || r.height() > 0.0)
+        } else {
+            None
+        }
+    }
+
     pub(crate) fn inline_union(&self, doc: &BaseDocument, id: NodeId) -> Option<Rect> {
         let (top, bottom) = inline_block_growth(doc, id);
         let mut acc: Option<Rect> = None;

@@ -2389,11 +2389,7 @@ impl Renderer {
             if name.len() > 1024 { return false; }
             let Some(node) = doc.get_node(id) else { return false; };
             let size = node.final_layout().size;
-            let inline_rect = if size.width == 0.0 && size.height == 0.0 && Some(id) != document_root {
-                geom.inline_union(doc, id).filter(|r| r.width() > 0.0 || r.height() > 0.0)
-            } else {
-                None
-            };
+            let inline_rect = geom.transition_inline_rect(doc, id, document_root);
             let mut transform = Affine::IDENTITY;
             if let Some(r) = inline_rect {
                 transform = Affine::translate((r.x0 * scale, r.y0 * scale));

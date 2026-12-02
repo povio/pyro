@@ -167,11 +167,7 @@ fn record_live(doc: &mut BaseDocument, targets: &[Option<NodeId>], phases:&[(f64
     let mut inline_rects = Vec::with_capacity(ids.len());
     for id in &ids {
         let bounds = doc.get_node(*id)?.final_layout().size;
-        let inline_rect = if bounds.width == 0.0 && bounds.height == 0.0 && Some(*id) != root {
-            geom.inline_union(doc, *id).filter(|r| r.width() > 0.0 || r.height() > 0.0)
-        } else {
-            None
-        };
+        let inline_rect = geom.transition_inline_rect(doc, *id, root);
         let size = if Some(*id) == root {
             (viewport.0 as f64, viewport.1 as f64)
         } else if let Some(r) = inline_rect {
