@@ -20,6 +20,7 @@ jobs:
       version: ${{ steps.release.outputs.version }}
       dist-tag: ${{ steps.release.outputs.dist-tag }}
       layout: ${{ steps.layout.outputs.layout }}
+      pgo: ${{ steps.pgo.outputs.pgo }}
     steps:
       - uses: actions/checkout@v6
       - uses: oven-sh/setup-bun@v2
@@ -51,6 +52,21 @@ jobs:
           esac
           echo "npm layout: $layout"
           echo "layout=$layout" >> "$GITHUB_OUTPUT"
+      # Full PGO builds on final releases (`latest`); release candidates (`next`) use plain release builds
+      # with sccache to cut RC turnaround from ~60 min to ~15 min. Set PYRO_RC_PGO=true to force PGO on RCs.
+      - name: Choose PGO mode
+        id: pgo
+        env:
+          DIST_TAG: ${{ steps.release.outputs.dist-tag }}
+          FORCE_RC_PGO: ${{ vars.PYRO_RC_PGO }}
+        run: |
+          if [ "$DIST_TAG" = latest ] || [ "$FORCE_RC_PGO" = true ]; then
+            pgo=true
+          else
+            pgo=false
+          fi
+          echo "pgo: $pgo (dist-tag=$DIST_TAG)"
+          echo "pgo=$pgo" >> "$GITHUB_OUTPUT"
       - name: Update workspace versions in the Rust lockfile
         run: cargo update --workspace
       - name: Write the artifact manifest
@@ -232,13 +248,34 @@ jobs:
           name: patched-jsc
           path: patched-jsc
       - name: Build browser (PGO)
+        if: needs.release.outputs.pgo == 'true'
         uses: ./.github/actions/pgo-build
       - name: Build comparison worker against the patched JavaScriptCore
+        if: needs.release.outputs.pgo == 'true'
         run: |
           # Keep the artifact local to this job; other runners may share this Mac's home directory.
           export PYRO_JSC_DIR="$GITHUB_WORKSPACE/patched-jsc"
           cargo build --locked --release --package pyro-render
           cp target/aarch64-apple-darwin/release-pgo/pyro target/release/pyro
+      - uses: ./.github/actions/rust-setup
+        if: needs.release.outputs.pgo != 'true'
+        id: rust
+        with:
+          cache-key: release-registry-macos-arm64
+          save-cache: 'true'
+      - name: Build browser and comparison worker against the patched JavaScriptCore (non-PGO RC)
+        if: needs.release.outputs.pgo != 'true'
+        env:
+          SCCACHE_GHA_ENABLED: 'true'
+          RUSTC_WRAPPER: sccache
+        run: |
+          export PYRO_JSC_DIR="$GITHUB_WORKSPACE/patched-jsc"
+          cargo build --locked --release --package pyro --package pyro-render --features render
+      - name: Compiler-cache stats and shutdown
+        if: always() && needs.release.outputs.pgo != 'true' && steps.rust.outcome == 'success'
+        run: |
+          sccache --show-stats || true
+          sccache --stop-server || true
       - name: Verify and stage binaries
         env:
           VERSION: ${{ needs.release.outputs.version }}
@@ -288,7 +325,7 @@ jobs:
       arch: x64
       release: true
       version: ${{ needs.release.outputs.version }}
-      pgo: true
+      pgo: ${{ needs.release.outputs.pgo == 'true' }}
 
   linux-arm64:
     needs: release
@@ -297,7 +334,7 @@ jobs:
       arch: arm64
       release: true
       version: ${{ needs.release.outputs.version }}
-      pgo: true
+      pgo: ${{ needs.release.outputs.pgo == 'true' }}
 
   # The JavaScriptCore source asset and the notices the fork archive ships.
   jsc-source:
