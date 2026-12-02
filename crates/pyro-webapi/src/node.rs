@@ -2788,7 +2788,7 @@ impl JsClass for Document {
         });
         def.method("caretRangeFromPoint", 0, crate::editing_globals::caret_range_from_point);
         def.method("caretPositionFromPoint", 2, crate::editing_globals::caret_position_from_point);
-        def.method("open", 0, crate::html::document_open);
+        def.method_this("open", 0, crate::html::document_open);
         def.method("close", 0, |s, n, _a| crate::html::document_close(s, n));
         def.method("write", 0, |s, n, a| crate::html::document_write(s, n, a, false));
         def.method("writeln", 0, |s, n, a| crate::html::document_write(s, n, a, true));

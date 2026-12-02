@@ -1478,6 +1478,9 @@ fn bar_prop<'s>(s: &Scope<'s>, page: &Rc<PageDom>, slot: u64) -> JsResult<Value<
         return Ok(existing.value());
     }
     let obj = s.wrap::<BarProp>(std::cell::RefCell::new(Rc::downgrade(page)), Some(key))?;
+    if let Some(slot_entry) = page.bar_props.borrow_mut().get_mut((slot.saturating_sub(5)) as usize) {
+        *slot_entry = Some(pyro_js::Persistent::new(s, obj.value()));
+    }
     Ok(obj.value())
 }
 

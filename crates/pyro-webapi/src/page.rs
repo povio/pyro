@@ -281,6 +281,7 @@ pub struct PageDom {
     window_chrome: Cell<(bool, i32, i32)>,
     script_closable: Cell<bool>,
     window_closed: Cell<bool>,
+    pub(crate) bar_props: Rc<RefCell<[Option<Persistent>; 6]>>,
     /// Each realm's original `Object.defineProperty` ([Replaceable] setters).
     pub(crate) define_properties: RefCell<FxHashMap<RealmId, Persistent>>,
     /// MessagePorts whose peer was collected; their pins are reconciled at
@@ -1303,6 +1304,7 @@ impl PageDom {
             window_chrome: Cell::default(),
             script_closable: Cell::new(false),
             window_closed: Cell::new(false),
+            bar_props: Rc::new(RefCell::new([None, None, None, None, None, None])),
             frame_resize_queued: Cell::new(false),
             frame_resize_next: Cell::new(None),
             frame_resize_wake: Cell::new(false),
@@ -1893,6 +1895,12 @@ impl PageDom {
     pub fn dispose(&self) {
         if self.disposed.replace(true) {
             return;
+        }
+        // Snapshot the document's origin before hooks are dropped so non-active documents (e.g.
+        // navigated-away iframes) still know their origin for `document.open()` checks.
+        if self.origin_key_override.borrow().is_none() {
+            let key = self.origin_key();
+            *self.origin_key_override.borrow_mut() = Some(key);
         }
         // Reports the document queued in this task still go out (`reporting_store`).
         crate::csp_report::flush_pending(self);

@@ -146,6 +146,9 @@ pub struct PopupState {
     /// The origin and document base URL of the document that asked this popup to navigate to an
     /// `about:blank` URL (`popup.location`, `window.open`), taken by that navigation's commit.
     navigator_about_base: RefCell<Option<(String, String, String)>>,
+    /// Cached BarProp objects of the popup's last attached document so they stay reachable with
+    /// `visible === false` after the popup is closed and discarded.
+    bar_props: RefCell<Option<Rc<RefCell<[Option<pyro_js::Persistent>; 6]>>>>,
 }
 
 impl std::fmt::Debug for PopupState {
@@ -223,6 +226,7 @@ impl PopupTicket {
             document_pip: Cell::new(false),
             navigator_csp: RefCell::new(None),
             navigator_about_base: RefCell::new(None),
+            bar_props: RefCell::new(None),
         });
         (Rc::new(Self(state.clone())), state)
     }
@@ -267,6 +271,9 @@ impl PopupTicket {
     pub fn opener_cleared(&self) -> bool {
         self.0.opener_cleared.get() || self.0.severed.get()
     }
+    pub fn clear_opener(&self) {
+        self.0.opener_cleared.set(true);
+    }
 
     /// The popup's top-level frame navigated to a document in a new browsing context group
     /// (Cross-Origin-Opener-Policy): the opener's WindowProxy for it reports a closed window from
@@ -284,6 +291,7 @@ impl PopupTicket {
     /// one), through which the opener's stand-in reaches the popup.
     pub fn attach_page(&self, page: &Rc<PageDom>) {
         *self.0.page.borrow_mut() = Rc::downgrade(page);
+        *self.0.bar_props.borrow_mut() = Some(page.bar_props.clone());
         self.0.attached.set(true);
     }
 
@@ -714,6 +722,25 @@ impl JsClass for PopupWindow {
         for name in ["top", "parent"] {
             def.getter(name, |s, d| if d.popup.is_discarded() { Ok(s.null()) } else { wrap_popup(s, &d.page, &d.popup) });
         }
+        // Preserve BarProp identity after a popup is closed and discarded (visible becomes false).
+        macro_rules! popup_bar_prop {
+            ($name:literal, $idx:expr) => {
+                def.getter($name, |s, d| {
+                    if let Some(props) = d.popup.bar_props.borrow().as_ref() {
+                        if let Some(prop) = props.borrow().get($idx).and_then(|p| p.as_ref()) {
+                            return Ok(s.rehome(prop.get(s)));
+                        }
+                    }
+                    Ok(s.undefined())
+                });
+            };
+        }
+        popup_bar_prop!("locationbar", 0);
+        popup_bar_prop!("menubar", 1);
+        popup_bar_prop!("personalbar", 2);
+        popup_bar_prop!("scrollbars", 3);
+        popup_bar_prop!("statusbar", 4);
+        popup_bar_prop!("toolbar", 5);
         // [Replaceable]: `popup.opener = null` (a common way to cut the
         // popup off from its opener before navigating it) must not throw in
         // strict code, and the popup's `opener` reads null from then on.

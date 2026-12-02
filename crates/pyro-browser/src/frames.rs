@@ -310,6 +310,8 @@ pub(crate) struct FrameHost {
     /// For a popup made by `window.open` (`prebuild_popup`): the frame of the opener page whose
     /// document called it, which the popup's `opener` is (a child frame's window, not the top's).
     pub(crate) opener_frame: Cell<Option<FrameKey>>,
+    /// Opener set on a child frame by `window.open(url, frameName)` (HTML embedded-opener).
+    pub(crate) child_openers: RefCell<std::collections::HashMap<u64, FrameKey>>,
     /// For such a popup, the ticket through which the opener's document
     /// reaches it (its `window.open` result is `event.source` there).
     pub(crate) popup: RefCell<Option<Rc<pyro_webapi::PopupTicket>>>,
@@ -615,6 +617,7 @@ impl FrameHost {
             // Its `window.opener` from the start (`Browser::adopt_popup` sets it again).
             opener: RefCell::new(Some(Rc::downgrade(self))),
             opener_frame: Cell::new(Some(opener)),
+            child_openers: RefCell::new(std::collections::HashMap::new()),
             popup: RefCell::new(None),
             creator_secure: Cell::new(None),
             creator_csp: RefCell::new(None),
@@ -724,6 +727,7 @@ impl FrameHost {
             shield_class: Cell::new(browser.engine.register::<WindowShield>()),
             opener: RefCell::new(None),
             opener_frame: Cell::new(None),
+            child_openers: RefCell::new(std::collections::HashMap::new()),
             popup: RefCell::new(None),
             creator_secure: Cell::new(None),
             creator_csp: RefCell::new(None),
@@ -2327,10 +2331,29 @@ impl FrameHost {
         s: &pyro_js::Scope<'s>,
         key: FrameKey,
     ) -> pyro_js::JsResult<pyro_js::Value<'s>> {
-        if key.child.is_some() {
-            return Ok(s.null());
+        if let Some(child) = key.child {
+            let opener = self.child_openers.borrow().get(&child).copied();
+            return match opener {
+                Some(opener_key) => self.window_value(s, key, opener_key),
+                None => Ok(s.null()),
+            };
         }
         self.opener_window_as(s, key)
+    }
+
+    pub(crate) fn set_child_opener(&self, child: u64, opener: FrameKey) {
+        self.child_openers.borrow_mut().insert(child, opener);
+    }
+
+    pub(crate) fn clear_opener(&self, key: FrameKey) {
+        if let Some(child) = key.child {
+            self.child_openers.borrow_mut().remove(&child);
+        } else {
+            *self.opener.borrow_mut() = None;
+            if let Some(ticket) = self.popup.borrow().as_ref() {
+                ticket.clear_opener();
+            }
+        }
     }
 
     /// `window.opener` of this page's top-level window, as the window `mine` of this page (the realm

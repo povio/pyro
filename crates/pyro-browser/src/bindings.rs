@@ -824,6 +824,9 @@ impl PageHooks for Hooks {
             Some(ancestor) => ancestor?,
             None => host.named_frame(self.page, name)?,
         };
+        if let Some(child) = key.child {
+            host.set_child_opener(child, self.page);
+        }
         match host.window_value(scope, self.page, key) {
             Ok(v) => Some(v),
             Err(e) => {

@@ -485,7 +485,16 @@ pub(crate) fn form_submission(
     };
     let mut url = url::Url::parse(&action).ok()?;
     let enctype = attr_override(&dom, form, submitter, "enctype", "formenctype").map(|e| e.to_ascii_lowercase());
-    let target = attr_override(&dom, form, submitter, "target", "formtarget").filter(|t| !t.is_empty() && t != "_self");
+    let target = attr_override(&dom, form, submitter, "target", "formtarget")
+        .filter(|t| !t.is_empty() && t != "_self")
+        .or_else(|| dom.base_target(doc))
+        .map(|t| {
+            if t.contains('<') && t.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
+                "_blank".to_owned()
+            } else {
+                t
+            }
+        });
     // HTML "get an element's noopener" with the form's rel: a named target keeps its opener.
     let rel = dom.get_attribute(form, "rel").ok().flatten().unwrap_or_default().to_owned();
     drop(dom);

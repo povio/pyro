@@ -529,7 +529,15 @@ impl JsClass for Window {
                 }
                 _ => Ok(s.null()),
             },
-            |s, w, v| pyro_webapi::window::replace_window_attribute(s, &w.target.page, "opener", v),
+            |s, w, v| {
+                if v.is_null() {
+                    if let (Some(host), Some(key)) = (w.frames.upgrade(), w.frame) {
+                        host.clear_opener(key);
+                    }
+                    return Ok(());
+                }
+                pyro_webapi::window::replace_window_attribute(s, &w.target.page, "opener", v)
+            },
         );
         def.accessor(
             "length",
