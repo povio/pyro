@@ -626,15 +626,27 @@ impl JsClass for Node {
                 crate::input::blur_before_removal(page, c, false);
                 dom = page.dom.borrow_mut();
             }
+            let amb = pyro_runtime::ambient();
+            if amb != 0 {
+                page.set_node_ambient(c, amb);
+            }
             dom.append_child(n.id, c).js()?;
+            drop(dom);
+            crate::css::drain_cleared_adopted_sheets(s, page);
+            page.resolve_inline_styles();
             Ok(a.get(0))
         });
         def.method("insertBefore", 2, |s, n, a| {
             a.require(2, "Node.insertBefore")?;
             let c = node_arg(s, a.get(0), "insertBefore")?;
             let r = opt_node_arg(s, a.get(1), "insertBefore")?;
+            let amb = pyro_runtime::ambient();
+            if amb != 0 {
+                n.page().set_node_ambient(c, amb);
+            }
             blur_moved(n.page(), c);
             n.page().dom.borrow_mut().insert_before(n.id, c, r).js()?;
+            crate::css::drain_cleared_adopted_sheets(s, n.page());
             Ok(a.get(0))
         });
         def.method("removeChild", 1, |s, n, a| {
@@ -656,6 +668,7 @@ impl JsClass for Node {
             let old = node_arg(s, a.get(1), "replaceChild")?;
             blur_removed_child(n.page(), n.id, old);
             n.page().dom.borrow_mut().replace_child(n.id, new, old).js()?;
+            crate::css::drain_cleared_adopted_sheets(s, n.page());
             Ok(a.get(1))
         });
         def.method("cloneNode", 0, |s, n, a| {
@@ -767,6 +780,9 @@ fn define_parent_node<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
             focused.is_some_and(|f| dom.contains(c, f).unwrap_or(false))
         };
         n.page().dom.borrow_mut().move_before(n.id, c, r).js()?;
+        if n.page().hovered().is_some() {
+            n.page().hover_dirty_on_frame.set(true);
+        }
         if moves_focus {
             crate::input::schedule_focus_fixup(n.page());
         }
@@ -877,7 +893,6 @@ fn define_child_node<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
         // The context node itself may have moved into the fragment.
         let still_child = dom.parent(n.id).js()? == Some(parent);
         match c {
-            Some(c) if c == n.id => {}
             Some(c) if still_child => {
                 dom.replace_child(parent, c, n.id).js()?;
             }
@@ -2705,6 +2720,7 @@ impl JsClass for Document {
         def.method("adoptNode", 1, |s, n, a| {
             let src = node_arg(s, a.get(0), "adoptNode")?;
             n.page().dom.borrow_mut().adopt_node(n.id, src).js()?;
+            crate::css::drain_cleared_adopted_sheets(s, n.page());
             Ok(a.get(0))
         });
         def.method("elementFromPoint", 2, crate::html::element_from_point);
@@ -2788,7 +2804,7 @@ impl JsClass for Document {
         });
         def.method("caretRangeFromPoint", 0, crate::editing_globals::caret_range_from_point);
         def.method("caretPositionFromPoint", 2, crate::editing_globals::caret_position_from_point);
-        def.method("open", 0, crate::html::document_open);
+        def.method_this("open", 0, crate::html::document_open);
         def.method("close", 0, |s, n, _a| crate::html::document_close(s, n));
         def.method("write", 0, |s, n, a| crate::html::document_write(s, n, a, false));
         def.method("writeln", 0, |s, n, a| crate::html::document_write(s, n, a, true));

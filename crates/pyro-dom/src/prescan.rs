@@ -306,8 +306,31 @@ impl Prescan {
                     pos = end;
                     if let Some(skip_to) = self.start_tag(name, &attrs, self_closing, &mut emit) {
                         // Raw text: continue after the element's end tag.
+                        let body_start = pos;
                         match raw_text_end(b, pos, skip_to) {
-                            Some(e) => pos = e,
+                            Some(e) => {
+                                if skip_to == "style" && self.templates.is_empty() {
+                                    let media_ok = attr(&attrs, "media").is_none_or(|m| {
+                                        let m = m.trim();
+                                        m.is_empty() || m.eq_ignore_ascii_case("all") || m.eq_ignore_ascii_case("screen")
+                                    });
+                                    if media_ok {
+                                        if let Some(end_tag) = b[body_start..e].windows(2).rposition(|w| w == b"</") {
+                                            let body = &input[body_start..body_start + end_tag];
+                                            for imp in crate::cssom::leading_import_requests(body) {
+                                                if !imp.url.trim().is_empty() {
+                                                    emit(Prescanned::Stylesheet {
+                                                        href: imp.url,
+                                                        crossorigin: imp.cross_origin,
+                                                        referrer_policy: imp.referrer_policy,
+                                                    });
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                pos = e;
+                            }
                             None => return,
                         }
                     }
@@ -595,7 +618,11 @@ impl Prescan {
         let referrer_policy = attr(attrs, "referrerpolicy").map(str::to_owned);
         if has("stylesheet") {
             let enabled = attr(attrs, "disabled").is_none()
-                && attr(attrs, "type").is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("text/css"));
+                && attr(attrs, "type").is_none_or(|v| v.is_empty() || v.eq_ignore_ascii_case("text/css"))
+                && attr(attrs, "media").is_none_or(|m| {
+                    let m = m.trim();
+                    m.is_empty() || m.eq_ignore_ascii_case("all") || m.eq_ignore_ascii_case("screen")
+                });
             if enabled {
                 emit(Prescanned::Stylesheet { href: href.to_owned(), crossorigin, referrer_policy });
             }

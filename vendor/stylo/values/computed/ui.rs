@@ -10,8 +10,8 @@ use crate::values::computed::image::Image;
 use crate::values::generics::ui as generics;
 
 pub use crate::values::specified::ui::{
-    BoolInteger, CaretShape, CursorKind, FieldSizing, ImeMode, Inert, Interactivity, MozTheme, PointerEvents,
-    ScrollbarWidth, UserFocus, UserSelect, WindowDragging, WindowShadow,
+    BoolInteger, CaretAnimation, CaretShape, CursorKind, FieldSizing, ImeMode, Inert, Interactivity, MozTheme, PointerEvents,
+    ScrollbarWidth, UserFocus, UserSelect, ViewTransitionGroup, WindowDragging, WindowShadow,
 };
 
 /// A computed value for the `cursor` property.

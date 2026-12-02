@@ -445,8 +445,10 @@ pub struct BaseDocument {
     pub(crate) pending_device_changes: DeviceChanges,
     /// pyro: the page's supported color schemes, from its first valid `<meta name=color-scheme>`.
     pub(crate) page_color_scheme: style::values::specified::color::ColorSchemeFlags,
-    /// pyro: document timeline time in milliseconds for sampling animated images (e.g. APNG).
+    /// pyro: document timeline time in milliseconds for sampling animated images (e.g. APNG/GIF).
     pub(crate) image_time_ms: f64,
+    /// pyro: per-node animated image elapsed times for `image-animation` transitions.
+    pub(crate) image_anim_times: style::FxHashMap<NodeId, f64>,
     /// pyro: the `<meta>` elements made in this document (removed ones drop out when looked at).
     pub(crate) meta_nodes: Vec<NodeId>,
     /// pyro: the root's available space in the last layout pass.
@@ -781,6 +783,10 @@ pub struct BaseDocument {
     pub(crate) focused_scroll_group: Option<(NodeId, bool)>,
     pub(crate) named_anchor_nodes: HashMap<(Option<NodeId>, style::values::DashedIdent), HashSet<NodeId>>,
     pub(crate) popover_anchors: HashMap<NodeId, NodeId>,
+    /// pyro: HTML-in-Canvas `drawElementImage` transforms: `element -> (canvas, [a, b, c, d, e, f])`
+    /// in CSS px relative to `canvas`'s content box, so out-of-canvas CSS anchor-positioned
+    /// elements anchor to where the drawable element was drawn.
+    pub(crate) canvas_drawn_transforms: HashMap<NodeId, (NodeId, [f64; 6])>,
     anchor_node_names: HashMap<NodeId, (Option<NodeId>, style::values::specified::position::AnchorNameIdent)>,
     anchor_rule_users: HashMap<Atom, HashSet<usize>>,
     anchor_list_users: HashMap<usize, HashSet<NodeId>>,
@@ -1086,6 +1092,7 @@ impl BaseDocument {
             pending_device_changes: DeviceChanges::empty(),
             page_color_scheme: style::values::specified::color::ColorSchemeFlags::empty(),
             image_time_ms: 0.0,
+            image_anim_times: Default::default(),
             meta_nodes: Default::default(),
             last_layout_space: None,
             viewport_scrollbars: ViewportScrollbars::default(),
@@ -1193,6 +1200,7 @@ impl BaseDocument {
             focused_scroll_group: None,
             named_anchor_nodes: HashMap::new(),
             popover_anchors: HashMap::new(),
+            canvas_drawn_transforms: HashMap::new(),
             anchor_node_names: HashMap::new(),
             anchor_rule_users: HashMap::new(),
             anchor_list_users: HashMap::new(),
@@ -1840,6 +1848,15 @@ impl BaseDocument {
             }
         }
     }
+
+    pub fn set_canvas_drawn_transforms(&mut self, transforms: HashMap<NodeId, (NodeId, [f64; 6])>) {
+        if self.canvas_drawn_transforms == transforms { return; }
+        self.canvas_drawn_transforms = transforms;
+        let root_id = self.root_element().id;
+        if let Some(node) = self.nodes.get_mut(root_id) {
+            node.insert_damage(crate::layout::damage::ONLY_RELAYOUT);
+        }
+    }
     pub fn anchor_try_visits(&self) -> u64 { self.anchor_try_visits.get() }
     pub fn anchor_list_visits(&self) -> u64 { self.anchor_list_visits.get() }
     pub fn anchor_clip_steps(&self) -> u64 { self.nodes.anchor_clip_steps.load(std::sync::atomic::Ordering::Relaxed) }
@@ -2473,6 +2490,7 @@ impl BaseDocument {
                 .chain(element.reference_images.iter())
                 .chain(element.list_style_images.iter())
                 .chain(element.shape_images.iter())
+                .chain(element.cursor_images.iter())
                 .flatten()
             {
                 out.push((slot.url.as_str().to_owned(), slot.options.clone()));
@@ -2492,6 +2510,7 @@ impl BaseDocument {
                 .chain(element.reference_images.iter())
                 .chain(element.list_style_images.iter())
                 .chain(element.shape_images.iter())
+                .chain(element.cursor_images.iter())
                 .flatten()
             {
                 urls.insert(slot.url.as_str().to_owned());
@@ -3217,6 +3236,7 @@ impl BaseDocument {
                             ImageType::Mask(idx) => el.mask_images.get_mut(idx),
                             ImageType::BorderImage(idx) => el.border_images.get_mut(idx),
                             ImageType::Reference(idx) => el.reference_images.get_mut(idx),
+                            ImageType::Cursor(idx) => el.cursor_images.get_mut(idx),
                             ImageType::Image | ImageType::Shape(_) => None,
                         };
                         if let Some(Some(image)) = slot {
@@ -3281,9 +3301,9 @@ impl BaseDocument {
                 self.stylist
                     .force_stylesheet_origins_dirty(style::stylesheets::OriginSet::all());
             }
-            Resource::Image(_kind, width, height, image_data, orientation, animation) => {
+            Resource::Image(_kind, width, height, image_data, orientation, animation, density) => {
                 // Create the ImageData and cache it
-                let raster = RasterImageData { width, height, data: image_data, orientation, tainting: false, animation };
+                let raster = RasterImageData { width, height, data: image_data, orientation, tainting: false, animation, density, premultiplied: false };
                 let image = ImageData::Raster(raster);
 
                 let Some(url) = res.resolved_url.as_ref() else {
@@ -3522,13 +3542,15 @@ impl BaseDocument {
                 ImageType::Background(idx)
                 | ImageType::Mask(idx)
                 | ImageType::BorderImage(idx)
-                | ImageType::ListStyle(idx) => {
+                | ImageType::ListStyle(idx)
+                | ImageType::Cursor(idx) => {
                     let layer_image = node.element_data_mut().and_then(|el| {
                         let images = match image_type {
                             ImageType::Background(_) => &mut el.background_images,
                             ImageType::Mask(_) => &mut el.mask_images,
                             ImageType::BorderImage(_) => &mut el.border_images,
                             ImageType::ListStyle(_) => &mut el.list_style_images,
+                            ImageType::Cursor(_) => &mut el.cursor_images,
                             ImageType::Image | ImageType::Reference(_) | ImageType::Shape(_) => unreachable!(),
                         };
                         images.get_mut(idx)
@@ -4232,6 +4254,16 @@ impl BaseDocument {
         self.image_time_ms
     }
 
+    /// pyro: sets per-node animated image elapsed times for `image-animation` transitions.
+    pub fn set_image_anim_times(&mut self, times: style::FxHashMap<NodeId, f64>) {
+        self.image_anim_times = times;
+    }
+
+    /// pyro: per-node animated image elapsed time, if tracked.
+    pub fn node_image_time_ms(&self, node: NodeId) -> Option<f64> {
+        self.image_anim_times.get(&node).copied()
+    }
+
     pub fn set_url_target(&mut self, node: Option<NodeId>) -> bool {
         if node == self.url_target {
             return false;
@@ -4440,15 +4472,16 @@ impl BaseDocument {
     #[cfg(feature = "svg")]
     pub fn inline_svg_for_privacy(&self, node_id: NodeId, width: f32, height: f32) -> Option<Arc<crate::node::SvgImageData>> {
         let node = self.get_node(node_id)?;
-        let (mut source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)));
+        let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)));
+        let mut source = self.with_cross_svg_references(self.with_svg_sprites(source));
         // A filter with the image of an opaque response is not applied (its `url(#id)` is `none`,
-        // which makes the whole `filter` value invalid).
-        for id in self.opaque_filter_ids(node_id) {
+        // which makes the whole `filter` value invalid) — including filters referenced from
+        // outside `node_id` (e.g. inside an external `<mask>`).
+        for id in self.opaque_filter_ids(self.root_node().id) {
             for quote in ["", "\"", "'"] {
                 source = source.replace(&format!("url({quote}#{id}{quote})"), "none");
             }
         }
-        let source = self.with_cross_svg_references(self.with_svg_sprites(source));
         let resources = self.svg_images_for_paint();
         crate::util::parse_svg_resources(source.as_bytes(), Some(&resources), &self.raster_budget).ok().map(|mut svg| {
             if svg.intrinsic_dimensions.view_box.is_none() {
@@ -4527,34 +4560,53 @@ impl BaseDocument {
     }
 
     pub(crate) fn with_svg_sprites(&self, mut svg: String) -> String {
-        // pyro: HTML-in-Canvas privacy: a sprite file is fetched without a record of its origin
-        // (`SvgResource::opaque` is false for all), so none is merged into what a canvas a page
-        // can read back is painted from: the `<use>` of one draws nothing there.
-        if self.svg_sprites.is_empty() || blitz_dom_privacy_paint() {
+        if self.svg_sprites.is_empty() {
             return svg;
         }
+        let privacy = blitz_dom_privacy_paint();
         let mut defs = String::new();
         const MAX_EXPANDED: usize = 8 << 20;
-        for (href, sprite) in &self.svg_sprites {
-            let attr = format!("href=\"{}\"", href.replace('&', "&amp;").replace('"', "&quot;"));
-            let count = svg.matches(&attr).count();
-            if count == 0 { continue; }
-            let replacement = format!("href=\"#{}\"", sprite.local);
-            let needed = svg.len().saturating_add(replacement.len().saturating_sub(attr.len()).saturating_mul(count))
-                .saturating_add(defs.len()).saturating_add(sprite.prefix.len()).saturating_add(sprite.suffix.len())
-                .saturating_add(sprite.local.len()).saturating_add(13);
-            if needed > MAX_EXPANDED { continue; }
-            let Ok(text) = std::str::from_utf8(&sprite.source.bytes) else { continue };
-            svg = svg.replace(&attr, &replacement);
-            defs.push_str(&text[sprite.prefix.clone()]);
-            if text[sprite.prefix.clone()].ends_with(['"', '\'']) {
-                defs.push_str(&sprite.local);
-            } else {
-                defs.push_str(" id=\"");
-                defs.push_str(&sprite.local);
-                defs.push('"');
+        let mut emitted: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        for _ in 0..8 {
+            let mut added = false;
+            for (href, sprite) in &self.svg_sprites {
+                if emitted.contains(sprite.local.as_str()) { continue; }
+                if privacy {
+                    let same_origin = self
+                        .url()
+                        .join(href)
+                        .ok()
+                        .is_some_and(|u| u.origin() == self.url().origin());
+                    if !same_origin {
+                        continue;
+                    }
+                }
+                let attr = format!("href=\"{}\"", href.replace('&', "&amp;").replace('"', "&quot;"));
+                let local_ref = format!("href=\"#{}\"", sprite.local);
+                let in_svg = svg.matches(&attr).count();
+                let in_defs = defs.contains(&local_ref);
+                if in_svg == 0 && !in_defs { continue; }
+                let needed = svg.len().saturating_add(local_ref.len().saturating_sub(attr.len()).saturating_mul(in_svg))
+                    .saturating_add(defs.len()).saturating_add(sprite.prefix.len()).saturating_add(sprite.suffix.len())
+                    .saturating_add(sprite.local.len()).saturating_add(13);
+                if needed > MAX_EXPANDED { continue; }
+                let Ok(text) = std::str::from_utf8(&sprite.source.bytes) else { continue };
+                if in_svg > 0 {
+                    svg = svg.replace(&attr, &local_ref);
+                }
+                defs.push_str(&text[sprite.prefix.clone()]);
+                if text[sprite.prefix.clone()].ends_with(['"', '\'']) {
+                    defs.push_str(&sprite.local);
+                } else {
+                    defs.push_str(" id=\"");
+                    defs.push_str(&sprite.local);
+                    defs.push('"');
+                }
+                defs.push_str(&text[sprite.suffix.clone()]);
+                emitted.insert(sprite.local.as_str());
+                added = true;
             }
-            defs.push_str(&text[sprite.suffix.clone()]);
+            if !added { break; }
         }
         if let (false, Some(end)) = (defs.is_empty(), svg.find('>')) {
             svg.insert_str(end + 1, &format!("<defs>{defs}</defs>"));
@@ -4574,14 +4626,7 @@ impl BaseDocument {
         if !svg.contains("(#") && !svg.contains("href=\"#") {
             return svg;
         }
-        // pyro: HTML-in-Canvas privacy: a resource defined outside the painted subtree (a gradient,
-        // pattern, marker, filter, mask or clip path of another `<svg>`) is not read by it: its
-        // colours (`currentColor` of the link around it) and images are the page's, not the
-        // subtree's. The reference is then unresolved, and drawn as usvg draws one (none, or no
-        // paint).
-        if blitz_dom_privacy_paint() {
-            return svg;
-        }
+        let privacy = blitz_dom_privacy_paint();
         fn referenced(text: &str, out: &mut Vec<String>) {
             for (open, close) in [("url(#", ')'), ("href=\"#", '"')] {
                 let mut rest = text;
@@ -4637,10 +4682,19 @@ impl BaseDocument {
             };
             let resource = node.element_data().is_some_and(|data| {
                 data.name.ns == markup5ever::ns!(svg)
-                    && (matches!(
-                        data.name.local.as_ref(),
-                        "filter" | "clipPath" | "mask" | "linearGradient" | "radialGradient" | "pattern" | "marker"
-                    ) || use_ids.contains(&id))
+                    && if privacy {
+                        // In HTML-in-Canvas privacy mode, allow `<use>` targets, `<mask>`s, and
+                        // non-opaque `<filter>`s (serialized with unvisited colors and without
+                        // opaque images; opaque `<filter>`s are stripped so they do not render).
+                        use_ids.contains(&id)
+                            || &*data.name.local == "mask"
+                            || (&*data.name.local == "filter" && !self.filter_has_opaque_image(node.id))
+                    } else {
+                        matches!(
+                            data.name.local.as_ref(),
+                            "filter" | "clipPath" | "mask" | "linearGradient" | "radialGradient" | "pattern" | "marker"
+                        ) || use_ids.contains(&id)
+                    }
             });
             // pyro: nor one in contents `content-visibility: hidden` skips (CSS Contain 2 § 4.1:
             // not rendered, its resources neither; WPT css-contain

@@ -576,7 +576,7 @@ pub fn parse_pseudo_arg(text: &str) -> PseudoArg {
         "picker-icon" if double => PseudoElement::PickerIcon,
         "permission-icon" if double => PseudoElement::PermissionIcon,
         "color-swatch" if double => PseudoElement::ColorSwatch,
-        "placeholder" if double => PseudoElement::Placeholder,
+        "placeholder" | "-webkit-input-placeholder" if double => PseudoElement::Placeholder,
         "backdrop" if double => PseudoElement::Backdrop,
         "file-selector-button" if double => PseudoElement::FileSelectorButton,
         "-webkit-scrollbar" if double => PseudoElement::WebkitScrollbar,

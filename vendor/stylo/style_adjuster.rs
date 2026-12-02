@@ -193,7 +193,10 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
     /// `-webkit-box` (horizontal or non-clamping vertical) is a single-line flex container.
     /// Runs before every other display fixup, so none sees `-webkit-box`.
     #[cfg(feature = "servo")]
-    fn adjust_for_webkit_box(&mut self) {
+    fn adjust_for_webkit_box<E>(&mut self, element: Option<E>)
+    where
+        E: TElement,
+    {
         use crate::values::specified::box_::{BoxOrient, DisplayInside, DisplayOutside};
         let box_style = self.style.get_box();
         let disp = box_style.slow_clone_display();
@@ -201,6 +204,13 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             return;
         }
         let block = disp.outside() == DisplayOutside::Block;
+        // pyro: `<fieldset>` does not support legacy `-webkit-box` layout (WPT
+        // `compat/webkit-box-fieldset.html`); lay it out as a normal block/inline-block.
+        if element.is_some_and(|e| e.is_html_element() && &**e.local_name() == "fieldset") {
+            let new_display = if block { Display::Block } else { Display::InlineBlock };
+            self.style.mutate_box().set_adjusted_display(new_display, false);
+            return;
+        }
         let vertical = box_style.slow_clone__webkit_box_orient() == BoxOrient::Vertical;
         let clamps = vertical && !box_style.slow_clone_line_clamp().is_none();
         let new_display = match (clamps, block) {
@@ -807,7 +817,6 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             .set_text_align(TextAlign::Start)
     }
 
-    #[cfg(feature = "gecko")]
     fn should_suppress_linebreak<E>(&self, element: Option<E>) -> bool
     where
         E: TElement,
@@ -832,17 +841,17 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
                 return true;
             }
         }
-        match *self_box.get_display() {
+        let self_display = *self_box.get_display();
+        #[cfg(feature = "servo")]
+        if self_display == Display::PyroRubyText {
+            return true;
+        }
+        match self_display {
             // Ruby base and text are always non-breakable.
+            #[cfg(feature = "gecko")]
             Display::RubyBase | Display::RubyText => true,
             // Ruby base container and text container are breakable.
-            // Non-HTML elements may not form ruby base / text container because
-            // they may not respect ruby-internal display values, so we can't
-            // make them escaped from line break suppression.
-            // Note that, when certain HTML tags, e.g. form controls, have ruby
-            // level container display type, they could also escape from the
-            // line break suppression flag while they shouldn't. However, it is
-            // generally fine as far as they can't break the line inside them.
+            #[cfg(feature = "gecko")]
             Display::RubyBaseContainer | Display::RubyTextContainer
                 if element.is_none_or(|e| e.is_html_element()) =>
             {
@@ -860,13 +869,10 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
     /// * inlinify block descendants,
     /// * suppress border and padding for ruby level containers,
     /// * correct unicode-bidi.
-    #[cfg(feature = "gecko")]
     fn adjust_for_ruby<E>(&mut self, element: Option<E>)
     where
         E: TElement,
     {
-        use crate::properties::longhands::unicode_bidi::computed_value::T as UnicodeBidi;
-
         let self_display = *self.style.get_box().get_display();
         // Check whether line break should be suppressed for this element.
         if self.should_suppress_linebreak(element) {
@@ -893,7 +899,10 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
 
         // Force bidi isolation on all internal ruby boxes and ruby container
         // per spec https://drafts.csswg.org/css-ruby-1/#bidi
+        // (pyro: kept gecko-only because Chrome leaves `ruby` and `rt` `unicode-bidi: normal`.)
+        #[cfg(feature = "gecko")]
         if self_display.is_ruby_type() {
+            use crate::properties::longhands::unicode_bidi::computed_value::T as UnicodeBidi;
             let new_value = match *self.style.get_text().get_unicode_bidi() {
                 UnicodeBidi::Normal | UnicodeBidi::Embed => Some(UnicodeBidi::Isolate),
                 UnicodeBidi::BidiOverride => Some(UnicodeBidi::IsolateOverride),
@@ -1196,11 +1205,20 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         }
         .min(3. * em)
         .max(min_px);
+        let min_w_bound = 6. * em;
+        let max_w_bound = 3. * min_w_bound;
+        let min_w = line(&position.min_width, 0.).max(min_w_bound).min(max_w_bound);
+        let max_w = match &position.max_width {
+            GenericMaxSize::LengthPercentage(lp) => lp.0.to_length().map_or(max_w_bound, |l| l.px()),
+            _ => max_w_bound,
+        }
+        .min(max_w_bound)
+        .max(min_w);
         let pos = self.style.mutate_position();
-        pos.set_min_height(Size::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(min_px)))));
-        pos.set_max_height(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(
-            max_px,
-        )))));
+        pos.set_min_height(Size::LengthPercentage(NonNegative(LengthPercentage::new_calc_length(min_px))));
+        pos.set_max_height(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_calc_length(max_px))));
+        pos.set_min_width(Size::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(min_w)))));
+        pos.set_max_width(GenericMaxSize::LengthPercentage(NonNegative(LengthPercentage::new_length(Length::new(max_w)))));
         // Clamp border widths to at most 1em (WICG PEPC bounded-sizes-reftest).
         let border = self.style.get_border();
         let bw = [
@@ -1244,6 +1262,26 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             contain |= Contain::SIZE;
         }
         self.style.mutate_box().set_contain(contain);
+    }
+
+    /// pyro: outside `::marker` pseudo-elements are block containers (`inline-block`), while
+    /// inside `::marker` pseudo-elements remain `inline` (CSS Lists 3 § 3.1; WPT css-pseudo
+    /// `marker-display-computed`).
+    #[cfg(feature = "servo")]
+    fn adjust_for_marker_display(&mut self) {
+        use crate::computed_values::list_style_position::T as ListStylePosition;
+        use crate::selector_parser::PseudoElement;
+        if !self.style.pseudo.is_some_and(|p| *p == PseudoElement::Marker) {
+            return;
+        }
+        if self.style.get_box().slow_clone_display().is_none() {
+            return;
+        }
+        if self.style.get_parent_box().slow_clone_display().is_list_item()
+            && self.style.get_parent_list().slow_clone_list_style_position() == ListStylePosition::Outside
+        {
+            self.style.mutate_box().set_display(Display::InlineBlock);
+        }
     }
 
     #[cfg(feature = "gecko")]
@@ -1516,7 +1554,7 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
 
         #[cfg(feature = "servo")]
         {
-            self.adjust_for_webkit_box();
+            self.adjust_for_webkit_box(element);
             self.adjust_for_webkit_box_child(layout_parent_style);
         }
         self.adjust_for_links(element);
@@ -1537,6 +1575,13 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         self.adjust_for_top_layer();
         #[cfg(feature = "servo")]
         self.adjust_for_math_float(element);
+        #[cfg(feature = "servo")]
+        if self.style.get_box().get_display().is_pyro_math()
+            && !element.is_some_and(|e| e.is_mathml_element())
+        {
+            let d = self.style.get_box().get_display().without_math();
+            self.style.mutate_box().set_display(d);
+        }
         self.blockify_if_necessary(layout_parent_style, element);
         #[cfg(feature = "gecko")]
         self.adjust_for_webkit_line_clamp();
@@ -1554,13 +1599,13 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         #[cfg(feature = "servo")]
         self.adjust_for_text_combine_upright(layout_parent_style);
         self.adjust_for_writing_mode(layout_parent_style);
-        #[cfg(feature = "gecko")]
         self.adjust_for_ruby(element);
         self.adjust_for_appearance(element);
         #[cfg(feature = "gecko")]
         self.adjust_for_marker_pseudo(author_or_user_specified_properties);
         #[cfg(feature = "servo")]
         {
+            self.adjust_for_marker_display();
             self.adjust_for_scroll_marker_group();
             self.adjust_for_author_styled_button(element, author_or_user_specified_properties);
             self.adjust_for_permission_element(element);

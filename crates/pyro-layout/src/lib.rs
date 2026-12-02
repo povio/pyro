@@ -360,6 +360,8 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
                     current: el.current.iter().map(effect).collect(),
                     marker: el.marker.iter().map(effect).collect(),
                     backdrop: el.backdrop.iter().map(effect).collect(),
+                    checkmark: el.checkmark.iter().map(effect).collect(),
+                    picker_icon: el.picker_icon.iter().map(effect).collect(),
                     pseudos: std::array::from_fn(|i| b::PseudoEffects {
                         transitions: el.pseudos[i].transitions.iter().map(effect).collect(),
                         animations: el.pseudos[i].animations.iter().map(effect).collect(),
@@ -522,6 +524,7 @@ impl BlitzGeometry {
             sticky_offsets: None,
             scroll_targets: None,
             popover_anchors: dom.popover_anchor_keys(),
+            canvas_drawn_transforms: Vec::new(),
             animations: None,
             frame_animations: Vec::new(),
             transition_frames: Vec::new(),
@@ -530,6 +533,8 @@ impl BlitzGeometry {
             xml_document: dom.is_xml_document(style.document()),
             quirks_mode: dom.is_quirks_mode(style.document()),
             limited_quirks_mode: dom.is_limited_quirks_mode(style.document()),
+            frame_margin_width: dom.frame_margins(style.document()).0,
+            frame_margin_height: dom.frame_margins(style.document()).1,
             content_language: dom.content_language(style.document()).map(str::to_owned),
             registered_properties: style
                 .registered_properties()
@@ -545,6 +550,7 @@ impl BlitzGeometry {
             // `:target` for computed styles too.
             url_target: dom.url_target_element(style.document()).map(pyro_dom::snapshot::render_key),
             image_time_ms: 0.0,
+            image_anim_times: Vec::new(),
             video_cues: Vec::new(),
             delta: None,
         };
@@ -1293,12 +1299,27 @@ impl GeometrySource for BlitzGeometry {
                 height: *height,
                 rgba: rgba.clone(),
                 tainting: false,
+                premultiplied: false,
             })
             .collect();
         RENDERER.with(|r| {
             if let Ok(mut r) = r.try_borrow_mut() {
                 if let Some(r) = r.as_mut() {
                     r.set_page_canvases(self.page, &imgs);
+                }
+            }
+        });
+    }
+
+    fn set_selection_and_highlights(
+        &self,
+        selection: Option<((u64, u32), (u64, u32))>,
+        highlights: &[(Option<String>, Vec<((u64, u32), (u64, u32))>)],
+    ) {
+        RENDERER.with(|r| {
+            if let Ok(mut r) = r.try_borrow_mut() {
+                if let Some(r) = r.as_mut() {
+                    r.set_page_selection_and_highlights(self.page, selection, highlights);
                 }
             }
         });
@@ -1434,8 +1455,9 @@ impl GeometrySource for BlitzGeometry {
     fn sampled_font_style(
         &self, key: u64, pseudo: Option<&style::selector_parser::PseudoElement>,
         size: Option<&style::properties::ComputedValues>, line_height: Option<&style::properties::ComputedValues>,
+        root_size: Option<&style::properties::ComputedValues>,
     ) -> Option<pyro_dom::timing::StyleSnapshot> {
-        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.sampled_font_style(self.page, key, pseudo, size, line_height))
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.sampled_font_style(self.page, key, pseudo, size, line_height, root_size))
     }
 
     fn element_timing_style(
@@ -1466,7 +1488,7 @@ impl GeometrySource for BlitzGeometry {
 
     fn set_transition_boxes(&self, root: u64, old: &[pyro_dom::geometry::TransitionBox], new: &[pyro_dom::geometry::TransitionBox]) -> bool {
         if old.len() > 256 || new.len() > 256 { return false; }
-        let convert = |boxes: &[pyro_dom::geometry::TransitionBox]| boxes.iter().map(|item| pyro_render::TransitionBox { key: item.key, name: item.name.clone(), size: item.size, transform: item.transform, ink: item.ink, image: None, group_styles: item.group_styles.clone(), group_classes: item.group_classes.clone() }).collect::<Vec<_>>();
+        let convert = |boxes: &[pyro_dom::geometry::TransitionBox]| boxes.iter().map(|item| pyro_render::TransitionBox { key: item.key, name: item.name.clone(), size: item.size, transform: item.transform, ink: item.ink, image: None, group_styles: item.group_styles.clone(), group_classes: item.group_classes.clone(), containing_group: item.containing_group.clone(), children_border: item.children_border.clone(), children_border_insets: item.children_border_insets }).collect::<Vec<_>>();
         RENDERER.with(|renderer| renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_boxes(self.page, root, &convert(old), &convert(new))).is_some()
     }
 
@@ -1498,8 +1520,14 @@ impl GeometrySource for BlitzGeometry {
         work: &mut u64,
         child_transitions: &[pyro_dom::geometry::TransitionFrame],
     ) -> Option<Vec<pyro_dom::geometry::TransitionBox>> {
-        RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.capture_transition_budgeted_with_frames(self.page, root, old, pixels, work, &mut 0, child_transitions)?.into_iter().map(|item| pyro_dom::geometry::TransitionBox {
-            key: item.key, name: item.name, size: item.size, transform: item.transform, ink: item.ink, rgba: item.image.map(|image| Arc::new(image.data)), group_styles: item.group_styles, group_classes: item.group_classes,
+        RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.capture_transition_budgeted_with_frames(self.page, root, old, pixels, work, &mut 0, child_transitions)?.into_iter().map(|item| {
+            let (rgba, raster_size) = match item.image {
+                Some(image) => (Some(Arc::new(image.data)), (image.width, image.height)),
+                None => (None, (0, 0)),
+            };
+            pyro_dom::geometry::TransitionBox {
+                key: item.key, name: item.name, size: item.size, transform: item.transform, ink: item.ink, rgba, raster_size, group_styles: item.group_styles, group_classes: item.group_classes, containing_group: item.containing_group, children_border: item.children_border, children_border_insets: item.children_border_insets,
+            }
         }).collect()))
     }
 
@@ -1529,6 +1557,10 @@ impl GeometrySource for BlitzGeometry {
 
     fn scroll_button_owner_at(&self, x: f64, y: f64) -> Option<u64> {
         RENDERER.with(|r| r.try_borrow_mut().ok()?.as_mut()?.scroll_button_owner_at(self.page, x, y))
+    }
+
+    fn list_marker_owner_at(&self, x: f64, y: f64) -> Option<u64> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.list_marker_owner_at(self.page, x, y))
     }
 
     fn uses_scroll_snap(&self) -> bool {

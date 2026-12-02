@@ -75,9 +75,11 @@ impl Patches {
                 removed.push(dom.id_of(sibling));
                 sibling = dom.n(sibling).next;
             }
+            dom.set_in_template_patch(true);
             for node in removed {
                 remove_if_parented(dom, node);
             }
+            dom.set_in_template_patch(false);
         }
         self.by_contents.insert(contents, patch);
         true

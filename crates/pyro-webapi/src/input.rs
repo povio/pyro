@@ -156,11 +156,23 @@ fn request_focus(page: &Rc<PageDom>, target: FocusTarget, prevent_scroll: bool) 
     (apply && live_document(page, doc, &token)).then_some(token)
 }
 
+/// An open `<dialog>` (via `[open]` or `:popover-open`) is programmatically focusable
+/// via `.focus()`, without being a sequential (Tab) focus stop unless it has `tabindex`.
+fn is_focusable_dialog(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> bool {
+    dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "dialog")
+        && dom.is_connected(el).unwrap_or(false)
+        && (dom.has_attribute(el, "open").unwrap_or(false) || dom.is_popover_showing(el))
+        && layout.is_visible(dom, el)
+}
+
 /// Recheck effective inertness after focus listeners have had a chance to change styles.
 fn can_focus(page: &PageDom, el: NodeId) -> bool {
     let dom = page.dom.borrow();
     let layout = page.layout();
-    (node_focusable(&layout, &dom, el) || page.popover.forced_focus(el) || is_keyboard_focusable_scroller(&layout, &dom, el))
+    (node_focusable(&layout, &dom, el)
+        || page.popover.forced_focus(el)
+        || is_focusable_dialog(&layout, &dom, el)
+        || is_keyboard_focusable_scroller(&layout, &dom, el))
         && !layout.style().is_inert(&dom, el)
 }
 
@@ -300,7 +312,11 @@ pub fn focus_element_with_options(page: &Rc<PageDom>, el: NodeId, prevent_scroll
                 Some(d) => d,
                 None => return,
             }
-        } else if is_focusable_area(&layout, &dom, el) || page.popover.forced_focus(el) || is_keyboard_focusable_scroller(&layout, &dom, el) {
+        } else if is_focusable_area(&layout, &dom, el)
+            || page.popover.forced_focus(el)
+            || is_focusable_dialog(&layout, &dom, el)
+            || is_keyboard_focusable_scroller(&layout, &dom, el)
+        {
             el
         } else {
             return;
@@ -364,11 +380,26 @@ pub fn focus_element_with_transition(page: &Rc<PageDom>, el: NodeId, token: &Foc
             }
         }
     }
-    if is_text_control(&page.dom.borrow(), el) {
+    let text_ctrl = is_text_control(&page.dom.borrow(), el);
+    if text_ctrl {
         page.editing_target.set(Some(el));
     }
     page.caret_hidden.set(false);
     crate::editing::caret_on_focus(page, el);
+    if text_ctrl {
+        page.last_selected_control.set(Some(el));
+    }
+    // If `:focus` styles (e.g. `#host:focus { display: none; }` with `delegatesFocus`) made the
+    // newly focused element unrendered, schedule a rendering update so focus fixup blurs it.
+    let hidden_after_focus = {
+        let dom = page.dom.borrow();
+        !page.layout().is_visible(&dom, el)
+    };
+    if hidden_after_focus {
+        if let Some(hooks) = page.hooks() {
+            hooks.request_animation_frame();
+        }
+    }
     page.remember_focus_value(el);
     multifield_on_focus(page, el);
     let scrolled = if token.prevents_scroll() {
@@ -479,7 +510,7 @@ pub(crate) fn blur_if_focus_disabled(page: &Rc<PageDom>, owner: NodeId, attribut
 /// Firefox and the spec's focus fixup rule fire nothing; Chromium-based
 /// browsers do (MDN, "Element: blur event").
 pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool) {
-    let focused = {
+    let (focused, prev_anchor) = {
         let dom = page.dom.borrow();
         let Some(f) = dom.focused(page.document()).ok().flatten() else { return };
         let inside = dom.is_connected(node).unwrap_or(false)
@@ -488,7 +519,42 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
         if !inside {
             return;
         }
-        f
+        // HTML "sequential focus navigation starting point": remember a connected element immediately
+        // before the removed subtree so pressing Tab continues from where the focused element was.
+        let prev = if children_only {
+            Some(node)
+        } else {
+            let mut cur = dom.prev_sibling(node).ok().flatten();
+            let mut found = None;
+            while let Some(sib) = cur {
+                if dom.element(sib).is_ok() {
+                    let mut p = sib;
+                    while let Ok(Some(last)) = dom.last_child(p) {
+                        if dom.element(last).is_ok() {
+                            p = last;
+                        } else {
+                            let mut prev_el = dom.prev_sibling(last).ok().flatten();
+                            while let Some(e) = prev_el {
+                                if dom.element(e).is_ok() {
+                                    break;
+                                }
+                                prev_el = dom.prev_sibling(e).ok().flatten();
+                            }
+                            if let Some(e) = prev_el {
+                                p = e;
+                            } else {
+                                break;
+                            }
+                        }
+                    }
+                    found = Some(p);
+                    break;
+                }
+                cur = dom.prev_sibling(sib).ok().flatten();
+            }
+            found.or_else(|| dom.parent_element(node).ok().flatten())
+        };
+        (f, prev)
     };
     blur_element(page, focused);
     // The blur left nothing focused and the removal follows: this is the focus fixup rule's reset
@@ -498,6 +564,9 @@ pub fn blur_before_removal(page: &Rc<PageDom>, node: NodeId, children_only: bool
     if let Ok(doc) = dom.node_document(focused) {
         if dom.focused(doc).ok().flatten().is_none() {
             dom.queue_focus_reset(doc);
+            if prev_anchor.is_some() {
+                page.sequential_start.set(prev_anchor);
+            }
         }
     }
 }
@@ -745,6 +814,28 @@ pub fn speculation_rules_error(page: &Rc<PageDom>, el: NodeId, message: Option<S
         let Some(realm) = page.main_world_realm() else { return };
         let Ok(scope) = realm.scope() else { return };
         scope.report_exception(&pyro_js::JsError::Type(message.clone().into()));
+    });
+}
+
+/// Reports a `<script type="webbundle">` JSON parse (`SyntaxError`) or rule validation
+/// (`TypeError`) error at the window without firing `error` on the `<script>` element.
+pub fn web_bundle_rule_error(page: &Rc<PageDom>, syntax: bool, message: String) {
+    as_script(page, "webbundle", move |page| {
+        let Some(realm) = page.main_world_realm() else { return };
+        let Ok(scope) = realm.scope() else { return };
+        let err = if syntax {
+            pyro_js::JsError::Syntax(message.clone().into())
+        } else {
+            pyro_js::JsError::Type(message.clone().into())
+        };
+        scope.report_exception(&err);
+    });
+}
+
+/// Fires `load` or `error` on a `<script type="webbundle">` element.
+pub fn web_bundle_event(page: &Rc<PageDom>, el: NodeId, name: &'static str) {
+    as_script(page, "webbundle", move |page| {
+        fire_simple(page, el, name, false, false);
     });
 }
 
@@ -1644,7 +1735,14 @@ fn follow_hyperlink(page: &Rc<PageDom>, el: NodeId) {
         // Without a target of its own (or an empty one, as browsers treat it), the first
         // `<base target>`'s.
         let own = dom.get_attribute(el, "target").ok().flatten().filter(|t| !t.is_empty()).map(str::to_owned);
-        let target = own.or_else(|| dom.node_document(el).ok().and_then(|doc| dom.base_target(doc)));
+        let target = own.or_else(|| dom.node_document(el).ok().and_then(|doc| dom.base_target(doc))).map(|t| {
+            // HTML "get an element's target": dangling markup (ASCII tab/newline + '<') resets to "_blank".
+            if t.contains('<') && t.bytes().any(|b| matches!(b, b'\t' | b'\n' | b'\r')) {
+                "_blank".to_owned()
+            } else {
+                t
+            }
+        });
         // HTML "get an element's noopener": rel=noopener/noreferrer, or `_blank` without
         // rel=opener. A link to a named target keeps its opener.
         let rel = dom.get_attribute(el, "rel").ok().flatten().unwrap_or_default();
@@ -3115,6 +3213,157 @@ fn range_release(page: &Rc<PageDom>) {
     }
 }
 
+/// Active interactive CSS `resize` handle drag.
+#[derive(Clone, Copy)]
+pub(crate) struct ResizeDrag {
+    el: NodeId,
+    start_x: f64,
+    start_y: f64,
+    start_w: f64,
+    start_h: f64,
+    can_h: bool,
+    can_v: bool,
+    rtl: bool,
+    inv: [f64; 4],
+    inset_w: f64,
+    inset_h: f64,
+}
+
+fn parse_css_matrix_2d(transform: &str) -> [f64; 4] {
+    let s = transform.trim();
+    if let Some(inner) = s.strip_prefix("matrix(").and_then(|s| s.strip_suffix(')')) {
+        let nums: Vec<f64> = inner.split(',').filter_map(|p| p.trim().parse::<f64>().ok()).collect();
+        if nums.len() == 6 {
+            return [nums[0], nums[1], nums[2], nums[3]];
+        }
+    }
+    [1.0, 0.0, 0.0, 1.0]
+}
+
+fn invert_2x2(m: [f64; 4]) -> Option<[f64; 4]> {
+    let [a, b, c, d] = m;
+    let det = a * d - b * c;
+    if det.abs() < 1e-6 {
+        return None;
+    }
+    Some([d / det, -b / det, -c / det, a / det])
+}
+
+fn resize_drag_press(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
+    let dom = page.dom.borrow();
+    if !dom.is_connected(target).unwrap_or(false) {
+        return;
+    }
+    let layout = page.layout.borrow();
+    let cs = |prop: &str| layout.computed_style_value(&dom, target, prop);
+    let resize = cs("resize");
+    let wm = cs("writing-mode");
+    let vertical_wm = wm.starts_with("vertical") || wm.starts_with("sideways");
+    let (can_h, can_v) = match resize.as_str() {
+        "both" => (true, true),
+        "horizontal" => (true, false),
+        "vertical" => (false, true),
+        "block" => if vertical_wm { (true, false) } else { (false, true) },
+        "inline" => if vertical_wm { (false, true) } else { (true, false) },
+        _ => return,
+    };
+    let is_textarea = local(&dom, target).as_deref() == Some("textarea");
+    if !is_textarea {
+        let ox = cs("overflow-x");
+        let oy = cs("overflow-y");
+        if ox == "visible" && oy == "visible" {
+            return;
+        }
+    }
+    let r = layout.bounding_client_rect(&dom, target);
+    let w = layout.offset_width(&dom, target);
+    let h = layout.offset_height(&dom, target);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let mat = parse_css_matrix_2d(&cs("transform"));
+    let Some(inv) = invert_2x2(mat) else { return };
+    let [a, mb, c, d] = mat;
+    let min_x = 0.0_f64.min(a * w).min(c * h).min(a * w + c * h);
+    let min_y = 0.0_f64.min(mb * w).min(d * h).min(mb * w + d * h);
+    let origin_x = r.x - min_x;
+    let origin_y = r.y - min_y;
+    let vx = m.x - origin_x;
+    let vy = m.y - origin_y;
+    let lx = inv[0] * vx + inv[2] * vy;
+    let ly = inv[1] * vx + inv[3] * vy;
+    let rtl = cs("direction") == "rtl";
+    const HANDLE: f64 = 16.0;
+    let in_x = if rtl { lx >= -1.0 && lx <= HANDLE } else { lx >= w - HANDLE && lx <= w + 1.0 };
+    let in_y = ly >= h - HANDLE && ly <= h + 1.0;
+    if !in_x || !in_y {
+        return;
+    }
+    let border_box = cs("box-sizing") == "border-box";
+    let px = |prop: &str| cs(prop).trim_end_matches("px").parse::<f64>().unwrap_or(0.0);
+    let (inset_w, inset_h) = if border_box {
+        (0.0, 0.0)
+    } else {
+        (
+            px("border-left-width") + px("border-right-width") + px("padding-left") + px("padding-right"),
+            px("border-top-width") + px("border-bottom-width") + px("padding-top") + px("padding-bottom"),
+        )
+    };
+    *page.resize_drag.borrow_mut() = Some(ResizeDrag {
+        el: target,
+        start_x: m.x,
+        start_y: m.y,
+        start_w: w,
+        start_h: h,
+        can_h,
+        can_v,
+        rtl,
+        inv,
+        inset_w,
+        inset_h,
+    });
+}
+
+fn set_inline_style_prop(page: &Rc<PageDom>, el: NodeId, prop: &str, value: &str) {
+    let mut dom = page.dom.borrow_mut();
+    let existing = dom.get_attribute(el, "style").ok().flatten().unwrap_or("").to_owned();
+    let mut decls: Vec<String> = existing
+        .split(';')
+        .map(str::trim)
+        .filter(|d| !d.is_empty())
+        .filter(|d| {
+            d.split_once(':')
+                .is_none_or(|(k, _)| !k.trim().eq_ignore_ascii_case(prop))
+        })
+        .map(ToOwned::to_owned)
+        .collect();
+    decls.push(format!("{prop}: {value}"));
+    let _ = dom.set_attribute(el, "style", &decls.join("; "));
+}
+
+fn resize_drag_move(page: &Rc<PageDom>, m: &MouseInput) -> bool {
+    let Some(drag) = *page.resize_drag.borrow() else { return false };
+    if !page.dom.borrow().is_connected(drag.el).unwrap_or(false) {
+        page.resize_drag.borrow_mut().take();
+        return false;
+    }
+    let dvx = m.x - drag.start_x;
+    let dvy = m.y - drag.start_y;
+    let dlx = drag.inv[0] * dvx + drag.inv[2] * dvy;
+    let dly = drag.inv[1] * dvx + drag.inv[3] * dvy;
+    let dw = if drag.rtl { -dlx } else { dlx };
+    let dh = dly;
+    if drag.can_h {
+        let new_w = (drag.start_w + dw - drag.inset_w).max(0.0);
+        set_inline_style_prop(page, drag.el, "width", &format!("{new_w}px"));
+    }
+    if drag.can_v {
+        let new_h = (drag.start_h + dh - drag.inset_h).max(0.0);
+        set_inline_style_prop(page, drag.el, "height", &format!("{new_h}px"));
+    }
+    true
+}
+
 /// A range slider key: one step for an arrow, a tenth of the range (at
 /// least a step) for PageUp/PageDown, the ends for Home/End.
 fn range_key(dom: &mut Dom, el: NodeId, key: &str) -> pyro_dom::DomResult<()> {
@@ -4253,11 +4502,27 @@ pub(crate) fn update_hover_after_task(page: &Rc<PageDom>) {
         HOVER_UPDATE_DELAY,
         Box::new(move || {
             if let Some(page) = weak.upgrade() {
-                page.hover_update_queued.set(false);
-                update_hover_now(&page);
+                if page.hover_update_queued.replace(false) {
+                    update_hover_now(&page);
+                }
             }
         }),
     );
+}
+
+/// Refreshes `:hover` at the start of a rendering update after `moveBefore` moved elements under
+/// a stationary pointer (WPT `dom/nodes/moveBefore/hover-style-update.html`).
+pub fn flush_move_hover(page: &Rc<PageDom>) {
+    if page.hover_dirty_on_frame.replace(false) {
+        update_hover_now(page);
+    }
+}
+
+/// Flush any queued hover re-hit-test during the rendering update (before rAF callbacks).
+pub fn flush_hover_update(page: &Rc<PageDom>) {
+    if page.hover_update_queued.replace(false) {
+        update_hover_now(page);
+    }
 }
 
 fn update_hover_now(page: &Rc<PageDom>) {
@@ -4498,19 +4763,25 @@ fn text_select_move(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
         drag.started = true;
         page.text_drag.set(Some(drag));
     }
+    let anchor_editable = crate::editing::editing_host(&page.dom.borrow(), anchor.0).is_some();
+    if !anchor_editable && page.layout().user_select_none(&page.dom.borrow(), target) {
+        return;
+    }
     let (hit, _) = caret_in(page, target, m, false);
     let focus = {
         let dom = page.dom.borrow();
         let layout = page.layout();
         if !layout.user_select_none(&dom, hit.0) {
             Some(hit)
-        } else {
+        } else if anchor_editable {
+            let host = crate::editing::editing_host(&dom, anchor.0);
             let after = crate::editing::compare(page, (hit.0, 0), anchor) > 0;
             let result = layout.text_result(&dom);
-            let runs = result
-                .text_runs
-                .iter()
-                .filter(|r| dom.is_connected(r.node).unwrap_or(false) && !layout.user_select_none(&dom, r.node));
+            let runs = result.text_runs.iter().filter(|r| {
+                dom.is_connected(r.node).unwrap_or(false)
+                    && !layout.user_select_none(&dom, r.node)
+                    && crate::editing::editing_host(&dom, r.node) == host
+            });
             if after {
                 runs.filter(|r| crate::editing::compare(page, (r.node, r.end), (hit.0, 0)) < 0)
                     .map(|r| (r.node, r.end))
@@ -4520,6 +4791,8 @@ fn text_select_move(page: &Rc<PageDom>, target: NodeId, m: &MouseInput) {
                     .map(|r| (r.node, r.start))
                     .min_by(|a, b| crate::editing::compare(page, *a, *b).cmp(&0))
             }
+        } else {
+            None
         }
     };
     let live = |n: NodeId| page.dom.borrow().is_connected(n).unwrap_or(false);
@@ -4540,7 +4813,7 @@ pub fn dispatch_mouse_intercepting_drags(
     if kind == MouseKind::Pressed {
         page.notify_input_activation();
     }
-    dispatch_mouse_inner(page, kind, m, intercept_drags, None)
+    dispatch_mouse_inner(page, kind, m, intercept_drags, None, None)
 }
 
 /// Mouse input; `touch` (the touch's pointer id) makes it the compatibility
@@ -4552,6 +4825,7 @@ fn dispatch_mouse_inner(
     m: &MouseInput,
     intercept_drags: bool,
     touch: Option<i32>,
+    touch_capture: Option<NodeId>,
 ) -> Result<Option<DragData>, String> {
     // Pointer Lock: while an element holds the lock, it is the target of every mouse event, the position they report
     // is the frozen one, and no hover or capture applies (`crate::pointer_lock`).
@@ -4662,8 +4936,10 @@ fn dispatch_mouse_inner(
                 fire_mouse(page, tkey, EventInterface::MouseEvent, "mousemove", m, true, pseudo);
             }
             if m.buttons & 1 != 0 && locked.is_none() {
-                text_select_move(page, target, m);
-                range_drag_move(page, m);
+                if !resize_drag_move(page, m) {
+                    text_select_move(page, target, m);
+                    range_drag_move(page, m);
+                }
             }
             if intercept_drags && locked.is_none() {
                 return Ok(start_drag(page, target, m));
@@ -4868,11 +5144,43 @@ fn dispatch_mouse_inner(
                 let extended = m.modifiers.shift && closest_link(page, target).is_none() && crate::editing::extend_on_press(page, target);
                 if !extended {
                     crate::editing::caret_on_press(page, target);
+                    // A press inside a text entry control places its caret at the clicked offset
+                    // regardless of `user-select` (used `user-select` is always `contain` on controls).
+                    let control_offset = {
+                        let dom = page.dom.borrow();
+                        if crate::editing::is_text_entry_control(&dom, target) {
+                            let value = dom.value(target).unwrap_or_default();
+                            let utf16_len = pyro_dom::dom::utf16_len(&value);
+                            let layout = page.layout();
+                            let mut best: Option<((f64, f64), u32)> = None;
+                            for i in 0..=utf16_len {
+                                let Some(r) = layout.value_range_rects(&dom, target, i, i).into_iter().next() else { continue };
+                                let dy = if m.y < r.y { r.y - m.y } else if m.y > r.y + r.height { m.y - (r.y + r.height) } else { 0.0 };
+                                let dx = (m.x - r.x).abs();
+                                let key = (dy, dx);
+                                if best.is_none_or(|(b, _)| key < b) {
+                                    best = Some((key, i));
+                                }
+                            }
+                            best.map(|(_, i)| i)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(off) = control_offset {
+                        let mut dom = page.dom.borrow_mut();
+                        let prev = dom.selection(target).ok();
+                        if dom.set_selection_range(target, off, off).is_ok() && prev != Some((off, off)) {
+                            drop(dom);
+                            crate::editing::queue_selectionchange(page);
+                        }
+                    }
                 }
             }
             if place_caret {
                 range_press(page, target, m);
                 number_spin_press(page, target, m);
+                resize_drag_press(page, target, m);
             }
             page.text_drag.set(None);
             if place_caret && source.is_none() {
@@ -4903,6 +5211,7 @@ fn dispatch_mouse_inner(
             note_buttons(page, m);
             if m.button == MouseButton::Left {
                 range_release(page);
+                page.resize_drag.borrow_mut().take();
             }
             // A press on selected document text that did not become a drag is a click in it: the
             // selection collapses to the caret there (it waited, for the drag, at the press).
@@ -4942,7 +5251,8 @@ fn dispatch_mouse_inner(
             // popovers light-dismiss-event-ordering), whatever the listeners did to the event.
             if m.button != MouseButton::Right && locked.is_none() {
                 let (target, _) = live_target(page, target, tkey);
-                crate::popover::light_dismiss(page, target, m.x, m.y, false);
+                let dismiss_target = touch_capture.unwrap_or(target);
+                crate::popover::light_dismiss(page, dismiss_target, m.x, m.y, false);
             }
             // A release on an option of a customizable select's open picker picks it.
             if mouseup_ok && m.button == MouseButton::Left && !page.is_disposed() {
@@ -5393,7 +5703,19 @@ fn touch_pan_chain(page: &PageDom, target: NodeId) -> Vec<(NodeId, u8)> {
     let mut chain = Vec::new();
     let mut cur = Some(target);
     while let Some(el) = cur {
-        chain.push((el, layout.style().computed(&dom, el).map_or(0, |c| c.pan_denied)));
+        // Pointer Events 3: `touch-action` does not apply to non-replaced inline elements,
+        // table rows, row groups, table columns, or column groups.
+        let display = layout.computed_style_value(&dom, el, "display");
+        let replaced = dom.element(el).is_ok_and(|e| {
+            matches!(
+                &*e.name.local,
+                "img" | "video" | "canvas" | "iframe" | "embed" | "object" | "audio" | "input" | "textarea" | "select" | "svg"
+            )
+        });
+        let ignored = (display == "inline" && !replaced)
+            || matches!(display.as_str(), "table-row" | "table-row-group" | "table-header-group" | "table-footer-group" | "table-column" | "table-column-group");
+        let denied = if ignored { 0 } else { layout.style().computed(&dom, el).map_or(0, |c| c.pan_denied) };
+        chain.push((el, denied));
         cur = flat_parent_element(&dom, el);
     }
     if chain.iter().all(|&(_, denied)| denied == 0) {
@@ -5479,7 +5801,8 @@ fn pan_scroll(page: &Rc<PageDom>, start: NodeId, pan: &mut TouchPan, finger: (f6
             let to = layout.clamp_scroll_position(&dom, node, want);
             layout.set_scroll_position(&dom, node, to)
         };
-        for (axis, d) in [finger.0, finger.1].into_iter().enumerate() {
+        let order = if finger.1.abs() > finger.0.abs() { [(1usize, finger.1), (0usize, finger.0)] } else { [(0usize, finger.0), (1usize, finger.1)] };
+        for (axis, d) in order {
             // Content follows the finger: the scroll offset moves the other way.
             let amount = -(d.round().clamp(i32::MIN as f64 + 1.0, i32::MAX as f64) as i32);
             if amount == 0 {
@@ -5526,6 +5849,11 @@ fn pan_scroll(page: &Rc<PageDom>, start: NodeId, pan: &mut TouchPan, finger: (f6
                     }
                     if chosen.is_some() || contained {
                         pan.latch[axis] = Some(chosen);
+                        // Lock the gesture to the latched scroll node so changing direction mid-swipe
+                        // does not chain to a different scroller on the perpendicular axis.
+                        if pan.latch[1 - axis].is_none() && chosen.is_some() {
+                            pan.latch[1 - axis] = Some(chosen);
+                        }
                     }
                     chosen
                 }
@@ -5788,6 +6116,8 @@ pub fn dispatch_touch(
     for id in released {
         let Some(i) = seq.active.iter().position(|t| t.input.id == id) else { continue };
         let mut t = seq.active.remove(i);
+        let captured_up = crate::pointer_capture::touch_capture(page, t.pointer_id)
+            .and_then(|c| c.pending.or(c.current));
         if !t.pointer_cancelled {
             let state = PointerState::released(&t.input);
             touch_leave(page, "pointerup", &mut t, &state, modifiers);
@@ -5796,7 +6126,7 @@ pub fn dispatch_touch(
             seq.no_tap = true;
         }
         if seq.active.is_empty() && !seq.multi && !seq.left_slop && !seq.scrolling && !seq.no_tap {
-            tap = Some((t.input.x, t.input.y, t.pointer_id, seq.mouse_suppressed));
+            tap = Some((t.input.x, t.input.y, t.pointer_id, seq.mouse_suppressed, captured_up));
         }
     }
     if kind == TouchKind::Cancel {
@@ -5821,7 +6151,7 @@ pub fn dispatch_touch(
     // A tap: Chrome's gesture tap at the release point (mousemove,
     // mousedown, mouseup, click; the mouse events not when pointerdown was
     // canceled).
-    if let Some((x, y, pointer_id, suppressed)) = tap {
+    if let Some((x, y, pointer_id, suppressed, captured_up)) = tap {
         if !page.is_disposed() {
             let m = MouseInput { x, y, modifiers, ..Default::default() };
             let down = MouseInput { button: MouseButton::Left, buttons: 1, click_count: 1, ..m.clone() };
@@ -5832,10 +6162,10 @@ pub fn dispatch_touch(
                 page.set_press_target(pointer_target(page, x, y, true));
                 page.compat_mouse_suppressed.set(true);
             } else {
-                let _ = dispatch_mouse_inner(page, MouseKind::Moved, &m, false, Some(pointer_id));
-                let _ = dispatch_mouse_inner(page, MouseKind::Pressed, &down, false, Some(pointer_id));
+                let _ = dispatch_mouse_inner(page, MouseKind::Moved, &m, false, Some(pointer_id), None);
+                let _ = dispatch_mouse_inner(page, MouseKind::Pressed, &down, false, Some(pointer_id), None);
             }
-            let _ = dispatch_mouse_inner(page, MouseKind::Released, &up, false, Some(pointer_id));
+            let _ = dispatch_mouse_inner(page, MouseKind::Released, &up, false, Some(pointer_id), captured_up);
         }
     }
     Ok(())

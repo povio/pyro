@@ -265,6 +265,11 @@
                 // Apply this at the point of traversal, before any general clone support.
                 if (forStorage && (kind === '[object WebAssembly.Module]' || kind === '[object SharedArrayBuffer]'))
                     fail('Object cannot be serialized for storage');
+                if (kind === '[object SharedArrayBuffer]') {
+                    if (!globalThis.crossOriginIsolated)
+                        fail('SharedArrayBuffer cannot be cloned without cross-origin isolation');
+                    return remember(source, source);
+                }
                 // A WebAssembly.Module is serializable within its agent cluster (HTML "serializable
                 // objects"): the copy is a new module of the same bytes. The message then stays
                 // serialized until it is delivered (`clusterBound`), where deserializing it checks
@@ -277,7 +282,7 @@
                     // (Counted with the buffers: the copy holds the bytes again.)
                     bytes += moduleBytes.length;
                     if (bytes > 64 * 1024 * 1024) fail('Clone buffer limit exceeded', true);
-                    if (clusterBound) put(clusterBound, 0, true);
+                    if (typeof clusterBound === 'object' && clusterBound !== null) put(clusterBound, 0, true);
                     return remember(source, wasmModules.make(new U8(moduleBytes)));
                 }
                 if (kind === '[object Date]') return remember(source, new D(call(dateTime, source)));

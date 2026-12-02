@@ -468,7 +468,11 @@ impl BaseDocument {
             // pyro: `<iframe scrolling=no>` (HTML § 15.5.14): its viewport shows no scrollbars.
             let no_scrollbars = node
                 .attr(markup5ever::LocalName::from("scrolling"))
-                .is_some_and(|value| value.eq_ignore_ascii_case("no") || value.eq_ignore_ascii_case("noscroll"));
+                .is_some_and(|value| {
+                    value.eq_ignore_ascii_case("no")
+                        || value.eq_ignore_ascii_case("noscroll")
+                        || value.eq_ignore_ascii_case("off")
+                });
             // pyro: the frame document's animations (by its client), sampled into it.
             let frame_animations = self.frame_animations.clone();
             // (Its client and scroll position from its frame table entry, `DocumentConfig::frames`.)
@@ -690,7 +694,8 @@ impl BaseDocument {
         let mut holders: HashSet<NodeId> = HashSet::new();
         let mut roots: Vec<NodeId> = self.focus_node_id.into_iter().collect();
         roots.extend(self.top_layer.iter().filter(|&t| {
-            self.nodes.get(t).is_some_and(|n| n.flags.is_in_document() && n.is_element()) && self.renders_in_top_layer(t)
+            self.nodes.get(t).is_some_and(|n| n.flags.is_in_document() && n.element_data().is_some())
+                && self.renders_in_top_layer(t)
         }));
         for root in roots {
             // (Inclusive: a focused or top-layer `auto` element holds itself.)
@@ -1064,7 +1069,12 @@ impl BaseDocument {
     /// pyro: whether some element may remember a size (`contain-intrinsic-size: auto` in an axis,
     /// or `content-visibility: auto`), as of the last style traversal.
     pub fn has_remembered_size_candidates(&self) -> bool {
-        !self.cis_auto.is_empty()
+        if !self.cis_auto.is_empty() {
+            return true;
+        }
+        self.nodes.iter().any(|(_, node)| {
+            node.subdoc().is_some_and(|doc| doc.inner().has_remembered_size_candidates())
+        })
     }
 
     /// pyro: after a style traversal (`stylo.rs`), each element that may remember a size forgets
@@ -1118,6 +1128,16 @@ impl BaseDocument {
             work += self.record_remembered_size(id);
         }
         self.remembered_size_work.set(self.remembered_size_work.get() + work);
+        let iframe_ids: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| node.subdoc().map(|_| id))
+            .collect();
+        for id in iframe_ids {
+            if let Some(mut sub_doc) = self.nodes.get_mut(id).and_then(|n| n.subdoc_mut()).map(|d| d.inner_mut()) {
+                sub_doc.record_remembered_sizes();
+            }
+        }
     }
 
     /// pyro: the rendering update's ResizeObserver step found this document's layout stale: the
@@ -1126,6 +1146,16 @@ impl BaseDocument {
     pub fn request_remembered_sizes(&mut self) {
         if !self.cis_auto.is_empty() {
             self.remembered_pending = true;
+        }
+        let iframe_ids: Vec<NodeId> = self
+            .nodes
+            .iter()
+            .filter_map(|(id, node)| node.subdoc().map(|_| id))
+            .collect();
+        for id in iframe_ids {
+            if let Some(mut sub_doc) = self.nodes.get_mut(id).and_then(|n| n.subdoc_mut()).map(|d| d.inner_mut()) {
+                sub_doc.request_remembered_sizes();
+            }
         }
     }
 
@@ -1422,7 +1452,23 @@ impl BaseDocument {
         });
         let color = body_id
             .and_then(|id| self.nodes.get(id)?.primary_styles().map(|s| *s.get_inherited_text().get_color()))
-            .unwrap_or(AbsoluteColor::BLACK);
+            .unwrap_or_else(|| {
+                use style::queries::values::PrefersColorScheme;
+                use style::values::specified::color::ColorSchemeFlags;
+                let flags = root_el
+                    .primary_styles()
+                    .map(|s| s.get_inherited_ui().color_scheme.bits)
+                    .unwrap_or(ColorSchemeFlags::empty());
+                let dark = flags.contains(ColorSchemeFlags::DARK);
+                let light = flags.contains(ColorSchemeFlags::LIGHT);
+                let is_dark = if dark != light {
+                    dark
+                } else {
+                    self.stylist.device().color_scheme() == PrefersColorScheme::Dark
+                };
+                // Match `Device::system_color(SystemColor::Canvastext, ...)` in servo.rs.
+                if is_dark { AbsoluteColor::srgb_legacy(232, 232, 232, 1.0) } else { AbsoluteColor::BLACK }
+            });
         if self.stylist.device().body_text_color() == color {
             return false;
         }
@@ -3783,10 +3829,10 @@ impl ContainingTransform {
 }
 
 /// pyro: sets `stylo_to_kurbo::MOTION_URL_PATH` while it lives.
-struct MotionUrlPath(Option<kurbo::BezPath>);
+pub(crate) struct MotionUrlPath(Option<kurbo::BezPath>);
 
 impl MotionUrlPath {
-    fn set(path: Option<kurbo::BezPath>) -> Self {
+    pub(crate) fn set(path: Option<kurbo::BezPath>) -> Self {
         MotionUrlPath(crate::stylo_to_kurbo::MOTION_URL_PATH.with(|p| p.replace(path)))
     }
 }
@@ -3798,58 +3844,62 @@ impl Drop for MotionUrlPath {
     }
 }
 
+pub(crate) fn svg_shape_to_bezpath(el: &crate::ElementData) -> Option<kurbo::BezPath> {
+    use kurbo::Shape as _;
+    if el.name.ns != markup5ever::ns!(svg) {
+        return None;
+    }
+    let num = |name: &str| {
+        el.attr(markup5ever::LocalName::from(name))
+            .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
+            .unwrap_or(0.0)
+    };
+    let points = |close: bool| {
+        let text = el.attr(markup5ever::local_name!("points"))?;
+        let numbers: Vec<f64> = text
+            .split(|c: char| c.is_whitespace() || c == ',')
+            .filter(|t| !t.is_empty())
+            .map_while(|t| t.parse().ok())
+            .collect();
+        let mut path = kurbo::BezPath::new();
+        for (i, pair) in numbers.chunks_exact(2).enumerate() {
+            let p = (pair[0], pair[1]);
+            if i == 0 { path.move_to(p) } else { path.line_to(p) }
+        }
+        if close {
+            path.close_path();
+        }
+        Some(path)
+    };
+    match &*el.name.local {
+        "path" => kurbo::BezPath::from_svg(el.attr(markup5ever::local_name!("d"))?).ok(),
+        "rect" => Some(kurbo::Rect::new(num("x"), num("y"), num("x") + num("width"), num("y") + num("height")).to_path(0.01)),
+        "circle" => Some(kurbo::Circle::new((num("cx"), num("cy")), num("r").max(0.0)).to_path(1e-6)),
+        "ellipse" => Some(kurbo::Ellipse::new((num("cx"), num("cy")), (num("rx").max(0.0), num("ry").max(0.0)), 0.0).to_path(1e-6)),
+        "line" => {
+            let mut path = kurbo::BezPath::new();
+            path.move_to((num("x1"), num("y1")));
+            path.line_to((num("x2"), num("y2")));
+            Some(path)
+        }
+        "polyline" => points(false),
+        "polygon" => points(true),
+        _ => None,
+    }
+}
+
 impl BaseDocument {
     /// pyro: the geometry, in its user units, of the SVG shape element (`path`, `rect`, `circle`,
     /// `ellipse`, `line`, `polyline`, `polygon`) that `node_id`'s `offset-path: url()` names in
     /// this document; `None` for no `url()` or no such element.
-    fn motion_url_path(&self, node_id: NodeId) -> Option<kurbo::BezPath> {
-        use kurbo::Shape as _;
+    pub(crate) fn motion_url_path(&self, node_id: NodeId) -> Option<kurbo::BezPath> {
         use style::values::generics::motion::{GenericOffsetPath, GenericOffsetPathFunction};
         let styles = self.nodes[node_id].primary_styles()?;
         let GenericOffsetPath::OffsetPath { path, .. } = &styles.get_box().offset_path else { return None };
         let GenericOffsetPathFunction::Url(url) = &**path else { return None };
         let fragment = url.url()?.fragment()?.to_owned();
         let el = self.nodes.get(self.get_element_by_id(&fragment)?)?.element_data()?;
-        if el.name.ns != markup5ever::ns!(svg) {
-            return None;
-        }
-        let num = |name: &str| {
-            el.attr(markup5ever::LocalName::from(name))
-                .and_then(|v| v.trim().trim_end_matches("px").parse::<f64>().ok())
-                .unwrap_or(0.0)
-        };
-        let points = |close: bool| {
-            let text = el.attr(markup5ever::local_name!("points"))?;
-            let numbers: Vec<f64> = text
-                .split(|c: char| c.is_whitespace() || c == ',')
-                .filter(|t| !t.is_empty())
-                .map_while(|t| t.parse().ok())
-                .collect();
-            let mut path = kurbo::BezPath::new();
-            for (i, pair) in numbers.chunks_exact(2).enumerate() {
-                let p = (pair[0], pair[1]);
-                if i == 0 { path.move_to(p) } else { path.line_to(p) }
-            }
-            if close {
-                path.close_path();
-            }
-            Some(path)
-        };
-        match &*el.name.local {
-            "path" => kurbo::BezPath::from_svg(el.attr(markup5ever::local_name!("d"))?).ok(),
-            "rect" => Some(kurbo::Rect::new(num("x"), num("y"), num("x") + num("width"), num("y") + num("height")).to_path(0.01)),
-            "circle" => Some(kurbo::Circle::new((num("cx"), num("cy")), num("r").max(0.0)).to_path(1e-6)),
-            "ellipse" => Some(kurbo::Ellipse::new((num("cx"), num("cy")), (num("rx").max(0.0), num("ry").max(0.0)), 0.0).to_path(1e-6)),
-            "line" => {
-                let mut path = kurbo::BezPath::new();
-                path.move_to((num("x1"), num("y1")));
-                path.line_to((num("x2"), num("y2")));
-                Some(path)
-            }
-            "polyline" => points(false),
-            "polygon" => points(true),
-            _ => None,
-        }
+        svg_shape_to_bezpath(el)
     }
 }
 

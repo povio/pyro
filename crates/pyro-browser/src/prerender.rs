@@ -235,6 +235,9 @@ struct Entry {
     /// The prerender's page asked to navigate away (or to another origin) and its discard is queued
     /// (`prerender_discard_later`): the entry may not be claimed in the meantime.
     doomed: bool,
+    /// Optional `On-Prefetch-Activation` beacon `(url, origin)` sent on direct prerender activation.
+    activation_beacon: Option<(Url, String)>,
+    accept_ch: Option<(Url, String)>,
 }
 
 /// Counters a test can assert (never wall-clock).
@@ -365,10 +368,9 @@ impl Browser {
         if has_fragment && url == initiator_url {
             return;
         }
-        // Same-origin only: another origin's page would load with the user's credentials for it,
-        // which only a response that opts in may do (not implemented), and the activated page
-        // takes over the tab.
-        if url.origin() != document_url.origin() {
+        // Same-site only: cross-origin same-site prerenders require the response to opt in via
+        // `Supports-Loading-Mode: credentialed-prerender` (checked in `prerender_response`).
+        if pyro_net::cookies::partition_key(&url) != pyro_net::cookies::partition_key(&document_url) {
             return;
         }
         let policy = candidate.referrer_policy.or_else(|| frame.page_dom.as_ref().map(|d| d.referrer_policy())).unwrap_or_default();
@@ -389,6 +391,9 @@ impl Browser {
         // The guard stays with the request: it checks the redirect hops and the final URL too.
         let mut guard = None;
         if let Some(dom) = frame.page_dom.as_ref() {
+            if candidate.form_submission && !pyro_webapi::csp::check_form_action(dom, &url) {
+                return;
+            }
             let check = pyro_net::csp::CspRequest::new(url.clone(), pyro_net::csp::RequestDest::Prefetch);
             match pyro_webapi::csp::check_request(dom, check, None) {
                 Ok(g) => guard = g.map(|g| (dom.clone(), g)),
@@ -470,6 +475,8 @@ impl Browser {
             tab: tab_state.2.clone(),
             coop: Vec::new(),
             doomed: false,
+            activation_beacon: None,
+            accept_ch: None,
         });
         let opts = NavigateOpts {
             post: None,
@@ -482,6 +489,7 @@ impl Browser {
             initiator_document: Some(initiator_document),
             // (A prerender's URL is a network one.)
             initiator_csp: None,
+            initiator_base_url: None,
         };
         if self.navigate_frame_with_handling(FrameKey::from(p), opts, HistoryHandling::Push).is_err() {
             self.prerender_discard(id);
@@ -497,11 +505,17 @@ impl Browser {
             Ok(r) => {
                 let entry = &self.prerenders.entries[at];
                 let final_url = Url::parse(&r.url).ok();
+                let origin_ok = final_url.as_ref().is_some_and(|u| {
+                    u.origin() == entry.initiator_url.origin()
+                        || (r.credentialed_prerender
+                            && pyro_net::cookies::partition_key(u)
+                                == pyro_net::cookies::partition_key(&entry.initiator_url))
+                });
                 (200..300).contains(&r.status)
                     && !matches!(r.status, 204 | 205)
                     && !r.content_disposition.as_deref().is_some_and(|d| d.trim_start().to_ascii_lowercase().starts_with("attachment"))
-                    && final_url.as_ref().is_some_and(|u| u.origin() == entry.initiator_url.origin())
-                    && !self.prefetch_cleared(entry.context, entry.started, &[&entry.url])
+                    && origin_ok
+                    && !self.prefetch_cleared(entry.context, entry.started, &[&entry.initiator_url])
             }
             Err(_) => false,
         };
@@ -517,6 +531,8 @@ impl Browser {
             let entry = &mut self.prerenders.entries[at];
             entry.nvs = r.no_vary_search.clone().unwrap_or_default();
             entry.coop = r.coop.clone();
+            entry.activation_beacon = r.activation_beacon.clone();
+            entry.accept_ch = r.accept_ch.clone().and_then(|v| Url::parse(&r.url).ok().map(|u| (u, v)));
             // Only what the response's own `Set-Cookie` added is accepted into the baseline: a
             // cookie that went away between the request and the response (a logout) discards.
             if !cookies_survive(&entry.cookies, &now) {
@@ -699,8 +715,8 @@ impl Browser {
     fn prerender_refused(&self, entry: &Entry, tab: PageId, opts_url: &str, target: &Url) -> bool {
         // Something that acts on the tab's requests turned on.
         let mut refuse = self.prefetch_bypassed(tab);
-        // Clear-Site-Data named the cache for the origin since it started.
-        refuse = refuse || self.prefetch_cleared(entry.context, entry.started, &[&entry.url]);
+        // Clear-Site-Data named the cache for the initiator's origin since it started.
+        refuse = refuse || self.prefetch_cleared(entry.context, entry.started, &[&entry.initiator_url]);
         // Cookies changed since the response (a logout or login elsewhere, `Clear-Site-Data:
         // "cookies"`): the prerendered page is not what a navigation would get now.
         refuse = refuse || self.context_net(entry.context).and_then(|net| net.cookie_fingerprint(&entry.url)) != entry.cookies;
@@ -884,6 +900,25 @@ impl Browser {
     ) -> Option<LoaderId> {
         let tab = page.page;
         let p = entry.page;
+        if let Some((url, val)) = entry.accept_ch.clone() {
+            if let Some(net) = self.context_net(entry.context) {
+                net.apply_accept_ch(&url, &val);
+            }
+            if let Some(dom) = self.page(p).and_then(|pg| pg.main_frame.page_dom.as_ref()) {
+                dom.set_prerender_accept_ch(None);
+            }
+        }
+        if let Some((url, origin)) = entry.activation_beacon.clone() {
+            if let (Some(state), Some(net)) = (self.page(tab), self.context_net(entry.context)) {
+                let mut req = pyro_net::Request::get(url, pyro_net::Destination::Beacon);
+                req.credentials = pyro_net::Credentials::SameOrigin;
+                req.origin = Some(origin);
+                req.referrer = None;
+                req.defaults = state.request_defaults.clone();
+                req.top_level_site = pyro_net::cookies::partition_key(&req.url);
+                net.fetch(req, Box::new(|_| {}));
+            }
+        }
         // The documents the tab shows leave: `pagehide`, `visibilitychange`, `unload`.
         self.unload_documents(page);
         // The names the tab has: those that meant it, and what the embedder calls it.
@@ -1080,6 +1115,7 @@ mod tests {
             initiator_origin: Some("http://a.test".into()),
             initiator_document: Some(1),
             initiator_csp: None,
+            initiator_base_url: None,
         }
     }
 

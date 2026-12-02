@@ -233,6 +233,9 @@ struct BidiScan {
     br_clears: Vec<(usize, NodeId)>,
     /// Every `<br>` with the offset of its newline (`TextLayout::br_offsets`).
     br_offsets: Vec<(usize, NodeId)>,
+    /// pyro: whether the Quirks Mode §3.3 line-height calculation quirk applies to this inline
+    /// formatting context (`false` for list items, which force strict line height).
+    line_height_quirk: bool,
     /// How many in-flow atomic inline boxes were pushed.
     atomic_boxes: usize,
     /// Some inline box held nothing and pushed an empty-box strut.
@@ -456,7 +459,11 @@ pub(crate) fn build_inline_layout_into(
     // Mode §3.3, "The line height calculation quirk"): an image alone in a block leaves no gap
     // under it (WPT css-sizing `intrinsic-percent-replaced-006`).
     let marker = outside_marker(&nodes[inline_context_root_node_id]);
-    if (marker || (text_layout.layout.inline_boxes().len() > 0 && !nodes.line_height_quirk))
+    let line_height_quirk = nodes.line_height_quirk
+        && !nodes[inline_context_root_node_id]
+            .primary_styles()
+            .is_some_and(|s| s.get_box().display.is_list_item());
+    if (marker || (text_layout.layout.inline_boxes().len() > 0 && !line_height_quirk))
         // (The zero-width span an outside image marker adds to the first line is no text.)
         && text_layout.text.chars().all(|c| (c.is_whitespace() && c != '\n') || is_bidi_control(c) || c == '\u{2060}')
     {
@@ -608,6 +615,10 @@ fn build_inline_layout_with(
 
     // pyro: a root's `bidi-override` overrides the levels of its whole inline content.
     let mut bidi_scan = BidiScan::default();
+    bidi_scan.line_height_quirk = nodes.line_height_quirk
+        && !root_node_style
+            .as_deref()
+            .is_some_and(|s| s.get_box().display.is_list_item());
     if let Some(style) = root_node_style.as_deref() {
         use style::computed_values::direction::T as Direction;
         use style::computed_values::unicode_bidi::T as UnicodeBidi;
@@ -653,6 +664,7 @@ fn build_inline_layout_with(
         if let Some(style) = &styled {
             builder.push_style_span(style.clone());
         }
+        let root_line_height = parley_style.line_height;
         let parley_style = styled.as_ref().unwrap_or(&parley_style);
         // pyro: a string marker is bidi-isolated in the item's direction (the UA's `::marker {
         // unicode-bidi: isolate }`; WPT css-lists `list-style-type-string-006`).
@@ -701,6 +713,12 @@ fn build_inline_layout_with(
             Marker::Char(char) => {
                 let mut marker_style = parley_style.clone();
                 marker_style.font_family = BULLET_FONT_FAMILY.into();
+                // pyro: without a `::marker` line-height override, keep the item's own font strut
+                // in charge of line height so the bundled bullet font's ascent/descent split
+                // doesn't add 1px to the first line (WPT quirks `line-height-in-list-item.html`).
+                if marker_style.line_height == root_line_height {
+                    marker_style.line_height = parley::LineHeight::Absolute(0.0);
+                }
                 // pyro: a symbol and its space are not spaced by `letter-spacing` or
                 // `word-spacing` (Blink; WPT css-pseudo `marker-word-spacing`).
                 marker_style.letter_spacing = 0.0;
@@ -1065,7 +1083,11 @@ fn build_inline_layout_with(
         Box::new(layout)
     });
     text_layout.ellipsis_text = ellipsis.unwrap_or_default();
-    text_layout.layout.set_line_height_quirk(nodes.line_height_quirk);
+    let line_height_quirk = nodes.line_height_quirk
+        && !nodes[inline_context_root_node_id]
+            .primary_styles()
+            .is_some_and(|s| s.get_box().display.is_list_item());
+    text_layout.layout.set_line_height_quirk(line_height_quirk);
     text_layout.layout.set_central_baseline(central_baseline);
     // pyro: the shaped text's content widths, for every layout of it (`TextLayout::
     // content_widths`): a function of the shaped clusters alone while no in-flow inline box, whose
@@ -1282,7 +1304,7 @@ fn build_inline_layout_with(
                     // pyro: in quirks mode a `<br>` alone on its line sets the line's height with its
                     // own line height (Quirks Mode §3.3; Blink's `LayoutBR`).
                     let br_line_height = style
-                        .filter(|_| nodes.line_height_quirk)
+                        .filter(|_| bidi_scan.line_height_quirk)
                         .map(|s| crate::stylo_to_parley::style(node_id, s).line_height);
                     match br_line_height {
                         Some(line_height) => builder.push_style_modification_span(&[
@@ -1564,7 +1586,7 @@ fn build_inline_layout_with(
                             // A span with such an edge is not empty: its line has the strut.
                             // In quirks mode (Quirks Mode §3.3), non-zero inline border or padding
                             // makes an inline box count as content (even if empty), while margin alone does not.
-                            if nodes.line_height_quirk {
+                            if bidi_scan.line_height_quirk {
                                 if has_inline_bp {
                                     *strut = false;
                                     builder.push_text("\u{2060}");
@@ -1628,7 +1650,7 @@ fn build_inline_layout_with(
                             if trim.contains(WhiteSpaceTrim::DISCARD_INNER) {
                                 builder.discard_pending_whitespace();
                             }
-                            if held == (builder.text().len(), bidi_scan.atomic_boxes) && !nodes.line_height_quirk {
+                            if held == (builder.text().len(), bidi_scan.atomic_boxes) && !bidi_scan.line_height_quirk {
                                 builder.push_empty_box_strut();
                                 bidi_scan.empty_box_struts = true;
                             }
@@ -1811,7 +1833,11 @@ fn build_inline_layout_with(
                             push_word_spaces(builder, &text, wst, newlines, before_break);
                         } else if text.chars().any(|c| matches!(c, '\u{25B8}' | '\u{25C2}' | '\u{25BE}' | '\u{25B4}'))
                             && node.parent.and_then(|p| nodes.get(p)).is_some_and(|p| {
-                                p.parent.and_then(|gp| nodes.get(gp)).is_some_and(|gp| gp.before() == Some(p.id) || gp.after() == Some(p.id))
+                                p.parent.and_then(|gp| nodes.get(gp)).is_some_and(|gp| {
+                                    gp.before() == Some(p.id)
+                                        || gp.after() == Some(p.id)
+                                        || gp.picker_icon() == Some(p.id)
+                                })
                             })
                         {
                             // pyro: disclosure triangle glyphs emitted by `counter(..., disclosure-*)`
@@ -2094,7 +2120,11 @@ fn ruby_inline_room(
                     continue;
                 }
                 if is_fullwidth_closing_punct(ch) {
-                    overhang += if base_font_size > 0.0 { (0.5 * base_font_size).min(*adv) } else { *adv * 0.5 };
+                    overhang += if base_font_size > 0.0 {
+                        if *adv <= 0.55 * base_font_size { 0.0 } else { (0.5 * base_font_size).min(*adv) }
+                    } else {
+                        *adv * 0.5
+                    };
                 } else if is_fullwidth_middle_dot(ch) {
                     overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
                 } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {
@@ -2120,7 +2150,11 @@ fn ruby_inline_room(
                     continue;
                 }
                 if is_fullwidth_opening_punct(ch) {
-                    overhang += if base_font_size > 0.0 { (0.5 * base_font_size).min(*adv) } else { *adv * 0.5 };
+                    overhang += if base_font_size > 0.0 {
+                        if *adv <= 0.55 * base_font_size { 0.0 } else { (0.5 * base_font_size).min(*adv) }
+                    } else {
+                        *adv * 0.5
+                    };
                 } else if is_fullwidth_middle_dot(ch) {
                     overhang += if base_font_size > 0.0 { (0.25 * base_font_size).min(*adv) } else { *adv * 0.25 };
                 } else if ruby_overhang == RubyOverhang::Auto && !in_any_ruby(range.start) {

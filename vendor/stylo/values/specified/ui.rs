@@ -316,6 +316,67 @@ pub enum CaretShape {
     Underscore,
 }
 
+/// https://drafts.csswg.org/css-ui/#caret-animation
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    FromPrimitive,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum CaretAnimation {
+    Auto,
+    Manual,
+}
+
+/// https://drafts.csswg.org/css-view-transitions-2/#view-transition-group-prop
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Debug,
+    Eq,
+    MallocSizeOf,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+pub enum ViewTransitionGroup {
+    Normal,
+    Contain,
+    Nearest,
+    Custom(crate::values::CustomIdent),
+}
+
+impl Parse for ViewTransitionGroup {
+    fn parse(
+        _context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Self, ParseError> {
+        let ident = input.expect_ident()?;
+        Ok(cssparser::match_ignore_ascii_case! { &*ident,
+            "normal" => Self::Normal,
+            "contain" => Self::Contain,
+            "nearest" => Self::Nearest,
+            _ => Self::Custom(crate::values::CustomIdent::from_ident(ident, &["default"])?),
+        })
+    }
+}
+
 /// Internal property to represent the inert attribute state:
 /// https://html.spec.whatwg.org/multipage/#inert-subtrees
 #[allow(missing_docs)]

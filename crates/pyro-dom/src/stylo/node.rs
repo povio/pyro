@@ -453,7 +453,12 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
         self.is_html_in_html_doc()
     }
     fn has_local_name(&self, name: &LocalName) -> bool {
-        self.element().name.local == *name
+        if self.element().name.local == *name {
+            return true;
+        }
+        self.cx().dom.is_html_doc(self.node().owner_doc)
+            && self.element().name.ns == ns!(svg)
+            && self.element().name.local.eq_ignore_ascii_case(name)
     }
     fn has_namespace(&self, ns: &Namespace) -> bool {
         self.element().name.ns == *ns
@@ -522,6 +527,7 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
             N::InterestSource => self.matches(PseudoClass::InterestSource),
             N::InterestTarget => self.matches(PseudoClass::InterestTarget),
             N::Granted => self.matches(PseudoClass::Granted),
+            N::XrOverlay => self.matches(PseudoClass::XrOverlay),
             N::InRange => self.matches(PseudoClass::InRange),
             N::OutOfRange => self.matches(PseudoClass::OutOfRange),
             N::UserValid => self.matches(PseudoClass::UserValid),
@@ -705,6 +711,7 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
         set(PseudoClass::InterestSource, style::selector_parser::INTEREST_SOURCE);
         set(PseudoClass::InterestTarget, style::selector_parser::INTEREST_TARGET);
         set(PseudoClass::Granted, style::selector_parser::GRANTED);
+        set(PseudoClass::XrOverlay, style::selector_parser::XR_OVERLAY);
         if self.cx().popovers.contains(&self.i()) || self.matches(PseudoClass::PopoverOpen) {
             s |= ElementState::POPOVER_OPEN;
         }

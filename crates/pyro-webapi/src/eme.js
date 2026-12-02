@@ -16,8 +16,9 @@
   const INIT_DATA_TYPES = ['keyids', 'cenc', 'webm'];
   const SCHEMES = ['cenc', 'cbcs', 'cbcs-1-9'];
   const MAX_INIT_DATA = 65536, MAX_LICENSE = 65536, MAX_KEY_ID = 512;
-  // The Common SystemID: the only pssh box Clear Key reads key IDs from.
+  // The Common SystemID and Widevine SystemID (for extracting key IDs from Widevine v0 pssh data).
   const COMMON = '1077efecc0b24d02ace33c1e52e2fb4b';
+  const WIDEVINE = 'edef8ba979d64acea3c827dcd51d21ed';
 
   const reject = e => PromiseC.reject(e);
   const task = f => native.postTask(f);
@@ -308,6 +309,7 @@
       }
     } else {
       const view = new DataView(data.buffer, data.byteOffset, data.byteLength);
+      const wvIds = [];
       let p = 0;
       while (p < data.length) {
         if (data.length - p < 32) throw bad('The initData is not a pssh box.');
@@ -329,8 +331,29 @@
         const length = view.getUint32(q);
         q += 4;
         if (length > end - q) throw bad('The pssh box is truncated.');
+        if (system === WIDEVINE && length > 0) {
+          // Parse WidevineCencHeader protobuf field 2 (key_id: repeated bytes) as fallback when no Common PSSH is present.
+          let r = q;
+          const dataEnd = q + length;
+          while (r < dataEnd) {
+            let tag = 0, shift = 0;
+            while (r < dataEnd) { const b = data[r++]; tag |= (b & 0x7f) << shift; if (!(b & 0x80)) break; shift += 7; }
+            const field = tag >>> 3, wire = tag & 7;
+            if (wire === 0) { while (r < dataEnd && (data[r++] & 0x80)) {} }
+            else if (wire === 1) { r += 8; }
+            else if (wire === 2) {
+              let len = 0; shift = 0;
+              while (r < dataEnd) { const b = data[r++]; len |= (b & 0x7f) << shift; if (!(b & 0x80)) break; shift += 7; }
+              if (len < 0 || r + len > dataEnd) break;
+              if (field === 2 && len === 16) wvIds.push(data.slice(r, r + 16));
+              r += len;
+            } else if (wire === 5) { r += 4; }
+            else break;
+          }
+        }
         p = end;
       }
+      if (!ids.length && wvIds.length) for (const id of wvIds) ids.push(id);
       if (!ids.length) throw bad('The initData has no key IDs.');
     }
     return ids;

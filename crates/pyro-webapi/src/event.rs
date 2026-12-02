@@ -1736,6 +1736,34 @@ impl JsClass for MouseEvent {
             let k = e.fields.borrow().related_target;
             target_value(s, &e.page, k)
         });
+        def.getter("fromElement", |s, e| {
+            if e.iface == EventInterface::PointerEvent {
+                return Ok(s.null());
+            }
+            let st = e.state.borrow();
+            let k = match st.ty.as_str() {
+                "mouseout" | "mouseleave" => st.target,
+                "mouseover" | "mouseenter" => e.fields.borrow().related_target,
+                _ => None,
+            };
+            drop(st);
+            let k = k.filter(|key| e.page.dom.borrow().key_node(*key).is_some());
+            target_value(s, &e.page, k)
+        });
+        def.getter("toElement", |s, e| {
+            if e.iface == EventInterface::PointerEvent {
+                return Ok(s.null());
+            }
+            let st = e.state.borrow();
+            let k = match st.ty.as_str() {
+                "mouseout" | "mouseleave" => e.fields.borrow().related_target,
+                "mouseover" | "mouseenter" => st.target,
+                _ => None,
+            };
+            drop(st);
+            let k = k.filter(|key| e.page.dom.borrow().key_node(*key).is_some());
+            target_value(s, &e.page, k)
+        });
         def.pure_method("getModifierState", 1, |s, e, a| {
             let k = arg_string(&a, 0, "getModifierState")?;
             Ok(s.boolean(modifier_state(&e.fields.borrow(), &k)))

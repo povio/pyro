@@ -47,12 +47,15 @@ pub(crate) struct Highlight {
     /// `background-color` but no `color`), or the colour of the highlight below.
     pub color: Option<Color>,
     /// The element whose highlight style this is (`None`: the system's highlight), and the
-    /// text decoration of that style: lines drawn over the highlighted text, as an element's own
-    /// are over its content.
+    /// text decorations of all active highlight layers (bottom to top), drawn over the
+    /// highlighted text.
     pub owner: Option<NodeId>,
-    pub decoration: Option<Rc<ResolvedDecoration>>,
+    pub decorations: SmallVec<[(NodeId, Rc<ResolvedDecoration>); 2]>,
     /// The top highlight's `text-shadow` (`None`: none).
     pub shadows: Option<Rc<Vec<crate::text::TextShadow>>>,
+    /// pyro: `-webkit-text-stroke` override from author highlight styles (`Some(None)` resets
+    /// the originating element's stroke to `0px`; `None` keeps the originating element's stroke).
+    pub stroke: Option<Option<(f32, Color)>>,
 }
 
 /// pyro: a highlight overlay (CSS Pseudo-Elements 4 § 3.5): custom highlights and the target
@@ -83,6 +86,8 @@ struct LayerStyle {
     decoration: Option<Rc<ResolvedDecoration>>,
     /// The nearest style of the highlight (for its `text-shadow`).
     style: Option<Style>,
+    /// pyro: `-webkit-text-stroke` override when this layer has an author style (`Some(None)` = 0px).
+    stroke: Option<Option<(f32, Color)>>,
 }
 
 /// The highlights an inline root is painted with, bottom first, the set drawn now (`mask`, bits
@@ -101,6 +106,12 @@ impl HighlightCache {
         self.effective.clear();
     }
 
+    fn any_decoration(&self, mask: u32) -> bool {
+        self.styles
+            .iter()
+            .any(|((_, layer), style)| (mask & (1 << layer)) != 0 && style.as_ref().is_some_and(|s| s.decoration.is_some()))
+    }
+
     fn layer_style(&mut self, doc: &BaseDocument, node_id: NodeId, layer: usize) -> Option<LayerStyle> {
         if let Some((_, style)) = self.styles.iter().find(|(key, _)| *key == (node_id, layer)) {
             return style.clone();
@@ -114,6 +125,7 @@ impl HighlightCache {
                 owner: None,
                 decoration: None,
                 style: None,
+                stroke: None,
             }),
         };
         self.styles.push(((node_id, layer), style.clone()));
@@ -126,6 +138,8 @@ impl HighlightCache {
         let mut backgrounds = SmallVec::new();
         let mut color: Option<Color> = None;
         let mut top: Option<LayerStyle> = None;
+        let mut decorations: SmallVec<[(NodeId, Rc<ResolvedDecoration>); 2]> = SmallVec::new();
+        let mut stroke: Option<Option<(f32, Color)>> = None;
         // pyro: each layer's shadows, the bottom layer's first (on top, as Chromium stacks them:
         // the reference lists the target text's shadow before the selection's; WPT css-pseudo
         // `highlight-painting-shadows-horizontal`).
@@ -148,6 +162,13 @@ impl HighlightCache {
                 Background::Color(c) => c,
                 Background::Current => color.unwrap_or_else(|| own_color(doc, node_id)),
             });
+            if let (Some(owner), Some(deco)) = (style.owner, &style.decoration) {
+                let effective_color = color.unwrap_or_else(|| own_color(doc, node_id));
+                decorations.push((owner, Rc::new((**deco).clone().with_current_color(effective_color))));
+            }
+            if let Some(s) = style.stroke {
+                stroke = Some(s);
+            }
             if style.decoration.is_some() || top.as_ref().is_none_or(|t| t.decoration.is_none()) {
                 top = Some(style);
             }
@@ -156,10 +177,9 @@ impl HighlightCache {
         let highlight = top.map(|top| Highlight {
             color,
             owner: top.owner,
-            decoration: top
-                .decoration
-                .map(|decoration| Rc::new((*decoration).clone().with_current_color(color.unwrap_or_else(|| own_color(doc, node_id))))),
+            decorations,
             shadows: (!shadows.is_empty()).then(|| Rc::new(shadows)),
+            stroke,
         });
         (backgrounds, highlight)
     }
@@ -226,6 +246,20 @@ fn resolve_layer(
     }
     let decoration = nearest.as_ref().and_then(|(_, style)| own_decoration(style));
     let owner = nearest.as_ref().map(|(id, _)| *id);
+    // pyro: `-webkit-text-stroke-width` / `-webkit-text-stroke-color` on highlight pseudo-elements
+    // do not inherit from the originating element (CSS Pseudo-Elements 4 § 3.2; WPT
+    // `custom-highlight-painting-021`). When a highlight style exists, use its own declared stroke
+    // (or `None` = 0px if undeclared).
+    let stroke = nearest.as_ref().map(|(_, style)| {
+        if doc.style_declares(style, &[LonghandId::WebkitTextStrokeWidth]) {
+            let itext = style.get_inherited_text();
+            let width = itext._webkit_text_stroke_width.to_f32_px();
+            let color = itext._webkit_text_stroke_color.resolve_to_absolute(&style.clone_color()).as_srgb_color();
+            (width > 0.0 && color.components[3] > 0.0).then_some((width, color))
+        } else {
+            None
+        }
+    });
     let nearest_style = nearest.map(|(_, style)| style);
     match (color, background, defaults) {
         (None, None, Some((background, text))) => LayerStyle {
@@ -234,6 +268,7 @@ fn resolve_layer(
             owner,
             decoration: decoration.map(|decoration| Rc::new(decoration.with_current_color(text))),
             style: nearest_style,
+            stroke,
         },
         (color, background, _) => {
             let color = color.and_then(|style| {
@@ -250,7 +285,7 @@ fn resolve_layer(
                 }
                 None => Background::Color(Color::TRANSPARENT),
             };
-            LayerStyle { color, background, owner, decoration: decoration.map(Rc::new), style: nearest_style }
+            LayerStyle { color, background, owner, decoration: decoration.map(Rc::new), style: nearest_style, stroke }
         }
     }
 }
@@ -259,7 +294,34 @@ fn resolve_layer(
 /// not selectable). With no `::selection` style that declares `color` or `background-color`,
 /// the system's colours (CSS Pseudo-Elements 4 § 3.4, as Chromium).
 fn selection_style(doc: &BaseDocument, node_id: NodeId) -> Option<LayerStyle> {
+    use blitz_dom::local_name;
     use style::values::computed::UserSelect;
+    // pyro: inert nodes (with an `inert` ancestor or outside the topmost modal `<dialog>`)
+    // are never painted as selected (WPT `inert-node-is-not-highlighted.html`).
+    let modal_root = doc.top_layer_nodes().filter(|&id| {
+        doc.get_node(id)
+            .and_then(|n| n.element_data())
+            .is_some_and(|el| {
+                el.name.local == local_name!("dialog")
+                    && el.attr(local_name!("open")).is_some()
+                    && el.attr(local_name!("popover")).is_none()
+            })
+    }).last();
+    let mut in_modal = modal_root.is_none();
+    let mut current = Some(node_id);
+    while let Some(id) = current {
+        if modal_root == Some(id) {
+            in_modal = true;
+        }
+        let Some(node) = doc.get_node(id) else { break };
+        if node.element_data().is_some_and(|el| el.attr(local_name!("inert")).is_some()) {
+            return None;
+        }
+        current = node.parent;
+    }
+    if !in_modal {
+        return None;
+    }
     let mut current = Some(node_id);
     while let Some(id) = current {
         let Some(node) = doc.get_node(id) else { break };
@@ -372,6 +434,13 @@ fn line_pieces(
     if !ranges.iter().any(|&(_, start, end)| range.end > start && range.start < end) {
         return pieces;
     }
+    // pyro: trailing hanging whitespace at a wrapped line break is not painted by highlight
+    // backgrounds (WPT `custom-highlight-painting-line-wrap-001`).
+    let hang = metrics.hanging_advance;
+    let (content_start, content_end) = match line.is_rtl() {
+        true => (metrics.inline_min_coord + hang, metrics.inline_min_coord + metrics.advance),
+        false => (metrics.inline_min_coord, metrics.inline_min_coord + metrics.advance - hang),
+    };
     for item in line.items() {
         let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
         let run_range = glyph_run.run().text_range();
@@ -401,15 +470,20 @@ fn line_pieces(
                     }
                 }
             }
-            if mask != 0 && advance > 0.0 {
+            let (ax0, ax1) = if hang > 0.0 {
+                (pen.max(content_start), (pen + advance).min(content_end))
+            } else {
+                (pen, pen + advance)
+            };
+            if mask != 0 && ax1 > ax0 {
                 let (backgrounds, _) = cache.stack(doc, node_id, mask);
                 match pieces.last_mut() {
-                    Some(last) if (last.x1 - pen).abs() < 0.01 && last.mask == mask && last.backgrounds == backgrounds => {
-                        last.x1 = pen + advance;
+                    Some(last) if (last.x1 - ax0).abs() < 0.01 && last.mask == mask && last.backgrounds == backgrounds => {
+                        last.x1 = ax1;
                         last.top = last.top.min(top);
                         last.bottom = last.bottom.max(bottom);
                     }
-                    _ => pieces.push(Piece { x0: pen, x1: pen + advance, top, bottom, mask, backgrounds }),
+                    _ => pieces.push(Piece { x0: ax0, x1: ax1, top, bottom, mask, backgrounds }),
                 }
             }
             pen += advance;
@@ -720,10 +794,36 @@ pub(crate) fn stroke_highlighted_text<S: PaintScene>(
             for (rect, _) in sorted.iter().filter(|(_, m)| *m == mask) {
                 inside.extend(Rect::new(rect.x0, -FAR, rect.x1, FAR).path_elements(0.1));
             }
+            let spans: SmallVec<[(f32, f32); 4]> =
+                pieces.iter().filter(|piece| piece.mask == mask).map(|piece| (piece.x0, piece.x1)).collect();
+            let has_hl_deco = context.highlights.any_decoration(mask);
+            let selected = TextPaintOptions { shadows: false, ..options };
             context.highlights.mask = mask;
             context.highlighting = true;
+            // pyro: paint the highlight's own underline/overline unclipped BEFORE glyphs (their
+            // segments are clamped to `highlight_spans`) so wavy/dotted stroke end-caps are not
+            // clipped at the highlight rect boundary and glyphs draw over them
+            // (WPT `css-target-text-decoration-001`).
+            if has_hl_deco {
+                context.highlight_spans = Some(spans.clone());
+                context.highlight_decorations_only = Some(false);
+                stroke_text(
+                    scene,
+                    std::iter::once(line),
+                    doc,
+                    transform,
+                    selected,
+                    root,
+                    Some(text),
+                    context,
+                    turned,
+                    Some(layout),
+                );
+                context.highlight_decorations_only = None;
+                context.highlight_spans = None;
+            }
+            context.skip_highlight_decorations = has_hl_deco;
             push_clip_path(scene, transform, &inside);
-            let selected = TextPaintOptions { shadows: false, ..options };
             stroke_text(
                 scene,
                 std::iter::once(line),
@@ -736,8 +836,27 @@ pub(crate) fn stroke_highlighted_text<S: PaintScene>(
                 turned,
                 Some(layout),
             );
-            context.highlighting = false;
+            context.skip_highlight_decorations = false;
             scene.pop_layer();
+            if has_hl_deco {
+                context.highlight_spans = Some(spans);
+                context.highlight_decorations_only = Some(true);
+                stroke_text(
+                    scene,
+                    std::iter::once(line),
+                    doc,
+                    transform,
+                    selected,
+                    root,
+                    Some(text),
+                    context,
+                    turned,
+                    Some(layout),
+                );
+                context.highlight_decorations_only = None;
+                context.highlight_spans = None;
+            }
+            context.highlighting = false;
         }
         cache = std::mem::take(&mut context.highlights);
     }

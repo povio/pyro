@@ -192,10 +192,18 @@
     constructor(...args) {
       if (args[0] !== token) throw new TypeErrorC('Illegal constructor');
       const lease = args[1];
+      const onClose = args[3];
+      let modified = false;
       super({
-        write(chunk) { return writeChunk(lease, chunk); },
+        write(chunk) {
+          modified = true;
+          return writeChunk(lease, chunk);
+        },
         close() {
-          try { ops.close(lease); }
+          try {
+            ops.close(lease);
+            if (modified && typeof onClose === 'function') onClose();
+          }
           catch (error) { ops.abort(lease); throw error; }
         },
         abort() { ops.abort(lease); },
@@ -263,7 +271,7 @@
     close() { ops.close(this.#lease); }
   }
 
-  async function createWritable(entry, options) {
+  async function createWritable(entry, options, onClose) {
     const dict = dictionary(options);
     const keep = !!dict.keepExistingData;
     const rawMode = dict.mode;
@@ -271,7 +279,7 @@
     if (mode !== 'siloed' && mode !== 'exclusive') throw new TypeErrorC('Unknown writable stream mode.');
     await undefined; // Queue opening after argument conversion, like the entry operations.
     const lease = ops.openWritable(entry, keep, mode);
-    try { return new FileSystemWritableFileStream(token, lease, mode); }
+    try { return new FileSystemWritableFileStream(token, lease, mode, onClose); }
     catch (error) { ops.abort(lease); throw error; }
   }
 

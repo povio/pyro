@@ -618,7 +618,11 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
     };
     let anchor_area = anchor_container.and_then(|container| tree.oof_anchor_area(candidate.node, container, area_size, area_offset, trial));
     let anchor_center = anchor_container.map(|container| tree.oof_anchor_center(candidate.node, container));
-    let (area_size, area_offset) = anchor_area.map_or((area_size, area_offset), |(size, offset, _)| (size, offset));
+    let (area_size, area_offset, area_shift) = anchor_area.map_or(
+        (area_size, area_offset, Point::ZERO),
+        |(size, offset, _, shift)| (size, offset, shift),
+    );
+    let original_offset = Point { x: original_offset.x + area_shift.x, y: original_offset.y + area_shift.y };
     let overflow_limit = |original_offset: f32, original_size: f32, cell_offset: f32| {
         let start = original_offset - cell_offset;
         Line { start, end: start + original_size }
@@ -1075,7 +1079,25 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
                     height: known_dimensions.height.map_or(measured_size.height, |height| height.max(measured_size.height)),
                 }
             } else {
-                known_dimensions.unwrap_or(measured_size)
+                let mut size = known_dimensions.unwrap_or(measured_size);
+                // pyro: when both width and height are auto on a non-replaced box (e.g. an abspos
+                // grid with percentage tracks), re-measure height at the resolved width so
+                // percentage tracks resolve against the container's intrinsic width
+                // (WPT css-grid `grid-container-percentage-001`).
+                if !is_replaced && known_dimensions.width.is_none() && known_dimensions.height.is_none() {
+                    let clamped_w = size.width.maybe_clamp(min_size.width, max_size.width);
+                    let h = tree.measure_child_size(
+                        candidate.node,
+                        Size { width: Some(clamped_w), height: None },
+                        area_size.map(Some),
+                        Size { width: AvailableSpace::Definite(clamped_w), height: available_space.height },
+                        SizingMode::ContentSize,
+                        AbsoluteAxis::Vertical,
+                        Line::FALSE,
+                    );
+                    size.height = h;
+                }
+                size
             }
         }
     }
@@ -1140,10 +1162,21 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         let low = offset + axis.inset.start.unwrap_or(0.) + margin.start;
         let high = offset + axis.cb_size - axis.inset.end.unwrap_or(0.) - margin.end - extent;
         let value = (center - shift) - (extent + margin.end - margin.start) * 0.5;
-        let clamped = if axis.safety == AlignmentSafety::Unsafe { value }
-        else if high < low && axis.safety == AlignmentSafety::Default {
-            axis.position(extent,margin) + offset
-        } else { value.min(high).max(low) };
+        let clamped = if axis.safety == AlignmentSafety::Unsafe {
+            value
+        } else if high < low && axis.safety == AlignmentSafety::Default {
+            // CSS Align 3 § 4.4 / CSS Anchor 1: auto-safety falls back to clamping within the
+            // original containing block when the box overflows the inset-modified containing block.
+            let cb_low = offset + margin.start;
+            let cb_high = offset + axis.cb_size - margin.end - extent;
+            if cb_high < cb_low {
+                axis.position(extent, margin) + offset
+            } else {
+                value.min(cb_high).max(cb_low)
+            }
+        } else {
+            value.min(high).max(low)
+        };
         clamped + shift
     };
     if let Some(center) = anchor_center {

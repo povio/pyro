@@ -46,6 +46,7 @@ mod url_conformance;
 mod url_params_js;
 mod webidl_js;
 mod websocket_js;
+mod webtransport_js;
 mod xhr_js;
 mod xhr_worker_js;
 

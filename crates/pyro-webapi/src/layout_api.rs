@@ -847,11 +847,14 @@ pub(crate) fn clamp_scrolls(page: &Rc<PageDom>, now: bool) {
     if !page.layout.borrow().has_scroll_offsets() && !page.layout.borrow().snap_owed() {
         return;
     }
-    let moved = {
+    let before = page.layout.borrow().scroll_positions();
+    let (moved, unsnapped) = {
         let dom = page.dom.borrow();
-        let moved = page.layout.borrow_mut().clamp_scroll_offsets(&dom);
+        let mut layout = page.layout.borrow_mut();
+        let moved = layout.clamp_scroll_offsets(&dom);
+        let unsnapped = layout.take_unsnapped_moves();
         page.scroll_clamp.set((Some(dom.version()), page.scroll_clamp.get().1));
-        moved
+        (moved, unsnapped)
     };
     let doc = page.document();
     // A clamp or re-snap is a scroll that finished: `scroll` is followed by `scrollend` (Chromium;
@@ -863,6 +866,23 @@ pub(crate) fn clamp_scrolls(page: &Rc<PageDom>, now: bool) {
             pyro_dom::layout::ScrollTarget::Container(node) => Some(node),
             pyro_dom::layout::ScrollTarget::Viewport => None,
         };
+        if unsnapped.contains(&target) && crate::smooth_scroll::css_smooth(page, node) {
+            let from = before.iter().find(|(t, _)| *t == node).map_or((0, 0), |&(_, pos)| pos);
+            let to = {
+                let dom = page.dom.borrow();
+                let mut layout = page.layout.borrow_mut();
+                let to = layout.scroll_position(node);
+                if to != from {
+                    layout.set_scroll_position(&dom, node, from);
+                }
+                to
+            };
+            if to != from {
+                let w = crate::smooth_scroll::Waiter::new();
+                crate::smooth_scroll::start(page, node, from, to, &w);
+                continue;
+            }
+        }
         if !now {
             queue_layout_scroll(page, node, true);
         } else if scroll_back_where_reported(page, doc, node) {
@@ -982,7 +1002,7 @@ pub(crate) fn scroll_into_view<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> 
     } else if !arg.is_undefined() && !arg.is_null() && !arg.to_bool() {
         block = ScrollAlign::End;
     }
-    let page = n.page();
+    let page = &owner_page(n);
     let waiter = perform_scroll(page, behavior, &[], |dom, layout| {
         let moved = if nearest {
             layout.scroll_into_view_nearest_script_targets(dom, n.id, block, inline)
@@ -1003,7 +1023,7 @@ fn scroll_target_node(target: &pyro_dom::layout::ScrollTarget) -> Option<NodeId>
 
 pub(crate) fn scroll_into_view_if_needed<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
     let center_if_needed = a.get(0).is_undefined() || a.get(0).to_bool();
-    let page = n.page();
+    let page = &owner_page(n);
     let moved =
         page.layout.borrow_mut().scroll_into_view_if_needed_script_targets(&page.dom.borrow(), n.id, center_if_needed);
     fire_scroll_targets(page, moved);
@@ -1519,6 +1539,10 @@ pub(crate) fn set_outer_text(_s: &Scope<'_>, n: &NodeData, v: Value<'_>) -> JsRe
 
 /// Element hit-testing for CDP input (top-most element at the point).
 pub fn hit_test(page: &PageDom, x: f64, y: f64) -> Option<NodeId> {
+    if page.dom.borrow().drawable_canvas_seen() {
+        let hits = page.layout().elements_from_point(&page.dom.borrow(), x, y);
+        return crate::html_in_canvas::adjust_hits(page, x, y, hits).into_iter().next();
+    }
     page.layout().element_from_point(&page.dom.borrow(), x, y)
 }
 
@@ -1575,12 +1599,25 @@ pub(crate) fn element_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -
     opt_node(s, page, hit)
 }
 
+/// If `(x, y)` hits fallback text inside a `display: contents` `<slot>` under `hit`, return that `<slot>`.
+fn hit_slot_fallback(page: &PageDom, hit: NodeId, x: f64, y: f64) -> Option<NodeId> {
+    let dom = page.dom.borrow();
+    let (node, _, _) = page.layout().caret_from_point(&dom, hit, x, y, &|_| true)?;
+    if dom.node_type(node).ok() != Some(pyro_dom::NodeType::Text) {
+        return None;
+    }
+    let parent = dom.parent_element(node).ok().flatten()?;
+    dom.element(parent)
+        .is_ok_and(|e| e.is_html() && &*e.name.local == "slot")
+        .then_some(parent)
+}
+
 /// `ShadowRoot.elementFromPoint`: the document's hit, retargeted against
 /// the shadow root (a host's for anything deeper, null outside its tree).
 pub(crate) fn shadow_element_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
     let (x, y) = point_args(&a, "ShadowRoot.elementFromPoint")?;
     let page = n.page();
-    let hit = hit_test(page, x, y);
+    let hit = hit_test(page, x, y).map(|h| hit_slot_fallback(page, h, x, y).unwrap_or(h));
     let retargeted = hit.and_then(|h| page.dom.borrow().retarget_node(h, n.id));
     opt_node(s, page, retargeted)
 }
@@ -1589,9 +1626,13 @@ pub(crate) fn shadow_elements_from_point<'s>(s: &Scope<'s>, n: &NodeData, a: Arg
     let (x, y) = point_args(&a, "ShadowRoot.elementsFromPoint")?;
     let page = n.page();
     let ids = page.layout().elements_from_point(&page.dom.borrow(), x, y);
+    let slot_hit = ids.first().and_then(|&h| hit_slot_fallback(page, h, x, y));
     let mut out: Vec<NodeId> = Vec::new();
     {
         let dom = page.dom.borrow();
+        if let Some(slot) = slot_hit.and_then(|h| dom.retarget_node(h, n.id)) {
+            out.push(slot);
+        }
         for id in ids {
             if let Some(r) = dom.retarget_node(id, n.id) {
                 if out.last() != Some(&r) {

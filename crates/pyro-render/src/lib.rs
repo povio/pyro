@@ -252,6 +252,7 @@ pub struct Snapshot {
     /// `None` leaves the document's.
     pub scroll_targets: Option<Vec<(u64, u64)>>,
     pub popover_anchors: Vec<(u64, u64)>,
+    pub canvas_drawn_transforms: Vec<(u64, u64, [f64; 6])>,
     /// Straight RGBA painted under the document where it has no background
     /// (CDP `Emulation.setDefaultBackgroundColorOverride`); `None`: white.
     pub background: Option<[u8; 4]>,
@@ -278,6 +279,9 @@ pub struct Snapshot {
     /// strut (Quirks Mode §3.3, the line height calculation quirk). A [`Live`] document whose
     /// value changes is built anew.
     pub limited_quirks_mode: bool,
+    /// Container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths (HTML § 15.3.1).
+    pub frame_margin_width: Option<f32>,
+    pub frame_margin_height: Option<f32>,
     /// The document's HTTP `Content-Language` (one language tag), the last
     /// fallback for `:lang()`. A [`Live`] document whose value changes is
     /// built anew.
@@ -307,6 +311,8 @@ pub struct Snapshot {
     pub url_target: Option<u64>,
     /// Document timeline time in milliseconds for sampling animated raster images (e.g. APNG).
     pub image_time_ms: f64,
+    /// Per-element animated image elapsed times (by render key) for `image-animation` transitions.
+    pub image_anim_times: Vec<(u64, f64)>,
     /// Active WebVTT cues JSON per `<video>` element (by render key).
     pub video_cues: Vec<(u64, String)>,
     /// Optional incremental delta against the page's existing [`Live`] mirror.
@@ -353,6 +359,8 @@ pub struct CanvasImage {
     /// HTML-in-Canvas privacy paint draws it and taints the canvas
     /// (`blitz_dom::node::RasterImageData::tainting`).
     pub tainting: bool,
+    /// Whether `rgba` is already premultiplied (sRGB `<canvas>` bitmaps).
+    pub premultiplied: bool,
 }
 
 /// A snapshot of a page whose Blitz document the renderer keeps between
@@ -673,6 +681,8 @@ pub struct RgbaImage {
     pub data: Vec<u8>,
 }
 
+pub(crate) const BACKDROP_KEY_BIT: u64 = 1 << 63;
+
 #[derive(Clone, Debug)]
 pub struct TransitionBox {
     pub key: u64,
@@ -683,6 +693,9 @@ pub struct TransitionBox {
     pub image: Option<RgbaImage>,
     pub group_styles: String,
     pub group_classes: Vec<String>,
+    pub containing_group: Option<String>,
+    pub children_border: String,
+    pub children_border_insets: [f64; 2],
 }
 
 /// Stages 1 and 2: the display list, not rasterized yet.
@@ -993,6 +1006,7 @@ struct CachedFramebuffer {
     sticky_offsets: Option<Vec<(u64, (f64, f64))>>,
     scroll_targets: Option<Vec<(u64, u64)>>,
     popover_anchors: Vec<(u64, u64)>,
+    canvas_drawn_transforms: Vec<(u64, u64, [f64; 6])>,
     content_visibility: Option<Vec<(u64, bool, [Option<f32>; 2])>>,
     scene_hash: u64,
     pixels: Vec<u8>,
@@ -1475,6 +1489,72 @@ impl Renderer {
         })?
     }
 
+    /// pyro: the key of the nearest DOM element owning an outside `::marker` box at document point
+    /// `(x, y)` (CSS Pseudo-Elements 4 § 3.2; WPT cssom-view `elementFromPoint-list-001`,
+    /// css-pseudo `marker-hit-testing`).
+    pub fn list_marker_owner_at(&self, page: u64, x: f64, y: f64) -> Option<u64> {
+        use blitz_dom::node::{ListItemLayoutPosition, Marker};
+        use style::computed_values::{pointer_events::T as PointerEvents, visibility::T as Visibility};
+        let m = self.mirrors.get(&page)?;
+        let g = self.geometry.get(&page)?;
+        let mut hit = None;
+        let mut stack: Vec<_> = m.doc.try_root_element().map(|r| r.id).into_iter().collect();
+        while let Some(id) = stack.pop() {
+            let Some(node) = m.doc.get_node(id) else { continue };
+            // Push children in reverse so tree order is preserved.
+            if let Some(after) = node.after() {
+                stack.push(after);
+            }
+            for &child in node.children.iter().rev() {
+                stack.push(child);
+            }
+            if let Some(before) = node.before() {
+                stack.push(before);
+            }
+            let Some(el) = node.element_data() else { continue };
+            let Some(item) = el.list_item_data.as_deref() else { continue };
+            let ListItemLayoutPosition::Outside(ref layout) = item.position else { continue };
+            let Some(style) = node.primary_styles() else { continue };
+            if style.get_inherited_ui().pointer_events == PointerEvents::None
+                || style.get_inherited_box().visibility != Visibility::Visible
+            {
+                continue;
+            }
+            let Some(b) = g.element_box(&m.doc, id) else { continue };
+            let scale = layout.scale().max(1e-6);
+            let mh = f64::from((layout.height() / scale).max(b.height as f32));
+            if y < b.y || y >= b.y + mh {
+                continue;
+            }
+            let mw = match item.marker {
+                Marker::Image { width, .. } => f64::from(width + item.image_gap),
+                Marker::Char(_) => (f64::from(layout.full_width() / scale) + 8.0).max(20.0),
+                Marker::String(_) => f64::from(layout.full_width() / scale),
+            };
+            if mw <= 0.0 {
+                continue;
+            }
+            let rtl = !style.writing_mode.is_bidi_ltr();
+            let in_x = if rtl {
+                x >= b.x + b.width && x < b.x + b.width + mw
+            } else {
+                x >= b.x - mw && x < b.x
+            };
+            if !in_x {
+                continue;
+            }
+            let mut cur = Some(id);
+            while let Some(cid) = cur {
+                if let Some(key) = m.key_of(cid) {
+                    hit = Some(key);
+                    break;
+                }
+                cur = m.doc.get_node(cid).and_then(|n| n.parent);
+            }
+        }
+        hit
+    }
+
     /// pyro: the `::scroll-button()` of the element `owner` that the painted hit test finds at the
     /// client point (`x`, `y`) of `page` (as [`Self::generated_hit`]): the physical direction it
     /// scrolls and whether it is enabled (blitz-dom `BaseDocument::scroll_button_hit`).
@@ -1755,6 +1835,8 @@ impl Renderer {
             xml_document: snap.xml_document,
             quirks_mode: snap.quirks_mode,
             line_height_quirk: snap.quirks_mode || snap.limited_quirks_mode,
+            frame_margin_width: snap.frame_margin_width,
+            frame_margin_height: snap.frame_margin_height,
             content_language: snap.content_language.clone(),
             html_parser_provider: Some(Arc::new(SvgImageParser)),
             frames: snap.frames.clone(),
@@ -1784,6 +1866,8 @@ impl Renderer {
                     || m.facts.1 != snap.content_language
                     || m.facts.2 != snap.quirks_mode
                     || m.facts.3 != (snap.quirks_mode || snap.limited_quirks_mode)
+                    || m.doc.tree().frame_margin_width != snap.frame_margin_width
+                    || m.doc.tree().frame_margin_height != snap.frame_margin_height
                     || m.doc.line_break_override().is_some() != self.hyphen_digit_breaks =>
             {
                 Some(Rebuild::Document)
@@ -1861,6 +1945,7 @@ impl Renderer {
         let mut control = None;
         let mut transitions = Vec::new();
         let mut pseudo_scrolls: Vec<(blitz_dom::NodeId, u8, (f64, f64))> = Vec::new();
+        let mut pseudo_paint_worklets: Vec<(blitz_dom::NodeId, u8, blitz_dom::PaintWorkletSlot, Arc<blitz_dom::node::RasterImageData>)> = Vec::new();
         let mut video_cue_nodes: Vec<(blitz_dom::NodeId, &str)> = Vec::new();
         if !snap.video_cues.is_empty() {
             let _ = self.ensure_fonts();
@@ -1900,29 +1985,39 @@ impl Renderer {
                         m.doc.set_content_visibility_state(state);
                     }
                 }
-                let images = mirror::take_svg_image_hrefs();
-                if let (false, Some(m)) = (images.is_empty(), self.mirrors.get_mut(&live.page)) {
-                    svg_use::resolve_images(
-                        &mut m.doc,
-                        images,
-                        &snap.base_url,
-                        &snap.resource_scope,
-                        &mut self.svg_images,
-                        fetcher,
-                        self.fetch_timeout,
-                    );
+                let mut images = mirror::take_svg_image_hrefs();
+                if let Some(m) = self.mirrors.get_mut(&live.page) {
+                    if !m.pending_svg_images.is_empty() {
+                        images.extend(std::mem::take(&mut m.pending_svg_images));
+                    }
+                    if !images.is_empty() {
+                        m.pending_svg_images = svg_use::resolve_images(
+                            &mut m.doc,
+                            images,
+                            &snap.base_url,
+                            &snap.resource_scope,
+                            &mut self.svg_images,
+                            fetcher,
+                            self.fetch_timeout,
+                        );
+                    }
                 }
-                let hrefs = mirror::take_sprite_hrefs();
-                if let (false, Some(m)) = (hrefs.is_empty(), self.mirrors.get_mut(&live.page)) {
-                    svg_use::resolve_sprites(
-                        &mut m.doc,
-                        hrefs,
-                        &snap.base_url,
-                        &snap.resource_scope,
-                        &mut self.sprites,
-                        fetcher,
-                        self.fetch_timeout,
-                    );
+                let mut hrefs = mirror::take_sprite_hrefs();
+                if let Some(m) = self.mirrors.get_mut(&live.page) {
+                    if !m.pending_sprites.is_empty() {
+                        hrefs.extend(std::mem::take(&mut m.pending_sprites));
+                    }
+                    if !hrefs.is_empty() {
+                        m.pending_sprites = svg_use::resolve_sprites(
+                            &mut m.doc,
+                            hrefs,
+                            &snap.base_url,
+                            &snap.resource_scope,
+                            &mut self.sprites,
+                            fetcher,
+                            self.fetch_timeout,
+                        );
+                    }
                 }
                 if let Some((hovered, focused)) = live.interaction {
                     // Restyled and laid out by the settle below.
@@ -1948,7 +2043,24 @@ impl Renderer {
                         }
                         m.set_canvases(&snap.canvases);
                         m.set_paint_worklets(&snap.paint_worklets);
+                        // pyro: `::before` / `::after` / `::first-letter` boxes may be created
+                        // anew by the settle below; install their paint worklet images again after.
+                        for img in &snap.paint_worklets {
+                            let tag = (img.key >> 62) as u8;
+                            if tag == 0 || img.rgba.len() != img.width as usize * img.height as usize * 4 {
+                                continue;
+                            }
+                            let Some(owner) = m.node(img.key & !(3 << 62)) else { continue };
+                            let slot = match img.slot {
+                                pyro_dom::geometry::PaintWorkletSlot::Background(i) => blitz_dom::PaintWorkletSlot::Background(i),
+                                pyro_dom::geometry::PaintWorkletSlot::BorderImage => blitz_dom::PaintWorkletSlot::BorderImage,
+                                pyro_dom::geometry::PaintWorkletSlot::Mask(i) => blitz_dom::PaintWorkletSlot::Mask(i),
+                            };
+                            let raster = Arc::new(blitz_dom::node::RasterImageData::new(img.width, img.height, img.rgba.clone()));
+                            pseudo_paint_worklets.push((owner, tag, slot, raster));
+                        }
                         m.set_popover_anchors(&snap.popover_anchors);
+                        m.set_canvas_drawn_transforms(&snap.canvas_drawn_transforms);
                         // The selection's text nodes, both in the document.
                         let selection_paint = selection;
                         let selection = snap.selection.filter(|_| selection).and_then(|s| {
@@ -1973,6 +2085,12 @@ impl Renderer {
                         let target = snap.url_target.and_then(|key| m.node(key));
                         m.doc.set_url_target(target);
                         m.doc.set_image_time_ms(snap.image_time_ms);
+                        let anim_times = snap
+                            .image_anim_times
+                            .iter()
+                            .filter_map(|&(key, ms)| Some((m.node(key)?, ms)))
+                            .collect();
+                        m.doc.set_image_anim_times(anim_times);
                         {
                             let mut stack = vec![m.doc.root_node().id];
                             while let Some(id) = stack.pop() {
@@ -2113,6 +2231,18 @@ impl Renderer {
                     *node.scroll_offset_mut() = offset;
                     node.scroll_offset_changed();
                 }
+            }
+        }
+        for (owner, tag, slot, raster) in pseudo_paint_worklets {
+            let Some(node) = doc.get_node(owner) else { continue };
+            let id = match tag {
+                1 => node.before(),
+                2 => node.after(),
+                3 => node.element_data().and_then(|e| e.first_letter),
+                _ => None,
+            };
+            if let Some(id) = id {
+                doc.paint_worklet_images.insert((id, slot), raster);
             }
         }
         if let (Some(mirrored), Some(resolving)) = (mirrored, resolving) {
@@ -2671,6 +2801,27 @@ impl Renderer {
                 let Some(key) = mirror.key_of(id) else { return (false, visited) };
                 collected.push((id, key, name.clone()));
             }
+            // pyro: CSS View Transitions 1: a top-layer element's `::backdrop` pseudo-element
+            // can also have a `view-transition-name` and participate in the transition
+            // (WPT `dialog-in-top-layer-during-transition-old`, `-new`).
+            if mirror.doc.is_in_top_layer(id) {
+                if let Some(bstyle) = mirror.doc.backdrop_style(id) {
+                    let bdisplay = bstyle.clone_display();
+                    if !bdisplay.is_none() && !bdisplay.is_contents() {
+                        let bvtn = bstyle.get_view_transition_name();
+                        let bname = bvtn.value.as_atom();
+                        let b_in_scope = bvtn.scope.get_shadow_root_for_scoped(node).map(|s| s.id) == root_scope;
+                        if &**bname != "none" && b_in_scope {
+                            count += 1;
+                            if count > MAX_NAMES || (&**bname != "match-element" && !names.insert(bname.clone())) {
+                                return (false, visited);
+                            }
+                            let Some(key) = mirror.key_of(id) else { return (false, visited) };
+                            collected.push((id, key | BACKDROP_KEY_BIT, bname.clone()));
+                        }
+                    }
+                }
+            }
             if !mirror.doc.content_visibility_skipped(id, false) {
                 if node.children.len() > MAX_NODES - visited - pending.len() { return (false, visited) }
                 pending.extend(node.children.iter().rev().copied());
@@ -2691,7 +2842,7 @@ impl Renderer {
                     }
                 }
             }
-            collected.sort_by_key(|(id, _, _)| (if *id == root { 0 } else { 1 }, rank.get(id).copied().unwrap_or(usize::MAX)));
+            collected.sort_by_key(|(id, key, _)| (if *id == root { 0 } else { 1 }, rank.get(id).copied().unwrap_or(usize::MAX), if (*key & BACKDROP_KEY_BIT) != 0 { 0 } else { 1 }));
         }
         for (id, key, name) in &collected {
             if !accept(*id, *key, name) { return (false, visited); }
@@ -2716,16 +2867,39 @@ impl Renderer {
                 let auto = item.name == "match-element";
                 let index = *indices.entry((item.name.as_str(), auto.then_some(item.key))).or_insert_with(|| {
                     let index = groups.len();
-                    groups.push(Participant { name: if auto { format!("-ua-vt-{}",item.key) } else { item.name.clone() }, target: None, old: None, new: None });
+                    groups.push(Participant {
+                        name: if auto { format!("-ua-vt-{}", item.key) } else { item.name.clone() },
+                        target: None,
+                        target_is_backdrop: false,
+                        old: None,
+                        new: None,
+                        containing_group: None,
+                        children_border: String::new(),
+                        children_border_insets: [0.0, 0.0],
+                    });
                     index
                 });
                 let group = &mut groups[index];
                 let geometry = Some(Geometry { size: item.size, transform: item.transform });
                 if before {
                     group.old = geometry;
+                    if group.containing_group.is_none() {
+                        group.containing_group = item.containing_group.clone();
+                    }
+                    if group.children_border.is_empty() && !item.children_border.is_empty() {
+                        group.children_border = item.children_border.clone();
+                        group.children_border_insets = item.children_border_insets;
+                    }
                 } else {
-                    group.target = mirror.node(item.key);
+                    let is_bd = (item.key & BACKDROP_KEY_BIT) != 0;
+                    group.target = mirror.node(item.key & !BACKDROP_KEY_BIT);
+                    group.target_is_backdrop = is_bd;
                     group.new = geometry;
+                    group.containing_group = item.containing_group.clone();
+                    if !item.children_border.is_empty() {
+                        group.children_border = item.children_border.clone();
+                        group.children_border_insets = item.children_border_insets;
+                    }
                 }
             }
         }
@@ -2827,6 +3001,7 @@ impl Renderer {
 
     fn capture_scrolled_transition(&mut self, page: u64, root: u64, old: bool, remaining_pixels: u64, work: &mut u64, recordings: &mut usize) -> Option<Vec<TransitionBox>> {
         let mut ids = Vec::new();
+        let mut is_backdrops = Vec::new();
         let mut inline_rects = Vec::new();
         let mut boxes = Vec::new();
         self.mirrors.get_mut(&page)?.doc.ensure_paint_tree();
@@ -2847,23 +3022,57 @@ impl Renderer {
         let (valid, _) = self.collect_transition_boxes(page, root, |id, key, name| {
             if name.len() > 1024 { return false; }
             let Some(node) = doc.get_node(id) else { return false; };
+            let is_backdrop = (key & BACKDROP_KEY_BIT) != 0;
+            if is_backdrop {
+                let Some((bx, by, bw, bh)) = doc.backdrop_css_rect(id) else { return true; };
+                let transform = Affine::translate((bx * scale, by * scale));
+                let size = (bw * scale, bh * scale);
+                boxes.push(TransitionBox {
+                    key,
+                    name: name.to_owned(),
+                    size,
+                    transform: transform.as_coeffs(),
+                    ink: [0.0, 0.0, size.0, size.1],
+                    image: None,
+                    group_styles: String::new(),
+                    group_classes: Vec::new(),
+                    containing_group: None,
+                    children_border: String::new(),
+                    children_border_insets: [0.0, 0.0],
+                });
+                ids.push(id);
+                is_backdrops.push(true);
+                inline_rects.push(None);
+                return true;
+            }
             let size = node.final_layout().size;
             let inline_rect = geom.transition_inline_rect(doc, id, document_root);
             let mut transform = Affine::IDENTITY;
-            if let Some(r) = inline_rect {
-                transform = Affine::translate((r.x0 * scale, r.y0 * scale));
-            } else {
-                let mut current = Some(id);
-                while let Some(ancestor) = current.and_then(|id| doc.get_node(id)) {
-                    if Some(ancestor.id) == scope { break; }
-                    let Some(left) = work.checked_sub(1) else { return false; };
-                    *work = left;
-                    let location = ancestor.final_layout().location;
-                    let scroll = ancestor.scroll_offset();
-                    let offset = if ancestor.id == id { Affine::IDENTITY } else { Affine::translate((-scroll.x * scale, -scroll.y * scale)) };
-                    transform = Affine::translate((location.x as f64 * scale, location.y as f64 * scale)) * ancestor.transform().as_deref().copied().unwrap_or_default() * offset * transform;
-                    current = ancestor.containing_block();
+            let local_root = inline_rect.and_then(|(_, r)| r);
+            let mut current = match inline_rect {
+                Some((r, Some(root_id))) => {
+                    transform = Affine::translate((r.x0 * scale, r.y0 * scale));
+                    Some(root_id)
                 }
+                Some((r, None)) => {
+                    transform = Affine::translate((r.x0 * scale, r.y0 * scale));
+                    None
+                }
+                None => Some(id),
+            };
+            while let Some(ancestor) = current.and_then(|id| doc.get_node(id)) {
+                if Some(ancestor.id) == scope { break; }
+                let Some(left) = work.checked_sub(1) else { return false; };
+                *work = left;
+                let location = ancestor.final_layout().location;
+                let scroll = ancestor.scroll_offset();
+                let offset = if ancestor.id == id || Some(ancestor.id) == local_root {
+                    Affine::IDENTITY
+                } else {
+                    Affine::translate((-scroll.x * scale, -scroll.y * scale))
+                };
+                transform = Affine::translate((location.x as f64 * scale, location.y as f64 * scale)) * ancestor.transform().as_deref().copied().unwrap_or_default() * offset * transform;
+                current = ancestor.containing_block();
             }
             let scroll = doc.viewport_scroll();
             if let Some(scope_id) = scope {
@@ -2913,7 +3122,7 @@ impl Renderer {
             if !transform.is_finite() { return false; }
             let size = if Some(id) == document_root {
                 viewport_size
-            } else if let Some(r) = inline_rect {
+            } else if let Some((r, _)) = inline_rect {
                 (r.width() * scale, r.height() * scale)
             } else {
                 (size.width as f64 * scale, size.height as f64 * scale)
@@ -2943,12 +3152,77 @@ impl Renderer {
             } else {
                 (String::new(), Vec::new())
             };
-            boxes.push(TransitionBox { key, name: name.to_owned(), size, transform: transform.as_coeffs(), ink: [0.0, 0.0, size.0, size.1], image: None, group_styles: box_styles, group_classes: box_classes });
+            let (mut children_border, children_border_insets) = doc.children_border_declarations(id);
+            // pyro: CSS View Transitions 2 (scoped auto-nesting): when the scope element clips
+            // overflow, its `::view-transition-group-children` clips nested participants too.
+            if scope == Some(id) {
+                for prop in ["overflow-x", "overflow-y"] {
+                    let val = doc.resolved_style_value(id, prop);
+                    if matches!(val.as_str(), "hidden" | "clip" | "scroll" | "auto") {
+                        children_border.push_str(prop);
+                        children_border.push_str(":clip;");
+                    }
+                }
+            }
+            boxes.push(TransitionBox {
+                key,
+                name: name.to_owned(),
+                size,
+                transform: transform.as_coeffs(),
+                ink: [0.0, 0.0, size.0, size.1],
+                image: None,
+                group_styles: box_styles,
+                group_classes: box_classes,
+                containing_group: None,
+                children_border,
+                children_border_insets,
+            });
             ids.push(id);
+            is_backdrops.push(false);
             inline_rects.push(inline_rect);
             true
         });
         if !valid { return None; }
+        // pyro: CSS View Transitions 2: compute each participant's containing group name from
+        // `view-transition-group` (`normal` | `contain` | `nearest` | `<custom-ident>`).
+        if ids.len() > 1 {
+            use style::values::computed::ViewTransitionGroup;
+            let mut by_node: rustc_hash::FxHashMap<blitz_dom::NodeId, (String, ViewTransitionGroup)> = rustc_hash::FxHashMap::default();
+            for (&id, bx) in ids.iter().zip(&boxes) {
+                let effective = if bx.name == "match-element" { format!("-ua-vt-{}", bx.key) } else { bx.name.clone() };
+                let vtg = doc
+                    .get_node(id)
+                    .and_then(|n| n.primary_styles())
+                    .map(|s| s.get_ui().view_transition_group.clone())
+                    .unwrap_or_default();
+                by_node.insert(id, (effective, vtg));
+            }
+            for (&id, bx) in ids.iter().zip(&mut boxes) {
+                let vtg = by_node.get(&id).map(|(_, g)| g.clone()).unwrap_or_default();
+                let mut cur = doc.get_node(id).and_then(|n| n.parent);
+                let mut found = None;
+                while let Some(anc) = cur {
+                    if let Some((anc_name, anc_vtg)) = by_node.get(&anc) {
+                        let matched = match &vtg {
+                            ViewTransitionGroup::Nearest => true,
+                            ViewTransitionGroup::CustomIdent(ident) => anc_name.as_str() == &*ident.0,
+                            ViewTransitionGroup::Normal | ViewTransitionGroup::Contain => {
+                                !matches!(anc_vtg, ViewTransitionGroup::Normal)
+                            }
+                        };
+                        if matched {
+                            found = Some(anc_name.clone());
+                            break;
+                        }
+                    }
+                    if scope.is_some_and(|s| s == anc) {
+                        break;
+                    }
+                    cur = doc.get_node(anc).and_then(|n| n.parent);
+                }
+                bx.containing_group = found;
+            }
+        }
         if old && !ids.is_empty() {
             let initial_work = *work;
             let initial_pixels = remaining;
@@ -2964,28 +3238,52 @@ impl Renderer {
             let reserved = boxes.iter().try_fold(0u64, |sum, item| sum.checked_add(minimum_area(item)?))?;
             remaining = remaining.checked_sub(reserved)?;
             let phases: Vec<_> = boxes.iter().map(|item| transition_phase(item.transform)).collect();
+            let transforms: Vec<_> = boxes.iter().map(|item| item.transform).collect();
             let mut records = boxes.iter_mut().zip(&phases);
             let doc = &mut self.mirrors.get_mut(&page)?.doc;
             let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
-            anyrender_svg::with_text_threshold(threshold, || blitz_paint::with_glyph_grid(Affine::IDENTITY,self.subpixel_text_positioning, || blitz_paint::record_transition_boxes(doc, &ids, &phases, &inline_rects, recordings, work, |id, scene, ink| {
+            anyrender_svg::with_text_threshold(threshold, || blitz_paint::with_glyph_grid(Affine::IDENTITY,self.subpixel_text_positioning, || blitz_paint::record_transition_boxes(doc, &ids, &is_backdrops, &phases, &transforms, &inline_rects, recordings, work, |id, is_bd, scene, ink| {
                 let (record, phase) = records.next()?;
                 let minimum = minimum_area(record)?;
                 remaining += minimum;
-                let ink = if Some(id) == document_root {
+                let ink = if !is_bd && Some(id) == document_root {
                     let [_, _, _, _, left, top] = record.transform;
                     kurbo::Rect::new(-left, -top, viewport_size.0 - left, viewport_size.1 - top)
                 } else { clamp_transition_ink(ink, *phase, record.transform, viewport_size) };
                 record.ink = [ink.x0-phase.0, ink.y0-phase.1, ink.x1-phase.0, ink.y1-phase.1];
                 if !ink.is_finite() { return None; }
-                let (width, height) = (ink.width() as u32, ink.height() as u32);
-                if width == 0 || height == 0 { return Some(()); }
+                let (ink_w, ink_h) = (ink.width(), ink.height());
+                let (base_w, base_h) = (ink_w as u32, ink_h as u32);
+                if base_w == 0 || base_h == 0 { return Some(()); }
+                // pyro: rasterize transformed participants at their transform scale (clamped to
+                // 4x and within the pixel budget) so scaled-up snapshots stay crisp
+                // (WPT `content-with-transform-old-image`, `object-view-box-old-image`).
+                let [a, b, c, d, _, _] = record.transform;
+                let (sx, sy) = (a.hypot(b).clamp(1.0, 4.0), c.hypot(d).clamp(1.0, 4.0));
+                let scaled = (sx - 1.0).abs() > 1e-3 || (sy - 1.0).abs() > 1e-3;
+                let (mut width, mut height) = if scaled {
+                    ((ink_w * sx).round().max(1.0) as u32, (ink_h * sy).round().max(1.0) as u32)
+                } else {
+                    (base_w, base_h)
+                };
+                if !pyro_canvas::valid_size(width, height)
+                    || u64::from(width) * u64::from(height) > remaining
+                {
+                    (width, height) = (base_w, base_h);
+                }
                 if !pyro_canvas::valid_size(width, height) { return None; }
                 remaining = remaining.checked_sub(u64::from(width) * u64::from(height))?;
                 if !pyro_raster::capture::surface(width.into(), height.into(), 2) { return None; }
                 let mut renderer = VelloCpuImageRenderer::with_threads(width, height, 0);
                 renderer.set_text_aliasing_threshold(threshold);
                 let mut data = Vec::new();
-                renderer.render_to_vec(|out| out.append_scene(scene, Affine::translate((-ink.x0, -ink.y0))), &mut data);
+                let raster_xform = if width != base_w || height != base_h {
+                    Affine::scale_non_uniform(f64::from(width) / ink_w, f64::from(height) / ink_h)
+                        * Affine::translate((-ink.x0, -ink.y0))
+                } else {
+                    Affine::translate((-ink.x0, -ink.y0))
+                };
+                renderer.render_to_vec(|out| out.append_scene(scene, raster_xform), &mut data);
                 record.image = Some(RgbaImage { width, height, data });
                 Some(())
             })))?;
@@ -3177,7 +3475,7 @@ impl Renderer {
                                 if let Some(parts) = v.components() {
                                     let context = Context {
                                         style: &style,
-                                        for_property: PropertyId::Custom(atom),
+                                        for_property: PropertyId::Custom(atom.clone()),
                                         current_longhand: None,
                                     };
                                     let comps = parts
@@ -3199,6 +3497,40 @@ impl Renderer {
                                                 | C::Resolution(_) => "numeric",
                                             };
                                             let serialized = match component {
+                                                C::Image(img)
+                                                    if parts.len() == 1
+                                                        && !matches!(
+                                                            img,
+                                                            style::values::generics::image::GenericImage::Url(_)
+                                                        ) =>
+                                                {
+                                                    // pyro: preserve specified color keywords in gradient
+                                                    // images (e.g. `linear-gradient(red, red)` for WPT
+                                                    // `registered-property-value-007.https.html`) when the
+                                                    // winning custom property declaration is unparsed CSS.
+                                                    let guard = mirror.doc.guard().read();
+                                                    let raw = style.rules.as_ref().and_then(|rules| {
+                                                        for rule in rules.self_and_ancestors() {
+                                                            let Some(source) = rule.style_source() else { continue };
+                                                            for decl in source.read(&guard).declarations() {
+                                                                if let style::properties::PropertyDeclaration::Custom(c) = decl {
+                                                                    if c.name == atom {
+                                                                        return match &c.value {
+                                                                            style::properties::CustomDeclarationValue::Unparsed(u)
+                                                                                if !u.css.contains("var(") =>
+                                                                            {
+                                                                                Some(u.css.trim().to_string())
+                                                                            }
+                                                                            _ => None,
+                                                                        };
+                                                                    }
+                                                                }
+                                                            }
+                                                        }
+                                                        None
+                                                    });
+                                                    raw.unwrap_or_else(|| component.to_css_string())
+                                                }
                                                 C::Image(_) => component.to_css_string(),
                                                 _ => component.clone().to_resolved_value(&context).to_css_string(),
                                             };
@@ -3342,9 +3674,10 @@ impl Renderer {
     pub fn sampled_font_style(
         &self, page: u64, key: u64, pseudo: Option<&style::selector_parser::PseudoElement>,
         size: Option<&style::properties::ComputedValues>, line_height: Option<&style::properties::ComputedValues>,
+        root_size: Option<&style::properties::ComputedValues>,
     ) -> Option<pyro_dom::timing::StyleSnapshot> {
         let mirror = self.mirrors.get(&page)?;
-        mirror.doc.sampled_font_style(mirror.node(key)?, pseudo, size, line_height)
+        mirror.doc.sampled_font_style(mirror.node(key)?, pseudo, size, line_height, root_size)
     }
 
     /// The element or pseudo's timing properties with the renderer's suppression rule omitted.
@@ -3790,7 +4123,25 @@ impl Renderer {
         let m = self.mirrors.get(&page)?;
         let (g, id) = (self.geometry.get(&page)?, m.node(key)?);
         let node = m.doc.get_node(id)?;
-        if !g.in_layout_tree(&m.doc, id) || (!node.plane_3d().is_some_and(geometry::is_projective_plane) && g.projective(&m.doc, id).is_some()) {
+        if !g.in_layout_tree(&m.doc, id) {
+            let quads = g.element_quads(&m.doc, id)?;
+            if quads.fragments.len() > 1 {
+                let rects = quads
+                    .fragments
+                    .iter()
+                    .map(|q| {
+                        let min_x = q[0].min(q[2]).min(q[4]).min(q[6]);
+                        let max_x = q[0].max(q[2]).max(q[4]).max(q[6]);
+                        let min_y = q[1].min(q[3]).min(q[5]).min(q[7]);
+                        let max_y = q[1].max(q[3]).max(q[5]).max(q[7]);
+                        [min_x, min_y, max_x - min_x, max_y - min_y]
+                    })
+                    .collect();
+                return Some(rects);
+            }
+            return None;
+        }
+        if !node.plane_3d().is_some_and(geometry::is_projective_plane) && g.projective(&m.doc, id).is_some() {
             return None;
         }
         let pieces = g.column_rects(&m.doc, id, true)?;
@@ -4096,6 +4447,45 @@ impl Renderer {
         }
     }
 
+    /// pyro: HTML-in-Canvas `drawElementImage`: syncs the document's selection and custom
+    /// highlights into `page`'s live mirror so `paint_element_subtree` paints `::selection`
+    /// and `::highlight()` overlays.
+    pub fn set_page_selection_and_highlights(
+        &mut self,
+        page: u64,
+        selection: Option<((u64, u32), (u64, u32))>,
+        highlights: &[(Option<String>, Vec<((u64, u32), (u64, u32))>)],
+    ) {
+        let Some(m) = self.mirrors.get_mut(&page) else { return };
+        let dom_sel = selection.and_then(|((sk, so), (ek, eo))| {
+            Some(blitz_dom::DomSelection {
+                start: (m.node(sk)?, so as usize),
+                end: (m.node(ek)?, eo as usize),
+            })
+        });
+        m.doc.set_dom_selection(dom_sel);
+        let dom_hl = highlights
+            .iter()
+            .map(|(name, ranges)| {
+                let hname = match name {
+                    Some(n) => blitz_dom::HighlightName::Custom(n.clone()),
+                    None => blitz_dom::HighlightName::TargetText,
+                };
+                let mapped = ranges
+                    .iter()
+                    .filter_map(|&((sk, so), (ek, eo))| {
+                        Some(blitz_dom::DomSelection {
+                            start: (m.node(sk)?, so as usize),
+                            end: (m.node(ek)?, eo as usize),
+                        })
+                    })
+                    .collect();
+                (hname, mapped)
+            })
+            .collect();
+        m.doc.set_dom_highlights(dom_hl);
+    }
+
     /// pyro: HTML-in-Canvas `drawElementImage`: the element with render key `key` in page `page`'s
     /// live document, painted alone (blitz-paint `paint_element_subtree`: its subtree only, its
     /// layout position cancelled with its border box's top left at the origin and its own CSS
@@ -4120,6 +4510,37 @@ impl Renderer {
         let threshold = (!self.text_antialiasing).then_some(TEXT_ALIASING_THRESHOLD);
         let subpixel = self.subpixel_text_positioning;
         let m = self.mirrors.get_mut(&page)?;
+        // Retry any external SVG `<image>`/`<feImage>` or `<use>` sprites whose async network
+        // fetches finished since the last mirror sync.
+        if !m.pending_svg_images.is_empty() || !m.pending_sprites.is_empty() {
+            let fetcher = m.bridge.fetcher();
+            let base = m.base_url.clone();
+            let scope = m.scope.clone();
+            if !m.pending_svg_images.is_empty() {
+                let pending = std::mem::take(&mut m.pending_svg_images);
+                m.pending_svg_images = svg_use::resolve_images(
+                    &mut m.doc,
+                    pending,
+                    &base,
+                    &scope,
+                    &mut self.svg_images,
+                    &fetcher,
+                    self.fetch_timeout,
+                );
+            }
+            if !m.pending_sprites.is_empty() {
+                let pending = std::mem::take(&mut m.pending_sprites);
+                m.pending_sprites = svg_use::resolve_sprites(
+                    &mut m.doc,
+                    pending,
+                    &base,
+                    &scope,
+                    &mut self.sprites,
+                    &fetcher,
+                    self.fetch_timeout,
+                );
+            }
+        }
         let id = m.node(key)?;
         let (scene, size, ink, taints) = anyrender_svg::with_text_threshold(threshold, || {
             blitz_paint::with_glyph_grid(Affine::IDENTITY, subpixel, || blitz_paint::paint_element_subtree(&mut m.doc, id, scale))
@@ -4160,7 +4581,10 @@ impl Renderer {
         } else {
             scene
         };
-        let painted = Painted { scene, opaque: false, hash: 0, width, height, timings: Timings::default() };
+        // Keep premultiplied RGBA (opaque: true skips unpremultiply) so `drawElementImage`
+        // can hand the pixels straight to `pixmap_from_premultiplied` without a lossy
+        // premul -> straight -> premul 1/255 roundtrip on semi-transparent ink overflow.
+        let painted = Painted { scene, opaque: true, hash: 0, width, height, timings: Timings::default() };
         Some((
             self.raster(painted, Backend::Cpu).0,
             taints,
@@ -4296,6 +4720,7 @@ impl Renderer {
                 || fb.sticky_offsets != snap.sticky_offsets
                 || fb.scroll_targets != snap.scroll_targets
                 || fb.popover_anchors != snap.popover_anchors
+                || fb.canvas_drawn_transforms != snap.canvas_drawn_transforms
                 || fb.content_visibility != snap.content_visibility
             {
                 return None;
@@ -4618,6 +5043,7 @@ impl Renderer {
             sticky_offsets: snap.sticky_offsets.clone(),
             scroll_targets: snap.scroll_targets.clone(),
             popover_anchors: snap.popover_anchors.clone(),
+            canvas_drawn_transforms: snap.canvas_drawn_transforms.clone(),
             content_visibility: snap.content_visibility.clone(),
             scene_hash,
             pixels,
@@ -6321,7 +6747,7 @@ mod settle_resolution_tests {
         let fetcher: Arc<dyn Fetcher> = Arc::new(NoFetch);
         let mut renderer = Renderer::new();
         renderer.sync_layout(&snap, &fetcher).unwrap();
-        let tile = TransitionBox { key, name: "t".into(), size: (50.0, 20.0), transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], ink: [0.0; 4], image: None, group_styles: String::new(), group_classes: Vec::new() };
+        let tile = TransitionBox { key, name: "t".into(), size: (50.0, 20.0), transform: [1.0, 0.0, 0.0, 1.0, 0.0, 0.0], ink: [0.0; 4], image: None, group_styles: String::new(), group_classes: Vec::new(), containing_group: None, children_border: String::new(), children_border_insets: [0.0, 0.0] };
         assert!(renderer.set_transition_boxes(1, key, &[tile.clone()], &[tile]).is_some());
         renderer.sync_layout(&snap, &fetcher).unwrap();
         let doc = &renderer.mirrors[&1].doc;

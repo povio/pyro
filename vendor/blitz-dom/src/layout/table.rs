@@ -260,7 +260,10 @@ impl TableTreeWrapper<'_, '_> {
             .iter()
             .map(|&idx| {
                 let cell = &ctx.cells[idx];
-                let (lo, hi) = widths.cells[idx].unwrap_or_default();
+                let (lo, mut hi) = widths.cells[idx].unwrap_or_default();
+                if let Some(w) = cell.min_width.or(cell.length_width) {
+                    hi = hi.max(w);
+                }
                 (cell.column as usize, (cell.colspan as usize).max(1), lo, hi)
             })
             .collect();
@@ -1425,17 +1428,11 @@ fn offer_rows_groups_and_table(
         r = end;
     }
     // pyro: the columns and column groups, each over every row (`<col>` and `<colgroup>`
-    // borders were not offered).
+    // borders were not offered). Each `<col span=N>` represents N individual columns,
+    // so each column offers its own left/right edges rather than only the outer span.
     if nrows > 0 {
-        let mut c = 0;
-        while c < table_columns.len().min(ncols) {
-            let column = &table_columns[c];
-            let end = c + table_columns[c..ncols.min(table_columns.len())]
-                .iter()
-                .take_while(|other| other.node_id == column.node_id)
-                .count();
-            offer_box(edges, doc, column.node_id, (0, c, nrows, end), COLUMN_PRIORITY, range);
-            c = end;
+        for c in 0..table_columns.len().min(ncols) {
+            offer_box(edges, doc, table_columns[c].node_id, (0, c, nrows, c + 1), COLUMN_PRIORITY, range);
         }
         let mut c = 0;
         while c < table_columns.len().min(ncols) {
@@ -1974,6 +1971,10 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
             1
         }
     };
+    let spacing_x_val = match border_collapse {
+        BorderCollapse::Separate => border_spacing.width.px(),
+        BorderCollapse::Collapse => 0.0,
+    };
     for order in 0..3 {
         for child_id in children.iter().copied() {
             if row_group_order(doc, child_id) != order || captions.contains(&child_id) {
@@ -1985,6 +1986,7 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
                 wm,
                 is_fixed,
                 border_collapse,
+                spacing_x_val,
                 &mut row,
                 &mut cursor,
                 &mut cells,
@@ -2203,9 +2205,9 @@ pub(crate) fn build_table_context(doc: &mut BaseDocument, table_root_node_id: No
         BorderCollapse::Separate => {
             // In the separated borders model, `border-spacing` also applies between
             // the table border and the outermost cells, in addition to between cells.
-            // pyro: none in a table without rows (a caption alone), as Chromium.
-            let (spacing_x, spacing_y) =
-                if rows.is_empty() { (0.0, 0.0) } else { (border_spacing.width.px(), border_spacing.height.px()) };
+            // pyro: none in a table without rows/columns (empty `<tr></tr>` or caption alone), as Chromium.
+            let spacing_x = if style.grid_template_columns.is_empty() { 0.0 } else { border_spacing.width.px() };
+            let spacing_y = if rows.is_empty() { 0.0 } else { border_spacing.height.px() };
             let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
             style.padding = taffy::Rect {
                 left: style_helpers::length(padding.left + spacing_x),
@@ -2920,6 +2922,7 @@ fn update_rows(doc: &mut BaseDocument, table: NodeId, ctx: &mut TableContext) ->
                 wm,
                 ctx.is_fixed,
                 ctx.border_collapse,
+                ctx.style.gap.width.resolve_or_zero(None, resolve_calc_value),
                 &mut row,
                 &mut cursor,
                 &mut cells,
@@ -3528,6 +3531,7 @@ pub(crate) fn shift_cell_content(doc: &mut BaseDocument, node_id: NodeId, output
     output.scrollable_overflow_rect = taffy::ScrollableOverflow::new(rect, overflow.is_reversed());
     output.baselines.first = output.baselines.first.map(|baseline| baseline + offset);
     output.baselines.last = output.baselines.last.map(|baseline| baseline + offset);
+    output.baselines.inline_last = output.baselines.inline_last.map(|baseline| baseline + offset);
 }
 
 /// pyro: `table`'s former cells (`old`) that it lists no more (`cells`, whose nodes hold
@@ -3584,6 +3588,7 @@ fn collect_table_cells(
     wm: WritingMode,
     is_fixed: bool,
     border_collapse: BorderCollapse,
+    spacing_x: f32,
     row: &mut u16,
     cursor: &mut ColumnCursor,
     cells: &mut Vec<TableCell>,
@@ -3655,6 +3660,7 @@ fn collect_table_cells(
                     wm,
                     is_fixed,
                     border_collapse,
+                    spacing_x,
                     row,
                     cursor,
                     cells,
@@ -3750,6 +3756,7 @@ fn collect_table_cells(
                     wm,
                     is_fixed,
                     border_collapse,
+                    spacing_x,
                     row,
                     cursor,
                     cells,
@@ -3855,55 +3862,66 @@ fn collect_table_cells(
             }
 
             // What converts the cell's `width` to the width of its border box
+            let pb_x = {
+                let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
+                let border = style.border.resolve_or_zero(None, resolve_calc_value);
+                (padding + border).horizontal_axis_sum()
+            };
             let extra = match style.box_sizing {
-                taffy::BoxSizing::ContentBox => {
-                    let padding = style.padding.resolve_or_zero(None, resolve_calc_value);
-                    let border = style.border.resolve_or_zero(None, resolve_calc_value);
-                    (padding + border).horizontal_axis_sum()
-                }
+                taffy::BoxSizing::ContentBox => pb_x,
                 taffy::BoxSizing::BorderBox => 0.0,
             };
             // A length `width`, as the width of the cell's border box
-            // (pyro: no wider than a length `max-width` says, as in Chromium.)
+            // (pyro: no wider than a length `max-width` says, and never narrower than padding+border.)
             let max_width = (style.max_size.width.into_raw().tag() == taffy::CompactLength::LENGTH_TAG)
                 .then(|| style.max_size.width.into_raw().value());
             let clamp_width = |width: f32| max_width.map_or(width, |max| width.min(max));
-            let length_width = style.size.width.into_option().map(|len| clamp_width(len) + extra);
-            let border_box_max_width = max_width.map(|max| max + extra);
+            let length_width = style.size.width.into_option().map(|len| (clamp_width(len) + extra).max(pb_x));
+            let border_box_max_width = max_width.map(|max| (max + extra).max(pb_x));
 
             // Column widths from `<col>` elements take precedence over cell widths
-            let col_needs_width =
-                (col as usize) >= columns.len() || columns[col as usize].max.is_auto();
             // pyro: in the automatic layout a cell spanning columns gives none of them its width: its
             // width is a minimum of the columns and the spacing it spans (`TableCell::min_width`).
+            // In fixed table layout, a first-row cell spanning `colspan > 1` columns divides its
+            // width (less internal border-spacing) equally across all columns it spans (CSS Tables 3 § 4.1).
             let spans_auto = colspan > 1 && !is_fixed;
-            if *row == 1 && col_needs_width && !spans_auto {
-                let column: TrackSizingFunction = match style.size.width.tag() {
-                    taffy::CompactLength::LENGTH_TAG => {
-                        style_helpers::length(clamp_width(style.size.width.value()) + extra)
+            if *row == 1 && !spans_auto {
+                let span = if is_fixed && colspan > 1 { colspan } else { 1 };
+                let span_f = span as f32;
+                let span_spacing = spacing_x * (span - 1) as f32;
+                for k in 0..span {
+                    let c = col + k;
+                    let col_needs_width = (c as usize) >= columns.len() || columns[c as usize].max.is_auto();
+                    if !col_needs_width {
+                        continue;
                     }
-                    taffy::CompactLength::PERCENT_TAG => {
-                        if is_fixed {
-                            // Resolved in `build_table_context` once the column count is known
-                            percent_columns.push((col, style.size.width.value(), extra));
-                            style_helpers::percent(style.size.width.value())
-                        } else {
-                            style_helpers::auto()
+                    let column: TrackSizingFunction = match style.size.width.tag() {
+                        taffy::CompactLength::LENGTH_TAG => {
+                            let total = (clamp_width(style.size.width.value()) + extra).max(pb_x);
+                            let per = if span > 1 { ((total - span_spacing) / span_f).max(0.0) } else { total };
+                            style_helpers::length(per)
                         }
+                        taffy::CompactLength::PERCENT_TAG => {
+                            if is_fixed {
+                                let pct = style.size.width.value() / span_f;
+                                let per_extra = if span > 1 { (extra - span_spacing) / span_f } else { extra };
+                                percent_columns.push((c, pct, per_extra));
+                                style_helpers::percent(pct)
+                            } else {
+                                style_helpers::auto()
+                            }
+                        }
+                        taffy::CompactLength::AUTO_TAG => style_helpers::auto(),
+                        _ => style.size.width.into(),
+                    };
+                    if (c as usize) < columns.len() {
+                        if !column.max.is_auto() {
+                            columns[c as usize] = column;
+                        }
+                    } else {
+                        columns.resize(c as usize, style_helpers::auto());
+                        columns.push(column);
                     }
-                    taffy::CompactLength::AUTO_TAG => style_helpers::auto(),
-                    // Dimension values are always length, percentage, auto or calc(),
-                    // so any other tag is a calc() value. Pass it through so that
-                    // Taffy resolves it against the table's inner width.
-                    _ => style.size.width.into(),
-                };
-                if (col as usize) < columns.len() {
-                    if !column.max.is_auto() {
-                        columns[col as usize] = column;
-                    }
-                } else {
-                    columns.resize(col as usize, style_helpers::auto());
-                    columns.push(column);
                 }
             }
 
@@ -5098,7 +5116,7 @@ fn blink_distribute_auto(target: f32, columns: &[DistColumn], constrained_target
         }
         if auto_count > 0 {
             spread(&mut sizes, &|c| c.percent.is_none() && !c.constrained, &|c| c.max, total_auto_max, auto_count, &|c| c.max, extra);
-        } else if fixed_count > 0 && constrained_target {
+        } else if fixed_count > 0 && (constrained_target || percent_count == 0) {
             spread(&mut sizes, &|c| c.percent.is_none() && c.constrained, &|c| c.max, total_fixed_max, fixed_count, &|c| c.max, extra);
         } else if percent_count > 0 {
             spread(&mut sizes, &|c| c.percent.is_some(), &|c| c.percent.unwrap_or(0.0), total_percent, percent_count, &|c| resolve_percent(c, target), extra);

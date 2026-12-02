@@ -91,6 +91,7 @@ fn render_highlighted(body: &str, selection: Option<Ends>, highlights: &[(Option
         caret: None,
         url_target: None,
         image_time_ms: 0.0,
+        image_anim_times: Vec::new(),
         video_cues: Vec::new(),
         ..Default::default()
     };

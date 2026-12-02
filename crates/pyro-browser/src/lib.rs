@@ -31,6 +31,7 @@ mod speculation_rules;
 mod speculation_tags;
 mod stylesheets;
 mod viewport;
+mod web_bundle;
 mod window;
 
 use pyro_js::{Engine, EngineHooks, JsError, Realm, RealmId, RealmOptions};
@@ -159,6 +160,7 @@ fn subresource_request_with(
         initiator_origin: None,
         purpose: None,
         parser_priority: false,
+        render_blocking: false,
         credentials: None,
         post: None,
         url,
@@ -259,6 +261,9 @@ pub struct NavigateOpts {
     /// policy), not its parent's or its creator's. `None`: no document started it (the address bar, a
     /// traversal, a frame's `src`, whose initiator is the embedder) or the URL is not local.
     pub initiator_csp: Option<std::sync::Arc<pyro_webapi::csp::InheritedCsp>>,
+    /// The document base URL of the initiator (for `about:blank`) or parent (for `about:srcdoc`),
+    /// snapshotted when the navigation starts or restored from history (`DocFacts::about_base_url`).
+    pub initiator_base_url: Option<String>,
 }
 
 /// [`NavigateOpts::initiator_csp`] of a navigation to `url` that `initiator`'s document starts: its
@@ -280,6 +285,7 @@ impl NavigateOpts {
             initiator_origin: None,
             initiator_document: None,
             initiator_csp: None,
+            initiator_base_url: None,
         }
     }
 }
@@ -762,6 +768,9 @@ pub struct Page {
     /// A popup's sandboxing flags from the sandboxed document that opened it (HTML "popup
     /// sandboxing flag set"): its top-level documents take them.
     popup_sandbox: Option<frames::Sandbox>,
+    /// Embedded credentials `(origin, username, password)` of the top-level document's navigation URL,
+    /// used to allow same-origin subresources carrying matching credentials (Fetch embedded credentials).
+    top_credentials: Option<(url::Origin, String, Option<String>)>,
     user_agent_override: Option<pyro_webapi::UserAgentOverride>,
     /// `navigator.maxTouchPoints` of its documents (touch emulation).
     max_touch_points: u32,
@@ -785,6 +794,46 @@ pub struct Page {
     /// from the embedder (never registered with it), its documents are prerendering
     /// (`document.prerendering`), and the entry says whose it is (`prerender.rs`).
     pub(crate) prerender: Option<prerender::PrerenderTag>,
+    /// Live top-level documents parked in the back/forward cache, keyed by `PageNav` `doc_seq`.
+    bfcache: Vec<BfCacheEntry>,
+    /// `NotRestoredReasons` recorded when leaving a non-BFCache-eligible history entry, keyed by
+    /// `PageNav` `doc_seq`, delivered to the document when traversing back to it.
+    not_restored: std::collections::HashMap<u64, pyro_webapi::performance::NotRestoredReasons>,
+}
+
+struct BfCacheEntry {
+    doc_seq: u64,
+    url: String,
+    base_url: String,
+    origin: String,
+    opaque_origin: u64,
+    loader_id: LoaderId,
+    sandbox: frames::Sandbox,
+    dom_content_loaded: bool,
+    loaded: bool,
+    realms: Vec<FrameRealm>,
+    page_dom: Rc<pyro_webapi::PageDom>,
+    dom: Rc<RefCell<pyro_dom::Dom>>,
+    document: pyro_dom::NodeId,
+    stylesheets: stylesheets::Stylesheets,
+    images: images::Images,
+    preloads: preload::Preloads,
+    speculation: speculation_rules::SpeculationRules,
+    refresh: refresh::Refresh,
+    required_csp: Option<String>,
+    csp_sandbox: Option<frames::Sandbox>,
+    nav_hooks: Vec<(pyro_js::RealmId, pyro_js::WeakRealm, Rc<pyro_js::Persistent>)>,
+    nav_modules: Vec<(pyro_js::RealmId, Rc<pyro_js::Persistent>)>,
+}
+
+fn dispose_bfcache_entry(entry: BfCacheEntry) {
+    entry.page_dom.dispose();
+    let _ = entry.dom.borrow_mut().set_document_active(entry.document, false);
+    for r in &entry.realms {
+        window::cancel_timers(&r.realm);
+        pyro_webapi::lifecycle::realm_disposed(&entry.page_dom, r.realm.id());
+        r.realm.dispose();
+    }
 }
 
 impl std::ops::Deref for Page {
@@ -1063,6 +1112,8 @@ pub struct Browser {
     /// ([`Browser::adopt_popup`]). Weak: a popup nobody adopts keeps no ticket alive.
     pub(crate) popup_documents: Vec<(std::rc::Weak<pyro_webapi::PopupTicket>, String)>,
     pub(crate) popup_allowlist_guards: Vec<(PageId, String, std::rc::Rc<pyro_webapi::PageDom>, std::sync::Arc<pyro_net::csp::RequestCsp>)>,
+    /// Form POST body + content-type for a popup opened by `<form method="POST" target="_blank">`.
+    pub(crate) popup_posts: Vec<(PageId, String, (Vec<u8>, String))>,
     /// The Document-Isolation-Policy of the document a frame's navigation is about to commit
     /// (`Browser::commit_document` takes it).
     isolation_next: Option<(FrameKey, u8)>,
@@ -1083,6 +1134,8 @@ pub struct Browser {
     /// the new document's cross-origin opener policy is its initiator's top-level document's), as
     /// (navigated frame, initiator), taken by that commit.
     blank_initiator: Option<(FrameKey, FrameKey)>,
+    /// CSP `form-action` redirect guard for a form submission navigation, as (target frame, submitting document, guard).
+    pending_form_action_guard: Option<(FrameKey, Rc<pyro_webapi::PageDom>, std::sync::Arc<pyro_net::csp::RequestCsp>)>,
     /// Speculation rules' document rules and eagerness triggers, per top-level document.
     pub(crate) document_rules: speculation_document_rules::DocumentRulesState,
     /// The speculation-rules prerenders of this browser's documents (`prerender`).
@@ -1430,6 +1483,8 @@ impl BrowserThread {
         engine.register::<pyro_webapi::server_timing::PerformanceServerTiming>();
         engine.register::<pyro_webapi::performance::PerformanceNavigationTiming>();
         engine.register::<pyro_webapi::performance::PerformanceTimingConfidence>();
+        engine.register::<pyro_webapi::performance::NotRestoredReasonsClass>();
+        engine.register::<pyro_webapi::performance::NotRestoredReasonDetailsClass>();
         engine.register::<nav::PerformanceTiming>();
         engine.register::<nav::PerformanceNavigation>();
         Ok(engine)
@@ -1482,11 +1537,13 @@ impl BrowserThread {
             csp_inherit_next: None,
             popup_documents: Vec::new(),
             popup_allowlist_guards: Vec::new(),
+            popup_posts: Vec::new(),
             isolation_next: None,
             cross_origin_redirect_next: None,
             view_transition_blocked_next: None,
             csp_sandbox_next: None,
             blank_initiator: None,
+            pending_form_action_guard: None,
             document_rules: Default::default(),
             prerenders: Default::default(),
             early_hints: std::collections::HashMap::new(),
@@ -1934,7 +1991,10 @@ impl Browser {
             .and_then(|r| pyro_net::Url::parse(r).ok())
             .and_then(|r| pyro_net::Url::parse(&origin).ok().map(|d| r.origin() == d.origin()))
             .unwrap_or(true);
-        request.initiator = same_origin_css.then_some(pyro_webapi::resource_timing::Initiator::Css);
+        let already_fetched_sheet = kind == ResourceKind::Stylesheet
+            && self.doc(frame).is_some_and(|d| d.stylesheets.has_fetched(&request.url));
+        request.initiator = (same_origin_css && !already_fetched_sheet)
+            .then_some(pyro_webapi::resource_timing::Initiator::Css);
         let cors = options.crossorigin.is_some();
         if kind == ResourceKind::Image && options.integrity.is_none() {
             let shape = speculate::Shape::of(self, &request).expect("whole image");
@@ -1965,6 +2025,13 @@ impl Browser {
                         // pyro: the body with its URL after redirects (a sheet resolves its URLs
                         // against it), its tainting and its status, together, after the checks.
                         200..=299 => {
+                            if kind == ResourceKind::Image
+                                && (r.url.starts_with("http://") || r.url.starts_with("https://"))
+                                && r.mime != "image/svg+xml"
+                                && r.body.trim_ascii_start().starts_with(b"<")
+                            {
+                                return Err("SVG image requires image/svg+xml MIME type".into());
+                            }
                             if kind == ResourceKind::Image && r.body.len() <= 64 * 1024 * 1024 {
                                 if browser.doc(frame).is_some_and(|s| s.main_frame.loader_id == loader_id) {
                                     if let Some(bindings) = browser.page(frame.page).and_then(|p| p.frames.page_dom(frame)) {
@@ -2001,8 +2068,9 @@ impl Browser {
                                     bindings.note_web_font_loaded();
                                 }
                             }
+                            let content_dpr_bits = r.content_dpr.map(|d| (d as f32).to_bits());
                             let bytes = if kind == ResourceKind::Image { r.body } else { std::sync::Arc::new(r.render_body(environment.as_slice())) };
-                            Ok(pyro_dom::layout::LayoutBody { image_lease: None, bytes, final_url, opaque, status, referrer_policy })
+                            Ok(pyro_dom::layout::LayoutBody { image_lease: None, bytes, final_url, opaque, status, referrer_policy, content_dpr_bits })
                         }
                         status => Err(format!("HTTP {status}")),
                     }
@@ -2139,6 +2207,7 @@ impl Browser {
                 initiator_origin: None,
                 initiator_document: None,
                 initiator_csp: None,
+                initiator_base_url: None,
             },
         )?;
         Ok(id)
@@ -2187,6 +2256,7 @@ impl Browser {
             opener_origin: None,
             popup_creator: None,
             popup_sandbox: None,
+            top_credentials: None,
             user_agent_override: None,
             max_touch_points: 0,
             window_hidden: false,
@@ -2200,6 +2270,8 @@ impl Browser {
             viewport,
             pending_resize: None,
             prerender: None,
+            bfcache: Vec::new(),
+            not_restored: std::collections::HashMap::new(),
         });
     }
 
@@ -2299,6 +2371,9 @@ impl Browser {
         if let Some(p) = self.page_mut(page) {
             p.script_closable = true;
             p.popup_creator = Some(opener);
+            if let Some(dom) = &p.main_frame.page_dom {
+                dom.set_script_closable(true);
+            }
         }
         // Opening a popup transfers top-level window focus away from the opener.
         if let Some(opener_host) = self.page(opener).map(|p| p.frames.clone()) {
@@ -2817,12 +2892,24 @@ impl Browser {
         }
         // `about:srcdoc` is the iframe's `srcdoc`, never fetched: navigating
         // to it (a srcdoc document's `location.reload()`) loads it again.
+        // In a non-srcdoc navigable (e.g. top-level / popup), `about:srcdoc`
+        // cannot be navigated directly and commits an error page.
         if opts.url == "about:srcdoc" {
             if let Some((frame_id, html)) = self.srcdoc_of(page) {
                 self.cancel_pending_document(page);
                 let referrer = opts.referrer.clone().unwrap_or_default();
-                return self.begin_srcdoc(page, frame_id, html, referrer, history);
+                return self.begin_srcdoc(page, frame_id, html, referrer, opts.initiator_base_url, history);
             }
+            let loader_id = LoaderId(format!("{:032X}", self.next()));
+            self.cancel_pending_document(page);
+            self.commit_error_document(
+                page,
+                opts,
+                loader_id.clone(),
+                "about:srcdoc cannot be navigated directly".into(),
+                history,
+            );
+            return Ok(loader_id);
         }
         let loader_id = LoaderId(format!("{:032X}", self.next()));
         // Invalidate the previous fetch even for blank or failed navigation.
@@ -2885,13 +2972,24 @@ impl Browser {
             (self.coop_of_blank_navigation(initiator), initial_blank)
         });
         self.commit_document(page, &opts, loader_id.clone(), "null", history, None)?;
-        if opts.referrer.is_some() {
-            if let Some(dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
+        let blank_policy = opts
+            .referrer_policy
+            .or_else(|| crate::loader::parent_referrer_policy(self, page));
+        if let Some(d) = self.doc(page) {
+            if let Some(dom) = d.main_frame.page_dom.clone() {
                 dom.set_document_referrer(
                     opts.referrer.as_deref(),
                     opts.referrer_policy.unwrap_or(pyro_net::ReferrerPolicy::StrictOriginWhenCrossOrigin),
-                    None,
+                    blank_policy,
                 );
+            }
+            if !matches!(history, HistoryHandling::Traverse) {
+                d.nav.set_current_local_referrer_policy(blank_policy);
+            }
+        }
+        if opts.referrer_policy.is_some() {
+            if let Some(p) = self.doc(page) {
+                p.nav.set_current_local_referrer_policy(opts.referrer_policy);
             }
         }
         if let Some((response, initial_blank)) = coop_blank {
@@ -3035,7 +3133,46 @@ impl Browser {
         let old_isolation = self.doc(page).and_then(|d| d.main_frame.page_dom.as_ref().map(|d| d.document_isolation()));
         let outbound = self.fire_page_swap(page, &opts.url, history, origin, cross_redirect, vt_blocked);
         let unload_start = clock::now();
-        self.unload_documents(page);
+        let mut bfcache_park: Option<u64> = None;
+        if page.child.is_none() {
+            let old_doc_seq = self.doc(page).map(|d| d.nav.current_doc_seq()).unwrap_or(0);
+            let old_entry_key = self.doc(page).map(|d| d.nav.current_entry_key()).unwrap_or(0);
+            let is_first_blank = self.doc(page).is_some_and(|d| d.nav.is_first_blank());
+            if !is_first_blank && old_doc_seq > 0 {
+                let (eligible, nrr) = self.evaluate_bfcache_and_nrr(page.page, history);
+                if eligible {
+                    if let Some(old_dom) = self.doc(page).and_then(|d| d.main_frame.page_dom.clone()) {
+                        pyro_webapi::lifecycle::enter_bfcache(&old_dom);
+                    }
+                    bfcache_park = Some(old_doc_seq);
+                } else {
+                    if history != HistoryHandling::Reload && old_entry_key > 0 {
+                        if let Some(p) = self.page_mut(page.page) {
+                            p.not_restored.insert(old_entry_key, nrr);
+                        }
+                    }
+                    self.unload_documents(page);
+                }
+            } else {
+                self.unload_documents(page);
+            }
+        } else {
+            self.unload_documents(page);
+        }
+        let bfcache_meta = bfcache_park.and_then(|doc_seq| {
+            let d = self.doc(page)?;
+            Some((
+                doc_seq,
+                d.main_frame.url.clone(),
+                d.main_frame.base_url.clone(),
+                d.main_frame.origin.clone(),
+                d.main_frame.opaque_origin,
+                d.main_frame.loader_id.clone(),
+                d.main_frame.sandbox,
+                d.main_frame.dom_content_loaded,
+                d.main_frame.loaded,
+            ))
+        });
         let unload_span = (unload_start, clock::now());
         let host = self.page(page.page).ok_or(JsError::ContextDestroyed)?.frames.clone();
         self.cancel_pending_document(page);
@@ -3043,7 +3180,15 @@ impl Browser {
         host.retire_children(page);
         host.drain_retired();
         if page.child.is_none() {
-            self.page_mut(page.page).expect("page").main_frame.realms = host.root.borrow().realms.clone();
+            let p = self.page_mut(page.page).expect("page");
+            p.main_frame.realms = host.root.borrow().realms.clone();
+            if let Ok(u) = url::Url::parse(&opts.url) {
+                if !u.username().is_empty() || u.password().is_some() {
+                    p.top_credentials = Some((u.origin(), u.username().to_owned(), u.password().map(str::to_owned)));
+                } else if p.top_credentials.as_ref().is_some_and(|(orig, _, _)| *orig != u.origin()) {
+                    p.top_credentials = None;
+                }
+            }
         }
         let inherited = self
             .doc(page)
@@ -3093,9 +3238,24 @@ impl Browser {
             sandbox.opaque |= flags.opaque;
         }
         self.doc_mut(page).ok_or(JsError::ContextDestroyed)?.main_frame.sandbox = sandbox;
-        let inherit_url = (matches_about_blank(&opts.url) || opts.url == "about:srcdoc") && inherit_from.is_some();
+        let is_blank = matches_about_blank(&opts.url);
+        let is_srcdoc = opts.url == "about:srcdoc";
+        let popup_about = if is_blank && page.child.is_none() {
+            self.page(page.page)
+                .and_then(|p| p.popup.as_ref().and_then(|t| t.take_navigator_about_base(&opts.url)))
+        } else {
+            None
+        };
+        let inherit_url = (is_blank || is_srcdoc) && inherit_from.is_some();
         let actual_origin = if sandbox.opaque {
             "null".to_string()
+        } else if let Some((ref nav_origin, _)) = popup_about {
+            nav_origin.clone()
+        } else if is_blank && opts.initiator_base_url.is_some() {
+            opts.initiator_origin
+                .clone()
+                .or_else(|| inherit_from.as_ref().map(|c| c.0.clone()))
+                .unwrap_or_else(|| origin.to_string())
         } else if inherit_url {
             inherit_from.as_ref().expect("creator").0.clone()
         } else {
@@ -3103,7 +3263,15 @@ impl Browser {
         };
         let token =
             if inherit_url && !sandbox.opaque { inherit_from.as_ref().expect("creator").1 } else { self.next() };
-        let base_url = if inherit_url { inherit_from.as_ref().expect("creator").2.clone() } else { opts.url.clone() };
+        let base_url = if let Some((_, nav_base)) = popup_about {
+            nav_base
+        } else if (is_blank || is_srcdoc) && opts.initiator_base_url.is_some() {
+            opts.initiator_base_url.clone().unwrap()
+        } else if inherit_url {
+            inherit_from.as_ref().expect("creator").2.clone()
+        } else {
+            opts.url.clone()
+        };
         let previous_origin = self.doc(page).map(|d| d.main_frame.origin.clone());
         {
             let mut state = self.doc_mut(page).ok_or(JsError::ContextDestroyed)?;
@@ -3113,6 +3281,9 @@ impl Browser {
         }
         self.sync_root(page.page);
         let page_dom = self.create_document_bindings(page, &opts.url, &loader_id)?;
+        if page.child.is_none() && self.page(page.page).is_some_and(|p| p.script_closable) {
+            page_dom.set_script_closable(true);
+        }
         // Sub-resources of an external layout engine resolve against the
         // document's base (a srcdoc document inherits its parent's).
         page_dom.set_base_url(&base_url);
@@ -3144,7 +3315,7 @@ impl Browser {
                 page_dom.set_inbound_transition(outbound);
             }
         }
-        let (frame_id, mut old, scripts, nav, old_dom, initial_same_origin) = {
+        let (frame_id, mut old, scripts, nav, old_dom, initial_same_origin, parked_bfcache, target_entry_key) = {
             let mut p = self.doc_mut(page).ok_or(JsError::Type("no such page".into()))?;
             p.main_frame.network_idle = NetworkIdle::default();
             // HTML Window reuse: the initial about:blank document of a frame,
@@ -3158,19 +3329,55 @@ impl Browser {
             p.main_frame.origin = actual_origin.clone();
             p.main_frame.dom_content_loaded = false;
             p.main_frame.loaded = false;
-            let old = std::mem::take(&mut p.main_frame.realms);
+            let mut old = std::mem::take(&mut p.main_frame.realms);
             // The previous document (and its in-flight loads) is gone.
             p.pending_loader = None;
             p.pending_cancel = None;
             p.load = None;
-            p.stylesheets = Default::default();
-            p.images = Default::default();
-            p.preloads = Default::default();
-            p.speculation = Default::default();
-            p.refresh = Default::default();
-            p.required_csp = required_csp;
-            p.csp_sandbox = csp_sandbox;
-            let old_dom = p.main_frame.page_dom.replace(page_dom.clone());
+            let old_stylesheets = std::mem::take(&mut p.stylesheets);
+            let old_images = std::mem::take(&mut p.images);
+            let old_preloads = std::mem::take(&mut p.preloads);
+            let old_speculation = std::mem::take(&mut p.speculation);
+            let old_refresh = std::mem::take(&mut p.refresh);
+            let old_required_csp = std::mem::replace(&mut p.required_csp, required_csp);
+            let old_csp_sandbox = std::mem::replace(&mut p.csp_sandbox, csp_sandbox);
+            let mut old_dom = p.main_frame.page_dom.replace(page_dom.clone());
+            let parked_bfcache = match (bfcache_meta, old_dom.as_ref()) {
+                (
+                    Some((doc_seq, url, base_url, origin, opaque_origin, loader_id, sandbox, dom_content_loaded, loaded)),
+                    Some(_),
+                ) => {
+                    let dom_rc = old_dom.take().expect("old_dom");
+                    let (nav_hooks, nav_modules) = p.nav.take_navigation_hooks_for_bfcache();
+                    let dom_ref = dom_rc.dom.clone();
+                    let doc_node = dom_rc.document();
+                    Some(BfCacheEntry {
+                        doc_seq,
+                        url,
+                        base_url,
+                        origin,
+                        opaque_origin,
+                        loader_id,
+                        sandbox,
+                        dom_content_loaded,
+                        loaded,
+                        realms: std::mem::take(&mut old),
+                        page_dom: dom_rc,
+                        dom: dom_ref,
+                        document: doc_node,
+                        stylesheets: old_stylesheets,
+                        images: old_images,
+                        preloads: old_preloads,
+                        speculation: old_speculation,
+                        refresh: old_refresh,
+                        required_csp: old_required_csp,
+                        csp_sandbox: old_csp_sandbox,
+                        nav_hooks,
+                        nav_modules,
+                    })
+                }
+                _ => None,
+            };
             // What the commit replaces: nothing (a new frame's first
             // document) or the initial about:blank one as it was made; that
             // one given content, written with document.open() (it is not
@@ -3200,13 +3407,44 @@ impl Browser {
                     .then_some(unload_span),
             );
             p.nav.commit_document_at(&opts.url, entry_url, history, None);
+            let target_entry_key = p.nav.current_entry_key();
             if entry_url.starts_with("blob:") || entry_url.starts_with("data:") || entry_url.starts_with("about:") {
                 p.nav.set_current_local_required_csp(p.required_csp.clone());
             }
+            if is_srcdoc || is_blank {
+                p.nav.set_current_about_base_url(Some(base_url.clone()));
+            }
             p.nav.set_document(Some((page_dom.dom.clone(), page_dom.document())));
             p.nav.set_page_dom(&page_dom);
-            (p.main_frame.id.clone(), old, scripts.clone(), p.nav.clone(), (old_dom, replaced), initial_same_origin)
+            (
+                p.main_frame.id.clone(),
+                old,
+                scripts.clone(),
+                p.nav.clone(),
+                (old_dom, replaced),
+                initial_same_origin,
+                parked_bfcache,
+                target_entry_key,
+            )
         };
+        if let Some(entry) = parked_bfcache {
+            if let Some(p) = self.page_mut(page.page) {
+                p.bfcache.retain(|e| e.doc_seq != entry.doc_seq);
+                p.bfcache.push(entry);
+                while p.bfcache.len() > 4 {
+                    let evicted = p.bfcache.remove(0);
+                    dispose_bfcache_entry(evicted);
+                }
+            }
+        }
+        if page.child.is_none() {
+            if history == HistoryHandling::Traverse {
+                let nrr = self.page_mut(page.page).and_then(|p| p.not_restored.remove(&target_entry_key));
+                page_dom.set_not_restored_reasons(nrr);
+            } else if history == HistoryHandling::Reload {
+                page_dom.set_not_restored_reasons(None);
+            }
+        }
         if let Some(host) = self.page(page.page).map(|p| p.frames.clone()) {
             host.store_ancestor_origins(page);
         }
@@ -3324,7 +3562,15 @@ impl Browser {
             }
         }
         if page.child.is_none() {
-            self.page_mut(page.page).expect("page").main_frame.realms = host.root.borrow().realms.clone();
+            let p = self.page_mut(page.page).expect("page");
+            p.main_frame.realms = host.root.borrow().realms.clone();
+            if let Ok(u) = url::Url::parse(&opts.url) {
+                if !u.username().is_empty() || u.password().is_some() {
+                    p.top_credentials = Some((u.origin(), u.username().to_owned(), u.password().map(str::to_owned)));
+                } else if p.top_credentials.as_ref().is_some_and(|(orig, _, _)| *orig != u.origin()) {
+                    p.top_credentials = None;
+                }
+            }
         }
         self.emit(
             page.page,
@@ -3411,6 +3657,9 @@ impl Browser {
             r.realm.dispose();
             self.emit(page, PageEvent::RealmDestroyed { frame_id: p.main_frame.id.clone(), realm: id });
         }
+        for entry in std::mem::take(&mut p.bfcache) {
+            dispose_bfcache_entry(entry);
+        }
         self.emit(page, PageEvent::FrameDestroyed { frame_id: p.main_frame.id.clone() });
         drop(p);
         // A page a prerender was activated in is gone: so is the name it was known by.
@@ -3420,6 +3669,236 @@ impl Browser {
         // The page's speculation-rules prefetches go with it.
         self.sweep_prefetches();
         self.engine.release_closed();
+        true
+    }
+
+    /// Evaluates BFCache eligibility and builds the `NotRestoredReasons` tree for `page_id`'s
+    /// current top-level document and its descendant iframes.
+    fn evaluate_bfcache_and_nrr(
+        &self,
+        page_id: PageId,
+        history: HistoryHandling,
+    ) -> (bool, pyro_webapi::performance::NotRestoredReasons) {
+        use pyro_webapi::performance::{NotRestoredReasonDetails, NotRestoredReasons};
+        let Some(p) = self.page(page_id) else {
+            return (
+                false,
+                NotRestoredReasons { src: None, id: None, name: None, url: None, reasons: Some(Vec::new()), children: Some(Vec::new()) },
+            );
+        };
+        let top_url = p.main_frame.url.clone();
+        let top_origin = p.main_frame.origin.clone();
+        let top_dom = p.main_frame.page_dom.clone();
+        let mut reasons: Vec<String> = top_dom.as_ref().map(|d| d.bfcache_blocking_reasons()).unwrap_or_default();
+        if p.popup.is_some() || p.frames.opener.borrow().is_some() {
+            if !reasons.iter().any(|r| r == "related-active-contents") {
+                reasons.push("related-active-contents".to_owned());
+            }
+        }
+        let host = p.frames.clone();
+        let root_key = FrameKey::from(page_id);
+        let root_id = p.main_frame.id.clone();
+
+        fn build_child(
+            host: &frames::FrameHost,
+            top_origin: &str,
+            parent_dom: Option<&Rc<pyro_webapi::PageDom>>,
+            parent_base: &str,
+            child_key: FrameKey,
+            cross_origin_blocked: &mut bool,
+        ) -> (NotRestoredReasons, bool) {
+            let Some(frame) = host.frame(child_key) else {
+                return (
+                    NotRestoredReasons { src: None, id: None, name: None, url: None, reasons: None, children: None },
+                    false,
+                );
+            };
+            let (id, name, src) = match (parent_dom, frame.owner) {
+                (Some(pdom), Some(owner)) => {
+                    let dom = pdom.dom.borrow();
+                    let id = dom.get_attribute(owner, "id").ok().flatten().map(str::to_owned);
+                    let name = dom.get_attribute(owner, "name").ok().flatten().map(str::to_owned);
+                    let src = dom.get_attribute(owner, "src").ok().flatten().map(|s| {
+                        url::Url::parse(parent_base)
+                            .ok()
+                            .and_then(|b| b.join(s).ok())
+                            .map(|u| u.to_string())
+                            .unwrap_or_else(|| s.to_owned())
+                    });
+                    (id, name, src)
+                }
+                _ => (None, None, None),
+            };
+            let own_reasons: Vec<String> = frame
+                .page_dom
+                .as_ref()
+                .map(|d| d.bfcache_blocking_reasons())
+                .unwrap_or_default();
+            let same_origin = top_origin != "null" && frame.origin == top_origin;
+            let mut child_list = Vec::new();
+            let mut any_desc_blocked = !own_reasons.is_empty();
+            let direct_children: Vec<FrameKey> = host
+                .keys()
+                .into_iter()
+                .filter(|&k| k != child_key && host.frame(k).is_some_and(|f| f.parent.as_ref() == Some(&frame.id)))
+                .collect();
+            for gc in direct_children {
+                let (gc_nrr, gc_blocked) = build_child(
+                    host,
+                    top_origin,
+                    frame.page_dom.as_ref(),
+                    &frame.base_url,
+                    gc,
+                    cross_origin_blocked,
+                );
+                any_desc_blocked |= gc_blocked;
+                child_list.push(gc_nrr);
+            }
+            if same_origin {
+                let nrr = NotRestoredReasons {
+                    src,
+                    id,
+                    name,
+                    url: Some(frame.url.clone()),
+                    reasons: Some(own_reasons.into_iter().map(|reason| NotRestoredReasonDetails { reason }).collect()),
+                    children: Some(child_list),
+                };
+                (nrr, any_desc_blocked)
+            } else {
+                if any_desc_blocked {
+                    *cross_origin_blocked = true;
+                }
+                let nrr = NotRestoredReasons {
+                    src,
+                    id,
+                    name,
+                    url: None,
+                    reasons: None,
+                    children: None,
+                };
+                (nrr, any_desc_blocked)
+            }
+        }
+
+        let direct_children: Vec<FrameKey> = host
+            .keys()
+            .into_iter()
+            .filter(|&k| k != root_key && host.frame(k).is_some_and(|f| f.parent.as_ref() == Some(&root_id)))
+            .collect();
+        let mut children = Vec::with_capacity(direct_children.len());
+        let mut cross_origin_blocked = false;
+        let mut any_child_blocked = false;
+        for child_key in direct_children {
+            let (child_nrr, blocked) = build_child(
+                &host,
+                &top_origin,
+                top_dom.as_ref(),
+                &p.main_frame.base_url,
+                child_key,
+                &mut cross_origin_blocked,
+            );
+            any_child_blocked |= blocked;
+            children.push(child_nrr);
+        }
+        if cross_origin_blocked && !reasons.iter().any(|r| r == "masked") {
+            reasons.push("masked".to_owned());
+        }
+        let is_http = top_url.starts_with("http://") || top_url.starts_with("https://");
+        let loaded = top_dom.as_ref().is_some_and(|d| d.is_completely_loaded());
+        let eligible = history != HistoryHandling::Reload
+            && is_http
+            && loaded
+            && reasons.is_empty()
+            && children.is_empty()
+            && !any_child_blocked;
+        let nrr = NotRestoredReasons {
+            src: None,
+            id: None,
+            name: None,
+            url: Some(top_url),
+            reasons: Some(reasons.into_iter().map(|reason| NotRestoredReasonDetails { reason }).collect()),
+            children: Some(children),
+        };
+        (eligible, nrr)
+    }
+
+    /// Restores a top-level document from the back/forward cache if `entry.doc` is parked.
+    pub(crate) fn try_restore_bfcache(&mut self, page_id: PageId, index: usize, entry: &nav::Entry) -> bool {
+        let cached = {
+            let Some(p) = self.page_mut(page_id) else { return false };
+            let Some(pos) = p.bfcache.iter().position(|e| e.doc_seq == entry.doc) else { return false };
+            p.bfcache.remove(pos)
+        };
+        let page = FrameKey::from(page_id);
+        let nav = match self.doc(page) {
+            Some(d) => d.nav.clone(),
+            None => {
+                dispose_bfcache_entry(cached);
+                return false;
+            }
+        };
+        let leaving_entry = nav.take_traversal_from_entry();
+        self.unload_documents(page);
+        let host = match self.page(page_id) {
+            Some(p) => p.frames.clone(),
+            None => {
+                dispose_bfcache_entry(cached);
+                return false;
+            }
+        };
+        self.cancel_pending_document(page);
+        host.invalidate_focus(page, false);
+        host.retire_children(page);
+        host.drain_retired();
+        let (frame_id, old_realms, old_dom) = {
+            let Some(mut p) = self.doc_mut(page) else {
+                dispose_bfcache_entry(cached);
+                return false;
+            };
+            p.main_frame.realms = host.root.borrow().realms.clone();
+            let old_realms = std::mem::replace(&mut p.main_frame.realms, cached.realms);
+            let old_dom = p.main_frame.page_dom.replace(cached.page_dom.clone());
+            p.main_frame.dom = Some(cached.dom.clone());
+            p.main_frame.document = Some(cached.document);
+            p.main_frame.url = cached.url;
+            p.main_frame.base_url = cached.base_url;
+            p.main_frame.origin = cached.origin;
+            p.main_frame.opaque_origin = cached.opaque_origin;
+            p.main_frame.loader_id = cached.loader_id;
+            p.main_frame.sandbox = cached.sandbox;
+            p.main_frame.dom_content_loaded = cached.dom_content_loaded;
+            p.main_frame.loaded = cached.loaded;
+            p.main_frame.unreachable = None;
+            p.pending_loader = None;
+            p.pending_cancel = None;
+            p.load = None;
+            p.stylesheets = cached.stylesheets;
+            p.images = cached.images;
+            p.preloads = cached.preloads;
+            p.speculation = cached.speculation;
+            p.refresh = cached.refresh;
+            p.required_csp = cached.required_csp;
+            p.csp_sandbox = cached.csp_sandbox;
+            (p.main_frame.id.clone(), old_realms, old_dom)
+        };
+        if let Some(dom) = &old_dom {
+            dom.dispose();
+            let _ = dom.dom.borrow_mut().set_document_active(dom.document(), false);
+        }
+        for r in old_realms {
+            window::cancel_timers(&r.realm);
+            let id = r.realm.id();
+            if let Some(dom) = &old_dom {
+                pyro_webapi::lifecycle::realm_disposed(dom, id);
+            }
+            r.realm.dispose();
+            self.emit(page_id, PageEvent::RealmDestroyed { frame_id: frame_id.clone(), realm: id });
+        }
+        nav.restore_from_bfcache(index, entry, leaving_entry.as_ref(), cached.nav_hooks, cached.nav_modules);
+        nav.set_document(Some((cached.dom, cached.document)));
+        nav.set_page_dom(&cached.page_dom);
+        self.sync_root(page_id);
+        pyro_webapi::lifecycle::restore_from_bfcache(&cached.page_dom);
         true
     }
 

@@ -285,6 +285,19 @@ impl ViewRanges {
     }
 }
 
+fn unrounded_absolute_position(node: &Node, x: f64, y: f64) -> (f64, f64) {
+    let x = x + node.unrounded_layout().location.x as f64 - node.scroll_offset().x;
+    let y = y + node.unrounded_layout().location.y as f64 - node.scroll_offset().y;
+    node.containing_block()
+        .map(|i| {
+            let containing = node.with(i);
+            let p = containing.strip_to_columns(crate::util::Point { x: x as f32, y: y as f32 });
+            let (dx, dy) = (p.x as f64 - x, p.y as f64 - y);
+            unrounded_absolute_position(&containing, x + dx, y + dy)
+        })
+        .unwrap_or((x, y))
+}
+
 fn view_ranges(doc: &BaseDocument, subject: NodeId, resolved: &Resolved, scroll: &Scroll) -> Option<ViewRanges> {
     let subject_node = doc.get_node(subject)?;
     // pyro: a subject that generates no box (`display: none`) makes the view timeline inactive
@@ -292,20 +305,37 @@ fn view_ranges(doc: &BaseDocument, subject: NodeId, resolved: &Resolved, scroll:
     if !subject_node.has_boxes() {
         return None;
     }
-    let size = subject_node.final_layout().size;
+    let is_vertical_wm = resolved
+        .source
+        .and_then(|id| doc.get_node(id))
+        .or_else(|| doc.try_root_element())
+        .and_then(|n| n.primary_styles())
+        .is_some_and(|s| s.writing_mode.is_vertical());
+    let size = if is_vertical_wm { subject_node.final_layout().size } else { subject_node.unrounded_layout().size };
     let subject_size = if resolved.vertical { size.height } else { size.width } as f64;
     // The subject's start edge in the scroll container's content coordinates (at scroll offset 0).
     // `absolute_position` takes off the scroll offsets on the way up, the subject's own included
     // (added back); the scroll container's and its ancestors' cancel out against its own position.
-    let subject_pos = subject_node.absolute_position(0.0, 0.0);
     let own_scroll = subject_node.scroll_offset();
-    let subject_start = if resolved.vertical { subject_pos.y as f64 + own_scroll.y } else { subject_pos.x as f64 + own_scroll.x };
+    let subject_start = if is_vertical_wm {
+        let subject_pos = subject_node.absolute_position(0.0, 0.0);
+        if resolved.vertical { subject_pos.y as f64 + own_scroll.y } else { subject_pos.x as f64 + own_scroll.x }
+    } else {
+        let (sx, sy) = unrounded_absolute_position(subject_node, 0.0, 0.0);
+        if resolved.vertical { sy + own_scroll.y } else { sx + own_scroll.x }
+    };
     let port_start = match resolved.source {
         Some(source) => {
             let source = doc.get_node(source)?;
-            let p = source.absolute_position(0.0, 0.0);
-            let border = source.final_layout().border;
-            (if resolved.vertical { p.y + border.top } else { p.x + border.left }) as f64
+            if is_vertical_wm {
+                let p = source.absolute_position(0.0, 0.0);
+                let border = source.final_layout().border;
+                (if resolved.vertical { p.y + border.top } else { p.x + border.left }) as f64
+            } else {
+                let (px, py) = unrounded_absolute_position(source, 0.0, 0.0);
+                let border = source.unrounded_layout().border;
+                if resolved.vertical { py + border.top as f64 } else { px + border.left as f64 }
+            }
         }
         None => 0.0,
     };
@@ -499,11 +529,18 @@ fn sticky_travel(doc: &BaseDocument, subject: NodeId, resolved: &Resolved, port:
     if first.is_none() && second.is_none() {
         return None;
     }
-    let layout = sticky.final_layout();
+    let is_vertical_wm = style.writing_mode.is_vertical();
+    let layout = if is_vertical_wm { sticky.final_layout() } else { sticky.unrounded_layout() };
     let axis = |size: taffy::Size<f32>| if resolved.vertical { size.height } else { size.width } as f64;
     let along = |node: &Node| {
-        let (p, scroll) = (node.absolute_position(0.0, 0.0), node.scroll_offset());
-        if resolved.vertical { p.y as f64 + scroll.y } else { p.x as f64 + scroll.x }
+        let scroll = node.scroll_offset();
+        if is_vertical_wm {
+            let p = node.absolute_position(0.0, 0.0);
+            if resolved.vertical { p.y as f64 + scroll.y } else { p.x as f64 + scroll.x }
+        } else {
+            let (px, py) = unrounded_absolute_position(node, 0.0, 0.0);
+            if resolved.vertical { py + scroll.y } else { px + scroll.x }
+        }
     };
     let origin = along(sticky) - port_start;
     let margin = if resolved.vertical { (layout.margin.top, layout.margin.bottom) } else { (layout.margin.left, layout.margin.right) };
@@ -525,7 +562,7 @@ fn sticky_travel(doc: &BaseDocument, subject: NodeId, resolved: &Resolved, port:
         let size = if resolved.vertical { block_node.scroll_height() } else { block_node.scroll_width() } as f64;
         (0.0, size)
     } else {
-        let layout = block_node.final_layout();
+        let layout = if is_vertical_wm { block_node.final_layout() } else { block_node.unrounded_layout() };
         let (before, after) = if resolved.vertical {
             (layout.border.top + layout.padding.top, layout.border.bottom + layout.padding.bottom)
         } else {

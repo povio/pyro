@@ -602,6 +602,37 @@ impl TimingRules {
         self.rules.iter().any(|rule| rule.pseudo.is_some())
     }
 
+    pub fn has_marker_rules(&self) -> bool {
+        self.rules.iter().any(|rule| rule.pseudo == Some(PseudoElement::Marker))
+    }
+
+    pub fn marker_candidates(&self, dom: &Dom, doc: NodeId) -> Vec<NodeId> {
+        let mut seen = FxHashSet::default();
+        let mut out = Vec::new();
+        let Ok(document) = dom.check(doc) else { return out };
+        for rule in &self.rules {
+            if rule.pseudo != Some(PseudoElement::Marker) {
+                continue;
+            }
+            let root = match rule.scope.map(|scope| dom.check(scope)) {
+                Some(Ok(scope)) => scope,
+                Some(Err(_)) => continue,
+                None => document,
+            };
+            let matched = if matches!(rule.shadow, Shadow::Own) {
+                crate::stylo::select::query(dom, root, &rule.selectors, false)
+            } else {
+                rule.shadow_targets(dom)
+            };
+            for idx in matched {
+                if seen.insert(idx) {
+                    out.push(dom.id_of(idx));
+                }
+            }
+        }
+        out
+    }
+
     fn is_ua_keyframes(name: &str) -> bool {
         // CSS View Transitions 1 § UA Stylesheet: UA keyframes are accessible to author sheets.
         matches!(name, "-ua-view-transition-fade-in" | "-ua-view-transition-fade-out")
@@ -827,6 +858,30 @@ impl TimingRules {
         let mut seen = FxHashSet::default();
         let mut out = Vec::new();
         let Ok(document) = dom.check(doc) else { return out };
+        // Collect `<svg:use>` shadow roots so document/host-scope rules and inline
+        // animations inside `<use>` shadow trees are also discovered (SVG 2 § 5.6).
+        let use_shadows: Vec<(u32, NodeId)> = if dom.shadow_root_count() != 0 {
+            let mut roots = Vec::new();
+            let mut stack = vec![doc];
+            while let Some(tree) = stack.pop() {
+                let Ok(desc) = dom.descendants(tree) else { continue };
+                for id in desc {
+                    if let Ok(e) = dom.element(id) {
+                        if e.name.ns == markup5ever::ns!(svg) && &*e.name.local == "use" {
+                            if let Ok(Some(sr)) = dom.shadow_root(id) {
+                                if let Ok(sr_idx) = dom.check(sr) {
+                                    roots.push((sr_idx, sr));
+                                    stack.push(sr);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            roots
+        } else {
+            Vec::new()
+        };
         for rule in &self.rules {
             if !rule.declarations.iter().any(|d| d.0 == longhand) {
                 continue;
@@ -838,11 +893,16 @@ impl TimingRules {
                 None => document,
             };
             // (`:host` and `::slotted()` rules match elements outside the tree they are in.)
-            let matched = if matches!(rule.shadow, Shadow::Own) {
+            let mut matched = if matches!(rule.shadow, Shadow::Own) {
                 crate::stylo::select::query(dom, root, &rule.selectors, false)
             } else {
                 rule.shadow_targets(dom)
             };
+            if matches!(rule.shadow, Shadow::Own) && (rule.scope.is_none() || rule.scope == Some(doc)) && !use_shadows.is_empty() {
+                for &(sr_idx, _) in &use_shadows {
+                    matched.extend(crate::stylo::select::query(dom, sr_idx, &rule.selectors, false));
+                }
+            }
             for idx in matched {
                 if !rule.part.is_empty() {
                     // The host's shadow tree's elements with the parts.
@@ -864,6 +924,16 @@ impl TimingRules {
                 let inline = inline_declares(dom, id, inline_word);
                 if inline && seen.insert(id.index()) {
                     out.push(id);
+                }
+            }
+        }
+        for &(_, sr) in &use_shadows {
+            if let Ok(descendants) = dom.descendants(sr) {
+                for id in descendants {
+                    let inline = inline_declares(dom, id, inline_word);
+                    if inline && seen.insert(id.index()) {
+                        out.push(id);
+                    }
                 }
             }
         }
@@ -891,9 +961,19 @@ impl TimingRules {
                 _ => Vec::new(),
             };
         // The rules that match, with their specificity, once for all longhands: those of the
-        // element's own tree.
-        let tree_root = dom.root_idx(idx);
-        let tree = dom.id_of(tree_root);
+        // element's own tree (or its host's tree for `<svg:use>` shadow trees, SVG 2 § 5.6).
+        let mut tree_root = dom.root_idx(idx);
+        let mut tree = dom.id_of(tree_root);
+        for _ in 0..16 {
+            let Ok(Some(h)) = dom.fragment_host(tree) else { break };
+            let Ok(he) = dom.element(h) else { break };
+            if he.name.ns != markup5ever::ns!(svg) || &*he.name.local != "use" {
+                break;
+            }
+            let Ok(h_idx) = dom.check(h) else { break };
+            tree_root = dom.root_idx(h_idx);
+            tree = dom.id_of(tree_root);
+        }
         // A part's host: the host of the shadow tree it is in.
         let host = dom.fragment_host(tree).ok().flatten().and_then(|host| dom.check(host).ok());
         let matching: Vec<(u32, usize, &Rule)> = self
@@ -1382,6 +1462,17 @@ pub fn generates_pseudo_box(style: &StyleSnapshot) -> bool {
     !displays_none(style) && !matches!(style.get_counters().content, Content::Normal | Content::None)
 }
 
+pub fn generates_pseudo_box_for(pseudo: crate::style::PseudoElement, style: &StyleSnapshot) -> bool {
+    use style::values::computed::counters::Content;
+    if displays_none(style) {
+        return false;
+    }
+    match pseudo {
+        crate::style::PseudoElement::Marker => !matches!(style.get_counters().content, Content::None),
+        _ => !matches!(style.get_counters().content, Content::Normal | Content::None),
+    }
+}
+
 /// Whether the animation at `index` of `style` is driven by a scroll or view progress timeline
 /// (`animation-timeline` other than `auto`): its progress follows a scroll position.
 pub fn timeline_driven(style: &StyleSnapshot, index: usize) -> bool {
@@ -1676,43 +1767,129 @@ fn rule_list(p: &mut Parser<'_>, src: &str, viewport: &Viewport, out: &mut Timin
                     let body_end = n.position().byte_index();
                     let body = src.get(body_start..body_end).unwrap_or("");
                     if mentions(body) {
-                        let declarations = declarations(body);
-                        if !declarations.is_empty() {
-                            // `::part()` selectors become rules of their own on the host.
-                            let mut plain = Vec::new();
-                            // `::before`/`::after` selectors too, by pseudo-element.
-                            let mut pseudos: [Vec<String>; 3] = Default::default();
-                            for selector in split_selectors(prelude) {
-                                if let Some((host, pseudo)) = pseudo_selector(selector) {
-                                    pseudos[pseudo as usize].push(host);
-                                    continue;
-                                }
-                                match part_selector(selector) {
-                                    Some((host, part)) => {
-                                        if let Some(selectors) = crate::stylo::select::parse(&host) {
-                                            out.rules.push(Rule {
-                                                selectors,
-                                                declarations: declarations.clone(),
-                                                scope: None,
-                                                part,
-                                                pseudo: None,
-                                                shadow: Shadow::Own,
-                                            });
-                                        }
-                                    }
-                                    None => plain.push(selector),
-                                }
-                            }
-                            for (pseudo, hosts) in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker].into_iter().zip(&pseudos) {
-                                let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
-                                push_selector_rules(out, &hosts, &declarations, Some(pseudo));
-                            }
-                            push_selector_rules(out, &plain, &declarations, None);
-                        }
+                        push_style_rule(prelude, body, viewport, out);
                     }
                 }
             }
             while n.next_including_whitespace_and_comments().is_ok() {}
+            Ok(())
+        });
+    }
+}
+
+fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut TimingRules) {
+    let declarations = declarations(body);
+    if !declarations.is_empty() {
+        // `::part()` selectors become rules of their own on the host.
+        let mut plain = Vec::new();
+        // `::before`/`::after` selectors too, by pseudo-element.
+        let mut pseudos: [Vec<String>; 3] = Default::default();
+        for selector in split_selectors(prelude) {
+            if let Some((host, pseudo)) = pseudo_selector(selector) {
+                pseudos[pseudo as usize].push(host);
+                continue;
+            }
+            match part_selector(selector) {
+                Some((host, part)) => {
+                    if let Some(selectors) = crate::stylo::select::parse(&host) {
+                        out.rules.push(Rule {
+                            selectors,
+                            declarations: declarations.clone(),
+                            scope: None,
+                            part,
+                            pseudo: None,
+                            shadow: Shadow::Own,
+                        });
+                    }
+                }
+                None => plain.push(selector),
+            }
+        }
+        for (pseudo, hosts) in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker].into_iter().zip(&pseudos) {
+            let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
+            push_selector_rules(out, &hosts, &declarations, Some(pseudo));
+        }
+        push_selector_rules(out, &plain, &declarations, None);
+    }
+    if !body.contains('{') {
+        return;
+    }
+    // CSS Nesting: scan `body` for nested style rules (`&.foo { ... }`) and nested
+    // conditional at-rules (`@media`, `@supports`, `@layer`, `@container`, `@scope`).
+    let mut p = Parser::new(body);
+    loop {
+        let start = p.position().byte_index();
+        let Some(first) = next_tok(&mut p) else { break };
+        if matches!(first, Token::Semicolon) {
+            continue;
+        }
+        let at = match &first {
+            Token::AtKeyword(name) => Some(name.to_ascii_lowercase()),
+            _ => None,
+        };
+        let prelude_start = if at.is_some() { p.position().byte_index() } else { start };
+        let mut prelude_end = prelude_start;
+        let mut block = matches!(first, Token::CurlyBracketBlock);
+        if !block {
+            if at.is_none() {
+                skip_block(&mut p, &first);
+            }
+            loop {
+                let before = p.position().byte_index();
+                match next_tok(&mut p) {
+                    None => return,
+                    Some(Token::CurlyBracketBlock) => {
+                        prelude_end = before;
+                        block = true;
+                        break;
+                    }
+                    Some(Token::Semicolon) => break,
+                    Some(t) => skip_block(&mut p, &t),
+                }
+            }
+        }
+        if !block {
+            continue;
+        }
+        let sub_prelude = body.get(prelude_start..prelude_end).unwrap_or("").trim();
+        let _: Result<(), ParseError<()>> = p.parse_nested_block(|n| {
+            let inner_start = n.position().byte_index();
+            while n.next_including_whitespace_and_comments().is_ok() {}
+            let inner_end = n.position().byte_index();
+            let inner_body = body.get(inner_start..inner_end).unwrap_or("");
+            if mentions(inner_body) {
+                match at.as_deref() {
+                    Some("media") if crate::media::matches(sub_prelude, viewport) => {
+                        push_style_rule(prelude, inner_body, viewport, out);
+                    }
+                    Some("supports") if crate::stylo::supports_condition(sub_prelude) => {
+                        push_style_rule(prelude, inner_body, viewport, out);
+                    }
+                    Some("layer" | "container" | "scope") => {
+                        push_style_rule(prelude, inner_body, viewport, out);
+                    }
+                    Some(_) => {}
+                    None => {
+                        let parent_sel = if prelude.contains(',') {
+                            format!(":is({prelude})")
+                        } else {
+                            prelude.to_owned()
+                        };
+                        let combined: Vec<String> = split_selectors(sub_prelude)
+                            .into_iter()
+                            .map(|s| {
+                                let s = s.trim();
+                                if s.contains('&') {
+                                    s.replace('&', &parent_sel)
+                                } else {
+                                    format!("{parent_sel} {s}")
+                                }
+                            })
+                            .collect();
+                        push_style_rule(&combined.join(", "), inner_body, viewport, out);
+                    }
+                }
+            }
             Ok(())
         });
     }
@@ -1832,10 +2009,8 @@ fn parse_property(property: &str, value: &str) -> Option<Vec<(Longhand, Value)>>
             PropertyDeclaration::TransitionDelay(list) => time_list(list.0.iter().map(|t| computed_time_item(*longhand, t))),
             PropertyDeclaration::TransitionDuration(list) => time_list(list.0.iter().map(|t| computed_time_item(*longhand, t))),
             PropertyDeclaration::AnimationName(list) => Value::List(list.0.iter().map(style_traits::ToCss::to_css_string).collect()),
-            PropertyDeclaration::AnimationTimingFunction(list) => Value::List(list.0.iter().map(easing_text).collect()),
-            PropertyDeclaration::TransitionTimingFunction(list) => {
-                Value::List(list.0.iter().map(easing_text).collect())
-            }
+            PropertyDeclaration::AnimationTimingFunction(list) => time_list(list.0.iter().map(easing_text)),
+            PropertyDeclaration::TransitionTimingFunction(list) => time_list(list.0.iter().map(easing_text)),
             other => {
                 let mut css = String::new();
                 other.to_css(&mut css).ok()?;
@@ -1850,8 +2025,14 @@ fn parse_property(property: &str, value: &str) -> Option<Vec<(Longhand, Value)>>
 /// A specified easing as its computed value serializes (`step-start` is
 /// `steps(1, start)`, `steps(4, end)` is `steps(4)`), at full precision
 /// ([`easing_sample_text`]).
-fn easing_text(easing: &style::values::specified::TimingFunction) -> String {
-    easing_sample_text(&easing.to_computed_value_without_context())
+fn easing_text(easing: &style::values::specified::TimingFunction) -> Option<String> {
+    use style::values::generics::easing::TimingFunction as F;
+    if let F::Steps(steps, _) = easing {
+        if steps.resolve().is_none() {
+            return None;
+        }
+    }
+    Some(easing_sample_text(&easing.to_computed_value_without_context()))
 }
 
 /// pyro: a computed easing as the text the timing lists carry and the samplers parse back: a

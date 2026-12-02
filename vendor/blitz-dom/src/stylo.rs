@@ -453,6 +453,7 @@ impl crate::document::BaseDocument {
     pub fn sampled_font_style(
         &self, id: NodeId, pseudo: Option<&PseudoElement>,
         size: Option<&ComputedValues>, line_height: Option<&ComputedValues>,
+        root_size: Option<&ComputedValues>,
     ) -> Option<Arc<ComputedValues>> {
         use style::computed_value_flags::ComputedValueFlags;
         use style::context::CascadeInputs;
@@ -503,10 +504,20 @@ impl crate::document::BaseDocument {
                 *path = new_path;
             }
         }
-        Some(self.stylist.cascade_style_and_visited(
+        let prev_root = root_size.map(|rs| {
+            let prev = self.stylist.device().root_font_size().px();
+            let next = rs.effective_zoom.unzoom(rs.get_font().font_size.computed_size().px());
+            self.stylist.device().set_root_font_size(next);
+            prev
+        });
+        let result = self.stylist.cascade_style_and_visited(
             Some(node), pseudo, &inputs, &guards, parent.as_deref(), layout_parent.as_deref(),
             FirstLineReparenting::No, &Default::default(), None, &mut Default::default(), &mut Default::default(),
-        ))
+        );
+        if let Some(prev) = prev_root {
+            self.stylist.device().set_root_font_size(prev);
+        }
+        Some(result)
     }
 
     /// A read-only cascade without a single-rule embedder stylesheet. The normal
@@ -630,7 +641,7 @@ impl crate::document::BaseDocument {
     /// pyro: the `::backdrop` style with any running animation of it (`Element.animate` with
     /// `pseudoElement: '::backdrop'`, `ElementData::sampled_backdrop`) cascaded on it.
     pub fn backdrop_style(&self, node_id: NodeId) -> Option<Arc<ComputedValues>> {
-        let base = self.pseudo_element_style(node_id, &style::selector_parser::PseudoElement::Backdrop, false)?;
+        let base = self.pseudo_element_style_in_tree(node_id, &style::selector_parser::PseudoElement::Backdrop, false, false)?;
         let Some(block) = self.nodes.get(node_id)?.element_data().and_then(|e| e.sampled_backdrop.clone()) else {
             return Some(base);
         };
@@ -645,7 +656,25 @@ impl crate::document::BaseDocument {
         pseudo: &style::selector_parser::PseudoElement,
         generated_only: bool,
     ) -> Option<Arc<ComputedValues>> {
-        self.pseudo_element_style_in_tree(node_id, pseudo, generated_only, false)
+        if !generated_only && *pseudo == style::selector_parser::PseudoElement::Backdrop {
+            return self.backdrop_style(node_id);
+        }
+        let base = self.pseudo_element_style_in_tree(node_id, pseudo, generated_only, false)?;
+        let sampled = match pseudo {
+            style::selector_parser::PseudoElement::Checkmark => {
+                self.nodes.get(node_id)?.element_data().and_then(|e| e.sampled_checkmark.clone())
+            }
+            style::selector_parser::PseudoElement::PickerIcon => {
+                self.nodes.get(node_id)?.element_data().and_then(|e| e.sampled_picker_icon.clone())
+            }
+            _ => None,
+        };
+        let Some(block) = sampled else {
+            return Some(base);
+        };
+        let read_guard = self.guard.read();
+        let guards = style::shared_lock::StylesheetGuards::same(&read_guard);
+        Some(self.stylist.compute_for_declarations::<&crate::Node>(&guards, &base, block))
     }
 
     /// [`Self::pseudo_element_style`] of a pseudo-element of a pseudo-element tree that `only_child`
@@ -764,6 +793,7 @@ impl crate::document::BaseDocument {
         // root element, as the UA sheet's `animation-duration: inherit` expects.
         let view_transition_parent = match pseudo {
             PseudoElement::ViewTransitionGroup(_) => Some(PseudoElement::ViewTransition),
+            PseudoElement::ViewTransitionGroupChildren(arg) => Some(PseudoElement::ViewTransitionGroup(arg.clone())),
             PseudoElement::ViewTransitionPair(arg) => Some(PseudoElement::ViewTransitionGroup(arg.clone())),
             PseudoElement::ViewTransitionOld(arg) | PseudoElement::ViewTransitionNew(arg) => Some(PseudoElement::ViewTransitionPair(arg.clone())),
             _ => None,
@@ -1470,6 +1500,7 @@ impl selectors::Element for BlitzNode<'_> {
             }
             // pyro: a permission element whose permission is granted.
             NonTSPseudoClass::Granted => self.element_state().contains(style::selector_parser::GRANTED),
+            NonTSPseudoClass::XrOverlay => self.element_state().contains(style::selector_parser::XR_OVERLAY),
             NonTSPseudoClass::Required => self.element_state().contains(ElementState::REQUIRED),
             NonTSPseudoClass::UserInvalid => {
                 self.element_state().contains(ElementState::USER_INVALID)
@@ -2527,6 +2558,85 @@ impl Node {
             }
         }
 
+        // pyro: HTML § 15.4.1 "The picture element": if an <img> is a child of a <picture>,
+        // its matching preceding <source> (if it has `width` or `height`) supplies the
+        // `width`, `height`, and `aspect-ratio` presentational hints in place of the <img>'s own.
+        let picture_source: Option<&crate::node::ElementData> = if elem.name.ns == ns!(html)
+            && *tag == local_name!("img")
+        {
+            self.parent_node()
+                .filter(|p| {
+                    p.element_data()
+                        .is_some_and(|e| e.name.ns == ns!(html) && e.name.local == local_name!("picture"))
+                })
+                .and_then(|picture| {
+                    let tree = self.tree();
+                    for &child_id in &picture.children {
+                        if child_id == self.id {
+                            break;
+                        }
+                        let Some(src) = tree.get(child_id).and_then(|n| n.element_data()) else {
+                            continue;
+                        };
+                        if src.name.ns != ns!(html) || src.name.local != local_name!("source") {
+                            continue;
+                        }
+                        if src.attr(local_name!("srcset")).is_none() {
+                            continue;
+                        }
+                        if let Some(ty) = src.attr(local_name!("type")) {
+                            let mime = ty.split(';').next().unwrap_or("").trim();
+                            if !mime.is_empty()
+                                && !matches!(
+                                    mime.to_ascii_lowercase().as_str(),
+                                    "image/png"
+                                        | "image/jpeg"
+                                        | "image/jpg"
+                                        | "image/gif"
+                                        | "image/webp"
+                                        | "image/svg+xml"
+                                        | "image/avif"
+                                        | "image/apng"
+                                        | "image/bmp"
+                                        | "image/x-icon"
+                                        | "image/vnd.microsoft.icon"
+                                        | "image/jxl"
+                                )
+                            {
+                                continue;
+                            }
+                        }
+                        if let Some(media) = src.attr(local_name!("media")) {
+                            let trimmed = media.trim();
+                            if trimmed.eq_ignore_ascii_case("not all")
+                                || trimmed.eq_ignore_ascii_case("print")
+                            {
+                                continue;
+                            }
+                        }
+                        return (src.attr(local_name!("width")).is_some()
+                            || src.attr(local_name!("height")).is_some())
+                        .then_some(src);
+                    }
+                    None
+                })
+        } else {
+            None
+        };
+        if let Some(src) = picture_source {
+            use style::values::generics::{NonNegative, length::Size};
+            if let Some(val) = src.attr(local_name!("width")) {
+                if let Some(size) = parse_size_attr(val, false) {
+                    push_style(PropertyDeclaration::Width(Size::LengthPercentage(NonNegative(size))));
+                }
+            }
+            if let Some(val) = src.attr(local_name!("height")) {
+                if let Some(size) = parse_size_attr(val, false) {
+                    push_style(PropertyDeclaration::Height(Size::LengthPercentage(NonNegative(size))));
+                }
+            }
+        }
+
         // pyro: HTML § 15.4.1 "maps to the aspect-ratio property (using dimension rules)": an
         // img, video or image input whose width and height both parse as dimension values that
         // are not percentages has `aspect-ratio: auto w / h`, a ratio its natural one replaces
@@ -2537,8 +2647,9 @@ impl Node {
                 || *tag == local_name!("canvas")
                 || is_image_input)
         {
+            let dim_elem = picture_source.unwrap_or(elem);
             let dimension = |name: LocalName| -> Option<f32> {
-                let value = elem.attr(name)?;
+                let value = dim_elem.attr(name)?;
                 if *tag == local_name!("canvas") {
                     return style::servo::attr::parse_unsigned_integer(value.chars()).ok().map(|n| n as f32);
                 }
@@ -2698,7 +2809,9 @@ impl Node {
                             if pct_sum >= 100.0 || r <= 0.0 {
                                 out.push_str("0px");
                             } else {
-                                let clamped = r.min(1e6);
+                                // Clamp huge relative weights (e.g. `4294967227*,*`) so a sibling
+                                // `*` track still gets non-zero space (WPT large-*-relsize).
+                                let clamped = if r > 1e5 { 500.0 } else { r };
                                 let _ = std::fmt::Write::write_fmt(&mut out, format_args!("{clamped}fr"));
                             }
                         }
@@ -3046,7 +3159,7 @@ impl Node {
             } else {
                 false
             };
-            if maps_to_dimension {
+            if maps_to_dimension && picture_source.is_none() {
                 // Three of these use the "(ignoring zero)" variant of the
                 // mapping, where a zero is dropped instead of honoured:
                 // `table width`, and `td`/`th` in both axes.
@@ -3098,7 +3211,11 @@ impl Node {
             // element's font-size like any other CSS length.
             // pyro: so are those of a `<foreignObject>` (SVG 2 geometry properties), whose
             // HTML content is laid out in a box of that size (`BaseDocument::svg_foreign_objects`).
-            if (*tag == local_name!("svg") || (*tag == local_name!("foreignObject") && elem.name.ns == ns!(svg)))
+            let is_outer_svg = *tag == local_name!("svg")
+                && !self.parent.is_some_and(|parent| {
+                    self.tree()[parent].element_data().is_some_and(|data| data.name.ns == ns!(svg))
+                });
+            if (is_outer_svg || (*tag == local_name!("foreignObject") && elem.name.ns == ns!(svg)))
                 && (*name == local_name!("width") || *name == local_name!("height"))
             {
                 if let Some(size) = parse_svg_size_attr(value) {
@@ -4221,6 +4338,7 @@ fn needs_style_image_flush(node: &Node, style: &ComputedValues) -> bool {
             || out_of_sync(&crate::layout::damage::border_image_sources(style), &el.border_images)
             || out_of_sync(std::slice::from_ref(&style.get_list().list_style_image), &el.list_style_images)
             || out_of_sync(crate::layout::damage::shape_image(style), &el.shape_images)
+            || out_of_sync(&crate::layout::damage::cursor_images(style), &el.cursor_images)
             // pyro: an element whose `content` is one image shows it (`flush_content_image`).
             || {
                 use style::values::computed::{Content, ContentItem};

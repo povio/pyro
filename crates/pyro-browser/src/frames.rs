@@ -310,6 +310,8 @@ pub(crate) struct FrameHost {
     /// For a popup made by `window.open` (`prebuild_popup`): the frame of the opener page whose
     /// document called it, which the popup's `opener` is (a child frame's window, not the top's).
     pub(crate) opener_frame: Cell<Option<FrameKey>>,
+    /// Opener set on a child frame by `window.open(url, frameName)` (HTML embedded-opener).
+    pub(crate) child_openers: RefCell<std::collections::HashMap<u64, FrameKey>>,
     /// For such a popup, the ticket through which the opener's document
     /// reaches it (its `window.open` result is `event.source` there).
     pub(crate) popup: RefCell<Option<Rc<pyro_webapi::PopupTicket>>>,
@@ -615,6 +617,7 @@ impl FrameHost {
             // Its `window.opener` from the start (`Browser::adopt_popup` sets it again).
             opener: RefCell::new(Some(Rc::downgrade(self))),
             opener_frame: Cell::new(Some(opener)),
+            child_openers: RefCell::new(std::collections::HashMap::new()),
             popup: RefCell::new(None),
             creator_secure: Cell::new(None),
             creator_csp: RefCell::new(None),
@@ -649,7 +652,14 @@ impl FrameHost {
             let inherited = pyro_webapi::csp::InheritedCsp::of(&creator);
             inherited.apply(&dom);
             dom.set_document_isolation(creator.document_isolation());
+            dom.inherit_initial_referrer(&creator);
             *host.creator_csp.borrow_mut() = Some(inherited);
+            let creator_url = creator.client_referrer().map(|u| u.to_string());
+            dom.set_document_referrer(
+                creator_url.as_deref(),
+                pyro_net::ReferrerPolicy::UnsafeUrl,
+                Some(creator.referrer_policy()),
+            );
         }
         // HTML "check if COOP values require a browsing context group switch": the popup's initial
         // about:blank document has the opener TOP-LEVEL document's policy, and a popup keeps its
@@ -724,6 +734,7 @@ impl FrameHost {
             shield_class: Cell::new(browser.engine.register::<WindowShield>()),
             opener: RefCell::new(None),
             opener_frame: Cell::new(None),
+            child_openers: RefCell::new(std::collections::HashMap::new()),
             popup: RefCell::new(None),
             creator_secure: Cell::new(None),
             creator_csp: RefCell::new(None),
@@ -2268,7 +2279,9 @@ impl FrameHost {
         // relations: what it reaches through `parent`, `top` or `frames` would be reached as the document the
         // frame shows now, which can be of another origin.
         let name = self.world_of(source, s.realm().id())?;
-        if self.same_origin_domain(source, target) {
+        let domain_modified = self.page_dom(source).and_then(|p| p.document_domain()).is_some()
+            || self.page_dom(target).and_then(|p| p.document_domain()).is_some();
+        if self.same_origin_domain(source, target) && (!domain_modified || name.is_some()) {
             let realm = self.realm(target, name.as_deref())?;
             let scope = realm.scope()?;
             let value = pyro_js::Persistent::new(&scope, scope.global().value());
@@ -2327,10 +2340,29 @@ impl FrameHost {
         s: &pyro_js::Scope<'s>,
         key: FrameKey,
     ) -> pyro_js::JsResult<pyro_js::Value<'s>> {
-        if key.child.is_some() {
-            return Ok(s.null());
+        if let Some(child) = key.child {
+            let opener = self.child_openers.borrow().get(&child).copied();
+            return match opener {
+                Some(opener_key) => self.window_value(s, key, opener_key),
+                None => Ok(s.null()),
+            };
         }
         self.opener_window_as(s, key)
+    }
+
+    pub(crate) fn set_child_opener(&self, child: u64, opener: FrameKey) {
+        self.child_openers.borrow_mut().insert(child, opener);
+    }
+
+    pub(crate) fn clear_opener(&self, key: FrameKey) {
+        if let Some(child) = key.child {
+            self.child_openers.borrow_mut().remove(&child);
+        } else {
+            *self.opener.borrow_mut() = None;
+            if let Some(ticket) = self.popup.borrow().as_ref() {
+                ticket.clear_opener();
+            }
+        }
     }
 
     /// `window.opener` of this page's top-level window, as the window `mine` of this page (the realm
@@ -2580,8 +2612,50 @@ fn cross_window<'s>(
             return Ok(proxy);
         }
     }
+    let dynamic_source = data.source;
+    let dynamic_host = data.host.clone();
+    let dynamic_target = data.target;
     let stand_in = s.wrap::<CrossWindow>(data, Some(key))?;
-    let proxy = s.cross_origin_window(stand_in)?;
+    let proxy = if let Some(source) = dynamic_source.filter(|_| dynamic_target.child.is_none()) {
+        let th = dynamic_host.clone();
+        let target_fn = s.function("", move |s, _, _| {
+            let Some(host) = th.upgrade() else { return Ok(s.string("null")) };
+            if host.same_origin_domain(source, dynamic_target) {
+                let world = host.world_of(source, s.realm().id()).ok().flatten();
+                if let Ok(realm) = host.realm(dynamic_target, world.as_deref()) {
+                    if let Ok(ts) = realm.scope() {
+                        return Ok(s.rehome(ts.global().value()));
+                    }
+                }
+            }
+            let origin = host.with_frame(dynamic_target, frame_origin_key).unwrap_or_else(|| "null".into());
+            Ok(s.string(&origin))
+        })?;
+        let ch = dynamic_host;
+        let child_fn = s.function("", move |s, _, a| {
+            let Some(host) = ch.upgrade() else { return Ok(s.undefined()) };
+            let name = a.get(0).to_string()?;
+            let child = if let Ok(index) = name.parse::<usize>() {
+                host.document_tree_child_keys(dynamic_target).get(index).copied()
+            } else {
+                host.named_child(dynamic_target, &name)
+            };
+            match child {
+                Some(key) => host.window_value(s, source, key),
+                None => Ok(s.undefined()),
+            }
+        })?;
+        let deny_fn = s.function("", |_s, _, a| {
+            let name = a.get(0).to_string().unwrap_or_default();
+            Err(JsError::dom(
+                "SecurityError",
+                format!("Blocked a frame from accessing property \"{name}\" of a cross-origin window."),
+            ))
+        })?;
+        s.window_proxy(stand_in, target_fn, child_fn, deny_fn)?
+    } else {
+        s.cross_origin_window(stand_in)?
+    };
     s.set_hidden(stand_in, PROXY, proxy.value())?;
     Ok(proxy.value())
 }
@@ -3338,7 +3412,11 @@ impl Browser {
             if canceled {
                 Ok(())
             } else {
-                self.begin_srcdoc(key, frame.id.clone(), html, parent.url, handling).map(|_| ())
+                let about_base = parent
+                    .page_dom
+                    .as_ref()
+                    .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned));
+                self.begin_srcdoc(key, frame.id.clone(), html, parent.url, about_base, handling).map(|_| ())
             }
         } else {
             let has_src = src.is_some();
@@ -3407,9 +3485,16 @@ impl Browser {
                     });
                     // A string result replaces the initial document (HTML "evaluate a javascript: URL").
                     let mut result = None;
-                    // CSP `script-src-elem` of the initiator: blocked, no script runs (the load
+                    // CSP `script-src-elem` of the initiator and target frame: blocked, no script runs (the load
                     // of the initial document still follows).
-                    let allowed = initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&js_url));
+                    let target_allowed = b
+                        .doc(key)
+                        .and_then(|d| d.main_frame.page_dom.clone())
+                        .is_none_or(|dom| {
+                            let same_doc = initiator.as_ref().is_some_and(|i| Rc::ptr_eq(&i.page, &dom));
+                            same_doc || pyro_webapi::csp::NavigationInitiator::of(&dom).allows_javascript_url(&js_url)
+                        });
+                    let allowed = initiator.as_ref().is_none_or(|i| i.allows_javascript_url(&js_url)) && target_allowed;
                     if let (true, Some(realm), Some((parent_realm, parent_dom))) = (allowed, realm, checker) {
                         if let (Ok(scope), Ok(parent_scope)) = (realm.scope(), parent_realm.scope()) {
                             let script = pyro_webapi::trusted_types::javascript_url_script(&parent_scope, &parent_dom, &source);
@@ -3517,6 +3602,10 @@ impl Browser {
                         initiator_document: None,
                         // (Its policies are the parent's, which a local-scheme document takes by default.)
                         initiator_csp: None,
+                        initiator_base_url: parent
+                            .page_dom
+                            .as_ref()
+                            .and_then(|d| d.dom.borrow().document_base_url(d.document()).ok().map(str::to_owned)),
                     },
                     handling,
                 )
@@ -3714,6 +3803,7 @@ impl Browser {
         frame_id: FrameId,
         html: String,
         referrer: String,
+        about_base_url: Option<String>,
         history: HistoryHandling,
     ) -> Result<LoaderId, JsError> {
         let loader = LoaderId(format!("{:032X}", self.next()));
@@ -3728,6 +3818,7 @@ impl Browser {
             initiator_origin: None,
             initiator_document: None,
             initiator_csp: None,
+            initiator_base_url: about_base_url,
         };
         self.emit(
             key.page,
@@ -3764,6 +3855,10 @@ impl Browser {
             dictionary_links: Vec::new(),
             speculation_rules: Vec::new(),
             no_vary_search: None,
+            credentialed_prerender: false,
+            cache_control_no_store: false,
+            activation_beacon: None,
+            accept_ch: None,
             referrer_policy: crate::loader::parent_referrer_policy(self, key),
             origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
@@ -3817,6 +3912,7 @@ impl Browser {
             initiator_origin: None,
             initiator_document: None,
             initiator_csp: None,
+            initiator_base_url: None,
         };
         self.emit(
             key.page,
@@ -3859,7 +3955,15 @@ impl Browser {
                 dictionary_links: Vec::new(),
                 speculation_rules: Vec::new(),
                 no_vary_search: None,
-                referrer_policy: crate::loader::parent_referrer_policy(self, key),
+                credentialed_prerender: false,
+                cache_control_no_store: false,
+                activation_beacon: None,
+                accept_ch: None,
+                referrer_policy: frame
+                    .page_dom
+                    .as_ref()
+                    .map(|dom| dom.referrer_policy())
+                    .or_else(|| crate::loader::parent_referrer_policy(self, key)),
                 origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
                 embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
                 embedder_reporting: Default::default(),

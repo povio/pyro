@@ -38,6 +38,8 @@ pub(crate) struct State {
     canvases: Vec<NodeId>,
     /// Canvases owing a `paint` event, with their changed drawable elements.
     pending: Vec<(NodeId, Vec<NodeId>)>,
+    /// Canvases that explicitly called `requestPaint()` (including non-drawable canvases).
+    requested: Vec<NodeId>,
     /// Canvases a `paint` event was fired at since they became drawable:
     /// `drawElementImage` draws only into those.
     ready: Vec<NodeId>,
@@ -68,8 +70,11 @@ fn is_drawable(dom: &Dom, el: NodeId) -> bool {
     dom.element(el).is_ok() && dom.has_attribute(el, "drawable").unwrap_or(false)
 }
 
-/// The parent in the shadow-including tree: a shadow root's host, else the parent.
+/// The parent in the flat (shadow-including composed) tree: assigned slot, else a shadow root's host, else the DOM parent.
 fn parent(dom: &Dom, n: NodeId) -> Option<NodeId> {
+    if let Some(slot) = dom.assigned_slot_any(n) {
+        return Some(slot);
+    }
     let p = dom.parent(n).ok().flatten()?;
     if dom.is_shadow_root(p).unwrap_or(false) {
         return dom.fragment_host(p).ok().flatten();
@@ -105,14 +110,19 @@ impl State {
         }
     }
 
-    /// Adds the drawable canvases in `root`'s subtree (inclusive) not yet
+    /// Adds the drawable canvases in `root`'s shadow-including subtree (inclusive) not yet
     /// known; each owes its initial paint.
     fn discover(&mut self, dom: &Dom, root: NodeId) {
-        let found = dom.descendants(root).into_iter().flatten().filter(|&n| is_drawable_canvas(dom, n));
-        for canvas in found.collect::<Vec<_>>() {
-            if !self.canvases.contains(&canvas) {
-                self.canvases.push(canvas);
-                self.owe(canvas, None);
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            for n in dom.descendants(node).into_iter().flatten() {
+                if is_drawable_canvas(dom, n) && !self.canvases.contains(&n) {
+                    self.canvases.push(n);
+                    self.owe(n, None);
+                }
+                if let Ok(Some(sr)) = dom.shadow_root(n) {
+                    stack.push(sr);
+                }
             }
         }
     }
@@ -154,7 +164,12 @@ fn cancelled_insertions(dom: &Dom, list: &[(NodeId, Touch)]) -> bool {
 /// `canvas.requestPaint()`: the canvas owes a `paint` event in the next
 /// frame, which is requested.
 pub(crate) fn request_paint(page: &Rc<PageDom>, canvas: NodeId) {
-    page.html_in_canvas.borrow_mut().owe(canvas, None);
+    let mut state = page.html_in_canvas.borrow_mut();
+    if !state.requested.contains(&canvas) {
+        state.requested.push(canvas);
+    }
+    state.owe(canvas, None);
+    drop(state);
     if let Some(hooks) = page.hooks() {
         hooks.request_animation_frame();
     }
@@ -166,10 +181,9 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
     if page.is_disposed() {
         return;
     }
-    // A document that never had a drawable canvas (none created by the parser or given
-    // content=drawable by setAttribute) has nothing to do: one flag test per frame. (A
-    // requestPaint() is only owed by a drawable canvas, so it sets the flag first.)
-    if !page.dom.borrow().drawable_canvas_seen() {
+    // A document that never had a drawable canvas and has no explicit `requestPaint()` pending
+    // has nothing to do: one flag test per frame.
+    if !page.dom.borrow().drawable_canvas_seen() && page.html_in_canvas.borrow().pending.is_empty() {
         return;
     }
     // HTML "update the rendering": the ResizeObserver step comes before the `paint` events
@@ -310,9 +324,10 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
         }
         let known = state.canvases.clone();
         state.ready.retain(|c| known.contains(c));
+        let requested = std::mem::take(&mut state.requested);
         let mut events: Vec<(NodeId, Vec<NodeId>)> = std::mem::take(&mut state.pending)
             .into_iter()
-            .filter(|(c, _)| dom.is_connected(*c).unwrap_or(false) && is_drawable_canvas(&dom, *c))
+            .filter(|(c, _)| dom.is_connected(*c).unwrap_or(false) && (is_drawable_canvas(&dom, *c) || requested.contains(c)))
             .collect();
         let precedes = |a: NodeId, b: NodeId| dom.compare_document_position(b, a).is_ok_and(|p| p & 0x02 != 0);
         // Reverse tree order: a canvas after another (or inside it) first.
@@ -424,27 +439,42 @@ pub(crate) fn element_image_with_backdrop(
             hooks.refresh_frame_documents(&owners);
         }
     }
+    let (selection, highlights) = page.selection_and_highlights();
     let layout = page.layout();
     let dom = page.dom.borrow();
     check_painted(page, &layout, &dom, canvas, element)?;
     // (The rect query syncs the renderer's document, which the painting below reads.)
     let rect = layout.bounding_client_rect(&dom, element);
-    let has_nested_canvas = dom
-        .descendants(element)
-        .is_ok_and(|mut nodes| nodes.any(|node| dom.element(node).is_ok_and(|e| e.is_html() && &*e.name.local == "canvas")));
+    let has_nested_canvas = dom.element(element).is_ok_and(|e| e.is_html() && &*e.name.local == "canvas")
+        || dom
+            .descendants(element)
+            .is_ok_and(|mut nodes| nodes.any(|node| dom.element(node).is_ok_and(|e| e.is_html() && &*e.name.local == "canvas")));
     let key = pyro_dom::snapshot::render_key(element);
     let painted = layout.synced_geometry_source(&dom).and_then(|source| {
         if has_nested_canvas {
+            let empty = std::sync::Arc::new(vec![0u8; 4]);
             let canvases: Vec<_> = page
-                .canvas_bitmaps()
+                .clean_canvas_bitmaps()
                 .into_iter()
-                .map(|(node, w, h, rgba)| (pyro_dom::snapshot::render_key(node), w, h, rgba))
+                .map(|(node, w, h, rgba)| {
+                    if page.is_canvas_tainted(node) {
+                        (pyro_dom::snapshot::render_key(node), 1, 1, empty.clone())
+                    } else {
+                        (pyro_dom::snapshot::render_key(node), w, h, rgba)
+                    }
+                })
                 .collect();
-            if !canvases.is_empty() {
-                source.set_canvases(&canvases);
-            }
+            source.set_canvases(&canvases);
         }
-        source.element_image_with_backdrop(key, 1.0, backdrop)
+        let has_sel_or_hl = selection.is_some() || !highlights.is_empty();
+        if has_sel_or_hl {
+            source.set_selection_and_highlights(selection, &highlights);
+        }
+        let res = source.element_image_with_backdrop(key, 1.0, backdrop);
+        if has_sel_or_hl {
+            source.set_selection_and_highlights(None, &[]);
+        }
+        res
     });
     let blend_mode = layout
         .style()
@@ -846,6 +876,26 @@ pub(crate) fn clear_geometry(page: &Rc<PageDom>, canvas: NodeId, element: NodeId
     Ok(())
 }
 
+/// `drawElementImage` transforms for CSS anchor positioning: `(element_key, canvas_key, [a, b, c, d, e, f])`.
+pub(crate) fn drawn_transform_keys(page: &PageDom) -> Vec<(u64, u64, [f64; 6])> {
+    let state = page.html_in_canvas.borrow();
+    state
+        .transforms
+        .iter()
+        .filter_map(|(canvas, el, vals)| {
+            if vals.len() == 6 {
+                Some((
+                    pyro_dom::snapshot::render_key(*el),
+                    pyro_dom::snapshot::render_key(*canvas),
+                    [vals[0], vals[1], vals[2], vals[3], vals[4], vals[5]],
+                ))
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
 /// `drawElementImage` (without `preserveElementGeometry`): the element's
 /// canvas transform becomes where it was drawn. `values` (6, 2D) are in the
 /// canvas grid (bitmap px); the element's geometry is in CSS px of the
@@ -886,6 +936,14 @@ pub(crate) fn set_drawn_transform(page: &Rc<PageDom>, canvas: NodeId, element: N
     state.transforms.push((canvas, element, values));
 }
 
+pub(crate) fn set_drawn_clip(page: &PageDom, canvas: NodeId, element: NodeId, clip: Option<[f64; 4]>) {
+    let mut state = page.html_in_canvas.borrow_mut();
+    state.clips.retain(|(c, e, _)| !(*c == canvas && *e == element));
+    if let Some(clip) = clip {
+        state.clips.push((canvas, element, clip));
+    }
+}
+
 /// The computed `zoom` of `el` (1 where the engine reports none). Not its ancestors': `zoom` is
 /// not inherited.
 fn effective_zoom(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> f64 {
@@ -903,17 +961,58 @@ fn effective_zoom(layout: &pyro_dom::layout::Layout, dom: &Dom, el: NodeId) -> f
 /// transform into the canvas's content box; its laid-out position in the
 /// canvas no longer counts. `rect` itself without a transform.
 pub(crate) fn transformed_rect(page: &PageDom, el: NodeId, rect: pyro_dom::layout::Rect) -> pyro_dom::layout::Rect {
-    let found = {
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    if !dom.drawable_canvas_seen() || !dom.is_connected(el).unwrap_or(false) {
+        return rect;
+    }
+    // Check for an explicit canvas transform on `el`, or a default identity transform
+    // if `el` is a `[drawable]` inside a `<canvas content=drawable>`, or an inherited
+    // canvas transform from the nearest ancestor up to the enclosing `<canvas content=drawable>`.
+    let is_drawable = dom.has_attribute(el, "drawable").unwrap_or(false);
+    let direct = {
+        let state = page.html_in_canvas.borrow();
+        state.transforms.iter().find(|(_, e, _)| *e == el).map(|(c, _, v)| (*c, v.clone()))
+    };
+    let (canvas, values, anchor) = if let Some((c, v)) = direct {
+        (c, v, el)
+    } else if is_drawable {
+        // Every `[drawable]` element inside a `<canvas content=drawable>` has a default
+        // identity canvas transform relative to the canvas's content box (does not inherit
+        // any ancestor's canvas transform).
+        let mut cur = dom.parent(el).ok().flatten();
+        let mut enclosing = None;
+        while let Some(p) = cur {
+            if is_drawable_canvas(&dom, p) {
+                enclosing = Some(p);
+                break;
+            }
+            cur = dom.parent(p).ok().flatten();
+        }
+        let Some(c) = enclosing else { return rect };
+        (c, vec![1.0, 0.0, 0.0, 1.0, 0.0, 0.0], el)
+    } else {
+        // Non-drawable descendant: inherit the nearest ancestor's canvas transform.
         let state = page.html_in_canvas.borrow();
         if state.transforms.is_empty() {
             return rect;
         }
-        state.transforms.iter().find(|(_, e, _)| *e == el).map(|(c, _, v)| (*c, v.clone()))
+        let mut cur = dom.parent(el).ok().flatten();
+        let mut inherited = None;
+        while let Some(p) = cur {
+            if let Some((c, _, v)) = state.transforms.iter().find(|(_, e, _)| *e == p) {
+                inherited = Some((*c, v.clone(), p));
+                break;
+            }
+            if is_drawable_canvas(&dom, p) {
+                break;
+            }
+            cur = dom.parent(p).ok().flatten();
+        }
+        let Some(found) = inherited else { return rect };
+        found
     };
-    let Some((canvas, values)) = found else { return rect };
-    let layout = page.layout();
-    let dom = page.dom.borrow();
-    if !is_drawable_canvas(&dom, canvas) || !dom.is_connected(el).unwrap_or(false) {
+    if !is_drawable_canvas(&dom, canvas) {
         return rect;
     }
     use pyro_dom::geometry::{LEFT, TOP};
@@ -924,18 +1023,24 @@ pub(crate) fn transformed_rect(page: &PageDom, el: NodeId, rect: pyro_dom::layou
     let (inset_x, inset_y) =
         element_box(canvas).map_or((0.0, 0.0), |b| (b.border[LEFT] + b.padding[LEFT], b.border[TOP] + b.padding[TOP]));
     let origin = (canvas_rect.x + inset_x, canvas_rect.y + inset_y);
-    // Where the element's CSS-transformed box starts relative to its untransformed origin.
-    let local = element_box(el).map_or((0.0, 0.0), |b| match b.layout_origin {
-        Some([ux, uy]) => (b.x - ux, b.y - uy),
-        None => (0.0, 0.0),
-    });
+    // Where the element's box starts relative to the anchored drawable's untransformed origin.
+    let local = if anchor == el {
+        element_box(el).map_or((0.0, 0.0), |b| match b.layout_origin {
+            Some([ux, uy]) => (b.x - ux, b.y - uy),
+            None => (0.0, 0.0),
+        })
+    } else {
+        let anc_rect = layout.bounding_client_rect(&dom, anchor);
+        (rect.x - anc_rect.x, rect.y - anc_rect.y)
+    };
+    let zoom = effective_zoom(&layout, &dom, anchor);
     // The matrix's 2D part: (a, b, c, d, e, f), from 6 values or the 16 of a 3D matrix.
     let [a, b, c, d, e, f] = match values.len() {
         6 => [values[0], values[1], values[2], values[3], values[4], values[5]],
         16 => [values[0], values[1], values[4], values[5], values[12], values[13]],
         _ => return rect,
     };
-    let map = |x: f64, y: f64| (a * x + c * y + e, b * x + d * y + f);
+    let map = |x: f64, y: f64| (a * x + c * y + e * zoom, b * x + d * y + f * zoom);
     let (x0, y0, x1, y1) = (local.0, local.1, local.0 + rect.width, local.1 + rect.height);
     let corners = [map(x0, y0), map(x1, y0), map(x0, y1), map(x1, y1)];
     let min_x = corners.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
@@ -954,8 +1059,11 @@ fn inside_clip(page: &PageDom, canvas: NodeId, element: NodeId, laid_out: &pyro_
         let Some(&(_, _, clip)) = state.clips.iter().find(|(c, e, _)| *c == canvas && *e == element) else { return true };
         (clip, state.transforms.iter().find(|(c, e, _)| *c == canvas && *e == element).map(|(_, _, v)| v.clone()))
     };
+    let layout = page.layout();
+    let dom = page.dom.borrow();
+    let zoom = effective_zoom(&layout, &dom, element);
     let local = match values {
-        None => (x - laid_out.x, y - laid_out.y),
+        None => ((x - laid_out.x) / zoom, (y - laid_out.y) / zoom),
         Some(values) => {
             let [a, b, c, d, e, f] = match values.len() {
                 6 => [values[0], values[1], values[2], values[3], values[4], values[5]],
@@ -963,19 +1071,17 @@ fn inside_clip(page: &PageDom, canvas: NodeId, element: NodeId, laid_out: &pyro_
                 _ => return false,
             };
             use pyro_dom::geometry::{LEFT, TOP};
-            let layout = page.layout();
-            let dom = page.dom.borrow();
             let source = layout.synced_geometry_source(&dom);
             let canvas_rect = layout.bounding_client_rect(&dom, canvas);
             let (inset_x, inset_y) = source
                 .and_then(|source| source.element_box(pyro_dom::snapshot::render_key(canvas)))
                 .map_or((0.0, 0.0), |b| (b.border[LEFT] + b.padding[LEFT], b.border[TOP] + b.padding[TOP]));
-            let (px, py) = (x - (canvas_rect.x + inset_x) - e, y - (canvas_rect.y + inset_y) - f);
+            let (px, py) = (x - (canvas_rect.x + inset_x) - e * zoom, y - (canvas_rect.y + inset_y) - f * zoom);
             let det = a * d - b * c;
             if det.abs() < 1e-12 {
                 return false;
             }
-            ((d * px - c * py) / det, (-b * px + a * py) / det)
+            ((d * px - c * py) / (det * zoom), (-b * px + a * py) / (det * zoom))
         }
     };
     let [cx, cy, cw, ch] = clip;

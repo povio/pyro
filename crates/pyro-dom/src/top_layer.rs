@@ -56,6 +56,8 @@ pub(crate) struct TopLayer {
     modal: FxHashSet<NodeId>,
     /// Elements whose fullscreen flag is set (`:fullscreen`; the embedder keeps the stack).
     fullscreen: FxHashSet<NodeId>,
+    /// The active WebXR DOM overlay root element (`:xr-overlay`).
+    xr_overlay: Option<NodeId>,
     /// Fullscreen elements a removal took out of fullscreen (their document at that time, the
     /// element), until the embedder queues the `fullscreenchange` the removing steps owe.
     removed_fullscreen: Vec<(NodeId, NodeId)>,
@@ -328,6 +330,28 @@ impl Dom {
         tl.modal.iter().filter_map(|&e| Some((tl.rank_of(e)?, e))).max_by_key(|&(r, _)| r).map(|(_, e)| e)
     }
 
+    /// The highest-ranked modal dialog in `doc` (`Document` NodeId).
+    pub fn topmost_modal_for(&self, doc: NodeId) -> Option<NodeId> {
+        let doc_idx = self.check(doc).ok()?;
+        self.topmost_modal_in(doc_idx)
+    }
+
+    /// The highest-ranked modal dialog in `doc` (`owner_doc` index).
+    fn topmost_modal_in(&self, doc: u32) -> Option<NodeId> {
+        if self.top_layer.modal.is_empty() {
+            return None;
+        }
+        let tl = &self.top_layer;
+        tl.modal
+            .iter()
+            .filter_map(|&e| {
+                let idx = self.check(e).ok()?;
+                (self.n(idx).owner_doc == doc).then(|| Some((tl.rank_of(e)?, e))).flatten()
+            })
+            .max_by_key(|&(r, _)| r)
+            .map(|(_, e)| e)
+    }
+
     /// The highest-ranked modal dialog or fullscreen element in the top layer:
     /// both block the rest of the document and escape ancestor `inert` (HTML
     /// "blocked by a modal dialog" and Fullscreen inertness).
@@ -340,6 +364,29 @@ impl Dom {
             .iter()
             .chain(tl.fullscreen.iter())
             .filter_map(|&e| Some((tl.rank_of(e)?, e)))
+            .max_by_key(|&(r, _)| r)
+            .map(|(_, e)| e)
+    }
+
+    /// The highest-ranked modal dialog or fullscreen element in `doc` (`Document` NodeId).
+    pub fn topmost_blocking_for(&self, doc: NodeId) -> Option<NodeId> {
+        let doc_idx = self.check(doc).ok()?;
+        self.topmost_blocking_in(doc_idx)
+    }
+
+    /// The highest-ranked modal dialog or fullscreen element in `doc` (`owner_doc` index).
+    fn topmost_blocking_in(&self, doc: u32) -> Option<NodeId> {
+        if self.top_layer.modal.is_empty() && self.top_layer.fullscreen.is_empty() {
+            return None;
+        }
+        let tl = &self.top_layer;
+        tl.modal
+            .iter()
+            .chain(tl.fullscreen.iter())
+            .filter_map(|&e| {
+                let idx = self.check(e).ok()?;
+                (self.n(idx).owner_doc == doc).then(|| Some((tl.rank_of(e)?, e))).flatten()
+            })
             .max_by_key(|&(r, _)| r)
             .map(|(_, e)| e)
     }
@@ -436,6 +483,26 @@ impl Dom {
 
     pub(crate) fn is_granted_idx(&self, idx: u32) -> bool {
         !self.top_layer.granted.is_empty() && self.top_layer.granted.contains(&self.id_of(idx))
+    }
+
+    /// Set or clear the active WebXR DOM overlay root element (`:xr-overlay`).
+    pub fn set_xr_overlay(&mut self, el: Option<NodeId>) {
+        let prev = self.top_layer.xr_overlay;
+        if prev == el {
+            return;
+        }
+        self.top_layer.xr_overlay = el;
+        self.bump();
+        if let Some(p) = prev.and_then(|id| self.check(id).ok()) {
+            self.note(crate::dom::Change::State(p));
+        }
+        if let Some(n) = el.and_then(|id| self.check(id).ok()) {
+            self.note(crate::dom::Change::State(n));
+        }
+    }
+
+    pub(crate) fn is_xr_overlay_idx(&self, idx: u32) -> bool {
+        self.top_layer.xr_overlay == Some(self.id_of(idx))
     }
 
     /// The target `invoker` has interest in.
@@ -624,14 +691,12 @@ impl Dom {
     pub fn is_inert(&self, el: NodeId) -> bool {
         let Ok(start) = self.check(el) else { return false };
         let mut blocking_idx = None;
-        if let Some(blocking) = self.topmost_blocking() {
+        if let Some(blocking) = self.topmost_blocking_in(self.n(start).owner_doc) {
             if let Ok(m) = self.check(blocking) {
-                if self.n(m).owner_doc == self.n(start).owner_doc {
-                    if !self.shadow_including_inclusive_ancestor(m, start) {
-                        return true;
-                    }
-                    blocking_idx = Some(m);
+                if !self.shadow_including_inclusive_ancestor(m, start) {
+                    return true;
                 }
+                blocking_idx = Some(m);
             }
         }
         let mut i = start;
@@ -660,10 +725,10 @@ impl Dom {
     /// shadow-including ancestor of it. One empty-set check without a
     /// modal dialog.
     pub fn blocked_by_modal(&self, el: NodeId) -> bool {
-        let Some(modal) = self.topmost_modal() else { return false };
-        let (Ok(m), Ok(e)) = (self.check(modal), self.check(el)) else { return false };
-        self.n(m).owner_doc == self.n(e).owner_doc
-            && !self.shadow_including_inclusive_ancestor(m, e)
+        let Ok(e) = self.check(el) else { return false };
+        let Some(modal) = self.topmost_modal_in(self.n(e).owner_doc) else { return false };
+        let Ok(m) = self.check(modal) else { return false };
+        !self.shadow_including_inclusive_ancestor(m, e)
             && !self.shadow_including_inclusive_ancestor(e, m)
     }
 

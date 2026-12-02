@@ -657,6 +657,10 @@
   };
   const GL2_ONLY_CONSTS = {
     HALF_FLOAT: 0x140B,
+    COLOR: 0x1800,
+    DEPTH: 0x1801,
+    STENCIL: 0x1802,
+    DEPTH_STENCIL: 0x84F9,
   };
   const S3TC_EXT = {
     COMPRESSED_RGB_S3TC_DXT1_EXT: 0x83F0,
@@ -895,7 +899,15 @@
     }
     bindFramebuffer(target, fb) {
       const st = glContexts.get(this);
-      st.boundFb = fb || null;
+      const v = fb || null;
+      if (target === GL_CONSTS.READ_FRAMEBUFFER) {
+        st.readFb = v;
+      } else if (target === GL_CONSTS.DRAW_FRAMEBUFFER) {
+        st.boundFb = v;
+      } else {
+        st.boundFb = v;
+        st.readFb = v;
+      }
     }
     checkFramebufferStatus() {
       const st = glContexts.get(this);
@@ -1003,12 +1015,19 @@
     bindRenderbuffer(target, rb) { glContexts.get(this).boundRb = rb || null; }
     renderbufferStorage(target, internalformat, width, height) {
       const rb = glContexts.get(this).boundRb;
-      if (rb instanceof WebGLRenderbuffer) rb._info = { internalformat, width: width | 0, height: height | 0 };
+      if (rb instanceof WebGLRenderbuffer) {
+        const w = MathC.max(0, width | 0);
+        const h = MathC.max(0, height | 0);
+        rb._info = { internalformat, width: w, height: h, rgba: w > 0 && h > 0 ? new Uint8Array(w * h * 4) : null };
+      }
     }
     createBuffer() { return new WebGLBuffer(token); }
     deleteBuffer() {}
     bindBuffer(target, buf) { glContexts.get(this).boundBuf = buf || null; }
-    bufferData() {}
+    bufferData(target, data) {
+      const buf = glContexts.get(this).boundBuf;
+      if (buf && data && typeof data.length === 'number') buf._data = new Float32ArrayC(data);
+    }
     bufferSubData() {}
     createShader(type) { return new WebGLShader(token, type); }
     deleteShader() {}
@@ -1113,8 +1132,10 @@
     uniform2f(loc, x, y) { const p = glContexts.get(this).program; if (p && loc instanceof WebGLUniformLocation) p._uniformValues.set(loc._name, new Float32ArrayC([x, y])); }
     uniform3f(loc, x, y, z) { const p = glContexts.get(this).program; if (p && loc instanceof WebGLUniformLocation) p._uniformValues.set(loc._name, new Float32ArrayC([x, y, z])); }
     uniform4f(loc, x, y, z, w) { const p = glContexts.get(this).program; if (p && loc instanceof WebGLUniformLocation) p._uniformValues.set(loc._name, new Float32ArrayC([x, y, z, w])); }
-    uniform1iv() {} uniform1fv() {} uniform2fv() {} uniform3fv() {} uniform4fv() {}
-    uniformMatrix2fv() {} uniformMatrix3fv() {} uniformMatrix4fv() {}
+    uniform1iv() {} uniform1fv() {} uniform2fv() {} uniform3fv() {}
+    uniform4fv(loc, v) { const p = glContexts.get(this).program; if (p && loc instanceof WebGLUniformLocation && v) p._uniformValues.set(loc._name, Array.from(v)); }
+    uniformMatrix2fv() {} uniformMatrix3fv() {}
+    uniformMatrix4fv(loc, transpose, v) { const p = glContexts.get(this).program; if (p && loc instanceof WebGLUniformLocation && v) p._uniformValues.set(loc._name, Array.from(v)); }
     viewport() {} scissor() {}
     clearColor(r, g, b, a) {
       const clamp01 = (v) => { const n = +v; return n < 0 ? 0 : n > 1 ? 1 : (n === n ? n : 0); };
@@ -1133,13 +1154,36 @@
           st.error = GL_CONSTS.INVALID_FRAMEBUFFER_OPERATION;
           return;
         }
-        if (fi && !fi.opaque) {
+        if (fi && fi.opaque) {
+          const w = fi.width || 0, h = fi.height || 0, count = w * h;
+          if (count > 0) {
+            if (!fi.rgba || fi.rgba.length !== count * 4) fi.rgba = new Uint8Array(count * 4);
+            if (!fi.stencil || fi.stencil.length !== count) fi.stencil = new Uint8Array(count);
+            if (mask & GL_CONSTS.COLOR_BUFFER_BIT) {
+              const dst = fi.rgba, cm = st.colorMask;
+              const r = Math.round(st.clearColor[0] * 255);
+              const g = Math.round(st.clearColor[1] * 255);
+              const b = Math.round(st.clearColor[2] * 255);
+              const a = Math.round(st.clearColor[3] * 255);
+              for (let i = 0; i < dst.length; i += 4) {
+                if (cm[0]) dst[i] = r;
+                if (cm[1]) dst[i + 1] = g;
+                if (cm[2]) dst[i + 2] = b;
+                if (cm[3]) dst[i + 3] = a;
+              }
+            }
+            if (mask & GL_CONSTS.STENCIL_BUFFER_BIT) {
+              const wm = st.stencilWriteMask & 0xff, val = st.clearStencil & 0xff;
+              for (let i = 0; i < fi.stencil.length; i++) fi.stencil[i] = (fi.stencil[i] & ~wm) | (val & wm);
+            }
+          }
+        } else if (fi && !fi.opaque) {
           const colorAtt = fi.attachments.get(GL_CONSTS.COLOR_ATTACHMENT0);
           const dsAtt = fi.attachments.get(GL_CONSTS.DEPTH_STENCIL_ATTACHMENT);
           const depthAtt = fi.attachments.get(GL_CONSTS.DEPTH_ATTACHMENT) || dsAtt;
           const stencilAtt = fi.attachments.get(GL_CONSTS.STENCIL_ATTACHMENT) || dsAtt;
-          const w = (colorAtt instanceof WebGLTexture && colorAtt._info.width) || (dsAtt?._info?.width) || 0;
-          const h = (colorAtt instanceof WebGLTexture && colorAtt._info.height) || (dsAtt?._info?.height) || 0;
+          const w = (colorAtt?._info?.width) || (dsAtt?._info?.width) || 0;
+          const h = (colorAtt?._info?.height) || (dsAtt?._info?.height) || 0;
           const count = w * h;
           if (count > 0) {
             if (depthAtt && (!fi.depth || fi.depth.length !== count)) {
@@ -1149,7 +1193,7 @@
             if (stencilAtt && (!fi.stencil || fi.stencil.length !== count)) {
               fi.stencil = new Uint8Array(count);
             }
-            if ((mask & GL_CONSTS.COLOR_BUFFER_BIT) && colorAtt instanceof WebGLTexture && colorAtt._info.rgba) {
+            if ((mask & GL_CONSTS.COLOR_BUFFER_BIT) && colorAtt?._info?.rgba) {
               const dst = colorAtt._info.rgba;
               const r = Math.round(st.clearColor[0] * 255);
               const g = Math.round(st.clearColor[1] * 255);
@@ -1186,7 +1230,14 @@
             if (cm[3]) dst[i + 3] = a;
           }
         }
-        if (st.canvas && native.markDrawn) native.markDrawn(st.canvas);
+        if (mask & GL_CONSTS.STENCIL_BUFFER_BIT) {
+          ensureDefaultFb(st);
+          const count = st.defaultW * st.defaultH;
+          if (!st.defaultStencil || st.defaultStencil.length !== count) st.defaultStencil = new Uint8Array(count);
+          const wm = st.stencilWriteMask & 0xff, val = st.clearStencil & 0xff;
+          for (let i = 0; i < count; i++) st.defaultStencil[i] = (st.defaultStencil[i] & ~wm) | (val & wm);
+        }
+        if (st.canvas && native.markDrawn) native.markDrawn(st.canvas, st.defaultRgba, st.defaultW, st.defaultH);
       }
     }
     enable(cap) {
@@ -1253,13 +1304,69 @@
       if (!st.boundFb && st.canvas && native.markDrawn) {
         native.markDrawn(st.canvas);
       }
+      const rasterTriangles = (dst, stencil, w, h) => {
+        if (!dst || w <= 0 || h <= 0 || !(st.program instanceof WebGLProgram)) return;
+        const vdata = st.boundBuf && st.boundBuf._data;
+        if (!vdata || vdata.length < 6) return;
+        const colorU = st.program._uniformValues.get('color');
+        const matU = st.program._uniformValues.get('matrix');
+        const clamp255 = (v) => { const n = +v; return n < 0 ? 0 : n > 1 ? 255 : (n === n ? Math.round(n * 255) : 0); };
+        const rgba = colorU && colorU.length >= 4 ? [clamp255(colorU[0]), clamp255(colorU[1]), clamp255(colorU[2]), clamp255(colorU[3])] : [255, 255, 255, 255];
+        const m = matU && matU.length >= 16 ? matU : [1,0,0,0, 0,1,0,0, 0,0,1,0, 0,0,0,1];
+        const tx = (x, y) => ((m[0] * x + m[4] * y + m[12]) * 0.5 + 0.5) * w;
+        const ty = (x, y) => ((m[1] * x + m[5] * y + m[13]) * 0.5 + 0.5) * h;
+        const cmp = (fn, a, b) => fn === GL_CONSTS.NEVER ? false : fn === GL_CONSTS.LESS ? a < b : fn === GL_CONSTS.EQUAL ? a === b : fn === GL_CONSTS.LEQUAL ? a <= b : fn === GL_CONSTS.GREATER ? a > b : fn === GL_CONSTS.NOTEQUAL ? a !== b : fn === GL_CONSTS.GEQUAL ? a >= b : true;
+        const applyOp = (op, cur, ref) => op === GL_CONSTS.ZERO ? 0 : op === GL_CONSTS.REPLACE ? (ref & 0xff) : op === GL_CONSTS.INCR ? (cur < 255 ? cur + 1 : 255) : op === GL_CONSTS.DECR ? (cur > 0 ? cur - 1 : 0) : op === GL_CONSTS.INVERT ? ((~cur) & 0xff) : op === GL_CONSTS.INCR_WRAP ? ((cur + 1) & 0xff) : op === GL_CONSTS.DECR_WRAP ? ((cur - 1) & 0xff) : cur;
+        const sMask = st.stencilValueMask & 0xff, sWriteMask = st.stencilWriteMask & 0xff, sRef = st.stencilRef & 0xff;
+        const cm = st.colorMask;
+        const startV = first | 0, numV = count === undefined ? (vdata.length / 2) | 0 : (count | 0);
+        for (let vi = startV; vi + 2 < startV + numV; vi += 3) {
+          const x0 = tx(vdata[vi * 2], vdata[vi * 2 + 1]), y0 = ty(vdata[vi * 2], vdata[vi * 2 + 1]);
+          const x1 = tx(vdata[(vi + 1) * 2], vdata[(vi + 1) * 2 + 1]), y1 = ty(vdata[(vi + 1) * 2], vdata[(vi + 1) * 2 + 1]);
+          const x2 = tx(vdata[(vi + 2) * 2], vdata[(vi + 2) * 2 + 1]), y2 = ty(vdata[(vi + 2) * 2], vdata[(vi + 2) * 2 + 1]);
+          const minX = Math.max(0, Math.floor(Math.min(x0, x1, x2))), maxX = Math.min(w - 1, Math.ceil(Math.max(x0, x1, x2)));
+          const minY = Math.max(0, Math.floor(Math.min(y0, y1, y2))), maxY = Math.min(h - 1, Math.ceil(Math.max(y0, y1, y2)));
+          const area = (x1 - x0) * (y2 - y0) - (y1 - y0) * (x2 - x0);
+          if (area === 0) continue;
+          const sign = area > 0 ? 1 : -1;
+          for (let py = minY; py <= maxY; py++) {
+            const cy = py + 0.5;
+            for (let px = minX; px <= maxX; px++) {
+              const cx = px + 0.5;
+              const e0 = ((x1 - x0) * (cy - y0) - (y1 - y0) * (cx - x0)) * sign;
+              const e1 = ((x2 - x1) * (cy - y1) - (y2 - y1) * (cx - x1)) * sign;
+              const e2 = ((x0 - x2) * (cy - y2) - (y0 - y2) * (cx - x2)) * sign;
+              if (e0 < 0 || e1 < 0 || e2 < 0) continue;
+              const idx = py * w + px;
+              if (st.stencilTest && stencil) {
+                const sPass = cmp(st.stencilFunc, sRef & sMask, stencil[idx] & sMask);
+                const next = applyOp(sPass ? st.stencilZPass : st.stencilFail, stencil[idx], sRef);
+                stencil[idx] = (stencil[idx] & ~sWriteMask) | (next & sWriteMask);
+                if (!sPass) continue;
+              }
+              const o = idx * 4;
+              if (cm[0]) dst[o] = rgba[0];
+              if (cm[1]) dst[o + 1] = rgba[1];
+              if (cm[2]) dst[o + 2] = rgba[2];
+              if (cm[3]) dst[o + 3] = rgba[3];
+            }
+          }
+        }
+      };
       if (st.boundFb) {
         const fi = glFramebuffers.get(st.boundFb);
         if (fi && fi.opaque && fi.session && !sessions.get(fi.session)?.inAnimFrame) {
           st.error = GL_CONSTS.INVALID_FRAMEBUFFER_OPERATION;
           return;
         }
-        if (fi && !fi.opaque && (count === undefined || count > 0) && st.program instanceof WebGLProgram) {
+        if (fi && fi.opaque && mode === GL_CONSTS.TRIANGLES && (count === undefined || count > 0)) {
+          const w = fi.width || 0, h = fi.height || 0, pxCount = w * h;
+          if (pxCount > 0) {
+            if (!fi.rgba || fi.rgba.length !== pxCount * 4) fi.rgba = new Uint8Array(pxCount * 4);
+            if (!fi.stencil || fi.stencil.length !== pxCount) fi.stencil = new Uint8Array(pxCount);
+            rasterTriangles(fi.rgba, fi.stencil, w, h);
+          }
+        } else if (fi && !fi.opaque && (count === undefined || count > 0) && st.program instanceof WebGLProgram) {
           const colorAtt = fi.attachments.get(GL_CONSTS.COLOR_ATTACHMENT0);
           if (!(colorAtt instanceof WebGLTexture) || !colorAtt._info.rgba) return;
           const dsAtt = fi.attachments.get(GL_CONSTS.DEPTH_STENCIL_ATTACHMENT);
@@ -1360,8 +1467,15 @@
               if (cm[3]) dst[di + 3] = src[si + 3];
             }
           }
+        } else if (!usesTex && mode === GL_CONSTS.TRIANGLES) {
+          const dst = ensureDefaultFb(st);
+          const dw = st.defaultW, dh = st.defaultH, pxCount = dw * dh;
+          if (pxCount > 0) {
+            if (!st.defaultStencil || st.defaultStencil.length !== pxCount) st.defaultStencil = new Uint8Array(pxCount);
+            rasterTriangles(dst, st.defaultStencil, dw, dh);
+          }
         }
-        if (st.canvas && native.markDrawn) native.markDrawn(st.canvas);
+        if (st.canvas && native.markDrawn) native.markDrawn(st.canvas, st.defaultRgba, st.defaultW, st.defaultH);
       }
     }
     drawElements() { this.drawArrays(); }
@@ -1396,7 +1510,13 @@
       };
       if (st.boundFb) {
         const fi = glFramebuffers.get(st.boundFb);
-        if (fi && !fi.opaque) {
+        if (fi && fi.opaque) {
+          if (fi.session && !sessions.get(fi.session)?.inAnimFrame) {
+            st.error = GL_CONSTS.INVALID_FRAMEBUFFER_OPERATION;
+            return;
+          }
+          if (fi.rgba) copyRect(fi.rgba, fi.width, fi.height);
+        } else if (fi && !fi.opaque) {
           const colorAtt = fi.attachments.get(GL_CONSTS.COLOR_ATTACHMENT0);
           if (!colorAtt) {
             st.error = GL_CONSTS.INVALID_OPERATION;
@@ -1431,7 +1551,67 @@
 
   class WebGL2RenderingContext extends WebGLRenderingContextBase {
     constructor(t, canvas, opts) { super(t, canvas, true, opts); }
-    blitFramebuffer() {}
+    blitFramebuffer(srcX0, srcY0, srcX1, srcY1, dstX0, dstY0, dstX1, dstY1, mask, filter) {
+      const st = glContexts.get(this);
+      if (!(mask & GL_CONSTS.COLOR_BUFFER_BIT)) return;
+      let srcPixels = null, srcW = 0, srcH = 0;
+      if (st.readFb) {
+        const fi = glFramebuffers.get(st.readFb);
+        const att = fi && !fi.opaque ? fi.attachments.get(GL_CONSTS.COLOR_ATTACHMENT0) : null;
+        if (att?._info?.rgba) {
+          srcPixels = att._info.rgba;
+          srcW = att._info.width | 0;
+          srcH = att._info.height | 0;
+        }
+      } else {
+        srcPixels = ensureDefaultFb(st);
+        srcW = st.defaultW | 0;
+        srcH = st.defaultH | 0;
+      }
+      if (!srcPixels || srcW <= 0 || srcH <= 0) return;
+      let dstPixels = null, dstW = 0, dstH = 0, isDefault = false;
+      if (st.boundFb) {
+        const fi = glFramebuffers.get(st.boundFb);
+        const att = fi && !fi.opaque ? fi.attachments.get(GL_CONSTS.COLOR_ATTACHMENT0) : null;
+        if (att?._info?.rgba) {
+          dstPixels = att._info.rgba;
+          dstW = att._info.width | 0;
+          dstH = att._info.height | 0;
+        }
+      } else {
+        dstPixels = ensureDefaultFb(st);
+        dstW = st.defaultW | 0;
+        dstH = st.defaultH | 0;
+        isDefault = true;
+      }
+      if (!dstPixels || dstW <= 0 || dstH <= 0) return;
+      const sx0 = srcX0 | 0, sy0 = srcY0 | 0, sx1 = srcX1 | 0, sy1 = srcY1 | 0;
+      const dx0 = dstX0 | 0, dy0 = dstY0 | 0, dx1 = dstX1 | 0, dy1 = dstY1 | 0;
+      const dw = dx1 - dx0, dh = dy1 - dy0;
+      if (dw === 0 || dh === 0) return;
+      const sw = sx1 - sx0, sh = sy1 - sy0;
+      const xStep = dw > 0 ? 1 : -1, yStep = dh > 0 ? 1 : -1;
+      for (let dy = dy0; dy !== dy1; dy += yStep) {
+        if (dy < 0 || dy >= dstH) continue;
+        const sy = MathC.floor(sy0 + ((dy - dy0 + 0.5 * yStep) / dh) * sh);
+        if (sy < 0 || sy >= srcH) continue;
+        // Default framebuffer is top-down (canvas row 0 = top), GL y=0 is bottom.
+        const srcRow = st.readFb ? sy : (srcH - 1 - sy);
+        const dstRow = isDefault ? (dstH - 1 - dy) : dy;
+        for (let dx = dx0; dx !== dx1; dx += xStep) {
+          if (dx < 0 || dx >= dstW) continue;
+          const sx = MathC.floor(sx0 + ((dx - dx0 + 0.5 * xStep) / dw) * sw);
+          if (sx < 0 || sx >= srcW) continue;
+          const si = (srcRow * srcW + sx) * 4;
+          const di = (dstRow * dstW + dx) * 4;
+          dstPixels[di] = srcPixels[si];
+          dstPixels[di + 1] = srcPixels[si + 1];
+          dstPixels[di + 2] = srcPixels[si + 2];
+          dstPixels[di + 3] = srcPixels[si + 3];
+        }
+      }
+      if (isDefault && st.canvas && native.markDrawn) native.markDrawn(st.canvas, st.defaultRgba, st.defaultW, st.defaultH);
+    }
     framebufferTextureLayer() {}
     texStorage2D() {}
     texStorage3D() {}
@@ -1454,7 +1634,36 @@
     texSubImage3D() {}
     vertexAttribI4i() {} vertexAttribI4iv() {} vertexAttribI4ui() {} vertexAttribI4uiv() {}
     drawBuffers() {}
-    clearBufferfv() {}
+    clearBufferfv(buffer, drawbuffer, values, srcOffset = 0) {
+      const st = glContexts.get(this);
+      if (buffer !== GL2_ONLY_CONSTS.COLOR || (drawbuffer | 0) !== 0 || !values) return;
+      const off = srcOffset | 0;
+      const clampByte = (v) => MathC.round(MathC.max(0, MathC.min(1, +v || 0)) * 255);
+      const r = clampByte(values[off]);
+      const g = clampByte(values[off + 1]);
+      const b = clampByte(values[off + 2]);
+      const a = clampByte(values[off + 3]);
+      if (st.boundFb) {
+        const fi = glFramebuffers.get(st.boundFb);
+        const colorAtt = fi && !fi.opaque ? fi.attachments.get(GL_CONSTS.COLOR_ATTACHMENT0) : null;
+        if (colorAtt?._info?.rgba) {
+          const dst = colorAtt._info.rgba;
+          for (let i = 0; i < dst.length; i += 4) {
+            dst[i] = r; dst[i + 1] = g; dst[i + 2] = b; dst[i + 3] = a;
+          }
+        }
+      } else {
+        const dst = ensureDefaultFb(st);
+        const cm = st.colorMask;
+        for (let i = 0; i < dst.length; i += 4) {
+          if (cm[0]) dst[i] = r;
+          if (cm[1]) dst[i + 1] = g;
+          if (cm[2]) dst[i + 2] = b;
+          if (cm[3]) dst[i + 3] = a;
+        }
+        if (st.canvas && native.markDrawn) native.markDrawn(st.canvas, st.defaultRgba, st.defaultW, st.defaultH);
+      }
+    }
     clearBufferiv() {}
     clearBufferuiv() {}
     clearBufferfi() {}
@@ -1935,7 +2144,7 @@
         throw new TypeErrorC('colorFormat requires WebGL2.');
       }
       if (d.textureType === 'texture-array' && !gl.isV2) {
-        throw dom("textureType 'texture-array' requires WebGL2.", 'InvalidStateError');
+        throw new TypeErrorC("textureType 'texture-array' requires WebGL2.");
       }
       if (d.textureType !== 'texture-array' && d.layout === 'stereo') {
         d.layout = 'stereo-left-right';
@@ -1956,6 +2165,8 @@
     }
     createQuadLayer(init = {}) {
       const d = O.assign({}, init || {});
+      if (d.layout === 'default') throw new TypeErrorC("layout 'default' is not valid for XRQuadLayer.");
+      if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
       this._checkColorFormat(d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.width !== undefined && +d.width <= 0) throw new TypeErrorC('width must be positive.');
@@ -1966,6 +2177,8 @@
     }
     createCylinderLayer(init = {}) {
       const d = O.assign({}, init || {});
+      if (d.layout === 'default') throw new TypeErrorC("layout 'default' is not valid for XRCylinderLayer.");
+      if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
       this._checkColorFormat(d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.radius !== undefined && +d.radius <= 0) throw new TypeErrorC('radius must be positive.');
@@ -1977,6 +2190,8 @@
     }
     createEquirectLayer(init = {}) {
       const d = O.assign({}, init || {});
+      if (d.layout === 'default') throw new TypeErrorC("layout 'default' is not valid for XREquirectLayer.");
+      if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
       this._checkColorFormat(d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.radius !== undefined && +d.radius < 0) d.radius = 0;
@@ -1985,7 +2200,9 @@
       return new XREquirectLayer(token, d);
     }
     createCubeLayer(init = {}) {
-      const d = init || {};
+      const d = O.assign({}, init || {});
+      if (d.layout === 'default' || d.layout === 'stereo') throw new TypeErrorC(`layout '${d.layout}' is not valid for XRCubeLayer.`);
+      if (d.transform !== undefined && !(d.transform instanceof XRRigidTransform)) throw new TypeErrorC('transform must be an XRRigidTransform.');
       this._checkColorFormat(d);
       if (!d.space || !(d.space instanceof XRSpace)) throw new TypeErrorC('space is required.');
       if (d.viewPixelWidth !== undefined && +d.viewPixelWidth <= 0) throw new TypeErrorC('viewPixelWidth must be positive.');
@@ -2719,6 +2936,7 @@
       if (!ss) return PromiseC.reject(new TypeErrorC('Illegal invocation'));
       if (ss.ended) return PromiseC.resolve();
       ss.ended = true;
+      if (ss.domOverlayState && native.setDomOverlay) native.setDomOverlay(null);
       if (ss.frameTimer) { clearTimeout(ss.frameTimer); ss.frameTimer = null; }
       ss.frameScheduled = false;
       ss.rafCallbacks.clear();
@@ -3343,6 +3561,7 @@
           enabled.delete('dom-overlay');
         } else {
           domOverlayState = new XRDOMOverlayState(token, 'screen');
+          if (native.setDomOverlay) native.setDomOverlay(opts.domOverlay.root);
         }
       }
       if (needsActivation) native.consumeActivation();

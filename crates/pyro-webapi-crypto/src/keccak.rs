@@ -42,7 +42,7 @@ fn keccak_p(a: &mut [u64; 25], rounds: usize) {
     }
 }
 
-struct Sponge {
+pub(super) struct Sponge {
     a: [u64; 25],
     rate: usize,
     rounds: usize,
@@ -56,7 +56,15 @@ impl Sponge {
         Sponge { a: [0; 25], rate, rounds, pos: 0 }
     }
 
-    fn absorb(&mut self, mut data: &[u8]) {
+    pub(super) fn shake128() -> Sponge {
+        Sponge::new(168, 24)
+    }
+
+    pub(super) fn shake256() -> Sponge {
+        Sponge::new(136, 24)
+    }
+
+    pub(super) fn absorb(&mut self, mut data: &[u8]) {
         while !data.is_empty() {
             if self.pos % 8 == 0 && data.len() >= 8 {
                 self.a[self.pos / 8] ^= u64::from_le_bytes(data[..8].try_into().expect("8 bytes"));
@@ -82,7 +90,11 @@ impl Sponge {
         self.pos = 0;
     }
 
-    fn squeeze(&mut self, out: &mut [u8]) {
+    pub(super) fn finish_shake(&mut self) {
+        self.finish(0x1f);
+    }
+
+    pub(super) fn squeeze(&mut self, out: &mut [u8]) {
         for byte in out {
             if self.pos == self.rate {
                 keccak_p(&mut self.a, self.rounds);

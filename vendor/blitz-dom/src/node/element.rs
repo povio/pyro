@@ -150,6 +150,8 @@ pub struct ElementData {
     pub list_style_images: ThinVec<Option<ImageResourceData>>,
     /// pyro: the `shape-outside` image of a float (a list of one), its float area once loaded.
     pub shape_images: ThinVec<Option<ImageResourceData>>,
+    /// pyro: the `cursor: url(...)` images of an element.
+    pub cursor_images: ThinVec<Option<ImageResourceData>>,
     /// pyro: the image this box shows in place of content and its pixels per CSS px: the URL
     /// of a generated `img` box (`content: url()` of `::before`/`::after`), or of an element
     /// whose own `content` is one image (it is laid out as an `<img>` of it).
@@ -227,6 +229,10 @@ pub struct ElementData {
     /// pyro: the values of the animations in effect on the element's `::backdrop` (sampled by
     /// `BaseDocument::sample_animations`), which paint cascades on the backdrop's style.
     pub sampled_backdrop: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the values of the animations in effect on an `<option>`'s `::checkmark`.
+    pub sampled_checkmark: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the values of the animations in effect on a `<select>`'s `::picker-icon`.
+    pub sampled_picker_icon: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
     /// pyro: the sampled values of the effects on the element's `::before` (`[0]`) and `::after`
     /// (`[1]`): at the animations level (`.0`) and the transitions level (`.1`) of the pseudo's
     /// cascade (`animation::cascade_sampled_pseudos`).
@@ -239,6 +245,14 @@ pub struct ElementData {
     // Pseudo element nodes
     pub before: Option<NodeId>,
     pub after: Option<NodeId>,
+    /// pyro: `select::picker-icon` pseudo-element box for `appearance: base-select`.
+    pub picker_icon: Option<NodeId>,
+    /// pyro: `select::picker(select)` popover pseudo-element box for open `appearance: base-select`.
+    pub picker: Option<NodeId>,
+    /// pyro: anonymous label box for a default-button `appearance: base-select`.
+    pub select_label: Option<NodeId>,
+    /// pyro: `option::checkmark` pseudo-element box for `appearance: base-select`.
+    pub checkmark: Option<NodeId>,
     /// pyro: the node holding this element's `::first-letter` style, the brush of its first
     /// letter in the inline layout that holds it (`layout::first_letter`). Not in the tree: no
     /// children, no damage, its parent is the letter's text's parent.
@@ -502,6 +516,7 @@ impl std::fmt::Debug for ElementData {
             .field("border_images", &self.border_images)
             .field("list_style_images", &self.list_style_images)
             .field("shape_images", &self.shape_images)
+            .field("cursor_images", &self.cursor_images)
             .field("reference_images", &self.reference_images)
             .field("inline_layout_data", &self.inline_layout_data)
             .field("list_item_data", &self.list_item_data)
@@ -533,6 +548,7 @@ impl Clone for ElementData {
             border_images: self.border_images.clone(),
             list_style_images: self.list_style_images.clone(),
             shape_images: self.shape_images.clone(),
+            cursor_images: self.cursor_images.clone(),
             content_image: self.content_image.clone(),
             content_image_options: self.content_image_options.clone(),
             source_image_request: self.source_image_request.clone(),
@@ -562,12 +578,18 @@ impl Clone for ElementData {
             sampled_animations: None,
             sampled_marker: None,
             sampled_backdrop: None,
+            sampled_checkmark: None,
+            sampled_picker_icon: None,
             marker_combined_box: None,
             sampled_pseudos: Default::default(),
             sampled_transitions: None,
             animation_stacking_context: false,
             before: None,
             after: None,
+            picker_icon: None,
+            picker: None,
+            select_label: None,
+            checkmark: None,
             first_letter: None,
             first_line: None,
             marker_style: None,
@@ -682,6 +704,7 @@ impl ElementData {
             border_images: ThinVec::new(),
             list_style_images: ThinVec::new(),
             shape_images: ThinVec::new(),
+            cursor_images: ThinVec::new(),
             content_image: None,
             content_image_options: Default::default(),
             source_image_request: None,
@@ -707,12 +730,18 @@ impl ElementData {
             sampled_animations: None,
             sampled_marker: None,
             sampled_backdrop: None,
+            sampled_checkmark: None,
+            sampled_picker_icon: None,
             marker_combined_box: None,
             sampled_pseudos: Default::default(),
             sampled_transitions: None,
             animation_stacking_context: false,
             before: None,
             after: None,
+            picker_icon: None,
+            picker: None,
+            select_label: None,
+            checkmark: None,
             first_letter: None,
             first_line: None,
             marker_style: None,
@@ -1224,6 +1253,10 @@ pub struct RasterImageData {
     pub tainting: bool,
     /// pyro: animated raster frames (e.g. APNG), if the image has more than one frame.
     pub animation: Option<Arc<pyro_raster::AnimatedRaster>>,
+    /// pyro: pixel density `(dx, dy)` from EXIF resolution and/or `Content-DPR` (default `(1.0, 1.0)`).
+    pub density: (f32, f32),
+    /// pyro: whether `data` is already premultiplied RGBA8 (used for sRGB `<canvas>` bitmaps).
+    pub premultiplied: bool,
 }
 impl RasterImageData {
     pub fn new(width: u32, height: u32, data: Arc<Vec<u8>>) -> Self {
@@ -1234,6 +1267,8 @@ impl RasterImageData {
             orientation: 1,
             tainting: false,
             animation: None,
+            density: (1.0, 1.0),
+            premultiplied: false,
         }
     }
 
@@ -1270,6 +1305,17 @@ impl RasterImageData {
             (self.height, self.width)
         } else {
             (self.width, self.height)
+        }
+    }
+
+    /// pyro: the image's pixel density `(dx, dy)` as shown (`unoriented` swaps axes when orientation did).
+    pub fn shown_density(&self, unoriented: bool) -> (f32, f32) {
+        let (dx, dy) = self.density;
+        let (dx, dy) = (if dx > 0.0 { dx } else { 1.0 }, if dy > 0.0 { dy } else { 1.0 });
+        if unoriented && (5..=8).contains(&self.orientation) {
+            (dy, dx)
+        } else {
+            (dx, dy)
         }
     }
 }

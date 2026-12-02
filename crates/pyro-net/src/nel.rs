@@ -54,6 +54,14 @@ pub struct NelReport {
     pub body: NelBody,
 }
 
+/// Signed HTTP Exchange details attached to a `phase: "sxg"` NEL report body.
+#[derive(Clone, Debug, PartialEq)]
+pub struct NelSxgBody {
+    pub outer_url: String,
+    pub inner_url: Option<String>,
+    pub cert_url: Vec<String>,
+}
+
 /// The fields of a NEL report body (W3C NEL "network error report"). A downgraded report
 /// (`downgraded`) leaves `method`, `referrer`, `protocol` and `status_code` empty.
 #[derive(Clone, Debug, PartialEq)]
@@ -68,6 +76,7 @@ pub struct NelBody {
     pub phase: &'static str,
     pub kind: String,
     pub downgraded: bool,
+    pub sxg: Option<NelSxgBody>,
 }
 
 /// How one exchange ended.
@@ -186,6 +195,7 @@ impl Nel {
                 phase,
                 kind,
                 downgraded: false,
+                sxg: None,
             }
         } else {
             NelBody {
@@ -199,9 +209,63 @@ impl Nel {
                 phase: "dns",
                 kind,
                 downgraded: true,
+                sxg: None,
             }
         };
         sink.network_error(NelReport { policy_url: policy.base, group: policy.report_to, url: url_text, body });
+    }
+
+    /// Emits a Signed HTTP Exchange NEL report (`phase: "sxg"`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_sxg(
+        &self,
+        url: &Url,
+        method: &Method,
+        referrer: Option<&Url>,
+        started: Instant,
+        status_code: u16,
+        protocol: http::Version,
+        kind: &'static str,
+        outer_url: &Url,
+        inner_url: Option<&Url>,
+        cert_url: Vec<String>,
+        success: bool,
+    ) {
+        let Some(sink) = self.sink() else { return };
+        if !self.any.load(Ordering::Relaxed) {
+            return;
+        }
+        let Some((policy, same_origin)) = self.policy_for(url) else { return };
+        if !same_origin {
+            return;
+        }
+        let fraction = if success { policy.success_fraction } else { policy.failure_fraction };
+        if !sampled(fraction) {
+            return;
+        }
+        let body = NelBody {
+            sampling_fraction: fraction,
+            referrer: referrer.map(strip).unwrap_or_default(),
+            server_ip: String::new(),
+            protocol: protocol_name(protocol).to_owned(),
+            method: method.as_str().to_owned(),
+            status_code,
+            elapsed_time: started.elapsed().as_millis() as u64,
+            phase: "sxg",
+            kind: kind.to_owned(),
+            downgraded: false,
+            sxg: Some(NelSxgBody {
+                outer_url: strip(outer_url),
+                inner_url: inner_url.map(strip),
+                cert_url,
+            }),
+        };
+        sink.network_error(NelReport {
+            policy_url: policy.base,
+            group: policy.report_to,
+            url: strip(url),
+            body,
+        });
     }
 
     /// The `NEL` header `value` of a response from `url`: a policy replaces the origin's earlier

@@ -999,6 +999,11 @@ fn fail_parser_element(s: &Scope<'_>, page: &Rc<PageDom>, el: NodeId) {
     }
 }
 
+/// Runs `f` with the document's throw-on-dynamic-markup-insertion counter raised.
+pub(crate) fn with_dynamic_markup_guard<R>(page: &PageDom, f: impl FnOnce() -> R) -> R {
+    ParserHooks::counted(page, f)
+}
+
 impl ParserHooks {
     /// Runs `f` with the document's throw-on-dynamic-markup-insertion
     /// counter raised.

@@ -255,14 +255,69 @@ impl pyro_webapi::WindowHost for WindowData {
 /// The realm's Location object, with its [LegacyUnforgeable] own members
 /// once made ([`init_location_unforgeables`]).
 fn location_object<'s>(s: &Scope<'s>, w: &WindowData) -> JsResult<Object<'s>> {
+    const PROXY_SLOT: &str = "pyroLocationProxy";
     let key = IdentityKey(KEY_LOCATION, 0);
     if let Some(o) = s.lookup_identity(key) {
+        if let Some(proxy) = s.get_hidden(o, PROXY_SLOT)?.and_then(|v| v.as_object()) {
+            return Ok(proxy);
+        }
         return Ok(o);
     }
     let location = s.wrap::<Location>(w.nav.clone(), Some(key))?;
     let install = s.kept_value(LOCATION_INSTALL);
     if let Some(install) = install.and_then(|v| v.as_object()) {
-        install.call(None, &[location.value()])?;
+        let target_frame = w.frame;
+        let frames = w.frames.clone();
+        let target_page = Rc::downgrade(pyro_webapi::WindowHost::page(w));
+        let check_origin = s.function("", move |s, _, _| {
+            let (Some(target), Some(host)) = (target_frame, frames.upgrade()) else {
+                return Ok(s.boolean(true));
+            };
+            let Some((inc_host, inc_key)) = crate::frames::incumbent_window() else {
+                return Ok(s.boolean(true));
+            };
+            if Rc::ptr_eq(&inc_host, &host) && inc_key == target {
+                return Ok(s.boolean(true));
+            }
+            if Rc::ptr_eq(&inc_host, &host) && host.same_origin_domain(inc_key, target) {
+                return Ok(s.boolean(true));
+            }
+            // Active-but-not-fully-active documents or cross-browsing-context same-origin popups:
+            // if neither document modified `document.domain`, allow when they share the same origin
+            // (or if the target frame is no longer attached to `host`).
+            let inc_dom = inc_host.page_dom(inc_key);
+            let tgt_dom = target_page.upgrade().or_else(|| host.page_dom(target));
+            let domain_modified = inc_dom.as_ref().and_then(|p| p.document_domain()).is_some()
+                || tgt_dom.as_ref().and_then(|p| p.document_domain()).is_some();
+            if !domain_modified {
+                if let (Some(a), Some(b)) = (inc_dom.as_ref(), tgt_dom.as_ref()) {
+                    let ua = a.dom.borrow().document_url_parsed(a.document()).ok().flatten().cloned();
+                    let ub = b.dom.borrow().document_url_parsed(b.document()).ok().flatten().cloned();
+                    if let (Some(ua), Some(ub)) = (ua, ub) {
+                        if ua.origin() == ub.origin() || ua.scheme() == "about" || ub.scheme() == "about" {
+                            return Ok(s.boolean(true));
+                        }
+                    } else {
+                        return Ok(s.boolean(true));
+                    }
+                } else {
+                    return Ok(s.boolean(true));
+                }
+            }
+            Ok(s.boolean(false))
+        })?;
+        let deny = s.function("", |_s, _, a| {
+            let name = a.get(0).to_string().unwrap_or_default();
+            Err(JsError::dom(
+                "SecurityError",
+                format!("Blocked a frame from accessing property \"{name}\" of a cross-origin Location."),
+            ))
+        })?;
+        let res = install.call(None, &[location.value(), check_origin.value(), deny.value()])?;
+        if let Some(proxy) = res.as_object() {
+            s.set_hidden(location, PROXY_SLOT, proxy.value())?;
+            return Ok(proxy);
+        }
     }
     Ok(location)
 }
@@ -529,7 +584,15 @@ impl JsClass for Window {
                 }
                 _ => Ok(s.null()),
             },
-            |s, w, v| pyro_webapi::window::replace_window_attribute(s, &w.target.page, "opener", v),
+            |s, w, v| {
+                if v.is_null() {
+                    if let (Some(host), Some(key)) = (w.frames.upgrade(), w.frame) {
+                        host.clear_opener(key);
+                    }
+                    return Ok(());
+                }
+                pyro_webapi::window::replace_window_attribute(s, &w.target.page, "opener", v)
+            },
         );
         def.accessor(
             "length",
@@ -688,7 +751,13 @@ fn document_trustworthy(host: &crate::frames::FrameHost, key: crate::frames::Fra
         .filter(|o| o.is_tuple());
     match origin {
         Some(origin) => pyro_net::is_potentially_trustworthy_origin(&origin),
-        None => trustworthy_url(url),
+        None => {
+            // A `data:` document has an opaque origin and is NOT a secure context (Secure Contexts §3.1/§3.2).
+            if url.len() >= 5 && url[..5].eq_ignore_ascii_case("data:") {
+                return false;
+            }
+            trustworthy_url(url)
+        }
     }
 }
 
@@ -814,7 +883,21 @@ fn arm_timer(realm_weak: pyro_js::WeakRealm, w: &WindowData, timer: JsTimer, lev
             Err(e) => Err(e),
             Ok(None) => Ok(()),
             Ok(Some(f)) if run_level > TIMER_NESTING_LIMIT => call_nested_timer(&scope, w, f, &vals),
-            Ok(Some(f)) => f.call(None, &vals).map(|_| ()),
+            Ok(Some(f)) => {
+                // WebIDL "invoke a callback function": enter the callback's realm so
+                // `entry_realm()` reflects the callback's settings object.
+                if let Some(cb_realm) = scope.object_realm(f).filter(|r| !r.is_disposed() && r.id() != realm.id()) {
+                    if let Ok(cb_scope) = cb_realm.scope() {
+                        let cb_f = cb_scope.rehome_object(f);
+                        let cb_vals: Vec<Value<'_>> = vals.iter().map(|v| cb_scope.rehome(*v)).collect();
+                        cb_f.call(None, &cb_vals).map(|_| ())
+                    } else {
+                        f.call(None, &vals).map(|_| ())
+                    }
+                } else {
+                    f.call(None, &vals).map(|_| ())
+                }
+            }
         };
         drop(span);
         w.timer_nesting.set(outer);
@@ -1109,6 +1192,7 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     w.target.page.set_timeline_time(now_ms);
     // HTML "update the rendering": a document's first rendering update reveals it (`pagereveal`),
     // then autofocus candidates flush before the scroll steps.
+    pyro_webapi::input::flush_move_hover(&w.target.page);
     pyro_webapi::lifecycle::reveal(&w.target.page, scope);
     // (Not while a script-blocking style sheet is pending: step 1 of "flush autofocus candidates";
     // `Browser::stylesheets_changed` asks for the frame that flushes them once it is gone.)
@@ -1150,6 +1234,10 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // HTML "update the rendering" Step 10: evaluate media queries and report changes,
     // after Step 9 scroll steps and before Step 11 animations.
     pyro_webapi::PageDom::run_pending_media_queries();
+    pyro_webapi::input::flush_hover_update(&w.target.page);
+    for frame in &frame_tree_extra {
+        pyro_webapi::input::flush_hover_update(frame);
+    }
     pyro_webapi::popover::check_select_picker_appearances(&w.target.page);
     // pyro: the frame determines `content-visibility: auto` relevance anew (CSS Contain 2 § 4.1).
     pyro_webapi::layout_api::content_visibility_frame(&w.target.page);
@@ -1240,6 +1328,11 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // HTML "update the rendering": the ResizeObserver step, after the callbacks' and the style
     // update's changes (no work without an observer, or when the layout did not change).
     pyro_webapi::resize_observer::rendering_step(&w.target.page);
+    // HTML "update the rendering": update intersection observations after ResizeObserver.
+    pyro_webapi::intersection_observer::after_task(&w.target.page);
+    for frame in &frame_tree_extra {
+        pyro_webapi::intersection_observer::after_task(frame);
+    }
     // HTML-in-Canvas: the `paint` events of `<canvas content=drawable>` (none without one).
     pyro_webapi::html_in_canvas::run_paint_step(&w.target.page);
     w.target.page.sync_frame_resources();

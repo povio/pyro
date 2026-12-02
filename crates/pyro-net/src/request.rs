@@ -50,6 +50,8 @@ pub enum Destination {
     CompressionDictionary,
     /// A `Speculation-Rules` header's rule set (`Sec-Fetch-Dest: speculationrules`, CORS mode).
     SpeculationRules,
+    /// A `<script type="webbundle">` bundle fetch (`Sec-Fetch-Dest: webbundle`, CORS mode).
+    WebBundle,
     /// `<link rel=prefetch>` (sends the navigation `Accept` header).
     Prefetch,
     /// An `<object>` element's resource, or the document it shows (`Sec-Fetch-Dest: object`, and
@@ -120,6 +122,7 @@ impl Destination {
             Destination::WebIdentity => "FedCM",
             Destination::CompressionDictionary
             | Destination::SpeculationRules
+            | Destination::WebBundle
             | Destination::Object
             | Destination::Embed
             | Destination::AudioWorklet
@@ -285,6 +288,8 @@ pub struct RequestDefaults {
     pub ch_viewport: Option<(u32, u32)>,
     /// Resource width hint in physical pixels (`ceil(source_size * dpr)`), for `Sec-CH-Width`/`Width`.
     pub ch_width: Option<u32>,
+    /// Active `<script type="webbundle">` rules on the requesting document.
+    pub web_bundles: Option<std::sync::Arc<crate::web_bundle::WebBundleStore>>,
 }
 
 #[derive(Clone, Debug)]
@@ -376,6 +381,8 @@ pub struct Request {
     pub is_reload_navigation: bool,
     /// True for a history traversal navigation (`Request.isHistoryNavigation`).
     pub is_history_navigation: bool,
+    /// True for a user-activated document navigation (`Sec-Fetch-User: ?1`).
+    pub user_activated: bool,
 }
 
 /// One `Set-Cookie` header a cross-site prefetch's response carried, with what storing it needs.
@@ -436,6 +443,9 @@ pub struct PrefetchRedirectStop {
     /// fails instead, before that hop is sent (the navigation fetches normally later).
     pub site_bound: bool,
     pub initiator_site: Option<String>,
+    /// The original `Sec-Speculation-Tags` header value for a speculation prefetch, restored on
+    /// redirect hops that land back on `initiator_site` and stripped on cross-site hops.
+    pub speculation_tags: Option<String>,
     /// A prerender's: no redirect hop may leave this origin (serialized), a stricter bound than
     /// the site: its document runs with the user's credentials for the initiator's origin only.
     pub initiator_origin: Option<String>,
@@ -457,8 +467,14 @@ impl PrefetchRedirectStop {
 
     /// Whether a navigation to `target` would go through a worker of one of the scopes.
     pub fn stops_at(&self, target: &Url) -> bool {
-        let partition = crate::cookies::partition_key(target);
         let text = target.as_str().split('#').next().unwrap_or("");
+        if self.navigation {
+            // Navigation hops return to the browser thread where `service_worker_route`
+            // performs the exact partition/site/scope match (cross-site iframes use the
+            // top-level partition, which differs from `partition_key(target)`).
+            return self.scopes.iter().any(|(_, scope)| text.starts_with(scope.as_str()));
+        }
+        let partition = crate::cookies::partition_key(target);
         self.scopes.iter().any(|(p, scope)| *p == partition && text.starts_with(scope.as_str()))
     }
 }
@@ -542,6 +558,7 @@ impl Request {
             is_imageset: false,
             is_reload_navigation: false,
             is_history_navigation: false,
+            user_activated: false,
         }
     }
 }
@@ -706,24 +723,35 @@ pub fn parse_content_type(v: &str) -> (String, Option<String>) {
 /// winning, with a charset kept from an earlier value of the same essence; ("", None) when none
 /// parses.
 pub fn extract_mime_type(headers: &http::HeaderMap) -> (String, Option<String>) {
+    // Fetch "get, decode, and split": combine all Content-Type header values with ", " first
+    // so an unclosed quoted string in one header spans into the next.
+    let mut combined = String::new();
+    for line in headers.get_all(http::header::CONTENT_TYPE) {
+        if !combined.is_empty() {
+            combined.push_str(", ");
+        }
+        for &b in line.as_bytes() {
+            combined.push(b as char);
+        }
+    }
+    if combined.is_empty() {
+        return Default::default();
+    }
     let mut essence: Option<String> = None;
     let mut charset: Option<String> = None;
     let mut found: Option<(String, Option<String>)> = None;
-    for line in headers.get_all(http::header::CONTENT_TYPE) {
-        let Ok(line) = std::str::from_utf8(line.as_bytes()) else { continue };
-        for value in split_header_value(line) {
-            let Some((value_essence, value_charset)) = parse_mime_type(value) else { continue };
-            if value_essence == "*/*" {
-                continue;
-            }
-            if essence.as_deref() != Some(value_essence.as_str()) {
-                charset = value_charset.clone();
-                essence = Some(value_essence.clone());
-                found = Some((value_essence, value_charset));
-            } else {
-                let kept = value_charset.or_else(|| charset.clone());
-                found = Some((value_essence, kept));
-            }
+    for value in split_header_value(&combined) {
+        let Some((value_essence, value_charset)) = parse_mime_type(value) else { continue };
+        if value_essence == "*/*" {
+            continue;
+        }
+        if essence.as_deref() != Some(value_essence.as_str()) {
+            charset = value_charset.clone();
+            essence = Some(value_essence.clone());
+            found = Some((value_essence, value_charset));
+        } else {
+            let kept = value_charset.or_else(|| charset.clone());
+            found = Some((value_essence, kept));
         }
     }
     found.unwrap_or_default()

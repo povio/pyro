@@ -1001,6 +1001,7 @@ fn set_up(event_loop: &EventLoop<WorkerLoop>, start: WorkerStart) -> JsResult<(W
         && (start.creator_secure || start.shared_worker || start.service.is_some());
     page.set_cross_origin_isolated(
         secure
+            && url.scheme() != "data"
             && page.embedder_policy() != pyro_net::EmbedderPolicy::UnsafeNone
             && (start.service.is_some() || (!start.shared_worker && start.creator_cross_origin_isolated)),
     );
@@ -1146,6 +1147,11 @@ fn load_main_bytes(page: &Rc<PageDom>, start: &WorkerStart, main: &MainRequest) 
                 true,
                 Some(main),
                 start.csp.guard.clone(),
+                if start.service.is_none() && !start.shared_worker {
+                    Some((start.id, start.poster.clone()))
+                } else {
+                    None
+                },
             );
             // A redirect (or a final response URL) the owner's CSP blocked or reported is
             // reported at the owner.
@@ -1349,6 +1355,65 @@ fn run_script(
     // the error (`error` at the Worker).
     // Until it settles, what the worker is sent waits (`WorkerLoop::held`).
     state.starting.set(true);
+    if Scope::has_module_phases() {
+        state.graph.loading.set(true);
+        let loaded = match s.load_module_graph(&script.0, &script.1) {
+            Ok(Some(loaded)) => loaded,
+            Ok(None) => {
+                state.starting.set(false);
+                state.graph.loading.set(false);
+                return false;
+            }
+            Err(e) => {
+                state.starting.set(false);
+                state.graph.loading.set(false);
+                s.report_exception(&e);
+                return false;
+            }
+        };
+        let url = script.1.clone();
+        let (started, failed_eval, failed_load) =
+            (state.starting.clone(), state.starting.clone(), state.starting.clone());
+        let (graph_done, graph_failed) = (state.graph.clone(), state.graph.clone());
+        let watched = s.then(
+            loaded,
+            move |s, _| {
+                graph_done.loading.set(false);
+                match s.link_and_evaluate_module(&url) {
+                    Ok(promise) => {
+                        let (done_s, err_s) = (started.clone(), failed_eval.clone());
+                        if let Err(e) = s.then(
+                            promise,
+                            move |_, _| done_s.set(false),
+                            move |s, error| {
+                                err_s.set(false);
+                                s.report_exception(&JsError::thrown(pyro_js::Persistent::new(s, error)));
+                            },
+                        ) {
+                            started.set(false);
+                            s.report_exception(&e);
+                        }
+                    }
+                    Err(e) => {
+                        started.set(false);
+                        s.report_exception(&e);
+                    }
+                }
+            },
+            move |s, error| {
+                failed_load.set(false);
+                graph_failed.loading.set(false);
+                s.report_exception(&JsError::thrown(pyro_js::Persistent::new(s, error)));
+            },
+        );
+        if let Err(e) = watched {
+            state.starting.set(false);
+            state.graph.loading.set(false);
+            s.report_exception(&e);
+            return false;
+        }
+        return true;
+    }
     // One engine step fetches and evaluates the graph: its requests are static imports or
     // `import()`s of the top level, which the engine does not tell apart (`GraphPhase::mixed`).
     state.graph.mixed.set(true);
@@ -1606,7 +1671,10 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
         // HTML "fetch the descendants of a module script" / HostLoadImportedModule: the request's
         // referrer is the importing script's URL; its policy the creator's for a static import
         // and the worker script's own for an `import()`.
-        let referrer_url = request.referrer_url().and_then(|u| pyro_net::Url::parse(&u).ok());
+        let referrer_url = request
+            .referrer_url()
+            .and_then(|u| pyro_net::Url::parse(&u).ok())
+            .or_else(|| self.page.upgrade().and_then(|p| p.client_referrer()));
         let owner_policy = self.owner_policy;
         let request = RefCell::new(Some(request));
         self.sched.post(TaskSource::Networking, move |_| {
@@ -1644,6 +1712,7 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
                                             let destination = match ty {
                                                 pyro_js::ModuleType::Json => Destination::Json,
                                                 pyro_js::ModuleType::Text => Destination::Text,
+                                                _ if s.global_data::<ServiceWorkerGlobalScope>().is_some() => Destination::ServiceWorker,
                                                 _ => Destination::Script,
                                             };
                                             let policy = match graph_request {
@@ -1665,8 +1734,14 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
                                                 false,
                                                 import.as_ref(),
                                                 guard.clone(),
+                                                None,
                                             )
-                                            .map(|(bytes, mime, _)| (bytes, mime))
+                                            .map(|(bytes, mime, _)| {
+                                                if s.global_data::<ServiceWorkerGlobalScope>().is_some() {
+                                                    crate::service_worker_scope::record_imported_script(url.clone(), bytes.clone(), true);
+                                                }
+                                                (bytes, mime)
+                                            })
                                         }
                                     };
                                     // The guard's findings go where its policy is: the owner's
@@ -1708,6 +1783,7 @@ impl pyro_js::ModuleFetcher for WorkerModuleFetcher {
 
 /// The VM goes last: everything holding handles into it is released first.
 fn tear_down(event_loop: EventLoop<WorkerLoop>, state: WorkerLoop) {
+    crate::media_source::worker_gone();
     state.events.release();
     crate::service_worker_scope::tear_down();
     // Ends the nested workers this worker started (`worker::dispose`).
@@ -1742,6 +1818,7 @@ fn fetch_script(
     main: bool,
     main_request: Option<&MainRequest>,
     csp: Option<Arc<pyro_net::csp::RequestCsp>>,
+    owner_timing: Option<(u64, RemotePoster)>,
 ) -> Result<(Bytes, String, pyro_net::Url), String> {
     let mut request = Request::get(url, destination);
     request.mode = mode;
@@ -1763,7 +1840,19 @@ fn fetch_script(
     // its document's); the entry is added when the timeline is next read.
     let request_url = request.url.clone();
     let sink = if main {
-        sink
+        if let Some((worker_id, poster)) = owner_timing {
+            let url = request.url.clone();
+            crate::resource_timing::timed_sink_callback(
+                crate::resource_timing::Initiator::Other,
+                &url,
+                move |report| {
+                    poster(Box::new(move || deliver_up(worker_id, Up::ResourceTiming(report))));
+                },
+                sink,
+            )
+        } else {
+            sink
+        }
     } else {
         let url = request.url.clone();
         crate::resource_timing::timed_sink(page, crate::resource_timing::Initiator::Other, &url, false, sink)
@@ -2018,6 +2107,7 @@ impl JsClass for WorkerGlobalScope {
         def.getter("fonts", |s, g| crate::font_loading::fonts(s, &g.target.page));
         crate::storage_manager::define_globals(def);
         crate::websocket::define_worker_globals(def);
+        crate::webtransport::define_worker_globals(def);
         def.getter("indexedDB", |s, g| crate::indexeddb::window_factory(s, &g.target.page));
         def.getter("caches", |s, g| crate::cache_storage::caches(s, &g.target.page));
         crate::cache_storage::define_globals(def);
@@ -2116,6 +2206,7 @@ impl JsClass for WorkerGlobalScope {
                         false,
                         None,
                         guard.clone(),
+                        None,
                     )
                     .map(|(b, mime, final_url)| (b, Some((mime, final_url)))),
                 };
@@ -2151,6 +2242,7 @@ impl JsClass for WorkerGlobalScope {
                 let text = script_text(&bytes);
                 if sw {
                     g.script_resource_map.borrow_mut().insert(name.clone(), (text.clone(), muted));
+                    crate::service_worker_scope::record_imported_script(name.clone(), bytes.clone(), false);
                 }
                 scripts.push((text, name, eval_url, muted));
             }
@@ -2213,6 +2305,7 @@ impl JsClass for WorkerGlobalScope {
             "BackgroundFetchRegistration",
             "BackgroundFetchRecord",
         );
+        def.method("fetch", 1, |s, _g, args| crate::fetch::invoke(s, &args));
     }
 }
 
@@ -2516,6 +2609,7 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     engine.register::<crate::user_activation::UserActivation>();
     crate::performance::register_for_worker(engine);
     crate::canvas::register_worker(engine);
+    crate::html_in_canvas::register(engine);
     engine.register::<WorkerGlobalScope>();
     if service {
         return engine.register::<ServiceWorkerGlobalScope>();
@@ -2529,6 +2623,7 @@ fn register(engine: &Engine, service: bool, shared_worker: bool) -> pyro_js::Cla
     crate::worker::register(engine);
     crate::audio_data::register(engine);
     crate::encoded_chunks::register(engine);
+    crate::media_source::register(engine);
     engine.register::<DedicatedWorkerGlobalScope>()
 }
 
@@ -2591,7 +2686,6 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     crate::headers::install(s, helpers.get_atom("headers")?)?;
     crate::url_search_params::install(s, helpers.get_atom("urlSearchParams")?)?;
     crate::form_data::install(s, helpers.get_atom("formData")?)?;
-    crate::fetch::install(s)?;
     crate::fetch::install_wasm_streaming(s, helpers.get_atom("wasmStreaming")?)?;
     crate::xhr::install(s, page)?;
     crate::structured_clone::install(s, page, helpers.get_atom("structuredClone")?)?;
@@ -2603,6 +2697,9 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     }
     crate::reporting::install_worker(s)?;
     install_permission_interfaces(s)?;
+    if s.global_data::<DedicatedWorkerGlobalScope>().is_some() {
+        crate::media_source::install_worker_handle(s)?;
+    }
     if secure_worker(s) == Some(true) {
         crate::storage_manager::install_worker_file_system_globals(s)?;
         install_lock_interfaces(s)?;
@@ -2636,6 +2733,19 @@ fn install(s: &Scope<'_>, page: &Rc<PageDom>, global: &str) -> JsResult<()> {
     }
     if !page.is_cross_origin_isolated() {
         s.global().delete("SharedArrayBuffer")?;
+    }
+    // HTML agent formalism: ServiceWorkerGlobalScope's [[CanBlock]] is false, so Atomics.wait must throw TypeError.
+    if s.global_data::<ServiceWorkerGlobalScope>().is_some() {
+        let _ = s.eval(
+            "if (typeof Atomics === 'object' && Atomics !== null && typeof Atomics.wait === 'function') { \
+             const TE = TypeError; \
+             Object.defineProperty(Atomics, 'wait', { \
+               value: function wait() { throw new TE('Atomics.wait cannot be called in this context'); }, \
+               writable: true, enumerable: false, configurable: true \
+             }); }",
+            Some("pyro://internal/can_block.js"),
+            1,
+        );
     }
     if secure_worker(s) != Some(true) {
         s.global().delete("StorageBucketManager")?;

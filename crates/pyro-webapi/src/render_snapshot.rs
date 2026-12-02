@@ -47,13 +47,14 @@ pub struct RenderSnapshot {
     /// (`u64::MAX`: the viewport's) with its target's, in every form.
     pub scroll_targets: Vec<(u64, u64)>,
     pub popover_anchors: Vec<(u64, u64)>,
+    pub canvas_drawn_transforms: Vec<(u64, u64, [f64; 6])>,
     /// Render keys (`pyro_dom::snapshot::render_key`) of the element under the
     /// pointer and the focused element, in every form.
     pub hovered: Option<u64>,
     pub focused: Option<u64>,
-    /// Bitmaps of the canvases drawn on (`PageDom::canvas_bitmaps`), in
-    /// every form.
-    pub canvases: Vec<crate::canvas::CanvasBitmap>,
+    /// Bitmaps of the canvases drawn on (`PageDom::canvas_bitmaps_for_render`), in
+    /// every form, with whether the RGBA rows are premultiplied.
+    pub canvases: Vec<(NodeId, u32, u32, std::sync::Arc<Vec<u8>>, bool)>,
     /// The elements among `canvases` whose pixels a page must not read back (a video frame of
     /// media of another origin without CORS: `current_frame`'s `clean` is false), which the
     /// renderer marks so that the HTML-in-Canvas privacy paint taints the canvas.
@@ -171,13 +172,13 @@ impl PageDom {
         if let (Ok(dom), Ok(mut layout)) = (self.dom.try_borrow(), self.layout.try_borrow_mut()) {
             layout.snap_initial_positions(&dom);
         }
-        let mut canvases = self.canvas_bitmaps();
-        let mut tainting_canvases = Vec::new();
+        let mut canvases = self.canvas_bitmaps_for_render();
+        let mut tainting_canvases = self.tainted_canvases();
         for (bitmap, clean) in self.video_frames() {
             if !clean {
                 tainting_canvases.push(bitmap.0);
             }
-            canvases.push(bitmap);
+            canvases.push((bitmap.0, bitmap.1, bitmap.2, bitmap.3, false));
         }
         let selection = crate::editing::composed_selection_range(self);
         let dom = self.dom.borrow();
@@ -280,8 +281,50 @@ impl PageDom {
             frame_highlights,
             caret,
             url_target: dom.url_target_element(self.document()).map(pyro_dom::snapshot::render_key),
+            canvas_drawn_transforms: crate::html_in_canvas::drawn_transform_keys(self),
             ..snapshot_of(&dom, &layout, self.document(), base_url, mark, form, keyed)
         }
+    }
+
+    /// Document selection and custom highlights as render-key text ranges, for
+    /// HTML-in-Canvas `drawElementImage`.
+    pub(crate) fn selection_and_highlights(
+        &self,
+    ) -> (Option<((u64, u32), (u64, u32))>, Vec<(Option<String>, Vec<((u64, u32), (u64, u32))>)>) {
+        let raw_sel = crate::editing::composed_selection_range(self);
+        let dom = self.dom.borrow();
+        let selection = raw_sel.and_then(|range| text_selection(&dom, self.document(), range));
+        let mut highlights = Vec::new();
+        {
+            let custom = self.highlights.borrow();
+            let mut order: Vec<&crate::highlights::CustomHighlight> = custom.iter().collect();
+            order.sort_by_key(|highlight| highlight.priority);
+            for highlight in order {
+                let mut ranges = Vec::new();
+                for range in &highlight.ranges {
+                    let pts = range.points();
+                    if !is_valid_highlight_range(&dom, self.document(), pts, matches!(range, crate::highlights::HighlightRange::Static(..))) {
+                        continue;
+                    }
+                    if let Some(sel) = text_selection(&dom, self.document(), pts) {
+                        ranges.push(sel);
+                    }
+                }
+                if !ranges.is_empty() {
+                    highlights.push((Some(highlight.name.clone()), ranges));
+                }
+            }
+            let target: Vec<_> = self
+                .target_text
+                .borrow()
+                .iter()
+                .filter_map(|owner| text_selection(&dom, self.document(), (owner.live.start(), owner.live.end())))
+                .collect();
+            if !target.is_empty() {
+                highlights.push((None, target));
+            }
+        }
+        (selection, highlights)
     }
 }
 
@@ -341,6 +384,7 @@ fn snapshot_of(
             sticky_offsets: layout.sticky_offsets(dom),
             scroll_targets: layout.scroll_targets(dom),
             popover_anchors: dom.popover_anchor_keys(),
+            canvas_drawn_transforms: Vec::new(),
             hovered: dom.hovered(document).map(pyro_dom::snapshot::render_key),
             focused: dom.focused(document).ok().flatten().map(pyro_dom::snapshot::render_key),
             canvases: Vec::new(),
@@ -398,6 +442,8 @@ fn caret_point(
             forward
         } else if is_text(dom, backward.0) {
             backward
+        } else if start.0 == backward.0 {
+            start
         } else {
             (backward.0, 0)
         }

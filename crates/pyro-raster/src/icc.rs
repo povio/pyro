@@ -8,6 +8,21 @@ use moxcms::{ColorProfile, DataColorSpace, Layout, TransformExecutor, TransformO
 
 type Transform = Arc<dyn TransformExecutor<u8> + Send + Sync>;
 
+/// Converts `rgba16` (RGBA16, unpremultiplied) from the colour space of the ICC profile `icc`
+/// directly to RGBA8 sRGB, preserving 16-bit shadow precision (e.g. for linear-light 16-bit PNGs).
+/// Returns `None` when the profile is not a convertible RGB profile or is already sRGB.
+pub fn to_srgb_16(icc: &[u8], rgba16: &[u16]) -> Option<Vec<u8>> {
+    // Check non-identity via the 8-bit probe first so sRGB profiles stay untouched.
+    transform_to_srgb(icc)?;
+    let profile = ColorProfile::new_from_slice(icc).ok()?;
+    let srgb = ColorProfile::new_srgb();
+    let transform =
+        profile.create_transform_16bit(Layout::Rgba, &srgb, Layout::Rgba, TransformOptions::default()).ok()?;
+    let mut dst = vec![0u16; rgba16.len()];
+    transform.transform(rgba16, &mut dst).ok()?;
+    Some(dst.into_iter().map(|v| ((u32::from(v) * 255 + 32768) / 65535) as u8).collect())
+}
+
 /// Converts `rgba` (RGBA8, unpremultiplied) from the colour space of the ICC profile `icc` to sRGB.
 /// False when there was nothing to convert (see [`transform_to_srgb`]): the pixels are untouched.
 pub fn to_srgb(icc: &[u8], rgba: &mut [u8]) -> bool {

@@ -230,6 +230,7 @@ impl Requester {
             initiator_origin: None,
             purpose: None,
             parser_priority: false,
+            render_blocking: false,
             credentials: None,
             post: None,
             url,
@@ -691,7 +692,16 @@ impl Browser {
         // A preload of the same shape answers it first (HTML "consume a preloaded resource").
         let done = if consume {
             match self.claim_preload(page, &request, done) {
-                Ok(cancel) => return cancel,
+                Ok(cancel) => {
+                    if request.render_blocking {
+                        if let Some(d) = self.doc(page) {
+                            if let Some(bindings) = d.main_frame.page_dom.as_ref() {
+                                bindings.mark_resource_render_blocking(&request.url);
+                            }
+                        }
+                    }
+                    return cancel;
+                }
                 Err(done) => done,
             }
         } else {
@@ -700,10 +710,24 @@ impl Browser {
         match self.claim_speculated(page, &request) {
             Claim::Fetch => loader.fetch_cancellable(self, request, done),
             Claim::Done(result) => {
+                if request.render_blocking {
+                    if let Some(d) = self.doc(page) {
+                        if let Some(bindings) = d.main_frame.page_dom.as_ref() {
+                            bindings.mark_resource_render_blocking(&request.url);
+                        }
+                    }
+                }
                 self.scheduler().post(TaskSource::Networking, move |b| done(b, result));
                 None
             }
             Claim::Pending(slot) => {
+                if request.render_blocking {
+                    if let Some(d) = self.doc(page) {
+                        if let Some(bindings) = d.main_frame.page_dom.as_ref() {
+                            bindings.mark_resource_render_blocking(&request.url);
+                        }
+                    }
+                }
                 slot.borrow_mut().waiter = Some(done);
                 self.pump_speculation(page);
                 let weak = Rc::downgrade(&slot);

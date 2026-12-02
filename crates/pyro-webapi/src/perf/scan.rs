@@ -116,6 +116,8 @@ const MATHML_NS: &str = "http://www.w3.org/1998/Math/MathML";
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Kind {
     Text,
+    /// Text painted inside a UA shadow tree (e.g. `<textarea>`): exposed with `element: null`.
+    UaShadowText,
     Image,
     VideoPoster,
     BackgroundImage,
@@ -343,6 +345,8 @@ enum Found {
     Svg(NodeId),
     Canvas(NodeId),
     Text(NodeId),
+    /// Form control painting text (`(node, ua_shadow)`): `<input type=button|submit|reset>` or `<textarea>`.
+    ControlText(NodeId, bool),
 }
 
 /// The painted candidates inside the subtrees of `roots` (connected nodes; others are skipped) as the
@@ -391,6 +395,22 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                         ("image", true) => found.push(Found::Image(id, Kind::Image)),
                         ("input", false) if el.attr("type").is_some_and(|t| t.eq_ignore_ascii_case("image")) => {
                             found.push(Found::Image(id, Kind::Image))
+                        }
+                        ("input", false)
+                            if roots.is_some()
+                                && el.attr("type").is_some_and(|t| {
+                                    t.eq_ignore_ascii_case("button")
+                                        || t.eq_ignore_ascii_case("submit")
+                                        || t.eq_ignore_ascii_case("reset")
+                                })
+                                && dom.value(id).is_ok_and(|v| !v.trim().is_empty()) =>
+                        {
+                            found.push(Found::ControlText(id, false))
+                        }
+                        ("textarea", false)
+                            if roots.is_some() && dom.value(id).is_ok_and(|v| !v.trim().is_empty()) =>
+                        {
+                            found.push(Found::ControlText(id, true))
                         }
                         ("video", false) => {
                             if el.attr("poster").is_some_and(|p| !p.trim().is_empty()) {
@@ -696,6 +716,25 @@ fn walk(page: &Rc<PageDom>, frame: &FrameInfo, roots: Option<&[NodeId]>) -> Fram
                 let block = *blocks.entry(parent).or_insert_with(|| block_container(&dom, &layout, parent));
                 texts.push((block, line_box, visible));
             }
+            Found::ControlText(el, ua_shadow) => {
+                if !visible_el(el) {
+                    continue;
+                }
+                let border_box = layout.laid_out_client_rect(&dom, el);
+                let Some(visible) = visible_rect(&dom, &layout, el, border_box, view) else { continue };
+                let kind = if ua_shadow { Kind::UaShadowText } else { Kind::Text };
+                candidates.push(Candidate {
+                    node: el,
+                    kind,
+                    url: None,
+                    natural: None,
+                    border_box,
+                    visible,
+                    area: visible.width * visible.height,
+                    load_time: None,
+                    first_painted: 0.0,
+                });
+            }
         }
     }
     // Text: one candidate per block container, the union of its text's visible boxes.
@@ -769,7 +808,7 @@ fn canvas_drawn(page: &PageDom, el: NodeId) -> bool {
         return true;
     }
     let list = page.canvas_surfaces.borrow();
-    for (canvas, surface, _, _) in list.iter() {
+    for (canvas, surface, _, _, _) in list.iter() {
         if *canvas != el {
             continue;
         }

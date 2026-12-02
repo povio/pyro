@@ -412,7 +412,12 @@ pub(super) fn track_sizing_algorithm<Tree: LayoutPartialTree>(
     // 11.8. Stretch auto Tracks
     // This step expands tracks that have an auto max track sizing function by dividing any remaining positive, definite free space equally amongst them.
     if axis_alignment == AlignContent::STRETCH {
-        stretch_auto_tracks(axis_tracks, axis_min_size, axis_available_space_for_expansion);
+        stretch_auto_tracks(
+            axis_tracks,
+            axis_min_size,
+            axis_available_space_for_expansion,
+            table_rows && axis == AbstractAxis::Block,
+        );
     }
 }
 
@@ -1479,6 +1484,7 @@ fn stretch_auto_tracks(
     axis_tracks: &mut [GridTrack],
     axis_min_size: Option<f32>,
     axis_available_space_for_expansion: AvailableSpace,
+    proportional_table_rows: bool,
 ) {
     let num_auto_tracks = axis_tracks.iter().filter(|track| track.max_track_sizing_function.is_auto()).count();
     if num_auto_tracks > 0 {
@@ -1495,11 +1501,30 @@ fn stretch_auto_tracks(
             }
         };
         if free_space > 0.0 {
-            let extra_space_per_auto_track = free_space / num_auto_tracks as f32;
-            axis_tracks
-                .iter_mut()
-                .filter(|track| track.max_track_sizing_function.is_auto())
-                .for_each(|track| track.base_size += extra_space_per_auto_track);
+            // pyro: CSS Tables / Blink distributes excess table block-size across auto-height
+            // rows proportionally to their intrinsic heights when non-zero (WPT css-break
+            // `table/specified-block-size-007`).
+            let total_auto_base: f32 = if proportional_table_rows {
+                axis_tracks
+                    .iter()
+                    .filter(|track| track.max_track_sizing_function.is_auto())
+                    .map(|track| track.base_size)
+                    .sum()
+            } else {
+                0.0
+            };
+            if proportional_table_rows && total_auto_base > 0.0 {
+                axis_tracks
+                    .iter_mut()
+                    .filter(|track| track.max_track_sizing_function.is_auto())
+                    .for_each(|track| track.base_size += free_space * (track.base_size / total_auto_base));
+            } else {
+                let extra_space_per_auto_track = free_space / num_auto_tracks as f32;
+                axis_tracks
+                    .iter_mut()
+                    .filter(|track| track.max_track_sizing_function.is_auto())
+                    .for_each(|track| track.base_size += extra_space_per_auto_track);
+            }
         }
     }
 }

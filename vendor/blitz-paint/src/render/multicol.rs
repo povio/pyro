@@ -40,6 +40,13 @@ impl ElementCx<'_, '_> {
         let outer_pass = self.context.multicol_pass.replace(Some((self.node.id, false)));
         let row_spanners = self.context.dom.as_ref().column_spanners_in_order(self.node.id);
         let mut spanner_row = 0usize;
+        // pyro: when any paint child has a relative offset or transform (`subtree_has_post_frag_offset`),
+        // its post-fragmentation offset can move it into `clip_rect` from a column whose pre-offset
+        // `shown` rect lies outside `clip_rect` (WPT css-break `out-of-flow-in-multicolumn-058`, `-062`, `-090`).
+        let has_post_frag = self.node.paint_children.borrow().as_deref().is_some_and(|children| {
+            let tree = self.context.dom.as_ref().tree();
+            children.iter().any(|&c| super::subtree_has_post_frag_offset(tree, c, true))
+        });
         // pyro: and after them the table header and footer groups repeated in some of them
         // (`ColumnFragments::repeated`): each a piece of the strip painted as a column of its own.
         for fragment in columns.fragments.iter().chain(columns.repeated.iter()) {
@@ -94,10 +101,10 @@ impl ElementCx<'_, '_> {
             // The column's part of what is visible, for culling its content; a column out of
             // sight is not painted (`Rect::intersect` never gives a negative size: overlap it is).
             let shown = (screen * transform).transform_rect_bbox(range);
-            if !single && !clip_rect.overlaps(shown) {
+            if !single && !has_post_frag && !clip_rect.overlaps(shown) {
                 continue;
             }
-            let column_clip = clip_rect.intersect(shown);
+            let column_clip = if has_post_frag { clip_rect } else { clip_rect.intersect(shown) };
             let pushed = self.context.layer_manager.maybe_push_layer(
                 scene,
                 !single,
@@ -113,6 +120,10 @@ impl ElementCx<'_, '_> {
                 .context
                 .inline_column_range
                 .replace((!single && vertical.is_none()).then_some((self.node.id, fragment.start, fragment.end)));
+            let outer_transform_range = self
+                .context
+                .transform_column_range
+                .replace((!single).then_some((self.node.id, fragment.start, fragment.end)));
             // (A spanner's row, unclipped in the block axis, shows its spanner alone: not the
             // container's own lines, which are the columns', nor its marker, unless the row is
             // its first fragment: WPT css-multicol `multicol-list-item-005`,
@@ -135,7 +146,7 @@ impl ElementCx<'_, '_> {
             // below; a box a break goes through is sliced; a box another column holds is left to
             // it (`PaintContext::column_range`, `draw_paint_child`). (Vertical writing modes keep
             // the clip.)
-            let unclipped = !single && (vertical.is_none() || !columns.first_after_spanner.is_empty());
+            let unclipped = !single;
             if unclipped {
                 self.context.layer_manager.maybe_pop_layer(scene, pushed);
             }
@@ -182,6 +193,7 @@ impl ElementCx<'_, '_> {
             // (Kept while the column's boxes paint too: an inline root below the container
             // records its positioned boxes for the column as the container's own lines do.)
             self.context.inline_column_range.set(outer_inline_range);
+            self.context.transform_column_range.set(outer_transform_range);
             if !unclipped {
                 self.context.layer_manager.maybe_pop_layer(scene, pushed);
             }
@@ -198,7 +210,7 @@ impl ElementCx<'_, '_> {
                 // (Where the strip's `end` is shown, to the column box's bottom.)
                 let free = (fragment.top + fragment.height - fragment.extended - (fragment.end + fragment.offset.y)) as f64;
                 if free > 0.5 / scale {
-                    let rest = Rect::new(-UNBOUNDED, end * scale, UNBOUNDED, (end + free) * scale);
+                    let rest = Rect::new(-UNBOUNDED, (end * scale).round(), UNBOUNDED, ((end + free) * scale).round());
                     let shown = (screen * transform).transform_rect_bbox(rest);
                     if clip_rect.overlaps(shown) {
                         let pushed =
@@ -274,16 +286,19 @@ impl ElementCx<'_, '_> {
             let layout = *node.final_layout();
             let top = origin.y as f32 + layout.location.y;
             let bottom = top + layout.size.height;
-            if !(top < at - 0.01 && bottom > at + 0.01) {
+            if !(top < at - 0.01 && bottom - layout.border.bottom > at + 0.01) {
                 continue;
             }
             let at_box = origin + Vec2::new(layout.location.x as f64, layout.location.y as f64);
             // pyro: a box of `box-decoration-break: clone` that holds its content ends its fragment
             // with its own block-end border and padding, drawn by `draw_clone_fragment` (for the
             // container's own children) over that room: a background drawn here would cover them.
+            let has_in_flow_child = node.layout_children.borrow().as_deref().is_some_and(|kids| {
+                kids.iter().any(|&cid| !tree[cid].is_out_of_flow())
+            });
             let cloned = style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone
                 && style.get_position().box_sizing != style::computed_values::box_sizing::T::BorderBox
-                && layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01
+                && (layout.scrollable_overflow_rect.bottom() <= layout.size.height + 0.01 || has_in_flow_child)
                 && layout.border.bottom + layout.padding.bottom > 0.0;
             if !cloned {
                 // pyro: an auto-height grid breaking cleanly between rows (no in-flow item
@@ -388,7 +403,7 @@ impl ElementCx<'_, '_> {
             let layout = *node.final_layout();
             let top = origin.y as f32 + layout.location.y;
             let bottom = top + layout.size.height;
-            if !(top < at - 0.01 && bottom > at + 0.01) {
+            if !(top < at - 0.01 && bottom - layout.border.bottom > at + 0.01) {
                 continue;
             }
             let at_box = origin + Vec2::new(layout.location.x as f64, layout.location.y as f64);
@@ -475,8 +490,10 @@ impl ElementCx<'_, '_> {
                 let (outer, inner) = grooved_edge_colors(color, if horizontal { Edge::Top } else { Edge::Left }, style == BorderStyle::Ridge);
                 if horizontal {
                     let half = rect.y0 + t / 2.0;
-                    fill(scene, outer, &Rect::new(rect.x0, rect.y0, rect.x1, half));
+                    // Draw bottom half first, then top half, matching `border-bottom` paint order
+                    // when `t` is odd and the two halves meet at a half-pixel seam.
                     fill(scene, inner, &Rect::new(rect.x0, half, rect.x1, rect.y1));
+                    fill(scene, outer, &Rect::new(rect.x0, rect.y0, rect.x1, half));
                 } else {
                     let half = rect.x0 + t / 2.0;
                     fill(scene, outer, &Rect::new(rect.x0, rect.y0, half, rect.y1));

@@ -222,8 +222,11 @@ pub struct Display(u16);
 impl Display {
     // Our u16 bits are used as follows: LOOOOOOOIIIIIIII
     pub const LIST_ITEM_MASK: u16 = 0b1000000000000000;
-    pub const OUTSIDE_MASK: u16 = 0b0001111100000000;
+    pub const OUTSIDE_MASK: u16 = 0b0000111100000000;
     pub const INSIDE_MASK: u16 = 0b0000000001111111;
+    /// pyro: `display: math` / `block math` (MathML Core): `inline flow` or `block flow` with this
+    /// bit on MathML elements (stripped to plain `flow` on non-MathML elements in StyleAdjuster).
+    pub const MATH_MASK: u16 = 0b0001000000000000;
     /// pyro: `display: ruby` / `block ruby` (CSS Ruby 1, as Blink parses them): `inline flow` or
     /// `block flow` with this bit. It changes only how the value parses and serializes: layout
     /// sees the inline or block box it says (blitz-dom finds `<ruby>` by tag name), and
@@ -404,6 +407,18 @@ impl Display {
         (self.0 & Self::RUN_IN_MASK) != 0
     }
 
+    /// pyro: whether this is `display: math` or `block math` (see [`Self::MATH_MASK`]).
+    #[inline]
+    pub const fn is_pyro_math(&self) -> bool {
+        (self.0 & Self::MATH_MASK) != 0
+    }
+
+    /// pyro: this value without the math bit.
+    #[inline]
+    pub const fn without_math(&self) -> Self {
+        Self(self.0 & !Self::MATH_MASK)
+    }
+
     /// pyro: whether this is `display: ruby` or `block ruby` (see [`Self::RUBY_MASK`]).
     #[inline]
     pub const fn is_pyro_ruby(&self) -> bool {
@@ -440,6 +455,10 @@ impl Display {
 
     /// Returns whether this `display` value is one of the types for ruby.
     pub fn is_ruby_type(&self) -> bool {
+        #[cfg(feature = "servo")]
+        if (self.0 & (Self::RUBY_MASK | Self::RUBY_TEXT_MASK)) != 0 {
+            return true;
+        }
         match self.inside() {
             #[cfg(feature = "gecko")]
             DisplayInside::Ruby
@@ -479,8 +498,9 @@ impl Display {
             return true;
         }
         match *self {
+            Display::Contents => true,
             #[cfg(feature = "gecko")]
-            Display::Contents | Display::Ruby | Display::RubyBaseContainer => true,
+            Display::Ruby | Display::RubyBaseContainer => true,
             _ => false,
         }
     }
@@ -522,8 +542,11 @@ impl Display {
 
     /// Convert this display into an equivalent inline-outside display.
     /// https://drafts.csswg.org/css-display/#inlinify
-    #[cfg(feature = "gecko")]
     pub fn inlinify(&self) -> Self {
+        #[cfg(feature = "servo")]
+        if (self.0 & Self::RUBY_MASK) != 0 && self.outside() == DisplayOutside::Block {
+            return Self::PyroRuby;
+        }
         match self.outside() {
             DisplayOutside::Block => {
                 let inside = match self.inside() {
@@ -637,6 +660,10 @@ impl ToCss for Display {
         let inside = self.inside();
         if self.is_run_in() {
             return dest.write_str("run-in");
+        }
+        // pyro: see `Display::MATH_MASK`.
+        if self.is_pyro_math() {
+            return dest.write_str(if outside == DisplayOutside::Block { "block math" } else { "math" });
         }
         // pyro: see `Display::RUBY_MASK`.
         if self.is_pyro_ruby() {
@@ -773,6 +800,9 @@ impl Parse for Display {
         });
         if got_list_item && (got_math || got_ruby || !inside.is_valid_for_list_item()) {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        if got_math {
+            return Ok(Display(Display::new(outside, inside).0 | Display::MATH_MASK));
         }
         if got_ruby {
             return Ok(Display(Display::new(outside, inside).0 | Display::RUBY_MASK));
@@ -2619,6 +2649,38 @@ pub enum Isolation {
 pub enum ViewTransitionScope {
     None,
     All,
+}
+
+/// pyro: CSS View Transitions 2 `view-transition-group`: `normal | contain | nearest | <custom-ident>`.
+#[allow(missing_docs)]
+#[derive(Clone, Debug, Default, Eq, Hash, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
+pub enum ViewTransitionGroup {
+    #[default]
+    Normal,
+    Contain,
+    Nearest,
+    CustomIdent(crate::values::CustomIdent),
+}
+
+impl Parse for ViewTransitionGroup {
+    fn parse(
+        _: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Self, ParseError> {
+        if input.try_parse(|i| i.expect_ident_matching("normal")).is_ok() {
+            return Ok(Self::Normal);
+        }
+        if input.try_parse(|i| i.expect_ident_matching("contain")).is_ok() {
+            return Ok(Self::Contain);
+        }
+        if input.try_parse(|i| i.expect_ident_matching("nearest")).is_ok() {
+            return Ok(Self::Nearest);
+        }
+        Ok(Self::CustomIdent(crate::values::CustomIdent::parse(
+            input,
+            &["normal", "contain", "nearest"],
+        )?))
+    }
 }
 
 /// https://drafts.csswg.org/css-transforms/#backface-visibility-property

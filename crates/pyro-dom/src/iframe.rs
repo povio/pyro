@@ -15,6 +15,9 @@ pub enum IframeAttribute {
 pub enum IframeChange {
     Connected,
     Disconnected,
+    /// Disconnected while preparing a `<template for>` content patch: its `pagehide` runs with
+    /// the document's throw-on-dynamic-markup-insertion counter incremented.
+    DisconnectedInPatch,
     AttributeChanged(IframeAttribute),
     /// HTML "prepare the script element" is due for a `<script>` the parser
     /// did not insert: it became connected, had a child inserted, or got a
@@ -33,6 +36,9 @@ pub enum IframeChange {
     /// ([`Dom::take_pending_base_checks`]): its CSP check runs before the inserting call returns,
     /// so no URL a script resolves next uses a `<base>` the policies refuse (or ignores one they allow).
     BaseUri,
+    /// A `<meta name=referrer>` or `<meta http-equiv=default-style>` became connected:
+    /// its post-insertion steps run in tree order with sibling `<script>` elements.
+    Meta,
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct IframeEvent {
@@ -50,8 +56,13 @@ pub(crate) struct IframeQueue {
     /// `<object>`/`<embed>` elements with a child navigable (their `Connected` queued, not yet
     /// their `Disconnected`): what an attribute change compares against.
     object_frames: FxHashSet<NodeId>,
+    /// True while `template_patch::Patches::prepare` is removing patched-over nodes.
+    in_template_patch: bool,
 }
 impl Dom {
+    pub(crate) fn set_in_template_patch(&mut self, active: bool) {
+        self.iframes.in_template_patch = active;
+    }
     /// Registers a browsing-context document and queues its existing iframes.
     /// Inert/parser-only documents are not watched unless explicitly registered.
     pub fn watch_iframes(&mut self, document: NodeId) -> DomResult<()> {
@@ -154,6 +165,11 @@ impl Dom {
                 _ => {}
             }
         }
+        let change = if change == IframeChange::Disconnected && self.iframes.in_template_patch {
+            IframeChange::DisconnectedInPatch
+        } else {
+            change
+        };
         self.add_ref(node).expect("live iframe");
         self.iframes.events.entry(document).or_default().push(IframeEvent { node, change });
         self.touch_hook();
@@ -186,6 +202,21 @@ impl Dom {
             e.is_html() && matches!(&*e.name.local, "geolocation" | "install" | "usermedia" | "camera" | "microphone")
         })
     }
+    fn post_insertion_meta(&self, idx: u32) -> bool {
+        let n = self.n(idx);
+        if !n.in_document_tree() {
+            return false;
+        }
+        let Some(e) = n.element() else { return false };
+        if !e.is_html() || e.name.local != local_name!("meta") {
+            return false;
+        }
+        if e.flags & crate::node::element_flags::PARSER_INSERTED != 0 {
+            return false;
+        }
+        e.attr_local(&local_name!("name")).is_some_and(|v| v.eq_ignore_ascii_case("referrer"))
+            || e.attr_local(&local_name!("http-equiv")).is_some_and(|v| v.eq_ignore_ascii_case("default-style"))
+    }
     /// The iframes and preparable scripts of `root`'s subtree in
     /// shadow-including tree order: the order of their post-connection steps.
     fn post_connection_subtree(&self, root: u32) -> Vec<(u32, IframeChange)> {
@@ -198,6 +229,8 @@ impl Dom {
                 found.push((idx, IframeChange::Script));
             } else if self.permission_element(idx) {
                 found.push((idx, IframeChange::PermissionElement));
+            } else if self.post_insertion_meta(idx) {
+                found.push((idx, IframeChange::Meta));
             }
             idx = self.next_shadow_including(idx, root);
         }
@@ -227,6 +260,8 @@ impl Dom {
             IframeChange::Script
         } else if self.permission_element(idx) {
             IframeChange::PermissionElement
+        } else if self.post_insertion_meta(idx) {
+            IframeChange::Meta
         } else {
             return;
         };

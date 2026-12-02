@@ -410,12 +410,13 @@ fn measure_svg(page: &PageDom, id: NodeId) -> Sizes {
         .flatten();
     let bbox = text.unwrap_or_else(|| pyro_dom::svg_geometry::bbox_animated(&dom, layout.style(), id, &animated));
     let size = (bbox.width.max(0.0), bbox.height.max(0.0));
+    let zoom = layout.effective_zoom(&dom, id);
     let dpr = layout.device_pixel_ratio();
     Sizes {
         origin: (0.0, 0.0),
         content: size,
         border: size,
-        device_pixel_content: ((size.0 * dpr).round(), (size.1 * dpr).round()),
+        device_pixel_content: ((size.0 * zoom * dpr).round(), (size.1 * zoom * dpr).round()),
         vertical: false,
     }
 }
@@ -657,7 +658,8 @@ pub(crate) fn after_task(page: &PageDom) {
                 // (A rendering update that delivered these records already ran `notify`: nothing is queued
                 // then, and a second round is not owed to this task.)
                 if let Some(page) = weak.upgrade().filter(|p| p.resizes.queued.get()) {
-                    notify(&page)
+                    notify(&page);
+                    crate::html_in_canvas::run_paint_step(&page);
                 }
             });
             // Animation frame callbacks run before the observers' step of the update (HTML "update

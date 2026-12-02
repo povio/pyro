@@ -61,7 +61,12 @@ pub(crate) fn summary(kind: &NodeKind) -> u32 {
 /// [`summary`]'s name bits (and element bit) for an element named `local`.
 #[inline]
 pub(crate) fn name_hash(local: &markup5ever::LocalName) -> u32 {
-    SUM_ELEMENT | (mix(local.get_hash()) >> 49) as u32
+    let h = if local.bytes().any(|b| b.is_ascii_uppercase()) {
+        markup5ever::LocalName::from(local.to_ascii_lowercase()).get_hash()
+    } else {
+        local.get_hash()
+    };
+    SUM_ELEMENT | (mix(h) >> 49) as u32
 }
 
 /// The bit of [`summary`]'s class filter that class `class` sets.
@@ -344,6 +349,9 @@ pub struct Dom {
     /// Elements created by the parser or cloned with `on*` attributes whose
     /// handlers the bindings have not compiled yet.
     pending_inline_handlers: Vec<NodeId>,
+    /// Shadow roots adopted into an unrelated document whose `adoptedStyleSheets`
+    /// must be cleared per the Constructable Stylesheets spec.
+    cleared_adopted_shadow_roots: Vec<NodeId>,
     pub(crate) mutation: MutationState,
     /// Ranges to adjust on mutation (`crate::live_range`); empty when none exists.
     pub(crate) live_ranges: Vec<std::rc::Weak<crate::live_range::LiveRange>>,
@@ -505,6 +513,7 @@ impl Dom {
             custom_definition_owners: Default::default(),
             shadow_roots: 0,
             pending_inline_handlers: Vec::new(),
+            cleared_adopted_shadow_roots: Vec::new(),
             base_seen: false,
             viewport_meta_version: 0,
             parsing_written: false,
@@ -1209,6 +1218,7 @@ impl Dom {
             base_url: None,
             html_base: Default::default(),
             url_target: url_target(url),
+            frame_margins: (None, None),
             ids: Default::default(),
             inert_doc: NIL,
             scripting: false,
@@ -1320,6 +1330,22 @@ impl Dom {
     pub fn url_target_element(&self, doc: NodeId) -> Option<NodeId> {
         let id = self.document_data(doc).ok()?.url_target.clone()?;
         self.get_element_by_id(doc, &id).ok().flatten()
+    }
+
+    /// Container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths.
+    pub fn frame_margins(&self, doc: NodeId) -> (Option<f32>, Option<f32>) {
+        self.document_data(doc).map_or((None, None), |d| d.frame_margins)
+    }
+
+    /// Updates the container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths.
+    pub fn set_frame_margins(&mut self, doc: NodeId, margins: (Option<f32>, Option<f32>)) {
+        let Ok(i) = self.check(doc) else { return };
+        if let NodeKind::Document(d) = &mut self.n_mut(i).kind {
+            if d.frame_margins != margins {
+                d.frame_margins = margins;
+                self.bump_tree();
+            }
+        }
     }
 
         pub fn document_data(&self, doc: NodeId) -> DomResult<&DocumentData> {
@@ -1563,6 +1589,34 @@ impl Dom {
         self.publish_image_defaults(self.id_of(doc));
     }
 
+    /// HTML post-insertion steps for `<meta>` elements (`name=referrer` and `http-equiv=default-style`).
+    /// Returns `true` when `default-style` changed the document's preferred stylesheet set.
+    pub fn process_meta_post_insertion(&mut self, id: NodeId) -> bool {
+        let Ok(idx) = self.check(id) else { return false };
+        self.process_referrer_meta(idx);
+        let n = self.n(idx);
+        if !n.in_document_tree() {
+            return false;
+        }
+        let Some(e) = n.element() else { return false };
+        if !e.is_html() || e.name.local != local_name!("meta") {
+            return false;
+        }
+        if !e.attr_local(&local_name!("http-equiv")).is_some_and(|v| v.eq_ignore_ascii_case("default-style")) {
+            return false;
+        }
+        let Some(content) = e.attr_local(&local_name!("content")).filter(|c| !c.is_empty()).map(str::to_owned) else {
+            return false;
+        };
+        let doc = n.owner_doc;
+        if self.doc_data(doc).preferred_sheet_name.as_deref() == Some(content.as_str()) {
+            return false;
+        }
+        self.doc_data_mut(doc).preferred_sheet_name = Some(content.into());
+        self.version = self.version.wrapping_add(1);
+        true
+    }
+
     pub fn effective_referrer_policy(&self, doc: NodeId) -> &'static str {
         self.document_data(doc).ok().and_then(|d| d.meta_referrer_policy.or(d.header_referrer_policy)).unwrap_or("strict-origin-when-cross-origin")
     }
@@ -1602,7 +1656,10 @@ impl Dom {
         let mut i = root;
         while i != NIL {
             if self.is_html_meta(i) {
-                self.process_referrer_meta(i);
+                let parser_meta = self.n(i).element().is_some_and(|e| e.flags & crate::node::element_flags::PARSER_INSERTED != 0);
+                if parser_meta || !self.resources.enabled || !self.connected_for_resources(i) {
+                    self.process_referrer_meta(i);
+                }
                 self.process_viewport_meta(i);
             }
             i = self.following_in(i, root);
@@ -3795,6 +3852,8 @@ impl Dom {
         // A node that moves to a document of another window keeps the realm
         // it was created in (see `creation_document`).
         let created_in = self.realm_doc(old).filter(|&from| Some(from) != self.realm_doc(doc));
+        let same_template_family =
+            self.doc_data(old).inert_doc == doc || self.doc_data(doc).inert_doc == old;
         let mut templates = Vec::new();
         let mut stack = vec![node];
         let mut moved = 0u32;
@@ -3832,6 +3891,10 @@ impl Dom {
                     registry
                 };
                 self.n_mut(i).owner_doc = doc;
+                if shadow_flags.is_some() && !same_template_family {
+                    let sr_id = self.id_of(i);
+                    self.cleared_adopted_shadow_roots.push(sr_id);
+                }
                 if element || shadow_flags.is_some() { self.set_registry_idx(i, registry); }
                 moved += 1;
                 held += u32::from(self.n(i).ext_refs > 0);
@@ -3971,6 +4034,10 @@ impl Dom {
     }
     pub fn take_pending_inline_handlers(&mut self) -> Vec<NodeId> {
         std::mem::take(&mut self.pending_inline_handlers)
+    }
+
+    pub fn take_cleared_adopted_shadow_roots(&mut self) -> Vec<NodeId> {
+        std::mem::take(&mut self.cleared_adopted_shadow_roots)
     }
 
     /// The pending entries whose node document is `doc`. One `Dom` holds the documents of every

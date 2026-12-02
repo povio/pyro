@@ -218,7 +218,7 @@ pub(crate) fn deliver_up(id: u64, up: Up) {
             }
         }
         // Nothing posts to the document side directly; errors stay in the worker.
-        Up::Message(_) | Up::Error { .. } => {}
+        Up::Message(_) | Up::Error { .. } | Up::ResourceTiming(_) => {}
     }
 }
 

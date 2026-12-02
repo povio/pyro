@@ -143,6 +143,12 @@ pub struct PopupState {
     /// the new document's (HTML "determining navigation params policy container"; the embedder, which
     /// starts the load, knows nothing of it).
     navigator_csp: RefCell<Option<(String, String, std::sync::Arc<crate::csp::InheritedCsp>)>>,
+    /// The origin and document base URL of the document that asked this popup to navigate to an
+    /// `about:blank` URL (`popup.location`, `window.open`), taken by that navigation's commit.
+    navigator_about_base: RefCell<Option<(String, String, String)>>,
+    /// Cached BarProp objects of the popup's last attached document so they stay reachable with
+    /// `visible === false` after the popup is closed and discarded.
+    bar_props: RefCell<Option<Rc<RefCell<[Option<pyro_js::Persistent>; 6]>>>>,
 }
 
 impl std::fmt::Debug for PopupState {
@@ -178,6 +184,16 @@ impl PopupState {
         *self.navigator_csp.borrow_mut() = local.then(|| {
             (url.to_owned(), navigator.navigation_initiator_origin(), std::sync::Arc::new(crate::csp::InheritedCsp::of(navigator)))
         });
+        let blank = url.get(..11).is_some_and(|prefix| prefix.eq_ignore_ascii_case("about:blank"));
+        *self.navigator_about_base.borrow_mut() = blank.then(|| {
+            let base = navigator
+                .dom
+                .borrow()
+                .document_base_url(navigator.document())
+                .map(str::to_owned)
+                .unwrap_or_else(|_| "about:blank".to_owned());
+            (url.to_owned(), navigator.navigation_initiator_origin(), base)
+        });
     }
 
     /// The popup's live document, if the page exists (and the opener may still reach it).
@@ -209,6 +225,8 @@ impl PopupTicket {
             opener_child: Cell::new(None),
             document_pip: Cell::new(false),
             navigator_csp: RefCell::new(None),
+            navigator_about_base: RefCell::new(None),
+            bar_props: RefCell::new(None),
         });
         (Rc::new(Self(state.clone())), state)
     }
@@ -253,6 +271,9 @@ impl PopupTicket {
     pub fn opener_cleared(&self) -> bool {
         self.0.opener_cleared.get() || self.0.severed.get()
     }
+    pub fn clear_opener(&self) {
+        self.0.opener_cleared.set(true);
+    }
 
     /// The popup's top-level frame navigated to a document in a new browsing context group
     /// (Cross-Origin-Opener-Policy): the opener's WindowProxy for it reports a closed window from
@@ -270,6 +291,7 @@ impl PopupTicket {
     /// one), through which the opener's stand-in reaches the popup.
     pub fn attach_page(&self, page: &Rc<PageDom>) {
         *self.0.page.borrow_mut() = Rc::downgrade(page);
+        *self.0.bar_props.borrow_mut() = Some(page.bar_props.clone());
         self.0.attached.set(true);
     }
 
@@ -295,6 +317,14 @@ impl PopupTicket {
     /// Drops the navigator's note: its navigation committed nothing (`take_navigator_csp`).
     pub fn clear_navigator_csp(&self) {
         self.0.navigator_csp.borrow_mut().take();
+        self.0.navigator_about_base.borrow_mut().take();
+    }
+
+    /// The origin and document base URL of the document that asked the popup to navigate to `url`
+    /// (`about:blank`), spent on commit.
+    pub fn take_navigator_about_base(&self, url: &str) -> Option<(String, String)> {
+        let (noted, origin, base) = self.0.navigator_about_base.borrow_mut().take()?;
+        (noted == url).then_some((origin, base))
     }
 }
 
@@ -367,8 +397,21 @@ impl PopupData {
         let parsed = pyro_net::Url::parse(&resolved)
             .map_err(|_| JsError::dom("SyntaxError", format!("'{url}' is not a valid URL.")))?;
         // A javascript: URL would run the opener's script in the popup's
-        // document, which the popup's origin may not allow.
-        if parsed.scheme() != "javascript" && !self.popup.is_closed() {
+        // document, which the popup's origin or CSP may not allow.
+        if parsed.scheme() == "javascript" {
+            if !self.popup.is_closed() && self.same_origin() {
+                let initiator = incumbent.as_ref().unwrap_or(&self.page);
+                if crate::csp::NavigationInitiator::of(initiator).allows_javascript_url(&resolved) {
+                    if let Some(target) = self.popup.page() {
+                        if !Rc::ptr_eq(initiator, &target) {
+                            let _ = crate::csp::NavigationInitiator::of(&target).allows_javascript_url(&resolved);
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        if !self.popup.is_closed() {
             // Connection-Allowlist: the navigation is a connection of the opener's document, as
             // `window.open`'s is; a refused URL leaves the popup where it is.
             if crate::csp::allowlist_refuses_navigation(&self.page, &resolved) {
@@ -385,7 +428,8 @@ impl PopupData {
             // `PopupCommand::OpenNamed`, `PopupAction::Navigate`, `NavigateOpts` and the loader to
             // `Request` (four crates). A placeholder referrer URL would leak into COOP reports.
             // A Picture-in-Picture window closes rather than show another document.
-            self.popup.note_navigator(&self.page, &resolved);
+            let nav_doc = incumbent.as_deref().unwrap_or(&self.page);
+            self.popup.note_navigator(nav_doc, &resolved);
             let command = document_pip_command(
                 &self.popup,
                 PopupCommand::OpenNamed {
@@ -662,6 +706,12 @@ impl JsClass for PopupWindow {
             // `closed` reads true from here on, before the page is gone.
             // A popup in another browsing context group is a closed window to its former opener.
             if !d.popup.severed.get() && !d.popup.closed.replace(true) {
+                if let Some(popup_page) = d.popup.page() {
+                    if !popup_page.is_window_closed() {
+                        crate::lifecycle::before_unload(&popup_page);
+                        popup_page.set_window_closed(true);
+                    }
+                }
                 d.page.popup_command(d.popup.clone(), PopupCommand::Close);
             }
             Ok(s.undefined())
@@ -685,6 +735,25 @@ impl JsClass for PopupWindow {
         for name in ["top", "parent"] {
             def.getter(name, |s, d| if d.popup.is_discarded() { Ok(s.null()) } else { wrap_popup(s, &d.page, &d.popup) });
         }
+        // Preserve BarProp identity after a popup is closed and discarded (visible becomes false).
+        macro_rules! popup_bar_prop {
+            ($name:literal, $idx:expr) => {
+                def.getter($name, |s, d| {
+                    if let Some(props) = d.popup.bar_props.borrow().as_ref() {
+                        if let Some(prop) = props.borrow().get($idx).and_then(|p| p.as_ref()) {
+                            return Ok(s.rehome(prop.get(s)));
+                        }
+                    }
+                    Ok(s.undefined())
+                });
+            };
+        }
+        popup_bar_prop!("locationbar", 0);
+        popup_bar_prop!("menubar", 1);
+        popup_bar_prop!("personalbar", 2);
+        popup_bar_prop!("scrollbars", 3);
+        popup_bar_prop!("statusbar", 4);
+        popup_bar_prop!("toolbar", 5);
         // [Replaceable]: `popup.opener = null` (a common way to cut the
         // popup off from its opener before navigating it) must not throw in
         // strict code, and the popup's `opener` reads null from then on.
@@ -937,16 +1006,24 @@ pub(crate) fn find_named_popup(page: &Rc<PageDom>, name: &str) -> Option<(Rc<Pag
     None
 }
 
+/// Returns the active document of an open popup matching `name` reachable from `page`.
+pub fn named_popup_page(page: &Rc<PageDom>, name: &str) -> Option<Rc<PageDom>> {
+    find_named_popup(page, name).and_then(|(_, popup)| popup.page())
+}
+
 /// A link or form of `page` targeting window name `name` (HTML "rules for choosing a navigable":
 /// an existing navigable of that name), when `page` (or a popup it opened) has an open popup of
 /// that name: that popup navigates to `url`, as `window.open` with the same name does. False when
 /// there is none, and the caller opens a new window.
-pub fn navigate_named_popup(page: &Rc<PageDom>, name: &str, url: &str) -> bool {
+pub fn navigate_named_popup(page: &Rc<PageDom>, name: &str, url: &str, user_activated: bool) -> bool {
     let Some((owner, popup)) = find_named_popup(page, name) else { return false };
     // Connection-Allowlist: the link's navigation is a connection of this document; a refused one
     // leaves the popup where it is (and opens no other window).
     if crate::csp::allowlist_refuses_navigation(page, url) {
         return true;
+    }
+    if let Some(target) = popup.page() {
+        target.set_next_navigation_user_activated(user_activated);
     }
     popup.note_navigator(page, url);
     owner.popup_command(

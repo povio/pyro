@@ -264,6 +264,11 @@ pub fn with_glyph_grid<R>(device: Affine, subpixel: bool, paint: impl FnOnce() -
     paint()
 }
 
+pub(crate) fn with_glyph_grid_device<R>(device: Affine, paint: impl FnOnce() -> R) -> R {
+    let (_, subpixel) = DEVICE_GRID.get();
+    with_glyph_grid(device, subpixel, paint)
+}
+
 fn glyph_grid(transform: Affine, horizontal: bool) -> impl Fn(f32) -> f32 {
     let (device, subpixel) = DEVICE_GRID.get();
     let [xx, xy, yx, yy, origin, _] = (device * transform).as_coeffs();
@@ -668,9 +673,10 @@ struct DecorationRunGeometry {
 struct LineDecoration {
     node_id: NodeId,
     deco: ResolvedDecoration,
-    /// pyro: the line is a selection highlight's own (`::selection { text-decoration }`), drawn
-    /// over the selected text of `node_id`'s content next to the box's own decoration.
-    selection: bool,
+    /// pyro: `Some(layer_idx)` when the line is a highlight layer's own decoration
+    /// (`::selection` / `::highlight` / `::target-text`), drawn over the highlighted text next to
+    /// the box's own decoration.
+    selection: Option<usize>,
     /// pyro: the box is an ancestor of the inline root (a block whose decoration propagates
     /// into it): it is positioned from the line, as the root's own is.
     outer: bool,
@@ -773,15 +779,60 @@ pub(crate) struct DrawTextContext {
     /// pyro: the next `stroke_text` draws selected text (`highlight`): in the colours of its
     /// highlight, found once per inline root (`highlights`).
     pub(crate) highlighting: bool,
+    /// pyro: the `[x0, x1]` layout spans of the active highlight mask on this line, used to start
+    /// highlight decorations (dotted/wavy phase) at the highlighted stretch rather than the run's
+    /// origin (WPT `highlight-text-decorations`, `css-target-text-decoration-001`).
+    pub(crate) highlight_spans: Option<SmallVec<[(f32, f32); 4]>>,
     pub(crate) highlights: crate::highlight::HighlightCache,
     /// pyro: the next `stroke_text` draws the text's shadows alone (no glyphs, no decoration
     /// lines but their shadows): those of highlighted text, under the highlights' backgrounds.
     pub(crate) shadows_only: bool,
     /// pyro: draw the glyphs alone, without decorations (`highlight`: unselected glyphs' overhang).
     pub(crate) glyphs_only: bool,
+    /// pyro: skip highlight-own decorations (drawn in a separate unclipped pass so wavy/dotted
+    /// end-caps are not clipped at the highlight rect; WPT `css-target-text-decoration-001`).
+    pub(crate) skip_highlight_decorations: bool,
+    /// pyro: draw only highlight-own decorations (`Some(false)` = UnderOver before glyphs,
+    /// `Some(true)` = LineThrough after glyphs; no glyphs, shadows, or originating decorations).
+    pub(crate) highlight_decorations_only: Option<bool>,
     /// pyro: the next `stroke_text` draws only the glyphs whose middle is in one of these
     /// stretches (layout x): a highlight's shadows are cast by its glyphs alone.
     pub(crate) glyph_spans: Option<SmallVec<[(f32, f32); 4]>>,
+    /// pyro: HTML-in-Canvas `drawElementImage`: when `Some((root, only_subtree))`, skips any
+    /// inline run/fragment whose ancestor chain up to `root` hits a nested `[drawable]` element,
+    /// and when `only_subtree` is true, also skips any run/fragment not inside `root`'s subtree.
+    pub(crate) drawable_filter: Option<(NodeId, bool)>,
+}
+
+/// pyro: returns `true` when `node_id` should be skipped during HTML-in-Canvas `drawElementImage`
+/// according to `filter = Some((root, only_subtree))`.
+pub(crate) fn is_drawable_filtered(
+    doc: &BaseDocument,
+    node_id: NodeId,
+    filter: Option<(NodeId, bool)>,
+) -> bool {
+    let Some((root, only_subtree)) = filter else {
+        return false;
+    };
+    let mut in_root = false;
+    let mut cur = Some(node_id);
+    while let Some(nid) = cur {
+        if nid == root {
+            in_root = true;
+            break;
+        }
+        let Some(node) = doc.get_node(nid) else {
+            break;
+        };
+        if node
+            .element_data()
+            .is_some_and(|el| el.attr(blitz_dom::LocalName::from("drawable")).is_some())
+        {
+            return true;
+        }
+        cur = node.parent;
+    }
+    only_subtree && !in_root
 }
 
 /// pyro: an inline box whose background is clipped to its text (`background-clip: text`): the
@@ -1759,12 +1810,19 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
         first_line,
         first_line_styles,
         highlighting,
+        highlight_spans,
         highlights,
         shadows_only,
         glyphs_only,
+        skip_highlight_decorations,
+        highlight_decorations_only,
         glyph_spans,
+        drawable_filter,
     } = context;
+    let drawable_filter = *drawable_filter;
     let shadows_only = *shadows_only;
+    let skip_highlight_decorations = *skip_highlight_decorations;
+    let highlight_decorations_only = *highlight_decorations_only;
     let undecorated = shadows_only || *glyphs_only;
     let positioned_pass = *positioned_pass;
     let glyph_spans = glyph_spans.as_ref();
@@ -2080,7 +2138,8 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
             let other_pass = positioned_pass.is_some_and(|pass| {
                 doc.inline_span_positioned_chain(style.brush.id, inline_root_id).first().copied() != pass
             });
-            if other_pass || stack.last().is_some_and(|entry| entry.hidden) {
+            let skipped_drawable = is_drawable_filtered(doc, style.brush.id, drawable_filter);
+            if other_pass || skipped_drawable || stack.last().is_some_and(|entry| entry.hidden) {
                 run_paints.push(RunPaint { fill_color, shadows: 0..0, kept: 0..0, kept_extent, drawn: false });
                 continue;
             }
@@ -2118,26 +2177,53 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
             let run_x1 = content_end.map_or(run_x1, |end| run_x1.min(end).max(run_x0));
             let run_x0 = content_start.map_or(run_x0, |start| run_x0.max(start).min(run_x1));
 
-            // pyro: the decoration of the selection's highlight goes over the selected text's own.
-            let selection_deco = match highlighting {
+            // pyro: the decorations of all active highlight layers go over the highlighted text's own.
+            let selection_decos = match highlighting && !skip_highlight_decorations {
                 true => crate::highlight::highlight_of(doc, run_node_id, highlights)
-                    .and_then(|highlight| Some((highlight.owner?, highlight.decoration?))),
-                false => None,
+                    .map(|highlight| highlight.decorations)
+                    .unwrap_or_default(),
+                false => SmallVec::new(),
             };
             // pyro: the decorations of blocks the root is in come first (outermost).
             let boxes = outer
                 .iter()
-                .map(|(node_id, deco)| (*node_id, deco, true, false))
-                .chain(stack.iter().filter_map(|entry| Some((entry.node_id, entry.decoration.as_ref()?, false, false))))
-                .chain(selection_deco.as_ref().map(|(owner, deco)| (*owner, &**deco, false, true)));
-            for (node_id, deco, is_outer, is_selection) in boxes {
-                let idx = match deco_boxes.iter().position(|d| d.node_id == node_id && d.selection == is_selection) {
+                .filter(|_| highlight_decorations_only.is_none())
+                .map(|(node_id, deco)| (*node_id, deco, true, None))
+                .chain(
+                    stack
+                        .iter()
+                        .filter(|_| highlight_decorations_only.is_none())
+                        .filter_map(|entry| Some((entry.node_id, entry.decoration.as_ref()?, false, None))),
+                )
+                .chain(selection_decos.iter().enumerate().map(|(layer_idx, (owner, deco))| (*owner, &**deco, false, Some(layer_idx))));
+            for (node_id, deco, is_outer, sel_layer) in boxes {
+                // pyro: for a highlight's own decoration, clamp the segment to the active
+                // highlight spans on this line so dotted/wavy phase starts at the highlighted
+                // stretch (WPT `highlight-text-decorations`, `css-target-text-decoration-001`).
+                let mut clamped_spans: SmallVec<[(f64, f64); 2]> = SmallVec::new();
+                if sel_layer.is_some()
+                    && let Some(spans) = highlight_spans.as_deref()
+                {
+                    for &(sx0, sx1) in spans {
+                        let x0 = run_x0.max(f64::from(sx0));
+                        let x1 = run_x1.min(f64::from(sx1));
+                        if x1 > x0 {
+                            clamped_spans.push((x0, x1));
+                        }
+                    }
+                    if clamped_spans.is_empty() {
+                        continue;
+                    }
+                } else {
+                    clamped_spans.push((run_x0, run_x1));
+                }
+                let idx = match deco_boxes.iter().position(|d| d.node_id == node_id && d.selection == sel_layer) {
                     Some(idx) => idx,
                     None => {
                         deco_boxes.push(LineDecoration {
                             node_id,
                             deco: deco.clone(),
-                            selection: is_selection,
+                            selection: sel_layer,
                             outer: is_outer,
                             segments: SmallVec::new(),
                             min_x: f64::INFINITY,
@@ -2155,9 +2241,11 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                     }
                 };
                 let acc = &mut deco_boxes[idx];
-                acc.min_x = acc.min_x.min(run_x0);
-                acc.max_x = acc.max_x.max(run_x1);
-                acc.segments.push((run_x0, run_x1, first_shadow..run_shadows.len()));
+                for &(seg_x0, seg_x1) in &clamped_spans {
+                    acc.min_x = acc.min_x.min(seg_x0);
+                    acc.max_x = acc.max_x.max(seg_x1);
+                    acc.segments.push((seg_x0, seg_x1, first_shadow..run_shadows.len()));
+                }
                 if acc.first.is_none() {
                     acc.first = Some(geometry.clone());
                 }
@@ -2186,12 +2274,12 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
         // decorations in that style's colour; WPT css-text-decor
         // `selection-pseudo-with-decoration-invalidation-001`).
         if highlighting {
-            for acc in deco_boxes.iter_mut().filter(|acc| !acc.selection) {
+            for acc in deco_boxes.iter_mut().filter(|acc| acc.selection.is_none()) {
                 let Some(highlight) = crate::highlight::highlight_of(doc, acc.node_id, highlights) else { continue };
                 let own_style = highlight.owner == Some(acc.node_id);
                 let recolour = acc.deco.current_color
                     || acc.deco.line == TextDecorationLine::LINE_THROUGH
-                    || highlight.decoration.is_some()
+                    || !highlight.decorations.is_empty()
                     || own_style;
                 // (A style of its own without a colour of its own, or `currentcolor`: the
                 // element's text colour.)
@@ -2247,7 +2335,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
 
         // pyro: what a glyph run draws: its glyphs in a colour (its own, or a shadow's) moved by
         // a transform.
-        let draw_run = |scene: &mut S, glyph_run: &parley::GlyphRun<'_, TextBrush>, paint: &RunPaint, shadow: Option<&TextShadow>, runs: &mut Option<Vec<crate::TextRun>>| {
+        let mut draw_run = |scene: &mut S, glyph_run: &parley::GlyphRun<'_, TextBrush>, paint: &RunPaint, shadow: Option<&TextShadow>, runs: &mut Option<Vec<crate::TextRun>>| {
             let run = glyph_run.run();
             // pyro: a colour font is drawn in the palette of the run's element (`font-palette`).
             let palette_font = crate::palette::palette_font(doc, glyph_run.style().brush.id, run.font());
@@ -2364,13 +2452,23 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                 None => {
                     // pyro: `-webkit-text-stroke`, an outline of the glyphs over their fill
                     // (centred on the outline, as Skia strokes; WPT css-text
-                    // `text-stroke-width-subpixel`).
-                    let stroke = doc.get_node(glyph_run.style().brush.id).and_then(|node| node.primary_styles()).and_then(|style| {
-                        let itext = style.get_inherited_text();
-                        let width = itext._webkit_text_stroke_width.to_f32_px();
-                        let color = itext._webkit_text_stroke_color.resolve_to_absolute(&style.clone_color()).as_srgb_color();
-                        (width > 0.0 && color.components[3] > 0.0).then_some((width, color))
-                    });
+                    // `text-stroke-width-subpixel`). Highlight styles override the originating
+                    // element's stroke (defaulting to none when undeclared).
+                    let highlight_stroke = if highlighting {
+                        crate::highlight::highlight_of(doc, glyph_run.style().brush.id, highlights)
+                            .and_then(|h| h.stroke)
+                    } else {
+                        None
+                    };
+                    let stroke = match highlight_stroke {
+                        Some(s) => s,
+                        None => doc.get_node(glyph_run.style().brush.id).and_then(|node| node.primary_styles()).and_then(|style| {
+                            let itext = style.get_inherited_text();
+                            let width = itext._webkit_text_stroke_width.to_f32_px();
+                            let color = itext._webkit_text_stroke_color.resolve_to_absolute(&style.clone_color()).as_srgb_color();
+                            (width > 0.0 && color.components[3] > 0.0).then_some((width, color))
+                        }),
+                    };
                     if fill_color.components[3] > 0.0 || runs.is_some() {
                         // Only drawn runs are recorded: the PDF matches each drawn glyph run to
                         // the next recorded one, so a run recorded but not drawn would stop the
@@ -2405,7 +2503,8 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
         // shadow were the line drawn again in its colour). Otherwise each run's shadows go right
         // before its glyphs (Chromium paints a text fragment's shadows right before it). Then the
         // underlines and overlines, the glyphs, and the line-throughs (CSS 2 Appendix E).
-        let layered = deco_boxes.iter().any(|deco| deco.segments.iter().any(|(_, _, shadows)| !shadows.is_empty()));
+        let layered = highlight_decorations_only.is_none()
+            && deco_boxes.iter().any(|deco| deco.segments.iter().any(|(_, _, shadows)| !shadows.is_empty()));
         if layered {
             // A box's line casts the shadows of the runs it covers.
             let layers = run_paints.iter().map(|paint| paint.shadows.len()).max().unwrap_or(0);
@@ -2418,18 +2517,20 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                 }
             }
         }
-        if !deco_boxes.is_empty() && !undecorated {
+        if !deco_boxes.is_empty() && !undecorated && highlight_decorations_only != Some(true) {
             flush(scene, DecorationPhase::UnderOver);
         }
-        for (glyph_run, paint) in glyph_runs.iter().zip(run_paints.iter()).filter(|(_, paint)| paint.drawn) {
-            if !layered {
-                for shadow in run_shadows[paint.shadows.clone()].iter().rev() {
-                    draw_run(scene, glyph_run, paint, Some(shadow), runs);
+        if highlight_decorations_only.is_none() {
+            for (glyph_run, paint) in glyph_runs.iter().zip(run_paints.iter()).filter(|(_, paint)| paint.drawn) {
+                if !layered {
+                    for shadow in run_shadows[paint.shadows.clone()].iter().rev() {
+                        draw_run(scene, glyph_run, paint, Some(shadow), runs);
+                    }
                 }
+                draw_run(scene, glyph_run, paint, None, runs);
             }
-            draw_run(scene, glyph_run, paint, None, runs);
         }
-        if !deco_boxes.is_empty() && !undecorated {
+        if !deco_boxes.is_empty() && !undecorated && highlight_decorations_only != Some(false) {
             flush(scene, DecorationPhase::LineThrough);
         }
     }

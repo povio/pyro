@@ -259,6 +259,10 @@ pub struct ResourceEntry {
     pub content_encoding: &'static str,
     pub render_blocking: bool,
     pub delivery_type: &'static str,
+    pub worker_router_evaluation_start: f64,
+    pub worker_cache_lookup_start: f64,
+    pub worker_matched_router_source: &'static str,
+    pub worker_final_router_source: &'static str,
     pub server_timing: Vec<crate::server_timing::Metric>,
 }
 
@@ -310,11 +314,28 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     let t = &r.timing;
     // A step never comes before the one it follows (clamped forward).
     let after = |floor: f64, t: Option<Instant>| t.map_or(floor, |t| ms(t).max(floor));
+    // Service Worker Static Routing API timing fields.
+    if let Some(eval_start) = t.worker_router_evaluation_start {
+        e.worker_router_evaluation_start = ms(eval_start).max(start).max(0.1);
+    }
+    if let Some(cache_start) = t.worker_cache_lookup_start {
+        e.worker_cache_lookup_start = ms(cache_start).max(e.worker_router_evaluation_start).max(start).max(0.1);
+    }
+    if let Some(matched) = t.worker_matched_router_source {
+        e.worker_matched_router_source = matched;
+    }
+    if let Some(final_src) = t.worker_final_router_source {
+        e.worker_final_router_source = final_src;
+    }
     // A service worker's fetch handling: `workerStart` lies between `startTime` and `fetchStart`
     // (and `redirectStart`), and is exposed whatever the Timing-Allow-Origin check says.
     if let Some(worker) = t.worker_start {
-        e.worker_start = ms(worker).max(start).max(0.1);
+        e.worker_start = ms(worker).max(e.worker_router_evaluation_start).max(start).max(0.1);
         e.fetch_start = e.worker_start;
+    } else if e.worker_cache_lookup_start > 0.0 {
+        e.fetch_start = e.fetch_start.max(e.worker_cache_lookup_start);
+    } else if e.worker_router_evaluation_start > 0.0 {
+        e.fetch_start = e.fetch_start.max(e.worker_router_evaluation_start);
     }
     if t.redirect_count > 0 {
         e.redirect_start = e.worker_start.max(start);
@@ -390,11 +411,16 @@ fn entry_with_clock(report: &FetchReport, ms: impl Fn(Instant) -> f64) -> Resour
     };
     e.delivery_type = if r.prefetched {
         "navigational-prefetch"
+    } else if t.worker_final_router_source == Some("cache") {
+        "cache-storage"
     } else if r.from_cache || t.revalidated {
         "cache"
     } else {
         ""
     };
+    if t.worker_final_router_source == Some("cache") {
+        e.fetch_start = e.response_start;
+    }
     e
 }
 
@@ -423,6 +449,12 @@ pub struct ResourceTimings {
     /// them, and so does every read of the timeline first, so a fetch whose
     /// end its consumer has seen is always in the timeline.
     inbox: Inbox,
+    /// URLs of in-flight preloads or speculative fetches that have been claimed
+    /// by a render-blocking element before their entry was recorded.
+    render_blocking_urls: RefCell<rustc_hash::FxHashSet<String>>,
+    /// Cross-origin TAO-fail nested navigation reports waiting for the child
+    /// navigable's `load` event (Resource Timing fallback timing info).
+    pending_nav_fallbacks: Arc<Mutex<Vec<FetchReport>>>,
 }
 
 type Inbox = Arc<Mutex<Vec<FetchReport>>>;
@@ -440,6 +472,8 @@ impl Default for ResourceTimings {
             registered: Cell::new(false),
             next_seq: Cell::new(1),
             inbox: Arc::default(),
+            render_blocking_urls: RefCell::new(rustc_hash::FxHashSet::default()),
+            pending_nav_fallbacks: Arc::default(),
         }
     }
 }
@@ -483,6 +517,7 @@ impl ResourceTimings {
         drop(self.listener.take());
         self.targets.borrow_mut().clear();
         drop(std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner())));
+        drop(std::mem::take(&mut *self.pending_nav_fallbacks.lock().unwrap_or_else(|e| e.into_inner())));
     }
 }
 
@@ -502,6 +537,59 @@ impl PageDom {
 
     pub fn resource_timings(&self) -> &ResourceTimings {
         &self.resource_timings
+    }
+
+    /// Marks the ResourceTiming entry for `url` as render-blocking when a
+    /// speculative fetch or `<link rel=preload>` is claimed by a render-blocking
+    /// element.
+    pub fn mark_resource_render_blocking(&self, url: &str) {
+        let rt = &self.resource_timings;
+        {
+            let mut inbox = rt.inbox.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(report) = inbox.iter_mut().rev().find(|r| r.url == url && !r.render_blocking) {
+                report.render_blocking = true;
+                return;
+            }
+        }
+        {
+            let mut buf = rt.buffer.borrow_mut();
+            if let Some(slot) = buf.iter_mut().rev().find(|e| e.name == url && !e.render_blocking) {
+                let mut updated = (**slot).clone();
+                updated.render_blocking = true;
+                *slot = Rc::new(updated);
+                return;
+            }
+        }
+        {
+            let mut sec = rt.secondary.borrow_mut();
+            if let Some(slot) = sec.iter_mut().rev().find(|e| e.name == url && !e.render_blocking) {
+                let mut updated = (**slot).clone();
+                updated.render_blocking = true;
+                *slot = Rc::new(updated);
+                return;
+            }
+        }
+        rt.render_blocking_urls.borrow_mut().insert(url.to_owned());
+    }
+
+    /// Emits a deferred cross-origin TAO-fail nested navigation ResourceTiming
+    /// entry now that the child navigable's `load` event has fired.
+    pub fn flush_nav_fallback_timing(self: &Rc<Self>, url: &str) -> bool {
+        let report = {
+            let mut pending = self.resource_timings.pending_nav_fallbacks.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(idx) = pending.iter().position(|r| r.url == url) {
+                Some(pending.remove(idx))
+            } else {
+                None
+            }
+        };
+        if let Some(mut report) = report {
+            report.end = Instant::now();
+            self.add_resource_timing(&report);
+            true
+        } else {
+            false
+        }
     }
 
     /// Queues the report of a fetch that ended on this thread: a task adds
@@ -542,12 +630,20 @@ impl PageDom {
     /// Adds the entry of a finished fetch of this document (Resource Timing
     /// "mark resource timing"). Only HTTP(S) fetches have one.
     pub fn add_resource_timing(self: &Rc<Self>, report: &FetchReport) {
-        if self.is_disposed() || !(report.url.starts_with("http:") || report.url.starts_with("https:")) {
+        if self.is_disposed()
+            || !(report.url.starts_with("http:")
+                || report.url.starts_with("https:")
+                || report.url.starts_with("uuid-in-package:")
+                || report.url.starts_with("urn:uuid:"))
+        {
             return;
         }
         let Some(clock) = self.clock_for_entries() else { return };
         let rt = &self.resource_timings;
         let mut entry = entry_with_clock(report, |at| clock(at));
+        if !entry.render_blocking && rt.render_blocking_urls.borrow_mut().remove(&report.url) {
+            entry.render_blocking = true;
+        }
         if !entry.server_timing.is_empty() && !self.exposes_server_timing() {
             entry.server_timing.clear();
         }
@@ -652,7 +748,7 @@ fn timed_sink_with(
     post: bool,
     mut sink: ResponseSink,
 ) -> ResponseSink {
-    if !matches!(url.scheme(), "http" | "https") || page.is_disposed() {
+    if !matches!(url.scheme(), "http" | "https" | "uuid-in-package" | "urn") || page.is_disposed() {
         return sink;
     }
     let Some(poster) = page.remote_poster() else { return sink };
@@ -661,12 +757,14 @@ fn timed_sink_with(
     }
     let page_id = page.id();
     let inbox = page.resource_timings.inbox.clone();
+    let pending_nav_fallbacks = page.resource_timings.pending_nav_fallbacks.clone();
+    let page_origin = page.document_url_parsed().map_or_else(|| "null".to_owned(), |u| u.origin().ascii_serialization());
     // A navigation's response is the frame's, not the document's: another
     // origin's (or one reached through another origin) keeps its status and
     // type to itself.
-    let navigation_origin = matches!(initiator, Initiator::Iframe | Initiator::Frame)
-        .then(|| page.document_url_parsed().map_or_else(|| "null".to_owned(), |u| u.origin().ascii_serialization()));
+    let navigation_origin = matches!(initiator, Initiator::Iframe | Initiator::Frame).then(|| page_origin.clone());
     let start = Instant::now();
+    let mut defer_to_load = false;
     let mut report = Some(FetchReport {
         url: url.as_str().to_owned(),
         initiator,
@@ -698,6 +796,25 @@ fn timed_sink_with(
                 }
                 if let Some(report) = report.as_mut() {
                     let mut response = ReportedResponse::of(head);
+                    let status = head.status.as_u16();
+                    let is_cross_origin =
+                        head.timing.cross_origin_redirect || head.url.origin().ascii_serialization() != page_origin;
+                    let is_nested_nav = match initiator {
+                        Initiator::Iframe | Initiator::Frame => (200..300).contains(&status) && status != 204 && status != 205,
+                        Initiator::Object | Initiator::Embed => {
+                            (200..300).contains(&status)
+                                && status != 204
+                                && status != 205
+                                && matches!(
+                                    head.mime.as_str(),
+                                    "text/html" | "application/xhtml+xml" | "text/plain" | "image/svg+xml" | "text/xml" | "application/xml"
+                                )
+                        }
+                        _ => false,
+                    };
+                    if is_nested_nav && is_cross_origin && head.timing.timing_allow_failed {
+                        defer_to_load = true;
+                    }
                     if navigation_origin.as_ref().is_some_and(|origin| {
                         head.timing.cross_origin_redirect || head.url.origin().ascii_serialization() != *origin
                     }) {
@@ -711,11 +828,16 @@ fn timed_sink_with(
             ResponseEvent::Finished { encoded_len, decoded_len } => {
                 if let Some(mut report) = report.take() {
                     report.end = Instant::now();
-                    if let Some(r) = report.response.as_mut() {
-                        r.encoded = *encoded_len;
-                        r.decoded = *decoded_len;
+                    if defer_to_load {
+                        report.response = None;
+                        pending_nav_fallbacks.lock().unwrap_or_else(|e| e.into_inner()).push(report);
+                    } else {
+                        if let Some(r) = report.response.as_mut() {
+                            r.encoded = *encoded_len;
+                            r.decoded = *decoded_len;
+                        }
+                        post_report(post.then_some(&poster), &inbox, page_id, report);
                     }
-                    post_report(post.then_some(&poster), &inbox, page_id, report);
                 }
             }
             ResponseEvent::Failed(error) => {
@@ -754,6 +876,70 @@ fn post_report(poster: Option<&crate::page::RemotePoster>, inbox: &Inbox, page_i
             }
         }));
     }
+}
+
+pub(crate) fn push_report(page: &Rc<PageDom>, report: FetchReport) {
+    page.resource_timings.inbox.lock().unwrap_or_else(|e| e.into_inner()).push(report);
+    page.add_finished_fetches();
+}
+
+/// Wraps `sink` to record a `FetchReport` and pass it to `on_report` when the fetch completes
+/// (used for dedicated worker main scripts, whose entry belongs to the creator's timeline).
+pub(crate) fn timed_sink_callback(
+    initiator: Initiator,
+    url: &pyro_net::Url,
+    on_report: impl FnOnce(FetchReport) + Send + 'static,
+    mut sink: ResponseSink,
+) -> ResponseSink {
+    if !matches!(url.scheme(), "http" | "https") {
+        return sink;
+    }
+    let start = Instant::now();
+    let mut report = Some(FetchReport {
+        url: url.as_str().to_owned(),
+        initiator,
+        start,
+        end: start,
+        response: None,
+        render_blocking: false,
+    });
+    let mut on_report = Some(on_report);
+    Box::new(move |event| {
+        match &event {
+            ResponseEvent::Response(head) => {
+                if let Some(report) = report.as_mut() {
+                    report.response = Some(ReportedResponse::of(head));
+                }
+            }
+            ResponseEvent::Finished { encoded_len, decoded_len } => {
+                if let Some(mut report) = report.take() {
+                    report.end = Instant::now();
+                    if let Some(r) = report.response.as_mut() {
+                        r.encoded = *encoded_len;
+                        r.decoded = *decoded_len;
+                    }
+                    if let Some(cb) = on_report.take() {
+                        cb(report);
+                    }
+                }
+            }
+            ResponseEvent::Failed(error) => {
+                if let Some(mut report) = report.take() {
+                    if *error != pyro_net::NetError::Aborted {
+                        report.end = Instant::now();
+                        if !matches!(error, pyro_net::NetError::Decode(_)) {
+                            report.response = None;
+                        }
+                        if let Some(cb) = on_report.take() {
+                            cb(report);
+                        }
+                    }
+                }
+            }
+            ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. } | ResponseEvent::Data(_) => {}
+        }
+        sink(event)
+    })
 }
 
 /// `onresourcetimingbufferfull` of a `Performance` object (`target`).

@@ -1,6 +1,11 @@
-//! Local media source attachment and presentation of the retained coded frames.
+//! Local and DedicatedWorker media source attachment and presentation of the retained coded frames.
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
 use super::*;
-use pyro_media::mse_buffer::{CodedBuffer, TrackBuffer};
+use crate::media_source::{SharedBuffer, WorkerSourceBridge, WorkerUpdate};
+use pyro_media::mse_buffer::TrackBuffer;
 use pyro_media::video::{Frame, PacketConfig, PacketPixels};
 
 pub(super) struct Source {
@@ -39,11 +44,11 @@ pub(crate) fn revoke(page: &Rc<PageDom>, url: &str) {
 
 #[derive(Default)]
 pub(super) struct Presentation {
-    video_buffer: Option<Rc<RefCell<CodedBuffer>>>,
-    audio_buffer: Option<Rc<RefCell<CodedBuffer>>>,
+    video_buffer: Option<SharedBuffer>,
+    audio_buffer: Option<SharedBuffer>,
     frame: Option<Frame>,
     audio: Option<(f64, pyro_media::audio::Decoded)>,
-    decoder: Option<(usize, Rc<pyro_media::mse::Track>, pyro_media::audio::packet::PacketDecoder)>,
+    decoder: Option<(usize, Arc<pyro_media::mse::Track>, pyro_media::audio::packet::PacketDecoder)>,
     /// EME: the keys of the element's `MediaKeys`, which its Common Encryption samples decrypt with.
     keys: Option<crate::eme::SharedKeys>,
 }
@@ -89,7 +94,16 @@ impl Presentation {
     /// frame is at 3.2983333 s, and data that starts a frame after a truncated duration is reached.
     pub(super) fn seek_fudge(&self) -> f64 {
         let buffers = self.video_buffer.iter().chain(self.audio_buffer.iter());
-        buffers.flat_map(|b| b.borrow().track_buffers().iter().map(|t| t.fudge_room()).collect::<Vec<_>>()).fold(0., f64::max)
+        buffers
+            .flat_map(|b| {
+                b.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .track_buffers()
+                    .iter()
+                    .map(|t| t.fudge_room())
+                    .collect::<Vec<_>>()
+            })
+            .fold(0., f64::max)
     }
 
     pub(super) fn set_keys(&mut self, keys: Option<crate::eme::SharedKeys>) {
@@ -106,7 +120,7 @@ impl Presentation {
         tracks.into_iter().any(|buffer| {
             // Clear playback: a track whose configuration has no `protection` has no protected sample,
             // so the position lookup below (a linear scan in a gap) is skipped.
-            buffer.borrow().track_buffers().iter().filter(|track| track.track().protection.is_some()).any(|track| {
+            buffer.lock().unwrap_or_else(|e| e.into_inner()).track_buffers().iter().filter(|track| track.track().protection.is_some()).any(|track| {
                 let samples = track.samples();
                 // Within the start fudge of the first buffered range the position precedes its first sample.
                 let at = index_at(track, t).or_else(|| {
@@ -123,7 +137,7 @@ impl Presentation {
     /// waiting in a gap, retain the dimensions of the preceding coded picture.
     pub(super) fn dimensions(&self, time: f64) -> (u32, u32) {
         for buffer in self.video_buffer.iter() {
-            let buffer = buffer.borrow();
+            let buffer = buffer.lock().unwrap_or_else(|e| e.into_inner());
             if let Some(track) = buffer.track_buffers().iter().find(|t| t.track().width > 0) {
                 let samples = track.samples();
                 let sample = samples
@@ -140,7 +154,7 @@ impl Presentation {
 
     pub(super) fn frame(&mut self, t: f64) -> Option<Frame> {
         for b in self.video_buffer.iter() {
-            let b = b.borrow();
+            let b = b.lock().unwrap_or_else(|e| e.into_inner());
             for track in b.track_buffers().iter().filter(|tr| tr.track().width > 0) {
                 let Some(i) = index_at(track, t) else { continue };
                 let samples = track.samples();
@@ -149,12 +163,12 @@ impl Presentation {
                     return Some(frame.clone());
                 }
                 let start =
-                    (0..=i).rev().find(|&n| samples[n].sample.key && Rc::ptr_eq(&samples[n].config, &target.config))?;
+                    (0..=i).rev().find(|&n| samples[n].sample.key && Arc::ptr_eq(&samples[n].config, &target.config))?;
                 let desc = (!target.config.description.is_empty()).then_some(&target.config.description[..]);
                 let mut decoder = PacketConfig::parse(&target.config.codec, desc)?.decoder()?;
                 let mut decoded = None;
                 for (j, s) in
-                    samples.iter().enumerate().skip(start).take_while(|(_, s)| Rc::ptr_eq(&s.config, &target.config))
+                    samples.iter().enumerate().skip(start).take_while(|(_, s)| Arc::ptr_eq(&s.config, &target.config))
                 {
                     let data = clear_data(&s.sample, self.keys.as_ref())?;
                     decoded = decoder.decode(&data, j as u64).ok()?.into_iter().find(|f| f.tag == i as u64);
@@ -178,7 +192,7 @@ impl Presentation {
     pub(super) fn audio_at(&mut self, t: f64, seeking: bool) {
         use pyro_media::audio::packet::{PacketAudio, PacketDecoder};
         for buffer in self.audio_buffer.iter() {
-            let buffer = buffer.borrow();
+            let buffer = buffer.lock().unwrap_or_else(|e| e.into_inner());
             for track in buffer.track_buffers().iter().filter(|tr| tr.track().sample_rate > 0) {
                 let Some(i) = index_at(track, t) else { continue };
                 let samples = track.samples();
@@ -187,7 +201,7 @@ impl Presentation {
                     return;
                 }
                 let (start, mut decoder) = match self.decoder.take() {
-                    Some((next, config, decoder)) if !seeking && next <= i && Rc::ptr_eq(&config, c) => (next, decoder),
+                    Some((next, config, decoder)) if !seeking && next <= i && Arc::ptr_eq(&config, c) => (next, decoder),
                     _ => {
                         let desc = (!c.description.is_empty()).then_some(&c.description[..]);
                         let Ok(decoder) = PacketDecoder::new(&c.codec, c.sample_rate, c.channels, desc)
@@ -199,7 +213,7 @@ impl Presentation {
                     }
                 };
                 for s in &samples[start..=i] {
-                    if !Rc::ptr_eq(&s.config, c) {
+                    if !Arc::ptr_eq(&s.config, c) {
                         continue;
                     }
                     let Some(data) = clear_data(&s.sample, self.keys.as_ref()) else { continue };
@@ -218,8 +232,21 @@ impl Presentation {
     }
 }
 
+enum AttachmentSource {
+    Local(Rc<Source>),
+    Worker { id: u64, bridge: Arc<WorkerSourceBridge> },
+}
+
+static NEXT_WORKER_ATTACH_ID: AtomicU64 = AtomicU64::new(1);
+
+thread_local! {
+    /// Active main-thread media elements attached to DedicatedWorker `MediaSource`s.
+    static WORKER_ATTACHMENTS: RefCell<HashMap<u64, (std::rc::Weak<PageDom>, NodeId, u32)>> =
+        RefCell::new(HashMap::new());
+}
+
 pub(super) struct Attachment {
-    source: Rc<Source>,
+    source: AttachmentSource,
     pub(super) presentation: Presentation,
     pub(super) buffered: Vec<(f64, f64)>,
     pub(super) seekable: Vec<(f64, f64)>,
@@ -246,11 +273,19 @@ impl Attachment {
     }
 
     pub(super) fn detach(self) {
-        if let Some(realm) = self.source.realm.upgrade() {
-            if let Ok(s) = realm.scope() {
-                if let Some(o) = self.source.wrapper.get(&s).as_object() {
-                    let _ = crate::media_source::detach(&s, o);
+        match self.source {
+            AttachmentSource::Local(source) => {
+                if let Some(realm) = source.realm.upgrade() {
+                    if let Ok(s) = realm.scope() {
+                        if let Some(o) = source.wrapper.get(&s).as_object() {
+                            let _ = crate::media_source::detach(&s, o);
+                        }
+                    }
                 }
+            }
+            AttachmentSource::Worker { id, bridge } => {
+                WORKER_ATTACHMENTS.with(|m| m.borrow_mut().remove(&id));
+                bridge.detach_from_main();
             }
         }
     }
@@ -260,6 +295,167 @@ fn ranges(v: Value<'_>) -> JsResult<Vec<(f64, f64)>> {
     let a = v.as_object().ok_or(JsError::ContextDestroyed)?;
     let len = a.get_atom("length")?.to_number()? as u32;
     (0..len / 2).map(|i| Ok((a.get_index(i * 2)?.to_number()?, a.get_index(i * 2 + 1)?.to_number()?))).collect()
+}
+
+fn apply_update(p: &Rc<PageDom>, node: NodeId, gen: u32, update: WorkerUpdate) {
+    if p.is_disposed() || peek(p, node, |st| st.generation != gen || st.mse.is_none()) {
+        return;
+    }
+    let WorkerUpdate { status, duration, buffered, seekable, metadata, ended, buffers, encrypted } = update;
+    let video_buffer = buffers
+        .iter()
+        .find(|b| b.lock().unwrap_or_else(|e| e.into_inner()).track_buffers().iter().any(|t| t.track().width > 0))
+        .cloned();
+    let audio_buffer = buffers
+        .iter()
+        .find(|b| b.lock().unwrap_or_else(|e| e.into_inner()).track_buffers().iter().any(|t| t.track().sample_rate > 0))
+        .cloned();
+    let t = now(p);
+    let mut events = Vec::new();
+    let mut source_failed = false;
+    with(p, node, |st| {
+        st.fold(t);
+        let keys = st.keys.clone();
+        let m = st.mse.as_mut().unwrap();
+        m.buffered = buffered;
+        m.seekable = seekable;
+        m.ended = ended;
+        m.presentation = Presentation { video_buffer, audio_buffer, keys, ..Default::default() };
+        if duration != st.duration && !(duration.is_nan() && st.duration.is_nan()) {
+            st.duration = duration;
+            events.push("durationchange");
+        }
+        if metadata && st.ready == HAVE_NOTHING {
+            st.ready = HAVE_METADATA;
+            events.push("loadedmetadata");
+        }
+        if (status == "decode" || status == "network") && st.error.is_none() {
+            st.error_serial = st.error_serial.wrapping_add(1);
+            source_failed = st.ready == HAVE_NOTHING;
+            st.error = Some((
+                if source_failed {
+                    4
+                } else if status == "decode" {
+                    3
+                } else {
+                    2
+                },
+                "MediaSource end of stream error",
+                st.error_serial,
+            ));
+            events.push("error");
+        }
+    });
+    for (init_data_type, init_data) in encrypted {
+        queue(p, node, gen, move |p| crate::eme::fire_encrypted(p, node, init_data_type, &init_data));
+    }
+    let initialized = events.contains(&"loadedmetadata");
+    let truncated = events.contains(&"durationchange")
+        && peek(p, node, |st| st.ready >= HAVE_METADATA && duration.is_finite() && st.position > duration);
+    for event in events {
+        queue_event(p, node, gen, event);
+    }
+    if source_failed {
+        queue(p, node, gen, move |p| {
+            if let Some(attachment) = with(p, node, |st| st.mse.take()) {
+                attachment.detach();
+            }
+        });
+        return;
+    }
+    if truncated {
+        seek(p, node, duration);
+    } else if initialized {
+        let start = with(p, node, |st| std::mem::take(&mut st.default_start));
+        if start != 0. {
+            seek(p, node, start);
+        }
+    }
+    refresh(p, node);
+}
+
+fn handle_worker_termination(id: u64) {
+    let entry = WORKER_ATTACHMENTS.with(|m| m.borrow_mut().remove(&id));
+    let Some((weak, node, gen)) = entry else { return };
+    let Some(p) = weak.upgrade() else { return };
+    if p.is_disposed() || peek(&p, node, |st| st.generation != gen || st.mse.is_none()) {
+        return;
+    }
+    let (should_error, detach_now) = with(&p, node, |st| {
+        let Some(m) = st.mse.as_ref() else { return (false, false) };
+        if st.ready == HAVE_NOTHING {
+            if st.error.is_none() {
+                st.error_serial = st.error_serial.wrapping_add(1);
+                st.network = NETWORK_NO_SOURCE;
+                st.error = Some((4, "DedicatedWorker terminated before MediaSource opened", st.error_serial));
+                return (true, true);
+            }
+            return (false, true);
+        }
+        if !m.ended && st.error.is_none() {
+            st.error_serial = st.error_serial.wrapping_add(1);
+            st.error = Some((3, "DedicatedWorker terminated during playback", st.error_serial));
+            return (true, false);
+        }
+        (false, false)
+    });
+    if detach_now {
+        with(&p, node, |st| st.mse.take());
+    }
+    if should_error {
+        queue_event(&p, node, gen, "error");
+        let plays = with(&p, node, |st| std::mem::take(&mut st.pending_play));
+        reject_all(plays, "NotSupportedError", "The element has no supported sources.");
+    }
+}
+
+pub(super) fn attach_handle(page: &Rc<PageDom>, node: NodeId, gen: u32, bridge: Arc<WorkerSourceBridge>) -> bool {
+    let Some(main_poster) = page.hooks().and_then(|h| h.remote_poster()) else {
+        return false;
+    };
+    let id = NEXT_WORKER_ATTACH_ID.fetch_add(1, Ordering::Relaxed);
+    {
+        let mut guard = bridge.state.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.attached || !guard.worker_alive {
+            return false;
+        }
+        guard.attached = true;
+        let poster = main_poster.clone();
+        guard.to_main = Some(Box::new(move |update| {
+            poster(Box::new(move || match update {
+                Some(u) => {
+                    let entry = WORKER_ATTACHMENTS.with(|m| m.borrow().get(&id).cloned());
+                    if let Some((weak, node, gen)) = entry {
+                        if let Some(p) = weak.upgrade() {
+                            apply_update(&p, node, gen, u);
+                        }
+                    }
+                }
+                None => handle_worker_termination(id),
+            }));
+        }));
+    }
+    WORKER_ATTACHMENTS.with(|m| m.borrow_mut().insert(id, (Rc::downgrade(page), node, gen)));
+    with(page, node, |st| {
+        st.mse = Some(Attachment {
+            source: AttachmentSource::Worker { id, bridge: bridge.clone() },
+            presentation: Default::default(),
+            buffered: vec![],
+            seekable: vec![],
+            ended: false,
+            loaded_data: false,
+            waiting_key: false,
+        });
+        st.network = NETWORK_LOADING;
+    });
+    set_delaying(page, node, false);
+    {
+        let guard = bridge.state.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cb) = guard.to_worker.as_ref() {
+            cb(true);
+        }
+    }
+    true
 }
 
 pub(super) fn attach(page: &Rc<PageDom>, node: NodeId, gen: u32, url: &str) -> Option<bool> {
@@ -273,9 +469,6 @@ pub(super) fn attach(page: &Rc<PageDom>, node: NodeId, gen: u32, url: &str) -> O
         let weak_source = Rc::downgrade(&source);
         let cb = s.function("mediaSourceChanged", move |s, _, a| {
             let (Some(p), Some(source)) = (weak.upgrade(), weak_source.upgrade()) else { return Ok(s.undefined()) };
-            if p.is_disposed() || peek(&p, node, |st| st.generation != gen || st.mse.is_none()) {
-                return Ok(s.undefined());
-            }
             let status = a.get(0).to_string()?;
             let duration = a.get(1).to_number()?;
             let buffered = ranges(a.get(2))?;
@@ -285,85 +478,17 @@ pub(super) fn attach(page: &Rc<PageDom>, node: NodeId, gen: u32, url: &str) -> O
             let object = source.wrapper.get(s).as_object().ok_or(JsError::ContextDestroyed)?;
             let buffers = crate::media_source::presentation(s, object)?;
             let encrypted = crate::media_source::take_encrypted(s, object)?;
-            // The controller admits one video and one audio track across its
-            // SourceBuffers. A multiplexed buffer can supply both.
-            let video_buffer =
-                buffers.iter().find(|b| b.borrow().track_buffers().iter().any(|t| t.track().width > 0)).cloned();
-            let audio_buffer =
-                buffers.iter().find(|b| b.borrow().track_buffers().iter().any(|t| t.track().sample_rate > 0)).cloned();
-            let t = now(&p);
-            let mut events = Vec::new();
-            // MSE "end of stream" with an error while the element is at HAVE_NOTHING: the
-            // dedicated media source failure steps (MEDIA_ERR_SRC_NOT_SUPPORTED, then the
-            // source is detached and closes).
-            let mut source_failed = false;
-            with(&p, node, |st| {
-                st.fold(t);
-                let keys = st.keys.clone();
-                let m = st.mse.as_mut().unwrap();
-                m.buffered = buffered;
-                m.seekable = seekable;
-                m.ended = ended;
-                m.presentation = Presentation { video_buffer, audio_buffer, keys, ..Default::default() };
-                if duration != st.duration && !(duration.is_nan() && st.duration.is_nan()) {
-                    st.duration = duration;
-                    events.push("durationchange");
-                }
-                if metadata && st.ready == HAVE_NOTHING {
-                    st.ready = HAVE_METADATA;
-                    events.push("loadedmetadata");
-                }
-                // The end-of-stream error is reported once per load: later
-                // notifications still carry the source's error status.
-                if (status == "decode" || status == "network") && st.error.is_none() {
-                    st.error_serial = st.error_serial.wrapping_add(1);
-                    source_failed = st.ready == HAVE_NOTHING;
-                    st.error = Some((
-                        if source_failed {
-                            4
-                        } else if status == "decode" {
-                            3
-                        } else {
-                            2
-                        },
-                        "MediaSource end of stream error",
-                        st.error_serial,
-                    ));
-                    events.push("error");
-                }
-            });
-            // EME "initialization data encountered" (init segments carrying protection information).
-            for (init_data_type, init_data) in encrypted {
-                queue(&p, node, gen, move |p| crate::eme::fire_encrypted(p, node, init_data_type, &init_data));
-            }
-            let initialized = events.contains(&"loadedmetadata");
-            let truncated = events.contains(&"durationchange")
-                && peek(&p, node, |st| st.ready >= HAVE_METADATA && duration.is_finite() && st.position > duration);
-            for event in events {
-                queue_event(&p, node, gen, event);
-            }
-            if source_failed {
-                queue(&p, node, gen, move |p| {
-                    if let Some(attachment) = with(p, node, |st| st.mse.take()) {
-                        attachment.detach();
-                    }
-                });
-                return Ok(s.undefined());
-            }
-            if truncated {
-                seek(&p, node, duration);
-            } else if initialized {
-                let start = with(&p, node, |st| std::mem::take(&mut st.default_start));
-                if start != 0. {
-                    seek(&p, node, start);
-                }
-            }
-            refresh(&p, node);
+            apply_update(
+                &p,
+                node,
+                gen,
+                WorkerUpdate { status, duration, buffered, seekable, metadata, ended, buffers, encrypted },
+            );
             Ok(s.undefined())
         })?;
         with(page, node, |st| {
             st.mse = Some(Attachment {
-                source: source.clone(),
+                source: AttachmentSource::Local(source.clone()),
                 presentation: Default::default(),
                 buffered: vec![],
                 seekable: vec![],

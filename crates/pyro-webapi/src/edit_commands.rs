@@ -340,12 +340,23 @@ pub(crate) struct Flat {
     /// Ranges of `units` from text whose white space collapses; copying shows a run of it as
     /// one space.
     collapsible: Vec<(u32, u32)>,
+    /// When true, non-editable elements (`contenteditable="false"`) inside an editing host are
+    /// treated as opaque `OBJECT` atoms rather than descending into their text.
+    editable_only: bool,
 }
 
 impl Flat {
     pub(crate) fn build(page: &PageDom, scope: NodeId) -> Flat {
+        Self::build_with(page, scope, false)
+    }
+
+    pub(crate) fn build_editable(page: &PageDom, scope: NodeId, editable_only: bool) -> Flat {
+        Self::build_with(page, scope, editable_only)
+    }
+
+    fn build_with(page: &PageDom, scope: NodeId, editable_only: bool) -> Flat {
         let dom = page.dom.borrow();
-        let mut flat = Flat { units: Vec::new(), texts: Vec::new(), marks: Vec::new(), seps: Vec::new(), collapsible: Vec::new() };
+        let mut flat = Flat { units: Vec::new(), texts: Vec::new(), marks: Vec::new(), seps: Vec::new(), collapsible: Vec::new(), editable_only };
         flat.walk(page, &dom, scope);
         flat
     }
@@ -402,11 +413,17 @@ impl Flat {
                             self.units.push(LINE);
                         }
                         "script" | "style" | "template" | "noscript" | "head" | "title" | "meta" | "link" => {}
+                        _ if self.editable_only && !editing::is_editable(dom, child) => {
+                            self.marks.push((self.units.len() as u32, (node, index as u32)));
+                            self.units.push(OBJECT);
+                            self.marks.push((self.units.len() as u32, (node, index as u32 + 1)));
+                        }
                         _ if !editing::is_container(dom, child)
                             || matches!(name.as_str(), "textarea" | "select" | "button") =>
                         {
                             self.marks.push((self.units.len() as u32, (node, index as u32)));
                             self.units.push(OBJECT);
+                            self.marks.push((self.units.len() as u32, (node, index as u32 + 1)));
                         }
                         _ if editing::is_block(dom, child) => {
                             self.sep();
@@ -474,7 +491,11 @@ impl Flat {
     fn text(&self, a: u32, b: u32) -> String {
         let mut b = (b as usize).min(self.units.len());
         let a = (a as usize).min(b);
-        // A selection ending at the end of a block does not take the block's line break.
+        // Skip trailing replaced-element OBJECT markers outside the selected block, then drop
+        // a block-boundary line break at the end of the selection.
+        while b > a && self.units[b - 1] == OBJECT {
+            b -= 1;
+        }
         if b > a && self.seps.binary_search(&(b as u32 - 1)).is_ok() {
             b -= 1;
         }
@@ -742,7 +763,8 @@ fn moved_selection(
         let p = editing::step(&dom, scope, focus, forward);
         return Some((if extend { anchor } else { p }, p));
     }
-    let flat = Flat::build(page, scope);
+    let editable = editing::editing_host(&page.dom.borrow(), anchor.0).is_some();
+    let flat = Flat::build_editable(page, scope, editable);
     let from = if extend { focus } else { collapsed_to };
     let pos = flat.pos_of(&page.dom.borrow(), from) as usize;
     let t = target(&flat.units, pos, forward, gran) as u32;
@@ -776,7 +798,7 @@ pub(crate) fn host_delete(page: &Rc<PageDom>, host: NodeId, forward: bool, gran:
     let (a, b) = if non_collapsed {
         (start, end)
     } else {
-        let flat = Flat::build(page, host);
+        let flat = Flat::build_editable(page, host, true);
         let pos = flat.pos_of(&page.dom.borrow(), start) as usize;
         let t = target(&flat.units, pos, forward, gran) as u32;
         let Some(p) = flat.point_at(t, !forward) else { return };
@@ -824,6 +846,82 @@ pub(crate) fn selection_text(page: &PageDom, start: Point, end: Point) -> String
     let flat = Flat::build(page, scope);
     let dom = page.dom.borrow();
     flat.text(flat.pos_of(&dom, start), flat.pos_of(&dom, end))
+}
+
+/// WebKit/Blink `Range.prototype.expand(unit)`: expands `[start, end]` within its own root tree
+/// (never crossing shadow boundaries) to the given unit (`character`, `word`, `sentence`, `block`,
+/// `document`).
+pub(crate) fn expand_range(page: &PageDom, start: Point, end: Point, unit: &str) -> Option<(Point, Point)> {
+    let scope = {
+        let dom = page.dom.borrow();
+        let el = if dom.element(start.0).is_ok() { Some(start.0) } else { dom.parent_element(start.0).ok().flatten() };
+        if el.is_some_and(|e| !page.layout().is_visible(&dom, e)) {
+            return None;
+        }
+        let root = dom.root_node(start.0, false).ok()?;
+        if dom.node_type(root).ok() == Some(NodeType::Document) {
+            dom.body(root).ok().flatten().or_else(|| dom.document_element(root).ok().flatten()).unwrap_or(root)
+        } else {
+            root
+        }
+    };
+    let flat = Flat::build(page, scope);
+    if flat.units.is_empty() {
+        return None;
+    }
+    let dom = page.dom.borrow();
+    let a = flat.pos_of(&dom, start) as usize;
+    let b = flat.pos_of(&dom, end) as usize;
+    let len = flat.units.len();
+    let (na, nb) = match unit.to_ascii_lowercase().as_str() {
+        "document" => (0, len),
+        "block" => {
+            let mut s = a.min(len);
+            while s > 0 && flat.units[s - 1] != PARA {
+                s -= 1;
+            }
+            let mut e = b.min(len);
+            while e < len && flat.units[e] != PARA {
+                e += 1;
+            }
+            (s, e)
+        }
+        "sentence" => {
+            let is_end = |u: u16| matches!(u, 0x2E | 0x21 | 0x3F); // '.', '!', '?'
+            let mut s = a.min(len);
+            while s > 0 && flat.units[s - 1] != PARA && flat.units[s - 1] != OBJECT {
+                if s >= 2 && is_end(flat.units[s - 2]) && flat.units[s - 1] == 0x20 {
+                    break;
+                }
+                s -= 1;
+            }
+            let mut e = b.min(len);
+            while e < len && flat.units[e] != PARA && flat.units[e] != OBJECT {
+                let u = flat.units[e];
+                e += 1;
+                if is_end(u) {
+                    break;
+                }
+            }
+            while s < e && is_space(flat.units[s]) {
+                s += 1;
+            }
+            while e > s && is_space(flat.units[e - 1]) {
+                e -= 1;
+            }
+            (s, e)
+        }
+        "word" => {
+            let (ws, _) = word_around(&flat.units, a.min(len));
+            let (_, we) = word_around(&flat.units, b.min(len));
+            (ws.min(a), we.max(b))
+        }
+        "character" => (a.min(len), if a == b && b < len { b + 1 } else { b.min(len) }),
+        _ => return None,
+    };
+    let ns = flat.point_at(na as u32, true)?;
+    let ne = flat.point_at(nb as u32, false)?;
+    Some((ns, ne))
 }
 
 /// Selects the document's content (Ctrl/Cmd+A outside editable content).

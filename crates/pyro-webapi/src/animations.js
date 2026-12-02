@@ -818,20 +818,24 @@
       const m = /^([+-]?(?:\d+\.?\d*|\.\d+)(?:e[+-]?\d+)?)(%|px)$/i.exec(t);
       if (m) return [Number(m[1]), m[2] === '%' ? 'percent' : 'px'];
       if (/^[+-]?0$/.test(t)) return [0, 'px'];
-      // A sum of terms in one unit (`calc(60% + 40%)`) is that unit's value; a mixed one has no
-      // CSSUnitValue to be.
+      // A sum of terms in percent and/or px (`calc(60% + 40%)` or `calc(10px + 10%)`).
       const calc = /^calc\((.*)\)$/i.exec(t);
       if (calc) {
         const terms = calc[1].trim().replace(/\s+([+-])\s+/g, ' $1 ').split(/\s+(?=[+-] )/);
-        let total = 0, unit = null;
+        let pct = 0, px = 0, hasPct = false, hasPx = false;
         for (const term of terms) {
           const sign = term.startsWith('- ') ? -1 : 1;
           const one = lp(term.replace(/^[+-] /, ''));
-          if (one === null || (unit !== null && unit !== one[1])) return null;
-          unit = one[1];
-          total += sign * one[0];
+          if (one === null) return null;
+          if (one[1] === 'percent') { pct += sign * one[0]; hasPct = true; }
+          else if (one[1] === 'px') { px += sign * one[0]; hasPx = true; }
+          else if (one[1] === 'calc') { pct += sign * one[0]; px += sign * one[2]; hasPct = true; hasPx = true; }
+          else return null;
         }
-        return unit === null ? null : [total, unit];
+        if (hasPct && hasPx) return [pct, 'calc', px];
+        if (hasPct) return [pct, 'percent'];
+        if (hasPx) return [px, 'px'];
+        return null;
       }
       return null;
     };
@@ -873,6 +877,9 @@
   }
   function rangeValue(r) {
     if (r === 'normal') return 'normal';
+    if (r.offset[1] === 'calc' && typeof CSSMathSum === 'function') {
+      return { rangeName: r.rangeName, offset: new CSSMathSum(new CSSUnitValue(r.offset[0], 'percent'), new CSSUnitValue(r.offset[2], 'px')) };
+    }
     return { rangeName: r.rangeName, offset: new CSSUnitValue(r.offset[0], r.offset[1]) };
   }
   // The animation's attachment range as percentages of its progress-based timeline ([start, end];
@@ -921,7 +928,9 @@
     const at = (r, dflt) => {
       if (r === 'normal') return dflt;
       const [lo, hi] = r.rangeName === null || st.subject === null ? [start, end] : named[r.rangeName];
-      const px = r.offset[1] === 'percent' ? lo + (hi - lo) * r.offset[0] / 100 : lo + r.offset[0];
+      const px = r.offset[1] === 'percent' ? lo + (hi - lo) * r.offset[0] / 100
+        : r.offset[1] === 'calc' ? lo + (hi - lo) * r.offset[0] / 100 + r.offset[2]
+        : lo + r.offset[0];
       return (px - start) / length * 100;
     };
     return [at(rs, 0), at(re, 100)];
@@ -1094,7 +1103,7 @@
     if (anim && progressBased(anim)) {
       const st = timelines.get(anim.timeline);
       const state = stateOf(st);
-      if (state) bounds = [state[0] <= 0, st.subject === null && state[0] >= state[2]];
+      if (state) bounds = [state[0] <= 0 || (rate === -1 && state[0] >= state[2]), st.subject === null && state[0] >= state[2]];
     }
     const c = computeTiming(timingOn(effect), localTime, rate, bounds);
     c.localTime = localTime;
@@ -1597,10 +1606,9 @@
     let seek = null;
     let align = false;
     if (currentTimeOf(a) === null) {
-      if (progressBased(a) && timelineTime(a.timeline) === null) {
-        // On an inactive progress-based timeline the animation has no time yet: the pending
-        // pause gives it the timeline's when it becomes active (Web Animations 2, auto-aligned
-        // start time).
+      if (progressBased(a)) {
+        // On a progress-based timeline an idle animation has no time yet: the pending pause
+        // gives it the timeline's current time (or waits until active; Web Animations 2).
         align = true;
       } else if (a.rate >= 0) seek = 0;
       else {
@@ -1689,7 +1697,7 @@
     // reported with the element and the pseudo-element (1, 2, 3): the engine samples it into the
     // pseudo-element's style. Other pseudo-elements' effects show nothing.)
     const pseudo = !e || e.pseudo === null ? 0
-      : ({ '::marker': 1, '::before': 2, ':before': 2, '::after': 3, ':after': 3, '::backdrop': 4 })[e.pseudo] || -1;
+      : ({ '::marker': 1, '::before': 2, ':before': 2, '::after': 3, ':after': 3, '::backdrop': 4, '::checkmark': 5, '::picker-icon': 6 })[e.pseudo] || -1;
     const target = e && e.keyframe && pseudo >= 0 ? e.target : null;
     const timing = e && computedTimingOf(e);
     const inEffect = timing && timing.activeTime !== null;
@@ -2050,10 +2058,11 @@
       // current time scales with the rate, and a reversal reflects the start time within the
       // attachment range (Web Animations 2; WPT scroll-animations `scroll-timelines/
       // setting-playback-rate`).
-      if (progressBased(a) && a.startTime !== null && a.holdTime === null && a.pending === null) {
+      if (progressBased(a) && a.startTime !== null && a.pending === null) {
         if (a.rate !== 0 && rate !== 0 && (a.rate < 0) !== (rate < 0)) {
           const range = rangeOffsets(a) || [0, 100];
           a.startTime = range[0] + range[1] - a.startTime;
+          a.holdTime = null;
         }
         a.rate = rate;
         track(a);
@@ -2428,7 +2437,7 @@
         settle(a.ready, object, false);
       } else if (a.startTime !== null) settle(a.ready, object, false); else { a.pending = null; schedulePending(a, 'play'); a.autoAlign = true; }
       track(a);
-      updateFinished(a, true, false);
+      updateFinished(a, false, false);
       return object;
     }
     // As the engine's timeline: started then, or held by
@@ -2641,8 +2650,9 @@
     if (typeof v === 'string' && auto && v.trim().toLowerCase() === 'auto') return 'auto';
     const parsed = parseRange(v, isEnd, what);
     if (parsed === 'normal') return 'normal';
-    const unit = parsed.offset[1] === 'percent' ? '%' : 'px';
-    const offset = `${parsed.offset[0]}${unit}`;
+    const offset = parsed.offset[1] === 'calc'
+      ? `calc(${parsed.offset[0]}% + ${parsed.offset[2]}px)`
+      : `${parsed.offset[0]}${parsed.offset[1] === 'percent' ? '%' : 'px'}`;
     return parsed.rangeName === null ? offset : `${parsed.rangeName} ${offset}`;
   };
   const triggerActionOf = (v, what) => {
@@ -2725,6 +2735,7 @@
     }
     getAnimations() {
       const data = brand(triggers, this, 'a TimelineTrigger');
+      native.flushPlayback();
       return data.unit.members.filter(a => a.trigger && a.trigger.unit === data.unit).map(a => a.self);
     }
   }

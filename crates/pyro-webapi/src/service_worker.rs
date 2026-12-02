@@ -92,9 +92,18 @@ const KEY: &str = "lpServiceWorker";
 
 static NEXT_ID: AtomicU64 = AtomicU64::new(1);
 
+struct PendingNavigate {
+    frame_id: String,
+    version_id: u64,
+    query_id: u64,
+    sw_origin: String,
+}
+
 thread_local! {
     /// This browser thread's live versions, for tasks their threads post back.
     static VERSIONS: RefCell<FxHashMap<u64, Weak<Version>>> = RefCell::default();
+    /// Pending `WindowClient.navigate(url)` calls awaiting frame commit.
+    static PENDING_NAVIGATES: RefCell<Vec<PendingNavigate>> = RefCell::default();
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -118,6 +127,8 @@ pub(crate) enum QueryKind {
     ShowNotification { title: String, tag: String, options_json: String },
     GetNotifications { tag: String },
     CloseNotification(u64),
+    NavigateClient { client: String, url: String },
+    Navigate { client_id: String, url: String },
 }
 
 /// What a worker's thread tells the browser thread.
@@ -137,6 +148,14 @@ pub(crate) enum SwUp {
     CancelFetch(u64),
     /// The navigation preload request of the worker's job `key` ended.
     PreloadDone(u64),
+    /// Non-lifecycle extendable event `waitUntil` activity (+1/-1).
+    EventActivity(i32),
+    /// An imported classic or module script fetched during installation/evaluation.
+    ImportedScript {
+        url: String,
+        bytes: Bytes,
+        is_module: bool,
+    },
     PostToClient {
         client: String,
         message: WireMessage,
@@ -181,6 +200,9 @@ impl State {
 #[derive(Default)]
 pub struct Registry {
     registrations: RefCell<Vec<Rc<Registration>>>,
+    /// Registrations that were unregistered while still controlling clients or
+    /// running extendable events, kept alive until they can be cleared.
+    uninstalling: RefCell<Vec<Rc<Registration>>>,
     clients: RefCell<Vec<Weak<ClientInner>>>,
     /// Navigations a worker handled: (frame id, the id reserved for the
     /// client the navigation creates, its `resultingClientId`). Taken when
@@ -338,10 +360,23 @@ impl crate::navigator_extras::ContextServices {
             .filter(|r| r.origin == origin)
             .cloned()
             .collect();
-        for registration in &doomed {
+        let pending: Vec<Rc<Registration>> = self
+            .service_workers
+            .uninstalling
+            .borrow()
+            .iter()
+            .filter(|r| r.origin == origin)
+            .cloned()
+            .collect();
+        for registration in doomed.iter().chain(&pending) {
             release_clients(self, registration);
         }
-        doomed.iter().filter(|r| unregister(r)).count()
+        let mut count = doomed.iter().filter(|r| unregister(r)).count();
+        for registration in &pending {
+            registration.clear_and_notify();
+            count += 1;
+        }
+        count
     }
 
     fn unregister_service_workers_where(&self, matches: impl Fn(&str) -> bool) -> usize {
@@ -544,6 +579,9 @@ pub(crate) struct Version {
     thread: RefCell<Option<LoopHandle<WorkerLoop>>>,
     shared: Arc<Shared>,
     skip_waiting: Cell<bool>,
+    active_events: Cell<u32>,
+    /// Imported classic (`importScripts`) and module scripts for byte-for-byte update checks.
+    imported_scripts: RefCell<Vec<(String, Bytes, bool)>>,
     /// What runs once the script was evaluated (the update job's continuation).
     evaluated: RefCell<Option<Evaluated>>,
     /// Message bytes on their way to the worker.
@@ -684,6 +722,28 @@ impl Registration {
             if let Some(version) = slot.take() {
                 version.redundant();
             }
+        }
+        if let Some(context) = self.context.upgrade() {
+            context.service_workers.uninstalling.borrow_mut().retain(|r| r.id != self.id);
+        }
+    }
+
+    /// Clears slots and notifies client pages of null slots BEFORE firing `redundant`
+    /// statechange events, so listeners on `statechange -> 'redundant'` observe null slots.
+    fn clear_and_notify(self: &Rc<Self>) {
+        self.cookies.clear();
+        let mut versions = Vec::new();
+        for slot in [&self.evaluating, &self.installing, &self.waiting, &self.active] {
+            if let Some(version) = slot.take() {
+                versions.push(version);
+            }
+        }
+        if let Some(context) = self.context.upgrade() {
+            context.service_workers.uninstalling.borrow_mut().retain(|r| r.id != self.id);
+        }
+        self.notify();
+        for version in versions {
+            version.redundant();
         }
     }
 
@@ -839,6 +899,27 @@ fn client_made(page: &Rc<PageDom>, reserved: Option<String>, created: Option<&py
     if inherited.is_some() {
         set_controller(&client, inherited);
     }
+    if let Some(frame_id) = page.request_context().frame_id {
+        let matched: Vec<PendingNavigate> = PENDING_NAVIGATES.with(|list| {
+            let mut list = list.borrow_mut();
+            let mut out = Vec::new();
+            let mut i = 0;
+            while i < list.len() {
+                if list[i].frame_id == frame_id {
+                    out.push(list.remove(i));
+                } else {
+                    i += 1;
+                }
+            }
+            out
+        });
+        for nav in matched {
+            if let Some(version) = VERSIONS.with(|v| v.borrow().get(&nav.version_id).and_then(Weak::upgrade)) {
+                let json = if client.origin == nav.sw_origin { client_json(&client) } else { "null".to_owned() };
+                version.run(move |s, _| crate::service_worker_scope::reply(s, nav.query_id, Ok(json)));
+            }
+        }
+    }
     Some(client)
 }
 
@@ -896,6 +977,14 @@ pub(crate) fn document_created(page: &Rc<PageDom>) {
             .and_then(|r| r.active.borrow().clone())
     };
     let Some(active) = active else {
+        // If a WindowClient.navigate() is awaiting this frame, materialize its client now.
+        let has_pending_nav = page.request_context().frame_id.as_deref().is_some_and(|fid| {
+            PENDING_NAVIGATES.with(|list| list.borrow().iter().any(|n| n.frame_id == fid))
+        });
+        if has_pending_nav {
+            client_made(page, reserved, Some(&url));
+            return;
+        }
         // Not controlled, but still a client: made when the clients are first asked for.
         let mut unregistered = registry.unregistered.borrow_mut();
         if unregistered.len() >= 256 {
@@ -920,7 +1009,7 @@ pub(crate) fn client_gone(page: &PageDom) {
     let Some(registration) = controller.and_then(|v| v.registration.upgrade()) else { return };
     let controls = [&registration.installing, &registration.waiting, &registration.active]
         .iter()
-        .any(|slot| slot.borrow().as_ref().is_some_and(|v| v.controls_any()));
+        .any(|slot| slot.borrow().as_ref().is_some_and(|v| v.controls_any() || v.active_events.get() > 0));
     if registration.uninstalling.get() {
         if !controls {
             registration.clear();
@@ -1007,11 +1096,36 @@ impl LoadRoute {
                 request.referrer.as_ref().map_or_else(|| "null".into(), |r| r.origin().ascii_serialization())
             })
         });
+        let is_navigation = matches!(request.destination, Destination::Document | Destination::Iframe);
+        let soft_update_info = if is_navigation {
+            self.version.registration.upgrade().and_then(|reg| {
+                let ctx = reg.context.upgrade()?;
+                let poster = ctx
+                    .service_workers
+                    .live_clients()
+                    .into_iter()
+                    .find_map(|c| c.page.upgrade().filter(|p| !p.is_disposed()).and_then(|p| p.thread_poster()))?;
+                Some((self.version.id, poster))
+            })
+        } else {
+            None
+        };
+        let mut soft_update_info = soft_update_info;
+        let router_timing = Arc::new(std::sync::Mutex::new(crate::service_worker_scope::RouterTiming::default()));
         let sink: ResponseSink = {
             let mut inner = sink;
+            let router_timing = router_timing.clone();
             Box::new(move |event| match event {
                 ResponseEvent::Response(mut head) => {
-                    head.timing.worker_start = Some(worker_start);
+                    let rt = *router_timing.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                    head.timing.worker_router_evaluation_start = rt.eval_start;
+                    head.timing.worker_cache_lookup_start = rt.cache_lookup_start;
+                    head.timing.worker_matched_router_source = rt.matched_source;
+                    head.timing.worker_final_router_source = rt.final_source;
+                    head.timing.worker_suppress_worker_start = rt.suppress_worker_start;
+                    if !rt.suppress_worker_start {
+                        head.timing.worker_start = Some(worker_start);
+                    }
                     // SECURITY (cross-origin timing): the iframe's entry is the parent's, and a navigation response
                     // that a worker of another origin handled never went through the network client's TAO check
                     // for the parent, so `workerStart` (that worker's activity) would reach a cross-origin parent
@@ -1022,9 +1136,25 @@ impl LoadRoute {
                         if !head.timing.timing_allow_checked && !pyro_net::timing_allowed(&head.url, &head.headers, origin) {
                             head.timing.timing_allow_failed = true;
                             head.timing.worker_start = None;
+                            head.timing.worker_router_evaluation_start = None;
+                            head.timing.worker_cache_lookup_start = None;
+                            head.timing.worker_matched_router_source = None;
+                            head.timing.worker_final_router_source = None;
                         }
                     }
                     inner(ResponseEvent::Response(head));
+                }
+                ResponseEvent::Finished { encoded_len, decoded_len } => {
+                    if let Some((version_id, poster)) = soft_update_info.take() {
+                        poster(Box::new(move || trigger_soft_update(version_id)));
+                    }
+                    inner(ResponseEvent::Finished { encoded_len, decoded_len });
+                }
+                ResponseEvent::Failed(error) => {
+                    if let Some((version_id, poster)) = soft_update_info.take() {
+                        poster(Box::new(move || trigger_soft_update(version_id)));
+                    }
+                    inner(ResponseEvent::Failed(error));
                 }
                 other => inner(other),
             })
@@ -1059,6 +1189,7 @@ impl LoadRoute {
             sent: 0,
             race: None,
             preload: self.preload,
+            router_timing,
         };
         // A worker that is gone drops the job, which then goes to the network.
         self.version.run(move |s, _| crate::service_worker_scope::fetch(s, job));
@@ -1089,6 +1220,13 @@ impl LoadRoute {
         self.resulting_client_id = String::new();
         self
     }
+
+    /// Sets `FetchEvent.clientId` to the initiating document's client id while keeping
+    /// `resultingClientId` intact (for top-level navigations from an existing document).
+    pub fn with_initiator_client(mut self, initiator: &Rc<PageDom>) -> Self {
+        self.client_id = client_id(initiator).unwrap_or_default();
+        self
+    }
 }
 
 /// The scopes of the context's registrations with an active worker that a navigation to a URL
@@ -1100,7 +1238,7 @@ pub fn prefetch_redirect_stop(services: &ContextServices) -> pyro_net::PrefetchR
         .filter(|r| !r.uninstalling.get() && r.site == SiteContext::SameSite && r.active.borrow().is_some())
         .map(|r| (r.partition.clone(), r.scope.clone()))
         .collect();
-    pyro_net::PrefetchRedirectStop { scopes, navigation: false, site_bound: false, initiator_site: None, initiator_origin: None }
+    pyro_net::PrefetchRedirectStop { scopes, navigation: false, site_bound: false, initiator_site: None, speculation_tags: None, initiator_origin: None }
 }
 
 /// The scopes of the context's registrations with an active worker, for the redirects of a
@@ -1113,7 +1251,7 @@ pub fn navigation_redirect_stop(services: &ContextServices) -> pyro_net::Prefetc
         .filter(|r| !r.uninstalling.get() && r.active.borrow().is_some())
         .map(|r| (r.partition.clone(), r.scope.clone()))
         .collect();
-    pyro_net::PrefetchRedirectStop { scopes, navigation: true, site_bound: false, initiator_site: None, initiator_origin: None }
+    pyro_net::PrefetchRedirectStop { scopes, navigation: true, site_bound: false, initiator_site: None, speculation_tags: None, initiator_origin: None }
 }
 
 /// A request of an `<embed>` or `<object>` (their content, a document included): the browser
@@ -1209,6 +1347,12 @@ pub(crate) fn deliver(version: u64, up: SwUp) {
         }
         SwUp::Done { kind, ok } => lifecycle_done(&version, kind, ok),
         SwUp::Query { id, kind } => {
+            if let QueryKind::Navigate { client_id, url } = kind {
+                if let Err(err) = start_client_navigate(&version, id, &client_id, url) {
+                    version.run(move |s, _| crate::service_worker_scope::reply(s, id, Err(err)));
+                }
+                return;
+            }
             let result = query(&version, kind);
             version.run(move |s, _| crate::service_worker_scope::reply(s, id, result));
         }
@@ -1218,6 +1362,34 @@ pub(crate) fn deliver(version: u64, up: SwUp) {
         }
         SwUp::CancelFetch(key) => version.run(move |s, _| crate::service_worker_scope::fetch_cancelled(s, key)),
         SwUp::PreloadDone(key) => version.run(move |s, _| crate::service_worker_scope::preload_ready(s, key)),
+        SwUp::EventActivity(delta) => {
+            let prev = version.active_events.get();
+            let next = if delta >= 0 { prev.saturating_add(delta as u32) } else { prev.saturating_sub((-delta) as u32) };
+            version.active_events.set(next);
+            if next == 0 {
+                if let Some(registration) = version.registration.upgrade() {
+                    if registration.uninstalling.get() {
+                        let busy = [&registration.installing, &registration.waiting, &registration.active]
+                            .iter()
+                            .any(|slot| slot.borrow().as_ref().is_some_and(|v| v.controls_any() || v.active_events.get() > 0));
+                        if !busy {
+                            registration.clear_and_notify();
+                        }
+                    } else if registration.waiting.borrow().is_some() {
+                        try_activate(&registration);
+                    }
+                }
+            }
+        }
+        SwUp::ImportedScript { url, bytes, is_module } => {
+            let mut list = version.imported_scripts.borrow_mut();
+            if let Some(entry) = list.iter_mut().find(|(u, _, _)| u == &url) {
+                entry.1 = bytes;
+                entry.2 = is_module;
+            } else {
+                list.push((url, bytes, is_module));
+            }
+        }
     }
 }
 
@@ -1369,6 +1541,37 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
             })
             .unwrap_or_else(|| "null".to_owned())),
         QueryKind::Unregister => Ok(unregister(&registration).to_string()),
+        QueryKind::NavigateClient { client: id, url } => {
+            let Some(c) = registry
+                .live_clients()
+                .into_iter()
+                .find(|c| c.id == id && registration.shares_storage(c))
+            else {
+                return reply_error("TypeError", "Failed to execute 'navigate' on 'WindowClient': Client is gone.");
+            };
+            let Some(page) = c.page.upgrade() else {
+                return reply_error("TypeError", "Failed to execute 'navigate' on 'WindowClient': Client is gone.");
+            };
+            let same_origin = pyro_net::Url::parse(&url)
+                .ok()
+                .is_some_and(|u| u.origin().ascii_serialization() == registration.origin);
+            page.navigate(crate::page::NavigationRequest {
+                url,
+                target: None,
+                method: "GET".into(),
+                body: None,
+                content_type: None,
+                opener: false,
+                popup: None,
+                window_features: Default::default(),
+                referrer_policy: None,
+                source: None,
+                form_entries: None,
+                replace: false,
+                user_initiated: false,
+            });
+            Ok(if same_origin { client_json(&c) } else { "null".into() })
+        }
         // The Update algorithm for the registration, started by one of its workers. Ignored while a
         // job is under way (the registering job's own script evaluation, an earlier update). The job
         // fetches on the network of the document that registered the worker, which a worker has no
@@ -1431,7 +1634,64 @@ fn query(version: &Rc<Version>, kind: QueryKind) -> Result<String, (String, Stri
             registration.notifications.borrow_mut().retain(|n| n.id != nid);
             Ok(String::new())
         }
+        QueryKind::Navigate { .. } => reply_error("TypeError", "Navigation is not supported."),
     }
+}
+
+fn start_client_navigate(
+    version: &Rc<Version>,
+    query_id: u64,
+    client_id: &str,
+    url: String,
+) -> Result<(), (String, String)> {
+    let Some(registration) = version.registration.upgrade() else {
+        return Err(("TypeError".into(), "The service worker is gone.".into()));
+    };
+    let is_active = registration.active.borrow().as_ref().is_some_and(|a| Rc::ptr_eq(a, version));
+    if !is_active || !matches!(version.state.get(), State::Activating | State::Activated) {
+        return Err(("TypeError".into(), "Only the active service worker can navigate clients.".into()));
+    }
+    let Some(context) = registration.context.upgrade() else {
+        return Err(("TypeError".into(), "The browser context is gone.".into()));
+    };
+    let registry = &context.service_workers;
+    let Some(client) = registry.live_clients().into_iter().find(|c| c.id == client_id && registration.shares_storage(c)) else {
+        return Err(("TypeError".into(), "Could not locate window client.".into()));
+    };
+    let controlled = client.controller.borrow().as_ref().is_some_and(|c| Rc::ptr_eq(c, version));
+    if !controlled {
+        return Err(("TypeError".into(), "This client is not controlled by the active service worker.".into()));
+    }
+    let Some(page) = client.page.upgrade().filter(|p| !p.is_disposed()) else {
+        return Err(("TypeError".into(), "The window client is closed.".into()));
+    };
+    let Some(frame_id) = page.request_context().frame_id else {
+        return Err(("TypeError".into(), "The window client has no frame.".into()));
+    };
+    PENDING_NAVIGATES.with(|list| {
+        list.borrow_mut().push(PendingNavigate {
+            frame_id,
+            version_id: version.id,
+            query_id,
+            sw_origin: registration.origin.clone(),
+        });
+    });
+    page.navigate(crate::page::NavigationRequest {
+        url,
+        target: None,
+        method: "GET".into(),
+        body: None,
+        content_type: None,
+        opener: false,
+        popup: None,
+        window_features: Default::default(),
+        referrer_policy: None,
+        source: None,
+        form_entries: None,
+        replace: false,
+        user_initiated: false,
+    });
+    Ok(())
 }
 
 /// `NavigationPreloadManager` of `registration` (https://w3c.github.io/ServiceWorker/#navigation-preload-manager):
@@ -1558,7 +1818,7 @@ fn lifecycle_done(version: &Rc<Version>, kind: Lifecycle, ok: bool) {
 fn try_activate(registration: &Rc<Registration>) {
     let Some(waiting) = registration.waiting.borrow().clone() else { return };
     if let Some(active) = registration.active.borrow().clone() {
-        if active.state.get() == State::Activating {
+        if active.state.get() == State::Activating || active.active_events.get() > 0 {
             return;
         }
         if !waiting.skip_waiting.get() && active.controls_any() {
@@ -1664,10 +1924,11 @@ fn unregister(registration: &Rc<Registration>) -> bool {
     context.service_workers.remove(registration);
     let controls = [&registration.installing, &registration.waiting, &registration.active]
         .iter()
-        .any(|slot| slot.borrow().as_ref().is_some_and(|v| v.controls_any()));
+        .any(|slot| slot.borrow().as_ref().is_some_and(|v| v.controls_any() || v.active_events.get() > 0));
     if !controls {
-        registration.clear();
-        registration.notify();
+        registration.clear_and_notify();
+    } else {
+        context.service_workers.uninstalling.borrow_mut().push(registration.clone());
     }
     true
 }
@@ -2164,11 +2425,177 @@ fn fetched_script(
             && newest.module == registration.module.get()
             && newest.script == body
         {
-            settle.registration(registration);
-            end_update(registration);
+            let imports = newest.imported_scripts.borrow().clone();
+            if imports.is_empty() {
+                settle.registration(registration);
+                end_update(registration);
+                return;
+            }
+            let (Some(net), Some(poster)) = (page.net.borrow().clone(), page.thread_poster()) else {
+                settle.registration(registration);
+                end_update(registration);
+                return;
+            };
+            check_imported_scripts(page, registration, script_url, head, body, imports, net, poster, settle);
             return;
         }
     }
+    install_fetched_script(page, registration, script_url, head, body, settle);
+}
+
+fn trigger_soft_update(version_id: u64) {
+    let Some(version) = VERSIONS.with(|v| v.borrow().get(&version_id).and_then(Weak::upgrade)) else { return };
+    let Some(registration) = version.registration.upgrade() else { return };
+    if registration.updating.get() || registration.uninstalling.get() {
+        return;
+    }
+    let Some(newest) = registration.newest() else { return };
+    let Ok(script_url) = pyro_net::Url::parse(&newest.script_url) else { return };
+    let Some(context) = registration.context.upgrade() else { return };
+    let page = context
+        .service_workers
+        .live_clients()
+        .into_iter()
+        .filter_map(|c| c.page.upgrade().filter(|p| !p.is_disposed()))
+        .next();
+    let Some(page) = page else { return };
+    update(&page, &registration, script_url, Settle { page: Weak::new(), id: 0, realm: None });
+}
+
+thread_local! {
+    static IMPORT_FINISHERS: RefCell<FxHashMap<u64, Box<dyn FnOnce(bool, bool)>>> = RefCell::default();
+}
+
+fn check_imported_scripts(
+    page: &Rc<PageDom>,
+    registration: &Rc<Registration>,
+    script_url: pyro_net::Url,
+    head: pyro_net::ResponseHead,
+    body: Bytes,
+    imports: Vec<(String, Bytes, bool)>,
+    net: NetClient,
+    poster: crate::RemotePoster,
+    settle: Settle,
+) {
+    let total = imports.len();
+    let shared = Arc::new(Mutex::new((total, false, false)));
+    let (page_weak, reg_weak) = (Rc::downgrade(page), Rc::downgrade(registration));
+    let on_done: Box<dyn FnOnce(bool, bool)> = Box::new(move |changed, any_failed| {
+        let Some(registration) = reg_weak.upgrade() else { return };
+        if !changed {
+            settle.registration(&registration);
+            end_update(&registration);
+            return;
+        }
+        if any_failed {
+            settle.done(reply_error("TypeError", "An imported script failed to load during service worker update."));
+            end_update(&registration);
+            return;
+        }
+        match page_weak.upgrade().filter(|p| !p.is_disposed()) {
+            Some(page) => install_fetched_script(&page, &registration, script_url, head, body, settle),
+            None => end_update(&registration),
+        }
+    });
+    let token = IMPORT_FINISHERS.with(|f| {
+        let token = NEXT_ID.fetch_add(1, Ordering::Relaxed);
+        f.borrow_mut().insert(token, on_done);
+        token
+    });
+    let cache_mode = if *registration.update_via_cache.borrow() == "none" {
+        pyro_net::CacheMode::NoCache
+    } else {
+        pyro_net::CacheMode::Default
+    };
+    let origin = registration.origin.clone();
+    let partition = registration.partition.clone();
+    let cross_site = registration.site == SiteContext::CrossSite;
+    let referrer = pyro_net::Url::parse(&registration.newest().map(|v| v.script_url.clone()).unwrap_or_default()).ok();
+
+    for (import_url_str, old_bytes, is_module) in imports {
+        let Ok(import_url) = pyro_net::Url::parse(&import_url_str) else {
+            let mut g = shared.lock().unwrap_or_else(|e| e.into_inner());
+            g.2 = true;
+            g.0 -= 1;
+            if g.0 == 0 {
+                let (changed, failed) = (g.1, g.2);
+                drop(g);
+                let poster = poster.clone();
+                poster(Box::new(move || {
+                    if let Some(cb) = IMPORT_FINISHERS.with(|m| m.borrow_mut().remove(&token)) {
+                        cb(changed, failed);
+                    }
+                }));
+            }
+            continue;
+        };
+        let dest = if is_module { Destination::ServiceWorker } else { Destination::Script };
+        let mut req = Request::get(import_url, dest);
+        req.mode = if is_module { RequestMode::Cors } else { RequestMode::NoCors };
+        req.credentials = if is_module { pyro_net::Credentials::Omit } else { pyro_net::Credentials::SameOrigin };
+        req.origin = Some(origin.clone());
+        req.referrer = referrer.clone();
+        req.cache = cache_mode;
+        req.max_body = Some(MAX_SCRIPT_BYTES);
+        req.top_level_site = partition.clone();
+        req.cross_site_ancestor = cross_site;
+        let shared_c = shared.clone();
+        let poster_c = poster.clone();
+        let mut ok_status = false;
+        let mut buf = Vec::new();
+        let mut finished = false;
+        net.fetch(
+            req,
+            Box::new(move |ev| {
+                if finished {
+                    return;
+                }
+                match ev {
+                    ResponseEvent::Response(h) => {
+                        ok_status = h.status.is_success();
+                    }
+                    ResponseEvent::Data(b) => {
+                        if ok_status {
+                            buf.extend_from_slice(&b);
+                        }
+                    }
+                    ResponseEvent::Finished { .. } | ResponseEvent::Failed(_) => {
+                        finished = true;
+                        let failed = !ok_status;
+                        let is_diff = ok_status && buf.as_slice() != old_bytes.as_ref();
+                        let mut g = shared_c.lock().unwrap_or_else(|e| e.into_inner());
+                        if is_diff {
+                            g.1 = true;
+                        }
+                        if failed {
+                            g.2 = true;
+                        }
+                        g.0 -= 1;
+                        if g.0 == 0 {
+                            let (changed, any_failed) = (g.1, g.2);
+                            drop(g);
+                            poster_c(Box::new(move || {
+                                if let Some(cb) = IMPORT_FINISHERS.with(|m| m.borrow_mut().remove(&token)) {
+                                    cb(changed, any_failed);
+                                }
+                            }));
+                        }
+                    }
+                    _ => {}
+                }
+            }),
+        );
+    }
+}
+
+fn install_fetched_script(
+    page: &Rc<PageDom>,
+    registration: &Rc<Registration>,
+    script_url: pyro_net::Url,
+    head: pyro_net::ResponseHead,
+    body: Bytes,
+    settle: Settle,
+) {
     // The worker's own `Connection-Allowlist` is its script response's.
     let allowlist = {
         let header = |name: &str| {
@@ -2260,6 +2687,8 @@ fn start_version(
         thread: RefCell::new(None),
         shared,
         skip_waiting: Cell::new(false),
+        active_events: Cell::new(0),
+        imported_scripts: RefCell::new(Vec::new()),
         evaluated: RefCell::new(None),
         queued: Arc::new(AtomicUsize::new(0)),
         announced: RefCell::new(None),

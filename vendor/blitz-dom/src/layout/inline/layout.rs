@@ -224,8 +224,24 @@ struct PendingFloat {
 }
 
 impl LayoutPassState<'_> {
-    fn bounded_inline_inputs(&mut self, node_id: NodeId, outer: LayoutInput, margin: taffy::Rect<f32>, stretch_height: Option<f32>) -> LayoutInput {
+    fn bounded_inline_inputs(
+        &mut self,
+        node_id: NodeId,
+        mut outer: LayoutInput,
+        margin: taffy::Rect<f32>,
+        stretch_height: Option<f32>,
+        quirks_percent_height: bool,
+    ) -> LayoutInput {
         let style = self.child_layout_style(&self.nodes[node_id]);
+        if quirks_percent_height {
+            let raw = style.size().height.into_raw();
+            if raw.tag() != taffy::CompactLength::PERCENT_TAG
+                && raw.tag() != taffy::CompactLength::STRETCH_TAG
+                && !raw.is_plain_calc()
+            {
+                outer.parent_size.height = None;
+            }
+        }
         let replaced = style.flags.contains(StyleFlags::IS_REPLACED);
         let mut inputs = inline_box_inputs(style.size().width, style.size().height, stretch_height.filter(|_| !replaced), margin, outer);
         if replaced { return inputs; }
@@ -849,7 +865,10 @@ impl LayoutPassState<'_> {
                 if display.outside() == DisplayOutside::Inline
                     && display.inside() == DisplayInside::Flow
                 {
-                    let claims = stylo_taffy::convert::inline_containing_block_claims(&style);
+                    let mut claims = stylo_taffy::convert::inline_containing_block_claims(&style);
+                    if ancestor.element_data().is_some_and(|e| e.attrs().iter().any(|a| &*a.name.local == "drawable")) {
+                        claims.fixed = true;
+                    }
                     // pyro: not a split inline's: its parent lays its boxes out
                     // (`split_inline_containing_block`).
                     if claims.absolute && !(ancestor.is_split_inline() && self.split_inline_claims(id).absolute) {
@@ -880,7 +899,10 @@ impl LayoutPassState<'_> {
             if let Some(style) = ancestor.primary_styles() {
                 let display = style.clone_display();
                 if display.outside() == DisplayOutside::Inline && display.inside() == DisplayInside::Flow {
-                    let claims = stylo_taffy::convert::inline_containing_block_claims(&style);
+                    let mut claims = stylo_taffy::convert::inline_containing_block_claims(&style);
+                    if ancestor.element_data().is_some_and(|e| e.attrs().iter().any(|a| &*a.name.local == "drawable")) {
+                        claims.fixed = true;
+                    }
                     if claims.for_position(position) {
                         return Some(id);
                     }
@@ -1128,6 +1150,10 @@ impl LayoutPassState<'_> {
         } else {
             None
         };
+        let quirks_percent_height = !self.nodes[node_id].is_anonymous()
+            && known_dimensions.height.is_none()
+            && node_size.height.is_none()
+            && self.quirks_skips_for_percent_height(&self.nodes[node_id]);
         let child_inputs = taffy::tree::LayoutInput {
             known_dimensions: Size::NONE,
             available_space: child_available_space,
@@ -1141,10 +1167,7 @@ impl LayoutPassState<'_> {
                 // Anonymous blocks do not establish the containing block for percentages.
                 height: if self.nodes[node_id].is_anonymous() {
                     parent_size.height
-                } else if known_dimensions.height.is_none()
-                    && node_size.height.is_none()
-                    && self.quirks_skips_for_percent_height(&self.nodes[node_id])
-                {
+                } else if quirks_percent_height {
                     // pyro: the percentage height quirk (`quirks_skips_for_percent_height`)
                     parent_size.height
                 } else if known_dimensions.height.is_some()
@@ -1283,7 +1306,7 @@ impl LayoutPassState<'_> {
                 ibox.height = 0.0;
                 ibox.baseline = None;
             } else {
-                let box_inputs = self.bounded_inline_inputs(NodeId::from_u64(ibox.id), child_inputs, margin, stretch_height);
+                let box_inputs = self.bounded_inline_inputs(NodeId::from_u64(ibox.id), child_inputs, margin, stretch_height, quirks_percent_height);
                 let mut output = self.compute_child_layout(taffy::NodeId::from(ibox.id), box_inputs);
                 // Flex size-only layout omits its baseline. Atomic inline flex
                 // boxes need the content baseline even during line measurement;
@@ -1301,7 +1324,9 @@ impl LayoutPassState<'_> {
                 }
                 ibox.width = (margin.left + margin.right + output.size.width) * scale;
                 let alphabetic = if exports_baseline {
-                    let baseline = if uses_last_baseline && own_last_baseline {
+                    let baseline = if baseline_source == BaselineSource::Auto && own_last_baseline {
+                        output.baselines.inline_last
+                    } else if uses_last_baseline && own_last_baseline {
                         output.baselines.last
                     } else if uses_last_baseline {
                         output.baselines.last.or(output.baselines.first)
@@ -2154,7 +2179,7 @@ impl LayoutPassState<'_> {
                                     (direction, style.clear(), margin, sizing)
                                 };
 
-                                let box_inputs = self.bounded_inline_inputs(node_id, sizing, margin, stretch_height);
+                                let box_inputs = self.bounded_inline_inputs(node_id, sizing, margin, stretch_height, quirks_percent_height);
 
                                 let output = self.compute_child_layout(
                                     crate::taffy_node_id(node_id),
@@ -2768,7 +2793,7 @@ impl LayoutPassState<'_> {
                         });
                     } else {
                         line_has_in_flow_content = true;
-                        let box_inputs = self.bounded_inline_inputs(NodeId::from_u64(ibox.id), child_inputs, margin, stretch_height);
+                        let box_inputs = self.bounded_inline_inputs(NodeId::from_u64(ibox.id), child_inputs, margin, stretch_height, quirks_percent_height);
                         // Re-measure the box to get its border-box size (this hits the layout
                         // cache). The size cannot be recovered from `ibox` dimensions as the
                         // space reserved in the line is clamped to be non-negative.

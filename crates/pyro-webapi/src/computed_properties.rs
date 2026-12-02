@@ -421,6 +421,7 @@ pub(crate) const COMPUTED_PROPERTIES: &[&str] = &[
     "hyphenate-character",
     "hyphenate-limit-chars",
     "hyphens",
+    "image-animation",
     "image-orientation",
     "image-rendering",
     "inherits",

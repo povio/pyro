@@ -1217,6 +1217,8 @@ pub enum ForcedColorAdjust {
     Auto,
     /// Respect specified colors.
     None,
+    /// Preserve parent color in forced colors mode.
+    PreserveParentColor,
 }
 
 /// Possible values for the forced-colors media query.

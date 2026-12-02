@@ -579,6 +579,7 @@ pub(crate) fn snapshot(s: &Scope<'_>, response: Value<'_>) -> Option<Snapshot> {
 pub(crate) struct RespondInfo {
     pub kind: ResponseKind,
     pub status: u16,
+    pub internal_status: u16,
     pub status_text: String,
     pub headers: Vec<(String, String)>,
     pub url: String,
@@ -626,6 +627,7 @@ pub(crate) fn respond_info(s: &Scope<'_>, response: Value<'_>) -> Option<Respond
     let mut info = RespondInfo {
         kind: d.head.kind,
         status: status_of(&d),
+        internal_status: d.head.status.as_u16(),
         status_text: status_text_of(&d).to_owned(),
         headers,
         url: url_of(&d).to_owned(),

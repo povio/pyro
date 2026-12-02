@@ -546,6 +546,15 @@ servo_restyle_damage = "repaint"
 affects = "paint"
 
 # pyro: CSS UI 4 caret-shape (the caret is painted in blitz-paint).
+[caret-animation]
+type = "CaretAnimation"
+initial = "computed::CaretAnimation::Auto"
+struct = "inherited_ui"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-ui/#caret-animation"
+servo_restyle_damage = "repaint"
+affects = "paint"
+
 [caret-shape]
 type = "CaretShape"
 initial = "computed::CaretShape::Auto"
@@ -1308,6 +1317,15 @@ type = "ImageRendering"
 initial = "computed::ImageRendering::Auto"
 struct = "inherited_box"
 spec = "https://drafts.csswg.org/css-images/#propdef-image-rendering"
+animation_type = "discrete"
+affects = "paint"
+
+[image-animation]
+type = "ImageAnimation"
+initial = "computed::ImageAnimation::Normal"
+struct = "inherited_box"
+engine = "servo"
+spec = "https://drafts.csswg.org/css-image-animation-1/#image-animation"
 animation_type = "discrete"
 affects = "paint"
 
@@ -2570,6 +2588,16 @@ engine = "servo"
 servo_pref = "layout.css.view-transitions.enabled"
 animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-view-transitions-2/#view-transition-scope-prop"
+affects = ""
+
+[view-transition-group]
+type = "ViewTransitionGroup"
+initial = "computed::ViewTransitionGroup::Normal"
+struct = "ui"
+engine = "servo"
+servo_pref = "layout.css.view-transitions.enabled"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-view-transitions-2/#view-transition-group-prop"
 affects = ""
 
 [view-transition-name]

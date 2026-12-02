@@ -43,6 +43,9 @@ use crate::{Browser, FetchRequest, ResourceKind};
 #[derive(Default)]
 pub(crate) struct Preloads {
     entries: HashMap<NodeId, String>,
+    /// URLs already preloaded in this document (dedup duplicate `<link rel=preload>`
+    /// ResourceTiming entries when e.g. `head.innerHTML += ...` re-parses `<head>`).
+    seen_urls: std::collections::HashSet<String>,
     /// Module sources fetched (or being fetched) by preload or import: URL → source.
     modules: HashMap<String, ModuleEntry>,
     /// The fetch options of scripts for the modules they import (HTML "descendant script fetch
@@ -69,6 +72,10 @@ pub(crate) struct Preloads {
     fetched_bytes: usize,
     /// HTML import map `"integrity"` entries (resolved URL -> integrity metadata string).
     import_map_integrity: HashMap<String, String>,
+    /// Consecutive parser-inserted `<script type="importmap">` entries buffered until the next
+    /// script executes so adjacent maps can be merged into one JSC registration with properly
+    /// sorted scopes.
+    pending_import_maps: Vec<(String, String)>,
 }
 
 /// A preload's response for the one request that takes it ([`Browser::fetch_preload`]).
@@ -268,6 +275,7 @@ pub(crate) fn preload_type_supported(kind: ResourceKind, type_attr: Option<&str>
                 | "image/gif"
                 | "image/webp"
                 | "image/avif"
+                | "image/jxl"
                 | "image/svg+xml"
                 | "image/bmp"
                 | "image/x-ms-bmp"
@@ -487,6 +495,14 @@ impl Preloads {
         self.import_map_integrity.get(url).cloned()
     }
 
+    pub(crate) fn push_pending_import_map(&mut self, source: String, base: String) {
+        self.pending_import_maps.push((source, base));
+    }
+
+    pub(crate) fn take_pending_import_maps(&mut self) -> Vec<(String, String)> {
+        std::mem::take(&mut self.pending_import_maps)
+    }
+
     pub(crate) fn has_module(&self, url: &str) -> bool {
         self.modules.contains_key(url)
     }
@@ -661,8 +677,9 @@ impl Browser {
             let preload = rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("preload"));
             let prefetch = rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("prefetch"));
             let manifest = rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("manifest"));
+            let icon = rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("icon"));
             let dictionary = rel.split_ascii_whitespace().any(|t| t.eq_ignore_ascii_case("compression-dictionary"));
-            (connected && (module || preload || prefetch || manifest || dictionary))
+            (connected && (module || preload || prefetch || manifest || icon || dictionary))
                 .then(|| {
                     // An image preload's source set chooses its URL as an `<img>`'s would (`imagesizes`
                     // the source size, the viewport's pixel ratio the density); no other link fetches
@@ -675,6 +692,8 @@ impl Browser {
                     let url = url::Url::parse(&base).ok()?.join(href.trim()).ok()?.to_string();
                     let kind = if module {
                         ResourceKind::ModuleScript
+                    } else if icon && !preload && !prefetch && !manifest && !dictionary {
+                        ResourceKind::Image
                     } else if !preload {
                         ResourceKind::Prefetch
                     } else {
@@ -800,6 +819,7 @@ impl Browser {
             self.scheduler().post(TaskSource::Networking, move |b| finish(b, Err("no resource loader".into())));
             return;
         };
+        let first_preload = self.doc_mut(page).map_or(true, |mut d| d.preloads.seen_urls.insert(url.clone()));
         let mut request = FetchRequest {
             csp: None,
             required_csp: None,
@@ -807,6 +827,7 @@ impl Browser {
             initiator_origin: None,
             purpose: None,
             parser_priority: false,
+            render_blocking: false,
             credentials: None,
             post: None,
             url,
@@ -817,7 +838,7 @@ impl Browser {
             frame_id: Some(frame.id.0.clone()),
             loader_id: Some(frame.loader_id.0.clone()),
             crossorigin,
-            initiator: Some(if module_type.is_some() {
+            initiator: first_preload.then_some(if module_type.is_some() {
                 pyro_webapi::resource_timing::Initiator::Other
             } else {
                 pyro_webapi::resource_timing::Initiator::Link
@@ -1108,6 +1129,7 @@ impl Browser {
                 required_connection_allowlist: None,
                 initiator_origin: Some(origin_str.clone()),
                 parser_priority: false,
+                render_blocking: false,
                 credentials: None,
                 post: None,
                 url: url.clone(),
@@ -1277,6 +1299,7 @@ fn dictionary_request(
         initiator_origin: None,
         purpose: None,
         parser_priority: false,
+        render_blocking: false,
         credentials: None,
         post: None,
         url,
@@ -1449,6 +1472,7 @@ impl Browser {
             required_connection_allowlist: None,
             initiator_origin: None,
             parser_priority: false,
+            render_blocking: false,
             credentials: None,
             post: None,
             url,
@@ -1719,6 +1743,7 @@ impl Browser {
             purpose: None,
             // Low priority: never ahead of the parser's requests.
             parser_priority: false,
+            render_blocking: false,
             credentials: None,
             post: None,
             url,

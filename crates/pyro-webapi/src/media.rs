@@ -96,6 +96,8 @@ enum Resource {
     /// A `srcObject` MediaStream: no fetch, the element is ready with the tracks it has now
     /// (media_stream.js `streamInfo`; the duration is infinite).
     Stream(MediaInfo),
+    /// A `srcObject` MediaSourceHandle backed by a DedicatedWorker MediaSource.
+    MediaSourceHandle(std::sync::Arc<crate::media_source::WorkerSourceBridge>),
 }
 
 struct MediaState {
@@ -137,6 +139,8 @@ struct MediaState {
     src_object: Option<Option<Bytes>>,
     /// The `srcObject` MediaStream's tracks when it is one.
     stream: Option<MediaInfo>,
+    /// The `srcObject` MediaSourceHandle's cross-thread bridge when it is one.
+    mse_handle: Option<std::sync::Arc<crate::media_source::WorkerSourceBridge>>,
     pending_play: Vec<(WeakRealm, Deferred)>,
     /// HTML "can autoplay flag".
     can_autoplay: bool,
@@ -190,6 +194,8 @@ struct MediaState {
     /// Whether every response this load fetched may be read back (not of another origin without CORS): kept per
     /// load, whatever decoders the build has, for `captureStream()` (the capture of a tainted resource is black).
     response_clean: bool,
+    /// Raw bytes of a clean audio-bearing media resource, for `MediaElementAudioSourceNode`.
+    audio_bytes: Option<Bytes>,
 }
 
 /// A `<video>`'s resource, kept to decode frames from: the bytes until the
@@ -238,6 +244,7 @@ impl Default for MediaState {
             current_src: String::new(),
             src_object: None,
             stream: None,
+            mse_handle: None,
             pending_play: Vec::new(),
             can_autoplay: true,
             lazy_approved: false,
@@ -264,6 +271,7 @@ impl Default for MediaState {
             stream_wait: None,
             stream_meta_wait: None,
             response_clean: true,
+            audio_bytes: None,
         }
     }
 }
@@ -277,8 +285,18 @@ impl MediaState {
                 let p = self
                     .mse
                     .as_ref()
-                    .and_then(|m| m.buffered.iter().find(|&&(a, b)| a <= p0 && p0 < b))
-                    .map_or(p, |&(a, b)| p.clamp(a, b));
+                    .and_then(|m| {
+                        let fudge = m.presentation.seek_fudge();
+                        let idx = m.buffered.iter().position(|&(a, b)| a <= p0 && p0 < b)?;
+                        let (a, mut b) = m.buffered[idx];
+                        let mut k = idx + 1;
+                        while k < m.buffered.len() && m.buffered[k].0 - fudge <= b {
+                            b = b.max(m.buffered[k].1);
+                            k += 1;
+                        }
+                        Some((a, b))
+                    })
+                    .map_or(p, |(a, b)| p.clamp(a, b));
                 if self.duration.is_finite() {
                     p.clamp(0.0, self.duration)
                 } else {
@@ -1056,6 +1074,7 @@ fn load(page: &Rc<PageDom>, node: NodeId) {
         st.stream_wait = None;
         st.stream_meta_wait = None;
         st.response_clean = true;
+        st.audio_bytes = None;
     });
     update_pin(page, node);
     // The show poster flag is set again: no cue stays active.
@@ -1198,9 +1217,12 @@ fn select(page: &Rc<PageDom>, node: NodeId, generation: u32) {
         }
         let resource = match object {
             Some(bytes) => Resource::Bytes(bytes),
-            None => match peek(page, node, |st| st.stream) {
-                Some(info) => Resource::Stream(info),
-                None => Resource::Unreadable,
+            None => match peek(page, node, |st| st.mse_handle.clone()) {
+                Some(bridge) => Resource::MediaSourceHandle(bridge),
+                None => match peek(page, node, |st| st.stream) {
+                    Some(info) => Resource::Stream(info),
+                    None => Resource::Unreadable,
+                },
             },
         };
         fetch_resource(page, node, generation, resource, None);
@@ -1296,6 +1318,12 @@ fn next_source(page: &Rc<PageDom>, node: NodeId, generation: u32) {
 
 /// HTML "resource fetch algorithm" for `resource` (from `source` in children mode).
 fn fetch_resource(page: &Rc<PageDom>, node: NodeId, generation: u32, resource: Resource, source: Option<NodeId>) {
+    if let Resource::MediaSourceHandle(bridge) = resource {
+        if !mse_playback::attach_handle(page, node, generation, bridge) {
+            fetched(page, node, generation, source, Seek::default(), Err(FORMAT_ERROR.into()));
+        }
+        return;
+    }
     if let Resource::Url(url) = &resource {
         if url.starts_with("blob:") {
             // CSP3 "Should request be blocked": a blob: URL is a media request like any other, so `media-src`
@@ -1374,7 +1402,9 @@ fn start_fetch(
                 MediaResponse { status: 200, mime: String::new(), body: body.to_vec(), partial: None, clean: true };
             page.post_task(Box::new(move || done(Ok(response))));
         }
-        Resource::Unreadable => page.post_task(Box::new(move || done(Err("unreadable srcObject".into())))),
+        Resource::Unreadable | Resource::MediaSourceHandle(_) => {
+            page.post_task(Box::new(move || done(Err("unreadable srcObject".into()))))
+        }
         Resource::Stream(info) => {
             let weak = Rc::downgrade(page);
             page.post_task(Box::new(move || {
@@ -1469,10 +1499,16 @@ fn fetched(
             // A video track a decoder of this build may read: its bytes
             // stay for the frames (decoded on first use).
             let decoders = pyro_media::video::AV1 || pyro_media::video::H264 || pyro_media::video::VPX;
-            if let Some((bytes, clean)) = body.filter(|_| decoders && info.video.is_some() && is_video(page, node)) {
-                with(page, node, |st| {
-                    st.frames = Some(Box::new(VideoFrames { bytes: Some(Bytes::from(bytes)), player: None, clean }))
-                });
+            if let Some((bytes, clean)) = body {
+                let bytes = Bytes::from(bytes);
+                if clean && info.audio {
+                    with(page, node, |st| st.audio_bytes = Some(bytes.clone()));
+                }
+                if decoders && info.video.is_some() && is_video(page, node) {
+                    with(page, node, |st| {
+                        st.frames = Some(Box::new(VideoFrames { bytes: Some(bytes), player: None, clean }))
+                    });
+                }
             }
             media_ready(page, node, generation, info)
         }
@@ -1553,6 +1589,17 @@ fn loaded_data(page: &Rc<PageDom>, node: NodeId, generation: u32) {
     if fire(page, node, generation, "loadeddata") {
         past_current_data(page, node, generation);
     }
+}
+
+/// Returns the raw bytes of a CORS-clean audio-bearing `HTMLMediaElement` for `MediaElementAudioSourceNode`.
+pub(crate) fn clean_audio_bytes(s: &Scope<'_>, value: Value<'_>) -> Option<Bytes> {
+    let n = s.unwrap::<crate::node::Node>(value)?;
+    peek(n.page(), n.id, |st| {
+        if !st.response_clean || st.ready < HAVE_METADATA {
+            return None;
+        }
+        st.audio_bytes.clone()
+    })
 }
 
 /// media_stream.js: the frame (straight RGBA, `w` x `h`) the element's `srcObject` MediaStream
@@ -2293,9 +2340,10 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
             s.set_hidden(wrapper, "__lpSrcObject", value)?;
             // A Blob is read as it is now (a Blob is immutable).
             let object = (!value.is_null()).then(|| crate::file::blob_parts_of(s, value).map(|(bytes, _, _)| bytes));
+            let mse_handle = (!value.is_null()).then(|| crate::media_source::mark_handle_used(s, value)).flatten();
             // A MediaStream plays the tracks it has now: [audio tracks, video tracks, width, height].
             let mut stream = None;
-            if matches!(object, Some(None)) {
+            if matches!(object, Some(None)) && mse_handle.is_none() {
                 let info = crate::media_stream::stream_helper(s, n.page(), "streamInfo", &[value])?;
                 if let Some(list) = info.as_object() {
                     let num = |i: u32| -> JsResult<f64> { list.get_index(i)?.to_number() };
@@ -2311,6 +2359,7 @@ pub(crate) fn define(def: &mut ClassDef<HtmlMediaElement>) {
             with(n.page(), n.id, |st| {
                 st.src_object = object;
                 st.stream = stream;
+                st.mse_handle = mse_handle.flatten();
             });
             load(&page_rc(n), n.id);
             // The element pulls its video track's frames, one per rendering update, while it plays.

@@ -189,6 +189,39 @@ pub(crate) fn decide(requirement: &Requirement, resource: &crate::loader::Resour
     }
 }
 
+/// Whether `head` (an iframe navigation response) fails CSPEE for `required_policy` and must have
+/// its Resource Timing entry masked as opaque / TAO-failed.
+pub(crate) fn head_blocked(required_policy: &str, parent_origin: &str, head: &pyro_net::ResponseHead) -> bool {
+    let url = head.url.as_str();
+    let scheme = url.split(':').next().unwrap_or("").to_ascii_lowercase();
+    if matches!(scheme.as_str(), "about" | "data" | "file" | "filesystem" | "blob") {
+        return false;
+    }
+    let allow_csp_from = head.headers.get_all("allow-csp-from").iter().fold(None::<String>, |acc, v| {
+        let s = v.to_str().unwrap_or("");
+        Some(match acc {
+            None => s.to_owned(),
+            Some(mut prev) => {
+                prev.push_str(", ");
+                prev.push_str(s);
+                prev
+            }
+        })
+    });
+    if allows_csp_from(allow_csp_from.as_deref(), parent_origin) {
+        return false;
+    }
+    let mut policies = Vec::new();
+    for v in head.headers.get_all("content-security-policy") {
+        if let Ok(s) = v.to_str() {
+            for piece in s.split(',').map(trim).filter(|p| !p.is_empty()) {
+                policies.push(Policy::parse(piece, false));
+            }
+        }
+    }
+    !subsumes(&Policy::parse(required_policy, false), &policies, &self_origin(url))
+}
+
 /// `resource`, the response of a navigation of `key` that took `requirement` as it started, as it
 /// may commit ([`decide`], then [`apply`]): `Err` when blocked, else the resource, unchanged, and
 /// the required policy its document must enforce on top of its own ([`Browser::prepare_required_csp`]).
@@ -1277,6 +1310,10 @@ mod tests {
             dictionary_links: Vec::new(),
             speculation_rules: Vec::new(),
             no_vary_search: None,
+            credentialed_prerender: false,
+            cache_control_no_store: false,
+            activation_beacon: None,
+            accept_ch: None,
             referrer_policy: None,
             origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,

@@ -1262,6 +1262,7 @@ dialog:popover-open {
 
 :popover-open {
     -moz-top-layer: top;
+    -servo-top-layer: auto !important;
 }
 
 /* pyro: css-position-4 overlay: what is in the top layer is rendered there (a discrete

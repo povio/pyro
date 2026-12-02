@@ -14,6 +14,7 @@ pub mod cors;
 pub mod csp;
 pub mod data_url;
 mod h2_probe;
+mod h3wt;
 mod inflate;
 pub mod nel;
 pub mod nvs;
@@ -25,7 +26,9 @@ pub mod request;
 pub mod secure_context;
 pub mod static_files;
 mod subscription;
+mod sxg;
 pub mod timing;
+pub mod web_bundle;
 mod ws_deflate;
 mod zstd;
 pub use subscription::{NetSubscription, NetWake, SubscriptionError, SubscriptionLimits};
@@ -37,18 +40,24 @@ pub use client::websocket::{
     accept_key as websocket_accept_key, is_bad_port, WebSocketActivity, WebSocketHandle, WebSocketRequest, WsEvent,
     WsSink,
 };
+pub use client::webtransport::{
+    DatagramError as WebTransportDatagramError, WebTransportHandle, WebTransportRequest, WtEvent, WtSink, WtStats,
+};
 pub use client::{
     AuthChallenge, AuthDecision, InterceptDecision, Interceptor, NetActivity, NetClient, NetConfig, NetEvent,
     NetSettings, PausedRequest, PausedResponse, RequestCanceller, RequestInfo, ResponseDecision, ResponseSink,
 };
 pub use cookies::CookieJar;
 pub use dbsc::{KeyFactory, SessionKey};
-pub use nel::{NelBody, NelReport, ReportingSink};
+pub use nel::{NelBody, NelReport, NelSxgBody, ReportingSink};
 /// HTTP types used by Request/ResponseHead for native consumers.
 pub use http;
 pub use proxy::ProxyConfig;
 pub use referrer::ReferrerPolicy;
 pub use request::*;
-pub use secure_context::{is_potentially_trustworthy_origin, is_potentially_trustworthy_url, should_upgrade_insecure};
+pub use secure_context::{
+    ip_address_space_of, is_potentially_trustworthy_origin, is_potentially_trustworthy_url, required_lna_permission,
+    should_upgrade_insecure, IpAddressSpace,
+};
 pub use static_files::{StaticFile, StaticFiles, StaticHit, StaticMemoryHit};
 pub use url::Url;

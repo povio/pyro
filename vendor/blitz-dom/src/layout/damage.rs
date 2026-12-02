@@ -190,11 +190,18 @@ impl BaseDocument {
             }
             damage_from_children |= crate::util::ensure_stack(|| self.propagate_damage_flags(*child));
         }
-        if let Some(before_id) = self.nodes[node_id].before() {
-            damage_from_children |= crate::util::ensure_stack(|| self.propagate_damage_flags(before_id));
-        }
-        if let Some(after_id) = self.nodes[node_id].after() {
-            damage_from_children |= crate::util::ensure_stack(|| self.propagate_damage_flags(after_id));
+        for pseudo_id in [
+            self.nodes[node_id].checkmark(),
+            self.nodes[node_id].before(),
+            self.nodes[node_id].select_label(),
+            self.nodes[node_id].after(),
+            self.nodes[node_id].picker_icon(),
+            self.nodes[node_id].picker(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            damage_from_children |= crate::util::ensure_stack(|| self.propagate_damage_flags(pseudo_id));
         }
         // pyro: its scroll pseudo-element boxes (a group, with its markers, and buttons), which
         // only it reaches (`scroll_markers`).
@@ -603,7 +610,14 @@ impl BaseDocument {
         }
         let anonymous_blocks = std::mem::take(&mut node.anonymous_blocks);
         let children = std::mem::take(&mut node.children);
-        let (before, after) = (node.before(), node.after());
+        let (checkmark, before, select_label, after, picker_icon, picker) = (
+            node.checkmark(),
+            node.before(),
+            node.select_label(),
+            node.after(),
+            node.picker_icon(),
+            node.picker(),
+        );
         // pyro: its scroll pseudo-element boxes, and a group's markers (`scroll_markers`).
         let scroll_pseudos = super::scroll_markers::owned_pseudo_nodes(node);
         let is_scroll_group = node
@@ -623,7 +637,7 @@ impl BaseDocument {
                 crate::util::ensure_stack(|| self.clear_damage_and_dirty_flags(*child));
             }
         }
-        for pseudo_id in [before, after].into_iter().flatten() {
+        for pseudo_id in [checkmark, before, select_label, after, picker_icon, picker].into_iter().flatten() {
             crate::util::ensure_stack(|| self.clear_damage_and_dirty_flags(pseudo_id));
             // pyro: a pseudo-element's children are what its content generates (text, the box
             // of a `content: url()` image), which no other walk reaches: an image's flags are
@@ -1074,6 +1088,7 @@ impl BaseDocument {
             self.flush_image_layers_from_style(node_id, ImageLayerKind::BorderImage);
             self.flush_image_layers_from_style(node_id, ImageLayerKind::ListStyle);
             self.flush_image_layers_from_style(node_id, ImageLayerKind::Shape);
+            self.flush_image_layers_from_style(node_id, ImageLayerKind::Cursor);
             self.flush_content_image(node_id);
             #[cfg(feature = "svg")]
             self.flush_svg_references_from_style(node_id);
@@ -1221,6 +1236,7 @@ impl BaseDocument {
         };
 
         let border_sources = border_image_sources(&style);
+        let cursor_sources = cursor_images(&style);
         let (style_images, elem_images): (&[style::values::computed::Image], _) = match kind {
             ImageLayerKind::Background => (
                 &style.get_background().background_image.0,
@@ -1234,6 +1250,7 @@ impl BaseDocument {
                 &mut elem.list_style_images,
             ),
             ImageLayerKind::Shape => (shape_image(&style), &mut elem.shape_images),
+            ImageLayerKind::Cursor => (&cursor_sources[..], &mut elem.cursor_images),
         };
 
         // pyro: the layers' images, then the `url()`s of their `cross-fade()`s (`image_slots`); a
@@ -1343,6 +1360,11 @@ impl BaseDocument {
 
 /// pyro: the image a float's `shape-outside` names (none or one; none for an element that is not
 /// a float, which `shape-outside` does not apply to: nothing is fetched for it).
+/// pyro: the `cursor: url(...)` images of `style`.
+pub(crate) fn cursor_images(style: &style::properties::ComputedValues) -> Vec<style::values::computed::Image> {
+    style.get_cursor().images.iter().map(|c| c.image.clone()).collect()
+}
+
 pub(crate) fn shape_image(style: &style::properties::ComputedValues) -> &[style::values::computed::Image] {
     if style.get_box().float == style::computed_values::float::T::None {
         return &[];

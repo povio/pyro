@@ -437,7 +437,7 @@ impl Dom {
         std::mem::take(&mut self.mutation.touched)
     }
 
-    fn note_touched(&mut self, nodes: &[u32]) {
+    pub(crate) fn note_touched(&mut self, nodes: &[u32]) {
         let Some(attribution) = self.mutation.watch else { return };
         let attribution = attribution();
         if attribution == 0 {

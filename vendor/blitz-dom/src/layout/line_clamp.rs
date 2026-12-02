@@ -145,6 +145,7 @@ impl LayoutPassState<'_> {
         };
         if let Some((baseline, dominant)) = clamp_baseline {
             output.baselines.last = Some(baseline);
+            output.baselines.inline_last = Some(baseline);
             if output.baselines.dominant_last.is_some() {
                 output.baselines.dominant_last = dominant.or(output.baselines.dominant_last);
             }

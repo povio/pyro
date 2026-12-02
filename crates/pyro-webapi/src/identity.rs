@@ -37,6 +37,7 @@ impl UserAgentOverride {
             ch_top_origin: None,
             ch_viewport: None,
             ch_width: None,
+            web_bundles: None,
         })
     }
 }
@@ -92,8 +93,12 @@ pub(crate) struct IdentityState {
     cross_origin_isolated: bool,
     /// A service worker's page: its requests carry no `Accept-CH` hints of their own.
     no_accept_ch: bool,
+    /// Per-document `Accept-CH` header captured while prerendering (merged locally until activation).
+    prerender_accept_ch: Option<String>,
     /// [`PageDom::client_hints_meta`]'s parsed result and the stamp of the metas it was made from.
     ch_meta_cache: Option<((usize, usize), Option<std::sync::Arc<pyro_net::ClientHintsMeta>>)>,
+    /// Active `<script type="webbundle">` store for this document.
+    web_bundles: Option<std::sync::Arc<pyro_net::web_bundle::WebBundleStore>>,
 }
 impl PageDom {
     /// Applies atomically to existing navigator wrappers/worlds and future
@@ -202,6 +207,12 @@ impl PageDom {
         let secure = self.hooks_secure_context() == Some(true) || self.hooks_embedder_trustworthy() == Some(true);
         secure && scheme.is_some_and(|s| matches!(s.as_str(), "https" | "data" | "blob"))
     }
+    pub fn set_prerender_accept_ch(&self, header: Option<String>) {
+        if let Ok(mut identity) = self.identity.try_borrow_mut() {
+            identity.prerender_accept_ch = header;
+            identity.ch_meta_cache = None;
+        }
+    }
     /// The `<meta http-equiv="Accept-CH">` / `"Delegate-CH"` elements this top-level document's parser
     /// inserted, for its requests (`None`: none, the common case: one borrow and a stamp compare). Only
     /// a secure context takes them, and only the outermost one (Chrome ignores them in frames). The parsed
@@ -210,7 +221,8 @@ impl PageDom {
         let dom = self.dom.try_borrow().ok()?;
         let doc = self.document();
         let stamp = dom.client_hint_metas_stamp(doc);
-        if stamp == (0, 0) {
+        let prerender_ch = self.identity.try_borrow().ok().and_then(|id| id.prerender_accept_ch.clone());
+        if stamp == (0, 0) && prerender_ch.is_none() {
             return None;
         }
         if let Ok(identity) = self.identity.try_borrow() {
@@ -223,7 +235,10 @@ impl PageDom {
         let parsed = if self.is_nested_frame() || self.hooks_secure_context() != Some(true) {
             None
         } else {
-            let metas = dom.client_hint_metas(doc);
+            let mut metas = dom.client_hint_metas(doc);
+            if let Some(ch) = prerender_ch {
+                metas.push((false, ch.into()));
+            }
             Some(std::sync::Arc::new(pyro_net::ClientHintsMeta::from_metas(metas.iter().map(|(delegate, content)| (*delegate, &**content)))))
         };
         if let Ok(mut identity) = self.identity.try_borrow_mut() {
@@ -252,9 +267,22 @@ impl PageDom {
             ch_top_origin: None,
             ch_viewport: Some((vp.width, vp.height)),
             ch_width: None,
+            web_bundles: identity.web_bundles.clone(),
             ..identity.defaults.clone()
         };
         drop(identity);
         self.apply_embedder_defaults(&mut request.defaults);
+    }
+
+    pub fn web_bundles(&self) -> Option<std::sync::Arc<pyro_net::web_bundle::WebBundleStore>> {
+        self.identity.borrow().web_bundles.clone()
+    }
+
+    pub fn web_bundles_or_init(&self) -> std::sync::Arc<pyro_net::web_bundle::WebBundleStore> {
+        let mut identity = self.identity.borrow_mut();
+        identity
+            .web_bundles
+            .get_or_insert_with(|| std::sync::Arc::new(pyro_net::web_bundle::WebBundleStore::new()))
+            .clone()
     }
 }

@@ -17,6 +17,8 @@ pub enum ScriptKind {
     /// `type="speculationrules"`: a speculation rule set (WICG Speculation Rules). Not executed:
     /// the loader parses its text and registers the rule set with the document.
     SpeculationRules,
+    /// `type="webbundle"`: a subresource WebBundle rule set (WICG Web Packages).
+    WebBundle,
     /// Unknown type: a data block, never executed.
     Data,
 }
@@ -170,7 +172,7 @@ impl Dom {
     /// tree flags or id map), but its nodes report their resources as a
     /// connected document's would: the loader resolves each event's document
     /// when it handles it, after the parsed nodes moved to their real one.
-    fn connected_for_resources(&self, i: u32) -> bool {
+    pub(crate) fn connected_for_resources(&self, i: u32) -> bool {
         // Nothing in a `<use>` instance loads or runs (SVG 2: its scripts do
         // not execute; it is not a document tree of its own).
         // (`push_resource` keeps a `<use>` instance's resources from loading.)
@@ -248,6 +250,26 @@ impl Dom {
         }
     }
 
+    /// Peeks pending `<script type="webbundle">` resource events for `document` in order,
+    /// returning `(node, is_removed)` without draining the queue.
+    pub fn peek_web_bundle_events(&self, document: NodeId) -> Vec<(NodeId, bool)> {
+        let mut out = Vec::new();
+        for ev in &self.resources.events {
+            if ev.kind != ResourceKind::Script {
+                continue;
+            }
+            let Ok(idx) = self.check(ev.node) else { continue };
+            if !self.is_web_bundle_script(idx) {
+                continue;
+            }
+            if self.owner_document(ev.node).ok().flatten() != Some(document) {
+                continue;
+            }
+            out.push((ev.node, ev.reason == ResourceReason::Removed));
+        }
+        out
+    }
+
     /// Drains pending resource events. Node ids stay valid until the next
     /// `collect_garbage`.
     pub fn take_resource_events(&mut self) -> Vec<ResourceEvent> {
@@ -308,7 +330,8 @@ impl Dom {
                                 || t.eq_ignore_ascii_case("preload")
                                 || t.eq_ignore_ascii_case("prefetch")
                                 || t.eq_ignore_ascii_case("manifest")
-                            || t.eq_ignore_ascii_case("compression-dictionary")
+                                || t.eq_ignore_ascii_case("icon")
+                                || t.eq_ignore_ascii_case("compression-dictionary")
                         })
                 }) =>
             {
@@ -318,13 +341,14 @@ impl Dom {
             local_name!("img") => ResourceKind::Img,
             local_name!("object") if e.is_html() => ResourceKind::Object,
             local_name!("embed") if e.is_html() => ResourceKind::Embed,
-            // HTML: a refresh pragma acts when inserted into the document
-            // tree (connected, not in a shadow tree), decided here because
-            // the loader may see the event after the meta was removed.
+            // HTML: refresh, default-style, and referrer `<meta>` pragmas act in post-insertion
+            // steps when inserted into the document tree (connected, not in a shadow tree).
             local_name!("meta")
                 if self.is_connected_idx(idx)
                     && !self.in_shadow_tree(idx)
-                    && e.attr_local(&local_name!("http-equiv")).is_some_and(|v| v.eq_ignore_ascii_case("refresh")) =>
+                    && (e.attr_local(&local_name!("http-equiv")).is_some_and(|v| {
+                        v.eq_ignore_ascii_case("refresh") || v.eq_ignore_ascii_case("default-style")
+                    }) || e.attr_local(&local_name!("name")).is_some_and(|v| v.eq_ignore_ascii_case("referrer"))) =>
             {
                 ResourceKind::Meta
             }
@@ -350,7 +374,7 @@ impl Dom {
         // pass and walk.
         if self.subtree_has_one_element_at_most(node) {
             self.details_after_insert(node);
-            if self.iframe_seen && self.is_connected_idx(node) {
+            if (self.iframe_seen || self.is_html_meta(node)) && self.is_connected_idx(node) {
                 self.iframe_after_parser_insert(node);
             }
             self.media_after_insert(node);
@@ -409,9 +433,12 @@ impl Dom {
     /// other element: `scan_subtree` of the node alone.
     fn resources_after_single_insert(&mut self, node: u32) {
         // A document's referrer policy is its own state, kept with or
-        // without a loader listening for resource events.
+        // without a loader listening for resource events. When the loader is
+        // enabled for script-inserted nodes, defer to post-insertion steps
+        // (`ResourceKind::Meta`) so ordering with sibling `<script>`s matches HTML.
         let meta = self.is_html_meta(node);
-        if meta {
+        let parser_meta = meta && self.n(node).element().is_some_and(|e| e.flags & element_flags::PARSER_INSERTED != 0);
+        if meta && (parser_meta || !self.resources.enabled || !self.connected_for_resources(node)) {
             self.process_referrer_meta(node);
         }
         if !self.resources.enabled || !self.connected_for_resources(node) {
@@ -464,8 +491,8 @@ impl Dom {
                 Some(k @ (ResourceKind::Stylesheet | ResourceKind::StyleText)) => {
                     self.push_resource(i, k, ResourceReason::Removed);
                 }
-                // A speculation rule set leaves the document's list with its element.
-                Some(ResourceKind::Script) if self.is_speculation_rules_script(i) => {
+                // A speculation rule set or web bundle leaves the document's list with its element.
+                Some(ResourceKind::Script) if self.is_speculation_rules_script(i) || self.is_web_bundle_script(i) => {
                     self.push_resource(i, ResourceKind::Script, ResourceReason::Removed);
                 }
                 _ => {}
@@ -480,6 +507,13 @@ impl Dom {
         self.n(idx).element().is_some_and(|e| {
             e.is_html()
                 && e.attr_local(&local_name!("type")).is_some_and(|t| t.eq_ignore_ascii_case("speculationrules"))
+        })
+    }
+
+    fn is_web_bundle_script(&self, idx: u32) -> bool {
+        self.n(idx).element().is_some_and(|e| {
+            e.is_html()
+                && e.attr_local(&local_name!("type")).is_some_and(|t| t.eq_ignore_ascii_case("webbundle"))
         })
     }
 
@@ -572,6 +606,10 @@ impl Dom {
                 let reason =
                     if local == "loading" { ResourceReason::AttrChanged } else { ResourceReason::SourceChanged };
                 self.push_resource(idx, ResourceKind::Img, reason);
+            } else if local == "href"
+                && self.n(idx).element().is_some_and(|e| e.name.ns == ns!(svg) && &*e.name.local == "image")
+            {
+                self.push_resource(idx, ResourceKind::SvgImage, ResourceReason::AttrChanged);
             }
             return;
         }
@@ -763,6 +801,8 @@ impl Dom {
                     ScriptKind::ImportMap
                 } else if raw == "speculationrules" {
                     ScriptKind::SpeculationRules
+                } else if raw == "webbundle" {
+                    ScriptKind::WebBundle
                 } else {
                     ScriptKind::Data
                 }

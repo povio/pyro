@@ -283,12 +283,26 @@ pub struct LayoutBody {
     pub status: u16,
     /// pyro: the `Referrer-Policy` it was served with (a style sheet's requests follow it).
     pub referrer_policy: Option<String>,
+    /// pyro: the `Content-DPR` header value as `f32::to_bits()`, if present.
+    pub content_dpr_bits: Option<u32>,
 }
 
 impl LayoutBody {
     /// A body of a response that is not the network's (a `data:` URL, a local file) at `url`.
     pub fn local(url: &str, bytes: Vec<u8>) -> Self {
-        LayoutBody { image_lease: None, bytes: std::sync::Arc::new(bytes), final_url: url.to_owned(), opaque: false, status: 200, referrer_policy: None }
+        LayoutBody {
+            image_lease: None,
+            bytes: std::sync::Arc::new(bytes),
+            final_url: url.to_owned(),
+            opaque: false,
+            status: 200,
+            referrer_policy: None,
+            content_dpr_bits: None,
+        }
+    }
+
+    pub fn content_dpr(&self) -> Option<f32> {
+        self.content_dpr_bits.map(f32::from_bits)
     }
 }
 
@@ -693,8 +707,12 @@ pub struct TransitionBox {
     pub transform: [f64; 6],
     pub ink: [f64; 4],
     pub rgba: Option<std::sync::Arc<Vec<u8>>>,
+    pub raster_size: (u32, u32),
     pub group_styles: String,
     pub group_classes: Vec<String>,
+    pub containing_group: Option<String>,
+    pub children_border: String,
+    pub children_border_insets: [f64; 2],
 }
 
 #[derive(Clone, Debug)]
@@ -872,6 +890,13 @@ pub trait GeometrySource {
     /// HTML-in-Canvas: syncs current `<canvas>` bitmaps into the renderer's live mirror before
     /// `element_image` paints a subtree containing a nested `<canvas>`.
     fn set_canvases(&self, _canvases: &[(u64, u32, u32, std::sync::Arc<Vec<u8>>)]) {}
+    /// HTML-in-Canvas: syncs document selection and custom highlights into the renderer's live
+    /// mirror before `element_image` paints a subtree.
+    fn set_selection_and_highlights(
+        &self,
+        _selection: Option<((u64, u32), (u64, u32))>,
+        _highlights: &[(Option<String>, Vec<((u64, u32), (u64, u32))>)],
+    ) {}
     fn overflowing_text_hits(&self, _key: u64, _border: [f64; 4]) -> Vec<[f64; 4]> { Vec::new() }
     fn anchor_scroll_shift(&self, _key: u64, _scroll: &dyn Fn(Option<u64>) -> (f64, f64), _sticky: &dyn Fn(u64) -> (f64, f64)) -> (f64, f64) { (0.0, 0.0) }
     /// The engine's resolved value of one element's `property` as of the last sync (`None`: the engine
@@ -1055,6 +1080,7 @@ pub trait GeometrySource {
     fn sampled_font_style(
         &self, _key: u64, _pseudo: Option<&style::selector_parser::PseudoElement>,
         _size: Option<&style::properties::ComputedValues>, _line_height: Option<&style::properties::ComputedValues>,
+        _root_size: Option<&style::properties::ComputedValues>,
     ) -> Option<crate::timing::StyleSnapshot> { None }
 
     /// Authored timing values whose computation needs the element or its pseudo-element.
@@ -1121,6 +1147,11 @@ pub trait GeometrySource {
     /// (CSS Overflow 5 § 2.2). Its box is no element's, so the element-box hit test misses it
     /// where it covers the element's content or another element.
     fn scroll_button_owner_at(&self, _x: f64, _y: f64) -> Option<u64> {
+        None
+    }
+    /// pyro: the key of the nearest DOM element owning an outside `::marker` at document point
+    /// `(x, y)`.
+    fn list_marker_owner_at(&self, _x: f64, _y: f64) -> Option<u64> {
         None
     }
     /// pyro: whether an element was ever styled with a `scroll-snap-type`, as of the last sync

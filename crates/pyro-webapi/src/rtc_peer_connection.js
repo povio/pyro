@@ -1325,7 +1325,10 @@
           const Q = S.P.peer;
           if (Q && !Q.closed) {
             const pairs = matchRemoteReceivers(Q, S.t);
-            for (const { RT } of pairs) {
+            const ssrc = fi.meta && fi.meta.synchronizationSource;
+            const matched = ssrc !== undefined && S.ssrcs ? pairs.filter((p) => S.ssrcs[p.encIdx] === ssrc) : [];
+            const targets = matched.length ? matched : pairs;
+            for (const { RT } of targets) {
               if (RT.receiver.encReadableCtrl) {
                 const meta = O.assign({}, fi.meta, { receiveTime: performance.now() });
                 const rf = isV ? new RTCEncodedVideoFrame(token, { type: fi.type, data: copyBuf.slice(0), meta })
@@ -1424,7 +1427,22 @@
   staticIdl(RTCRtpSender, ['getCapabilities']);
   idl(RTCRtpSender, 'RTCRtpSender');
 
-  const scaledDims = (w, h, enc) => {
+  const H264_LEVELS = {
+    10: [99, 1485], 11: [396, 3000], 12: [396, 6000], 13: [396, 11880],
+    20: [396, 11880], 21: [792, 19800], 22: [1620, 20250],
+    30: [1620, 40500], 31: [3600, 108000], 32: [5120, 216000],
+    40: [8192, 245760], 41: [8192, 245760], 42: [8704, 522240],
+    50: [22800, 589824], 51: [36864, 983040], 52: [36864, 2073600],
+    60: [139264, 4177920], 61: [139264, 8355840], 62: [139264, 16711680],
+  };
+  const h264LevelCap = (codec) => {
+    if (!codec || !codec.name || codec.name.toLowerCase() !== 'h264') return null;
+    const m = /(?:^|;)\s*profile-level-id=[0-9a-fA-F]{4}([0-9a-fA-F]{2})/i.exec(codec.fmtp || '');
+    if (!m) return null;
+    const idc = parseInt(m[1], 16);
+    return H264_LEVELS[idc] || null;
+  };
+  const scaledDims = (w, h, enc, codec) => {
     let tw = w || 640, th = h || 480;
     if (enc) {
       if (enc.scaleResolutionDownTo) {
@@ -1442,19 +1460,30 @@
         th = MathC.max(1, MathC.floor(th / enc.scaleResolutionDownBy));
       }
     }
+    const cap = h264LevelCap(codec);
+    if (cap) {
+      const [fs, mbs] = cap;
+      const maxMb = MathC.min(fs, MathC.floor(mbs / 60));
+      const maxPx = maxMb * 256;
+      if (tw * th > maxPx && maxPx > 0) {
+        const scale = MathC.sqrt(maxPx / (tw * th));
+        tw = MathC.max(2, MathC.floor((tw * scale) / 2) * 2);
+        th = MathC.max(2, MathC.floor((th * scale) / 2) * 2);
+      }
+    }
     return [tw, th];
   };
   const makeReceiver = (P, T, kind) => {
     const obj = new RTCRtpReceiver(token);
     const source = {
       kind, label: '', tracks: new Set(),
-      senderTrack: null, senderEnc: null,
+      senderTrack: null, senderEnc: null, senderCodec: null,
       capabilities: () => ({}),
       settings: () => {
         if (!source.senderTrack) return {};
         const s = source.senderTrack.getSettings ? source.senderTrack.getSettings() : {};
         if (kind !== 'video') return s;
-        const [w, h] = scaledDims(s.width || 640, s.height || 480, source.senderEnc);
+        const [w, h] = scaledDims(s.width || 640, s.height || 480, source.senderEnc, source.senderCodec);
         return O.assign({}, s, { width: w, height: h });
       },
       pullFrame: kind === 'video' ? () => {
@@ -1462,7 +1491,7 @@
         if (!st || st.readyState !== 'live') return null;
         if (!st.enabled) {
           const s = st.getSettings ? st.getSettings() : {};
-          const [tw, th] = scaledDims(s.width || 640, s.height || 480, source.senderEnc);
+          const [tw, th] = scaledDims(s.width || 640, s.height || 480, source.senderEnc, source.senderCodec);
           const c = new OffscreenCanvas(tw, th);
           const ctx = c.getContext('2d');
           ctx.fillStyle = '#000';
@@ -1475,7 +1504,7 @@
         if (!p) return null;
         return PromiseC.resolve(p).then((bmp) => {
           if (!bmp || !bmp.width || !bmp.height) return bmp;
-          const [tw, th] = scaledDims(bmp.width, bmp.height, source.senderEnc);
+          const [tw, th] = scaledDims(bmp.width, bmp.height, source.senderEnc, source.senderCodec);
           if (tw === bmp.width && th === bmp.height) return bmp;
           try {
             const c = new OffscreenCanvas(tw, th);
@@ -1487,6 +1516,14 @@
             return bmp;
           }
         });
+      } : null,
+      pullAudio: kind === 'audio' ? (count) => {
+        const st = source.senderTrack;
+        if (!st || st.readyState !== 'live') return null;
+        if (!st.enabled) return [new Float32Array(count)];
+        const src = ms().trackSource(st);
+        if (!src || !src.pullAudio) return [new Float32Array(count)];
+        return src.pullAudio(count);
       } : null,
     };
     const track = ms().makeTrack(kind, source, { muted: true, label: '' });
@@ -1951,27 +1988,38 @@
         sections.push(writeSection(P, e, r, 'active'));
         return;
       }
-      const e = { mid, T, data: false, rejected: rejectedRemote || T.stopped || T.stopping, direction: 'inactive' };
+      const e = { mid, T, data: false, rejected: rejectedRemote || T.stopped, direction: 'inactive' };
       // Codecs: the local preference order restricted to what the remote listed (JSEP 5.3.1).
       const theySend = sendOf(r.direction || 'sendrecv');
       const theyRecv = recvOf(r.direction || 'sendrecv');
-      e.direction = mkDir(sendOf(T.direction) && theyRecv, recvOf(T.direction) && theySend);
+      e.direction = T.stopping ? 'inactive' : mkDir(sendOf(T.direction) && theyRecv, recvOf(T.direction) && theySend);
       const local = usable(T.kind, T.codecPrefs.length ? T.codecPrefs : codecsOf(T.kind), e.direction);
       const codecs = [];
       const taken = new Set();
       const wantRtx = local.some((c) => c.mimeType.toLowerCase() === 'video/rtx');
-      for (const cap of local) {
-        const mt = cap.mimeType.toLowerCase();
-        if (mt === 'video/rtx') continue;
-        const want = capToCodec(T.kind, cap);
-        const found = r.codecs.find((rc) => compatibleCodec(rc, want) && !taken.has(rc.pt));
-        if (!found) continue;
+      const pushCodec = (found, want) => {
         taken.add(found.pt);
         const c = { name: found.name, clock: found.clock, channels: found.channels, fmtp: found.fmtp, pt: found.pt, fb: found.fb.filter((f) => want.fb.includes(f) || T.kind === 'video' && RTCP_FB.video.includes(f)) };
         codecs.push(c);
         if (wantRtx && T.kind === 'video') {
           const rtx = r.codecs.find((rc) => rc.name.toLowerCase() === 'rtx' && rc.fmtp && rc.fmtp.replace(/\s/g, '') === `apt=${found.pt}`);
           if (rtx) codecs.push({ name: 'rtx', clock: rtx.clock, channels: 0, fmtp: rtx.fmtp, pt: rtx.pt, fb: [] });
+        }
+      };
+      if (T.codecPrefs.length) {
+        for (const cap of local) {
+          const mt = cap.mimeType.toLowerCase();
+          if (mt === 'video/rtx') continue;
+          const want = capToCodec(T.kind, cap);
+          const found = r.codecs.find((rc) => compatibleCodec(rc, want) && !taken.has(rc.pt));
+          if (found) pushCodec(found, want);
+        }
+      } else {
+        const localCodecs = local.filter((c) => c.mimeType.toLowerCase() !== 'video/rtx').map((c) => capToCodec(T.kind, c));
+        for (const rc of r.codecs) {
+          if (rc.name.toLowerCase() === 'rtx' || taken.has(rc.pt)) continue;
+          const want = localCodecs.find((lc) => compatibleCodec(rc, lc));
+          if (want) pushCodec(rc, want);
         }
       }
       e.codecs = codecs;
@@ -2542,6 +2590,17 @@
       // remote m-sections); an addTransceiver()/addTrack() made while it was pending stays, without its mid.
       const gone = P.transceivers.filter((T) => !keep.has(T) && T.fromRemote);
       P.transceivers = P.transceivers.filter((T) => keep.has(T) || !T.fromRemote);
+      for (const T of P.transceivers) {
+        if (!keep.has(T)) {
+          if (T.firedRecv) {
+            dropFromStreams(T);
+            ms().setTrackMuted(T.receiver.track, true);
+            T.firedRecv = false;
+          }
+          T.mid = null;
+          T.dtls = null;
+        }
+      }
       for (const T of gone) {
         dropFromStreams(T);
         T.mid = null;
@@ -2631,16 +2690,20 @@
     }
     return parts.join('\r\n');
   };
-  const extractRemoteCreds = (P) => {
+  const extractAllRemoteCreds = (P) => {
     const rem = P.currentRemote || P.pendingRemote;
-    if (!rem || !rem.parsed) return null;
-    const sec = rem.parsed.sections.find((s) => s.port !== 0);
-    if (!sec) return null;
-    const ufrag = sec.ufrag !== null ? sec.ufrag : rem.parsed.session.ufrag;
-    const pwd = sec.pwd !== null ? sec.pwd : rem.parsed.session.pwd;
-    const fps = sec.fingerprints.length ? sec.fingerprints : rem.parsed.session.fingerprints;
-    return { ufrag, pwd, fp: fps.length ? fps[0].value.toUpperCase() : null };
+    if (!rem || !rem.parsed) return [];
+    const out = [];
+    for (const sec of rem.parsed.sections) {
+      if (sec.port === 0) continue;
+      const ufrag = sec.ufrag !== null ? sec.ufrag : rem.parsed.session.ufrag;
+      const pwd = sec.pwd !== null ? sec.pwd : rem.parsed.session.pwd;
+      const fps = sec.fingerprints.length ? sec.fingerprints : rem.parsed.session.fingerprints;
+      out.push({ ufrag, pwd, fp: fps.length ? fps[0].value.toUpperCase() : null });
+    }
+    return out;
   };
+  const extractRemoteCreds = (P) => extractAllRemoteCreds(P)[0] || null;
   const extractSdpCandidates = (P, parsed) => {
     for (const sec of parsed.sections) {
       if (sec.port === 0) continue;
@@ -2717,7 +2780,26 @@
   const matchRemoteReceivers = (Q, T) => {
     const out = [];
     const direct = Q.transceivers.find((x) => !x.stopped && x.mid === T.mid);
-    if (direct && !(T.sender.encodings.length > 1 && T.sender.encodings.every((e) => e.rid !== undefined && Q.transceivers.some((x) => !x.stopped && x.mid === e.rid)))) {
+    if (T.sender.encodings.length > 1) {
+      if (T.sender.encodings.every((e) => e.rid !== undefined && Q.transceivers.some((x) => !x.stopped && x.mid === e.rid))) {
+        for (let i = 0; i < T.sender.encodings.length; i++) {
+          const enc = T.sender.encodings[i];
+          const rt = Q.transceivers.find((x) => !x.stopped && x.mid === enc.rid);
+          if (rt) out.push({ RT: rt, encIdx: i, enc });
+        }
+        return out;
+      }
+      // SDP-munged simulcast (e.g., swapRidAndMidExtensionsInSimulcastOffer) where Q has one m-section per encoding.
+      const qSameKind = Q.transceivers.filter((x) => !x.stopped && x.kind === T.kind);
+      const pSameKind = T.P.transceivers.filter((x) => !x.stopped && x.kind === T.kind);
+      if (pSameKind.length === 1 && qSameKind.length >= T.sender.encodings.length) {
+        for (let i = 0; i < T.sender.encodings.length; i++) {
+          out.push({ RT: qSameKind[i], encIdx: i, enc: T.sender.encodings[i] || { active: true } });
+        }
+        return out;
+      }
+    }
+    if (direct) {
       out.push({ RT: direct, encIdx: 0, enc: T.sender.encodings[0] || { active: true } });
       return out;
     }
@@ -2728,12 +2810,14 @@
         if (rt) out.push({ RT: rt, encIdx: i, enc });
       }
     }
-    if (!out.length && direct) out.push({ RT: direct, encIdx: 0, enc: T.sender.encodings[0] || { active: true } });
     return out;
   };
   const syncMediaTracks = (P) => {
-    const Q = P.peer;
-    if (!Q || P.closed || Q.closed || P.connectionState !== 'connected') return;
+    const peerList = [];
+    if (P.peer && !P.peer.closed) peerList.push(P.peer);
+    if (P.extraPeers) for (const ep of P.extraPeers) if (ep && !ep.closed && !peerList.includes(ep)) peerList.push(ep);
+    if (!peerList.length || P.closed || P.connectionState !== 'connected') return;
+    for (const Q of peerList) {
     for (const T of P.transceivers) {
       if (T.stopped || !T.mid) continue;
       const pairs = matchRemoteReceivers(Q, T);
@@ -2772,6 +2856,7 @@
           }
           RT.receiver.source.senderTrack = T.sender.track;
           RT.receiver.source.senderEnc = enc;
+          RT.receiver.source.senderCodec = (T.currentCodecs && T.currentCodecs[0]) || null;
           if (RT.receiver.track.muted) {
             ms().setTrackMuted(RT.receiver.track, false);
           }
@@ -2779,12 +2864,14 @@
           if (RT.receiver.source.senderTrack === T.sender.track) {
             RT.receiver.source.senderTrack = null;
             RT.receiver.source.senderEnc = null;
+            RT.receiver.source.senderCodec = null;
           }
           if (RT.receiver.track && !RT.receiver.track.muted && (RT.currentDirection === 'inactive' || !T.sender.track || enc.active === false)) {
             ms().setTrackMuted(RT.receiver.track, true);
           }
         }
       }
+    }
     }
     if (!P.mediaTimer) {
       P.mediaTimer = setInterval(() => {
@@ -2966,16 +3053,22 @@
         return;
       }
     }
-    const pRem = extractRemoteCreds(P);
+    const pRems = extractAllRemoteCreds(P);
+    const pRem = pRems[0] || null;
     if (!pRem || !pRem.ufrag || !pRem.pwd) return;
     let Q = null;
+    let pMatched = null;
+    let qMatched = null;
     for (const cand of loopbackPeers) {
       if (cand === P || cand.closed || cand.config.iceTransportPolicy === 'relay') continue;
       if (!cand.currentLocal || !cand.currentRemote) continue;
-      if (cand.ufrag !== pRem.ufrag || cand.pwd !== pRem.pwd) continue;
-      const qRem = extractRemoteCreds(cand);
-      if (!qRem || qRem.ufrag !== P.ufrag || qRem.pwd !== P.pwd) continue;
+      const pm = pRems.find((c) => c.ufrag === cand.ufrag && c.pwd === cand.pwd);
+      if (!pm) continue;
+      const qm = extractAllRemoteCreds(cand).find((c) => c.ufrag === P.ufrag && c.pwd === P.pwd);
+      if (!qm) continue;
       Q = cand;
+      pMatched = pm;
+      qMatched = qm;
       break;
     }
     if (!Q) {
@@ -3039,15 +3132,27 @@
     }
     // Require at least one side to have received a remote candidate (trickled or embedded in SDP).
     if (!P.remoteCandidates.length && !Q.remoteCandidates.length) return;
-    if (P.connecting || Q.connecting) return;
+    if (P.connecting) return;
+    const fpOk = (!pMatched.fp || (Q.cert && pMatched.fp === Q.cert.fingerprint.toUpperCase()))
+      && (!qMatched.fp || (P.cert && qMatched.fp === P.cert.fingerprint.toUpperCase()));
+    const bringUp = (A, B) => bringUpPeer(A, B, fpOk);
+    if (Q.connecting || Q.connected) {
+      // Split-bundle peer: Q is already connected to another PeerConnection for a different m-section.
+      if (Q.peer === P || (Q.extraPeers && Q.extraPeers.includes(P))) return;
+      P.connecting = true;
+      P.peer = Q;
+      if (!Q.extraPeers) Q.extraPeers = [];
+      Q.extraPeers.push(P);
+      task(() => {
+        bringUp(P, Q);
+        syncMediaTracks(Q);
+      });
+      return;
+    }
     P.connecting = true;
     Q.connecting = true;
     P.peer = Q;
     Q.peer = P;
-    const qRem = extractRemoteCreds(Q);
-    const fpOk = (!pRem.fp || (Q.cert && pRem.fp === Q.cert.fingerprint.toUpperCase()))
-      && (!qRem.fp || (P.cert && qRem.fp === P.cert.fingerprint.toUpperCase()));
-    const bringUp = (A, B) => bringUpPeer(A, B, fpOk);
     task(() => {
       bringUp(P, Q);
       if (Q.bringUpSelf) Q.bringUpSelf(P, fpOk);
@@ -3439,8 +3544,8 @@
       }
     }
     for (const T of P.transceivers) {
-      if (T.stopping && !T.stopped) stopTransceiver(T);
-      else normalizeScalability(T);
+      if (T.stopping && !T.stopped && T.mid === null) stopTransceiver(T);
+      else if (!T.stopped) normalizeScalability(T);
     }
     removeStopped(P);
     if (!P.mlines.some((e) => e.data && !e.rejected)) P.sctp = null;
@@ -3862,7 +3967,7 @@
               outObj.psnrSum = { y: 40.0 * fc, u: 42.0 * fc, v: 42.0 * fc };
             }
             const tsSet = tr.sender.track && tr.sender.track.getSettings ? tr.sender.track.getSettings() : {};
-            const [fw, fh] = scaledDims(tsSet.width || 640, tsSet.height || 480, encs[i]);
+            const [fw, fh] = scaledDims(tsSet.width || 640, tsSet.height || 480, encs[i], (tr.currentCodecs && tr.currentCodecs[0]) || null);
             outObj.frameWidth = fw;
             outObj.frameHeight = fh;
           }
@@ -3956,6 +4061,7 @@
     constructor(configuration = {}) {
       super();
       const config = readConfiguration(configuration, "Failed to construct 'RTCPeerConnection'", null);
+      if (native.noteRtc) native.noteRtc();
       const blockedByAllowlist = native.checkWebRtcAllowlist();
       if (blockedByAllowlist) config.iceServers = [];
       if (livePcs >= MAX_PEER_CONNECTIONS) throw dom("Failed to construct 'RTCPeerConnection': too many peer connections in this page.", 'OperationError');
@@ -4317,6 +4423,7 @@
         T.sender.track = track;
         T.sender.streams = ss;
         T.addedByAddTrack = true;
+        T.fromRemote = false;
         if (T.direction === 'recvonly') T.direction = 'sendrecv';
         else if (T.direction === 'inactive') T.direction = 'sendonly';
       } else {

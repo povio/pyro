@@ -4,7 +4,9 @@ pub mod capture;
 mod gif;
 mod icc;
 mod jpeg_source;
+mod jxl;
 pub use jpeg_source::jpeg_source;
+pub use jxl::{is_avif, is_imageio_format, is_jxl, jxl_dimensions, jxl_geometry};
 pub use icc::to_srgb as apply_icc_to_srgb;
 mod webp;
 
@@ -154,6 +156,167 @@ pub struct Raster {
     pub blob: linebender_resource_handle::Blob<u8>,
     pub orientation: u8,
     pub animation: Option<Arc<AnimatedRaster>>,
+    /// EXIF density-corrected pixel density `(density_x, density_y)` in post-orientation axes
+    /// (default `(1.0, 1.0)`). Dividing pixel dimensions by density gives CSS intrinsic size.
+    pub density: (f32, f32),
+}
+
+/// Parses EXIF resolution tags (`XResolution`, `YResolution`, `ResolutionUnit`,
+/// `PixelXDimension`, `PixelYDimension`) from a JPEG APP1 segment and returns the
+/// post-orientation density `(density_x, density_y)` when consistent with the image's
+/// decoded dimensions, or `(1.0, 1.0)` otherwise.
+pub fn jpeg_exif_density(bytes: &[u8]) -> (f32, f32) {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+        return (1.0, 1.0);
+    }
+    let Ok((w, h, orientation)) = jpeg_geometry(bytes) else {
+        return (1.0, 1.0);
+    };
+    exif_density_for_dims(bytes, w, h, orientation)
+}
+
+fn exif_density_for_dims(bytes: &[u8], raw_w: u32, raw_h: u32, orientation: u8) -> (f32, f32) {
+    let Some(tiff) = find_jpeg_exif_tiff(bytes) else {
+        return (1.0, 1.0);
+    };
+    if tiff.len() < 8 {
+        return (1.0, 1.0);
+    }
+    let le = match &tiff[0..2] {
+        b"II" => true,
+        b"MM" => false,
+        _ => return (1.0, 1.0),
+    };
+    let u16_at = |off: usize| -> Option<u16> {
+        let b: [u8; 2] = tiff.get(off..off + 2)?.try_into().ok()?;
+        Some(if le { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+    };
+    let u32_at = |off: usize| -> Option<u32> {
+        let b: [u8; 4] = tiff.get(off..off + 4)?.try_into().ok()?;
+        Some(if le { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+    };
+    if u16_at(2) != Some(42) {
+        return (1.0, 1.0);
+    }
+    let Some(ifd0) = u32_at(4).map(|o| o as usize) else {
+        return (1.0, 1.0);
+    };
+    let mut x_res: Option<f64> = None;
+    let mut y_res: Option<f64> = None;
+    let mut res_unit: Option<u16> = None;
+    let mut exif_ifd: Option<usize> = None;
+    if let Some(count) = u16_at(ifd0) {
+        for i in 0..usize::from(count) {
+            let p = ifd0.saturating_add(2 + i * 12);
+            let (Some(tag), Some(typ), Some(val_raw)) = (u16_at(p), u16_at(p + 2), u32_at(p + 8)) else {
+                break;
+            };
+            match tag {
+                0x011a | 0x011b if typ == 5 => {
+                    let off = val_raw as usize;
+                    if let (Some(num), Some(den)) = (u32_at(off), u32_at(off + 4)) {
+                        if den > 0 && num > 0 {
+                            let v = f64::from(num) / f64::from(den);
+                            if tag == 0x011a {
+                                x_res = Some(v);
+                            } else {
+                                y_res = Some(v);
+                            }
+                        }
+                    }
+                }
+                0x0128 if typ == 3 => {
+                    res_unit = u16_at(p + 8);
+                }
+                0x8769 if typ == 4 => {
+                    exif_ifd = Some(val_raw as usize);
+                }
+                _ => {}
+            }
+        }
+    }
+    let (Some(xr), Some(yr), Some(unit), Some(sub)) = (x_res, y_res, res_unit, exif_ifd) else {
+        return (1.0, 1.0);
+    };
+    let scale = match unit {
+        2 => 1.0,  // inches
+        3 => 2.54, // centimeters -> inches
+        _ => return (1.0, 1.0),
+    };
+    let mut px_w: Option<u32> = None;
+    let mut px_h: Option<u32> = None;
+    if let Some(count) = u16_at(sub) {
+        for i in 0..usize::from(count) {
+            let p = sub.saturating_add(2 + i * 12);
+            let (Some(tag), Some(typ)) = (u16_at(p), u16_at(p + 2)) else {
+                break;
+            };
+            let val = match typ {
+                3 => u16_at(p + 8).map(u32::from),
+                4 => u32_at(p + 8),
+                _ => None,
+            };
+            match tag {
+                0xa002 => px_w = val,
+                0xa003 => px_h = val,
+                _ => {}
+            }
+        }
+    }
+    let (Some(pw), Some(ph)) = (px_w, px_h) else {
+        return (1.0, 1.0);
+    };
+    if pw == 0 || ph == 0 {
+        return (1.0, 1.0);
+    }
+    let dx = (xr * scale) / 72.0;
+    let dy = (yr * scale) / 72.0;
+    if !(dx.is_finite() && dy.is_finite() && dx > 0.0 && dy > 0.0) {
+        return (1.0, 1.0);
+    }
+    let expected_w = (f64::from(raw_w) / dx).round() as u32;
+    let expected_h = (f64::from(raw_h) / dy).round() as u32;
+    if expected_w != pw || expected_h != ph {
+        return (1.0, 1.0);
+    }
+    let (dx, dy) = (dx as f32, dy as f32);
+    if (5..=8).contains(&orientation) { (dy, dx) } else { (dx, dy) }
+}
+
+fn find_jpeg_exif_tiff(bytes: &[u8]) -> Option<&[u8]> {
+    if bytes.len() < 4 || bytes[0] != 0xff || bytes[1] != 0xd8 {
+        return None;
+    }
+    let mut pos = 2;
+    while pos + 4 <= bytes.len() {
+        while pos < bytes.len() && bytes[pos] == 0xff {
+            pos += 1;
+        }
+        if pos >= bytes.len() {
+            break;
+        }
+        let marker = bytes[pos];
+        pos += 1;
+        if marker == 0xd9 || marker == 0xda {
+            break;
+        }
+        if (0xd0..=0xd7).contains(&marker) || marker == 0x01 {
+            continue;
+        }
+        if pos + 2 > bytes.len() {
+            break;
+        }
+        let seg_len = usize::from(u16::from_be_bytes([bytes[pos], bytes[pos + 1]]));
+        if seg_len < 2 || pos + seg_len > bytes.len() {
+            break;
+        }
+        let payload = &bytes[pos + 2..pos + seg_len];
+        if marker == 0xe1 && payload.starts_with(b"Exif\0\0") {
+            return Some(&payload[6..]);
+        }
+        pos += seg_len;
+    }
+    None
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
@@ -309,11 +472,24 @@ pub struct PageRasters {
     ahead: Arc<Mutex<FxHashSet<CacheKey>>>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RasterFormat {
+    Image(image::ImageFormat),
+    Jxl,
+}
+
+fn guess_raster_format(bytes: &[u8]) -> ImageResult<RasterFormat> {
+    if jxl::is_imageio_format(bytes) {
+        return Ok(RasterFormat::Jxl);
+    }
+    image::guess_format(bytes).map(RasterFormat::Image)
+}
+
 /// A file admitted for decoding ahead of its turn ([`PageRasters::admit`]): its pixels and
 /// scratch are reserved, so [`Admitted::decode`] takes nothing from the page and can run on
 /// any thread.
 pub struct Admitted {
-    format: image::ImageFormat,
+    format: RasterFormat,
     jpeg_dims: Option<(u32, u32)>,
     charge: Reservation,
     scratch: Reservation,
@@ -456,7 +632,7 @@ impl PageRasters {
         if capture::active() {
             return None;
         }
-        let format = image::guess_format(bytes).ok()?;
+        let format = guess_raster_format(bytes).ok()?;
         let digest = CacheKey::of(bytes);
         {
             let cache = self.cache.lock().unwrap_or_else(|err| err.into_inner());
@@ -480,7 +656,7 @@ impl PageRasters {
         // (A capture budget charges the decode it sees: one made ahead is made again.)
         let prepared = prepared.filter(|_| !capture::active());
         if !capture::charge(bytes.len().div_ceil(64).saturating_mul(64)) { return Err(limit()); }
-        let format = image::guess_format(bytes)?;
+        let format = guess_raster_format(bytes)?;
         let digest = match &prepared {
             Some(prepared) => prepared.ahead.1,
             None => CacheKey::of(bytes),
@@ -538,7 +714,16 @@ struct Demand {
 }
 
 /// The bytes of `bytes`' decoded pixels and of the scratch its decode may take.
-fn demand(format: image::ImageFormat, bytes: &[u8]) -> ImageResult<Demand> {
+fn demand(format: RasterFormat, bytes: &[u8]) -> ImageResult<Demand> {
+    if format == RasterFormat::Jxl {
+        let (width, height, _) = jxl::jxl_geometry(bytes)?;
+        let size = rgba_bytes(width.into(), height.into())?;
+        let scratch_size = size
+            .checked_mul(4)
+            .and_then(|scratch| scratch.checked_add(64 << 10))
+            .ok_or_else(limit)?;
+        return Ok(Demand { size, scratch_size, jpeg_dims: None });
+    }
     if bytes.starts_with(&[0xff, 0xd8]) {
         let limits = libjpeg_turbo_rs::DecodeLimits { max_memory: Limits::default().max_alloc, ..Default::default() };
         let header = libjpeg_turbo_rs::Decoder::new_header_only(bytes, limits).map_err(|_| limit())?;
@@ -557,32 +742,49 @@ fn demand(format: image::ImageFormat, bytes: &[u8]) -> ImageResult<Demand> {
         .and_then(|scratch| scratch.checked_add(64 << 10))
         .ok_or_else(limit)?;
     let scratch_size = match format {
-        image::ImageFormat::WebP => scratch_size.max(webp::check(bytes)?),
-        image::ImageFormat::Gif => scratch_size.max(gif::scratch(bytes)),
+        RasterFormat::Image(image::ImageFormat::WebP) => scratch_size.max(webp::check(bytes)?),
+        RasterFormat::Image(image::ImageFormat::Gif) => scratch_size.max(gif::scratch(bytes)),
         _ => scratch_size,
     };
     Ok(Demand { size, scratch_size, jpeg_dims: None })
 }
 
 fn decode_reserved(
-    format: image::ImageFormat,
+    format: RasterFormat,
     bytes: &[u8],
     charge: Reservation,
     scratch: &Reservation,
     jpeg_dims: Option<(u32, u32)>,
 ) -> ImageResult<Raster> {
     let mut charge_slot = Some(charge);
-    if format == image::ImageFormat::Png && apng::is_apng(bytes) {
+    if format == RasterFormat::Image(image::ImageFormat::Png) && apng::is_apng(bytes) {
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
-        if let Ok(Some(raster)) = contained(format, || apng::decode_apng(bytes, &mut charge_slot)) {
+        if let Ok(Some(raster)) = contained(image::ImageFormat::Png, || apng::decode_apng(bytes, &mut charge_slot)) {
+            return Ok(raster);
+        }
+    }
+    if format == RasterFormat::Image(image::ImageFormat::Gif) {
+        #[cfg(any(test, feature = "test-budgets"))]
+        PIXEL_DECODES.update(|count| count + 1);
+        if let Ok(Some(raster)) = contained(image::ImageFormat::Gif, || gif::decode_animated_gif(bytes, &mut charge_slot)) {
             return Ok(raster);
         }
     }
     let charge = charge_slot.ok_or_else(limit)?;
     let available = charge.1;
     let mut source = None;
-    let (mut image, profile, orientation) = if bytes.starts_with(&[0xff, 0xd8]) {
+    let (mut image, profile, orientation) = if format == RasterFormat::Jxl {
+        #[cfg(any(test, feature = "test-budgets"))]
+        PIXEL_DECODES.update(|count| count + 1);
+        let (width, height, exif_orientation, rgba) = jxl::decode_jxl_rgba(bytes, available)?;
+        if rgba_bytes(width.into(), height.into())? != available {
+            return Err(limit());
+        }
+        let pixels = image::RgbaImage::from_raw(width, height, rgba).ok_or_else(limit)?;
+        let orientation = Orientation::from_exif(exif_orientation).unwrap_or(Orientation::NoTransforms);
+        (image::DynamicImage::ImageRgba8(pixels), None, orientation)
+    } else if bytes.starts_with(&[0xff, 0xd8]) {
         let (image, orientation, own) = decode_jpeg_noting(bytes, available + scratch.1, true, jpeg_dims)?;
         if rgba_bytes(image.width().into(), image.height().into())? != available { return Err(limit()); }
         if own && orientation == Orientation::NoTransforms {
@@ -590,6 +792,10 @@ fn decode_reserved(
         }
         (image, None, orientation)
     } else {
+        let img_format = match format {
+            RasterFormat::Image(f) => f,
+            RasterFormat::Jxl => unreachable!(),
+        };
         let mut reader = image::ImageReader::new(Cursor::new(bytes)).with_guessed_format()?;
         let mut limits = Limits::default();
         limits.max_alloc = Some(scratch.1 as u64);
@@ -606,21 +812,44 @@ fn decode_reserved(
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
-        let decoded = match contained(format, || image::DynamicImage::from_decoder(decoder)) {
+        let decoded = match contained(img_format, || image::DynamicImage::from_decoder(decoder)) {
             Ok(img) => img,
-            Err(err) if format == image::ImageFormat::Png => {
+            Err(err) if img_format == image::ImageFormat::Png => {
                 decode_png_progressive(bytes, width, height, scratch.1).ok_or(err)?
             }
             Err(err) => return Err(err),
         };
         (decoded, profile, orientation)
     };
+    let raw_dims = (image.width(), image.height());
+    let density = if format == RasterFormat::Image(image::ImageFormat::Jpeg) {
+        exif_density_for_dims(bytes, raw_dims.0, raw_dims.1, orientation.to_exif())
+    } else {
+        (1.0, 1.0)
+    };
     image.apply_orientation(orientation);
     let (width, height) = (image.width(), image.height());
-    let mut pixels = image.into_rgba8().into_raw();
-    if let Some(profile) = profile {
-        icc::to_srgb(&profile, &mut pixels);
-    }
+    let pixels = if let Some(profile) = profile.as_deref() {
+        let converted16 = matches!(
+            image,
+            image::DynamicImage::ImageRgb16(_) | image::DynamicImage::ImageRgba16(_)
+        )
+        .then(|| {
+            let rgba16 = image.to_rgba16();
+            icc::to_srgb_16(profile, rgba16.as_raw())
+        })
+        .flatten();
+        match converted16 {
+            Some(pixels) => pixels,
+            None => {
+                let mut pixels = image.into_rgba8().into_raw();
+                icc::to_srgb(profile, &mut pixels);
+                pixels
+            }
+        }
+    } else {
+        image.into_rgba8().into_raw()
+    };
     if pixels.capacity() != charge.1 { return Err(limit()); }
     // The source is charged to the page the pixels are (it is freed with them); a page with no
     // room for it prints the pixels.
@@ -634,7 +863,7 @@ fn decode_reserved(
         let _ = pixels.2.set(blob.id());
         jpeg_source::keep(blob.id(), source, charge);
     }
-    Ok(Raster { width, height, blob, orientation: orientation.to_exif(), animation: None })
+    Ok(Raster { width, height, blob, orientation: orientation.to_exif(), animation: None, density })
 }
 
 /// Progressive fallback for truncated Adam7-interlaced PNGs (PNG 3rd ed. § 13 "Progressive

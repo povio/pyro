@@ -7,8 +7,8 @@ use std::ptr::NonNull;
 use rav1d::include::dav1d::data::Dav1dData;
 use rav1d::include::dav1d::dav1d::{Dav1dContext, Dav1dSettings};
 use rav1d::include::dav1d::headers::{
-    DAV1D_MC_BT470BG, DAV1D_MC_BT601, DAV1D_MC_BT709, DAV1D_MC_BT2020_NCL, DAV1D_MC_UNKNOWN, DAV1D_PIXEL_LAYOUT_I400,
-    DAV1D_PIXEL_LAYOUT_I420, DAV1D_PIXEL_LAYOUT_I422,
+    DAV1D_MC_BT470BG, DAV1D_MC_BT601, DAV1D_MC_BT709, DAV1D_MC_BT2020_NCL, DAV1D_MC_IDENTITY, DAV1D_MC_UNKNOWN,
+    DAV1D_PIXEL_LAYOUT_I400, DAV1D_PIXEL_LAYOUT_I420, DAV1D_PIXEL_LAYOUT_I422,
 };
 use rav1d::include::dav1d::picture::Dav1dPicture;
 use rav1d::src::lib::{
@@ -123,6 +123,7 @@ fn convert(
     };
     let full_range = seq.is_some_and(|s| s.color_range != 0);
     let matrix = match seq.map(|s| s.mtrx) {
+        Some(DAV1D_MC_IDENTITY) => Matrix::Identity,
         Some(DAV1D_MC_BT709) => Matrix::Bt709,
         Some(DAV1D_MC_BT2020_NCL) => Matrix::Bt2020,
         Some(DAV1D_MC_BT601 | DAV1D_MC_BT470BG) => Matrix::Bt601,

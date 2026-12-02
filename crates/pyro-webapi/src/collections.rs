@@ -2499,6 +2499,12 @@ fn eval_svg_calc(text: &str, factor: &impl Fn(u16) -> f64) -> Option<f64> {
     val.is_finite().then_some(val)
 }
 
+fn is_css_var_length(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    lower.contains("var(--") && trimmed.ends_with(')')
+}
+
 fn length_to_string(value: f64, kind: u16) -> String {
     // The float's shortest form, as Chromium and Firefox serialize SVG numbers.
     format!("{}{}", value as f32, LENGTH_UNITS[kind as usize])
@@ -2512,6 +2518,16 @@ pub enum SvgLengthData {
 }
 
 impl SvgLengthData {
+    fn raw_css_var(&self) -> Option<String> {
+        match self {
+            Self::Attribute { el, a, anim: false } => {
+                let raw = el.page.dom.borrow().get_attribute(el.id, a.attr).ok().flatten().map(str::to_owned)?;
+                is_css_var_length(&raw).then_some(raw)
+            }
+            _ => None,
+        }
+    }
+
     fn get(&self) -> (f64, u16) {
         match self {
             Self::Item { item, .. } => item.value(),
@@ -2522,9 +2538,11 @@ impl SvgLengthData {
                     .map(str::to_owned);
                 let base = raw.as_deref()
                     .and_then(|raw| {
-                        parse_svg_length(raw).or_else(|| {
-                            eval_svg_calc(raw, &|k| Self::attribute_factor(el, a.dir, k)).map(|v| (v, 0))
-                        })
+                        parse_svg_length(raw)
+                            .or_else(|| {
+                                eval_svg_calc(raw, &|k| Self::attribute_factor(el, a.dir, k)).map(|v| (v, 0))
+                            })
+                            .or_else(|| is_css_var_length(raw).then_some((0.0, 0)))
                     })
                     .or_else(|| parse_svg_length(a.initial))
                     .unwrap_or((0.0, 1));
@@ -2751,12 +2769,23 @@ impl JsClass for SvgLength {
         def.accessor(
             "valueAsString",
             |s, t| {
+                if let Some(raw) = t.raw_css_var() {
+                    return Ok(s.string(&raw));
+                }
                 let (v, k) = t.get();
                 Ok(s.string(&length_to_string(v, k)))
             },
             |_s, t, v| {
                 t.writable()?;
                 let text = dom_string(v)?;
+                if is_css_var_length(&text) {
+                    return match t {
+                        SvgLengthData::Attribute { el, a, .. } => {
+                            el.page.dom.borrow_mut().set_attribute(el.id, a.attr, &text).js()
+                        }
+                        SvgLengthData::Item { item, .. } => item.set_value((0.0, 0)).js(),
+                    };
+                }
                 let Some((n, k)) = parse_svg_length(&text) else {
                     return Err(JsError::dom("SyntaxError", "The value provided is invalid."));
                 };
@@ -2777,6 +2806,9 @@ impl JsClass for SvgLength {
             t.writable()?;
             a.require(1, "SVGLength.convertToSpecifiedUnits")?;
             let k = length_kind(a.get(0))?;
+            if t.raw_css_var().is_some() {
+                return Err(JsError::dom("NotSupportedError", "The length cannot be converted to that unit here."));
+            }
             let (v, from) = t.get();
             let user = v * t.factor(from);
             let to = t.factor(k);

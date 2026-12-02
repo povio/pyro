@@ -70,9 +70,9 @@ fn is_trailing_punctuation(c: char) -> bool {
         && !matches!(GENERAL_CATEGORY.get(c), GeneralCategory::OpenPunctuation | GeneralCategory::DashPunctuation)
 }
 
-/// pyro: a space separator other than U+0020 (typographic space, CSS Pseudo 4 § 2.2).
+/// pyro: a space separator other than U+3000 IDEOGRAPHIC SPACE (typographic space, CSS Pseudo 4 § 2.2).
 fn is_typographic_space(c: char) -> bool {
-    c != ' ' && GENERAL_CATEGORY.get(c) == GeneralCategory::SpaceSeparator
+    c != '\u{3000}' && GENERAL_CATEGORY.get(c) == GeneralCategory::SpaceSeparator
 }
 
 /// pyro: a word-separator character (CSS Text 3 § 8.2).

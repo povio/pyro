@@ -428,6 +428,7 @@ fn serve_capture(b: &mut Browser, request: CaptureRequest, done: Box<dyn FnOnce(
             url: body.final_url.clone(),
             opaque,
             referrer_policy: body.referrer_policy.clone(),
+            content_dpr: body.content_dpr(),
         }));
         return;
     }
@@ -447,11 +448,21 @@ fn serve_capture(b: &mut Browser, request: CaptureRequest, done: Box<dyn FnOnce(
         Box::new(move |_, result| {
             done(result.and_then(|r| {
                 if (200..300).contains(&r.status) {
+                    // HTML/Fetch CORB/ORB: an HTTP(S) `<img>` response with markup body (`<...`)
+                    // must only be decoded as SVG when served with `image/svg+xml`.
+                    if kind == ResourceKind::Image
+                        && (r.url.starts_with("http://") || r.url.starts_with("https://"))
+                        && r.mime != "image/svg+xml"
+                        && r.body.trim_ascii_start().starts_with(b"<")
+                    {
+                        return Err("SVG image requires image/svg+xml MIME type".into());
+                    }
                     // (`r.opaque` is the final origin's tainting: `fetch_subresource_options`, `loader::is_opaque`.)
                     let (url, opaque) = (r.url.clone(), r.opaque);
                     let referrer_policy = r.referrer_policy.map(|p| p.as_str().to_owned());
+                    let content_dpr = r.content_dpr.map(|d| d as f32);
                     let body = if kind == ResourceKind::Image { r.body } else { r.render_body(environment.as_slice()).into() };
-                    Ok(pyro_render::Fetched { body, url, opaque, referrer_policy })
+                    Ok(pyro_render::Fetched { body, url, opaque, referrer_policy, content_dpr })
                 } else {
                     Err(format!("HTTP {}", r.status))
                 }
@@ -823,18 +834,20 @@ impl EngineHost {
             canvases: s
                 .canvases
                 .into_iter()
-                .map(|(node, width, height, rgba)| pyro_render::CanvasImage {
+                .map(|(node, width, height, rgba, premultiplied)| pyro_render::CanvasImage {
                     key: pyro_dom::snapshot::render_key(node),
                     width,
                     height,
                     rgba,
                     tainting: s.tainting_canvases.contains(&node),
+                    premultiplied,
                 })
                 .collect(),
             element_scroll: Some(s.element_scroll),
             sticky_offsets: Some(s.sticky_offsets),
             scroll_targets: Some(s.scroll_targets),
             popover_anchors: s.popover_anchors,
+            canvas_drawn_transforms: s.canvas_drawn_transforms,
             // CSS animations, transitions and Web Animations as they are now.
             animations: Some(Arc::new(pyro_layout::animation_frame(&dom.animation_frame()))),
             // pyro: what `content-visibility: auto` skips as the page's layout engine determined it.
@@ -844,6 +857,8 @@ impl EngineHost {
             xml_document: s.xml_document,
             quirks_mode: s.quirks_mode,
             limited_quirks_mode: s.limited_quirks_mode,
+            frame_margin_width: None,
+            frame_margin_height: None,
             content_language: s.content_language,
             registered_properties: s.registered_properties,
             // The document selection, highlighted as Chromium paints it.
@@ -863,6 +878,11 @@ impl EngineHost {
             caret: s.caret,
             url_target: s.url_target,
             image_time_ms: dom.document_now_ms(),
+            image_anim_times: dom
+                .image_anim_times()
+                .into_iter()
+                .map(|(node, ms)| (pyro_dom::snapshot::render_key(node), ms))
+                .collect(),
             video_cues: dom
                 .video_cues()
                 .into_iter()

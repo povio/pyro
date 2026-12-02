@@ -40,6 +40,8 @@ use crate::zstd::Zstd;
 
 #[path = "websocket.rs"]
 pub mod websocket;
+#[path = "webtransport.rs"]
+pub mod webtransport;
 // Device Bound Session Credentials' requests (registration, refresh); the state is `crate::dbsc`.
 #[path = "dbsc_io.rs"]
 mod dbsc_io;
@@ -311,6 +313,7 @@ enum Cmd {
     Fetch(RequestId, Box<Request>, ResponseSink, Instant, Option<Staged>),
     Cancel(RequestId),
     WebSocket(Box<websocket::Start>),
+    WebTransport(Box<webtransport::Start>),
 }
 
 struct Inner {
@@ -435,6 +438,9 @@ struct Shared {
     /// `Security.setIgnoreCertificateErrors`: HTTPS requests skip certificate
     /// verification (handshake signatures are still checked).
     ignore_certificate_errors: std::sync::atomic::AtomicBool,
+    /// Woken when `settings` or the interceptor change: WebTransport sessions, which the interceptor cannot see, close
+    /// when the context goes offline or gets an interceptor.
+    network_changed: tokio::sync::Notify,
     proxy: Option<Arc<ProxyState>>,
     /// The configured `User-Agent` and `Accept-Language` as header values,
     /// built once (a request without overrides sends them as they are).
@@ -637,6 +643,9 @@ impl Shared {
             "gzip, deflate, br, zstd"
         };
         h.insert(header::ACCEPT_ENCODING, HeaderValue::from_static(encodings));
+        if req.body.is_none() && matches!(req.method, Method::POST | Method::PUT) {
+            h.entry(header::CONTENT_LENGTH).or_insert(HeaderValue::from_static("0"));
+        }
         if let Some(origin) = &req.origin {
             if cors_cross || !matches!(req.method, Method::GET | Method::HEAD) {
                 if let Ok(v) = HeaderValue::from_str(origin) {
@@ -663,7 +672,10 @@ impl Shared {
             };
             h.insert(SEC_FETCH_DEST, HeaderValue::from_static(dest));
             // (A prefetch is not a user's navigation: no `Sec-Fetch-User`.)
-            if site == FetchSite::None && req.destination == Destination::Document && !h.contains_key(SEC_PURPOSE) {
+            if (req.user_activated || (site == FetchSite::None && !req.is_history_navigation))
+                && req.destination == Destination::Document
+                && !h.contains_key(SEC_PURPOSE)
+            {
                 h.insert(SEC_FETCH_USER, HeaderValue::from_static("?1"));
             }
         }
@@ -930,6 +942,7 @@ impl NetClient {
             dbsc_active: std::sync::atomic::AtomicBool::new(false),
             epoch: Instant::now(),
             ignore_certificate_errors: std::sync::atomic::AtomicBool::new(false),
+            network_changed: tokio::sync::Notify::new(),
             proxy,
             nel: Default::default(),
             orb_media: Default::default(),
@@ -1003,6 +1016,15 @@ impl NetClient {
             jar.set_from_header_in(&c.url, &c.header, crate::cookies::Access::Http, now, c.partition.as_deref(), c.site);
         }
     }
+    /// Applies a prerendered top-level document's `Accept-CH` header to the global client hints
+    /// cache upon activation.
+    pub fn apply_accept_ch(&self, url: &Url, accept_ch: &str) {
+        let mut headers = HeaderMap::new();
+        if let Ok(val) = HeaderValue::from_str(accept_ch) {
+            headers.insert(http::header::HeaderName::from_static("accept-ch"), val);
+            self.inner.shared.client_hints.lock().unwrap().response(url, &headers, true, true);
+        }
+    }
     /// Whether something changes the requests this client sends or answers them itself: an
     /// interceptor (CDP `Fetch`, mocks), offline, a context-wide cache bypass, a user agent,
     /// language or extra headers override. A stored response (a speculation-rules prefetch's)
@@ -1029,6 +1051,7 @@ impl NetClient {
     }
     pub fn update_settings(&self, f: impl FnOnce(&mut NetSettings)) {
         f(&mut self.inner.shared.settings.lock().unwrap());
+        self.inner.shared.network_changed.notify_waiters();
     }
     /// Accepts any server certificate on later HTTPS connections (CDP
     /// `Security.setIgnoreCertificateErrors`). Connections opened while it
@@ -1062,6 +1085,7 @@ impl NetClient {
     }
     pub fn set_interceptor(&self, i: Option<Arc<dyn Interceptor>>) {
         *self.inner.shared.interceptor.lock().unwrap() = i;
+        self.inner.shared.network_changed.notify_waiters();
     }
     /// Where `Report-To` headers and Network Error Logging reports of this client go
     /// ([`crate::nel::ReportingSink`]); `None`: neither is looked at.
@@ -1870,6 +1894,9 @@ fn io_main(mut rx: mpsc::UnboundedReceiver<Cmd>, shared: Arc<Shared>, cookies: A
                 Cmd::WebSocket(start) => {
                     tokio::task::spawn_local(io.clone().websocket(*start));
                 }
+                Cmd::WebTransport(start) => {
+                    tokio::task::spawn_local(io.clone().webtransport(*start));
+                }
                 Cmd::Cancel(id) => {
                     // Release the map borrow before awaiting task destruction.
                     // A terminal callback must not observe a live auth/interception reply.
@@ -2175,12 +2202,33 @@ fn wall_time() -> f64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs_f64()).unwrap_or(0.0)
 }
 
+/// Result of validating and unpacking a Signed HTTP Exchange response.
+enum SxgOutcome {
+    Valid {
+        inner_url: Url,
+        status: StatusCode,
+        headers: HeaderMap,
+        body: Bytes,
+        encoded_len: u64,
+        cert_url: Vec<String>,
+    },
+    Fallback {
+        fallback_url: Url,
+        error: crate::sxg::SxgErrorKind,
+        cert_url: Vec<String>,
+    },
+    Error {
+        error: crate::sxg::SxgErrorKind,
+        cert_url: Vec<String>,
+    },
+}
+
 /// The `Accept` value Fetch gives a request of destination `d` that sets none (a service
 /// worker's `FetchEvent.request` has it, as the network sees it).
 pub fn default_accept(d: Destination) -> &'static str {
     match d {
         Destination::Document | Destination::Iframe | Destination::Prefetch => {
-            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8"
+            "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,*/*;q=0.8,application/signed-exchange;v=b3;q=0.9"
         }
         Destination::Style => "text/css,*/*;q=0.1",
         Destination::Json => "application/json,*/*;q=0.5",
@@ -2188,6 +2236,7 @@ pub fn default_accept(d: Destination) -> &'static str {
         Destination::Image => "image/avif,image/webp,image/apng,image/svg+xml,image/*,*/*;q=0.8",
         Destination::EventSource => "text/event-stream",
         Destination::SpeculationRules => "application/speculationrules+json",
+        Destination::WebBundle => "application/webbundle;v=b2",
         _ => "*/*",
     }
 }
@@ -2476,10 +2525,14 @@ fn hop_site(req: &Request, origin_url: Option<&Url>) -> FetchSite {
     if req.destination == Destination::WebIdentity && req.cross_site_ancestor {
         return FetchSite::CrossSite;
     }
-    match (&req.origin, &req.referrer) {
-        (Some(_), _) => FetchSite::of(origin_url, &req.url),
-        (None, Some(referrer)) => FetchSite::of(Some(referrer), &req.url),
-        (None, None) => FetchSite::None,
+    match (&req.origin, &req.referrer, &req.initiator_origin) {
+        (Some(_), _, _) => FetchSite::of(origin_url, &req.url),
+        (None, Some(referrer), _) => FetchSite::of(Some(referrer), &req.url),
+        (None, None, Some(init)) => {
+            let init_url = Url::parse(init).ok();
+            FetchSite::of(init_url.as_ref(), &req.url)
+        }
+        (None, None, None) => FetchSite::None,
     }
 }
 
@@ -2762,14 +2815,29 @@ impl Io {
             }
             return Ok(resp);
         }
-        // Keep the 421 response alive while retrying so hyper's pool opens a fresh connection.
+        // On 421 Misdirected Request, retry once on a fresh connection (bypassing the idle pool,
+        // since the first connection may already have returned to the pool once its short body buffered).
         let _held_421 = result.ok();
+        let fresh_421 = resend_421.then(|| {
+            let tls = if self.shared.ignore_certificate_errors.load(Ordering::Relaxed) {
+                self.shared.tls.insecure()
+            } else {
+                self.shared.tls.verified()
+            };
+            let sessions = if self.shared.ignore_certificate_errors.load(Ordering::Relaxed) {
+                self.insecure_sessions.clone()
+            } else {
+                self.sessions.clone()
+            };
+            http_client(&self.shared.config, &tls, self.shared.proxy.clone(), sessions)
+        });
+        let retry_client = fresh_421.as_ref().unwrap_or(client);
         let mut retry = build(again.0, again.1)?;
         let (interim_tx, mut interim_rx) = tokio::sync::mpsc::unbounded_channel::<(StatusCode, HeaderMap, Instant)>();
         hyper::ext::on_informational(&mut retry, move |resp| {
             let _ = interim_tx.send((resp.status(), resp.headers().clone(), Instant::now()));
         });
-        let fut = client.request(retry);
+        let fut = retry_client.request(retry);
         tokio::pin!(fut);
         let result = loop {
             tokio::select! {
@@ -2967,6 +3035,13 @@ impl Io {
 
             // Observers must see a start before every terminal/response path,
             // including local data URLs and requests rejected before I/O.
+            if req.destination != Destination::WebBundle {
+                if let Some(store) = req.defaults.web_bundles.clone() {
+                    if let Some(res) = store.resolve(&req.url).await {
+                        return self.serve_webbundle(id, &req, sink, same_origin, res);
+                    }
+                }
+            }
             if req.url.scheme() == "data" {
                 return self.serve_data(id, &req, sink, None);
             }
@@ -3161,6 +3236,70 @@ impl Io {
                         cached_redirect = Some(cached);
                     }
                     crate::cache::Lookup::Hit(cached) => {
+                        if matches!(req.destination, Destination::Document | Destination::Iframe | Destination::Prefetch)
+                            && cached.status == StatusCode::OK
+                            && crate::sxg::classify_content_type(&cached.headers).is_some()
+                        {
+                            let sxg_res = self
+                                .process_sxg(&url, &headers, &cached.headers, &cached.body, partition.as_deref())
+                                .await;
+                            match sxg_res {
+                                SxgOutcome::Valid { mut inner_url, status: inner_status, headers: inner_headers, body: inner_body, encoded_len, .. } => {
+                                    if req.destination == Destination::Prefetch {
+                                        let hop = Hop { cors_cross, same_origin: basic_tainting, redirected: redirects > 0 };
+                                        return self.serve_cached(id, &req, sink, &url, cached, hop, true, 0);
+                                    }
+                                    if inner_url.fragment().is_none() {
+                                        inner_url.set_fragment(url.fragment());
+                                    }
+                                    deliver(
+                                        sink,
+                                        ResponseEvent::Redirect {
+                                            from: url.clone(),
+                                            to: inner_url.clone(),
+                                            status: StatusCode::SEE_OTHER,
+                                            headers: cached.headers.clone(),
+                                        },
+                                    );
+                                    let head = self
+                                        .head(&inner_url, inner_status, inner_headers, ResponseKind::Basic, true)
+                                        .over(cached.protocol);
+                                    return self.deliver_sxg_body(id, &req, sink, head, inner_body, encoded_len);
+                                }
+                                SxgOutcome::Fallback { mut fallback_url, .. } => {
+                                    if req.destination == Destination::Prefetch {
+                                        return Err(NetError::Other("net::ERR_INVALID_SIGNED_EXCHANGE".into()));
+                                    }
+                                    if fallback_url.fragment().is_none() {
+                                        fallback_url.set_fragment(url.fragment());
+                                    }
+                                    redirects += 1;
+                                    if redirects > self.shared.config.max_redirects {
+                                        return Err(NetError::TooManyRedirects);
+                                    }
+                                    let outer_head = self
+                                        .head(&url, cached.status, cached.headers.clone(), ResponseKind::Basic, redirects > 1)
+                                        .over(cached.protocol);
+                                    deliver(
+                                        sink,
+                                        ResponseEvent::Redirect {
+                                            from: url.clone(),
+                                            to: fallback_url.clone(),
+                                            status: StatusCode::SEE_OTHER,
+                                            headers: cached.headers,
+                                        },
+                                    );
+                                    referrer.redirect(&url, &outer_head.headers);
+                                    req.referrer_policy = referrer.policy;
+                                    req.url = fallback_url;
+                                    redirect_response = Some(outer_head);
+                                    continue;
+                                }
+                                SxgOutcome::Error { .. } => {
+                                    return Err(NetError::Other("net::ERR_INVALID_SIGNED_EXCHANGE".into()));
+                                }
+                            }
+                        }
                         // A stored response passes the TAO check a network one would.
                         crate::timing::note_timing_allow(&url, &cached.headers, timing_origin.as_deref());
                         let hop = Hop { cors_cross, same_origin: basic_tainting, redirected: redirects > 0 };
@@ -3509,10 +3648,11 @@ impl Io {
             // when a policy of the origin asks for it; its `Report-To` and `NEL` headers count first. A response
             // the HTTP cache serves never gets here.
             if req.destination != Destination::Report {
+                let nel_ref = referrer.header(&url).and_then(|s| Url::parse(&s).ok());
                 self.shared.nel.record(
                     &url,
                     &method,
-                    referrer.referrer.as_ref(),
+                    nel_ref.as_ref(),
                     &resp_headers,
                     request_start,
                     crate::nel::Outcome::Response { status: status.as_u16(), protocol },
@@ -3526,11 +3666,12 @@ impl Io {
             }
             // Client Hints: a top-level document's `Accept-CH` (a redirect's too) replaces the origin's
             // set; `Clear-Site-Data` clears it from a navigation or a same-origin fetch, not a subframe's.
+            let is_prerender = req.headers.get("sec-purpose").is_some_and(|v| v.as_bytes() == b"prefetch;prerender");
             self.shared.client_hints.lock().unwrap().response(
                 &url,
                 &resp_headers,
-                // A cross-site prefetch's response persists nothing (it is no navigation the user made yet).
-                req.destination == Destination::Document && !req.cross_site_prefetch,
+                // A cross-site prefetch or prerender response persists nothing globally until activation.
+                req.destination == Destination::Document && !req.cross_site_prefetch && !is_prerender,
                 basic_tainting && req.destination != Destination::Iframe,
             );
             // Client Hints "Critical-CH" (a navigation's response, a redirect's included, with a safe method): hints it
@@ -3666,11 +3807,30 @@ impl Io {
                     if req.csp.as_ref().is_some_and(|csp| !csp.allows_redirect(&target)) {
                         return Err(NetError::Blocked(crate::csp::BLOCKED_BY_CSP.into()));
                     }
-                    // A speculation prefetch fails at a hop to another site than its initiator's or
-                    // the previous hop's, before that hop is requested (its credentials were decided
-                    // for the first URL only).
-                    if req.prefetch_redirect_stop.as_ref().is_some_and(|stop| stop.crosses_site(&url, &target)) {
-                        return Err(NetError::Blocked("net::ERR_UNSAFE_REDIRECT".into()));
+                    // Prerender redirects cannot leave the initiator origin; speculation prefetch
+                    // redirects may cross sites, updating `Sec-Speculation-Tags` and credentials
+                    // per hop against `initiator_site`.
+                    if let Some(stop) = req.prefetch_redirect_stop.as_ref() {
+                        if stop.initiator_origin.is_some() && stop.crosses_site(&url, &target) {
+                            return Err(NetError::Blocked("net::ERR_UNSAFE_REDIRECT".into()));
+                        }
+                        if stop.site_bound && stop.initiator_origin.is_none() {
+                            let same_site = stop.initiator_site.is_some()
+                                && crate::cookies::partition_key(&target) == stop.initiator_site;
+                            let tag_name = header::HeaderName::from_static("sec-speculation-tags");
+                            if same_site {
+                                if let Some(val) = stop
+                                    .speculation_tags
+                                    .as_deref()
+                                    .and_then(|t| header::HeaderValue::from_str(t).ok())
+                                {
+                                    req.headers.insert(tag_name, val);
+                                }
+                            } else {
+                                req.headers.remove(&tag_name);
+                                req.cross_site_prefetch = true;
+                            }
+                        }
                     }
                     // A prefetch's hop into a service worker's scope: its fetch event cannot see the
                     // hops, so the prefetch fails here (the navigation fetches normally later).
@@ -3865,6 +4025,137 @@ impl Io {
                     head.status_text = reason;
                 }
                 return self.deliver_body(id, &req, sink, head, body);
+            }
+            // Signed HTTP Exchange (`application/signed-exchange`): read outer body,
+            // cache it if storable, verify/unpack, or fallback redirect on failure.
+            if matches!(req.destination, Destination::Document | Destination::Iframe | Destination::Prefetch)
+                && status == StatusCode::OK
+                && crate::sxg::classify_content_type(&resp_headers).is_some()
+            {
+                let outer_body = read_whole_body(resp, encoding.as_deref(), offered.as_ref(), max_body).await?;
+                drop(permit);
+                // Store the outer SXG response in the HTTP cache if storable (e.g. for
+                // `<link rel="prefetch">` followed by navigation).
+                if let Some(sent_hdrs) = sent.as_ref() {
+                    let mut cache = self.shared.cache.lock().unwrap();
+                    if cache.storable(status, &resp_headers, sent_hdrs, cache_mode)
+                        && outer_body.len() <= cache.max_entry_bytes()
+                    {
+                        let enc_len = outer_body.len() as u64;
+                        cache.insert(
+                            partition.as_deref(),
+                            &url,
+                            sent_hdrs,
+                            credentialed,
+                            status,
+                            &resp_headers,
+                            outer_body.clone(),
+                            request_time,
+                            response_time,
+                            protocol,
+                            enc_len,
+                        );
+                    }
+                }
+                let nel_ref = referrer.header(&url).and_then(|s| Url::parse(&s).ok());
+                let sxg_res = self
+                    .process_sxg(&url, &headers, &resp_headers, &outer_body, partition.as_deref())
+                    .await;
+                match sxg_res {
+                    SxgOutcome::Valid { mut inner_url, status: inner_status, headers: inner_headers, body: inner_body, encoded_len, cert_url } => {
+                        self.shared.nel.record_sxg(
+                            &url,
+                            &method,
+                            nel_ref.as_ref(),
+                            request_start,
+                            status.as_u16(),
+                            protocol,
+                            "sxg.ok",
+                            &url,
+                            Some(&inner_url),
+                            cert_url,
+                            true,
+                        );
+                        if req.destination == Destination::Prefetch {
+                            let head = self.head(&url, status, resp_headers, kind, redirects > 0).over(protocol);
+                            return self.deliver_body(id, &req, sink, head, Bytes::new());
+                        }
+                        if inner_url.fragment().is_none() {
+                            inner_url.set_fragment(url.fragment());
+                        }
+                        deliver(
+                            sink,
+                            ResponseEvent::Redirect {
+                                from: url.clone(),
+                                to: inner_url.clone(),
+                                status: StatusCode::SEE_OTHER,
+                                headers: resp_headers,
+                            },
+                        );
+                        let head = self
+                            .head(&inner_url, inner_status, inner_headers, ResponseKind::Basic, true)
+                            .over(protocol);
+                        return self.deliver_sxg_body(id, &req, sink, head, inner_body, encoded_len);
+                    }
+                    SxgOutcome::Fallback { mut fallback_url, error, cert_url } => {
+                        self.shared.nel.record_sxg(
+                            &url,
+                            &method,
+                            nel_ref.as_ref(),
+                            request_start,
+                            status.as_u16(),
+                            protocol,
+                            error.nel_type(),
+                            &url,
+                            Some(&fallback_url),
+                            cert_url,
+                            false,
+                        );
+                        if req.destination == Destination::Prefetch {
+                            return Err(NetError::Other("net::ERR_INVALID_SIGNED_EXCHANGE".into()));
+                        }
+                        if fallback_url.fragment().is_none() {
+                            fallback_url.set_fragment(url.fragment());
+                        }
+                        redirects += 1;
+                        if redirects > self.shared.config.max_redirects {
+                            return Err(NetError::TooManyRedirects);
+                        }
+                        let outer_head = self
+                            .head(&url, status, resp_headers.clone(), ResponseKind::Basic, redirects > 1)
+                            .over(protocol);
+                        deliver(
+                            sink,
+                            ResponseEvent::Redirect {
+                                from: url.clone(),
+                                to: fallback_url.clone(),
+                                status: StatusCode::SEE_OTHER,
+                                headers: resp_headers,
+                            },
+                        );
+                        referrer.redirect(&url, &outer_head.headers);
+                        req.referrer_policy = referrer.policy;
+                        req.url = fallback_url;
+                        redirect_response = Some(outer_head);
+                        continue;
+                    }
+                    SxgOutcome::Error { error, cert_url } => {
+                        self.shared.nel.record_sxg(
+                            &url,
+                            &method,
+                            nel_ref.as_ref(),
+                            request_start,
+                            status.as_u16(),
+                            protocol,
+                            error.nel_type(),
+                            &url,
+                            None,
+                            cert_url,
+                            false,
+                        );
+                        return Err(NetError::Other("net::ERR_INVALID_SIGNED_EXCHANGE".into()));
+                    }
+                }
             }
             // Before the head takes the headers: the coding borrows them.
             let mut decoder = Decoder::for_encoding(encoding.as_deref(), offered.as_ref());
@@ -4207,6 +4498,216 @@ impl Io {
         self.shared.deliver_body(id, req, head, body, &mut |ev| deliver(sink, ev))
     }
 
+    fn deliver_sxg_body(
+        &self,
+        id: RequestId,
+        req: &Request,
+        sink: &SharedSink,
+        head: ResponseHead,
+        body: Bytes,
+        encoded_len: u64,
+    ) -> Result<(), NetError> {
+        let decoded_len = body.len() as u64;
+        self.shared.emit(NetEvent::ResponseReceived {
+            id,
+            head: Box::new(head.clone()),
+            destination: req.destination,
+            frame_id: req.frame_id.clone(),
+            loader_id: req.loader_id.clone(),
+            timestamp: self.shared.now(),
+        });
+        deliver(sink, ResponseEvent::Response(head));
+        if !body.is_empty() {
+            deliver(sink, ResponseEvent::Data(body));
+        }
+        self.shared.emit(NetEvent::LoadingFinished {
+            id,
+            encoded_len,
+            timestamp: self.shared.now(),
+        });
+        deliver(sink, ResponseEvent::Finished { encoded_len, decoded_len });
+        Ok(())
+    }
+
+    /// Fetches a `https:` `application/cert-chain+cbor` URL with `Accept: application/cert-chain+cbor`,
+    /// using the HTTP cache so prefetched SXG certs are reused on navigation.
+    async fn fetch_sxg_cert(
+        &self,
+        cert_url: &Url,
+        partition: Option<&str>,
+    ) -> Result<Vec<u8>, crate::sxg::SxgErrorKind> {
+        let mut cert_headers = HeaderMap::new();
+        cert_headers.insert(header::ACCEPT, HeaderValue::from_static("application/cert-chain+cbor"));
+        if let Ok(ua) = HeaderValue::from_str(&self.shared.config.user_agent) {
+            cert_headers.insert(header::USER_AGENT, ua);
+        }
+        let request_time = wall_time();
+        {
+            let lookup = self.shared.cache.lock().unwrap().lookup(
+                partition,
+                cert_url,
+                &cert_headers,
+                false,
+                CacheMode::Default,
+                request_time,
+            );
+            if let crate::cache::Lookup::Hit(cached) = lookup {
+                if cached.status == StatusCode::OK && crate::sxg::is_cert_chain_content_type(&cached.headers) {
+                    return Ok(cached.body.to_vec());
+                }
+                return Err(crate::sxg::SxgErrorKind::CertFetchError);
+            }
+        }
+        let _permit = self.origin_semaphore(cert_url).acquire_owned().await;
+        let resp = self
+            .send(Method::GET, cert_url, cert_headers.clone(), &[], None)
+            .await
+            .map_err(|_| crate::sxg::SxgErrorKind::CertFetchError)?;
+        let status = resp.status();
+        let protocol = resp.version();
+        let resp_headers = own_headers(resp.headers());
+        let response_time = wall_time();
+        if status != StatusCode::OK || !crate::sxg::is_cert_chain_content_type(&resp_headers) {
+            return Err(crate::sxg::SxgErrorKind::CertFetchError);
+        }
+        let encoding = content_encoding(&resp_headers).map(Cow::into_owned);
+        let body = read_whole_body(resp, encoding.as_deref(), None, self.shared.config.max_body)
+            .await
+            .map_err(|_| crate::sxg::SxgErrorKind::CertFetchError)?;
+        {
+            let mut cache = self.shared.cache.lock().unwrap();
+            if cache.storable(status, &resp_headers, &cert_headers, CacheMode::Default)
+                && body.len() <= cache.max_entry_bytes()
+            {
+                let enc_len = body.len() as u64;
+                cache.insert(
+                    partition,
+                    cert_url,
+                    &cert_headers,
+                    false,
+                    status,
+                    &resp_headers,
+                    body.clone(),
+                    request_time,
+                    response_time,
+                    protocol,
+                    enc_len,
+                );
+            }
+        }
+        Ok(body.to_vec())
+    }
+
+    /// Parses, fetches certificates for, and verifies a Signed HTTP Exchange response.
+    async fn process_sxg(
+        &self,
+        outer_url: &Url,
+        request_headers: &HeaderMap,
+        outer_headers: &HeaderMap,
+        outer_body: &[u8],
+        partition: Option<&str>,
+    ) -> SxgOutcome {
+        let ct = crate::sxg::classify_content_type(outer_headers);
+        let nosniff = crate::sxg::has_nosniff(outer_headers);
+        let secure_origin = outer_url.scheme() == "https";
+
+        if ct != Some(crate::sxg::SxgContentType::B3) || !nosniff || !secure_origin {
+            return match crate::sxg::extract_fallback_url(outer_body) {
+                Some(fallback_url) => SxgOutcome::Fallback {
+                    fallback_url,
+                    error: crate::sxg::SxgErrorKind::ParseError,
+                    cert_url: Vec::new(),
+                },
+                None => SxgOutcome::Error {
+                    error: crate::sxg::SxgErrorKind::ParseError,
+                    cert_url: Vec::new(),
+                },
+            };
+        }
+
+        let env = match crate::sxg::parse_envelope(outer_body) {
+            Ok(env) => env,
+            Err((error, Some(fallback_url))) => {
+                return SxgOutcome::Fallback { fallback_url, error, cert_url: Vec::new() };
+            }
+            Err((error, None)) => {
+                return SxgOutcome::Error { error, cert_url: Vec::new() };
+            }
+        };
+
+        let sig = match crate::sxg::parse_and_validate_signature(env.signature_header, &env.fallback_url) {
+            Ok(sig) => sig,
+            Err(error) => {
+                return SxgOutcome::Fallback {
+                    fallback_url: env.fallback_url,
+                    error,
+                    cert_url: Vec::new(),
+                };
+            }
+        };
+
+        let cert_urls = if sig.cert_url.scheme() == "https" {
+            vec![sig.cert_url.as_str().to_owned()]
+        } else {
+            Vec::new()
+        };
+
+        let inner_hdrs = match crate::sxg::parse_and_validate_inner_headers(env.cbor_headers, request_headers) {
+            Ok(h) => h,
+            Err(error) => {
+                return SxgOutcome::Fallback {
+                    fallback_url: env.fallback_url,
+                    error,
+                    cert_url: cert_urls,
+                };
+            }
+        };
+
+        let cert_bytes = if sig.cert_url.scheme() == "data" {
+            crate::sxg::decode_data_cert_url(&sig.cert_url)
+        } else {
+            self.fetch_sxg_cert(&sig.cert_url, partition).await
+        };
+        let cert_bytes = match cert_bytes {
+            Ok(b) => b,
+            Err(error) => {
+                return SxgOutcome::Fallback {
+                    fallback_url: env.fallback_url,
+                    error,
+                    cert_url: cert_urls,
+                };
+            }
+        };
+
+        if let Err(error) = crate::sxg::parse_and_verify_cert_chain(&cert_bytes, &sig.cert_sha256) {
+            return SxgOutcome::Fallback {
+                fallback_url: env.fallback_url,
+                error,
+                cert_url: cert_urls,
+            };
+        }
+
+        let (decoded, encoded_len) = match crate::sxg::decode_mi_sha256_03(env.payload, &inner_hdrs.mi_digest) {
+            Ok(v) => v,
+            Err(error) => {
+                return SxgOutcome::Fallback {
+                    fallback_url: env.fallback_url,
+                    error,
+                    cert_url: cert_urls,
+                };
+            }
+        };
+
+        SxgOutcome::Valid {
+            inner_url: env.fallback_url,
+            status: inner_hdrs.status,
+            headers: inner_hdrs.headers,
+            body: Bytes::from(decoded),
+            encoded_len,
+            cert_url: cert_urls,
+        }
+    }
+
     /// Answers a request from a `static_files` root: 200 with the file,
     /// typed by extension, allowed for any origin so cross-origin scripts,
     /// fonts and `fetch` from other pages work like a permissive asset host.
@@ -4363,6 +4864,39 @@ impl Io {
         headers.insert(header::CONTENT_LENGTH, HeaderValue::from(body.len()));
         let head = self.head(&req.url, status, headers, ResponseKind::Basic, false);
         self.deliver_body(id, req, sink, head, body)
+    }
+
+    /// Serves a subresource matched by a `<script type="webbundle">` rule.
+    fn serve_webbundle(
+        &self,
+        id: RequestId,
+        req: &Request,
+        sink: &SharedSink,
+        same_origin: bool,
+        res: Result<crate::web_bundle::BundleResponse, String>,
+    ) -> Result<(), NetError> {
+        let bundle_resp = res.map_err(NetError::Other)?;
+        let is_uuid = matches!(req.url.scheme(), "uuid-in-package" | "urn");
+        if !is_uuid {
+            corp_check(req, &req.url, &bundle_resp.headers)?;
+        }
+        let kind = if is_uuid || same_origin {
+            ResponseKind::Basic
+        } else {
+            match req.mode {
+                RequestMode::SameOrigin => {
+                    return Err(NetError::Cors("Cross-origin request in same-origin mode".into()));
+                }
+                RequestMode::Cors => {
+                    let origin = req.origin.as_deref().unwrap_or("null");
+                    cors::cors_check(&bundle_resp.headers, origin, req.credentials).map_err(NetError::Cors)?;
+                    ResponseKind::Cors
+                }
+                RequestMode::NoCors | RequestMode::Navigate => ResponseKind::Opaque,
+            }
+        };
+        let head = self.head(&req.url, bundle_resp.status, bundle_resp.headers, kind, false);
+        self.deliver_body(id, req, sink, head, bundle_resp.body)
     }
 }
 

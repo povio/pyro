@@ -192,6 +192,8 @@ pub struct PageDom {
     /// How many windows that keep their opener this document's script has opened (`window.open` with
     /// a popup ticket): a prerender activation compares it before and after `pageswap`'s listeners.
     kept_opener_popups: Cell<u32>,
+    /// User-activation flag for an impending cross-page named-popup navigation (`Sec-Fetch-User`).
+    next_navigation_user_activated: Cell<Option<bool>>,
     pub(crate) selectors: RefCell<SelectorCache>,
     /// Attribute and tag names by JavaScript string identity (see `names`).
     pub(crate) names: crate::names::NameTable,
@@ -279,6 +281,9 @@ pub struct PageDom {
     /// The document is shown in a child frame (a client's `frameType`).
     nested_frame: Cell<bool>,
     window_chrome: Cell<(bool, i32, i32)>,
+    script_closable: Cell<bool>,
+    window_closed: Cell<bool>,
+    pub(crate) bar_props: Rc<RefCell<[Option<Persistent>; 6]>>,
     /// Each realm's original `Object.defineProperty` ([Replaceable] setters).
     pub(crate) define_properties: RefCell<FxHashMap<RealmId, Persistent>>,
     /// MessagePorts whose peer was collected; their pins are reconciled at
@@ -438,6 +443,7 @@ pub struct PageDom {
     pub(crate) aria_refs: RefCell<FxHashMap<(NodeId, &'static str), crate::html::AriaRefs>>,
     pub(crate) focus_transition: RefCell<Option<FocusTransition>>,
     pub(crate) editing_target: Cell<Option<NodeId>>,
+    pub(crate) last_selected_control: Cell<Option<NodeId>>,
     /// Set when an editing host is blurred so the caret is hidden until refocused.
     pub(crate) caret_hidden: Cell<bool>,
     clicking: RefCell<Vec<NodeId>>,
@@ -452,6 +458,12 @@ pub struct PageDom {
     available_images: RefCell<Vec<((String, u8), AvailableImage)>>,
     /// Decoded natural `(width, height)` of CSS images loaded for this document (for Element Timing / LCP).
     css_image_dims: RefCell<FxHashMap<String, (f64, f64)>>,
+    css_image_gen: Cell<u64>,
+    node_ambient: RefCell<FxHashMap<NodeId, u64>>,
+    /// BFCache blocking reasons recorded on this document (e.g. `"rtc"`, `"parser-aborted"`).
+    bfcache_reasons: RefCell<Vec<String>>,
+    /// `PerformanceNavigationTiming.notRestoredReasons` for this document (set on non-BFCache traversal).
+    not_restored_reasons: RefCell<Option<crate::performance::NotRestoredReasons>>,
     /// pyro: SVG `<image>` elements whose last request gave no image, with its URL
     /// ([`PageDom::set_svg_image_broken`]).
     svg_images_broken: RefCell<FxHashMap<NodeId, String>>,
@@ -463,6 +475,9 @@ pub struct PageDom {
     pub(crate) autofocus_candidates: RefCell<Vec<NodeId>>,
     /// HTML: the top-level document's "autofocus processed flag".
     pub(crate) autofocus_processed: Cell<bool>,
+    /// HTML: whether the document has ever resolved a non-null target element for its URL fragment
+    /// (removing that element from the DOM does not clear the document's target element for autofocus).
+    pub(crate) had_url_target: Cell<bool>,
     /// Encoded bytes of loaded `<img>`s the embedder kept for canvas use
     /// ([`PageDom::set_image_bytes`]), decoded on first use.
     image_bytes: RefCell<FxHashMap<NodeId, ImageBytes>>,
@@ -477,9 +492,13 @@ pub struct PageDom {
     /// With the color space each bitmap is in, and its last conversion to sRGB (source rows, held
     /// weakly, and converted rows) for one that is not.
     #[allow(clippy::type_complexity)]
-    pub(crate) canvas_surfaces: RefCell<Vec<(NodeId, std::rc::Weak<RefCell<pyro_canvas::Surface>>, pyro_dom::canvas_color::Space, RefCell<Option<(std::sync::Weak<Vec<u8>>, std::sync::Arc<Vec<u8>>)>>)>>,
+    pub(crate) canvas_surfaces: RefCell<Vec<(NodeId, std::rc::Weak<RefCell<pyro_canvas::Surface>>, pyro_dom::canvas_color::Space, Rc<Cell<bool>>, RefCell<Option<(std::sync::Weak<Vec<u8>>, std::sync::Arc<Vec<u8>>)>>)>>,
+    /// Origin-clean flags of registered `<canvas>` 2D contexts (for HTML-in-Canvas privacy).
+    pub(crate) canvas_clean_flags: RefCell<FxHashMap<NodeId, Rc<Cell<bool>>>>,
     /// `<canvas>` elements whose WebGL/WebGL2 default framebuffer has been drawn to (for Paint Timing FCP).
     pub(crate) webgl_drawn_canvases: RefCell<FxHashSet<NodeId>>,
+    /// WebGL default drawing-buffer bitmaps (`markDrawn`) presented on paint.
+    pub(crate) webgl_bitmaps: RefCell<FxHashMap<NodeId, (u32, u32, std::sync::Arc<Vec<u8>>)>>,
     /// Canvas elements whose control went to an `OffscreenCanvas`
     /// (`transferControlToOffscreen`), with the frame it shows there.
     pub(crate) canvas_placeholders: RefCell<Vec<(NodeId, std::sync::Arc<crate::canvas::Placeholder>)>>,
@@ -489,6 +508,8 @@ pub struct PageDom {
     /// A 2D context, `OffscreenCanvas` or `createImageBitmap` was used:
     /// image bytes are worth keeping ([`PageDom::wants_image_bytes`]).
     pub(crate) canvas_used: Cell<bool>,
+    /// Per-element `image-animation` timeline: `(accumulated_ms, running_since_ms)`.
+    pub(crate) image_anim_state: RefCell<FxHashMap<NodeId, (f64, Option<f64>)>>,
     /// HTMLMediaElement state of the elements script or a load touched.
     pub(crate) media: crate::media::MediaElements,
     /// The last mouse input's position and state, for boundary events when
@@ -497,6 +518,8 @@ pub struct PageDom {
     /// A deferred hover update after the hovered element was removed is
     /// scheduled (`crate::input::update_hover_after_task`).
     pub(crate) hover_update_queued: Cell<bool>,
+    /// `moveBefore` moved a node while a pointer was hovering: refresh `:hover` at the next frame.
+    pub(crate) hover_dirty_on_frame: Cell<bool>,
     /// The hovered node's ancestor chain, for boundary events after it was removed.
     pub(crate) hover_trail: RefCell<crate::input::HoverTrail>,
     press_target: Cell<Option<NodeId>>,
@@ -535,6 +558,9 @@ pub struct PageDom {
     /// script nesting level.
     pub(crate) script_parser: RefCell<Option<pyro_dom::parse::DocumentParser>>,
     pub(crate) script_parser_active: Cell<bool>,
+    /// HTML "active parser was aborted" (set when `window.stop()` aborts an active parser;
+    /// causes subsequent `document.open()` calls to bail out as a no-op).
+    parser_aborted: Cell<bool>,
     pub(crate) script_parser_doc: Cell<Option<NodeId>>,
     pub(crate) script_parser_close: Cell<bool>,
     pub(crate) script_nesting: Cell<u32>,
@@ -642,6 +668,8 @@ pub struct PageDom {
     pub(crate) audio_worklets: RefCell<Vec<Rc<crate::audio_worklet::AudioWorkletGlobal>>>,
     /// A range slider being dragged (`crate::input`): the element and its value at the press.
     pub(crate) range_drag: RefCell<Option<(NodeId, String)>>,
+    /// An element being resized via its CSS `resize` handle (`crate::input`).
+    pub(crate) resize_drag: RefCell<Option<crate::input::ResizeDrag>>,
     /// The window's `load` event is being dispatched (`lifecycle::load`).
     pub(crate) dispatching_load: Cell<bool>,
     /// The identity of the document's origin when it is opaque (the embedder's token, which an
@@ -1217,6 +1245,15 @@ pub trait PageHooks {
     fn frame_document(&self, _iframe: NodeId) -> Option<NodeId> {
         None
     }
+    /// Container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths (HTML § 15.3.1).
+    fn frame_margins(&self) -> (Option<f32>, Option<f32>) {
+        (None, None)
+    }
+    /// HTML § 6.6.6 "flush autofocus candidates": whether every ancestor navigable up to the
+    /// top-level traversable is same-origin with this document.
+    fn autofocus_same_origin_ancestors(&self) -> bool {
+        true
+    }
     /// This document's `window.opener` as the window running in `scope` sees it (null without
     /// one): the `source` of a message its opener posts through `window.open`'s result.
     fn opener_window<'s>(&self, scope: &pyro_js::Scope<'s>) -> pyro_js::JsResult<pyro_js::Value<'s>> {
@@ -1251,6 +1288,13 @@ pub trait PageHooks {
     }
     /// WindowProxy of the child browsing context in `scope`'s realm.
     fn frame_window<'s>(&self, _scope: &pyro_js::Scope<'s>, _iframe: NodeId) -> Option<pyro_js::Value<'s>> {
+        None
+    }
+    /// HTML "document-tree child navigable target name property set" lookup for `name`:
+    /// `Some(Some(window))` if the first document-tree child navigable with target name `name` is
+    /// same-origin, `Some(None)` if it is cross-origin (shadowing any later same-origin child),
+    /// `None` if no document-tree child navigable has target name `name`.
+    fn named_child_window<'s>(&self, _scope: &pyro_js::Scope<'s>, _name: &str) -> Option<Option<pyro_js::Value<'s>>> {
         None
     }
     /// A child window of this top-level page by index (`"0"`) or by
@@ -1292,6 +1336,9 @@ impl PageDom {
             sw_controller_epoch: Cell::new(0),
             nested_frame: Cell::new(false),
             window_chrome: Cell::default(),
+            script_closable: Cell::new(false),
+            window_closed: Cell::new(false),
+            bar_props: Rc::new(RefCell::new([None, None, None, None, None, None])),
             frame_resize_queued: Cell::new(false),
             frame_resize_next: Cell::new(None),
             frame_resize_wake: Cell::new(false),
@@ -1346,6 +1393,7 @@ impl PageDom {
             revealed: Cell::new(false),
             inbound_transition: Cell::new(None),
             kept_opener_popups: Cell::new(0),
+            next_navigation_user_activated: Cell::new(None),
             selectors: RefCell::new(SelectorCache::default()),
             names: Default::default(),
             collection_members: RefCell::default(),
@@ -1442,6 +1490,7 @@ impl PageDom {
             aria_refs: RefCell::new(FxHashMap::default()),
             focus_transition: RefCell::new(None),
             editing_target: Cell::new(None),
+            last_selected_control: Cell::new(None),
             caret_hidden: Cell::new(false),
             clicking: RefCell::new(Vec::new()),
             submitting: RefCell::new(Vec::new()),
@@ -1449,22 +1498,31 @@ impl PageDom {
             images: RefCell::new(FxHashMap::default()),
             available_images: RefCell::new(Vec::new()),
             css_image_dims: RefCell::new(FxHashMap::default()),
+            css_image_gen: Cell::new(0),
+            node_ambient: RefCell::new(FxHashMap::default()),
+            bfcache_reasons: RefCell::new(Vec::new()),
+            not_restored_reasons: RefCell::new(None),
             svg_images_broken: RefCell::new(FxHashMap::default()),
             images_sweep_at: Cell::new(64),
             image_decodes: RefCell::new(FxHashMap::default()),
             autofocus_candidates: RefCell::new(Vec::new()),
             autofocus_processed: Cell::new(false),
+            had_url_target: Cell::new(false),
             image_bytes: RefCell::new(FxHashMap::default()),
             image_bytes_kept: Cell::new((0, 0)),
             image_bytes_refused: Cell::new(0),
             canvas_surfaces: RefCell::new(Vec::new()),
+            canvas_clean_flags: RefCell::new(FxHashMap::default()),
             webgl_drawn_canvases: RefCell::new(FxHashSet::default()),
+            webgl_bitmaps: RefCell::new(FxHashMap::default()),
             canvas_placeholders: RefCell::new(Vec::new()),
             canvas_commits: RefCell::new(Vec::new()),
             canvas_used: Cell::new(false),
+            image_anim_state: RefCell::new(FxHashMap::default()),
             media: Default::default(),
             pointer: RefCell::new(None),
             hover_update_queued: Cell::new(false),
+            hover_dirty_on_frame: Cell::new(false),
             hover_trail: RefCell::new(Default::default()),
             press_target: Cell::new(None),
             pressed_pseudo: Cell::new(None),
@@ -1483,6 +1541,7 @@ impl PageDom {
             typing_values: Default::default(),
             script_parser: RefCell::new(None),
             script_parser_active: Cell::new(false),
+            parser_aborted: Cell::new(false),
             script_parser_doc: Cell::new(None),
             script_parser_close: Cell::new(false),
             script_nesting: Cell::new(0),
@@ -1527,6 +1586,7 @@ impl PageDom {
             paint_worklet_modules: Default::default(),
             audio_worklets: RefCell::new(Vec::new()),
             range_drag: RefCell::new(None),
+            resize_drag: RefCell::new(None),
             dispatching_load: Cell::new(false),
             opaque_origin_token: Cell::new(None),
             origin_key_override: RefCell::new(None),
@@ -1575,12 +1635,9 @@ impl PageDom {
     /// Also where a new document of a context with service worker
     /// registrations finds its controller (one emptiness test otherwise).
     pub fn set_context_services(&self, services: Rc<crate::navigator_extras::ContextServices>) {
-        let registrations = services.service_workers.has_registrations();
         *self.context_services.borrow_mut() = services;
-        if registrations {
-            if let Some(this) = self.this.upgrade() {
-                crate::service_worker::document_created(&this);
-            }
+        if let Some(this) = self.this.upgrade() {
+            crate::service_worker::document_created(&this);
         }
     }
     /// The document is shown in a child frame (set before the context services).
@@ -1795,6 +1852,18 @@ impl PageDom {
     pub fn set_window_chrome(&self, is_popup: bool, left: i32, top: i32) {
         self.window_chrome.set((is_popup, left, top));
     }
+    pub fn set_script_closable(&self, closable: bool) {
+        self.script_closable.set(closable);
+    }
+    pub(crate) fn is_script_closable(&self) -> bool {
+        self.script_closable.get() && !self.nested_frame.get()
+    }
+    pub fn set_window_closed(&self, closed: bool) {
+        self.window_closed.set(closed);
+    }
+    pub(crate) fn is_window_closed(&self) -> bool {
+        self.window_closed.get()
+    }
 
     pub fn screen_position(&self) -> (i32, i32) {
         let (_, left, top) = self.window_chrome.get();
@@ -1820,6 +1889,14 @@ impl PageDom {
     /// How many windows with an opener this document has opened so far.
     pub fn kept_opener_popups(&self) -> u32 {
         self.kept_opener_popups.get()
+    }
+
+    pub fn set_next_navigation_user_activated(&self, v: bool) {
+        self.next_navigation_user_activated.set(Some(v));
+    }
+
+    pub fn take_next_navigation_user_activated(&self) -> Option<bool> {
+        self.next_navigation_user_activated.take()
     }
 
     /// Frees the old state still waiting for `pagereveal` (it expired: the document never revealed).
@@ -1870,6 +1947,12 @@ impl PageDom {
     pub fn dispose(&self) {
         if self.disposed.replace(true) {
             return;
+        }
+        // Snapshot the document's origin before hooks are dropped so non-active documents (e.g.
+        // navigated-away iframes) still know their origin for `document.open()` checks.
+        if self.origin_key_override.borrow().is_none() {
+            let key = self.origin_key();
+            *self.origin_key_override.borrow_mut() = Some(key);
         }
         // Reports the document queued in this task still go out (`reporting_store`).
         crate::csp_report::flush_pending(self);
@@ -1982,6 +2065,7 @@ impl PageDom {
         self.connected_iframes.borrow_mut().clear();
         crate::fetch::dispose(self);
         crate::websocket::dispose(self);
+        crate::webtransport::dispose(self);
         self.cookie_observers.borrow_mut().clear();
         crate::xhr::dispose(self);
         crate::resource_timing::dispose(self);
@@ -2260,6 +2344,9 @@ impl PageDom {
     /// constructed). It only lets the document ask: nothing is started for it until a `Profiler` is constructed.
     pub fn set_js_profiling(&self, allowed: bool) {
         self.js_profiling.set(allowed);
+        if allowed {
+            pyro_js::sampling_profiler_prepare_on_thread();
+        }
     }
 
     /// Whether this document fetched the classic script at `url` itself.
@@ -2307,6 +2394,12 @@ impl PageDom {
     /// trusted input only.
     pub fn has_dom_sticky_activation(&self) -> bool {
         self.sticky_activation.get()
+    }
+
+    /// HTML § 7.4.2.2: preserve sticky user activation across a same-origin navigation
+    /// while leaving transient activation unset.
+    pub fn inherit_sticky_activation(&self) {
+        self.sticky_activation.set(true);
     }
 
     /// HTML "completely finish loading": `load` and `pageshow` are done.
@@ -2413,6 +2506,14 @@ impl PageDom {
 
     /// HTML document open steps: an open while the container's `load` for this document is
     /// being fired mutes the next one.
+    pub fn set_parser_aborted(&self, aborted: bool) {
+        self.parser_aborted.set(aborted);
+    }
+
+    pub fn is_parser_aborted(&self) -> bool {
+        self.parser_aborted.get()
+    }
+
     pub fn note_document_opened_for_iframe_load(&self) {
         if self.iframe_load_in_progress.get() {
             self.mute_iframe_load.set(true);
@@ -2540,6 +2641,39 @@ impl PageDom {
             }
         }
         crate::media::flush(self, &self.this);
+        // Synchronously register/remove `<script type="webbundle">` rules so a `fetch()` in the
+        // same JS turn right after `append()`/`remove()` sees the updated bundle set immediately.
+        if self.dom.try_borrow().is_ok_and(|d| d.has_resource_events()) {
+            let pending = self.dom.borrow().peek_web_bundle_events(self.document());
+            if !pending.is_empty() {
+                let base_str = self
+                    .dom
+                    .borrow()
+                    .document_base_url(self.document())
+                    .ok()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| self.document_url());
+                let base_url = pyro_net::Url::parse(&base_str)
+                    .unwrap_or_else(|_| pyro_net::Url::parse("about:blank").expect("about:blank"));
+                for (node, removed) in pending {
+                    let entry_id = (u64::from(node.generation()) << 32) | u64::from(node.index());
+                    if removed {
+                        if let Some(store) = self.web_bundles() {
+                            store.remove(entry_id);
+                        }
+                    } else {
+                        let info = self.dom.borrow().script_info(node).ok();
+                        if let Some(info) = info.filter(|i| i.kind == pyro_dom::script::ScriptKind::WebBundle && i.src.is_none()) {
+                            if self.dom.borrow().is_connected(node).unwrap_or(false) {
+                                if let Ok(rule) = pyro_net::web_bundle::parse_rule(&info.inline_text, &base_url) {
+                                    self.web_bundles_or_init().register(entry_id, rule);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
         if self.is_disposed() || self.flushing_iframes.replace(true) {
             return;
         }
@@ -2588,10 +2722,14 @@ impl PageDom {
                             hooks.iframe_connected(event.node);
                         }
                     }
-                    IframeChange::Disconnected => {
+                    IframeChange::Disconnected | IframeChange::DisconnectedInPatch => {
                         let removed = self.connected_iframes.borrow_mut().remove(&event.node);
                         if removed {
-                            hooks.iframe_disconnected(event.node);
+                            if event.change == IframeChange::DisconnectedInPatch {
+                                crate::custom::with_dynamic_markup_guard(self, || hooks.iframe_disconnected(event.node));
+                            } else {
+                                hooks.iframe_disconnected(event.node);
+                            }
                         }
                     }
                     IframeChange::AttributeChanged(attribute) if connected => {
@@ -2607,6 +2745,11 @@ impl PageDom {
                     IframeChange::BaseUri if connected => {
                         if let Some(page) = self.this.upgrade() {
                             crate::csp::resolve_base_uri(&page);
+                        }
+                    }
+                    IframeChange::Meta if connected => {
+                        if self.dom.borrow_mut().process_meta_post_insertion(event.node) {
+                            self.layout.borrow_mut().style_mut().invalidate_preferred_sheets();
                         }
                     }
                     IframeChange::Policy if connected => {
@@ -3092,9 +3235,23 @@ impl PageDom {
     /// Other top documents pay two empty checks.
     pub fn layout(&self) -> std::cell::Ref<'_, pyro_dom::layout::Layout> {
         self.sync_frame_viewport();
+        self.sync_frame_margins();
         self.sync_viewport_meta();
         self.resolve_inline_styles();
         self.layout.borrow()
+    }
+
+    /// Syncs the container `<iframe>`/`<frame>` `marginwidth`/`marginheight` pixel lengths onto
+    /// this document before styles are queried (HTML § 15.3.1).
+    fn sync_frame_margins(&self) {
+        if !self.is_nested_frame() {
+            return;
+        }
+        let Some(hooks) = self.hooks() else { return };
+        let margins = hooks.frame_margins();
+        if let Ok(mut dom) = self.dom.try_borrow_mut() {
+            dom.set_frame_margins(self.document(), margins);
+        }
     }
 
     /// pyro: runs the inline style CSP checks that wait ([`crate::csp::resolve_inline_styles`])
@@ -3558,6 +3715,40 @@ impl PageDom {
         crate::event::page_now_ms(self)
     }
 
+    /// Records a CSS `image-animation` state transition on `node` to freeze/resume/reset
+    /// its animated image timeline accurately.
+    pub(crate) fn note_image_animation(&self, node: NodeId, value: &str) {
+        let now = self.document_now_ms();
+        let mut map = self.image_anim_state.borrow_mut();
+        let entry = map.entry(node).or_insert((0.0, None));
+        if value.eq_ignore_ascii_case("running") || value.eq_ignore_ascii_case("normal") {
+            if entry.1.is_none() {
+                entry.1 = Some(now);
+            }
+        } else if value.eq_ignore_ascii_case("paused") {
+            if let Some(start) = entry.1.take() {
+                entry.0 += (now - start).max(0.0);
+            }
+        } else if value.eq_ignore_ascii_case("stopped") {
+            entry.0 = 0.0;
+            entry.1 = None;
+        }
+    }
+
+    /// Current elapsed animated-image time in milliseconds for each element with tracked
+    /// `image-animation` transitions.
+    pub fn image_anim_times(&self) -> Vec<(NodeId, f64)> {
+        let now = self.document_now_ms();
+        self.image_anim_state
+            .borrow()
+            .iter()
+            .map(|(&node, &(acc, since))| {
+                let elapsed = acc + since.map_or(0.0, |s| (now - s).max(0.0));
+                (node, elapsed)
+            })
+            .collect()
+    }
+
     /// The document timeline's current time: the document's clock as the running task first
     /// read it (see `timeline_time`).
     pub(crate) fn timeline_now_ms(&self) -> f64 {
@@ -3622,12 +3813,12 @@ impl PageDom {
         // HTML "update the rendering": the ResizeObserver step comes before the IntersectionObserver
         // one, so its notification task is queued first (WPT resize-observer `ordering`).
         crate::resize_observer::after_task(self);
+        crate::animation_events::after_task(self);
+        crate::smil::after_task(self);
         crate::intersection_observer::after_task(self);
         self.frame_resize_after_task();
         self.visual_viewport_after_task();
         crate::layout_api::schedule_scroll_clamp(self);
-        crate::animation_events::after_task(self);
-        crate::smil::after_task(self);
         crate::input::update_hover_after_task(self);
         self.url_params_helpers.borrow_mut().retain(|realm, _| {
             self.realms.borrow().get(realm).and_then(|r| r.upgrade()).is_some_and(|r| !r.is_disposed())
@@ -3982,6 +4173,13 @@ impl PageDom {
     ) -> pyro_js::JsResult<Option<pyro_js::Value<'s>>> {
         Ok(self.hooks().and_then(|h| h.frame_window(s, iframe)))
     }
+    pub(crate) fn named_child_window<'s>(
+        &self,
+        s: &pyro_js::Scope<'s>,
+        name: &str,
+    ) -> Option<Option<pyro_js::Value<'s>>> {
+        self.hooks().and_then(|h| h.named_child_window(s, name))
+    }
 
     /// `document.readyState` maintained by the loader ("loading",
     /// "interactive", "complete").
@@ -4168,6 +4366,61 @@ impl PageDom {
         if map.len() < 512 || map.contains_key(url) {
             map.insert(url.to_owned(), dims);
         }
+        drop(map);
+        self.css_image_gen.set(self.css_image_gen.get().wrapping_add(1));
+        if self.timeline().soft_armed() {
+            crate::perf::timeline::request_rendering(self);
+        }
+    }
+
+    pub fn css_image_gen(&self) -> u64 {
+        self.css_image_gen.get()
+    }
+
+    pub fn set_node_ambient(&self, node: NodeId, id: u64) {
+        if id != 0 {
+            let mut map = self.node_ambient.borrow_mut();
+            if map.len() < 256 || map.contains_key(&node) {
+                map.insert(node, id);
+            }
+        }
+    }
+
+    pub fn node_ambient(&self, node: NodeId) -> u64 {
+        self.node_ambient.borrow().get(&node).copied().unwrap_or(0)
+    }
+
+    pub fn add_bfcache_blocking_reason(&self, reason: &str) {
+        let mut reasons = self.bfcache_reasons.borrow_mut();
+        if !reasons.iter().any(|r| r == reason) {
+            reasons.push(reason.to_owned());
+        }
+    }
+
+    pub fn bfcache_blocking_reasons(&self) -> Vec<String> {
+        let mut reasons = self.bfcache_reasons.borrow().clone();
+        // Desktop Chrome blocks BFCache when an `unload` listener is registered on Window (and
+        // the `unload` permissions policy allows it), firing `pagehide` (`persisted: false`)
+        // followed by `unload`.
+        let has_unload = {
+            let dom = self.dom.borrow();
+            self.window_keys.borrow().iter().any(|(_, k)| dom.has_listener_for(*k, "unload"))
+        };
+        if has_unload
+            && crate::permissions_policy::feature_allowed(self, "unload")
+            && !reasons.iter().any(|r| r == "unload-handler")
+        {
+            reasons.push("unload-handler".to_owned());
+        }
+        reasons
+    }
+
+    pub fn set_not_restored_reasons(&self, nrr: Option<crate::performance::NotRestoredReasons>) {
+        *self.not_restored_reasons.borrow_mut() = nrr;
+    }
+
+    pub fn not_restored_reasons(&self) -> Option<crate::performance::NotRestoredReasons> {
+        self.not_restored_reasons.borrow().clone()
     }
 
     pub fn css_image_dimensions(&self, url: &str) -> Option<(f64, f64)> {
@@ -4467,6 +4720,22 @@ impl PageDom {
             return cicp_raw;
         }
         self.image_pixmap(node, oriented).map(|(b, clean)| (b, clean, None))
+    }
+    /// Decodes `node`'s image bytes without applying ICC/cICP color-space conversion
+    /// (`createImageBitmap` with `colorSpaceConversion: "none"`).
+    pub(crate) fn image_pixmap_raw(
+        &self,
+        node: NodeId,
+        oriented: bool,
+    ) -> Option<(pyro_canvas::Bitmap, bool)> {
+        let raw = {
+            let images = self.image_bytes.borrow();
+            let entry = images.get(&node)?;
+            let budget = self.raster_budget()?;
+            pyro_canvas::codec::decode_raw_png_bitmap(entry.bytes.bytes(), &budget)
+                .map(|bitmap| (bitmap, entry.clean))
+        };
+        raw.or_else(|| self.image_pixmap(node, oriented))
     }
     /// Records the committed document response's `Last-Modified` time (Unix milliseconds;
     /// `None`: no valid header).

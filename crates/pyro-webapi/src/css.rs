@@ -715,9 +715,18 @@ impl StyleData {
         if !css_property(name) {
             return Ok(());
         }
+        if name.eq_ignore_ascii_case("image-animation") {
+            if let StyleSource::Inline(el) = &self.source {
+                el.page.note_image_animation(el.id, value);
+            }
+        }
         let (text, known, typed) = self.text_and_backing();
         if typed.is_some() { self.edit_typed(&text, name, value, important, typed, false)?; return Ok(()) }
-        let may_need_backing = declarations::may_need_signed_zero_backing(value);
+        let may_need_backing = declarations::may_need_signed_zero_backing(value)
+            || ((name.eq_ignore_ascii_case("page-break-before")
+                || name.eq_ignore_ascii_case("page-break-after")
+                || name.eq_ignore_ascii_case("page-break-inside"))
+                && value.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"var(")));
         if let Some(signed) = known {
             if !may_need_backing && text.len() <= 8192 && !unparsed(name)
                 && self.replace_independent(&text, signed, name, value, important)? {
@@ -1960,9 +1969,34 @@ rule_class!(CssImportRule, "CSSImportRule", CssRule, |def| {
         // pyro: the sheet of this rule's request (URL and modifiers), at its URL after redirects.
         let import = pyro_dom::cssom::import_request(&rule_prelude(r)).unwrap_or_default();
         let request = pyro_dom::cssom::imported_sheet_key(&parent, &pyro_dom::cssom::import_key(&url, &import));
-        let Some((final_url, text, opaque)) = page.imported_sheets.borrow().get(&request).cloned() else {
-            return Ok(s.null());
-        };
+        let existing = page.imported_sheets.borrow().get(&request).cloned();
+        let (final_url, text, opaque) =
+            if let Some(entry) = existing {
+                entry
+            } else if let Some(rest) = url.strip_prefix("data:") {
+                // Synchronous data: URL import (e.g. sheet.insertRule('@import "data:text/css,"', 0)).
+                let Some((meta, data)) = rest.split_once(',') else { return Ok(s.null()) };
+                let mime = meta.split(';').next().unwrap_or("").trim();
+                if !mime.is_empty() && !mime.eq_ignore_ascii_case("text/css") {
+                    return Ok(s.null());
+                }
+                let decoded = if meta.split(';').any(|p| p.trim().eq_ignore_ascii_case("base64")) {
+                    use base64::Engine as _;
+                    let clean: String = data.chars().filter(|c| !c.is_ascii_whitespace()).collect();
+                    base64::engine::general_purpose::STANDARD
+                        .decode(clean)
+                        .ok()
+                        .and_then(|b| String::from_utf8(b).ok())
+                        .unwrap_or_default()
+                } else {
+                    percent_encoding::percent_decode_str(data).decode_utf8_lossy().into_owned()
+                };
+                let entry = (url.clone(), decoded, false);
+                page.imported_sheets.borrow_mut().insert(request.clone(), entry.clone());
+                entry
+            } else {
+                return Ok(s.null());
+            };
         let media = media_text(&pyro_dom::cssom::import_split(&rule_prelude(r)).1);
         let rule = RuleData { owner: r.owner.hold()?, rule_node: r.node()?.clone() };
         let sheet = Constructed::imported(&page, final_url, &text, media, rule, opaque, request);
@@ -3104,6 +3138,10 @@ impl JsClass for StyleSheet {
         def.getter("title", |s, sh| match &sh.owner {
             SheetOwner::Node(h, _) => {
                 let dom = h.page.dom.borrow();
+                // HTML/CSSOM: `title` on a `<style>`/`<link>` not in a document tree (e.g. in a shadow tree) is ignored.
+                if !dom.in_document_tree(h.id) {
+                    return Ok(s.null());
+                }
                 // An `xml-stylesheet` instruction's title is a pseudo-attribute.
                 if let Some(pi) = dom.pi_stylesheet(h.id) {
                     return Ok(if pi.title.is_empty() { s.null() } else { s.string(&pi.title) });
@@ -3456,32 +3494,44 @@ const ADOPTED_FACTORY: &str = "lpAdoptedSheetsArray";
 /// adopts the array's sheets (`sync`).
 const ADOPTED_JS: &str = r#"(function (target, check, sync) {
   'use strict';
+  const create = Object.create;
+  const defineProp = Reflect.defineProperty;
+  const setProp = Reflect.set;
+  const delProp = Reflect.deleteProperty;
+  const defIndex = (t, k, v) => {
+    const d = create(null);
+    d.value = v;
+    d.writable = true;
+    d.enumerable = true;
+    d.configurable = true;
+    return defineProp(t, k, d);
+  };
   const index = (k) => typeof k === 'string' && String(k >>> 0) === k && (k >>> 0) !== 4294967295;
-  return new Proxy(target, Object.assign(Object.create(null), {
+  return new Proxy(target, Object.assign(create(null), {
     set(t, k, v, r) {
       if (index(k)) {
         if (+k > t.length) return false;
         check(v);
-        t[k] = v;
+        defIndex(t, k, v);
         sync(t);
         return true;
       }
       if (k === 'length') {
-        const ok = Reflect.set(t, k, v);
+        const ok = setProp(t, k, v);
         sync(t);
         return ok;
       }
-      return Reflect.set(t, k, v, r);
+      return setProp(t, k, v, r);
     },
     defineProperty(t, k, d) {
       if (index(k)) {
         if (+k > t.length || !('value' in d)) return false;
         check(d.value);
-        t[k] = d.value;
+        defIndex(t, k, d.value);
         sync(t);
         return true;
       }
-      const ok = Reflect.defineProperty(t, k, d);
+      const ok = defineProp(t, k, d);
       if (k === 'length') sync(t);
       return ok;
     },
@@ -3493,10 +3543,54 @@ const ADOPTED_JS: &str = r#"(function (target, check, sync) {
         sync(t);
         return true;
       }
-      return Reflect.deleteProperty(t, k);
+      return delProp(t, k);
     },
   }));
 })"#;
+
+const ADOPTED_SET_INDEX_JS: &str = r#"(function (t, i, v) {
+  const d = Object.create(null);
+  d.value = v;
+  d.writable = true;
+  d.enumerable = true;
+  d.configurable = true;
+  Reflect.defineProperty(t, String(i), d);
+})"#;
+const ADOPTED_SET_INDEX: &str = "lpAdoptedSheetsSetIndex";
+
+fn define_adopted_index(s: &Scope<'_>, page: &Rc<PageDom>, target: Object<'_>, i: u32, v: Value<'_>) -> JsResult<()> {
+    let navigator = crate::window::navigator(s, page)?
+        .as_object()
+        .ok_or_else(|| JsError::Type("adoptedStyleSheets is unavailable".into()))?;
+    let setter = match s.get_hidden(navigator, ADOPTED_SET_INDEX)? {
+        Some(f) => f,
+        None => {
+            let f = s.eval(ADOPTED_SET_INDEX_JS, Some("pyro://internal/adopted-style-sheets-set.js"), 1)?;
+            s.set_hidden(navigator, ADOPTED_SET_INDEX, f)?;
+            f
+        }
+    };
+    let setter = setter.as_object().ok_or_else(|| JsError::Type("adoptedStyleSheets is unavailable".into()))?;
+    setter.call(None, &[target.value(), s.number(i as f64), v])?;
+    Ok(())
+}
+
+/// Clears `adoptedStyleSheets` of any shadow roots adopted into an unrelated document.
+pub(crate) fn drain_cleared_adopted_sheets(s: &Scope<'_>, page: &Rc<PageDom>) {
+    let roots = page.dom.borrow_mut().take_cleared_adopted_shadow_roots();
+    for sr in roots {
+        if page.adopted_sheets.borrow_mut().remove(&sr).is_some() {
+            page.set_adopted_sheets(sr, Vec::new());
+        }
+        if let Ok(holder) = crate::node::wrap_node(s, page, sr) {
+            if let Ok(Some(target)) = s.get_hidden(holder, ADOPTED_TARGET) {
+                if let Some(target) = target.as_object() {
+                    let _ = target.set_atom("length", s.number(0.0));
+                }
+            }
+        }
+    }
+}
 
 /// The constructed sheet `v` is, if `scope` (a document or shadow root) may
 /// adopt it.
@@ -3541,6 +3635,7 @@ fn adoptable_list(s: &Scope<'_>, page: &PageDom, scope: NodeId, list: Object<'_>
 /// `adoptedStyleSheets` of the document or shadow root `n`: one array per
 /// scope and realm, made on first read.
 pub(crate) fn adopted_style_sheets<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<'s>> {
+    drain_cleared_adopted_sheets(s, n.page());
     let holder = crate::node::wrap_node(s, n.page(), n.id)?;
     if let Some(array) = s.get_hidden(holder, ADOPTED)? {
         return Ok(array);
@@ -3548,7 +3643,7 @@ pub(crate) fn adopted_style_sheets<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<
     let target = s.array(&[])?;
     let sheets = n.page().adopted_sheets.borrow().get(&n.id).cloned().unwrap_or_default();
     for (i, c) in sheets.iter().enumerate() {
-        target.set_index(i as u32, constructed_wrapper(s, c)?.value())?;
+        define_adopted_index(s, n.page(), target, i as u32, constructed_wrapper(s, c)?.value())?;
     }
     let navigator = crate::window::navigator(s, n.page())?
         .as_object()
@@ -3596,7 +3691,7 @@ pub(crate) fn set_adopted_style_sheets(s: &Scope<'_>, n: &NodeData, value: Value
         let values: Vec<Value<'_>> = (0..sheets.len() as u32).map(|i| list.get_index(i)).collect::<JsResult<_>>()?;
         target.set_atom("length", s.number(0.0))?;
         for (i, v) in values.into_iter().enumerate() {
-            target.set_index(i as u32, v)?;
+            define_adopted_index(s, n.page(), target, i as u32, v)?;
         }
     }
     adopt(n.page(), n.id, sheets);

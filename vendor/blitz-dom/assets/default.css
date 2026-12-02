@@ -14,13 +14,14 @@
 /* pyro: the scope of an active element-scoped view transition (css-view-transitions-2, as in
    Chrome): it takes part in its own transition as `root` (an author `view-transition-name` wins),
    and its names stay out of transitions its ancestors start. */
-*|*:-pyro-active-view-transition-scope { view-transition-name: root; view-transition-scope: all; }
+*|*:-pyro-active-view-transition-scope { view-transition-name: root; view-transition-scope: all; view-transition-group: contain; }
 
 *|*::view-transition { position: absolute; inset: 0; }
 *|*::view-transition-group(*) {
     position: absolute; top: 0; left: 0;
     animation-duration: 0.25s; animation-fill-mode: both;
 }
+*|*::view-transition-group-children(*) { position: absolute; inset: 0; }
 *|*::view-transition-image-pair(*) { position: absolute; inset: 0; }
 *|*::view-transition-old(*), *|*::view-transition-new(*) {
     display: block; position: absolute; inset-block-start: 0; inline-size: 100%; block-size: auto;
@@ -80,6 +81,10 @@ a[href] {
     text-decoration: underline;
     /* pyro: Chromium's `a:-webkit-any-link { cursor: pointer }`. */
     cursor: pointer;
+}
+
+a:visited {
+    color: VisitedText;
 }
 
 /* pyro: the other links take the link cursor too, as in Chromium: an image map's `<area href>`
@@ -215,6 +220,7 @@ textarea {
     background-color: Field;
     /* pyro: Blink's StyleAdjuster: a textarea's `overflow: visible` is `auto`. */
     overflow: auto;
+    resize: both;
 }
 
 /* Chromium's `font: -webkit-small-control`: form controls default to 13.333px. */
@@ -257,33 +263,7 @@ select[size]:not([size="0"], [size="1"], [size=""]) {
     vertical-align: text-bottom;
 }
 
-/* pyro: Chromium's base appearance of a customizable select (html.css, `appearance:
-   base-select`). Stylo applies an `@appearance-base` block to a select whose computed appearance
-   is base-select and to its subtree (not to a nested select of auto appearance). */
-@appearance-base {
-    select {
-        display: inline-flex;
-        align-items: center;
-        box-sizing: border-box;
-        border: 1px solid currentColor;
-        border-radius: 0.5em;
-        background-color: transparent;
-        color: inherit;
-        font: inherit;
-        padding-block: 0.25em;
-        padding-inline: 0.5em;
-        min-inline-size: 24px;
-        min-block-size: max(24px, calc(1lh + 0.5em));
-    }
-
-    /* A select's first child button is its button: it takes no box of its own. */
-    select > button:first-child {
-        all: unset;
-        display: contents;
-    }
-
-    /* (The base appearance of `option` is below the generic `option` rule it must follow.) */
-}
+/* (Base appearance of `select` follows the generic `select` reset rules below so it overrides them.) */
 
 textarea {
     font-family: monospace;
@@ -358,6 +338,101 @@ select {
     line-height: initial;
 }
 
+/* pyro: Chromium's base appearance of a customizable select (html.css, `appearance:
+   base-select`). Follows the generic `select` reset rules above so it overrides
+   `text-align: initial`, `line-height: initial`, etc. on equal specificity. */
+@appearance-base {
+    select:where(
+        :not([multiple]):not([size]),
+        [size="0"]:not([multiple]),
+        [size="1"]:not([multiple]),
+        [size=""]:not([multiple])
+    ) {
+        display: inline-flex;
+        gap: 0.5em;
+        box-sizing: border-box;
+        border: 1px solid currentColor;
+        border-radius: 0.5em;
+        background-color: transparent;
+        color: inherit;
+        font: inherit;
+        text-align: inherit;
+        line-height: inherit;
+        letter-spacing: inherit;
+        word-spacing: inherit;
+        padding-block: 0.25em;
+        padding-inline: 0.5em;
+        min-inline-size: calc-size(auto, max(size, 24px));
+        min-block-size: calc-size(auto, max(size, 24px, 1lh));
+        cursor: default;
+    }
+
+    select:where([multiple], [size]:not([size="0"], [size="1"], [size=""])) {
+        display: inline-block;
+        box-sizing: content-box;
+        overflow-inline: auto;
+        overflow-block: auto;
+        border: 1px solid currentColor;
+        border-radius: 0;
+        background-color: transparent;
+        color: inherit;
+        font: inherit;
+        text-align: inherit;
+        line-height: inherit;
+        letter-spacing: inherit;
+        word-spacing: inherit;
+        vertical-align: baseline;
+        block-size: calc(max(24px, 1lh) * attr(size type(<integer>), 4));
+    }
+
+    select:disabled {
+        color: color-mix(in oklab, currentcolor 50%, transparent);
+    }
+
+    select:hover:not(:disabled) {
+        background-color: color-mix(in oklab, currentcolor 10%, transparent);
+    }
+
+    select:active:not(:disabled) {
+        background-color: color-mix(in oklab, currentcolor 20%, transparent);
+    }
+
+    /* A select's first child button is its button: it takes no box of its own. */
+    select > button:first-child {
+        all: unset;
+        display: contents;
+    }
+
+    select::picker-icon {
+        content: counter(fake-counter-name, disclosure-open);
+        display: block;
+        margin-inline-start: auto;
+    }
+
+    select::picker(select) {
+        position: fixed;
+        width: fit-content;
+        height: fit-content;
+        box-sizing: border-box;
+        border: 1px solid;
+        padding: 0;
+        color: CanvasText;
+        background-color: Canvas;
+        margin: 0;
+        inset: auto;
+        min-inline-size: anchor-size(self-inline);
+        min-block-size: 1lh;
+        max-block-size: stretch;
+        overflow: auto;
+        position-area: block-end span-inline-end;
+        position-try-order: most-block-size;
+        position-try-fallbacks:
+            block-start span-inline-end,
+            block-end span-inline-start,
+            block-start span-inline-start;
+    }
+}
+
 input:focus-visible,
 textarea:focus-visible {
     outline: 2px solid #4D90FE;
@@ -405,6 +480,7 @@ input[type="submit"],
 input[type="reset"],
 input[type="button"] {
     overflow: clip !important;
+    white-space: pre;
 }
 
 input[type="file"] {
@@ -500,13 +576,26 @@ option {
         padding-inline: 0.5em;
         min-inline-size: 24px;
         min-block-size: max(24px, 1lh);
+        white-space: nowrap;
+    }
+
+    option::checkmark {
+        content: '\2713' / '';
+    }
+
+    option:not(:checked)::checkmark {
+        visibility: hidden;
     }
 
     option:hover:not(:disabled) {
         background-color: color-mix(in oklab, currentcolor 10%, transparent);
     }
 
-    option:disabled {
+    select:not(:disabled) option:disabled {
+        color: color-mix(in oklab, currentcolor 50%, transparent);
+    }
+
+    select:not(:disabled) optgroup:disabled {
         color: color-mix(in oklab, currentcolor 50%, transparent);
     }
 }
@@ -532,6 +621,28 @@ optgroup::-servo-text-control-inner-container {
 select[multiple] optgroup option,
 select[size]:not([size="0"], [size="1"], [size=""]) optgroup option {
     padding-inline-start: 20px;
+}
+
+/* pyro: base-appearance overrides for optgroup / legend / listbox optgroup option;
+   placed after the generic rules above so they win on equal specificity. */
+@appearance-base {
+    optgroup::-servo-text-control-inner-container {
+        font-weight: bolder;
+        padding-block: 0;
+        padding-inline: 0.5em;
+        min-block-size: 1lh;
+    }
+
+    optgroup legend {
+        font-weight: bolder;
+        padding-inline: 0.5em;
+        min-block-size: 1lh;
+    }
+
+    select[multiple] optgroup option,
+    select[size]:not([size="0"], [size="1"], [size=""]) optgroup option {
+        padding-inline: 0.5em;
+    }
 }
 
 /* HTML § 4.10.10: `<option>` renders its label text without `<br>` line breaks. */
@@ -1315,6 +1426,7 @@ canvas {
    matches. */
 canvas[content="drawable" i] {
     contain: paint;
+    user-select: auto;
 }
 
 canvas[content="drawable" i] > * {
@@ -1329,14 +1441,14 @@ canvas[content="drawable" i] [drawable] {
     outline: auto 1px;
 }
 
-iframe:focus-visible,
-body:focus-visible,
 /* pyro: the root's text color is CanvasText (CSS Color Adjust: its initial value), so it follows the
    page's color scheme (`<meta name=color-scheme>`, `color-scheme`); black in the light scheme. */
 :root {
   color: CanvasText;
 }
 
+iframe:focus-visible,
+body:focus-visible,
 html:focus-visible {
     /* These elements historically don't show outlines when focused by default.
    * We could consider changing that if needed. */
@@ -1685,6 +1797,7 @@ dialog:popover-open {
 
 :popover-open {
     -moz-top-layer: top;
+    -servo-top-layer: auto !important;
 }
 
 /* pyro: css-position-4 overlay: what is in the top layer is rendered there (a discrete
@@ -1751,6 +1864,8 @@ geolocation, install, usermedia, camera, microphone {
     text-align: center;
     white-space: nowrap;
     user-select: none;
+    min-width: fit-content;
+    max-width: calc-size(fit-content, size * 3);
     min-height: 1em;
 }
 /* The icon's fill follows the text color unless the page sets it (`getComputedStyle(el, "::permission-icon")`). */

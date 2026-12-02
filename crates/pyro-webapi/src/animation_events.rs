@@ -77,6 +77,10 @@ pub(crate) struct Timeline {
     /// A CSS animation driven by a scroll or view progress timeline: no time-based events, and the
     /// layout engine takes its progress from the scroll position.
     pub(crate) driven: bool,
+    /// pyro: a newly created scroll/view-timeline CSS animation does not take effect until the
+    /// next rendering update snapshots its timeline (WPT scroll-animations `scroll-timeline-inactive`,
+    /// `view-timeline-used-values`).
+    pub(crate) snapshotted: Cell<bool>,
     /// The animation's name, or the transitioning longhand.
     name: String,
     /// Cleared to cancel the events not fired yet.
@@ -238,6 +242,9 @@ pub(crate) struct State {
     /// A style change event canceled a running transition: the `CSSTransition` objects script
     /// holds are told ([`sync_canceled_runs`]), so that their `ready` rejects and they go idle.
     runs_canceled: Cell<bool>,
+    /// Last computed `::marker` style of `display: list-item` elements (since `::marker` is not an
+    /// eager pseudo in Stylo, we diff it here when the host element's style changes).
+    marker_before: RefCell<FxHashMap<NodeId, StyleSnapshot>>,
 }
 
 /// A CSS animation or transition `getAnimations()` lists.
@@ -360,6 +367,7 @@ impl State {
         self.rules.borrow_mut().take();
         self.hidden_roots.borrow_mut().clear();
         self.hidden_content.borrow_mut().clear();
+        self.marker_before.borrow_mut().clear();
         self.scripted.borrow_mut().clear();
         self.smil.clear();
         self.bump();
@@ -841,6 +849,7 @@ fn update(page: &Rc<PageDom>, defer: bool) {
                 el,
                 pseudo,
                 driven: timeline_driven_now(&style_of_target(style, &dom, el, pseudo), animation.index),
+                snapshotted: Cell::new(false),
                 name: animation.name.clone(),
                 live: Rc::new(Cell::new(true)),
                 ended: Rc::new(Cell::new(false)),
@@ -1023,6 +1032,17 @@ pub(crate) fn before_render(page: &Rc<PageDom>) {
     if page.is_disposed() || page.scripting_disabled() {
         return;
     }
+    let mut newly_snapshotted = false;
+    if let Ok(animations) = state.animations.try_borrow() {
+        for t in animations.iter() {
+            if t.driven && t.live.get() && !t.snapshotted.replace(true) {
+                newly_snapshotted = true;
+            }
+        }
+    }
+    if newly_snapshotted {
+        state.bump();
+    }
     {
         let Ok(dom) = page.dom.try_borrow() else { return };
         let Some(layout) = page.try_layout() else { return };
@@ -1032,6 +1052,19 @@ pub(crate) fn before_render(page: &Rc<PageDom>) {
         }
     }
     update(page, true);
+    // Any newly created scroll-driven animation discovered during this rendering frame's own
+    // pre-rAF update is also snapshotted for this frame.
+    let mut post_snapshotted = false;
+    if let Ok(animations) = state.animations.try_borrow() {
+        for t in animations.iter() {
+            if t.driven && t.live.get() && !t.snapshotted.replace(true) {
+                post_snapshotted = true;
+            }
+        }
+    }
+    if post_snapshotted {
+        state.bump();
+    }
 }
 
 /// `getAnimations()`: the CSS animations and transitions of the document,
@@ -1354,24 +1387,24 @@ fn transitions_from_changes(
     // event, with their px then and now.
     let mut evals: FxHashMap<NodeId, ([Option<f32>; 10], [Option<f32>; 10])> =
         style.take_anchor_evals(dom).into_iter().map(|(el, before, after)| (el, (before, after))).collect();
-    if changes.is_empty() && evals.is_empty() {
+    let rules = state.rules(dom, style);
+    let has_marker_rules = rules.has_marker_rules();
+    if changes.is_empty() && evals.is_empty() && !has_marker_rules {
         return;
     }
-    let rules = state.rules(dom, style);
     let mut starting = Starting::default();
     let mut hidden = FxHashSet::default();
     for (el, pseudo, before, now) in changes {
-        // The document's own tree only: the rules are the document's (a
-        // document rule does not style a shadow tree's elements).
-        if !dom.in_document_tree(el) {
+        // Connected elements only (includes shadow trees whose rules `TimingRules` indexes).
+        if !dom.is_connected(el).unwrap_or(false) {
             continue;
         }
         // A `::before`/`::after` whose style changed while both styles generate a box (its
         // element's style change event is its own; one that comes or goes has no before-change
         // style, css-transitions-1 §3).
         if let Some(pseudo) = pseudo {
-            let generates = pyro_dom::timing::generates_pseudo_box;
-            if generates(&before) && generates(&now) && !displays_none_or_hidden(dom, style, el) {
+            let generates = pyro_dom::timing::generates_pseudo_box_for;
+            if generates(pseudo, &before) && generates(pseudo, &now) && !displays_none_or_hidden(dom, style, el) {
                 start_transitions_of(state, dom, style, &rules, el, Some(pseudo), &before, &now, now_ms, &mut starting);
             }
             continue;
@@ -1418,12 +1451,12 @@ fn transitions_from_changes(
             // (Its `::before` and `::after` too: their own starting styles, as they come to
             // generate a box with it.)
             if !is_none {
-                for pseudo in [PseudoElement::Before, PseudoElement::After] {
+                for pseudo in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker] {
                     let (Some(start), Some(now)) = (style.pseudo_starting_style(dom, el, pseudo), style.pseudo_style(dom, el, pseudo, false)) else {
                         continue;
                     };
-                    let generates = pyro_dom::timing::generates_pseudo_box;
-                    if generates(&start) && generates(&now) && !displays_none_or_hidden(dom, style, el) {
+                    let generates = pyro_dom::timing::generates_pseudo_box_for;
+                    if generates(pseudo, &start) && generates(pseudo, &now) && !displays_none_or_hidden(dom, style, el) {
                         start_transitions_of(state, dom, style, &rules, el, Some(pseudo), &start, &now, now_ms, &mut starting);
                     }
                 }
@@ -1434,7 +1467,7 @@ fn transitions_from_changes(
     // moved or resized, another element took the anchor name): its computed values changed, as
     // Chrome computes them to px (WPT css-anchor-position `anchor-transition-eval`, `-name`).
     for (el, (px_before, px_now)) in evals {
-        if !dom.in_document_tree(el) || hidden.contains(&el) {
+        if !dom.is_connected(el).unwrap_or(false) || hidden.contains(&el) {
             continue;
         }
         let Some(now) = style.stylo_style(dom, el) else { continue };
@@ -1443,6 +1476,27 @@ fn transitions_from_changes(
         }
         let (before, now) = anchor_px_pair(&now, &now, &px_before, &px_now);
         start_transitions(state, dom, style, &rules, el, &before, &now, now_ms, &mut starting);
+    }
+    if has_marker_rules {
+        let generates = pyro_dom::timing::generates_pseudo_box_for;
+        for el in rules.marker_candidates(dom, style.document()) {
+            if !dom.is_connected(el).unwrap_or(false) || hidden.contains(&el) || displays_none_or_hidden(dom, style, el) {
+                state.marker_before.borrow_mut().remove(&el);
+                continue;
+            }
+            let Some(m_now) = style.pseudo_style(dom, el, PseudoElement::Marker, false) else {
+                state.marker_before.borrow_mut().remove(&el);
+                continue;
+            };
+            let prev = state.marker_before.borrow_mut().insert(el, m_now.clone());
+            if let Some(m_before) = prev {
+                if generates(PseudoElement::Marker, &m_before) && generates(PseudoElement::Marker, &m_now) {
+                    start_transitions_of(
+                        state, dom, style, &rules, el, Some(PseudoElement::Marker), &m_before, &m_now, now_ms, &mut starting,
+                    );
+                }
+            }
+        }
     }
     starting.commit(state, planned);
     if !hidden.is_empty() {
@@ -1557,7 +1611,7 @@ fn cancel_orphaned_transitions(
                 dom.is_alive(transition.el)
                     && style
                         .pseudo_style(dom, transition.el, pseudo, false)
-                        .is_none_or(|s| !pyro_dom::timing::generates_pseudo_box(&s))
+                        .is_none_or(|s| !pyro_dom::timing::generates_pseudo_box_for(pseudo, &s))
             });
         if !gone && !pseudo_gone {
             return true;
@@ -1741,10 +1795,30 @@ fn drop_removed_hidden_roots(state: &State, dom: &pyro_dom::Dom) {
     }
     let mut roots = state.hidden_roots.borrow_mut();
     let before = roots.len();
-    roots.retain(|r| dom.in_document_tree(*r));
+    roots.retain(|r| in_document_or_svg_use_shadow(dom, *r));
     if roots.len() != before {
         state.hidden_content.borrow_mut().retain(|d, (r, _)| dom.is_alive(*d) && roots.contains(r));
     }
+}
+
+/// Whether `el` is in the document tree or inside an `<svg:use>` shadow tree rooted in the document tree.
+fn in_document_or_svg_use_shadow(dom: &pyro_dom::Dom, mut el: NodeId) -> bool {
+    for _ in 0..16 {
+        if dom.in_document_tree(el) {
+            return true;
+        }
+        let Ok(root) = dom.root_node(el, false) else { return false };
+        if !dom.is_shadow_root(root).unwrap_or(false) {
+            return false;
+        }
+        let Ok(Some(host)) = dom.fragment_host(root) else { return false };
+        let Ok(e) = dom.element(host) else { return false };
+        if e.name.ns != markup5ever::ns!(svg) || &*e.name.local != "use" {
+            return false;
+        }
+        el = host;
+    }
+    false
 }
 
 /// `el` is now really `display: none`: the hidden content it holds (or is)
@@ -1781,7 +1855,7 @@ fn reveal_hidden_content(
         out
     };
     for (d, before) in revealed {
-        if !dom.in_document_tree(d) || !is_ancestor(dom, root, d) {
+        if !in_document_or_svg_use_shadow(dom, d) || !is_ancestor(dom, root, d) {
             continue;
         }
         // Not rendered yet: still hidden content of a root inside this one
@@ -1995,6 +2069,7 @@ fn start_transitions_of(
                 el,
                 pseudo,
                 driven: false,
+                snapshotted: Cell::new(true),
                 name: longhand.to_owned(),
                 live: Rc::new(Cell::new(true)),
                 ended: Rc::new(Cell::new(false)),

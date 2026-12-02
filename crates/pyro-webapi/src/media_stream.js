@@ -975,7 +975,17 @@
       // The canvas as it is now (a snapshot: what drawing into it did so far). A canvas nothing was drawn on
       // has produced no frame (a getImageData() of it is no frame either, Chrome): nothing to show yet.
       pullFrame: () => {
-        if (!canvas.width || !canvas.height || !native.canvasDrawn(canvas)) return null;
+        const w = canvas.width, h = canvas.height;
+        const drawn = w && h ? native.canvasDrawn(canvas) : 0;
+        if (!drawn) return null;
+        if (drawn === 2) {
+          const gl = canvas.getContext('webgl') || canvas.getContext('webgl2');
+          if (gl && typeof gl.readPixels === 'function') {
+            const px = new Uint8ClampedArray(w * h * 4);
+            gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, px);
+            return createImageBitmap(new ImageData(px, w, h));
+          }
+        }
         return createImageBitmap(canvas);
       },
     };
@@ -1998,13 +2008,22 @@
       try {
         const st = tracks.get(capturerOf(this, 'getPhotoCapabilities').track);
         if (st.readyState !== 'live') throw new DOMExceptionC('The associated Track is in an invalid state.', 'InvalidStateError');
-        if (!photoSupport(st)) throw new DOMExceptionC('Photo capabilities are not available for this track.', 'NotSupportedError');
-        return resolve({
-          redEyeReduction: 'never',
-          imageHeight: { min: 1, max: 2160, current: st.settings.height, step: 1 },
-          imageWidth: { min: 1, max: 3840, current: st.settings.width, step: 1 },
-          fillLightMode: ['off'],
-        });
+        return new PromiseC((res, rej) => task(() => {
+          if (st.readyState !== 'live') {
+            rej(new DOMExceptionC('The associated Track was stopped.', 'OperationError'));
+            return;
+          }
+          if (!photoSupport(st)) {
+            rej(new DOMExceptionC('Photo capabilities are not available for this track.', 'NotSupportedError'));
+            return;
+          }
+          res({
+            redEyeReduction: 'never',
+            imageHeight: { min: 1, max: 2160, current: st.settings.height, step: 1 },
+            imageWidth: { min: 1, max: 3840, current: st.settings.width, step: 1 },
+            fillLightMode: ['off'],
+          });
+        }));
       } catch (e) {
         return reject(e);
       }
@@ -2013,10 +2032,22 @@
       try {
         const st = tracks.get(capturerOf(this, 'getPhotoSettings').track);
         if (st.readyState !== 'live') throw new DOMExceptionC('The associated Track is in an invalid state.', 'InvalidStateError');
-        // A generated track has no photo settings to report: an empty PhotoSettings (Chrome).
-        if (st.source.generated) return resolve({});
-        if (!photoSupport(st)) throw new DOMExceptionC('Photo settings are not available for this track.', 'NotSupportedError');
-        return resolve({ fillLightMode: 'off', imageHeight: st.settings.height, imageWidth: st.settings.width, redEyeReduction: false });
+        return new PromiseC((res, rej) => task(() => {
+          if (st.readyState !== 'live') {
+            rej(new DOMExceptionC('The associated Track was stopped.', 'OperationError'));
+            return;
+          }
+          // A generated track has no photo settings to report: an empty PhotoSettings (Chrome).
+          if (st.source.generated) {
+            res({});
+            return;
+          }
+          if (!photoSupport(st)) {
+            rej(new DOMExceptionC('Photo settings are not available for this track.', 'NotSupportedError'));
+            return;
+          }
+          res({ fillLightMode: 'off', imageHeight: st.settings.height, imageWidth: st.settings.width, redEyeReduction: false });
+        }));
       } catch (e) {
         return reject(e);
       }
@@ -2056,14 +2087,12 @@
       const st = tracks.get(t);
       if (st.kind !== 'video' || st.readyState !== 'live' || st.muted || !st.source.pullFrame) continue;
       if (!st.enabled) return blackFrame(st.settings.width || 1, st.settings.height || 1);
-      // A display capture delivers at its frameRate, not once per rendering update (painting the page is
-      // the expensive part).
-      if (st.source.display) {
-        const now = perfNow();
-        if (st.lastPull !== undefined && now - st.lastPull < (1000 / (st.settings.frameRate || DISPLAY_FPS)) * 0.9) return null;
-        st.lastPull = now;
-      }
-      return st.source.pullFrame(st.settings, st);
+      const fps = st.settings.frameRate || (st.source.display ? DISPLAY_FPS : NATIVE_FPS);
+      const now = fps > 0 ? perfNow() : 0;
+      if (fps > 0 && st.lastPull !== undefined && now - st.lastPull < (1000 / fps) * 0.9) return null;
+      const frame = st.source.pullFrame(st.settings, st);
+      if (frame && fps > 0) st.lastPull = now;
+      return frame;
     }
     return null;
   };

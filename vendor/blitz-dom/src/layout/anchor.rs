@@ -376,7 +376,13 @@ impl BaseDocument {
             PositionAnchorKeyword::Auto | PositionAnchorKeyword::Normal if !pos.position_area.is_none() || matches!(pos.position_anchor.value,PositionAnchorKeyword::Auto) => {
                 // pyro: the implicit anchor of a `::before` / `::after` is its originating element
                 // (css-anchor-position-1 § 2.3 implicit anchor element), of a popover its invoker.
-                let originating = node.parent.filter(|&p| self.nodes.get(p).is_some_and(|host| host.before() == Some(node.id) || host.after() == Some(node.id)));
+                let originating = node.parent.filter(|&p| {
+                    self.nodes.get(p).is_some_and(|host| {
+                        host.before() == Some(node.id)
+                            || host.after() == Some(node.id)
+                            || host.picker() == Some(node.id)
+                    })
+                });
                 let source = self.popover_anchors.get(&node.id).copied().or(originating)?;
                 self.nodes.get(source)?;
                 self.anchor_lookup_visits.set(self.anchor_lookup_visits.get().saturating_add(1));
@@ -541,6 +547,16 @@ impl BaseDocument {
             }
         }
         let mut matrix = Transform3D::identity();
+        if let Some(&(canvas_id, [a, b, c, d, e, f])) = self.canvas_drawn_transforms.get(&id) {
+            if let Some(canvas) = self.nodes.get(canvas_id) {
+                let cl = canvas.unrounded_layout();
+                let cx = (cl.border.left + cl.padding.left) as f64;
+                let cy = (cl.border.top + cl.padding.top) as f64;
+                matrix = Transform3D::new(a, b, 0., 0., c, d, 0., 0., 0., 0., 1., 0., e + cx, f + cy, 0., 1.);
+                cursor = canvas_id;
+                point = taffy::Point::ZERO;
+            }
+        }
         let mut strip = point;
         let mut own_anchor_transform: Option<taffy::Point<f32>> = None;
         for _ in 0..self.nodes.len() {
@@ -548,9 +564,9 @@ impl BaseDocument {
                 break;
             }
             let current = &self.nodes[cursor];
-            if current.is_out_of_flow() && let Some(origin) = check_order.take() && !self.compare_document_order(id, origin).is_lt() { return None; }
             let parent = if current.is_out_of_flow() { self.unhoisted_containing_block(current, container).or_else(|| current.containing_block()) } else { current.layout_parent.get() };
             let Some(parent) = parent else { break };
+            if current.is_out_of_flow() && parent == container.id && let Some(origin) = check_order.take() && !self.compare_document_order(cursor, origin).is_lt() { return None; }
             self.anchor_geometry_steps.set(self.anchor_geometry_steps.get().saturating_add(1));
             let layout = &self.anchor_physical_layout(current, &self.nodes[parent]);
             if self.anchor_transform_sources.borrow_mut().entry(container.id).or_default().insert(cursor)

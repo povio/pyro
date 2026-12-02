@@ -850,8 +850,7 @@ fn compute_inner(
     let min_height_is_content = height_follows_ratio
         && style.min_size().height.is_auto()
         && style.own_height_keywords().0.is_auto()
-        && !style.overflow().y.is_scroll_container()
-        && !style.overflow().x.is_scroll_container();
+        && !style.overflow().y.is_scroll_container();
 
     // css-sizing-4: a definite size in one axis transfers through `aspect-ratio`
     // to make the other definite. Deriving it from `known_dimensions` self-gates
@@ -1155,6 +1154,7 @@ fn compute_inner(
         last_child_bottom_margin_set,
         mut first_baseline,
         mut last_baseline,
+        mut inline_last_baseline,
         mut dominant_baselines,
     ) = perform_final_layout_on_in_flow_children(
         tree,
@@ -1214,7 +1214,20 @@ fn compute_inner(
     let container_outer_height = if inputs.sizing_mode == SizingMode::InherentSize {
         let (min_keyword, max_keyword) = height_keywords;
         let height = if max_keyword { container_outer_height.min(intrinsic_outer_height) } else { container_outer_height };
-        if min_keyword { height.max(intrinsic_outer_height) } else { height }
+        if min_keyword {
+            let min_h = match calc_size_min_height {
+                Some(function) => {
+                    let inset = box_sizing_adjustment.height;
+                    function.apply((intrinsic_outer_height - inset).max(0.0), parent_size.height, |val, size, percent| {
+                        tree.resolve_size_calculation(val, size, percent)
+                    }) + inset
+                }
+                None => intrinsic_outer_height,
+            };
+            height.max(min_h)
+        } else {
+            height
+        }
     } else {
         container_outer_height
     }
@@ -1248,6 +1261,7 @@ fn compute_inner(
         let group_offset = compute_block_align_content_offset(align_content, free_space);
         first_baseline = first_baseline.map(|baseline| baseline + group_offset);
         last_baseline = last_baseline.map(|baseline| baseline + group_offset);
+        inline_last_baseline = inline_last_baseline.map(|baseline| baseline + group_offset);
         dominant_baselines = dominant_baselines.map(|b| b.map(|baseline| baseline + group_offset));
         for item in items.iter_mut() {
             if let Some(layout) = item.final_layout.as_mut() {
@@ -1312,6 +1326,7 @@ fn compute_inner(
         #[cfg(feature = "content_size")]
         scrollable_overflow_rect: crate::tree::ScrollableOverflow::ZERO,
         baselines: Baselines {
+            inline_last: inline_last_baseline,
             dominant_first: dominant_baselines[0],
             dominant_last: dominant_baselines[1],
             ..Baselines::new(first_baseline, last_baseline)
@@ -1551,8 +1566,7 @@ fn generate_item_list(
                 && child_style.min_size().width.is_auto()
                 && child_style.min_size_keyword().width.is_auto()
                 && !child_style.is_compressible_replaced()
-                && !overflow.x.is_scroll_container()
-                && !overflow.y.is_scroll_container();
+                && !overflow.x.is_scroll_container();
 
             let is_block = child_style.is_block();
             let is_table = child_style.is_table();
@@ -1624,7 +1638,6 @@ fn generate_item_list(
                         && !child_style.breaks_lines_in_block_axis()
                         && child_style.min_size().height.is_auto()
                         && child_style.min_size_keyword().height.is_auto()
-                        && !overflow.x.is_scroll_container()
                         && !overflow.y.is_scroll_container()
                 })
                 .map(|ratio| (ratio, box_sizing_adjustment + aspect_ratio_inset(&child_style, pb_sum))),
@@ -2168,7 +2181,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     margin_trim: Line<bool>,
     #[cfg(feature = "content_size")] is_scroll_container: bool,
     block_ctx: &mut BlockContext<'_>,
-) -> (Rect<f32>, f32, CollapsibleMarginSet, CollapsibleMarginSet, Option<f32>, Option<f32>, [Option<f32>; 2]) {
+) -> (Rect<f32>, f32, CollapsibleMarginSet, CollapsibleMarginSet, Option<f32>, Option<f32>, Option<f32>, [Option<f32>; 2]) {
     // Resolve container_inner_width for sizing child nodes using initial content_box_inset
     let container_inner_width = (container_outer_width - resolved_content_box_inset.horizontal_axis_sum()).max(0.0);
     #[cfg(feature = "content_size")]
@@ -2183,6 +2196,9 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     let container_stretch_resolution_height =
         container_stretch_resolution_height.maybe_sub(resolved_content_box_inset.vertical_axis_sum());
     let parent_size = Size { width: Some(container_inner_width), height: container_percentage_resolution_height };
+    // pyro: Quirks Mode §3.5 applies to height sizing only, not relative positioning insets
+    // (WPT quirks `percentage-height-quirk-relpos-percent.html`).
+    let relpos_parent_size = Size { width: Some(container_inner_width), height: container_stretch_resolution_height };
     // Vertical available space in block flow is indefinite, NOT a min-content
     // constraint: MaxContent is taffy's representation of "indefinite".
     // Passing MinContent here made every descendant grid believe it was being
@@ -2221,6 +2237,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     let mut first_baseline: Option<f32> = None;
     // pyro: and its last baseline, the last baseline of its last in-flow child that has one.
     let mut last_baseline: Option<f32> = None;
+    let mut inline_last_baseline: Option<f32> = None;
     // pyro: the same two in the dominant baseline (`Baselines::dominant_first`), from the
     // children that give the first and last baselines (none where such a child has none).
     let mut dominant_baselines: [Option<f32>; 2] = [None, None];
@@ -2416,7 +2433,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
 
                 // A relatively positioned float is placed as a float first, then offset by its
                 // inset. The offset does not affect the placement of other content (CSS 2.2 9.4.3).
-                let inset_offset = resolve_relative_offset(item, parent_size, direction, tree);
+                let inset_offset = resolve_relative_offset(item, relpos_parent_size, direction, tree);
                 location.x += inset_offset.x;
                 location.y += inset_offset.y;
 
@@ -2756,7 +2773,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             };
 
             // Resolve item inset
-            let inset_offset = resolve_relative_offset(item, parent_size, direction, tree);
+            let inset_offset = resolve_relative_offset(item, relpos_parent_size, direction, tree);
 
             // Set y_margin_offset (same bfc child)
             if item.is_in_same_bfc
@@ -2947,33 +2964,50 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                         item_layout.baselines.dominant_first.map(|baseline| location.y - inset_offset.y + baseline);
                 }
             }
-            // pyro: a block container's last baseline is the last baseline of its last in-flow
-            // child that has one (an inline-block's, CSS 2.1 § 10.8.1, is its last line box's).
-            // A child that is a scroll container gives its bottom margin edge, whatever lines it
-            // holds (as an inline-block that is one does; WPT `baseline-block-with-overflow-001`).
-            // A table gives none: it is skipped, as in Chromium (an inline-block holding only
-            // tables sits on its bottom margin edge whatever their rows hold; WPT
-            // `position-relative-table-*`).
-            // A block container gives its own: none when it holds no line box (but tables).
-            let child_last_baseline = if item.is_table || orthogonal {
+            // pyro: CSS Align 3 last baseline (`baseline-source: last`, flex/grid `last baseline`):
+            // tables contribute their last baseline and scroll-container children clamp to their
+            // border box (`child_first_baseline`).
+            let is_legend = tree.block_child_is_rendered_legend(item.node_id);
+            let child_last_baseline = if orthogonal || is_legend {
                 None
-            } else if item.overflow.y.is_scroll_container() && item.is_block_container {
-                // (A flex or grid scroll container gives its contents' baseline, as Blink: WPT
-                // css-align `baseline-of-scrollable-1b`.)
-                Some(item_layout.size.height + resolved_margin.bottom)
             } else if item.is_block_container {
-                item_layout.baselines.last
+                child_first_baseline(item_layout.baselines.last, item_layout.size.height, item.overflow.y)
             } else {
-                item_layout.baselines.last.or(item_layout.baselines.first)
+                child_first_baseline(
+                    item_layout.baselines.last.or(item_layout.baselines.first),
+                    item_layout.size.height,
+                    item.overflow.y,
+                )
             };
             if let Some(baseline) = child_last_baseline {
                 last_baseline = Some(location.y - inset_offset.y + baseline);
-                let dominant = if item.is_block_container && !item.overflow.y.is_scroll_container() {
-                    item_layout.baselines.dominant_last
-                } else {
-                    None
-                };
+                let dominant = item_layout
+                    .baselines
+                    .dominant_last
+                    .or_else(|| (!item.is_block_container).then_some(item_layout.baselines.dominant_first).flatten())
+                    .map(|b| {
+                        if item.overflow.y.is_scroll_container() {
+                            b.min(item_layout.size.height).max(0.0)
+                        } else {
+                            b
+                        }
+                    });
                 dominant_baselines[1] = dominant.map(|baseline| location.y - inset_offset.y + baseline);
+            }
+            // pyro: CSS 2.1 § 10.8.1 inline-block last baseline (`baseline-source: auto`):
+            // a scroll-container block child gives its bottom margin edge (`baseline-block-with-overflow-001`),
+            // and a table child is skipped (`position-relative-table-*`).
+            let child_inline_last = if item.is_table || orthogonal || is_legend {
+                None
+            } else if item.overflow.y.is_scroll_container() && item.is_block_container {
+                Some(item_layout.size.height + resolved_margin.bottom)
+            } else if item.is_block_container {
+                item_layout.baselines.inline_last
+            } else {
+                item_layout.baselines.inline_last.or(item_layout.baselines.last).or(item_layout.baselines.first)
+            };
+            if let Some(baseline) = child_inline_last {
+                inline_last_baseline = Some(location.y - inset_offset.y + baseline);
             }
 
             // Used auto margins include float-avoidance offsets, unlike the alignment margins above.
@@ -3103,7 +3137,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             if item.float.is_floated() {
                 continue;
             }
-            let inset_offset = resolve_relative_offset(item, parent_size, direction, tree);
+            let inset_offset = resolve_relative_offset(item, relpos_parent_size, direction, tree);
             let collapsed_through = item.can_be_collapsed_through;
             let Some(layout) = item.final_layout.as_mut() else { continue };
             layout.margin.bottom = 0.0;
@@ -3150,5 +3184,5 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
 
     committed_y_offset += resolved_content_box_inset.bottom + bottom_y_margin_offset;
     let content_height = f32_max(0.0, committed_y_offset);
-    (inflow_overflow_rect, content_height, first_child_top_margin_set, last_child_bottom_margin_set, first_baseline, last_baseline, dominant_baselines)
+    (inflow_overflow_rect, content_height, first_child_top_margin_set, last_child_bottom_margin_set, first_baseline, last_baseline, inline_last_baseline, dominant_baselines)
 }

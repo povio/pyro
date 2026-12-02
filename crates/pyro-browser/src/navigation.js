@@ -807,6 +807,12 @@
     }
     if (kind === 'commit') onCommit(a);
     if (kind === 'dispose') flushDisposals();
+    if (kind === 'bfcache-restore') {
+      activationInfo = native.activation();
+      activationObject = null;
+      activationEntries.entry = null;
+      activationEntries.from = null;
+    }
     if (kind === 'traverse-abort') {
       const idx = pendingTraversals.findIndex((p) => p.key === a);
       if (idx >= 0) {

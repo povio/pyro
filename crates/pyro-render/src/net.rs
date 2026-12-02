@@ -75,7 +75,7 @@ pub trait Fetcher: Send + Sync + 'static {
     ) {
         let asked = url.clone();
         let done: Box<dyn FnOnce(Result<Vec<u8>, String>) + Send> =
-            Box::new(move |r| done(r.map(|body| Fetched { body: body.into(), url: asked, opaque: false, referrer_policy: None })));
+            Box::new(move |r| done(r.map(|body| Fetched { body: body.into(), url: asked, opaque: false, referrer_policy: None, content_dpr: None })));
         if options.is_default() {
             self.fetch(url, done);
         } else if is_plain_cors(options) {
@@ -98,6 +98,8 @@ pub struct Fetched {
     pub opaque: bool,
     /// pyro: the `Referrer-Policy` it was served with (a style sheet's requests follow it).
     pub referrer_policy: Option<String>,
+    /// pyro: the `Content-DPR` header value, if present.
+    pub content_dpr: Option<f32>,
 }
 
 struct SharedBody(Arc<Vec<u8>>);
@@ -153,11 +155,12 @@ pub(crate) struct Meta {
     final_url: String,
     opaque: bool,
     referrer_policy: Option<String>,
+    content_dpr: Option<f32>,
 }
 
 impl Meta {
     fn of(url: &str) -> Meta {
-        Meta { final_url: url.to_owned(), opaque: false, referrer_policy: None }
+        Meta { final_url: url.to_owned(), opaque: false, referrer_policy: None, content_dpr: None }
     }
 }
 
@@ -256,7 +259,7 @@ impl NetProvider for Provider {
             // response's, which the key carries.)
             let opaque = options.sheet.as_deref().is_some_and(|sheet| sheet.ends_with(":o"));
             text.map(|text| {
-                (Bytes::from(utf8_sheet(&text)), Meta { final_url: url.clone(), opaque, referrer_policy: None })
+                (Bytes::from(utf8_sheet(&text)), Meta { final_url: url.clone(), opaque, referrer_policy: None, content_dpr: None })
             })
             .or_else(cached)
         };
@@ -299,9 +302,9 @@ impl NetProvider for Provider {
         let retry_options = options.clone();
         let done: Box<dyn FnOnce(Result<Fetched, String>) + Send> = Box::new(move |result| {
             let (bytes, meta) = match result {
-                Ok(Fetched { body, url: final_url, opaque, referrer_policy }) => {
+                Ok(Fetched { body, url: final_url, opaque, referrer_policy, content_dpr }) => {
                     let bytes = Bytes::from_owner(SharedBody(body));
-                    let meta = Meta { final_url, opaque, referrer_policy };
+                    let meta = Meta { final_url, opaque, referrer_policy, content_dpr };
                     if cacheable {
                         // pyro: the body with its response's metadata, one entry.
                         if let Ok(mut c) = cache.lock() {
@@ -363,6 +366,10 @@ pub(crate) struct Bridge {
 }
 
 impl Bridge {
+    pub(crate) fn fetcher(&self) -> Arc<dyn Fetcher> {
+        self.provider.fetcher.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
+    }
+
     pub(crate) fn new(snap: &Snapshot, fetcher: Arc<dyn Fetcher>, cache: Cache) -> Bridge {
         Self::new_inner(snap, fetcher, cache, false, false)
     }
@@ -436,9 +443,9 @@ impl Bridge {
             );
             let res = slot.lock().ok().and_then(|mut s| s.take());
             match res {
-                Some(Ok(Fetched { body, url: final_url, opaque, referrer_policy })) => {
+                Some(Ok(Fetched { body, url: final_url, opaque, referrer_policy, content_dpr })) => {
                     let bytes = Bytes::from_owner(SharedBody(body));
-                    let meta = Meta { final_url, opaque, referrer_policy };
+                    let meta = Meta { final_url, opaque, referrer_policy, content_dpr };
                     if item.cacheable {
                         if let Ok(mut c) = self.provider.cache.lock() {
                             c.insert(item.key, (bytes.clone(), meta.clone()));
@@ -517,7 +524,7 @@ impl Bridge {
             crate::compare::run_parallel(jobs);
         }
         for (handler, url, meta, bytes, counted) in arrived {
-            handler.bytes_meta(url, meta.final_url, meta.opaque, meta.referrer_policy, bytes);
+            handler.bytes_meta_dpr(url, meta.final_url, meta.opaque, meta.referrer_policy, meta.content_dpr, bytes);
             if counted {
                 self.outstanding.fetch_sub(1, Ordering::AcqRel);
             }

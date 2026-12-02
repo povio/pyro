@@ -209,11 +209,15 @@ fn is_visible(page: &PageDom, target: NodeId, intersection: Rect, frames: &[Fram
         if rect.width <= 0.0 || rect.height <= 0.0 {
             return false;
         }
-        ![(0.5, 0.5), (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75)].into_iter().all(|(fx, fy)| {
+        ![
+            (0.5, 0.5),
+            (0.25, 0.25), (0.75, 0.25), (0.25, 0.75), (0.75, 0.75),
+            (0.5, 0.05), (0.5, 0.95), (0.05, 0.5), (0.95, 0.5),
+        ].into_iter().all(|(fx, fy)| {
             let (x, y) = (rect.x + rect.width * fx, rect.y + rect.height * fy);
             // A point the hit test cannot answer for (outside the viewport) does not count as covered,
             // nor does one over an element that paints nothing (opacity 0, visibility hidden).
-            layout.element_from_point(dom, x, y).map_or(true, |hit| {
+            layout.element_from_point_for_occlusion(dom, x, y).map_or(true, |hit| {
                 hit == owner || dom.contains(owner, hit).unwrap_or(false) || !paints(dom, layout, hit)
             })
         })
@@ -469,11 +473,54 @@ fn measure_geometry(_page: &PageDom, options: &options::Options, target_page: &P
                 let (x, y) = (owner_rect.x + ox, owner_rect.y + oy);
                 dx += x;
                 dy += y;
-                let content = Rect { x, y, width: w, height: h };
-                intersection = intersection
-                    .map(|r| Rect { x: r.x + x, y: r.y + y, ..r })
-                    .and_then(|r| clip(r, scrolled(content), true, true))
-                    .and_then(|r| clip_by_ancestors(&pdom, &playout, owner, None, r, &options.scroll_margin));
+                if let Some(quad) = playout.box_quads(&pdom, owner).filter(|q| q.transformed && q.width > 0.0 && q.height > 0.0) {
+                    let b = quad.border;
+                    // Shoelace area of the projected border quad: a perpendicular 3D transform
+                    // (e.g. rotateX(90deg)) collapses the quad to a line of zero area.
+                    let area = 0.5 * (
+                        (b[0] * b[3] - b[2] * b[1])
+                        + (b[2] * b[5] - b[4] * b[3])
+                        + (b[4] * b[7] - b[6] * b[5])
+                        + (b[6] * b[1] - b[0] * b[7])
+                    ).abs();
+                    if !area.is_finite() || area <= 1e-4 {
+                        intersection = None;
+                    } else {
+                        let map_rect = |r: Rect| -> Rect {
+                            let u0 = (ox + r.left()) / quad.width;
+                            let u1 = (ox + r.right()) / quad.width;
+                            let v0 = (oy + r.top()) / quad.height;
+                            let v1 = (oy + r.bottom()) / quad.height;
+                            let pt = |u: f64, v: f64| -> (f64, f64) {
+                                let w0 = (1.0 - u) * (1.0 - v);
+                                let w1 = u * (1.0 - v);
+                                let w2 = u * v;
+                                let w3 = (1.0 - u) * v;
+                                (
+                                    w0 * b[0] + w1 * b[2] + w2 * b[4] + w3 * b[6],
+                                    w0 * b[1] + w1 * b[3] + w2 * b[5] + w3 * b[7],
+                                )
+                            };
+                            let pts = [pt(u0, v0), pt(u1, v0), pt(u1, v1), pt(u0, v1)];
+                            let min_x = pts.iter().map(|p| p.0).fold(f64::INFINITY, f64::min);
+                            let max_x = pts.iter().map(|p| p.0).fold(f64::NEG_INFINITY, f64::max);
+                            let min_y = pts.iter().map(|p| p.1).fold(f64::INFINITY, f64::min);
+                            let max_y = pts.iter().map(|p| p.1).fold(f64::NEG_INFINITY, f64::max);
+                            Rect { x: min_x, y: min_y, width: max_x - min_x, height: max_y - min_y }
+                        };
+                        let content = map_rect(Rect { x: 0.0, y: 0.0, width: w, height: h });
+                        intersection = intersection
+                            .map(map_rect)
+                            .and_then(|r| clip(r, scrolled(content), true, true))
+                            .and_then(|r| clip_by_ancestors(&pdom, &playout, owner, None, r, &options.scroll_margin));
+                    }
+                } else {
+                    let content = Rect { x, y, width: w, height: h };
+                    intersection = intersection
+                        .map(|r| Rect { x: r.x + x, y: r.y + y, ..r })
+                        .and_then(|r| clip(r, scrolled(content), true, true))
+                        .and_then(|r| clip_by_ancestors(&pdom, &playout, owner, None, r, &options.scroll_margin));
+                }
                 if !playout.is_visible(&pdom, owner) || !pdom.is_connected(owner).unwrap_or(false) {
                     intersection = None;
                 }

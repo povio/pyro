@@ -146,6 +146,7 @@ pub enum PseudoClass {
     InterestTarget,
     /// A permission element whose permission is granted (`Dom::set_granted`).
     Granted,
+    XrOverlay,
     InRange,
     OutOfRange,
     UserValid,
@@ -208,6 +209,7 @@ impl ToCss for PseudoClass {
             InterestSource => ":interest-source",
             InterestTarget => ":interest-target",
             Granted => ":granted",
+            XrOverlay => ":xr-overlay",
             InRange => ":in-range",
             OutOfRange => ":out-of-range",
             UserValid => ":user-valid",
@@ -313,6 +315,7 @@ impl<'i> selectors::parser::Parser<'i> for SelParser<'_> {
                 ("interest-source", InterestSource),
                 ("interest-target", InterestTarget),
                 ("granted", Granted),
+                ("xr-overlay", XrOverlay),
                 ("in-range", InRange),
                 ("out-of-range", OutOfRange),
                 ("user-valid", UserValid),
@@ -801,7 +804,12 @@ impl selectors::Element for ElemRef<'_> {
         self.data().is_html() && self.dom.is_html_doc(self.dom.n(self.idx).owner_doc)
     }
     fn has_local_name(&self, name: &CssLocalName) -> bool {
-        self.data().name.local == name.0
+        if self.data().name.local == name.0 {
+            return true;
+        }
+        self.dom.is_html_doc(self.dom.n(self.idx).owner_doc)
+            && self.data().name.ns == ns!(svg)
+            && self.data().name.local.eq_ignore_ascii_case(&name.0)
     }
     fn has_namespace(&self, ns: &Namespace) -> bool {
         &self.data().name.ns == ns
@@ -957,14 +965,19 @@ impl Dom {
                     && self.control_value_idx(idx).is_empty()
             }
             // The focused element, and every shadow host whose shadow tree holds it (at any depth
-            // of nested shadow trees).
+            // of nested shadow trees). HTML § 4.16.3: navigable containers (`iframe`, `frame`) do
+            // not match `:focus` when their child document holds focus (they match `:focus-within`).
             Focus => {
                 let f = self.focused_idx(self.n(idx).owner_doc);
-                f != NIL && (f == idx || self.shadow_host_of_focused(idx, f))
+                f != NIL
+                    && (f == idx || self.shadow_host_of_focused(idx, f))
+                    && !(e.is_html() && matches!(&*e.name.local, "iframe" | "frame"))
             }
             FocusVisible => {
                 let doc = self.n(idx).owner_doc;
-                self.focused_idx(doc) == idx && self.focus_visible_now(doc)
+                self.focused_idx(doc) == idx
+                    && self.focus_visible_now(doc)
+                    && !(e.is_html() && matches!(&*e.name.local, "iframe" | "frame"))
             }
             FocusWithin => {
                 let f = self.focused_idx(self.n(idx).owner_doc);
@@ -1036,6 +1049,7 @@ impl Dom {
             InterestSource => self.is_interest_source_idx(idx),
             InterestTarget => self.is_interest_target_idx(idx),
             Granted => self.is_granted_idx(idx),
+            XrOverlay => self.is_xr_overlay_idx(idx),
         }
     }
 

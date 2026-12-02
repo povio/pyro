@@ -195,6 +195,7 @@ pub mod validity;
 pub(crate) mod webaudio;
 pub(crate) mod webnn;
 pub mod websocket;
+pub mod webtransport;
 pub mod window;
 pub mod window_features;
 pub mod window_message;
@@ -240,7 +241,7 @@ pub use page::{AgentClusterGroup, AvailableImage, FrameContainer,
     RemotePoster,
 };
 pub use popup::{
-    coop_reporting_active, coop_reporting_documents, document_pip_pages, navigate_named_popup, note_window_access, note_window_call,
+    coop_reporting_active, coop_reporting_documents, document_pip_pages, named_popup_page, navigate_named_popup, note_window_access, note_window_call,
     popup_window_proxy, PopupCommand,
     PopupState, PopupTicket, ACCESS_NOTE,
 };
@@ -443,6 +444,11 @@ pub fn adopt_window(old: &PageDom, new: &Rc<PageDom>, realm: pyro_js::RealmId) -
     let Some(new_key) = new.window_keys.borrow().iter().find(|(d, _)| *d == new_doc).map(|(_, k)| *k) else {
         return false;
     };
+    // Snapshot `old`'s origin before its realm is handed over to `new` (so non-active documents
+    // like navigated-away about:blank iframes keep their true origin for `document.open()`).
+    old.set_origin_key_override(Some(old.origin_key()));
+    // Preserve cached BarProp objects across initial about:blank Window reuse.
+    *new.bar_props.borrow_mut() = old.bar_props.borrow().clone();
     old.window_keys.borrow_mut().retain(|(d, _)| *d != old_doc);
     for entry in new.window_keys.borrow_mut().iter_mut().filter(|(d, _)| *d == new_doc) {
         entry.1 = old_key;

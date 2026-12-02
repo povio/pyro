@@ -191,7 +191,59 @@
     value: FileSystemDirectoryHandle.prototype.entries, configurable: true, writable: true,
   });
 
-  for (const C of [FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle]) {
+  const observers = new WeakMap();
+  const getObserver = observers.get.bind(observers);
+  const setObserver = observers.set.bind(observers);
+
+  class FileSystemObserver {
+    constructor(callback) {
+      if (typeof callback !== 'function') {
+        throw new TypeErrorC('Failed to construct \'FileSystemObserver\': parameter 1 is not of type \'Function\'.');
+      }
+      const self = this;
+      const invoke = records => callback.call(self, records, self);
+      setObserver(this, {
+        invoke,
+        id: null,
+        targets: [],
+      });
+    }
+    async observe(target, options = undefined) {
+      const state = getObserver(this);
+      if (!state) throw new TypeErrorC('Illegal invocation');
+      required(arguments.length);
+      const entry = handle(target);
+      const recursive = !!dictionary(options)?.recursive;
+      await native.storageTask();
+      if (state.id === null) {
+        state.id = native.createObserver(state.invoke, wrap);
+      }
+      native.observe(state.id, entry, recursive);
+      state.targets.push(entry);
+    }
+    unobserve(target) {
+      const state = getObserver(this);
+      if (!state) throw new TypeErrorC('Illegal invocation');
+      required(arguments.length);
+      const entry = handle(target);
+      if (state.id !== null) {
+        native.unobserve(state.id, entry);
+      }
+    }
+    disconnect() {
+      const state = getObserver(this);
+      if (!state) throw new TypeErrorC('Illegal invocation');
+      if (state.id !== null) {
+        const id = state.id;
+        const targets = state.targets;
+        state.id = null;
+        state.targets = [];
+        native.disconnectObserver(id, targets);
+      }
+    }
+  }
+
+  for (const C of [FileSystemHandle, FileSystemFileHandle, FileSystemDirectoryHandle, FileSystemObserver]) {
     for (const name of getOwnPropertyNames(C.prototype)) {
       if (name === 'constructor') continue;
       const desc = getOwnPropertyDescriptor(C.prototype, name);
@@ -209,5 +261,6 @@
     getDirectory, wrapEntry: wrap, FileSystemHandle, FileSystemDirectoryHandle, FileSystemFileHandle,
     FileSystemWritableFileStream: streams.FileSystemWritableFileStream,
     FileSystemSyncAccessHandle: streams.FileSystemSyncAccessHandle,
+    FileSystemObserver,
   };
 })

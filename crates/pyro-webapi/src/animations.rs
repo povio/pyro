@@ -379,9 +379,6 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
             layout.push_scroll();
             layout.set_scroll_pushed_at(page.timeline_now_ms());
             layout.bump_timeline_epoch();
-            if let Ok(dom) = page.dom.try_borrow() {
-                layout.push_stuck(&dom);
-            }
         }
         Ok(s.undefined())
     })?;

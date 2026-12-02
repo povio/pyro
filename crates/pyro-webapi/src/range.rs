@@ -781,6 +781,13 @@ impl JsClass for Range {
             surround_contents(r, &mut r.page.dom.borrow_mut(), node)?;
             Ok(s.undefined())
         });
+        def.method("expand", 0, |s, r, a| {
+            let unit = if a.get(0).is_undefined() { String::new() } else { dom_string(a.get(0))? };
+            if let Some((start, end)) = crate::edit_commands::expand_range(&r.page, r.live.start(), r.live.end(), &unit) {
+                r.page.dom.borrow_mut().set_live_range(&r.live, start, end).js()?;
+            }
+            Ok(s.undefined())
+        });
     }
 }
 
@@ -1418,15 +1425,30 @@ impl JsClass for Selection {
             if let Some(text) = crate::clipboard::focused_control_selection(&sel.page) {
                 return Ok(s.string(&text));
             }
-            match editing::selection_range(&sel.page) {
-                Some((start, end)) => {
+            let doc_text = match editing::selection_range(&sel.page) {
+                Some((start, end)) if start != end => {
                     let r = RangeData::new(&sel.page, start.0)?;
                     set_point(&r, start.0, start.1, true)?;
                     set_point(&r, end.0, end.1, false)?;
-                    Ok(s.string(&range_text(&r, true)?))
+                    Some(range_text(&r, true)?)
                 }
-                None => Ok(s.string("")),
+                _ => None,
+            };
+            if let Some(text) = doc_text {
+                return Ok(s.string(&text));
             }
+            if let Some(ctrl) = sel.page.last_selected_control.get() {
+                let dom = sel.page.dom.borrow();
+                if dom.is_connected(ctrl).unwrap_or(false) && editing::is_text_entry_control(&dom, ctrl) {
+                    if let (Ok(val), Ok((a, b))) = (dom.value(ctrl), dom.selection(ctrl)) {
+                        let units: Vec<u16> = val.encode_utf16().collect();
+                        let lo = (a.min(b) as usize).min(units.len());
+                        let hi = (a.max(b) as usize).min(units.len());
+                        return Ok(s.string(&String::from_utf16_lossy(&units[lo..hi])));
+                    }
+                }
+            }
+            Ok(s.string(""))
         });
         def.method("deleteFromDocument", 0, |s, sel, _a| {
             if let Some((anchor, focus)) = editing::legacy_endpoints(&sel.page) {

@@ -61,6 +61,23 @@ pub fn sampling_profiler_disable_on_thread() {
     ENABLED.with(|e| e.set(false));
 }
 
+/// Ensures the sampling profiler exists on this thread's engine (without leaving it running) so that JavaScriptCore's
+/// next `JSLock` acquisition registers this thread as the execution thread. Called when a document commits with
+/// `Document-Policy: js-profiling` so the very first `new Profiler()` on the thread captures samples in its own task.
+pub fn sampling_profiler_prepare_on_thread() {
+    if ENABLED.with(Cell::get) {
+        return;
+    }
+    if let Some(engine) = crate::engine::current_inner() {
+        // SAFETY: the engine's group is live while the engine is.
+        unsafe {
+            if sys::JSContextGroupEnableSamplingProfiler(engine.group()) {
+                sys::JSContextGroupDisableSamplingProfiler(engine.group());
+            }
+        }
+    }
+}
+
 /// The clock of the sampler's timestamps (WTF `MonotonicTime::now()`: `mach_absolute_time` in seconds on macOS,
 /// `CLOCK_MONOTONIC` elsewhere), in seconds.
 // libc points at the `mach2` crate for these two calls; two calls are not worth a dependency.

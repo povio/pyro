@@ -43,7 +43,7 @@ impl HasTarget for NodeData {
 macro_rules! global_events {
     ($callback:ident!($($args:tt)*)) => {
         $callback!($($args)* [
-            "abort", "auxclick", "beforeinput", "beforematch", "beforetoggle", "blur", "cancel", "canplay", "canplaythrough",
+            "abort", "auxclick", "beforeinput", "beforematch", "beforetoggle", "beforexrselect", "blur", "cancel", "canplay", "canplaythrough",
             "change", "click", "close", "command", "contentvisibilityautostatechange", "contextlost", "contextmenu", "contextrestored", "copy", "cuechange", "cut",
             "dblclick", "drag", "dragend", "dragenter", "dragleave", "dragover", "dragstart", "drop",
             "durationchange", "emptied", "ended", "error", "focus", "formdata", "input", "installresult", "invalid", "keydown",
@@ -52,7 +52,7 @@ macro_rules! global_events {
             "progress", "ratechange", "reset", "resize", "scroll", "scrollend", "scrollsnapchange", "scrollsnapchanging",
             "securitypolicyviolation", "seeked",
             "seeking", "select", "selectionchange", "selectstart", "slotchange", "stalled", "submit", "suspend",
-            "timeupdate", "toggle", "volumechange", "waiting", "wheel", "pointerdown", "pointerup", "pointermove", "pointerrawupdate",
+            "timeupdate", "toggle", "volumechange", "waiting", "wheel", "mousewheel", "pointerdown", "pointerup", "pointermove", "pointerrawupdate",
             "pointerover", "pointerout", "pointerenter", "pointerleave", "pointercancel", "gotpointercapture",
             "lostpointercapture", "animationstart", "animationend", "animationiteration", "animationcancel",
             "transitionstart", "transitionend", "transitionrun", "transitioncancel", "webkitanimationstart",

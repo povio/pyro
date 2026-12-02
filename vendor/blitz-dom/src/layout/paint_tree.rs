@@ -676,12 +676,24 @@ impl BaseDocument {
         while let Some(id) = stack.pop() {
             order.insert(id, order.len());
             let node = &self.nodes[id];
+            if let Some(picker) = node.picker() {
+                stack.push(picker);
+            }
+            if let Some(picker_icon) = node.picker_icon() {
+                stack.push(picker_icon);
+            }
             if let Some(after) = node.after() {
                 stack.push(after);
             }
             stack.extend(node.children.iter().rev().copied());
+            if let Some(select_label) = node.select_label() {
+                stack.push(select_label);
+            }
             if let Some(before) = node.before() {
                 stack.push(before);
+            }
+            if let Some(checkmark) = node.checkmark() {
+                stack.push(checkmark);
             }
         }
         #[cfg(test)]
@@ -1438,7 +1450,11 @@ impl Node {
         // inline`; anonymous table parts have their table displays.)
         let flow_block = (display.outside() == DisplayOutside::Block || self.is_anonymous())
             && matches!(display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot);
-        if !(flow_block || self.is_split_inline() || self.is_inline_with_only_block_children()) {
+        let math_child = self.layout_parent.get().and_then(|id| self.tree().get(id)).is_some_and(|parent| {
+            parent.flags.intersects(NodeFlags::IS_MATH_BOX | NodeFlags::IS_MATH_FRACTION)
+        }) && self.element_data().is_some_and(|element| element.name.ns == markup5ever::ns!(mathml))
+            && matches!(display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot);
+        if !(flow_block || math_child || self.is_split_inline() || self.is_inline_with_only_block_children()) {
             return false;
         }
         // (A plane of a 3D rendering context is recorded and drawn whole, sorted by depth.)
@@ -1696,7 +1712,15 @@ struct PaintTreeEntry {
 /// pyro: a node's children in tree order with its `::before` and `::after` boxes (kept apart from
 /// `Node::children`), for the walks that order positioned inline boxes (`positioned_inline_spans`).
 fn tree_order_children(node: &Node) -> Vec<NodeId> {
-    node.before().into_iter().chain(node.children.iter().copied()).chain(node.after()).collect()
+    node.checkmark()
+        .into_iter()
+        .chain(node.before())
+        .chain(node.select_label())
+        .chain(node.children.iter().copied())
+        .chain(node.after())
+        .chain(node.picker_icon())
+        .chain(node.picker())
+        .collect()
 }
 
 #[inline(always)]
@@ -1782,7 +1806,7 @@ impl TopLayer {
     }
 
     /// Puts `id` in the top layer at `rank`, or takes it out (`None`).
-    fn set(&mut self, id: NodeId, rank: Option<u32>) {
+    pub(crate) fn set(&mut self, id: NodeId, rank: Option<u32>) {
         if self.rank_of.get(&id).copied() == rank {
             return;
         }
@@ -1867,7 +1891,7 @@ impl BaseDocument {
         self.top_layer.iter().filter(|&id| {
             self.nodes
                 .get(id)
-                .is_some_and(|n| n.flags.is_in_document() && n.is_element())
+                .is_some_and(|n| n.flags.is_in_document() && n.element_data().is_some())
                 && self.renders_in_top_layer(id)
                 && !self.skipped_by_content_visibility(id)
         })

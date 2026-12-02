@@ -216,7 +216,28 @@ fn exit_on_termination_signals() {
     }
 }
 
+/// A soft limit of 256 open files (macOS) is shared by every context's sockets, files and QUIC endpoints: raise it to
+/// what the system allows, up to 10,240 (macOS refuses a soft limit above that even when the hard limit is unlimited).
+#[cfg(unix)]
+fn raise_fd_limit() {
+    let mut limit = libc::rlimit { rlim_cur: 0, rlim_max: 0 };
+    // SAFETY: plain getrlimit/setrlimit calls on a local struct, before any thread exists.
+    unsafe {
+        if libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) != 0 {
+            return;
+        }
+        let want = limit.rlim_max.min(10_240);
+        if limit.rlim_cur >= want {
+            return;
+        }
+        limit.rlim_cur = want;
+        let _ = libc::setrlimit(libc::RLIMIT_NOFILE, &limit);
+    }
+}
+
 fn main() -> ExitCode {
+    #[cfg(unix)]
+    raise_fd_limit();
     #[cfg(all(pyro_pgo_training, unix))]
     exit_on_termination_signals();
     #[cfg(all(feature = "heap-profile", unix))]

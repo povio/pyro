@@ -71,6 +71,7 @@ pub(crate) const PYRO_STATES: ElementState = ElementState::VALID
     .union(style::selector_parser::INTEREST_SOURCE)
     .union(style::selector_parser::INTEREST_TARGET)
     .union(style::selector_parser::GRANTED)
+    .union(style::selector_parser::XR_OVERLAY)
     .union(ElementState::FULLSCREEN)
     .union(ElementState::PICTURE_IN_PICTURE);
 
@@ -102,6 +103,7 @@ pub(crate) fn pyro_state_bits(value: Option<&str>) -> ElementState {
             "interest-source" => style::selector_parser::INTEREST_SOURCE,
             "interest-target" => style::selector_parser::INTEREST_TARGET,
             "granted" => style::selector_parser::GRANTED,
+            "xr-overlay" => style::selector_parser::XR_OVERLAY,
             // pyro: an element whose fullscreen flag is set (`:fullscreen`).
             "fullscreen" => ElementState::FULLSCREEN,
             // pyro: the video in Picture-in-Picture (`:picture-in-picture`).
@@ -297,10 +299,11 @@ fn anchor_invalidated(element: &Node, result: &InvalidationResult) {
 }
 
 impl BaseDocument {
-    /// pyro: whether the document's sheets have any `:has()` (a flag test per
-    /// origin).
+    /// pyro: whether the document's or any shadow root's sheets have any `:has()` (a flag test per
+    /// origin / shadow root).
     pub(crate) fn relative_selectors_used(&self) -> bool {
         self.stylist.iter_origins().any(|(data, _)| data.relative_invalidation_map_attributes().used)
+            || self.nodes.shadow_roots.values().any(|root| root.styles.data.relative_invalidation_map_attributes().used)
     }
 
     /// Whether some `:has()` argument depends on any of the `state` bits: a

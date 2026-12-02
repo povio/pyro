@@ -381,11 +381,22 @@ fn topmost_popover_ancestor(dom: &Dom, el: NodeId, stack: PopoverStack, invoker:
     let list = dom.popover_stack(stack);
     let mut best: Option<(usize, NodeId)> = None;
     for candidate in [parent_or_host(dom, el), invoker].into_iter().flatten() {
-        let Some(anc) = nearest_open_popover(dom, candidate) else { continue };
-        if let Some(pos) = list.iter().position(|&p| p == anc) {
-            if best.is_none_or(|(b, _)| b < pos) {
-                best = Some((pos, anc));
+        let mut cur = Some(candidate);
+        let mut steps = 0;
+        while let Some(n) = cur {
+            if steps > 256 {
+                break;
             }
+            steps += 1;
+            if let Some(pos) = list.iter().position(|&p| p == n) {
+                if best.is_none_or(|(b, _)| b < pos) {
+                    best = Some((pos, n));
+                }
+                break;
+            }
+            // Walk flat-tree ancestors, and if we cross an open popover of another stack that
+            // has an invoker, also check its invoker if flat-tree ancestor doesn't match.
+            cur = parent_or_host(dom, n).or_else(|| dom.popover_invoker(n));
         }
     }
     best.map(|(_, p)| p)
@@ -596,8 +607,16 @@ pub(crate) fn show_popover(page: &Rc<PageDom>, el: NodeId, throw: bool, invoker:
     if !nested {
         page.popover.busy.borrow_mut().remove(&el);
     }
-    // Popover focusing steps.
-    if let Some(control) = autofocus_delegate(page, el) {
+    // Popover focusing steps (HTML § 6.12.2): a `<dialog>` shown as a popover uses the dialog
+    // focusing steps (focusing the dialog itself if it has `autofocus`).
+    let is_dialog_el = page.dom.borrow().element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "dialog");
+    if is_dialog_el {
+        if page.dom.borrow().get_attribute(el, "autofocus").ok().flatten().is_some() {
+            focus_forced(page, el);
+        } else {
+            dialog_focusing_steps(page, el);
+        }
+    } else if let Some(control) = autofocus_delegate(page, el) {
         crate::input::focus_element(page, control);
     }
     if let Some(prev) = previous.filter(|_| stack.is_some() && page.dom.borrow().is_popover_showing(el)) {
@@ -1087,6 +1106,9 @@ pub(crate) fn listens_for_close_request(page: &PageDom, w: NodeId) -> bool {
     dom.is_popover_showing(w)
         || dom.is_select_picker_open(w)
         || dom.is_modal(w)
+        || (is_html(&dom, w, "dialog")
+            && is_open(&dom, w)
+            && dom.get_attribute(w, "closedby").ok().flatten().is_some_and(|v| v.eq_ignore_ascii_case("none")))
         || closed_by(&dom, w) != ClosedBy::None
 }
 

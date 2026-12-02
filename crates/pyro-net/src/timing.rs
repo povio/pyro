@@ -60,6 +60,16 @@ pub struct NetTiming {
     /// The request reached a service worker's `fetch` handling (`workerStart`): when the worker
     /// was asked, before whatever it did with the request.
     pub worker_start: Option<Instant>,
+    /// Service Worker Static Routing API: when router rules were evaluated (`workerRouterEvaluationStart`).
+    pub worker_router_evaluation_start: Option<Instant>,
+    /// Service Worker Static Routing API: when cache lookup began (`workerCacheLookupStart`).
+    pub worker_cache_lookup_start: Option<Instant>,
+    /// Service Worker Static Routing API: matched router source (`workerMatchedRouterSource`).
+    pub worker_matched_router_source: Option<&'static str>,
+    /// Service Worker Static Routing API: final router source (`workerFinalRouterSource`).
+    pub worker_final_router_source: Option<&'static str>,
+    /// When true, `workerStart` is suppressed (0) because static routing bypassed the fetch handler.
+    pub worker_suppress_worker_start: bool,
     /// The response came from the HTTP cache (or a 304 confirmed the stored one): the body's size
     /// over the network when it was stored, which Resource Timing's `encodedBodySize` reports.
     pub stored_encoded_len: Option<u64>,

@@ -388,6 +388,7 @@ fn an_external_sheets_requests_have_its_own_policy_or_the_default() {
                     url,
                     opaque: false,
                     referrer_policy: None,
+                    content_dpr: None,
                 }));
             } else if url.ends_with("/impc.css") {
                 // (Its own `Referrer-Policy`, which its `url()`s follow; its request followed its parent's.)
@@ -396,6 +397,7 @@ fn an_external_sheets_requests_have_its_own_policy_or_the_default() {
                     url,
                     opaque: false,
                     referrer_policy: Some("no-referrer".into()),
+                    content_dpr: None,
                 }));
             } else {
                 done(Err("404".into()));
@@ -527,9 +529,10 @@ impl Fetcher for RedirectingFetcher {
                 url: "http://elsewhere.test/dir/a.css".into(),
                 opaque: false,
                 referrer_policy: None,
-            }));
+                content_dpr: None,
+}));
         } else {
-            done(Ok(Fetched { body: Default::default(), url, opaque: false, referrer_policy: None }));
+            done(Ok(Fetched { body: Default::default(), url, opaque: false, referrer_policy: None , content_dpr: None }));
         }
     }
 }
@@ -636,6 +639,7 @@ fn a_urls_policy_is_its_sheet_objects() {
                     url,
                     opaque: false,
                     referrer_policy: Some("no-referrer".into()),
+                    content_dpr: None,
                 }));
             } else {
                 done(Err("404".into()));
@@ -793,6 +797,7 @@ fn a_redirected_linked_sheet_resolves_against_its_final_url_on_the_network() {
                     url: "http://test/new/a.css".into(),
                     opaque: false,
                     referrer_policy: None,
+                    content_dpr: None,
                 }));
             } else {
                 done(Err("404".into()));
@@ -922,6 +927,7 @@ fn a_warm_render_keeps_the_cached_responses_metadata() {
                     url: "http://test/new/a.css".into(),
                     opaque: false,
                     referrer_policy: None,
+                    content_dpr: None,
                 }));
             } else {
                 done(Err("404".into()));

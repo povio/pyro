@@ -24,19 +24,35 @@ macro_rules! iter_children_and_pseudos {
         // Load node
         let node = &mut $node_expr;
 
-        // Copy before, after, and take children
+        // Copy before, after, extra pseudos, and take children
+        let checkmark = node.checkmark();
         let before = node.before();
+        let select_label = node.select_label();
         let after = node.after();
+        let picker_icon = node.picker_icon();
+        let picker = node.picker();
         let children = core::mem::take(&mut node.children);
 
+        if let Some(checkmark) = checkmark {
+            $cb(checkmark)
+        }
         if let Some(before) = before {
             $cb(before)
+        }
+        if let Some(select_label) = select_label {
+            $cb(select_label)
         }
         for child_id in children.iter().copied() {
             $cb(child_id)
         }
         if let Some(after) = after {
             $cb(after)
+        }
+        if let Some(picker_icon) = picker_icon {
+            $cb(picker_icon)
+        }
+        if let Some(picker) = picker {
+            $cb(picker)
         }
 
         // Reload node and put children back
@@ -177,6 +193,11 @@ impl BaseDocument {
         node_id: NodeId,
         mut cb: impl FnMut(NodeId, &mut BaseDocument),
     ) {
+        let checkmark = self.nodes[node_id].checkmark();
+        if let Some(checkmark_id) = checkmark {
+            cb(checkmark_id, self);
+        }
+
         let before = self.nodes[node_id].before();
         self.nodes[node_id].set_pe_by_index(1, None);
         if let Some(before_node_id) = before {
@@ -184,7 +205,33 @@ impl BaseDocument {
         }
         self.nodes[node_id].set_pe_by_index(1, before);
 
-        self.iter_children_mut(node_id, &mut cb);
+        if crate::layout::construct::is_base_select_dropdown(&self.nodes[node_id]) {
+            if let Some(btn) = crate::layout::construct::base_select_invoker_button(self, node_id) {
+                cb(btn, self);
+            } else if let Some(label_id) = self.nodes[node_id].select_label() {
+                cb(label_id, self);
+            }
+        } else if crate::layout::construct::is_base_select_picker(&self.nodes[node_id]) {
+            if let Some(select_id) = self.nodes[node_id].parent {
+                let invoker = crate::layout::construct::base_select_invoker_button(self, select_id);
+                let children: Vec<NodeId> = self.nodes[select_id]
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|&c| Some(c) != invoker)
+                    .collect();
+                for child_id in children {
+                    cb(child_id, self);
+                }
+            }
+        } else if let Some(label_id) = self.nodes[node_id]
+            .select_label()
+            .filter(|_| self.nodes[node_id].element_data().is_some_and(|el| el.name.local == markup5ever::local_name!("option")))
+        {
+            cb(label_id, self);
+        } else {
+            self.iter_children_mut(node_id, &mut cb);
+        }
 
         let after = self.nodes[node_id].after();
         self.nodes[node_id].set_pe_by_index(0, None);
@@ -192,6 +239,16 @@ impl BaseDocument {
             cb(after_node_id, self)
         }
         self.nodes[node_id].set_pe_by_index(0, after);
+
+        let picker_icon = self.nodes[node_id].picker_icon();
+        if let Some(picker_icon_id) = picker_icon {
+            cb(picker_icon_id, self);
+        }
+
+        let picker = self.nodes[node_id].picker();
+        if let Some(picker_id) = picker {
+            cb(picker_id, self);
+        }
     }
 
     pub fn next_node(&self, start: &Node, mut filter: impl FnMut(&Node) -> bool) -> Option<NodeId> {

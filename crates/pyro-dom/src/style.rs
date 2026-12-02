@@ -1121,6 +1121,7 @@ impl StyleEngine {
     pub fn sampled_font_style(
         &self, dom: &Dom, el: NodeId, pseudo: Option<PseudoElement>, property: &str,
         size: Option<&style::properties::ComputedValues>, line_height: Option<&style::properties::ComputedValues>,
+        root_size: Option<&style::properties::ComputedValues>,
     ) -> Option<crate::timing::StyleSnapshot> {
         let base = match pseudo {
             Some(p) => self.pseudo_style(dom, el, p, true)?,
@@ -1135,7 +1136,7 @@ impl StyleEngine {
             PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
         });
         let sampled = self.external.borrow().as_ref()?.0.sampled_font_style(
-            crate::snapshot::render_key(el), pseudo.as_ref(), size, line_height,
+            crate::snapshot::render_key(el), pseudo.as_ref(), size, line_height, root_size,
         )?;
         // An unrelated property must keep its normal used-value path (e.g. a flex
         // item's used width). Apply the transient style only for a changed value.
@@ -1270,6 +1271,7 @@ impl StyleEngine {
                 let pseudo = match pseudo {
                     1 => Some(PseudoElement::Before),
                     2 => Some(PseudoElement::After),
+                    3 => Some(PseudoElement::Marker),
                     _ => None,
                 };
                 Some((el, pseudo, before, after))
@@ -1636,10 +1638,10 @@ impl StyleEngine {
         }
         // A modal dialog or fullscreen element blocks its document: the root is inert and the
         // topmost blocking element's subtree escapes ancestor inertness.
-        if let Some(blocking) = dom.topmost_blocking() {
+        if let Some(blocking) = dom.topmost_blocking_for(self.doc) {
             if blocking == el {
                 c.host_inert = e.is_html() && e.attr("inert").is_some();
-            } else if parent.is_none() && dom.check(blocking).is_ok_and(|m| dom.n(m).owner_doc == dom.n(idx).owner_doc) {
+            } else if parent.is_none() {
                 c.host_inert = true;
             }
         }
@@ -1825,6 +1827,13 @@ impl StyleEngine {
             None if !disabled => return,
             None => self.sheets.push(Sheet { owner, source: SheetSource::StyleElement, revision, disabled, disabled_at: at }),
         }
+        self.sheets_added();
+    }
+
+    /// Invalidates cached styles after the document's preferred stylesheet set changes
+    /// (e.g. `<meta http-equiv="default-style">`).
+    pub fn invalidate_preferred_sheets(&mut self) {
+        self.revisions += 1;
         self.sheets_added();
     }
 
@@ -2022,7 +2031,7 @@ impl StyleEngine {
                 dom.node(n)
                     .ok()
                     .and_then(|n| n.element())
-                    .is_some_and(|e| e.is_html() && e.name.local == local_name!("style"))
+                    .is_some_and(|e| (e.is_html() || e.name.ns == markup5ever::ns!(svg)) && e.name.local == local_name!("style"))
             })
             .collect();
         for n in found {
@@ -2335,6 +2344,30 @@ impl StyleEngine {
             return self.gecko_only_value(dom, el, name).map(|value| (value, 1.0));
         }
         let style = self.stylo_style(dom, el)?;
+        if name == "position" && dom.drawable_canvas_seen() {
+            // HTML-in-Canvas: a direct layout child of `<canvas content=drawable>` (skipping
+            // `display: contents` ancestors) has its position forced to `static`.
+            let mut cur = dom.parent(el).ok().flatten();
+            while let Some(p) = cur {
+                if let Ok(pe) = dom.element(p) {
+                    if pe.is_html()
+                        && &*pe.name.local == "canvas"
+                        && dom
+                            .get_attribute(p, "content")
+                            .ok()
+                            .flatten()
+                            .is_some_and(|v| v.eq_ignore_ascii_case("drawable"))
+                    {
+                        return Some(("static".to_string(), style.effective_zoom.value()));
+                    }
+                    if self.computed_display(dom, p).as_deref() == Some("contents") {
+                        cur = dom.parent(p).ok().flatten();
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
         Some((crate::stylo::serialize(&style, name)?, style.effective_zoom.value()))
     }
 
@@ -2561,7 +2594,7 @@ impl StyleEngine {
                 dom.node(n)
                     .ok()
                     .and_then(|n| n.element())
-                    .is_some_and(|e| e.is_html() && e.name.local == local_name!("style"))
+                    .is_some_and(|e| (e.is_html() || e.name.ns == markup5ever::ns!(svg)) && e.name.local == local_name!("style"))
                     && !self.sheets.iter().any(|s| s.owner == n)
             })
             .collect();

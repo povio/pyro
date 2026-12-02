@@ -2291,7 +2291,7 @@ simple_class!(HtmlScriptElement, "HTMLScriptElement", HtmlElement, |def| {
     );
     def.static_method("supports", 1, |s, a| {
         let t = dom_string(a.get(0))?;
-        Ok(s.boolean(matches!(t.as_str(), "classic" | "module" | "importmap") || (SPECULATION_RULES_SUPPORTED && t == "speculationrules")))
+        Ok(s.boolean(matches!(t.as_str(), "classic" | "module" | "importmap" | "webbundle") || (SPECULATION_RULES_SUPPORTED && t == "speculationrules")))
     });
 });
 simple_class!(HtmlDivElement, "HTMLDivElement", HtmlElement, |def| {
@@ -2822,6 +2822,7 @@ fn define_text_selection<C: JsClass<Data = NodeData>>(def: &mut ClassDef<C>) {
             // Blink's `TextControlElement::select()` then focuses the control (without restoring
             // a cached selection or scrolling to it): the selection shows, with the focus ring.
             let page = n.page();
+            page.last_selected_control.set(Some(n.id));
             let doc = page.document();
             if page.dom.borrow().focused(doc).ok().flatten() != Some(n.id) {
                 crate::input::focus_element_with_options(page, n.id, true);
@@ -4163,6 +4164,8 @@ simple_class!(HtmlSourceElement, "HTMLSourceElement", HtmlElement, |def| {
     reflect_str!(def, "sizes", "sizes");
     reflect_str!(def, "type", "type");
     reflect_str!(def, "media", "media");
+    reflect_ulong!(def, "width", "width", 0);
+    reflect_ulong!(def, "height", "height", 0);
 });
 simple_class!(HtmlTimeElement, "HTMLTimeElement", HtmlElement, |def| {
     reflect_str!(def, "dateTime", "datetime");
@@ -5248,6 +5251,7 @@ impl JsClass for SvgUnitTypes {
 simple_class!(SvgClipPathElement, "SVGClipPathElement", SvgElement, |def| {
     unit_type_constants(def);
     svg_enum!(def, "clipPathUnits", CLIP_PATH_UNITS);
+    def.getter("transform", |s, n| Ok(collections::animated_transform_list(s, n.page(), n.id, "transform")?.value()));
 });
 simple_class!(SvgMaskElement, "SVGMaskElement", SvgElement, |def| {
     def.getter("x", |s, n| Ok(collections::animated_length(s, n.page(), n.id, &LEN_312)?.value()));
@@ -5892,7 +5896,7 @@ fn writes_blocked(page: &PageDom, doc: NodeId) -> bool {
 }
 
 /// `document.open()` (the two-argument form; three arguments open a window).
-pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsResult<Value<'s>> {
+pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, this: Object<'s>, a: Args<'s>) -> JsResult<Value<'s>> {
     let page = n.page();
     if a.len() >= 3 {
         // HTML `document.open(url, name, features)`: the window open steps of the document's
@@ -5906,9 +5910,14 @@ pub(crate) fn document_open<'s>(s: &Scope<'s>, n: &NodeData, a: Args<'s>) -> JsR
     html_document(page, n.id)?;
     crate::custom::check_dynamic_markup(page, n.id)?;
     check_same_origin_for_open(page)?;
-    let document = node_value(s, page, Some(n.id))?;
-    // From a script the active parser is running: no-op.
-    if (page.script_parser_active.get() || writes_to_network_parser(page, n.id)) && page.script_nesting.get() > 0 {
+    let document = this.value();
+    // From a script the active parser is running, or after an active parser was aborted: no-op.
+    if n.id == page.document()
+        && (page.is_parser_aborted()
+            || (((page.script_parser_active.get() && page.script_parser_doc.get() == Some(n.id))
+                || writes_to_network_parser(page, n.id))
+                && page.script_nesting.get() > 0))
+    {
         return Ok(document);
     }
     open_document(page, n.id)?;
@@ -5953,10 +5962,10 @@ fn open_document(page: &Rc<PageDom>, doc: NodeId) -> JsResult<()> {
     }
     page.written_scripts.borrow_mut().clear();
     page.written_pending.set(None);
-    // Erase all event listeners and handlers of the document's nodes and window.
+    // Erase all event listeners and handlers of the document's shadow-including descendants and window.
     let mut keys: Vec<TargetKey> = {
         let dom = page.dom.borrow();
-        dom.descendants(doc).js()?.filter_map(|id| dom.node_key(id)).collect()
+        dom.shadow_including_nodes(doc).js()?.into_iter().filter_map(|id| dom.node_key(id)).collect()
     };
     // An inactive document has no associated Window. Its creator's
     // listeners belong to the displayed document.
@@ -6088,7 +6097,7 @@ pub(crate) fn document_close<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<Value<
     if !page.script_parser_active.get() || page.script_parser_doc.get() != Some(n.id) {
         return Ok(s.undefined());
     }
-    if page.script_nesting.get() > 0 || writes_blocked(page, n.id) {
+    if (n.id == page.document() && page.script_nesting.get() > 0) || writes_blocked(page, n.id) {
         // From a script the parser is running, or with a written script still
         // to come: close once the outer write returns or the script ran.
         page.script_parser_close.set(true);
@@ -6277,11 +6286,87 @@ fn register_written_import_map(page: &Rc<PageDom>, doc: NodeId, info: &pyro_dom:
         return;
     }
     let base = page.dom.borrow().document_base_url(doc).map(str::to_owned).unwrap_or_default();
-    match scope.add_import_map(&info.inline_text, &base) {
+    let resolved = scope.resolved_modules();
+    let filtered = preprocess_import_map(&info.inline_text, &base, &resolved);
+    match scope.add_import_map(filtered.as_deref().unwrap_or(&info.inline_text), &base) {
         Ok(warnings) => warnings.iter().for_each(|w| scope.console_warn(&format!("Import map: {w}"))),
         Err(JsError::Unsupported(what)) => scope.console_warn(&format!("Ignored <script type=\"importmap\">: {what}")),
         Err(e) => scope.report_exception(&e),
     }
+}
+
+/// Preprocesses an import map JSON string before passing it to JSC:
+/// 1. Drops rules that would override entries already in `resolved` (HTML "merge existing and new
+///    import maps", covering modules resolved before the first import map).
+/// 2. Strips empty `{}` scopes so JSC's scope sort cannot misorder nested scopes.
+pub fn preprocess_import_map(source: &str, base: &str, resolved: &[(String, String)]) -> Option<String> {
+    let mut root = match serde_json::from_str::<serde_json::Value>(source) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => return None,
+    };
+    let base_url = url::Url::parse(base).ok()?;
+    let mut changed = false;
+
+    let normalize = |spec: &str| -> String {
+        if spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../") {
+            base_url.join(spec).map(|u| u.to_string()).unwrap_or_else(|_| spec.to_owned())
+        } else if let Ok(u) = url::Url::parse(spec) {
+            u.to_string()
+        } else {
+            spec.to_owned()
+        }
+    };
+    let matches_key = |norm: &str, res_spec: &str| -> bool {
+        norm == res_spec || (norm.ends_with('/') && res_spec.starts_with(norm))
+    };
+    let matches_scope = |norm_scope: &str, res_base: &str| -> bool {
+        norm_scope == res_base || (norm_scope.ends_with('/') && res_base.starts_with(norm_scope))
+    };
+
+    if !resolved.is_empty() {
+        if let Some(serde_json::Value::Object(imports)) = root.get_mut("imports") {
+            let before = imports.len();
+            imports.retain(|k, _| {
+                let norm = normalize(k);
+                !resolved.iter().any(|(_, res_spec)| matches_key(&norm, res_spec))
+            });
+            if imports.len() != before {
+                changed = true;
+            }
+        }
+    }
+
+    if let Some(serde_json::Value::Object(scopes)) = root.get_mut("scopes") {
+        let before_scopes = scopes.len();
+        scopes.retain(|scope_key, scope_val| {
+            let Some(scope_map) = scope_val.as_object_mut() else {
+                return true;
+            };
+            if !resolved.is_empty() {
+                if let Ok(norm_scope) = base_url.join(scope_key).map(|u| u.to_string()) {
+                    let before = scope_map.len();
+                    scope_map.retain(|k, _| {
+                        let norm = normalize(k);
+                        !resolved
+                            .iter()
+                            .any(|(res_base, res_spec)| matches_scope(&norm_scope, res_base) && matches_key(&norm, res_spec))
+                    });
+                    if scope_map.len() != before {
+                        changed = true;
+                    }
+                }
+            }
+            !scope_map.is_empty()
+        });
+        if scopes.len() != before_scopes {
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    serde_json::to_string(&serde_json::Value::Object(root)).ok()
 }
 
 /// Hands a script in written markup to the loader, which marks it started. A

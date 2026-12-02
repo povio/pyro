@@ -1012,8 +1012,11 @@ impl Dom {
                             valueless: false,
                         });
                     }
-                    // A user-agent shadow root (`<use>` instance) renders as if absent.
-                    let rendered_shadow = e.shadow_root != NIL && !self.has_ua_shadow_idx(e.shadow_root);
+                    // User-agent shadow roots render as if absent, except SVG `<use>` instances
+                    // whose shadow tree provides SVG 2 selector isolation, style inheritance,
+                    // `:hover`, and independent CSS animations/transitions.
+                    let rendered_shadow = e.shadow_root != NIL
+                        && (!self.has_ua_shadow_idx(e.shadow_root) || (e.name.ns == ns!(svg) && local == "use"));
                     let details_slots = self.renders_details_slots(n);
                     if rendered_shadow || details_slots {
                         attrs.push(marker(SHADOW_HOST_ATTR));
@@ -1450,6 +1453,7 @@ impl Dom {
                 || self.is_interest_source_idx(n)
                 || self.is_interest_target_idx(n)
                 || self.is_granted_idx(n)
+                || self.is_xr_overlay_idx(n)
                 || e.flags & crate::node::element_flags::FORM_ASSOCIATED != 0);
         let editable = e.attr("contenteditable").is_some();
         // An image button (`<input type=image>`) is laid out like `<img>`:
@@ -1506,6 +1510,7 @@ impl Dom {
             (InterestSource, "interest-source"),
             (InterestTarget, "interest-target"),
             (Granted, "granted"),
+            (XrOverlay, "xr-overlay"),
             (InRange, "in-range"),
             (OutOfRange, "out-of-range"),
             (UserValid, "user-valid"),
