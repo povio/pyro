@@ -7327,19 +7327,34 @@ impl ElementCx<'_, '_> {
                     // pyro: a box whose border box ends at or before an early column break
                     // (e.g. because the next sibling broke to the next column) continues its
                     // visual overflow into the remaining space of that column (CSS Break 3 §5.1).
-                    if !vertical {
+                    {
                         let tree = self.context.dom.as_ref().tree();
-                        if let Some(child_top) = static_top_in_container(tree, container, child_id, false) {
-                            let child_layout = tree[child_id].final_layout();
+                        if let Some(child_top) = static_top_in_container(tree, container, child_id, vertical) {
+                            let child_layout = if vertical {
+                                tree[child_id].unrounded_layout()
+                            } else {
+                                tree[child_id].final_layout()
+                            };
                             let child_border_end = child_top + child_layout.size.height;
                             let child_overflow_end = child_top + child_layout.size.height.max(child_layout.scrollable_overflow_rect.bottom().abs());
+                            let extend_block_end = |range: &mut Rect, new_end: f64| {
+                                if vertical {
+                                    let device_axes = Affine::scale(self.scale) * axes;
+                                    let mut logical = device_axes.inverse().transform_rect_bbox(*range);
+                                    logical.y1 = logical.y1.max(new_end);
+                                    *range = device_axes.transform_rect_bbox(logical);
+                                } else {
+                                    range.y1 = range.y1.max(new_end);
+                                }
+                            };
                             let row_height_of = |frag: &blitz_dom::ColumnFragment| -> f32 {
                                 columns.fragments.iter()
                                     .filter(|f| !f.spanner && (f.top - frag.top).abs() < 0.5)
                                     .map(|f| f.height)
                                     .fold(frag.height, f32::max)
                             };
-                            if start.is_finite()
+                            if !vertical
+                                && start.is_finite()
                                 && (child_border_end - start).abs() <= 0.5
                                 && let Some(prev) = columns.fragments.iter().find(|f| !f.spanner && (f.end - start).abs() < 0.01)
                             {
@@ -7349,7 +7364,8 @@ impl ElementCx<'_, '_> {
                                     return;
                                 }
                             }
-                            if end.is_finite()
+                            if !vertical
+                                && end.is_finite()
                                 && matches!(share, ColumnShare::Inside)
                                 && child_border_end <= end + 0.5
                                 && child_overflow_end <= end + 0.5
@@ -7358,7 +7374,7 @@ impl ElementCx<'_, '_> {
                                 // A box wholly contained in this column (with no layout overflow
                                 // continuing into the next column) paints its ink overflow
                                 // (e.g. box-shadow, outline) unclipped below the column's end.
-                                range.y1 = 1e9;
+                                extend_block_end(&mut range, 1e9);
                             } else if end.is_finite()
                                 && (child_border_end - end).abs() <= 0.5
                                 && child_overflow_end > end + 0.01
@@ -7367,11 +7383,13 @@ impl ElementCx<'_, '_> {
                                     s.get_box().used_containment().contains(style::values::specified::box_::Contain::SIZE)
                                 });
                                 if is_monolithic {
-                                    range.y1 = 1e9;
-                                } else if let Some(frag) = columns.fragments.iter().find(|f| !f.spanner && f.start == start && f.end == end) {
+                                    extend_block_end(&mut range, 1e9);
+                                } else if !vertical
+                                    && let Some(frag) = columns.fragments.iter().find(|f| !f.spanner && f.start == start && f.end == end)
+                                {
                                     let col_bottom = frag.top + row_height_of(frag) - frag.offset.y;
                                     if col_bottom > end + 0.5 {
-                                        range.y1 = range.y1.max(col_bottom as f64 * self.scale);
+                                        extend_block_end(&mut range, col_bottom as f64 * self.scale);
                                     }
                                 }
                             }
