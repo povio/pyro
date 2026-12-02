@@ -7042,7 +7042,18 @@ impl ElementCx<'_, '_> {
         // overflow is not in its overflow rectangle.)
         let bottom = if child.column_fragments().is_some() { f32::INFINITY } else { top + size.height.max(overflow) };
         const EPS: f32 = 0.01;
-        if top >= start - EPS && top < end - EPS {
+        let is_zero_height_monolithic = size.height <= EPS
+            && overflow > EPS
+            && child.primary_styles().is_some_and(|s| {
+                s.get_box().used_containment().contains(style::values::specified::box_::Contain::SIZE)
+            });
+        if is_zero_height_monolithic && end.is_finite() && (top - end).abs() <= EPS {
+            // Zero-height monolithic box right at a fragmentainer's end fits in that fragmentainer
+            // and overflows below it rather than moving to the next fragmentainer.
+            ColumnShare::Inside
+        } else if is_zero_height_monolithic && start.is_finite() && (top - start).abs() <= EPS {
+            ColumnShare::Outside
+        } else if top >= start - EPS && top < end - EPS {
             // (Starts in the column.)
             ColumnShare::Inside
         } else if top < start - EPS && bottom > start + EPS {
@@ -7317,11 +7328,17 @@ impl ElementCx<'_, '_> {
                             if end.is_finite()
                                 && (child_border_end - end).abs() <= 0.5
                                 && child_overflow_end > end + 0.01
-                                && let Some(frag) = columns.fragments.iter().find(|f| !f.spanner && f.start == start && f.end == end)
                             {
-                                let col_bottom = frag.top + row_height_of(frag) - frag.offset.y;
-                                if col_bottom > end + 0.5 {
-                                    range.y1 = range.y1.max(col_bottom as f64 * self.scale);
+                                let is_monolithic = tree[child_id].primary_styles().is_some_and(|s| {
+                                    s.get_box().used_containment().contains(style::values::specified::box_::Contain::SIZE)
+                                });
+                                if is_monolithic {
+                                    range.y1 = 1e9;
+                                } else if let Some(frag) = columns.fragments.iter().find(|f| !f.spanner && f.start == start && f.end == end) {
+                                    let col_bottom = frag.top + row_height_of(frag) - frag.offset.y;
+                                    if col_bottom > end + 0.5 {
+                                        range.y1 = range.y1.max(col_bottom as f64 * self.scale);
+                                    }
                                 }
                             }
                         }

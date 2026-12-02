@@ -399,6 +399,9 @@ struct Breaks {
     trims: Vec<(f32, f32, f32, f32)>,
     /// pyro: forced breaks (`break-before`/`break-after: column`, `page`, ...), sorted.
     forced: Vec<f32>,
+    /// pyro: a forced break-after on a zero-height box right at `start` (CSS Break 3 § 3.2:
+    /// allowed at fragmentainer block-start when it is a valid class A break point).
+    forced_at_start: bool,
     /// pyro: forced breaks at the end of a table row (`break-after: column` on a row/group),
     /// where a repeated footer is placed immediately after the row rather than at column bottom.
     forced_row_ends: Vec<f32>,
@@ -746,6 +749,15 @@ impl Breaks {
             let cap = start + height - self.clone_room(start, height);
             let limit = self.trimmed_limit(cap);
             // pyro: a forced break before the column's end ends it there.
+            if run.columns.is_empty()
+                && self.forced_at_start
+                && (start - self.start).abs() <= EPSILON
+                && run.columns.len() + 1 < max_columns
+                && to > start + EPSILON
+            {
+                run.columns.push((start, start));
+                continue;
+            }
             let forced = (run.columns.len() + 1 < max_columns)
                 .then(|| self.forced.get(self.forced.partition_point(|&f| f <= start + EPSILON)).copied().filter(|&f| f < to - EPSILON))
                 .flatten();
@@ -3310,6 +3322,7 @@ impl BaseDocument {
         // What overflows a box of a fixed height is content of the strip too.
         let end = end.max(found.bottom);
         found.trims.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let forced_at_start = found.forced_at_start && end > start + EPSILON;
         found.forced.append(&mut found.forced_after);
         found.forced.sort_by(f32::total_cmp);
         found.forced.dedup_by(|a, b| (*a - *b).abs() <= EPSILON);
@@ -3325,6 +3338,7 @@ impl BaseDocument {
             gaps: found.gaps,
             trims: found.trims,
             forced: found.forced,
+            forced_at_start,
             forced_row_ends: found.forced_row_ends,
             overflow_breaks: found.overflow_breaks,
             overlapping_starts: found.overlapping_starts,
@@ -3842,6 +3856,9 @@ impl BaseDocument {
                         next_parallel_break = true;
                         found.parallel_break_after = true;
                     } else {
+                        if found.container == Some(parent) && child_index + 1 < children.len() && (boundary - top).abs() <= EPSILON {
+                            found.forced_at_start = true;
+                        }
                         found.forced_after.push(boundary);
                     }
                 }
@@ -4009,9 +4026,14 @@ impl BaseDocument {
                         found.constrained_end = Some(found.constrained_end.map_or(child_bottom, |e| e.min(child_bottom)));
                     }
                     crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, trims));
-                    if found.parallel_break_after && parallel_ends.get(child_index).is_some_and(|&end| end > child_bottom + EPSILON) {
-                        next_parallel_break = true;
-                        found.parallel_break_after = false;
+                    if found.parallel_break_after {
+                        if parallel_ends.get(child_index).is_some_and(|&end| end > child_bottom + EPSILON) {
+                            next_parallel_break = true;
+                            found.parallel_break_after = false;
+                        } else if found.container == Some(parent) {
+                            found.forced_after.push(child_bottom + layout.margin.bottom.max(0.0));
+                            found.parallel_break_after = false;
+                        }
                     }
                     found.parallel_break_after |= previous_after;
                     found.parallel = previous_parallel;
@@ -5183,6 +5205,7 @@ struct Found {
     /// pyro: see [`Breaks::forced`]; `forced_after` from `break-after` (dropped after the last child).
     forced: Vec<f32>,
     forced_after: Vec<f32>,
+    forced_at_start: bool,
     forced_row_ends: Vec<f32>,
     parallel_break_after: bool,
     overlapping_starts: Vec<FlowContinuation>,
