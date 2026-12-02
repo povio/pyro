@@ -582,9 +582,12 @@ impl BlitzGeometry {
     fn retain_referenced_images(&self) {
         let loader = self.loader.borrow();
         let Some(loader) = loader.as_ref() else { return };
+        let bodies = loader.bodies();
+        if !bodies.has_images() && self.referenced_images.borrow().is_empty() {
+            return;
+        }
         let Some(images) = RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.referenced_images(self.page)) else { return };
         let document = loader.document();
-        let bodies = loader.bodies();
         let mut current = std::collections::HashSet::new();
         for (url, options) in images {
             let key = pyro_dom::layout::LayoutBodyKey::new(&document, &url, &request_options(&options), pyro_dom::layout::SubresourceKind::Image);

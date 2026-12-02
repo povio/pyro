@@ -128,8 +128,11 @@
       }
     }; }
   }
+  let isMutableRect;
   class DOMRect extends DOMRectReadOnly {
-    constructor(...args) { super(...args); mutableGeometry.add(this); }
+    #mutable;
+    constructor(x = 0, y = 0, width = 0, height = 0) { super(x, y, width, height); }
+    static { isMutableRect = o => #mutable in o; }
     static fromRect(other = {}) { return rectFrom(DOMRect, other); }
     get x() { return super.x; } set x(value) { setRect(this, 'x', value); }
     get y() { return super.y; } set y(value) { setRect(this, 'y', value); }
@@ -1535,7 +1538,7 @@
       const p = pointState.get(value);
       if (p) return [mutable ? 'DOMPoint' : 'DOMPointReadOnly', [p.x, p.y, p.z, p.w]];
       const rect = rectParts(value);
-      if (rect) return [mutable ? 'DOMRect' : 'DOMRectReadOnly', rect];
+      if (rect) return [isMutableRect(value) ? 'DOMRect' : 'DOMRectReadOnly', rect];
       const points = quadPoints(value);
       if (points) return ['DOMQuad', [points[0], points[1], points[2], points[3]]];
       const matrix = matrixState.get(value);
