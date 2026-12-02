@@ -2748,6 +2748,17 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// pyro: paints the content of the positioned inline box `span_id` that its inline root left for
     /// its entry in the paint tree (`inline_pass_entries`): its fragments and text, as the root paints
     /// them. Nothing when the root painted it itself (or was not painted).
+    pub(crate) fn render_inline_drawable(&self, scene: &mut impl PaintScene, root_id: NodeId, transform: Affine) {
+        let Some(root) = self.dom.get_node(root_id) else { return };
+        let layout = root.final_layout().clone();
+        let cx = self.element_cx(root, layout.clone(), transform, None);
+        let pos = Point::new(
+            (layout.border.left + layout.padding.left) as f64,
+            (layout.border.top + layout.padding.top) as f64,
+        );
+        cx.draw_inline_layout(scene, pos);
+    }
+
     fn draw_inline_pass_entry(&self, scene: &mut impl PaintScene, span_id: NodeId) {
         let Some(entries) = self.inline_pass_entries.borrow_mut().remove(&span_id) else { return };
         for (root_id, transform, pos, column) in entries {
@@ -4731,6 +4742,13 @@ impl ElementCx<'_, '_> {
         tops: Option<crate::text::LineTops>,
     ) {
         if self.context.is_inline_transition_excluded(fragment.node, self.node.id) {
+            return;
+        }
+        if crate::text::is_drawable_filtered(
+            self.context.dom,
+            fragment.node,
+            self.context.draw_text_context.borrow().drawable_filter,
+        ) {
             return;
         }
         let Some(node) = self.context.dom.get_node(fragment.node) else {

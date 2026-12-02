@@ -188,7 +188,34 @@ pub fn paint_element_subtree(doc: &mut BaseDocument, id: NodeId, scale: f64) -> 
     let _raster_scope = anyrender_svg::PageRasterScope::enter(&doc.raster_budget);
     doc.ensure_paint_tree();
     let (vp_w, vp_h) = doc.viewport().window_size;
-    let (size, loc) = {
+    let inline_info = {
+        let node = doc.get_node(id)?;
+        let root_id = node.inline_root_ancestor().map(|r| r.id);
+        let boxes = node.inline_fragment_boxes().map(|iter| iter.collect::<Vec<_>>());
+        match (root_id, boxes) {
+            (Some(root_id), Some(boxes)) if !boxes.is_empty() => {
+                let mut left = f32::INFINITY;
+                let mut top = f32::INFINITY;
+                let mut right = f32::NEG_INFINITY;
+                let mut bottom = f32::NEG_INFINITY;
+                for b in boxes {
+                    left = left.min(b.left);
+                    top = top.min(b.top);
+                    right = right.max(b.right);
+                    bottom = bottom.max(b.bottom);
+                }
+                if right > left && bottom > top {
+                    Some((root_id, left, top, right - left, bottom - top))
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+    let (size, loc) = if let Some((_, left, top, w, h)) = inline_info {
+        (taffy::Size { width: w, height: h }, taffy::Point { x: left, y: top })
+    } else {
         let node = doc.get_node(id)?;
         (node.final_layout().size, node.final_layout().location)
     };
@@ -203,7 +230,15 @@ pub fn paint_element_subtree(doc: &mut BaseDocument, id: NodeId, scale: f64) -> 
     let parent = kurbo::Affine::translate((-loc.x as f64 * scale, -loc.y as f64 * scale));
     painter.top_layer_root.set(Some(id));
     let mut scene = Scene::new();
-    painter.render_element(&mut scene, id, parent, kurbo::Rect::new(-1e7, -1e7, 1e7, 1e7));
+    if let Some((root_id, _, _, _, _)) = inline_info {
+        painter.draw_text_context.borrow_mut().drawable_filter = Some((id, true));
+        painter.render_inline_drawable(&mut scene, root_id, parent);
+        painter.draw_text_context.borrow_mut().drawable_filter = None;
+    } else {
+        painter.draw_text_context.borrow_mut().drawable_filter = Some((id, false));
+        painter.render_element(&mut scene, id, parent, kurbo::Rect::new(-1e7, -1e7, 1e7, 1e7));
+        painter.draw_text_context.borrow_mut().drawable_filter = None;
+    }
     let privacy = painter.privacy.take().unwrap_or_default();
     let taints = privacy.unclassified.get() || subtree_may_taint(&scene, &privacy.allowed.borrow());
     let border_size = kurbo::Size::new(size.width as f64 * scale, size.height as f64 * scale);

@@ -784,6 +784,41 @@ pub(crate) struct DrawTextContext {
     /// pyro: the next `stroke_text` draws only the glyphs whose middle is in one of these
     /// stretches (layout x): a highlight's shadows are cast by its glyphs alone.
     pub(crate) glyph_spans: Option<SmallVec<[(f32, f32); 4]>>,
+    /// pyro: HTML-in-Canvas `drawElementImage`: when `Some((root, only_subtree))`, skips any
+    /// inline run/fragment whose ancestor chain up to `root` hits a nested `[drawable]` element,
+    /// and when `only_subtree` is true, also skips any run/fragment not inside `root`'s subtree.
+    pub(crate) drawable_filter: Option<(NodeId, bool)>,
+}
+
+/// pyro: returns `true` when `node_id` should be skipped during HTML-in-Canvas `drawElementImage`
+/// according to `filter = Some((root, only_subtree))`.
+pub(crate) fn is_drawable_filtered(
+    doc: &BaseDocument,
+    node_id: NodeId,
+    filter: Option<(NodeId, bool)>,
+) -> bool {
+    let Some((root, only_subtree)) = filter else {
+        return false;
+    };
+    let mut in_root = false;
+    let mut cur = Some(node_id);
+    while let Some(nid) = cur {
+        if nid == root {
+            in_root = true;
+            break;
+        }
+        let Some(node) = doc.get_node(nid) else {
+            break;
+        };
+        if node
+            .element_data()
+            .is_some_and(|el| el.attr(blitz_dom::LocalName::from("drawable")).is_some())
+        {
+            return true;
+        }
+        cur = node.parent;
+    }
+    only_subtree && !in_root
 }
 
 /// pyro: an inline box whose background is clipped to its text (`background-clip: text`): the
@@ -1765,7 +1800,9 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
         shadows_only,
         glyphs_only,
         glyph_spans,
+        drawable_filter,
     } = context;
+    let drawable_filter = *drawable_filter;
     let shadows_only = *shadows_only;
     let undecorated = shadows_only || *glyphs_only;
     let positioned_pass = *positioned_pass;
@@ -2082,7 +2119,8 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
             let other_pass = positioned_pass.is_some_and(|pass| {
                 doc.inline_span_positioned_chain(style.brush.id, inline_root_id).first().copied() != pass
             });
-            if other_pass || stack.last().is_some_and(|entry| entry.hidden) {
+            let skipped_drawable = is_drawable_filtered(doc, style.brush.id, drawable_filter);
+            if other_pass || skipped_drawable || stack.last().is_some_and(|entry| entry.hidden) {
                 run_paints.push(RunPaint { fill_color, shadows: 0..0, kept: 0..0, kept_extent, drawn: false });
                 continue;
             }

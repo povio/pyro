@@ -38,6 +38,8 @@ pub(crate) struct State {
     canvases: Vec<NodeId>,
     /// Canvases owing a `paint` event, with their changed drawable elements.
     pending: Vec<(NodeId, Vec<NodeId>)>,
+    /// Canvases that explicitly called `requestPaint()` (including non-drawable canvases).
+    requested: Vec<NodeId>,
     /// Canvases a `paint` event was fired at since they became drawable:
     /// `drawElementImage` draws only into those.
     ready: Vec<NodeId>,
@@ -68,8 +70,11 @@ fn is_drawable(dom: &Dom, el: NodeId) -> bool {
     dom.element(el).is_ok() && dom.has_attribute(el, "drawable").unwrap_or(false)
 }
 
-/// The parent in the shadow-including tree: a shadow root's host, else the parent.
+/// The parent in the flat (shadow-including composed) tree: assigned slot, else a shadow root's host, else the DOM parent.
 fn parent(dom: &Dom, n: NodeId) -> Option<NodeId> {
+    if let Some(slot) = dom.assigned_slot_any(n) {
+        return Some(slot);
+    }
     let p = dom.parent(n).ok().flatten()?;
     if dom.is_shadow_root(p).unwrap_or(false) {
         return dom.fragment_host(p).ok().flatten();
@@ -105,14 +110,19 @@ impl State {
         }
     }
 
-    /// Adds the drawable canvases in `root`'s subtree (inclusive) not yet
+    /// Adds the drawable canvases in `root`'s shadow-including subtree (inclusive) not yet
     /// known; each owes its initial paint.
     fn discover(&mut self, dom: &Dom, root: NodeId) {
-        let found = dom.descendants(root).into_iter().flatten().filter(|&n| is_drawable_canvas(dom, n));
-        for canvas in found.collect::<Vec<_>>() {
-            if !self.canvases.contains(&canvas) {
-                self.canvases.push(canvas);
-                self.owe(canvas, None);
+        let mut stack = vec![root];
+        while let Some(node) = stack.pop() {
+            for n in dom.descendants(node).into_iter().flatten() {
+                if is_drawable_canvas(dom, n) && !self.canvases.contains(&n) {
+                    self.canvases.push(n);
+                    self.owe(n, None);
+                }
+                if let Ok(Some(sr)) = dom.shadow_root(n) {
+                    stack.push(sr);
+                }
             }
         }
     }
@@ -154,7 +164,12 @@ fn cancelled_insertions(dom: &Dom, list: &[(NodeId, Touch)]) -> bool {
 /// `canvas.requestPaint()`: the canvas owes a `paint` event in the next
 /// frame, which is requested.
 pub(crate) fn request_paint(page: &Rc<PageDom>, canvas: NodeId) {
-    page.html_in_canvas.borrow_mut().owe(canvas, None);
+    let mut state = page.html_in_canvas.borrow_mut();
+    if !state.requested.contains(&canvas) {
+        state.requested.push(canvas);
+    }
+    state.owe(canvas, None);
+    drop(state);
     if let Some(hooks) = page.hooks() {
         hooks.request_animation_frame();
     }
@@ -166,10 +181,9 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
     if page.is_disposed() {
         return;
     }
-    // A document that never had a drawable canvas (none created by the parser or given
-    // content=drawable by setAttribute) has nothing to do: one flag test per frame. (A
-    // requestPaint() is only owed by a drawable canvas, so it sets the flag first.)
-    if !page.dom.borrow().drawable_canvas_seen() {
+    // A document that never had a drawable canvas and has no explicit `requestPaint()` pending
+    // has nothing to do: one flag test per frame.
+    if !page.dom.borrow().drawable_canvas_seen() && page.html_in_canvas.borrow().pending.is_empty() {
         return;
     }
     // HTML "update the rendering": the ResizeObserver step comes before the `paint` events
@@ -310,9 +324,10 @@ pub fn run_paint_step(page: &Rc<PageDom>) {
         }
         let known = state.canvases.clone();
         state.ready.retain(|c| known.contains(c));
+        let requested = std::mem::take(&mut state.requested);
         let mut events: Vec<(NodeId, Vec<NodeId>)> = std::mem::take(&mut state.pending)
             .into_iter()
-            .filter(|(c, _)| dom.is_connected(*c).unwrap_or(false) && is_drawable_canvas(&dom, *c))
+            .filter(|(c, _)| dom.is_connected(*c).unwrap_or(false) && (is_drawable_canvas(&dom, *c) || requested.contains(c)))
             .collect();
         let precedes = |a: NodeId, b: NodeId| dom.compare_document_position(b, a).is_ok_and(|p| p & 0x02 != 0);
         // Reverse tree order: a canvas after another (or inside it) first.
