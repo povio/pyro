@@ -1023,9 +1023,15 @@ impl Browser {
         self.fetch_rendered_objects(&host);
         self.resume_lazy_frames(&host);
         host.refresh_media_visibility();
-        // Every frame's lazy images: the checkpoint drains a page once, with its top-level key.
+        // Every frame's lazy images: the checkpoint drains a page once, with its top-level key,
+        // and peer windows in the same DOM-store group (e.g. a popup that adopted a lazy `<img>`).
         for key in host.keys() {
             self.fetch_rendered_images(key);
+        }
+        for peer in host.dom_group() {
+            for key in peer.keys() {
+                self.fetch_rendered_images(key);
+            }
         }
         for key in host.keys() {
             self.reselect_responsive_images(key);
@@ -1082,6 +1088,7 @@ impl Browser {
         // the queue holds their documents' events too, which go to their frames, not dropped.
         let peers = host.dom_group();
         let mut deferred: Vec<pyro_dom::script::ResourceEvent> = Vec::new();
+        let mut img_targets: Vec<FrameKey> = Vec::new();
         for event in events {
             let document = host.dom.borrow().owner_document(event.node).ok().flatten();
             let find = |h: &crate::frames::FrameHost| {
@@ -1095,6 +1102,15 @@ impl Browser {
                 // what prepare stashed (and the node it pinned).
                 if event.kind == pyro_dom::script::ResourceKind::Script {
                     let _ = host.dom.borrow_mut().take_prepared_script(event.node);
+                } else if event.kind == pyro_dom::script::ResourceKind::Img {
+                    // HTML: adopting an `<img>` into an inactive document rejects pending `decode()` calls.
+                    for h in std::iter::once(&host).chain(peers.iter()) {
+                        for key in h.keys() {
+                            if let Some(bindings) = h.page_dom(key) {
+                                bindings.reject_image_decodes(event.node);
+                            }
+                        }
+                    }
                 }
                 continue;
             };
@@ -1135,6 +1151,9 @@ impl Browser {
                         self.image_inserted(target, event.node);
                     } else {
                         self.image_event_with(target, event.node, restart);
+                    }
+                    if !img_targets.contains(&target) {
+                        img_targets.push(target);
                     }
                 }
             } else if event.kind == pyro_dom::script::ResourceKind::Object {
@@ -1186,6 +1205,11 @@ impl Browser {
         }
         if !deferred.is_empty() {
             host.dom.borrow_mut().requeue_resource_events(&deferred);
+        }
+        // Check lazy images newly queued during this drain (e.g. a `loading="lazy"` image mutated
+        // or adopted into a loaded document at the end of a task).
+        for target in img_targets {
+            self.fetch_rendered_images(target);
         }
     }
 }

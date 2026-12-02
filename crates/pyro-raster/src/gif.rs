@@ -1,12 +1,153 @@
-//! GIF header inspection and animated GIF decoding.
+//! GIF first-frame scratch estimation and animated GIF frame decoding.
+
+use std::io::Cursor;
+use std::sync::Arc;
+
+use image::{AnimationDecoder, ImageError, ImageResult};
+use linebender_resource_handle::Blob;
 
 use crate::{AnimatedFrame, AnimatedRaster, PageRasters, Pixels, Raster, Reservation, limit, rgba_bytes};
-use image::{AnimationDecoder, ImageResult};
-use linebender_resource_handle::Blob;
-use std::{io::Cursor, sync::Arc};
 
-/// Maximum number of frames we pre-composite for a single animated GIF.
-const MAX_GIF_FRAMES: usize = 512;
+/// Maximum number of frames we pre-composite for a single animated GIF so hostile files cannot
+/// exhaust the page raster budget.
+const MAX_GIF_FRAMES: usize = 256;
+
+/// Decodes an animated GIF (2+ frames) into a `Raster` whose `blob` is frame 0 and `animation`
+/// holds all composited frames. Returns `Ok(None)` for single-frame GIFs so they fall through to
+/// the standard still-image path.
+pub(crate) fn decode_animated_gif(
+    bytes: &[u8],
+    first_charge: &mut Option<Reservation>,
+) -> ImageResult<Option<Raster>> {
+    let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))?;
+    let mut frames_iter = decoder.into_frames();
+
+    let first = match frames_iter.next() {
+        Some(Ok(frame)) => frame,
+        Some(Err(err)) => return Err(err),
+        None => return Ok(None),
+    };
+    let second = match frames_iter.next() {
+        Some(Ok(frame)) => frame,
+        Some(Err(_)) => return decode_animated_gif_fallback(bytes, first_charge),
+        None => return Ok(None),
+    };
+
+    let (canvas_w, canvas_h) = first.buffer().dimensions();
+    let frame_bytes = rgba_bytes(u64::from(canvas_w), u64::from(canvas_h))?;
+    let charge_ref = first_charge.as_ref().ok_or_else(limit)?;
+    if frame_bytes != charge_ref.1 {
+        return Err(limit());
+    }
+    let page = PageRasters { used: charge_ref.0.clone(), ..Default::default() };
+
+    let mut frames = Vec::with_capacity(4);
+    let mut total_duration_ms: u64 = 0;
+
+    let mut push_frame = |frame: image::Frame| -> ImageResult<()> {
+        let (num, den) = frame.delay().numer_denom_ms();
+        let delay_ms = if den == 0 {
+            num
+        } else {
+            ((u64::from(num) + u64::from(den) / 2) / u64::from(den)).min(u64::from(u32::MAX)) as u32
+        };
+        let raw = frame.into_buffer().into_raw();
+        if raw.len() != frame_bytes {
+            return Err(ImageError::Decoding(image::error::DecodingError::new(
+                image::ImageFormat::Gif.into(),
+                "GIF frame dimensions mismatch",
+            )));
+        }
+        let charge = match first_charge.take() {
+            Some(c) => c,
+            None => page.reserve(raw.capacity())?,
+        };
+        let pixels = Arc::new(Pixels(raw, charge, Default::default()));
+        let blob = Blob::new(pixels);
+        total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_ms));
+        frames.push(AnimatedFrame { blob, delay_ms });
+        Ok(())
+    };
+
+    push_frame(first)?;
+    push_frame(second)?;
+
+    for next in frames_iter.take(MAX_GIF_FRAMES.saturating_sub(2)) {
+        match next {
+            Ok(frame) => push_frame(frame)?,
+            Err(_) => break,
+        }
+    }
+
+    let num_plays = gif_num_plays(bytes);
+    let first_blob = frames[0].blob.clone();
+    let animation = Some(Arc::new(AnimatedRaster { frames, num_plays, total_duration_ms }));
+    Ok(Some(Raster {
+        width: canvas_w,
+        height: canvas_h,
+        blob: first_blob,
+        orientation: 1,
+        animation,
+    }))
+}
+
+fn decode_animated_gif_fallback(
+    bytes: &[u8],
+    first_charge: &mut Option<Reservation>,
+) -> ImageResult<Option<Raster>> {
+    let Some((canvas_w, canvas_h, raw_frames)) = crate::jxl::decode_animated_gif_imageio(bytes, MAX_GIF_FRAMES) else {
+        return Ok(None);
+    };
+    let frame_bytes = rgba_bytes(u64::from(canvas_w), u64::from(canvas_h))?;
+    let charge_ref = first_charge.as_ref().ok_or_else(limit)?;
+    if frame_bytes != charge_ref.1 {
+        return Err(limit());
+    }
+    let page = PageRasters { used: charge_ref.0.clone(), ..Default::default() };
+    let mut frames = Vec::with_capacity(raw_frames.len());
+    let mut total_duration_ms: u64 = 0;
+    for (raw, delay_ms) in raw_frames {
+        if raw.len() != frame_bytes {
+            return Ok(None);
+        }
+        let charge = match first_charge.take() {
+            Some(c) => c,
+            None => page.reserve(raw.capacity())?,
+        };
+        let pixels = Arc::new(Pixels(raw, charge, Default::default()));
+        let blob = Blob::new(pixels);
+        total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_ms));
+        frames.push(AnimatedFrame { blob, delay_ms });
+    }
+    if frames.len() < 2 {
+        return Ok(None);
+    }
+    let num_plays = gif_num_plays(bytes);
+    let first_blob = frames[0].blob.clone();
+    let animation = Some(Arc::new(AnimatedRaster { frames, num_plays, total_duration_ms }));
+    Ok(Some(Raster {
+        width: canvas_w,
+        height: canvas_h,
+        blob: first_blob,
+        orientation: 1,
+        animation,
+    }))
+}
+
+/// Parses the GIF NETSCAPE2.0 / ANIMEXTS1.0 loop count (`0` = infinite, `n > 0` = `n + 1` plays).
+/// If no looping application extension is present, a GIF plays once (`1`).
+fn gif_num_plays(bytes: &[u8]) -> u32 {
+    const NETSCAPE: &[u8] = b"\x21\xff\x0bNETSCAPE2.0\x03\x01";
+    const ANIMEXTS: &[u8] = b"\x21\xff\x0bANIMEXTS1.0\x03\x01";
+    for needle in [NETSCAPE, ANIMEXTS] {
+        if let Some(pos) = bytes.windows(needle.len()).position(|w| w == needle) {
+            if let Some(count) = u16_at(bytes, pos + needle.len()) {
+                return if count == 0 { 0 } else { u32::from(count).saturating_add(1) };
+            }
+        }
+    }
+    1
+}
 
 /// Scratch bytes for the first frame besides the screen-sized RGBA output; 0 for a file whose
 /// headers do not parse (the decoder fails on it before allocating frame memory).
@@ -184,5 +325,31 @@ fn first_frame(bytes: &[u8]) -> Option<(u16, u16, u16, u16, u16, u16)> {
             }
             _ => return None,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reset_no_gce_gif_frame_2_is_opaque_green() {
+        let bytes: &[u8] = &[
+            0x47, 0x49, 0x46, 0x38, 0x39, 0x61, 0x02, 0x00, 0x02, 0x00, 0xf1, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0xff, 0x00, 0x00, 0x00, 0xff, 0x00, 0x00, 0x00, 0xff, 0x21, 0xf9, 0x04, 0x09, 0x14, 0x00, 0x00,
+            0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x02, 0x00, 0x00, 0x02, 0x03, 0x8c, 0xa3, 0x00,
+            0x00, 0x21, 0xf9, 0x04, 0x09, 0x14, 0x00, 0x02, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
+            0x02, 0x00, 0x00, 0x02, 0x03, 0x94, 0xa5, 0x00, 0x00, 0x2c, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00,
+            0x02, 0x00, 0x00, 0x02, 0x03, 0x94, 0xa5, 0x00, 0x00, 0x3b,
+        ];
+        let page = PageRasters::default();
+        let raster = page.decode(bytes).unwrap();
+        let anim = raster.animation.as_ref().expect("animated");
+        assert_eq!(anim.frames.len(), 3);
+        assert_eq!(anim.num_plays, 1);
+        assert_eq!(&anim.frames[0].blob.data()[..4], &[255, 0, 0, 255]);
+        assert_eq!(&anim.frames[1].blob.data()[..4], &[0, 0, 0, 0]);
+        assert_eq!(&anim.frames[2].blob.data()[..4], &[0, 255, 0, 255]);
+        assert_eq!(&anim.frame_at(1000.0).data()[..4], &[0, 255, 0, 255]);
     }
 }

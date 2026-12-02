@@ -194,6 +194,11 @@ impl PageDom {
         if !self.image_decodes.borrow().contains_key(&el) {
             return;
         }
+        let active = self.is_fully_active() && self.dom.borrow().node_document(el).ok() == Some(self.document());
+        if !active {
+            reject_all(self, el);
+            return;
+        }
         let decodable = self.images.borrow().get(&el).is_some_and(|(_, pending, ok)| !pending && *ok);
         let current = selected_source(self, el);
         settle(self, el, |p| decodable && current.as_deref() == Some(p.source.as_str()));

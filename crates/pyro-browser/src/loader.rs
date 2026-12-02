@@ -6515,6 +6515,8 @@ impl Browser {
         }
         // Compression dictionaries wait for `load` (as Chromium's idle-priority fetches).
         self.start_dictionary_fetches(page);
+        // Lazy images deferred before `load` now have a completed document to intersect against.
+        self.fetch_rendered_images(page);
         if !host.matches(page, &frame.loader_id) {
             if let (true, Some(dom)) = (container_load, &frame.page_dom) {
                 pyro_webapi::lifecycle::finish_load(dom, dom.document());

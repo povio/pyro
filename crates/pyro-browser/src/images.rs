@@ -636,7 +636,21 @@ impl Browser {
         // HTML "update the image data" step 6: an image in the list of available images is
         // taken at once, before any lazy loading (WPT
         // the-img-element/image-loading-lazy-use-list-of-available-images.html).
-        let deferred_now = deferred_now && {
+        // When `sizes="auto"` is active on a connected image whose layout has not yet been
+        // measured (`rendered_width.is_none()`), keep it deferred so `fetch_rendered_images`
+        // syncs layout and selects with the real concrete width instead of a fallback that
+        // may match an already-cached candidate.
+        let unmeasured_auto = deferred_now
+            && !hidden
+            && rendered_width.is_none()
+            && bindings
+                .dom
+                .borrow()
+                .get_attribute(node, "sizes")
+                .ok()
+                .flatten()
+                .is_some_and(|s| s.split(',').next().is_some_and(|first| first.trim().eq_ignore_ascii_case("auto")));
+        let deferred_now = deferred_now && (unmeasured_auto || {
             let url = {
                 let dom = bindings.dom.borrow();
                 let selected = candidate.as_ref().map(|c| c.url.clone());
@@ -663,7 +677,7 @@ impl Browser {
                 }
             }
             !available
-        };
+        });
         if deferred_now {
             // Not rendered and lazy: select now, fetch once rendered (or eager).
             {
@@ -675,6 +689,7 @@ impl Browser {
             }
             if let Some(mut p) = self.doc_mut(page) {
                 p.images.deferred.insert(node, candidate);
+                p.images.lazy_checked = None;
             }
             return;
         }
