@@ -83,6 +83,10 @@ a[href] {
     cursor: pointer;
 }
 
+a:visited {
+    color: VisitedText;
+}
+
 /* pyro: the other links take the link cursor too, as in Chromium: an image map's `<area href>`
    (not one without href) and an SVG `<a href>` (WPT html/rendering presentational-hints
    mouse-cursor-imagemap, no-help-cursor-on-links-wrapped-in-svg). */
@@ -1943,7 +1947,7 @@ m|annotation-xml { display: none; }
 /* An `mspace` is an inline-block sized by its attributes' hints (`mathml_space`). It is a rule rather
  * than a hint so that the rule above, more specific, hides it as a later child of `maction`/`semantics`
  * (a presentational hint beats every user agent rule). */
-m|mspace { display: inline-block; }
+m|mspace { display: block math; }
 /* `math-shift` (cramped style): the radicand and index of a radical, a fraction's denominator, the
  * subscripts of scripts (the non-first children of `msub`, the second of `msubsup`, the even ones of
  * `mmultiscripts` before its `mprescripts` and the odd ones after it) and the base of an accented

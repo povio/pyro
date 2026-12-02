@@ -2023,7 +2023,7 @@ impl StyleEngine {
                 dom.node(n)
                     .ok()
                     .and_then(|n| n.element())
-                    .is_some_and(|e| e.is_html() && e.name.local == local_name!("style"))
+                    .is_some_and(|e| (e.is_html() || e.name.ns == markup5ever::ns!(svg)) && e.name.local == local_name!("style"))
             })
             .collect();
         for n in found {
@@ -2586,7 +2586,7 @@ impl StyleEngine {
                 dom.node(n)
                     .ok()
                     .and_then(|n| n.element())
-                    .is_some_and(|e| e.is_html() && e.name.local == local_name!("style"))
+                    .is_some_and(|e| (e.is_html() || e.name.ns == markup5ever::ns!(svg)) && e.name.local == local_name!("style"))
                     && !self.sheets.iter().any(|s| s.owner == n)
             })
             .collect();

@@ -527,6 +527,7 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
             N::InterestSource => self.matches(PseudoClass::InterestSource),
             N::InterestTarget => self.matches(PseudoClass::InterestTarget),
             N::Granted => self.matches(PseudoClass::Granted),
+            N::XrOverlay => self.matches(PseudoClass::XrOverlay),
             N::InRange => self.matches(PseudoClass::InRange),
             N::OutOfRange => self.matches(PseudoClass::OutOfRange),
             N::UserValid => self.matches(PseudoClass::UserValid),
@@ -710,6 +711,7 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
         set(PseudoClass::InterestSource, style::selector_parser::INTEREST_SOURCE);
         set(PseudoClass::InterestTarget, style::selector_parser::INTEREST_TARGET);
         set(PseudoClass::Granted, style::selector_parser::GRANTED);
+        set(PseudoClass::XrOverlay, style::selector_parser::XR_OVERLAY);
         if self.cx().popovers.contains(&self.i()) || self.matches(PseudoClass::PopoverOpen) {
             s |= ElementState::POPOVER_OPEN;
         }

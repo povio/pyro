@@ -1212,6 +1212,38 @@ impl<'a> Lookup<'a> {
         Lookup { doc, node, from }
     }
 
+    /// Lookup for a tree-scoped `@counter-style` name referenced by `list-style-type` on `node`
+    /// (CSS Shadow Parts / CSS Scoping): if the winning declaration came from an outer tree (e.g.
+    /// `::part()`), start lookup in that declaring tree rather than `node`'s shadow tree.
+    pub(crate) fn for_list_style_type(doc: &'a BaseDocument, node: NodeId) -> Self {
+        use style::properties::{LonghandId, PropertyDeclarationId};
+        let guard = doc.guard.read();
+        let mut cur = Some(node);
+        while let Some(id) = cur {
+            let n = &doc.nodes[id];
+            if let Some(style) = n.primary_styles() {
+                for rule_node in style.rules().self_and_ancestors() {
+                    if let Some(source) = rule_node.style_source() {
+                        if source.read(&guard).get(PropertyDeclarationId::Longhand(LonghandId::ListStyleType)).is_some() {
+                            let mut from = n.containing_shadow_host_id();
+                            let order = rule_node.cascade_level().shadow_order();
+                            if order.is_in_same_or_containing_tree() {
+                                let mut step = style::rule_tree::ShadowCascadeOrder::for_same_tree();
+                                while step < order {
+                                    step.inc();
+                                    from = from.and_then(|h| doc.nodes[h].containing_shadow_host_id());
+                                }
+                            }
+                            return Lookup { doc, node, from };
+                        }
+                    }
+                }
+            }
+            cur = n.parent;
+        }
+        Self::new(doc, node)
+    }
+
     /// The same lookup starting in the tree of shadow host `from` (`None`: the document).
     fn in_scope(&self, from: Option<NodeId>) -> Lookup<'a> {
         Lookup { from, ..*self }

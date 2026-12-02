@@ -222,8 +222,11 @@ pub struct Display(u16);
 impl Display {
     // Our u16 bits are used as follows: LOOOOOOOIIIIIIII
     pub const LIST_ITEM_MASK: u16 = 0b1000000000000000;
-    pub const OUTSIDE_MASK: u16 = 0b0001111100000000;
+    pub const OUTSIDE_MASK: u16 = 0b0000111100000000;
     pub const INSIDE_MASK: u16 = 0b0000000001111111;
+    /// pyro: `display: math` / `block math` (MathML Core): `inline flow` or `block flow` with this
+    /// bit on MathML elements (stripped to plain `flow` on non-MathML elements in StyleAdjuster).
+    pub const MATH_MASK: u16 = 0b0001000000000000;
     /// pyro: `display: ruby` / `block ruby` (CSS Ruby 1, as Blink parses them): `inline flow` or
     /// `block flow` with this bit. It changes only how the value parses and serializes: layout
     /// sees the inline or block box it says (blitz-dom finds `<ruby>` by tag name), and
@@ -402,6 +405,18 @@ impl Display {
     #[inline]
     pub const fn is_run_in(&self) -> bool {
         (self.0 & Self::RUN_IN_MASK) != 0
+    }
+
+    /// pyro: whether this is `display: math` or `block math` (see [`Self::MATH_MASK`]).
+    #[inline]
+    pub const fn is_pyro_math(&self) -> bool {
+        (self.0 & Self::MATH_MASK) != 0
+    }
+
+    /// pyro: this value without the math bit.
+    #[inline]
+    pub const fn without_math(&self) -> Self {
+        Self(self.0 & !Self::MATH_MASK)
     }
 
     /// pyro: whether this is `display: ruby` or `block ruby` (see [`Self::RUBY_MASK`]).
@@ -646,6 +661,10 @@ impl ToCss for Display {
         if self.is_run_in() {
             return dest.write_str("run-in");
         }
+        // pyro: see `Display::MATH_MASK`.
+        if self.is_pyro_math() {
+            return dest.write_str(if outside == DisplayOutside::Block { "block math" } else { "math" });
+        }
         // pyro: see `Display::RUBY_MASK`.
         if self.is_pyro_ruby() {
             return dest.write_str(if outside == DisplayOutside::Block { "block ruby" } else { "ruby" });
@@ -781,6 +800,9 @@ impl Parse for Display {
         });
         if got_list_item && (got_math || got_ruby || !inside.is_valid_for_list_item()) {
             return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        if got_math {
+            return Ok(Display(Display::new(outside, inside).0 | Display::MATH_MASK));
         }
         if got_ruby {
             return Ok(Display(Display::new(outside, inside).0 | Display::RUBY_MASK));

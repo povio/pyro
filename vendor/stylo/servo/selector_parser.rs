@@ -763,6 +763,9 @@ pub const INTEREST_TARGET: ElementState = ElementState::STALLED;
 /// pyro: the element state `:granted` matches.
 pub const GRANTED: ElementState = ElementState::SEEKING;
 
+/// pyro: the element state `:xr-overlay` matches (WebXR DOM Overlays Module).
+pub const XR_OVERLAY: ElementState = ElementState::MUTED;
+
 // pyro: `:active-view-transition` and `:active-view-transition-type()` (css-view-transitions-2): the
 // scope root (the document element, or the element of an element-scoped transition) while its view
 // transition is active. A Gecko-only bit Servo never sets stands for the state; the types the
@@ -849,6 +852,8 @@ pub enum NonTSPseudoClass {
     InterestTarget,
     /// pyro: `:granted`, a permission element whose permission is granted.
     Granted,
+    /// pyro: `:xr-overlay`, the active WebXR DOM overlay element.
+    XrOverlay,
     Open,
     Optional,
     OutOfRange,
@@ -991,6 +996,7 @@ impl ToCss for NonTSPseudoClass {
             Self::InterestSource => ":interest-source",
             Self::InterestTarget => ":interest-target",
             Self::Granted => ":granted",
+            Self::XrOverlay => ":xr-overlay",
             Self::PopoverOpen => ":popover-open",
             Self::ReadOnly => ":read-only",
             Self::ReadWrite => ":read-write",
@@ -1049,6 +1055,7 @@ impl NonTSPseudoClass {
             Self::InterestSource => INTEREST_SOURCE,
             Self::InterestTarget => INTEREST_TARGET,
             Self::Granted => GRANTED,
+            Self::XrOverlay => XR_OVERLAY,
             Self::PopoverOpen => ElementState::POPOVER_OPEN,
             Self::ReadOnly => ElementState::READONLY,
             Self::ReadWrite => ElementState::READWRITE,
@@ -1192,6 +1199,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "interest-source" => NonTSPseudoClass::InterestSource,
             "interest-target" => NonTSPseudoClass::InterestTarget,
             "granted" => NonTSPseudoClass::Granted,
+            "xr-overlay" => NonTSPseudoClass::XrOverlay,
             "read-only" => NonTSPseudoClass::ReadOnly,
             "read-write" => NonTSPseudoClass::ReadWrite,
             "required" => NonTSPseudoClass::Required,

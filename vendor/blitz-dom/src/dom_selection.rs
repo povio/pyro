@@ -80,6 +80,25 @@ impl BaseDocument {
             return None;
         }
         let NodeData::Text(data) = &node.data else {
+            if let Some(layout) = node.element_data().and_then(|el| el.inline_layout_data.as_deref()) {
+                if !layout.text.is_empty() && !node.children.is_empty() {
+                    let mut byte = 0usize;
+                    let limit = offset.min(node.children.len());
+                    for (i, &child_id) in node.children[..limit].iter().enumerate() {
+                        if let Some((_, range)) = layout.text_nodes.iter().find(|(tid, _)| *tid == child_id) {
+                            byte = range.end;
+                        } else if self.nodes.get(child_id).is_some_and(|c| c.is_line_break()) {
+                            let trailing_placeholder = i + 1 == node.children.len()
+                                && byte > 0
+                                && layout.text.as_bytes().get(byte - 1) == Some(&b'\n');
+                            if !trailing_placeholder && layout.text.as_bytes().get(byte) == Some(&b'\n') {
+                                byte += 1;
+                            }
+                        }
+                    }
+                    return Some((CaretPosition::Text { root: node_id, byte }, node_id));
+                }
+            }
             return Some((CaretPosition::Empty(node_id), node_id));
         };
         let element = node.parent?;

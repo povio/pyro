@@ -1996,7 +1996,11 @@ impl Layout {
                 // An ancestor that is the containing block of absolute descendants (a transform, filter,
                 // containment, `perspective`, `transform-style: preserve-3d` ...) is a candidate for any
                 // element, as Chromium's `CanContainAbsolutePositionObjects` (WPT offsetParent_element_test).
-                let holds_absolute = self.computed(dom, id).contains_absolute
+                let is_foreign_object = dom.element(id).ok().is_some_and(|e| {
+                    e.name.ns == markup5ever::ns!(svg) && e.name.local == local_name!("foreignObject")
+                });
+                let holds_absolute = is_foreign_object
+                    || self.computed(dom, id).contains_absolute
                     || self.style.stylo_style(dom, id).is_some_and(|style| {
                         style.get_box().transform_style == style::computed_values::transform_style::T::Preserve3d
                     });
@@ -2019,7 +2023,11 @@ impl Layout {
             if self.is_root_container(dom, a) {
                 return false;
             }
-            if self.computed(dom, a).contains_fixed {
+            if self.computed(dom, a).contains_fixed
+                || dom.element(a).ok().is_some_and(|e| {
+                    e.name.ns == markup5ever::ns!(svg) && e.name.local == local_name!("foreignObject")
+                })
+            {
                 return true;
             }
             ancestor = crate::style::flat_tree_parent_element(dom, i);

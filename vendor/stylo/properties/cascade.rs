@@ -600,6 +600,13 @@ fn tweak_when_ignoring_colors(
                 return;
             }
         },
+        PropertyDeclaration::CaretColor(ref caret) => {
+            if let crate::values::generics::color::GenericColorOrAuto::Color(ref color) = caret.0 {
+                if color.honored_in_forced_colors_mode(context, /* allow_transparent = */ false) {
+                    return;
+                }
+            }
+        },
         _ => {
             // We honor system colors more generally for all colors.
             //
