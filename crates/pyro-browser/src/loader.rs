@@ -1691,7 +1691,7 @@ fn navigation_redirect_stop(browser: &Browser, page: PageId) -> Option<std::sync
 fn hop_sink(hops: std::sync::Arc<NavigationHops>) -> pyro_net::ResponseSink {
     let mut redirect: Option<pyro_net::ResponseHead> = None;
     Box::new(move |event| match event {
-        pyro_net::ResponseEvent::Response(mut head) => {
+        pyro_net::ResponseEvent::Response(head) => {
             let is_followable_redirect = head.kind == pyro_net::ResponseKind::OpaqueRedirect
                 || (matches!(head.status.as_u16(), 301 | 302 | 303 | 307 | 308)
                     && head.headers.contains_key(pyro_net::http::header::LOCATION));

@@ -107,6 +107,7 @@ impl Browser {
             initiator_origin: None,
             purpose: None,
             parser_priority: false,
+            render_blocking: false,
             credentials: Some(credentials),
             post: None,
             url: source_url.to_string(),
