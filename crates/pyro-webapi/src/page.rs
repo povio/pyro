@@ -4398,7 +4398,21 @@ impl PageDom {
     }
 
     pub fn bfcache_blocking_reasons(&self) -> Vec<String> {
-        self.bfcache_reasons.borrow().clone()
+        let mut reasons = self.bfcache_reasons.borrow().clone();
+        // Desktop Chrome blocks BFCache when an `unload` listener is registered on Window (and
+        // the `unload` permissions policy allows it), firing `pagehide` (`persisted: false`)
+        // followed by `unload`.
+        let has_unload = {
+            let dom = self.dom.borrow();
+            self.window_keys.borrow().iter().any(|(_, k)| dom.has_listener_for(*k, "unload"))
+        };
+        if has_unload
+            && crate::permissions_policy::feature_allowed(self, "unload")
+            && !reasons.iter().any(|r| r == "unload-handler")
+        {
+            reasons.push("unload-handler".to_owned());
+        }
+        reasons
     }
 
     pub fn set_not_restored_reasons(&self, nrr: Option<crate::performance::NotRestoredReasons>) {
