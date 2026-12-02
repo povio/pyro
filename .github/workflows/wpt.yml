@@ -65,15 +65,11 @@ on:
 permissions:
   contents: read
 
-# Concurrency is per job, not per run, and nothing that started is cancelled:
-# - every job that runs on a shared runner (jsc, build, build-linux, and each test job: wpt, client, crashtest,
-#   reftest per shard, wpt-linux per shard) has its own group, wpt-<job>[-<shard>]-<PR or ref>, with
-#   cancel-in-progress false. GitHub keeps one running and one waiting job per group, and a newer push replaces the
-#   waiting one, so the newest commit always gets the next full run.
-# - Cancelling builds in progress (the first design) meant nothing finished while 3-4 workers pushed every 15-30
-#   minutes: each push cancelled the macOS build before its tests began, and no #399 run completed on 2026-11-18.
-# A run whose waiting jobs were replaced ends with its later jobs and gates skipped (they check that no needed job
-# was cancelled), not failed.
+# Cancel any superseded run for the same PR or branch immediately to free up runners.
+# Manual workflow_dispatch runs get a unique group so they neither cancel nor get cancelled by PR or main runs.
+concurrency:
+  group: wpt-${{ github.event_name == 'workflow_dispatch' && format('dispatch-{0}', github.run_id) || github.event.pull_request.number || github.ref }}
+  cancel-in-progress: true
 
 env:
   FULL: ${{ github.event_name == 'push' || (github.event_name == 'workflow_dispatch' && inputs.full) }}
@@ -187,9 +183,6 @@ jobs:
   jsc:
     needs: prepare
     if: needs.prepare.outputs.browser-cached != 'true' && needs.prepare.outputs.jsc-cached != 'true'
-    concurrency:
-      group: wpt-jsc-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
     uses: ./.github/workflows/jsc.yml
 
   build:
@@ -197,9 +190,6 @@ jobs:
     if: ${{ !cancelled() && !failure() && needs.prepare.outputs.browser-cached != 'true' }}
     # The self-hosted Apple Silicon runner (label lp-m1), as the jsc job.
     runs-on: lp-m1
-    concurrency:
-      group: wpt-build-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
     timeout-minutes: 45
     env:
       JSC_DIR: ${{ needs.prepare.outputs.jsc-dir }}
@@ -270,9 +260,6 @@ jobs:
     if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && needs.prepare.outputs.linux-baseline != 'true' && inputs.suites != 'reftest' && inputs.suites != 'crashtest' }}
     runs-on: lp-m1
     timeout-minutes: 30
-    concurrency:
-      group: wpt-wpt-${{ matrix.shard }}-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -341,9 +328,6 @@ jobs:
     if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && inputs.suites != 'reftest' && inputs.suites != 'crashtest' }}
     runs-on: lp-m1
     timeout-minutes: 25
-    concurrency:
-      group: wpt-client-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
     defaults:
       run:
         working-directory: packages/pyro
@@ -396,9 +380,6 @@ jobs:
     if: ${{ !cancelled() && !failure() && inputs.suites != 'reftest' && inputs.suites != 'crashtest' && (needs.prepare.outputs.system-jsc-baseline == 'true' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.prepare.outputs.linux-check == 'true') }}
     runs-on: lp-m1
     timeout-minutes: 60
-    concurrency:
-      group: wpt-system-jsc-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
     permissions:
       contents: read
       actions: read
@@ -630,9 +611,6 @@ jobs:
   jsc-linux-x64:
     needs: prepare
     if: needs.prepare.outputs.linux-check == 'true' || (needs.prepare.outputs.linux-browser-cached != 'true' && inputs.suites != 'reftest' && inputs.suites != 'crashtest')
-    concurrency:
-      group: wpt-jsc-linux-x64-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
     uses: ./.github/workflows/jsc-linux.yml
     with:
       arch: x64
@@ -640,9 +618,6 @@ jobs:
   jsc-linux-arm64:
     needs: prepare
     if: needs.prepare.outputs.linux-check == 'true'
-    concurrency:
-      group: wpt-jsc-linux-arm64-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
     uses: ./.github/workflows/jsc-linux.yml
     with:
       arch: arm64
@@ -650,9 +625,6 @@ jobs:
   linux-x64:
     needs: [prepare, jsc-linux-x64]
     if: needs.prepare.outputs.linux-check == 'true'
-    concurrency:
-      group: wpt-linux-native-x64-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
     uses: ./.github/workflows/linux-build.yml
     with:
       arch: x64
@@ -662,9 +634,6 @@ jobs:
   linux-arm64:
     needs: [prepare, jsc-linux-arm64]
     if: needs.prepare.outputs.linux-check == 'true'
-    concurrency:
-      group: wpt-linux-native-arm64-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
     uses: ./.github/workflows/linux-build.yml
     with:
       arch: arm64
@@ -686,9 +655,6 @@ jobs:
     # fails. The browser then carries ICU 74 beside it (bundle-icu-linux.sh).
     runs-on: ubuntu-24.04
     timeout-minutes: 90
-    concurrency:
-      group: wpt-build-linux-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
     env:
       CC: clang
       CXX: clang++
@@ -753,9 +719,6 @@ jobs:
     if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && inputs.suites != 'reftest' && inputs.suites != 'crashtest' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
-    concurrency:
-      group: wpt-linux-${{ matrix.shard }}-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -921,9 +884,6 @@ jobs:
     if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && needs.prepare.outputs.reftest-shards != '[]' }}
     runs-on: ${{ needs.prepare.outputs.reftest-runner }}
     timeout-minutes: 30
-    concurrency:
-      group: wpt-reftest-${{ matrix.shard }}-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
     strategy:
       fail-fast: false
       matrix:
@@ -1090,9 +1050,6 @@ jobs:
     if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && inputs.suites != 'testharness' && inputs.suites != 'reftest' }}
     runs-on: lp-m1
     timeout-minutes: 30
-    concurrency:
-      group: wpt-crashtest-${{ github.event.pull_request.number || github.ref }}
-      cancel-in-progress: false
     permissions:
       contents: read
       pull-requests: read # the wpt-accept-loss label
