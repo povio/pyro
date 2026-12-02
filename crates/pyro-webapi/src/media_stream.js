@@ -782,7 +782,11 @@
       return copyConstraints(trackOf(this, 'getConstraints').constraints);
     }
     getSettings() {
-      return O.assign({}, trackOf(this, 'getSettings').settings);
+      const st = trackOf(this, 'getSettings');
+      if (st.source && st.source.extra && st.source.extra.canvas && st.source.settings) {
+        return O.assign({}, st.settings, st.source.settings());
+      }
+      return O.assign({}, st.settings);
     }
     applyConstraints(constraints = {}) {
       let st;

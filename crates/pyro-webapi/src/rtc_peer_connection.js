@@ -1016,6 +1016,32 @@
     'L2T2_KEY_SHIFT', 'L2T3_KEY_SHIFT', 'L3T2_KEY_SHIFT', 'L3T3_KEY_SHIFT',
   ]);
   const PRIORITIES = ['very-low', 'low', 'medium', 'high'];
+  const codecMatches = (kind, a, b) => {
+    const bMime = b.mimeType !== undefined ? b.mimeType : `${kind}/${b.name}`;
+    const bClock = b.clockRate !== undefined ? b.clockRate : b.clock;
+    const bChan = b.channels;
+    const bFmtp = b.sdpFmtpLine !== undefined ? b.sdpFmtpLine : b.fmtp;
+    if (String(a.mimeType || '').toLowerCase() !== String(bMime || '').toLowerCase()) return false;
+    if (a.clockRate !== bClock) return false;
+    if (kind === 'audio' && (a.channels || 1) !== (bChan || 1)) return false;
+    if ((a.sdpFmtpLine || '') !== (bFmtp || '')) return false;
+    return true;
+  };
+  const pruneEncodingCodecs = (T) => {
+    if (!T || !T.sender || !T.sender.encodings) return;
+    for (const enc of T.sender.encodings) {
+      if (enc.codec && !T.currentCodecs.some((c) => codecMatches(T.kind, enc.codec, c))) {
+        delete enc.codec;
+      }
+    }
+  };
+  const validateScaleResolutionDownTo = (encs, what, errName) => {
+    const active = encs.filter((e) => e.active !== false);
+    const withTo = active.filter((e) => e.scaleResolutionDownTo !== undefined);
+    if (withTo.length > 0 && withTo.length < active.length) {
+      throw dom(`${what}: scaleResolutionDownTo must be set on all active encodings or none.`, errName);
+    }
+  };
   const readEncoding = (e, what, kind, init) => {
     e = toDict(e, what);
     const out = {};
@@ -1046,8 +1072,8 @@
       const r = toDict(e.scaleResolutionDownTo, what);
       const mw = r.maxWidth !== undefined ? toUnsigned(r.maxWidth, 32, what, true) : undefined;
       const mh = r.maxHeight !== undefined ? toUnsigned(r.maxHeight, 32, what, true) : undefined;
-      if ((mw !== undefined && mw === 0) || (mh !== undefined && mh === 0)) {
-        throw new RangeErrorC(`${what}: scaleResolutionDownTo dimensions must be positive.`);
+      if ((mw === undefined && mh === undefined) || (mw !== undefined && mw === 0) || (mh !== undefined && mh === 0)) {
+        throw dom(`${what}: scaleResolutionDownTo dimensions must be positive.`, init ? 'OperationError' : 'InvalidModificationError');
       }
       out.scaleResolutionDownTo = {};
       if (mw !== undefined) out.scaleResolutionDownTo.maxWidth = mw;
@@ -1063,6 +1089,15 @@
     if (e.priority !== undefined) out.priority = toEnum(e.priority, PRIORITIES, what);
     if (e.networkPriority !== undefined) out.networkPriority = toEnum(e.networkPriority, PRIORITIES, what);
     if (e.adaptivePtime !== undefined) out.adaptivePtime = !!e.adaptivePtime;
+    if (e.codec !== undefined) {
+      const c = toDict(e.codec, what);
+      const caps = capabilities(kind, 'send').codecs;
+      const matched = caps.find((cap) => codecMatches(kind, c, cap));
+      if (!matched) {
+        throw dom(`${what}: Unsupported codec '${c.mimeType}'.`, init ? 'OperationError' : 'InvalidModificationError');
+      }
+      out.codec = copyCodec(matched);
+    }
     return out;
   };
   const defaultEncodings = (kind) => [kind === 'video' ? { active: true, scaleResolutionDownBy: 1 } : { active: true, adaptivePtime: false }];
@@ -1147,6 +1182,17 @@
           }
         }
         // Validate the new values before anything is applied; the lastReturned parameters are consumed.
+        validateScaleResolutionDownTo(newEncs, what, 'InvalidModificationError');
+        for (const e of newEncs) {
+          if (e.codec !== undefined) {
+            if (T.codecPrefs && T.codecPrefs.length && !T.codecPrefs.some((c) => codecMatches(S.kind, e.codec, c))) {
+              throw dom(`${what}: Selected codec is not in codec preferences.`, 'InvalidModificationError');
+            }
+            if (T.currentCodecs && T.currentCodecs.length && !T.currentCodecs.some((c) => codecMatches(S.kind, e.codec, c))) {
+              throw dom(`${what}: Selected codec is not negotiated.`, 'InvalidModificationError');
+            }
+          }
+        }
         S.lastReturned = null;
         S.degradation = degradation;
         newEncs.forEach((e, i) => {
@@ -1381,24 +1427,19 @@
   const scaledDims = (w, h, enc) => {
     let tw = w || 640, th = h || 480;
     if (enc) {
-      if (enc.scaleResolutionDownBy && enc.scaleResolutionDownBy > 1) {
+      if (enc.scaleResolutionDownTo) {
+        const mw = enc.scaleResolutionDownTo.maxWidth !== undefined ? enc.scaleResolutionDownTo.maxWidth : Infinity;
+        const mh = enc.scaleResolutionDownTo.maxHeight !== undefined ? enc.scaleResolutionDownTo.maxHeight : Infinity;
+        const longSrc = MathC.max(tw, th);
+        const shortSrc = MathC.min(tw, th);
+        const longMax = MathC.max(mw, mh);
+        const shortMax = MathC.min(mw, mh);
+        const r = MathC.min(1, longMax / longSrc, shortMax / shortSrc);
+        tw = MathC.max(1, MathC.round(tw * r));
+        th = MathC.max(1, MathC.round(th * r));
+      } else if (enc.scaleResolutionDownBy && enc.scaleResolutionDownBy > 1) {
         tw = MathC.max(1, MathC.floor(tw / enc.scaleResolutionDownBy));
         th = MathC.max(1, MathC.floor(th / enc.scaleResolutionDownBy));
-      }
-      if (enc.scaleResolutionDownTo) {
-        const mw = enc.scaleResolutionDownTo.maxWidth;
-        const mh = enc.scaleResolutionDownTo.maxHeight;
-        if (mw && mh) {
-          const r = MathC.min(1, mw / tw, mh / th);
-          tw = MathC.max(1, MathC.floor(tw * r));
-          th = MathC.max(1, MathC.floor(th * r));
-        } else if (mw && tw > mw) {
-          th = MathC.max(1, MathC.floor(th * (mw / tw)));
-          tw = mw;
-        } else if (mh && th > mh) {
-          tw = MathC.max(1, MathC.floor(tw * (mh / th)));
-          th = mh;
-        }
       }
     }
     return [tw, th];
@@ -2557,7 +2598,19 @@
     return out.join('\r\n');
   };
   // ---- In-process loopback ICE / DTLS / SCTP / RTP transport ----------------------------------
-  const loopbackPeers = new Set();
+  let loopbackPeers;
+  try {
+    if (globalThis.top && globalThis.top.__pyroRtcLoopbackPeers) {
+      loopbackPeers = globalThis.top.__pyroRtcLoopbackPeers;
+    } else if (globalThis.top) {
+      loopbackPeers = new Set();
+      O.defineProperty(globalThis.top, '__pyroRtcLoopbackPeers', { value: loopbackPeers, configurable: true });
+    } else {
+      loopbackPeers = new Set();
+    }
+  } catch (_) {
+    loopbackPeers = new Set();
+  }
   let nextLoopbackPort = 50000;
   let nextSsrc = 100000;
   const hexToArrayBuffer = (hex) => {
@@ -2996,92 +3049,94 @@
     const qRem = extractRemoteCreds(Q);
     const fpOk = (!pRem.fp || (Q.cert && pRem.fp === Q.cert.fingerprint.toUpperCase()))
       && (!qRem.fp || (P.cert && qRem.fp === P.cert.fingerprint.toUpperCase()));
-    const bringUp = (A, B) => {
+    const bringUp = (A, B) => bringUpPeer(A, B, fpOk);
+    task(() => {
+      bringUp(P, Q);
+      if (Q.bringUpSelf) Q.bringUpSelf(P, fpOk);
+      else bringUp(Q, P);
+    });
+  };
+  const bringUpPeer = (A, B, fpOk) => {
+    if (A.closed) return;
+    for (const [mid, t] of A.transports) {
+      const ice = iceTransports.get(t.ice);
+      if (ice.state === 'new') {
+        ice.state = 'checking';
+        fire(t.ice, new EventC('statechange'));
+      }
+    }
+    if (A.iceConnectionState === 'new') {
+      A.iceConnectionState = 'checking';
+      fire(A.obj, new EventC('iceconnectionstatechange'));
+    }
+    if (A.connectionState === 'new') {
+      A.connectionState = 'connecting';
+      fire(A.obj, new EventC('connectionstatechange'));
+    }
+    task(() => {
       if (A.closed) return;
       for (const [mid, t] of A.transports) {
         const ice = iceTransports.get(t.ice);
-        if (ice.state === 'new') {
-          ice.state = 'checking';
-          fire(t.ice, new EventC('statechange'));
+        const dtls = dtlsTransports.get(t.dtls);
+        const lCand = ice.localCandidates[0] || new RTCIceCandidate({
+          candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${A.port} typ host generation 0 ufrag ${A.ufrag}`,
+          sdpMid: mid, sdpMLineIndex: 0, usernameFragment: A.ufrag,
+        });
+        if (!ice.localCandidates.length) ice.localCandidates.push(lCand);
+        const rType = A.remoteCandidates.length > 0 ? 'host' : 'prflx';
+        const rCand = ice.remoteCandidates[0] || new RTCIceCandidate({
+          candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${B.port} typ ${rType} generation 0 ufrag ${B.ufrag}`,
+          sdpMid: mid, sdpMLineIndex: 0, usernameFragment: B.ufrag,
+        });
+        if (!ice.remoteCandidates.length) ice.remoteCandidates.push(rCand);
+        ice.selectedPair = { local: lCand, remote: rCand };
+        ice.pairChanges++;
+        fire(t.ice, new EventC('selectedcandidatepairchange'));
+        ice.state = 'connected';
+        fire(t.ice, new EventC('statechange'));
+        if (!fpOk) {
+          dtls.state = 'failed';
+          fire(t.dtls, new EventC('statechange'));
+          continue;
+        }
+        if (dtls.state === 'new') {
+          dtls.state = 'connecting';
+          fire(t.dtls, new EventC('statechange'));
         }
       }
-      if (A.iceConnectionState === 'new') {
-        A.iceConnectionState = 'checking';
-        fire(A.obj, new EventC('iceconnectionstatechange'));
-      }
-      if (A.connectionState === 'new') {
-        A.connectionState = 'connecting';
+      if (!fpOk) {
+        A.connectionState = 'failed';
         fire(A.obj, new EventC('connectionstatechange'));
+        return;
+      }
+      if (A.iceConnectionState !== 'connected') {
+        A.iceConnectionState = 'connected';
+        fire(A.obj, new EventC('iceconnectionstatechange'));
       }
       task(() => {
         if (A.closed) return;
-        for (const [mid, t] of A.transports) {
-          const ice = iceTransports.get(t.ice);
+        for (const [, t] of A.transports) {
           const dtls = dtlsTransports.get(t.dtls);
-          const lCand = ice.localCandidates[0] || new RTCIceCandidate({
-            candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${A.port} typ host generation 0 ufrag ${A.ufrag}`,
-            sdpMid: mid, sdpMLineIndex: 0, usernameFragment: A.ufrag,
-          });
-          if (!ice.localCandidates.length) ice.localCandidates.push(lCand);
-          const rType = A.remoteCandidates.length > 0 ? 'host' : 'prflx';
-          const rCand = ice.remoteCandidates[0] || new RTCIceCandidate({
-            candidate: `candidate:1 1 udp 2122260223 127.0.0.1 ${B.port} typ ${rType} generation 0 ufrag ${B.ufrag}`,
-            sdpMid: mid, sdpMLineIndex: 0, usernameFragment: B.ufrag,
-          });
-          if (!ice.remoteCandidates.length) ice.remoteCandidates.push(rCand);
-          ice.selectedPair = { local: lCand, remote: rCand };
-          ice.pairChanges++;
-          fire(t.ice, new EventC('selectedcandidatepairchange'));
-          ice.state = 'connected';
-          fire(t.ice, new EventC('statechange'));
-          if (!fpOk) {
-            dtls.state = 'failed';
-            fire(t.dtls, new EventC('statechange'));
-            continue;
-          }
-          if (dtls.state === 'new') {
-            dtls.state = 'connecting';
+          if (B.cert) dtls.remoteCerts = [hexToArrayBuffer(B.cert.der)];
+          if (dtls.state !== 'connected') {
+            dtls.state = 'connected';
             fire(t.dtls, new EventC('statechange'));
           }
         }
-        if (!fpOk) {
-          A.connectionState = 'failed';
-          fire(A.obj, new EventC('connectionstatechange'));
-          return;
-        }
-        if (A.iceConnectionState !== 'connected') {
-          A.iceConnectionState = 'connected';
-          fire(A.obj, new EventC('iceconnectionstatechange'));
-        }
-        task(() => {
-          if (A.closed) return;
-          for (const [, t] of A.transports) {
-            const dtls = dtlsTransports.get(t.dtls);
-            if (B.cert) dtls.remoteCerts = [hexToArrayBuffer(B.cert.der)];
-            if (dtls.state !== 'connected') {
-              dtls.state = 'connected';
-              fire(t.dtls, new EventC('statechange'));
-            }
+        A.connected = true;
+        A.connectionState = 'connected';
+        fire(A.obj, new EventC('connectionstatechange'));
+        if (A.sctp) {
+          const s = sctpTransports.get(A.sctp);
+          if (s.state !== 'connected') {
+            s.state = 'connected';
+            s.maxChannels = 65535;
+            fire(A.sctp, new EventC('statechange'));
           }
-          A.connected = true;
-          A.connectionState = 'connected';
-          fire(A.obj, new EventC('connectionstatechange'));
-          if (A.sctp) {
-            const s = sctpTransports.get(A.sctp);
-            if (s.state !== 'connected') {
-              s.state = 'connected';
-              s.maxChannels = 65535;
-              fire(A.sctp, new EventC('statechange'));
-            }
-            openDataChannels(A);
-          }
-          syncMediaTracks(A);
-        });
+          openDataChannels(A);
+        }
+        syncMediaTracks(A);
       });
-    };
-    task(() => {
-      bringUp(P, Q);
-      bringUp(Q, P);
     });
   };
 
@@ -3342,6 +3397,7 @@
         T.currentDirection = e.direction;
         if (sendOf(e.direction)) T.currentDirectionWasSending = true;
         T.currentCodecs = e.codecs;
+        pruneEncodingCodecs(T);
         T.currentExts = e.exts.map((x) => ({ uri: x.uri, id: x.id, direction: x.direction }));
         const rs = remote && remote.parsed.sections.find((x) => x.mid === T.mid);
         T.reducedSize = !!(rs && rs.rtcpRsize);
@@ -3525,6 +3581,7 @@
         T.currentDirection = reverseDir(ad);
         if (sendOf(T.currentDirection)) T.currentDirectionWasSending = true;
         T.currentCodecs = s.codecs.map((c) => ({ name: c.name, clock: c.clock, channels: c.channels, fmtp: c.fmtp, pt: c.pt, fb: c.fb }));
+        pruneEncodingCodecs(T);
         T.currentExts = s.extmaps.map((x) => ({ uri: x.uri, id: x.id, direction: x.direction }));
         T.reducedSize = s.rtcpRsize;
         if (s.rids && s.rids.length && T.sender.encodings.some((x) => x.rid !== undefined)) {
@@ -3777,7 +3834,20 @@
           if (tr.sender.track) outObj.mediaSourceId = msId;
           if (P.connected) outObj.remoteId = remInId;
           if (tr.kind === 'video') outObj.encodingIndex = i;
-          if (codecId) { outObj.codecId = codecId; codecReferenced = true; }
+          let encCodecId = codecId;
+          if (encs[i].codec && tr.currentCodecs && tr.currentCodecs.length) {
+            const mc = tr.currentCodecs.find((c) => codecMatches(tr.kind, encs[i].codec, c));
+            if (mc) {
+              encCodecId = 'C' + tr.mid + '_' + mc.pt;
+              if (!m.has(encCodecId)) {
+                const co = { id: encCodecId, timestamp: ts, type: 'codec', payloadType: mc.pt, transportId: tid, mimeType: tr.kind + '/' + mc.name, clockRate: mc.clock };
+                if (mc.channels) co.channels = mc.channels;
+                if (mc.fmtp) co.sdpFmtpLine = mc.fmtp;
+                put(co);
+              }
+            }
+          }
+          if (encCodecId) { outObj.codecId = encCodecId; if (encCodecId === codecId) codecReferenced = true; }
           if (encs[i].rid !== undefined) outObj.rid = encs[i].rid;
           if (encs[i].scalabilityMode !== undefined) outObj.scalabilityMode = encs[i].scalabilityMode;
           if (tr.kind === 'video') {
@@ -3905,6 +3975,8 @@
       };
       P.remoteMids = () => remoteMidsOf(P);
       P.recyclable = (i) => recyclable(P, i);
+      P.bringUpSelf = (B, fpOk) => bringUpPeer(P, B, fpOk);
+      P.syncMediaSelf = () => syncMediaTracks(P);
       if (!blockedByAllowlist) loopbackPeers.add(P);
       pcs.set(this, P);
     }
@@ -4302,7 +4374,7 @@
           }
         }
         if (new Set(rids.filter((r) => r !== undefined)).size !== rids.filter((r) => r !== undefined).length) throw new TypeErrorC(`${what}: Duplicate rid.`);
-        if (encodings.length > 1 && rids.some((r) => r === undefined)) throw new TypeErrorC(`${what}: Multiple encodings need rids.`);
+        validateScaleResolutionDownTo(encodings, what, 'OperationError');
         if (encodings.length === 0) encodings = null;
         else if (kind === 'audio') encodings = encodings.slice(0, 1);
         else encodings = encodings.slice(0, 10);
