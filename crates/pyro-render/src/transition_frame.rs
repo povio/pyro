@@ -50,6 +50,28 @@ fn with_doc(doc: &mut BaseDocument, path: &[NodeId], action: impl FnOnce(&mut Ba
 }
 
 impl Resolved {
+    pub(super) fn depth(&self) -> usize {
+        self.path.len()
+    }
+
+    pub(super) fn capture_with_allowance(
+        &mut self,
+        doc: &mut BaseDocument,
+        allowance: &mut pyro_dom::geometry::TransitionAllowance,
+        recordings: &mut usize,
+        threshold: Option<u8>,
+    ) {
+        with_doc(doc, &self.path, |doc| {
+            if allowance.work == 0 || allowance.pixels == 0 {
+                self.live = Default::default();
+                return;
+            }
+            let phases: Vec<_> = self.frame.new.iter().zip(&self.targets).filter_map(|(item, target)| target.map(|_| super::transition_phase(item.transform))).collect();
+            let transforms: Vec<_> = self.frame.new.iter().zip(&self.targets).filter_map(|(item, target)| target.map(|_| item.transform)).collect();
+            self.live = record_live(doc, &self.targets, &phases, &transforms, allowance, recordings, threshold).unwrap_or_default();
+        });
+    }
+
     pub(super) fn capture(&mut self, doc: &mut BaseDocument, recordings: &mut usize, threshold: Option<u8>) {
         with_doc(doc, &self.path, |doc| {
             self.live = self.frame.job.as_ref().and_then(|job| {
@@ -133,6 +155,59 @@ impl Resolved {
 
     pub(super) fn clear(&self, doc: &mut BaseDocument) {
         if self.installed { with_doc(doc,&self.path,|doc| {doc.transition_paint = None; doc.clear_transition_tree(self.origin);}); }
+    }
+}
+
+/// Captures live `::view-transition-new(...)` rasters and installs transition pseudo-trees
+/// deepest-frame-first so an ancestor frame's capture paints child iframes with their own active
+/// view transitions already installed (CSS View Transitions 1).
+pub(super) fn apply_transitions(
+    doc: &mut BaseDocument,
+    transitions: &mut [Resolved],
+    recordings: &mut usize,
+    threshold: Option<u8>,
+) {
+    let Some(max_depth) = transitions.iter().map(Resolved::depth).max() else {
+        return;
+    };
+    for depth in (0..=max_depth).rev() {
+        for transition in transitions.iter_mut() {
+            if transition.depth() == depth {
+                transition.capture(doc, recordings, threshold);
+            }
+        }
+        for transition in transitions.iter_mut() {
+            if transition.depth() == depth {
+                transition.install(doc);
+            }
+        }
+    }
+}
+
+/// Same as [`apply_transitions`], charging child-frame live captures against an explicit
+/// `allowance` (used during a parent document's old-state capture, which already holds the
+/// page's transition quota lease).
+pub(super) fn apply_transitions_with_allowance(
+    doc: &mut BaseDocument,
+    transitions: &mut [Resolved],
+    allowance: &mut pyro_dom::geometry::TransitionAllowance,
+    recordings: &mut usize,
+    threshold: Option<u8>,
+) {
+    let Some(max_depth) = transitions.iter().map(Resolved::depth).max() else {
+        return;
+    };
+    for depth in (0..=max_depth).rev() {
+        for transition in transitions.iter_mut() {
+            if transition.depth() == depth {
+                transition.capture_with_allowance(doc, allowance, recordings, threshold);
+            }
+        }
+        for transition in transitions.iter_mut() {
+            if transition.depth() == depth {
+                transition.install(doc);
+            }
+        }
     }
 }
 

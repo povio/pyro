@@ -1429,7 +1429,18 @@ impl GeometrySource for BlitzGeometry {
     }
 
     fn capture_transition(&self, root: u64, old: bool, pixels: u64, work: &mut u64) -> Option<Vec<pyro_dom::geometry::TransitionBox>> {
-        RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.capture_transition_budgeted(self.page, root, old, pixels, work, &mut 0)?.into_iter().map(|item| pyro_dom::geometry::TransitionBox {
+        self.capture_transition_with_frames(root, old, pixels, work, &[])
+    }
+
+    fn capture_transition_with_frames(
+        &self,
+        root: u64,
+        old: bool,
+        pixels: u64,
+        work: &mut u64,
+        child_transitions: &[pyro_dom::geometry::TransitionFrame],
+    ) -> Option<Vec<pyro_dom::geometry::TransitionBox>> {
+        RENDERER.with(|renderer| Some(renderer.try_borrow_mut().ok()?.as_mut()?.capture_transition_budgeted_with_frames(self.page, root, old, pixels, work, &mut 0, child_transitions)?.into_iter().map(|item| pyro_dom::geometry::TransitionBox {
             key: item.key, name: item.name, size: item.size, transform: item.transform, ink: item.ink, rgba: item.image.map(|image| Arc::new(image.data)), group_styles: item.group_styles, group_classes: item.group_classes,
         }).collect()))
     }

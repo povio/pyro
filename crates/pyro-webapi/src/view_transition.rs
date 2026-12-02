@@ -175,6 +175,11 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         let dom = page.dom.borrow();
         if page.is_hidden() || !dom.is_connected(root.id).unwrap_or(false) { attempt.failed(work); return Ok(s.boolean(false)); }
         drop(dom);
+        let child_transitions = if old {
+            page.hooks().map(|h| h.refresh_transition_frame_documents()).unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let Some(source) = pyro_raster::capture::scope(&mut work, |_| {
             let layout = page.layout();
             layout.synced_geometry_source(&page.dom.borrow()).cloned()
@@ -184,7 +189,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         // non-atomic inline, `display: contents`, an internal table box but a cell) fails both of
         // its captures (Chrome; WPT `scoped/element-scoped-containment-invalid-state`).
         if scope.id == root.id && !source.layout_containment_eligible(key) { attempt.failed(work); return Ok(s.boolean(false)); }
-        let result = source.capture_transition(key, old, attempt.pixels, &mut work);
+        let result = source.capture_transition_with_frames(key, old, attempt.pixels, &mut work, &child_transitions);
         let Some(boxes) = result else { attempt.failed(work); return Ok(s.boolean(false)); };
         if boxes.iter().any(|item| others.contains(&item.key)) { attempt.failed(work); return Ok(s.boolean(false)); }
         if old {

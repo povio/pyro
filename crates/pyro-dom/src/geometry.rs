@@ -810,6 +810,16 @@ pub trait GeometrySource {
     /// an element-scoped view transition must.
     fn layout_containment_eligible(&self, _key: u64) -> bool { true }
     fn capture_transition(&self, _root: u64, _old: bool, _pixels: u64, _work: &mut u64) -> Option<Vec<TransitionBox>> { Some(Vec::new()) }
+    fn capture_transition_with_frames(
+        &self,
+        root: u64,
+        old: bool,
+        pixels: u64,
+        work: &mut u64,
+        _child_transitions: &[TransitionFrame],
+    ) -> Option<Vec<TransitionBox>> {
+        self.capture_transition(root, old, pixels, work)
+    }
     /// Brings the engine's layout up to the document; the other queries
     /// answer from it.
     fn sync(&self, dom: &Dom, layout: &Layout);

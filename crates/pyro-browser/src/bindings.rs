@@ -229,6 +229,15 @@ impl PageHooks for Hooks {
         crate::update_same_origin_frame_documents_of(&host, top.as_ref(), self.page, owners);
     }
 
+    fn refresh_transition_frame_documents(&self) -> Vec<pyro_dom::geometry::TransitionFrame> {
+        let Some(host) = self.frames.upgrade() else { return Vec::new() };
+        if !host.matches(self.page, &self.loader) {
+            return Vec::new();
+        }
+        let top = host.page_dom(FrameKey { page: self.page.page, child: None });
+        crate::update_descendant_frame_documents_of(&host, top.as_ref(), self.page)
+    }
+
     fn frame_detached(&self) -> bool {
         // Only a child frame can leave its page.
         self.page.child.is_some()
