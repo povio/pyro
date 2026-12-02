@@ -174,7 +174,7 @@ pub(super) fn size_of(page: &PageDom, c: &Candidate, viewport: (f64, f64)) -> Op
     let covers_viewport = c.area >= viewport.0 * viewport.1 && viewport.0 * viewport.1 > 0.0;
     let size = match c.kind {
         Kind::Svg | Kind::Canvas => return None,
-        Kind::Text => {
+        Kind::Text | Kind::UaShadowText => {
             let dom = page.dom.borrow();
             let layout = page.layout();
             let style = |name: &str| layout.computed_style_value(&dom, c.node, name);
@@ -208,7 +208,7 @@ pub(super) fn size_of(page: &PageDom, c: &Candidate, viewport: (f64, f64)) -> Op
 
 /// What an entry holds, shared by the wrappers of every realm.
 pub struct LcpEntry {
-    node: NodeRef,
+    node: Option<NodeRef>,
     id: String,
     url: String,
     pub(super) size: f64,
@@ -247,7 +247,10 @@ impl JsClass for LargestContentfulPaint {
         def.getter("size", |s, d| Ok(s.number(d.entry.size)));
         def.getter("id", |s, d| Ok(s.string(&d.entry.id)));
         def.getter("url", |s, d| Ok(s.string(&d.entry.url)));
-        def.getter("element", |s, d| d.entry.node.element(s));
+        def.getter("element", |s, d| match &d.entry.node {
+            Some(node) => node.element(s),
+            None => Ok(s.null()),
+        });
         // PaintTimingMixin.
         def.getter("paintTime", |s, d| Ok(s.number(d.entry.paint_time)));
         def.getter("presentationTime", |s, d| Ok(d.entry.presentation_time.map_or(s.null(), |t| s.number(t))));
@@ -289,12 +292,16 @@ impl TimelineEntry for LcpTimingEntry {
 /// `largest-contentful-paint` entry holds, and Interaction Contentful Paint's `largestContentfulPaint`.
 /// `None` when its element is gone.
 pub(super) fn make_entry(page: &Rc<PageDom>, frame: &FrameInfo, c: &Candidate, size: f64) -> Option<Rc<LcpEntry>> {
-    let image = c.kind != Kind::Text;
+    let image = !matches!(c.kind, Kind::Text | Kind::UaShadowText);
     let source = if image { c.url.as_deref() } else { None };
     let url = source.map(|u| if u.starts_with("data:") { u.chars().take(100).collect::<String>() } else { u.to_owned() });
     let (render_time, paint_time, presentation_time) = render_times(page, frame, source, c.load_time);
-    let id = page.dom.borrow().get_attribute(c.node, "id").ok().flatten().unwrap_or("").to_owned();
-    let node = NodeRef::new(page, c.node)?;
+    let (node, id) = if c.kind == Kind::UaShadowText {
+        (None, String::new())
+    } else {
+        let id = page.dom.borrow().get_attribute(c.node, "id").ok().flatten().unwrap_or("").to_owned();
+        (Some(NodeRef::new(page, c.node)?), id)
+    };
     Some(Rc::new(LcpEntry {
         node,
         id,

@@ -357,6 +357,7 @@ impl Browser {
                     requires: rule.requires.clone(),
                     expects_no_vary_search: rule.expects_no_vary_search.clone(),
                     target_hint: rule.target_hint,
+                    form_submission: rule.form_submission,
                 });
             }
         }

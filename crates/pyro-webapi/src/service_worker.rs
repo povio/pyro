@@ -1089,6 +1089,13 @@ impl LoadRoute {
         self.resulting_client_id = String::new();
         self
     }
+
+    /// Sets `FetchEvent.clientId` to the initiating document's client id while keeping
+    /// `resultingClientId` intact (for top-level navigations from an existing document).
+    pub fn with_initiator_client(mut self, initiator: &Rc<PageDom>) -> Self {
+        self.client_id = client_id(initiator).unwrap_or_default();
+        self
+    }
 }
 
 /// The scopes of the context's registrations with an active worker that a navigation to a URL
@@ -1100,7 +1107,7 @@ pub fn prefetch_redirect_stop(services: &ContextServices) -> pyro_net::PrefetchR
         .filter(|r| !r.uninstalling.get() && r.site == SiteContext::SameSite && r.active.borrow().is_some())
         .map(|r| (r.partition.clone(), r.scope.clone()))
         .collect();
-    pyro_net::PrefetchRedirectStop { scopes, navigation: false, site_bound: false, initiator_site: None, initiator_origin: None }
+    pyro_net::PrefetchRedirectStop { scopes, navigation: false, site_bound: false, initiator_site: None, speculation_tags: None, initiator_origin: None }
 }
 
 /// The scopes of the context's registrations with an active worker, for the redirects of a
@@ -1113,7 +1120,7 @@ pub fn navigation_redirect_stop(services: &ContextServices) -> pyro_net::Prefetc
         .filter(|r| !r.uninstalling.get() && r.active.borrow().is_some())
         .map(|r| (r.partition.clone(), r.scope.clone()))
         .collect();
-    pyro_net::PrefetchRedirectStop { scopes, navigation: true, site_bound: false, initiator_site: None, initiator_origin: None }
+    pyro_net::PrefetchRedirectStop { scopes, navigation: true, site_bound: false, initiator_site: None, speculation_tags: None, initiator_origin: None }
 }
 
 /// A request of an `<embed>` or `<object>` (their content, a document included): the browser

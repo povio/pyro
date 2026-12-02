@@ -3956,6 +3956,7 @@
     constructor(configuration = {}) {
       super();
       const config = readConfiguration(configuration, "Failed to construct 'RTCPeerConnection'", null);
+      if (native.noteRtc) native.noteRtc();
       const blockedByAllowlist = native.checkWebRtcAllowlist();
       if (blockedByAllowlist) config.iceServers = [];
       if (livePcs >= MAX_PEER_CONNECTIONS) throw dom("Failed to construct 'RTCPeerConnection': too many peer connections in this page.", 'OperationError');

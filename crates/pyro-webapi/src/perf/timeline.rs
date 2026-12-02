@@ -220,12 +220,19 @@ impl TimelineBuffers {
 
     /// The entry types the observers of `s`'s realm observe now.
     pub(crate) fn set_observed(&self, s: &Scope<'_>, types: Vec<String>) {
+        let observes_shift = types.iter().any(|t| t == "layout-shift");
         let id = s.realm_id();
         let mut observed = self.observed.borrow_mut();
         if types.is_empty() {
             observed.remove(&id);
         } else {
             observed.insert(id, types);
+        }
+        drop(observed);
+        if observes_shift {
+            if let Ok(page) = crate::target::page_of(s) {
+                super::shift::ensure_baseline(&page);
+            }
         }
     }
 

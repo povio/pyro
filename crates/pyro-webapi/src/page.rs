@@ -452,6 +452,12 @@ pub struct PageDom {
     available_images: RefCell<Vec<((String, u8), AvailableImage)>>,
     /// Decoded natural `(width, height)` of CSS images loaded for this document (for Element Timing / LCP).
     css_image_dims: RefCell<FxHashMap<String, (f64, f64)>>,
+    css_image_gen: Cell<u64>,
+    node_ambient: RefCell<FxHashMap<NodeId, u64>>,
+    /// BFCache blocking reasons recorded on this document (e.g. `"rtc"`, `"parser-aborted"`).
+    bfcache_reasons: RefCell<Vec<String>>,
+    /// `PerformanceNavigationTiming.notRestoredReasons` for this document (set on non-BFCache traversal).
+    not_restored_reasons: RefCell<Option<crate::performance::NotRestoredReasons>>,
     /// pyro: SVG `<image>` elements whose last request gave no image, with its URL
     /// ([`PageDom::set_svg_image_broken`]).
     svg_images_broken: RefCell<FxHashMap<NodeId, String>>,
@@ -1449,6 +1455,10 @@ impl PageDom {
             images: RefCell::new(FxHashMap::default()),
             available_images: RefCell::new(Vec::new()),
             css_image_dims: RefCell::new(FxHashMap::default()),
+            css_image_gen: Cell::new(0),
+            node_ambient: RefCell::new(FxHashMap::default()),
+            bfcache_reasons: RefCell::new(Vec::new()),
+            not_restored_reasons: RefCell::new(None),
             svg_images_broken: RefCell::new(FxHashMap::default()),
             images_sweep_at: Cell::new(64),
             image_decodes: RefCell::new(FxHashMap::default()),
@@ -4168,6 +4178,47 @@ impl PageDom {
         if map.len() < 512 || map.contains_key(url) {
             map.insert(url.to_owned(), dims);
         }
+        drop(map);
+        self.css_image_gen.set(self.css_image_gen.get().wrapping_add(1));
+        if self.timeline().soft_armed() {
+            crate::perf::timeline::request_rendering(self);
+        }
+    }
+
+    pub fn css_image_gen(&self) -> u64 {
+        self.css_image_gen.get()
+    }
+
+    pub fn set_node_ambient(&self, node: NodeId, id: u64) {
+        if id != 0 {
+            let mut map = self.node_ambient.borrow_mut();
+            if map.len() < 256 || map.contains_key(&node) {
+                map.insert(node, id);
+            }
+        }
+    }
+
+    pub fn node_ambient(&self, node: NodeId) -> u64 {
+        self.node_ambient.borrow().get(&node).copied().unwrap_or(0)
+    }
+
+    pub fn add_bfcache_blocking_reason(&self, reason: &str) {
+        let mut reasons = self.bfcache_reasons.borrow_mut();
+        if !reasons.iter().any(|r| r == reason) {
+            reasons.push(reason.to_owned());
+        }
+    }
+
+    pub fn bfcache_blocking_reasons(&self) -> Vec<String> {
+        self.bfcache_reasons.borrow().clone()
+    }
+
+    pub fn set_not_restored_reasons(&self, nrr: Option<crate::performance::NotRestoredReasons>) {
+        *self.not_restored_reasons.borrow_mut() = nrr;
+    }
+
+    pub fn not_restored_reasons(&self) -> Option<crate::performance::NotRestoredReasons> {
+        self.not_restored_reasons.borrow().clone()
     }
 
     pub fn css_image_dimensions(&self, url: &str) -> Option<(f64, f64)> {

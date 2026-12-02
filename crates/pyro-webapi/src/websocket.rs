@@ -385,6 +385,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         let csp = pyro_net::csp::CspRequest::new(url.clone(), pyro_net::csp::RequestDest::WebSocket);
         let csp_blocked = crate::csp::check_request(&page, csp, None).is_err();
         let net = page.net.borrow().clone();
+        page.add_bfcache_blocking_reason("websocket");
         match (net, poster) {
             (Some(net), Some(poster)) if !insecure && !csp_blocked => {
                 let mut defaults = Request::get(http_url, Destination::WebSocket);

@@ -338,6 +338,14 @@ pub struct Resource {
     /// A document's `No-Vary-Search` response header (`None`: absent), which the prefetch cache
     /// matches a navigation's URL against (`crate::prefetch`).
     pub no_vary_search: Option<pyro_net::nvs::NoVarySearch>,
+    /// True when the response carries `Supports-Loading-Mode: credentialed-prerender`.
+    pub credentialed_prerender: bool,
+    /// True when the response carries `Cache-Control: no-store`.
+    pub cache_control_no_store: bool,
+    /// Optional `On-Prefetch-Activation` beacon `(url, origin)` for prerender/prefetch activation.
+    pub activation_beacon: Option<(url::Url, String)>,
+    /// Optional `Accept-CH` header value on document responses (used by prerender per-page CH cache).
+    pub accept_ch: Option<String>,
     /// The response's `Referrer-Policy` header (a document's default policy).
     pub referrer_policy: Option<pyro_net::ReferrerPolicy>,
     /// A document's response asked for an origin-keyed agent cluster
@@ -759,8 +767,10 @@ impl ResourceLoader for NetLoader {
             // response fails it (the navigation fetches it itself).
             req.max_body = Some(crate::prefetch::MAX_BODY_BYTES.min(self.client.config().max_body));
             req.deferred_cookies = cross_site.then(|| cookies.clone());
-            if let Some(value) = tags.as_deref().and_then(|t| pyro_net::http::HeaderValue::from_str(t).ok()) {
-                req.headers.insert(pyro_net::http::HeaderName::from_static("sec-speculation-tags"), value);
+            if !*cross_site {
+                if let Some(value) = tags.as_deref().and_then(|t| pyro_net::http::HeaderValue::from_str(t).ok()) {
+                    req.headers.insert(pyro_net::http::HeaderName::from_static("sec-speculation-tags"), value);
+                }
             }
         }
         let prefetch_head = match &request.purpose {
@@ -892,11 +902,23 @@ impl ResourceLoader for NetLoader {
                             .then(|| pyro_webapi::prefetch_redirect_stop(&settings.services))
                     })
                     .unwrap_or_default();
-                if let Some(Purpose::Prefetch { cross_site, initiator_site, .. }) = &request.purpose {
+                if let Some(Purpose::Prefetch { initiator_site, tags, .. }) = &request.purpose {
                     stop.site_bound = true;
-                    stop.initiator_site = initiator_site.clone().filter(|_| !cross_site);
+                    stop.initiator_site = initiator_site.clone();
+                    stop.speculation_tags = tags.clone();
                 }
                 req.prefetch_redirect_stop = Some(std::sync::Arc::new(stop));
+            }
+        } else if request.kind == ResourceKind::Document {
+            if let Some(route) = service_worker.take() {
+                let initiator = browser
+                    .page(request.page)
+                    .filter(|p| !p.nav.is_initial_blank())
+                    .and_then(|p| p.main_frame.page_dom.clone());
+                service_worker = Some(match initiator {
+                    Some(initiator) => route.with_initiator_client(&initiator),
+                    None => route,
+                });
             }
         }
         // A preloaded static file: answered here, on the browser thread, with
@@ -954,6 +976,10 @@ impl ResourceLoader for NetLoader {
                 dictionary_links: Vec::new(),
                 speculation_rules: Vec::new(),
                 no_vary_search: None,
+            credentialed_prerender: false,
+            cache_control_no_store: false,
+            activation_beacon: None,
+            accept_ch: None,
                 referrer_policy: None,
                 origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
                 embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
@@ -1191,6 +1217,32 @@ impl ResourceLoader for NetLoader {
                     no_vary_search: document
                         .then(|| pyro_net::nvs::NoVarySearch::from_headers(&h.headers))
                         .filter(|nvs| !nvs.is_default()),
+                    credentialed_prerender: document
+                        && h.headers.get_all("supports-loading-mode").iter().any(|v| {
+                            v.to_str().is_ok_and(|s| {
+                                s.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("credentialed-prerender"))
+                            })
+                        }),
+                    cache_control_no_store: document
+                        && h.headers.get_all(http::header::CACHE_CONTROL).iter().any(|v| {
+                            v.to_str().is_ok_and(|s| {
+                                s.split(',').any(|tok| tok.trim().eq_ignore_ascii_case("no-store"))
+                            })
+                        }),
+                    activation_beacon: if document {
+                        h.headers.get("on-prefetch-activation").and_then(|v| v.to_str().ok()).and_then(|raw| {
+                            let url = h.url.join(raw.trim()).ok()?;
+                            (url.scheme() == "https").then(|| (url, h.url.origin().ascii_serialization()))
+                        })
+                    } else {
+                        None
+                    },
+                    accept_ch: if document {
+                        let vals: Vec<&str> = h.headers.get_all("accept-ch").iter().filter_map(|v| v.to_str().ok()).collect();
+                        (!vals.is_empty()).then(|| vals.join(", "))
+                    } else {
+                        None
+                    },
                     referrer_policy: pyro_net::ReferrerPolicy::from_header(
                         h.headers.get_all("referrer-policy").iter().filter_map(|v| v.to_str().ok()),
                     ),
@@ -1293,6 +1345,10 @@ impl ResourceLoader for NetLoader {
                         dictionary_links: Vec::new(),
                         speculation_rules: Vec::new(),
                         no_vary_search: None,
+            credentialed_prerender: false,
+            cache_control_no_store: false,
+            activation_beacon: None,
+            accept_ch: None,
                         referrer_policy: None,
                         origin_agent_cluster: false, force_load_at_top: false, js_profiling: false,
                         embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
@@ -1390,6 +1446,10 @@ impl ResourceLoader for NetLoader {
                     dictionary_links: Vec::new(),
                     speculation_rules: Vec::new(),
                     no_vary_search: None,
+            credentialed_prerender: false,
+            cache_control_no_store: false,
+            activation_beacon: None,
+            accept_ch: None,
                     referrer_policy: None,
                     origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
                     embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
@@ -1586,7 +1646,13 @@ fn navigation_redirect_stop(browser: &Browser, page: PageId) -> Option<std::sync
 fn hop_sink(hops: std::sync::Arc<NavigationHops>) -> pyro_net::ResponseSink {
     let mut redirect: Option<pyro_net::ResponseHead> = None;
     Box::new(move |event| match event {
-        pyro_net::ResponseEvent::Response(head) if head.kind == pyro_net::ResponseKind::OpaqueRedirect => redirect = Some(head),
+        pyro_net::ResponseEvent::Response(head)
+            if head.kind == pyro_net::ResponseKind::OpaqueRedirect
+                || (matches!(head.status.as_u16(), 301 | 302 | 303 | 307 | 308)
+                    && head.headers.contains_key(http::header::LOCATION)) =>
+        {
+            redirect = Some(head);
+        }
         pyro_net::ResponseEvent::Finished { .. } if redirect.is_some() => {
             let Some(head) = redirect.take() else { return };
             let handle = hops.inner.lock().unwrap_or_else(std::sync::PoisonError::into_inner).handle.clone();
@@ -2592,6 +2658,10 @@ impl ResourceLoader for StaticLoader {
                         dictionary_links: Vec::new(),
                         speculation_rules: Vec::new(),
                         no_vary_search: None,
+            credentialed_prerender: false,
+            cache_control_no_store: false,
+            activation_beacon: None,
+            accept_ch: None,
                         referrer_policy,
                         origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
                         embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
@@ -3603,11 +3673,9 @@ impl Browser {
         };
         let pending_id = loader_id.clone();
         // A speculation-rules prefetch of this URL, made by the document that navigates, answers it
-        // instead of the network (`crate::prefetch`).
-        // Chrome does not serve a reload or a history traversal from the prefetch cache (it could
-        // be minutes old, and the entry's document is not the one being reloaded).
-        let reloading = opts.reason == crate::NavigationReason::History || matches!(history, HistoryHandling::Traverse | HistoryHandling::Reload);
-        let claim = if reloading { None } else { self.claim_prefetch(page, &opts) };
+        // instead of the network (`crate::prefetch`), including reloads and history traversals
+        // whose `Location` or `History` belongs to the initiator document.
+        let claim = self.claim_prefetch(page, &opts);
         let claim_url = opts.url.clone();
         let done: FetchDone = Box::new(move |b, res| {
                 if let Some((dom, guard)) = &nav_guard {
@@ -4131,6 +4199,10 @@ impl Browser {
             dictionary_links: Vec::new(),
             speculation_rules: Vec::new(),
             no_vary_search: None,
+            credentialed_prerender: false,
+            cache_control_no_store: false,
+            activation_beacon: None,
+            accept_ch: None,
             referrer_policy: None,
             origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,
@@ -4547,6 +4619,18 @@ impl Browser {
         }
         committed?;
         let page_dom = self.doc(page).and_then(|p| p.main_frame.page_dom.clone()).ok_or(JsError::ContextDestroyed)?;
+        if !(200..300).contains(&resource.status) {
+            page_dom.add_bfcache_blocking_reason("response-status-not-ok");
+        }
+        if resource.cache_control_no_store {
+            page_dom.add_bfcache_blocking_reason("response-cache-control-no-store");
+        }
+        if page.child.is_none()
+            && self.page(page.page).is_some_and(|p| p.prerender.is_some())
+            && resource.accept_ch.is_some()
+        {
+            page_dom.set_prerender_accept_ch(resource.accept_ch.clone());
+        }
         if page_dom.has_inbound_transition() {
             if let Some(realm) = self.doc(page).and_then(|p| p.main_frame.main_realm().cloned()) {
                 crate::window::expire_inbound_transition(&realm, &page_dom);
@@ -5311,6 +5395,18 @@ impl Browser {
                 if info.async_ {
                     self.execute_module(page, &text, &url, false, Some(element), false);
                 } else {
+                    // HTML "prepare the script element": a parser-inserted inline module script
+                    // resolves its static import specifiers when prepared (before any subsequent
+                    // `<script type="importmap">`). Flush any buffered import maps first, then
+                    // record URL-like specifiers if no import map was registered yet.
+                    self.flush_pending_import_maps(page);
+                    if let Some(realm) = self.main_realm(page) {
+                        if let Ok(scope) = realm.scope() {
+                            if !scope.has_import_map() {
+                                record_inline_module_static_imports(&scope, &info.inline_text, &script_base);
+                            }
+                        }
+                    }
                     let ps = PendingScript { element, ty, url, source: Some(Ok(text)), external: false };
                     self.load_mut(page).expect("load").deferred.push_back(Rc::new(RefCell::new(ps)));
                 }
@@ -6089,6 +6185,7 @@ impl Browser {
     /// Runs ready deferred scripts in order once parsing is done, then fires
     /// `DOMContentLoaded`.
     fn run_deferred(&mut self, page: FrameKey) {
+        self.flush_pending_import_maps(page);
         loop {
             self.drain_dom_resources(page);
             let css_blocked = self.stylesheets_block_scripts(page);
@@ -6295,6 +6392,12 @@ impl Browser {
     fn abort_document_load(&mut self, page: FrameKey) {
         let Some(mut state) = self.doc_mut(page) else { return };
         let mut removed_stream = None;
+        if let Some(dom) = state.main_frame.page_dom.as_ref() {
+            if state.load.as_ref().is_some_and(|l| !l.parsing_done) {
+                dom.add_bfcache_blocking_reason("parser-aborted");
+            }
+            dom.set_completely_loaded();
+        }
         if let Some(load) = &mut state.load {
             load.parser = None;
             load.phase = ParsePhase::Done;
@@ -6535,6 +6638,7 @@ impl Browser {
     /// `line`: the line `text` starts at in its resource (an inline script's start line in its
     /// document, `ScriptInfo::start_line`; 1 for an external script).
     fn execute_classic(&mut self, page: FrameKey, text: &str, url: &str, line: u32, element: &ResourceNode) {
+        self.flush_pending_import_maps(page);
         let Some(realm) = self.main_realm(page) else { return };
         let Ok(scope) = realm.scope() else { return };
         let bindings = self.doc(page).and_then(|p| p.main_frame.page_dom.clone());
@@ -6591,7 +6695,19 @@ impl Browser {
                 None,
             )
         });
+        let prev_amb = pyro_runtime::ambient();
+        let node_amb = if prev_amb == 0 {
+            bindings.as_ref().map(|d| d.node_ambient(element.node)).unwrap_or(0)
+        } else {
+            0
+        };
+        if node_amb != 0 {
+            pyro_runtime::set_ambient(node_amb);
+        }
         eval_and_report(&scope, text, eval_url, i32::try_from(line).unwrap_or(i32::MAX));
+        if node_amb != 0 {
+            pyro_runtime::set_ambient(prev_amb);
+        }
         drop(span);
         if let Some(dom) = &bindings {
             dom.set_current_script(outer);
@@ -6601,11 +6717,44 @@ impl Browser {
     /// Registers an import map; its problems go to the console or `error`
     /// reporting and leave the rest of the page unaffected.
     fn add_import_map(&mut self, page: FrameKey, info: &pyro_dom::script::ScriptInfo, base: &str) {
+        if can_buffer_import_map(&info.inline_text) {
+            if let Some(mut doc) = self.doc_mut(page) {
+                doc.preloads.merge_import_map_integrity(&info.inline_text, base);
+                doc.preloads.push_pending_import_map(info.inline_text.clone(), base.to_owned());
+            }
+            return;
+        }
+        self.flush_pending_import_maps(page);
         let Some(realm) = self.main_realm(page) else { return };
         let Ok(scope) = realm.scope() else { return };
         if register_import_map(&scope, info, base) {
             if let Some(mut doc) = self.doc_mut(page) {
                 doc.preloads.merge_import_map_integrity(&info.inline_text, base);
+            }
+        }
+    }
+
+    fn flush_pending_import_maps(&mut self, page: FrameKey) {
+        let pending = self
+            .doc_mut(page)
+            .map(|mut doc| doc.preloads.take_pending_import_maps())
+            .unwrap_or_default();
+        if pending.is_empty() {
+            return;
+        }
+        let Some(realm) = self.main_realm(page) else { return };
+        let Ok(scope) = realm.scope() else { return };
+        let resolved = scope.resolved_modules();
+        if pending.len() == 1 {
+            let (source, base) = &pending[0];
+            let filtered = preprocess_import_map(source, base, &resolved);
+            register_import_map_str(&scope, filtered.as_deref().unwrap_or(source), base);
+        } else if let Some((merged, base)) = merge_pending_import_maps(&pending, &resolved) {
+            register_import_map_str(&scope, &merged, &base);
+        } else {
+            for (source, base) in &pending {
+                let filtered = preprocess_import_map(source, base, &resolved);
+                register_import_map_str(&scope, filtered.as_deref().unwrap_or(source), base);
             }
         }
     }
@@ -6871,6 +7020,7 @@ impl Browser {
         if let Some(e) = element.as_ref().filter(|_| !external) {
             self.note_inline_script_nonce(page, e.node, None);
         }
+        self.flush_pending_import_maps(page);
         let Some(realm) = self.main_realm(page) else { return false };
         let Ok(scope) = realm.scope() else { return false };
         let loader_id = self.frame_loader(page);
@@ -6955,10 +7105,19 @@ impl Browser {
                 // in between (one could deliver an event, an <object>'s load,
                 // before the script's listener for it exists).
                 let url_for_err = url.clone();
+                let mod_amb = element.as_ref().zip(bindings.as_ref()).map(|(e, d)| d.node_ambient(e.node)).unwrap_or(0);
                 scope.then(
                     loaded,
                     move |s, _v| {
+                        let prev = pyro_runtime::ambient();
+                        let set = prev == 0 && mod_amb != 0;
+                        if set {
+                            pyro_runtime::set_ambient(mod_amb);
+                        }
                         run_module_graph(s, bindings.as_ref(), &url, fire);
+                        if set {
+                            pyro_runtime::set_ambient(prev);
+                        }
                         fetched(ran)
                     },
                     move |s, e| {
@@ -7012,13 +7171,26 @@ impl Browser {
         ran: Option<bool>,
         finish: Rc<dyn Fn(Option<bool>)>,
     ) -> bool {
+        self.flush_pending_import_maps(page);
         let Some(realm) = self.main_realm(page) else { return false };
         let Ok(scope) = realm.scope() else { return false };
         let bindings = self.doc(page).and_then(|p| p.main_frame.page_dom.clone());
+        let prev_amb = pyro_runtime::ambient();
+        let node_amb = if prev_amb == 0 {
+            element.as_ref().zip(bindings.as_ref()).map(|(e, d)| d.node_ambient(e.node)).unwrap_or(0)
+        } else {
+            0
+        };
+        if node_amb != 0 {
+            pyro_runtime::set_ambient(node_amb);
+        }
         let evaluated = match &bindings {
             Some(dom) => dom.with_destructive_writes_ignored(|| scope.eval_module(text, url)),
             None => scope.eval_module(text, url),
         };
+        if node_amb != 0 {
+            pyro_runtime::set_ambient(prev_amb);
+        }
         let promise = match evaluated {
             Ok(p) => p,
             Err(e) => {
@@ -7203,7 +7375,13 @@ fn graph_loaded(
 /// map"); its problems go to the console or `error` reporting.
 fn register_import_map(scope: &pyro_js::Scope<'_>, info: &pyro_dom::script::ScriptInfo, base: &str) -> bool {
     // (An import map with a `src` never gets here: `external_import_map_error` fires its `error`.)
-    match scope.add_import_map(&info.inline_text, base) {
+    let resolved = scope.resolved_modules();
+    let filtered = preprocess_import_map(&info.inline_text, base, &resolved);
+    register_import_map_str(scope, filtered.as_deref().unwrap_or(&info.inline_text), base)
+}
+
+fn register_import_map_str(scope: &pyro_js::Scope<'_>, source: &str, base: &str) -> bool {
+    match scope.add_import_map(source, base) {
         Ok(warnings) => {
             warnings.iter().for_each(|w| scope.console_warn(&format!("Import map: {w}")));
             true
@@ -7217,6 +7395,258 @@ fn register_import_map(scope: &pyro_js::Scope<'_>, info: &pyro_dom::script::Scri
             false
         }
     }
+}
+
+fn normalize_import_map_specifier(spec: &str, base: &url::Url) -> String {
+    if spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../") {
+        base.join(spec).map(|u| u.to_string()).unwrap_or_else(|_| spec.to_owned())
+    } else if let Ok(u) = url::Url::parse(spec) {
+        u.to_string()
+    } else {
+        spec.to_owned()
+    }
+}
+
+/// Extracts static URL-like `import` / `export ... from` specifiers from an inline module script
+/// and records their resolved URLs in the realm's resolved-module set.
+fn record_inline_module_static_imports(scope: &pyro_js::Scope<'_>, source: &str, base: &str) {
+    let Ok(base_url) = url::Url::parse(base) else { return };
+    let bytes = source.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+    while i < len {
+        // Skip comments.
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'/' {
+            while i < len && bytes[i] != b'\n' {
+                i += 1;
+            }
+            continue;
+        }
+        if i + 1 < len && bytes[i] == b'/' && bytes[i + 1] == b'*' {
+            i += 2;
+            while i + 1 < len && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                i += 1;
+            }
+            i = (i + 2).min(len);
+            continue;
+        }
+        // Look for `import` or `from` keyword followed by whitespace and a string literal.
+        let kw_len = if source[i..].starts_with("import")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_' && bytes[i - 1] != b'$')
+            && (i + 6 < len && (bytes[i + 6].is_ascii_whitespace() || bytes[i + 6] == b'\'' || bytes[i + 6] == b'"'))
+        {
+            6
+        } else if source[i..].starts_with("from")
+            && (i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_' && bytes[i - 1] != b'$')
+            && (i + 4 < len && (bytes[i + 4].is_ascii_whitespace() || bytes[i + 4] == b'\'' || bytes[i + 4] == b'"'))
+        {
+            4
+        } else {
+            i += 1;
+            continue;
+        };
+        let mut j = i + kw_len;
+        while j < len && bytes[j].is_ascii_whitespace() {
+            j += 1;
+        }
+        if j < len && (bytes[j] == b'\'' || bytes[j] == b'"') {
+            let quote = bytes[j];
+            j += 1;
+            let start = j;
+            while j < len && bytes[j] != quote && bytes[j] != b'\n' {
+                if bytes[j] == b'\\' {
+                    j += 1;
+                }
+                j += 1;
+            }
+            if j < len && bytes[j] == quote {
+                let spec = &source[start..j];
+                if spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../") {
+                    if let Ok(resolved) = base_url.join(spec) {
+                        scope.record_resolved_module(base.to_owned(), resolved.to_string());
+                    }
+                } else if let Ok(resolved) = url::Url::parse(spec) {
+                    scope.record_resolved_module(base.to_owned(), resolved.to_string());
+                }
+                i = j + 1;
+                continue;
+            }
+        }
+        i += kw_len;
+    }
+}
+
+fn import_map_key_matches_resolved(normalized_key: &str, resolved_url: &str) -> bool {
+    normalized_key == resolved_url
+        || (normalized_key.ends_with('/') && resolved_url.starts_with(normalized_key))
+}
+
+fn import_map_scope_matches_base(normalized_scope: &str, base_url: &str) -> bool {
+    normalized_scope == base_url
+        || (normalized_scope.ends_with('/') && base_url.starts_with(normalized_scope))
+}
+
+/// Returns true when `source` is a well-formed JSON object whose top-level `imports`/`scopes`
+/// (if present) are objects, safe to coalesce with adjacent parser-inserted import maps.
+fn can_buffer_import_map(source: &str) -> bool {
+    let Ok(serde_json::Value::Object(root)) = serde_json::from_str::<serde_json::Value>(source) else {
+        return false;
+    };
+    if let Some(imports) = root.get("imports") {
+        let Some(map) = imports.as_object() else { return false };
+        if !map.values().all(|v| v.is_string()) {
+            return false;
+        }
+    }
+    if let Some(scopes) = root.get("scopes") {
+        let Some(map) = scopes.as_object() else { return false };
+        for v in map.values() {
+            let Some(inner) = v.as_object() else { return false };
+            if !inner.values().all(|iv| iv.is_string()) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Preprocesses an import map JSON string before passing it to JSC:
+/// 1. Drops rules that would override entries already in `resolved_modules` (HTML "merge existing
+///    and new import maps", covering modules resolved before the first import map).
+/// 2. Strips empty `{}` scopes so JSC's scope sort cannot misorder nested scopes.
+fn preprocess_import_map(source: &str, base: &str, resolved: &[(String, String)]) -> Option<String> {
+    let mut root = match serde_json::from_str::<serde_json::Value>(source) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => return None,
+    };
+    let base_url = url::Url::parse(base).ok()?;
+    let mut changed = false;
+
+    if !resolved.is_empty() {
+        if let Some(serde_json::Value::Object(imports)) = root.get_mut("imports") {
+            let before = imports.len();
+            imports.retain(|k, _| {
+                let norm = normalize_import_map_specifier(k, &base_url);
+                !resolved.iter().any(|(_, res_spec)| import_map_key_matches_resolved(&norm, res_spec))
+            });
+            if imports.len() != before {
+                changed = true;
+            }
+        }
+    }
+
+    if let Some(serde_json::Value::Object(scopes)) = root.get_mut("scopes") {
+        let before_scopes = scopes.len();
+        scopes.retain(|scope_key, scope_val| {
+            let Some(scope_map) = scope_val.as_object_mut() else {
+                return true;
+            };
+            if !resolved.is_empty() {
+                if let Ok(norm_scope) = base_url.join(scope_key).map(|u| u.to_string()) {
+                    let before = scope_map.len();
+                    scope_map.retain(|k, _| {
+                        let norm = normalize_import_map_specifier(k, &base_url);
+                        !resolved.iter().any(|(res_base, res_spec)| {
+                            import_map_scope_matches_base(&norm_scope, res_base)
+                                && import_map_key_matches_resolved(&norm, res_spec)
+                        })
+                    });
+                    if scope_map.len() != before {
+                        changed = true;
+                    }
+                }
+            }
+            !scope_map.is_empty()
+        });
+        if scopes.len() != before_scopes {
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    serde_json::to_string(&serde_json::Value::Object(root)).ok()
+}
+
+/// Merges multiple buffered import maps into a single import map JSON object so JSC sorts all
+/// scopes in one pass (earlier maps' entries take precedence on conflict).
+fn merge_pending_import_maps(
+    pending: &[(String, String)],
+    resolved: &[(String, String)],
+) -> Option<(String, String)> {
+    let mut merged_imports = serde_json::Map::new();
+    let mut merged_scopes: std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>> =
+        std::collections::BTreeMap::new();
+    let last_base = pending.last()?.1.clone();
+
+    for (source, base) in pending {
+        let base_url = url::Url::parse(base).ok()?;
+        let filtered = preprocess_import_map(source, base, resolved);
+        let text = filtered.as_deref().unwrap_or(source);
+        let serde_json::Value::Object(root) = serde_json::from_str::<serde_json::Value>(text).ok()? else {
+            return None;
+        };
+        if let Some(serde_json::Value::Object(imports)) = root.get("imports") {
+            for (k, v) in imports {
+                let norm_k = normalize_import_map_specifier(k, &base_url);
+                let norm_v = v
+                    .as_str()
+                    .and_then(|s| {
+                        if s.starts_with('/') || s.starts_with("./") || s.starts_with("../") {
+                            base_url.join(s).ok().map(|u| serde_json::Value::String(u.to_string()))
+                        } else {
+                            None
+                        }
+                    })
+                    .unwrap_or_else(|| v.clone());
+                merged_imports.entry(norm_k).or_insert(norm_v);
+            }
+        }
+        if let Some(serde_json::Value::Object(scopes)) = root.get("scopes") {
+            for (scope_k, scope_v) in scopes {
+                let Some(scope_map) = scope_v.as_object() else { continue };
+                if scope_map.is_empty() {
+                    continue;
+                }
+                let Ok(norm_scope) = base_url.join(scope_k).map(|u| u.to_string()) else {
+                    continue;
+                };
+                let entry = merged_scopes.entry(norm_scope).or_default();
+                for (k, v) in scope_map {
+                    let norm_k = normalize_import_map_specifier(k, &base_url);
+                    let norm_v = v
+                        .as_str()
+                        .and_then(|s| {
+                            if s.starts_with('/') || s.starts_with("./") || s.starts_with("../") {
+                                base_url.join(s).ok().map(|u| serde_json::Value::String(u.to_string()))
+                            } else {
+                                None
+                            }
+                        })
+                        .unwrap_or_else(|| v.clone());
+                    entry.entry(norm_k).or_insert(norm_v);
+                }
+            }
+        }
+    }
+
+    let mut out = serde_json::Map::new();
+    if !merged_imports.is_empty() {
+        out.insert("imports".to_owned(), serde_json::Value::Object(merged_imports));
+    }
+    if !merged_scopes.is_empty() {
+        let mut scopes_obj = serde_json::Map::new();
+        for (k, v) in merged_scopes {
+            if !v.is_empty() {
+                scopes_obj.insert(k, serde_json::Value::Object(v));
+            }
+        }
+        if !scopes_obj.is_empty() {
+            out.insert("scopes".to_owned(), serde_json::Value::Object(scopes_obj));
+        }
+    }
+    Some((serde_json::to_string(&serde_json::Value::Object(out)).ok()?, last_base))
 }
 
 /// "Prepare the script element" for a script the parser did not insert
@@ -7633,6 +8063,10 @@ mod disposition_tests {
             dictionary_links: Vec::new(),
             speculation_rules: Vec::new(),
             no_vary_search: None,
+            credentialed_prerender: false,
+            cache_control_no_store: false,
+            activation_beacon: None,
+            accept_ch: None,
             referrer_policy: None,
             origin_agent_cluster: false, force_load_at_top: false, js_profiling: false, isolation_policy: 0, ephemeral_jar: false,
             embedder_policy: pyro_net::EmbedderPolicy::UnsafeNone,

@@ -176,8 +176,7 @@ fn entry_json<'s>(s: &Scope<'s>, e: &PerformanceEntryData, detail: bool) -> JsRe
         }
         o.set("type", s.string(n.nav_type))?;
         o.set("redirectCount", s.number(redirect_count(n)))?;
-        // Pyro has no back/forward cache: a document is never "not restored".
-        o.set("notRestoredReasons", s.null())?;
+        o.set("notRestoredReasons", not_restored_reasons_value(s)?)?;
         // The default toJSON operation reads the attribute: the [SameObject] PerformanceTimingConfidence itself
         // (idlharness: "instanceof PerformanceTimingConfidence"); JSON.stringify then calls its own toJSON.
         o.set("confidence", confidence(s)?)?;
@@ -352,7 +351,7 @@ impl JsClass for PerformanceNavigationTiming {
         fields!(0, 1, 2, 3, 4, 5, 6, 7, 8, 9);
         def.getter("type", |s, e| Ok(s.string(e.navigation.as_ref().map_or("navigate", |n| n.nav_type))));
         def.getter("redirectCount", |s, e| Ok(s.number(e.navigation.as_deref().map_or(0.0, redirect_count))));
-        def.getter("notRestoredReasons", |s, _e| Ok(s.null()));
+        def.getter("notRestoredReasons", |s, _e| not_restored_reasons_value(s));
         def.getter("confidence", |s, _e| confidence(s));
         def.method("toJSON", 0, |s, e, _a| entry_json(s, e, false));
     }
@@ -393,6 +392,115 @@ fn confidence_json<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
     o.set("randomizedTriggerRate", s.number(0.0))?;
     o.set("value", s.string("high"))?;
     Ok(o.value())
+}
+
+/// HTML `NotRestoredReasonDetails` (`{ reason }`).
+#[derive(Clone, Debug)]
+pub struct NotRestoredReasonDetails {
+    pub reason: String,
+}
+
+/// HTML `NotRestoredReasons` tree attached to a document's `PerformanceNavigationTiming`.
+#[derive(Clone, Debug)]
+pub struct NotRestoredReasons {
+    pub src: Option<String>,
+    pub id: Option<String>,
+    pub name: Option<String>,
+    pub url: Option<String>,
+    pub reasons: Option<Vec<NotRestoredReasonDetails>>,
+    pub children: Option<Vec<NotRestoredReasons>>,
+}
+
+pub struct NotRestoredReasonDetailsClass;
+
+impl JsClass for NotRestoredReasonDetailsClass {
+    const NAME: &'static str = "NotRestoredReasonDetails";
+    type Data = NotRestoredReasonDetails;
+    type Parent = NoParent;
+
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter("reason", |s, d| Ok(s.string(&d.reason)));
+        def.method("toJSON", 0, |s, d, _a| {
+            let o = s.object();
+            o.set("reason", s.string(&d.reason))?;
+            Ok(o.value())
+        });
+    }
+}
+
+pub struct NotRestoredReasonsClass;
+
+impl JsClass for NotRestoredReasonsClass {
+    const NAME: &'static str = "NotRestoredReasons";
+    type Data = NotRestoredReasons;
+    type Parent = NoParent;
+
+    fn define(def: &mut ClassDef<Self>) {
+        def.getter("src", |s, d| Ok(d.src.as_deref().map_or_else(|| s.null(), |v| s.string(v))));
+        def.getter("id", |s, d| Ok(d.id.as_deref().map_or_else(|| s.null(), |v| s.string(v))));
+        def.getter("name", |s, d| Ok(d.name.as_deref().map_or_else(|| s.null(), |v| s.string(v))));
+        def.getter("url", |s, d| Ok(d.url.as_deref().map_or_else(|| s.null(), |v| s.string(v))));
+        def.getter("reasons", |s, d| match &d.reasons {
+            None => Ok(s.null()),
+            Some(list) => {
+                let mut vals = Vec::with_capacity(list.len());
+                for item in list {
+                    vals.push(s.wrap::<NotRestoredReasonDetailsClass>(item.clone(), None)?.value());
+                }
+                Ok(s.array(&vals)?.value())
+            }
+        });
+        def.getter("children", |s, d| match &d.children {
+            None => Ok(s.null()),
+            Some(list) => {
+                let mut vals = Vec::with_capacity(list.len());
+                for child in list {
+                    vals.push(s.wrap::<NotRestoredReasonsClass>(child.clone(), None)?.value());
+                }
+                Ok(s.array(&vals)?.value())
+            }
+        });
+        def.method("toJSON", 0, |s, d, _a| not_restored_reasons_json(s, d));
+    }
+}
+
+fn not_restored_reasons_json<'s>(s: &Scope<'s>, d: &NotRestoredReasons) -> JsResult<Value<'s>> {
+    let o = s.object();
+    o.set("src", d.src.as_deref().map_or_else(|| s.null(), |v| s.string(v)))?;
+    o.set("id", d.id.as_deref().map_or_else(|| s.null(), |v| s.string(v)))?;
+    o.set("name", d.name.as_deref().map_or_else(|| s.null(), |v| s.string(v)))?;
+    o.set("url", d.url.as_deref().map_or_else(|| s.null(), |v| s.string(v)))?;
+    let reasons = match &d.reasons {
+        None => s.null(),
+        Some(list) => {
+            let mut vals = Vec::with_capacity(list.len());
+            for item in list {
+                let ro = s.object();
+                ro.set("reason", s.string(&item.reason))?;
+                vals.push(ro.value());
+            }
+            s.array(&vals)?.value()
+        }
+    };
+    o.set("reasons", reasons)?;
+    let children = match &d.children {
+        None => s.null(),
+        Some(list) => {
+            let mut vals = Vec::with_capacity(list.len());
+            for child in list {
+                vals.push(not_restored_reasons_json(s, child)?);
+            }
+            s.array(&vals)?.value()
+        }
+    };
+    o.set("children", children)?;
+    Ok(o.value())
+}
+
+fn not_restored_reasons_value<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
+    let Ok(page) = crate::target::page_of(s) else { return Ok(s.null()) };
+    let Some(nrr) = page.not_restored_reasons() else { return Ok(s.null()) };
+    Ok(s.wrap::<NotRestoredReasonsClass>(nrr, None)?.value())
 }
 
 /// Navigation Timing's `PerformanceTiming` attribute names: not usable as

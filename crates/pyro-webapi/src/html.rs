@@ -6277,11 +6277,87 @@ fn register_written_import_map(page: &Rc<PageDom>, doc: NodeId, info: &pyro_dom:
         return;
     }
     let base = page.dom.borrow().document_base_url(doc).map(str::to_owned).unwrap_or_default();
-    match scope.add_import_map(&info.inline_text, &base) {
+    let resolved = scope.resolved_modules();
+    let filtered = preprocess_import_map(&info.inline_text, &base, &resolved);
+    match scope.add_import_map(filtered.as_deref().unwrap_or(&info.inline_text), &base) {
         Ok(warnings) => warnings.iter().for_each(|w| scope.console_warn(&format!("Import map: {w}"))),
         Err(JsError::Unsupported(what)) => scope.console_warn(&format!("Ignored <script type=\"importmap\">: {what}")),
         Err(e) => scope.report_exception(&e),
     }
+}
+
+/// Preprocesses an import map JSON string before passing it to JSC:
+/// 1. Drops rules that would override entries already in `resolved` (HTML "merge existing and new
+///    import maps", covering modules resolved before the first import map).
+/// 2. Strips empty `{}` scopes so JSC's scope sort cannot misorder nested scopes.
+pub fn preprocess_import_map(source: &str, base: &str, resolved: &[(String, String)]) -> Option<String> {
+    let mut root = match serde_json::from_str::<serde_json::Value>(source) {
+        Ok(serde_json::Value::Object(map)) => map,
+        _ => return None,
+    };
+    let base_url = url::Url::parse(base).ok()?;
+    let mut changed = false;
+
+    let normalize = |spec: &str| -> String {
+        if spec.starts_with('/') || spec.starts_with("./") || spec.starts_with("../") {
+            base_url.join(spec).map(|u| u.to_string()).unwrap_or_else(|_| spec.to_owned())
+        } else if let Ok(u) = url::Url::parse(spec) {
+            u.to_string()
+        } else {
+            spec.to_owned()
+        }
+    };
+    let matches_key = |norm: &str, res_spec: &str| -> bool {
+        norm == res_spec || (norm.ends_with('/') && res_spec.starts_with(norm))
+    };
+    let matches_scope = |norm_scope: &str, res_base: &str| -> bool {
+        norm_scope == res_base || (norm_scope.ends_with('/') && res_base.starts_with(norm_scope))
+    };
+
+    if !resolved.is_empty() {
+        if let Some(serde_json::Value::Object(imports)) = root.get_mut("imports") {
+            let before = imports.len();
+            imports.retain(|k, _| {
+                let norm = normalize(k);
+                !resolved.iter().any(|(_, res_spec)| matches_key(&norm, res_spec))
+            });
+            if imports.len() != before {
+                changed = true;
+            }
+        }
+    }
+
+    if let Some(serde_json::Value::Object(scopes)) = root.get_mut("scopes") {
+        let before_scopes = scopes.len();
+        scopes.retain(|scope_key, scope_val| {
+            let Some(scope_map) = scope_val.as_object_mut() else {
+                return true;
+            };
+            if !resolved.is_empty() {
+                if let Ok(norm_scope) = base_url.join(scope_key).map(|u| u.to_string()) {
+                    let before = scope_map.len();
+                    scope_map.retain(|k, _| {
+                        let norm = normalize(k);
+                        !resolved
+                            .iter()
+                            .any(|(res_base, res_spec)| matches_scope(&norm_scope, res_base) && matches_key(&norm, res_spec))
+                    });
+                    if scope_map.len() != before {
+                        changed = true;
+                    }
+                }
+            }
+            !scope_map.is_empty()
+        });
+        if scopes.len() != before_scopes {
+            changed = true;
+        }
+    }
+
+    if !changed {
+        return None;
+    }
+    serde_json::to_string(&serde_json::Value::Object(root)).ok()
 }
 
 /// Hands a script in written markup to the loader, which marks it started. A

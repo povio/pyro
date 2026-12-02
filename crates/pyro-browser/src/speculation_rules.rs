@@ -145,6 +145,7 @@ pub struct Rule {
     /// `expects_no_vary_search`: the raw header-syntax string, parsed by the No-Vary-Search lane.
     pub expects_no_vary_search: Option<String>,
     pub target_hint: Option<TargetHint>,
+    pub form_submission: bool,
 }
 
 /// A parsed rule set.
@@ -339,16 +340,18 @@ fn parse_rule(value: &Value, ctx: &ParseContext<'_>) -> Result<Rule, String> {
         None => None,
         Some(v) => Some(valid_tag(v).ok_or("\"tag\" must be a string of printable ASCII")?),
     };
-    if !matches!(map.get("form_submission"), None | Some(Value::Bool(_))) {
-        return Err("\"form_submission\" must be a boolean".into());
-    }
+    let form_submission = match map.get("form_submission") {
+        None => false,
+        Some(Value::Bool(b)) => *b,
+        Some(_) => return Err("\"form_submission\" must be a boolean".into()),
+    };
     let target_hint = match map.get("target_hint") {
         None => None,
         Some(Value::String(s)) if s == "_blank" => Some(TargetHint::Blank),
         Some(Value::String(s)) if s == "_self" => Some(TargetHint::SelfTarget),
         Some(_) => return Err("\"target_hint\" must be \"_blank\" or \"_self\"".into()),
     };
-    Ok(Rule { source, eagerness, referrer_policy, tag, requires, expects_no_vary_search, target_hint })
+    Ok(Rule { source, eagerness, referrer_policy, tag, requires, expects_no_vary_search, target_hint, form_submission })
 }
 
 /// HTML "parse a document rule predicate".
@@ -615,6 +618,7 @@ pub struct Candidate {
     pub requires: Vec<Requirement>,
     pub expects_no_vary_search: Option<String>,
     pub target_hint: Option<TargetHint>,
+    pub form_submission: bool,
 }
 
 impl Candidate {
@@ -690,6 +694,7 @@ fn candidates_of(entries: &[RuleSetEntry]) -> Vec<Candidate> {
                         requires: rule.requires.clone(),
                         expects_no_vary_search: rule.expects_no_vary_search.clone(),
                         target_hint: rule.target_hint,
+                        form_submission: rule.form_submission,
                     });
                 }
             }
