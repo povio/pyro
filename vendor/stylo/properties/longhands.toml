@@ -546,6 +546,15 @@ servo_restyle_damage = "repaint"
 affects = "paint"
 
 # pyro: CSS UI 4 caret-shape (the caret is painted in blitz-paint).
+[caret-animation]
+type = "CaretAnimation"
+initial = "computed::CaretAnimation::Auto"
+struct = "inherited_ui"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-ui/#caret-animation"
+servo_restyle_damage = "repaint"
+affects = "paint"
+
 [caret-shape]
 type = "CaretShape"
 initial = "computed::CaretShape::Auto"
@@ -2551,6 +2560,15 @@ gecko_pref = "layout.css.scroll-driven-animations.enabled"
 servo_pref = "layout.css.scroll-driven-animations.enabled"
 spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-name"
 rule_types_allowed = ["style"]
+affects = ""
+
+[view-transition-group]
+type = "ViewTransitionGroup"
+initial = "computed::ViewTransitionGroup::Normal"
+struct = "ui"
+servo_pref = "layout.css.view-transitions.enabled"
+animation_type = "discrete"
+spec = "https://drafts.csswg.org/css-view-transitions-2/#view-transition-group-prop"
 affects = ""
 
 [view-transition-class]

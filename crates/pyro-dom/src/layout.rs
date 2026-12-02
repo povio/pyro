@@ -7534,12 +7534,15 @@ impl Layout {
             _ => {}
         }
         if custom {
-            // A registered property no declaration sets has its initial value.
-            return self
-                .style
-                .custom_property_value(dom, el, name)
-                .or_else(|| self.style.registered_property(name)?.initial_value.clone())
-                .unwrap_or_default();
+            if let Some(v) = self.style.custom_property_value(dom, el, name) {
+                return v;
+            }
+            // When Stylo styled this element and the property is absent, it is guaranteed-invalid
+            // (e.g. syntax: '*' with an undefined var() or cycle), not unset to initial_value.
+            if self.style.stylo_style(dom, el).is_some() {
+                return String::new();
+            }
+            return self.style.registered_property(name).and_then(|r| r.initial_value.clone()).unwrap_or_default();
         }
         if name == "font-size" {
             // The cascade (stylesheets, em/%/rem, keywords) when any author value applies; else the inline/attribute walk.
