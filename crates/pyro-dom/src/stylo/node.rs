@@ -453,7 +453,12 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
         self.is_html_in_html_doc()
     }
     fn has_local_name(&self, name: &LocalName) -> bool {
-        self.element().name.local == *name
+        if self.element().name.local == *name {
+            return true;
+        }
+        self.cx().dom.is_html_doc(self.node().owner_doc)
+            && self.element().name.ns == ns!(svg)
+            && self.element().name.local.eq_ignore_ascii_case(name)
     }
     fn has_namespace(&self, ns: &Namespace) -> bool {
         self.element().name.ns == *ns

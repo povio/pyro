@@ -2335,6 +2335,30 @@ impl StyleEngine {
             return self.gecko_only_value(dom, el, name).map(|value| (value, 1.0));
         }
         let style = self.stylo_style(dom, el)?;
+        if name == "position" && dom.drawable_canvas_seen() {
+            // HTML-in-Canvas: a direct layout child of `<canvas content=drawable>` (skipping
+            // `display: contents` ancestors) has its position forced to `static`.
+            let mut cur = dom.parent(el).ok().flatten();
+            while let Some(p) = cur {
+                if let Ok(pe) = dom.element(p) {
+                    if pe.is_html()
+                        && &*pe.name.local == "canvas"
+                        && dom
+                            .get_attribute(p, "content")
+                            .ok()
+                            .flatten()
+                            .is_some_and(|v| v.eq_ignore_ascii_case("drawable"))
+                    {
+                        return Some(("static".to_string(), style.effective_zoom.value()));
+                    }
+                    if self.computed_display(dom, p).as_deref() == Some("contents") {
+                        cur = dom.parent(p).ok().flatten();
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
         Some((crate::stylo::serialize(&style, name)?, style.effective_zoom.value()))
     }
 
