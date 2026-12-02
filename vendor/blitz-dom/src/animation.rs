@@ -1410,6 +1410,17 @@ fn resolve<'a>(
                             .position(|(p, _)| p.as_borrowed() == d.id())
                     })
                     .collect();
+                let unclamped_opacity = block.normal_declaration_iter().rev().find_map(|d| match d {
+                    PropertyDeclaration::Opacity(spec) => {
+                        let s = style_traits::ToCss::to_css_string(spec);
+                        if let Some(pct) = s.strip_suffix('%') {
+                            pct.parse::<f32>().ok().map(|p| p / 100.0)
+                        } else {
+                            s.parse::<f32>().ok()
+                        }
+                    }
+                    _ => None,
+                });
                 let locked: ServoArc<Locked<PropertyDeclarationBlock>> =
                     ServoArc::new(doc.guard.wrap(block));
                 let mut important_rules_changed = false;
@@ -1429,8 +1440,14 @@ fn resolve<'a>(
                 };
                 frame_flags |= style.flags;
                 for i in ids {
-                    values[i] =
-                        AnimationValue::from_computed_values(properties[i].0.as_borrowed(), &style);
+                    let id = properties[i].0.as_borrowed();
+                    if id == PropertyDeclarationId::Longhand(LonghandId::Opacity)
+                        && let Some(op) = unclamped_opacity
+                    {
+                        values[i] = Some(AnimationValue::Opacity(op));
+                    } else {
+                        values[i] = AnimationValue::from_computed_values(id, &style);
+                    }
                 }
             }
             ResolvedFrame {
