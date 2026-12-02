@@ -2183,6 +2183,9 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
     let container_stretch_resolution_height =
         container_stretch_resolution_height.maybe_sub(resolved_content_box_inset.vertical_axis_sum());
     let parent_size = Size { width: Some(container_inner_width), height: container_percentage_resolution_height };
+    // pyro: Quirks Mode §3.5 applies to height sizing only, not relative positioning insets
+    // (WPT quirks `percentage-height-quirk-relpos-percent.html`).
+    let relpos_parent_size = Size { width: Some(container_inner_width), height: container_stretch_resolution_height };
     // Vertical available space in block flow is indefinite, NOT a min-content
     // constraint: MaxContent is taffy's representation of "indefinite".
     // Passing MinContent here made every descendant grid believe it was being
@@ -2416,7 +2419,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
 
                 // A relatively positioned float is placed as a float first, then offset by its
                 // inset. The offset does not affect the placement of other content (CSS 2.2 9.4.3).
-                let inset_offset = resolve_relative_offset(item, parent_size, direction, tree);
+                let inset_offset = resolve_relative_offset(item, relpos_parent_size, direction, tree);
                 location.x += inset_offset.x;
                 location.y += inset_offset.y;
 
@@ -2756,7 +2759,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             };
 
             // Resolve item inset
-            let inset_offset = resolve_relative_offset(item, parent_size, direction, tree);
+            let inset_offset = resolve_relative_offset(item, relpos_parent_size, direction, tree);
 
             // Set y_margin_offset (same bfc child)
             if item.is_in_same_bfc
@@ -3103,7 +3106,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             if item.float.is_floated() {
                 continue;
             }
-            let inset_offset = resolve_relative_offset(item, parent_size, direction, tree);
+            let inset_offset = resolve_relative_offset(item, relpos_parent_size, direction, tree);
             let collapsed_through = item.can_be_collapsed_through;
             let Some(layout) = item.final_layout.as_mut() else { continue };
             layout.margin.bottom = 0.0;

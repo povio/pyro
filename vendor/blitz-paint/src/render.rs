@@ -1272,7 +1272,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             return;
         }
         let cx = self.element_cx(node, *node.final_layout(), transform, None);
-        let clip = if cx.text_input.is_some() {
+        let clip = if cx.text_input.is_some_and(|t| !t.is_multiline) {
             cx.frame.text_input_clip_path()
         } else {
             cx.overflow_clip_path(&styles)
@@ -1501,7 +1501,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let is_text_input = node
             .element_data()
             .and_then(|el| el.text_input_data())
-            .is_some();
+            .is_some_and(|t| !t.is_multiline);
 
         // Apply padding/border offset to inline root
         let taffy::Layout {
@@ -5965,14 +5965,12 @@ impl ElementCx<'_, '_> {
                     shadows: true,
                 };
                 for line in placeholder.layout.lines() {
-                    // A wrapped (textarea) placeholder is aligned by its layout.
-                    let x = if input_data.is_multiline {
-                        0.0
-                    } else {
-                        placeholder.line_start(line.metrics().advance, box_width) as f64
-                    };
+                    // pyro: `placeholder.break_lines(Some(content_width * scale))` in
+                    // `layout/mod.rs` already aligns both single-line and multi-line
+                    // placeholders; adding `line_start` again double-shifted right-aligned
+                    // single-line placeholders (WPT `number-placeholder-right-aligned.html`).
                     let ph_transform = self.transform
-                        * Affine::translate((origin.x * self.scale + x, origin.y * self.scale));
+                        * Affine::translate((origin.x * self.scale, origin.y * self.scale));
                     let truncation = ellipsis.and_then(|(el, _)| {
                         let rtl = placeholder.layout.is_rtl() && line.metrics().offset < 0.0;
                         truncate_line(&line, el, box_width, self.scale as f32, rtl, false, 0.0)
@@ -7866,7 +7864,7 @@ impl ElementCx<'_, '_> {
                     f64::from(position.y - between.1 + location.y) * self.scale,
                 );
                 let frame = create_css_rect(&styles, node.final_layout(), self.scale);
-                let mut clip = if node.element_data().is_some_and(|el| el.text_input_data().is_some()) {
+                let mut clip = if node.element_data().is_some_and(|el| el.text_input_data().is_some_and(|t| !t.is_multiline)) {
                     frame.text_input_clip_path()
                 } else {
                     box_shadow::overflow_clip_path(&frame, &styles, self.scale)

@@ -193,7 +193,10 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
     /// `-webkit-box` (horizontal or non-clamping vertical) is a single-line flex container.
     /// Runs before every other display fixup, so none sees `-webkit-box`.
     #[cfg(feature = "servo")]
-    fn adjust_for_webkit_box(&mut self) {
+    fn adjust_for_webkit_box<E>(&mut self, element: Option<E>)
+    where
+        E: TElement,
+    {
         use crate::values::specified::box_::{BoxOrient, DisplayInside, DisplayOutside};
         let box_style = self.style.get_box();
         let disp = box_style.slow_clone_display();
@@ -201,6 +204,13 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
             return;
         }
         let block = disp.outside() == DisplayOutside::Block;
+        // pyro: `<fieldset>` does not support legacy `-webkit-box` layout (WPT
+        // `compat/webkit-box-fieldset.html`); lay it out as a normal block/inline-block.
+        if element.is_some_and(|e| e.is_html_element() && &**e.local_name() == "fieldset") {
+            let new_display = if block { Display::Block } else { Display::InlineBlock };
+            self.style.mutate_box().set_adjusted_display(new_display, false);
+            return;
+        }
         let vertical = box_style.slow_clone__webkit_box_orient() == BoxOrient::Vertical;
         let clamps = vertical && !box_style.slow_clone_line_clamp().is_none();
         let new_display = match (clamps, block) {
@@ -1536,7 +1546,7 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
 
         #[cfg(feature = "servo")]
         {
-            self.adjust_for_webkit_box();
+            self.adjust_for_webkit_box(element);
             self.adjust_for_webkit_box_child(layout_parent_style);
         }
         self.adjust_for_links(element);

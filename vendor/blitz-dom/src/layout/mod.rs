@@ -1299,8 +1299,13 @@ impl LayoutPassState<'_> {
             return out;
         }
         let mut clamped_inputs = inputs;
+        clamped_inputs.sizing_mode = taffy::SizingMode::ContentSize;
         clamped_inputs.known_dimensions.width = Some(clamped_w);
         clamped_inputs.known_dimensions_are_definite.width = true;
+        if clamped_inputs.known_dimensions.height.is_none() {
+            clamped_inputs.known_dimensions.height = Some(out.size.height);
+            clamped_inputs.known_dimensions_are_definite.height = true;
+        }
         run(self, clamped_inputs)
     }
 
@@ -1422,7 +1427,10 @@ impl LayoutPassState<'_> {
         // control's intrinsic width; its options are not laid out).
         let select_label_chars = {
             let n = &self.nodes[dom_node_id(node_id)];
-            n.data.downcast_element().filter(|el| el.name.local == local_name!("select")).map(|el| {
+            n.data
+                .downcast_element()
+                .filter(|el| el.name.local == local_name!("select") && !construct::is_base_select_dropdown(n))
+                .map(|el| {
                 let listbox = construct::select_is_listbox(el);
                 // pyro: a size-contained select is sized as if it had no options (css-contain-2
                 // § 3.1; `size_contained_size` leaves a drop-down to this).
@@ -1744,11 +1752,13 @@ impl LayoutPassState<'_> {
                         // pyro: less its inline-axis scrollbar gutters (classic scrollbars).
                         let gutter = taffy::CoreStyle::scrollbar_gutter_size(&node.layout_style()).width;
                         let content_width = (output.size.width - pb.horizontal_axis_sum() - gutter).max(0.0);
+                        let content_height = (output.size.height - pb.vertical_axis_sum()).max(0.0);
                         let suppresses_baseline = node.layout_style().contain().suppresses_baseline();
                         let doc = &mut *self.doc;
                         let scale = doc.viewport.scale();
                         let node = &mut doc.nodes[dom_node_id(node_id)];
                         let style = node.primary_styles().map(|style| style::servo_arc::Arc::clone(&*style));
+                        let is_vertical = style.as_deref().is_some_and(|s| s.writing_mode.is_vertical());
                         if let Some(input) = node
                             .data
                             .downcast_element_mut()
@@ -1774,12 +1784,11 @@ impl LayoutPassState<'_> {
                             // pyro: and lines below its content box (Chrome scrolls a textarea
                             // to them: a classic `overflow: auto` scrollbar shows).
                             let text_height = input.editor.try_layout().map_or(0.0, |layout| layout.height() / scale);
-                            let content_height = (output.size.height - pb.vertical_axis_sum()).max(0.0);
                             // pyro: a textarea's first baseline is its first line's (the placeholder's while
                             // it shows), clamped into its border box as a scroll container's is; it has no
                             // last baseline (Chrome; WPT css-inline `baseline-source-first-textarea-001`).
                             // (Horizontal lines: a vertical textarea keeps its synthesized baseline.)
-                            if !suppresses_baseline && style.as_deref().is_some_and(|style| !style.writing_mode.is_vertical()) {
+                            if !suppresses_baseline && !is_vertical {
                                 let placeholder_line = input
                                     .placeholder
                                     .as_deref()
@@ -1797,10 +1806,11 @@ impl LayoutPassState<'_> {
                                 let mut output = output;
                                 let overflow = output.scrollable_overflow_rect;
                                 let mut rect = overflow.rect();
-                                let is_vertical = style.as_deref().is_some_and(|s| s.writing_mode.is_vertical());
-                                let (inline_start, inline_end) = if is_vertical { (pb.top, pb.bottom) } else { (pb.left, pb.right) };
-                                rect.right = rect.right.max(inline_start + text_width + inline_end);
-                                rect.bottom = rect.bottom.max(pb.top + text_height + pb.bottom);
+                                // pyro: in Taffy's logical coordinates, content overflowing into
+                                // padding-inline-end / padding-block-end only creates scrollable
+                                // overflow when it extends past the padding box itself.
+                                rect.right = rect.right.max(pb.left + text_width);
+                                rect.bottom = rect.bottom.max(pb.top + text_height);
                                 output.scrollable_overflow_rect =
                                     taffy::ScrollableOverflow::new(rect, overflow.is_reversed());
                                 return ChildLayout::Done(output);
@@ -2064,16 +2074,14 @@ impl LayoutPassState<'_> {
                                 compressible_min_content.unwrap_or(width)
                             };
                             // pyro: as tall as its text's line, which is `normal`
-                            // for a line height of no more than the font size.
-                            let line_height = line
-                                .filter(|_| {
-                                    node.primary_styles().is_some_and(|s| {
-                                        !matches!(s.clone_line_height(), style::values::computed::font::LineHeight::Normal)
-                                            && construct::input_line_is_normal(&s)
-                                    })
-                                })
-                                .map(|line| line.line_height / scale)
-                                .or(resolved_line_height);
+                            // for a line height of no more than the font size (HTML rendering:
+                            // `line-height` smaller than `normal` behaves as `normal`, matching
+                            // `resolved_line_height` for `LineHeight::Normal`; WPT `input-line-height.html`).
+                            let line_height = if node.primary_styles().is_some_and(|s| construct::input_line_is_normal(&s)) {
+                                Some(font_size * 1.2)
+                            } else {
+                                resolved_line_height
+                            };
                             // pyro: a content-sized field is as tall as the taller of its own line
                             // and its shown placeholder's (a larger placeholder grows it, a smaller
                             // one does not: WPT html/rendering/widgets `field-sizing-input-text`).
@@ -2310,7 +2318,7 @@ impl LayoutPassState<'_> {
                             },
                             default_object_size,
                         ),
-                        Some((width, height)) if is_video || (is_image && (!loaded || raster)) => (
+                        Some((width, height)) if (is_video && !loaded) || (is_image && (!loaded || raster)) => (
                             IntrinsicSizes {
                                 width: Some(width),
                                 height: Some(height),
@@ -3810,13 +3818,22 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     /// pyro: an element in the top layer (a modal dialog, a showing popover) has the initial
     /// containing block as its static-position rectangle.
     fn containing_block_passes_over(&self, container: NodeId, candidate: NodeId) -> bool {
+        // pyro: a top-layer element's containing block is always the initial containing block
+        // (viewport), never a positioned ancestor (WPT `popover-open-overflow-display.tentative.html`).
+        let container = dom_node_id(container);
+        let candidate_id = dom_node_id(candidate);
+        if self.doc.is_in_top_layer(candidate_id) {
+            return true;
+        }
         // pyro: a positioned box between a column spanner and its multi-column container is no
         // containing block of the spanner's out-of-flow descendants (`layout::multicol`).
-        let container = dom_node_id(container);
-        let mut at = self.nodes[dom_node_id(candidate)].parent;
+        let mut at = self.nodes[candidate_id].parent;
         while let Some(node) = at {
             if node == container {
                 return false;
+            }
+            if self.doc.is_in_top_layer(node) {
+                return true;
             }
             if self.nodes[node].primary_styles().is_some_and(|s| s.get_column().column_span == style::values::computed::ColumnSpan::All) {
                 // The multi-column container it spans, and whether `container` is between them.
@@ -3899,6 +3916,13 @@ impl LayoutPassState<'_> {
         if !(is_root || is_body) || (is_root && el.name.local != local_name!("html")) {
             return None;
         }
+        let block_size_is_auto = |styles: &style::properties::ComputedValues| {
+            if styles.writing_mode.is_vertical() {
+                styles.get_position().width.is_auto()
+            } else {
+                styles.get_position().height.is_auto()
+            }
+        };
         let fills = |node: &Node| {
             let Some(styles) = node.primary_styles() else { return false };
             let box_style = styles.get_box();
@@ -3909,17 +3933,22 @@ impl LayoutPassState<'_> {
                 )
                 && !box_style.position.is_absolutely_positioned()
                 && box_style.float == style::computed_values::float::T::None
-                && styles.get_position().height.is_auto()
+                && block_size_is_auto(&styles)
         };
-        let flow_root = root
-            .primary_styles()
-            .is_some_and(|s| matches!(s.get_box().display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot));
-        if !fills(node) || (is_body && !(fills(root) && flow_root)) {
+        let root_flow_container = root.primary_styles().is_some_and(|styles| {
+            let box_style = styles.get_box();
+            box_style.display.outside() == DisplayOutside::Block
+                && matches!(box_style.display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot)
+                && !box_style.position.is_absolutely_positioned()
+                && box_style.float == style::computed_values::float::T::None
+        });
+        let root_block_auto = root.primary_styles().is_some_and(|s| block_size_is_auto(&s));
+        if !fills(node) || (is_body && !root_flow_container) {
             return None;
         }
         let width = parent_size.width;
         let mut height = parent_size.height?;
-        if is_body {
+        if is_body && root_block_auto {
             let html = self.child_layout_style(root);
             let margin = html.margin().resolve_or_zero(width, resolve_calc_value);
             let padding = html.padding().resolve_or_zero(width, resolve_calc_value);

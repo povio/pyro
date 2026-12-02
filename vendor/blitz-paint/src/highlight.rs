@@ -288,7 +288,34 @@ fn resolve_layer(
 /// not selectable). With no `::selection` style that declares `color` or `background-color`,
 /// the system's colours (CSS Pseudo-Elements 4 § 3.4, as Chromium).
 fn selection_style(doc: &BaseDocument, node_id: NodeId) -> Option<LayerStyle> {
+    use blitz_dom::local_name;
     use style::values::computed::UserSelect;
+    // pyro: inert nodes (with an `inert` ancestor or outside the topmost modal `<dialog>`)
+    // are never painted as selected (WPT `inert-node-is-not-highlighted.html`).
+    let modal_root = doc.top_layer_nodes().filter(|&id| {
+        doc.get_node(id)
+            .and_then(|n| n.element_data())
+            .is_some_and(|el| {
+                el.name.local == local_name!("dialog")
+                    && el.attr(local_name!("open")).is_some()
+                    && el.attr(local_name!("popover")).is_none()
+            })
+    }).last();
+    let mut in_modal = modal_root.is_none();
+    let mut current = Some(node_id);
+    while let Some(id) = current {
+        if modal_root == Some(id) {
+            in_modal = true;
+        }
+        let Some(node) = doc.get_node(id) else { break };
+        if node.element_data().is_some_and(|el| el.attr(local_name!("inert")).is_some()) {
+            return None;
+        }
+        current = node.parent;
+    }
+    if !in_modal {
+        return None;
+    }
     let mut current = Some(node_id);
     while let Some(id) = current {
         let Some(node) = doc.get_node(id) else { break };
