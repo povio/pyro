@@ -5005,6 +5005,9 @@ impl BaseDocument {
         trims: (bool, bool),
     ) {
         use style::values::computed::BreakBetween as B;
+        if style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone {
+            self.record_fragmentable_decorations(child_id, style, layout, child_top, child_bottom, found);
+        }
         let mut has_captions = false;
         let mut prev_cap: Option<(f32, f32)> = None;
         let table_children = self.nodes[child_id].layout_children.borrow().clone();

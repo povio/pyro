@@ -229,6 +229,9 @@ pub struct BlitzDomPainter<'dom, 'a> {
     /// already painted by `draw_clone_fragment` for the current column, so `draw_paint_child`
     /// does not overwrite them with the uncloned slice.
     pub(crate) cloned_box_painted: RefCell<Vec<NodeId>>,
+    /// pyro: while painting a continuation fragment of a `box-decoration-break: clone` fieldset,
+    /// suppress the legend's border shift and border gap (the legend only appears in fragment 1).
+    pub(crate) suppress_fieldset_legend: std::cell::Cell<bool>,
     /// pyro: while a multi-column container paints a spanner's row: the container, whose boxes
     /// that carry the spanner do not paint their own box there (the row is no part of them).
     pub(crate) spanner_row_container: std::cell::Cell<Option<NodeId>>,
@@ -416,6 +419,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             column_range: std::cell::Cell::new(None),
             post_frag_clip: std::cell::Cell::new(None),
             cloned_box_painted: RefCell::new(Vec::new()),
+            suppress_fieldset_legend: std::cell::Cell::new(false),
             spanner_row_container: std::cell::Cell::new(None),
             spanner_row_spanner: std::cell::Cell::new(None),
             spanner_row_except: std::cell::Cell::new(None),
@@ -2876,6 +2880,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// pyro: how far below a fieldset's border box top its block-start border is drawn: centred on
     /// its rendered legend's margin box when that is taller than the border.
     fn fieldset_border_shift(&self, fieldset: NodeId, layout: &Layout) -> Option<f32> {
+        if self.suppress_fieldset_legend.get() {
+            return None;
+        }
         let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
         let legend = self.dom.as_ref().get_node(legend)?.final_layout();
         let outer = legend.size.height + legend.margin.top + legend.margin.bottom;
@@ -2899,6 +2906,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// border box's horizontal extent (in the fieldset's border-box space, CSS px), before any
     /// `position: relative` visual offset (HTML § 15.3.13; WPT `legend-position-relative`).
     pub(crate) fn fieldset_legend_gap(&self, fieldset: NodeId) -> Option<(f32, f32, f32, f32)> {
+        if self.suppress_fieldset_legend.get() {
+            return None;
+        }
         let legend_id = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
         let legend_node = self.dom.as_ref().get_node(legend_id)?;
         let legend = legend_node.final_layout();
@@ -7007,6 +7017,7 @@ impl ElementCx<'_, '_> {
                     }
                     piece.size.height = (to - from).max(0.0);
                     let box_transform = transform.pre_translate(Vec2::new(origin.x * self.scale, from as f64 * self.scale));
+                    let prev_suppress = self.context.suppress_fieldset_legend.replace(cut_start);
                     let cx = self.context.element_cx(child, piece, box_transform, None);
                     if !after {
                         cx.draw_outset_box_shadow(scene);
@@ -7021,6 +7032,7 @@ impl ElementCx<'_, '_> {
                         }
                         cx.draw_outline(scene);
                     }
+                    self.context.suppress_fieldset_legend.set(prev_suppress);
                 }
             }
         }

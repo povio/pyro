@@ -198,7 +198,7 @@ impl ElementCx<'_, '_> {
                 // (Where the strip's `end` is shown, to the column box's bottom.)
                 let free = (fragment.top + fragment.height - fragment.extended - (fragment.end + fragment.offset.y)) as f64;
                 if free > 0.5 / scale {
-                    let rest = Rect::new(-UNBOUNDED, end * scale, UNBOUNDED, (end + free) * scale);
+                    let rest = Rect::new(-UNBOUNDED, (end * scale).round(), UNBOUNDED, ((end + free) * scale).round());
                     let shown = (screen * transform).transform_rect_bbox(rest);
                     if clip_rect.overlaps(shown) {
                         let pushed =
