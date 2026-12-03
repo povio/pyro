@@ -73,6 +73,22 @@ pub(super) fn overflow_clip_path(frame: &CssBox, style: &style::properties::Comp
         box_style.overflow_y == Overflow::Clip || contains && visible_y,
     );
     if !(clip_x || clip_y) || !(clip_x || visible_x) || !(clip_y || visible_y) {
+        // pyro: a scroll container (no `clip` axis) clips at its padding box moved inwards by
+        // its `overflow-clip-margin`: `content-box` and negative lengths take effect, `border-box`
+        // (and the length with it) and positive lengths do not, as its scrollport stays within
+        // its padding box (WPT css-overflow `overflow-clip-margin-018` to `-022`).
+        if !clip_x && !clip_y && !visible_x && !visible_y {
+            use style::values::generics::box_::OverflowClipMarginBox;
+            let m = &style.get_margin().overflow_clip_margin;
+            let inward = match m.visual_box {
+                OverflowClipMarginBox::BorderBox => false,
+                OverflowClipMarginBox::PaddingBox => m.offset.px() < 0.0,
+                OverflowClipMarginBox::ContentBox => true,
+            };
+            if inward {
+                return margin_clip_path_offset(frame, style, scale, true, true, m.offset.px().min(0.0));
+            }
+        }
         return frame.padding_box_path();
     }
     margin_clip_path(frame, style, scale, clip_x, clip_y)
@@ -89,11 +105,24 @@ pub(super) fn margin_clip_path(
     clip_x: bool,
     clip_y: bool,
 ) -> kurbo::BezPath {
+    let offset = style.get_margin().overflow_clip_margin.offset.px();
+    margin_clip_path_offset(frame, style, scale, clip_x, clip_y, offset)
+}
+
+/// pyro: [`margin_clip_path`] with the margin's length `offset` (CSS px) in place of its own.
+fn margin_clip_path_offset(
+    frame: &CssBox,
+    style: &style::properties::ComputedValues,
+    scale: f64,
+    clip_x: bool,
+    clip_y: bool,
+    offset: f32,
+) -> kurbo::BezPath {
     use kurbo::Shape as _;
     use style::values::generics::box_::OverflowClipMarginBox;
     let clip_margin = &style.get_margin().overflow_clip_margin;
     // (A negative margin moves the edge inwards, to the box's middle at most.)
-    let margin = f64::from(clip_margin.offset.px()) * scale;
+    let margin = f64::from(offset) * scale;
     let (rect, insets) = match clip_margin.visual_box {
         OverflowClipMarginBox::BorderBox => (frame.border_box, Insets::ZERO),
         OverflowClipMarginBox::PaddingBox => (frame.padding_box, frame.border_width),
