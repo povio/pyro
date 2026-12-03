@@ -139,6 +139,9 @@ impl Parse for AttrName {
         if let Ok(ns) =
             input.try_parse(|input| ParsedNamespace::parse(&context.namespaces.prefixes, input))
         {
+            if matches!(ns, ParsedNamespace::Unknown) {
+                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+            }
             namespace = ns;
             let prev = input.state();
             let is_ident = matches!(input.next_including_whitespace(), Ok(Token::Ident(_)));

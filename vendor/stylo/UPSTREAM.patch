@@ -12694,7 +12694,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          }
 diff -ruN a/substitution/attr.rs b/substitution/attr.rs
 --- a/substitution/attr.rs	2026-11-11 19:55:57
-+++ b/substitution/attr.rs	2026-12-03 10:29:47
++++ b/substitution/attr.rs	2026-12-03 16:13:26
 @@ -12,14 +12,15 @@
  use crate::custom_properties::{ComputedValue, Name, VariableValue};
  use crate::parser::{Parse, ParserContext};
@@ -12757,7 +12757,17 @@ diff -ruN a/substitution/attr.rs b/substitution/attr.rs
                      _ => return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
                  })
              })
-@@ -188,6 +196,11 @@
+@@ -131,6 +139,9 @@
+         if let Ok(ns) =
+             input.try_parse(|input| ParsedNamespace::parse(&context.namespaces.prefixes, input))
+         {
++            if matches!(ns, ParsedNamespace::Unknown) {
++                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++            }
+             namespace = ns;
+             let prev = input.state();
+             let is_ident = matches!(input.next_including_whitespace(), Ok(Token::Ident(_)));
+@@ -188,6 +199,11 @@
          context: &mut SubstitutionParserContext,
      ) -> Result<Self, ParseError> {
          let arg = SubstitutionArgument::try_parse(input, context, Delimiter::Comma)?;
@@ -12769,7 +12779,7 @@ diff -ruN a/substitution/attr.rs b/substitution/attr.rs
          let namespaces = match arg {
              SubstitutionArgument::Unparsed(..) => {
                  Some(context.parser_context.namespaces.prefixes.clone())
-@@ -209,6 +222,9 @@
+@@ -209,6 +225,9 @@
          source: &'a VariableValue,
          context: &mut SubstitutionReplacementContext<'a, '_, '_, '_>,
      ) -> Result<Substitution<'a>, ()> {
@@ -12779,7 +12789,7 @@ diff -ruN a/substitution/attr.rs b/substitution/attr.rs
          let arg = self.replace_arg(source, context);
          let is_type_omitted = arg
              .value
-@@ -257,19 +273,30 @@
+@@ -257,19 +276,30 @@
                      };
                      let mut parser = Parser::new(&attr);
                      match &arg.ty {
@@ -12822,7 +12832,7 @@ diff -ruN a/substitution/attr.rs b/substitution/attr.rs
                              let value = ComputedValue::new(
                                  css,
                                  &source.url_data,
-@@ -305,7 +332,9 @@
+@@ -305,7 +335,9 @@
              .or_else(|_| {
                  context.substitute_declaration_value(self.fallback.as_ref().ok_or(())?, source)
              })?;

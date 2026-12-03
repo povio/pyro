@@ -5864,7 +5864,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            && let Some(source) = self.canvas_background
 +            && root_element
 +                .primary_styles()
-+                .is_some_and(|style| style.get_inherited_box().visibility != StyloVisibility::Visible)
++                .is_some_and(|style| style.get_box().display.is_none() || style.get_inherited_box().visibility != StyloVisibility::Visible)
 +            && let Some(style) = self.dom.get_node(source).and_then(|node| node.primary_styles())
 +        {
 +            let bg_color = style
@@ -5938,7 +5938,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          // Render debug overlay
          if self.dom.devtools().highlight_hover {
              if let Some(node_id) = self.dom.as_ref().get_hover_node_id() {
-@@ -288,1031 +586,8743 @@
+@@ -288,1031 +586,8751 @@
          }
      }
  
@@ -7528,9 +7528,17 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                || element.and_then(|e| e.sub_doc_data()).is_some()
 +                || element.and_then(|e| e.text_input_data()).is_some()
 +                || contain_paint
-+                // pyro: `overflow` on `body` is the viewport's, not body's.
-+                || ((!matches!(box_style.overflow_x, Overflow::Visible)
-+                    || !matches!(box_style.overflow_y, Overflow::Visible))
++                // pyro: `overflow` on `body` is the viewport's, not body's; on a table, `auto`
++                // and `scroll` behave as `visible` (CSS 2.1 Errata s.11.1.1b).
++                || ((if element.is_some_and(|e| {
++                    matches!(e.special_data, blitz_dom::node::SpecialElementData::TableRoot(_))
++                }) {
++                    matches!(box_style.overflow_x, Overflow::Hidden | Overflow::Clip)
++                        || matches!(box_style.overflow_y, Overflow::Hidden | Overflow::Clip)
++                } else {
++                    !matches!(box_style.overflow_x, Overflow::Visible)
++                        || !matches!(box_style.overflow_y, Overflow::Visible)
++                })
 +                    && !svg
 +                    // pyro: the UA sheet's `overflow: clip` of an `<img>`, `<video>` or
 +                    // `<canvas>` cuts its replaced content (`draw_image`), not its box: one
@@ -9622,9 +9630,6 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +fn canvas_background_source(dom: &BaseDocument) -> Option<NodeId> {
 +    let root = dom.try_root_element()?;
 +    let root_style = root.primary_styles()?;
-+    if root_style.get_box().display.is_none() {
-+        return None;
-+    }
 +    let has_background = |style: &ComputedValues| {
 +        let background = style.get_background();
 +        background
@@ -9638,6 +9643,9 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                .alpha
 +                > 0.0
 +    };
++    if root_style.get_box().display.is_none() {
++        return has_background(&root_style).then_some(root.id);
++    }
 +    let contained = |style: &ComputedValues| !style.get_box().used_containment().is_empty();
 +    // pyro: a root its `content: url()` replaces renders no `body` (WPT css-content
 +    // `element-replacement-root-canvas-bg-from-body`).
@@ -15643,7 +15651,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if let Some(image) = self.element.raster_image_data() {
              let width = self.frame.content_box.width() as u32;
              let height = self.frame.content_box.height() as u32;
-@@ -1329,9 +9339,24 @@
+@@ -1329,9 +9347,24 @@
                  width: width as f32,
                  height: height as f32,
              };
@@ -15671,7 +15679,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              };
              let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1345,12 +9370,32 @@
+@@ -1345,12 +9378,32 @@
              let x = x + x_offset.px() as f64;
              let y = y + y_offset.px() as f64;
  
@@ -15706,7 +15714,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
              self.with_replaced_content_clip(
                  scene,
-@@ -1358,13 +9403,68 @@
+@@ -1358,13 +9411,68 @@
                  paint_size,
                  x_offset.px(),
                  y_offset.px(),
@@ -15776,7 +15784,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      #[cfg(feature = "custom-widget")]
      fn draw_custom_widget(&self, scene: &mut impl PaintScene) {
          if let Some(widget_scene) = self.custom_widget_scene {
-@@ -1379,26 +9479,52 @@
+@@ -1379,26 +9487,52 @@
  
      fn draw_sub_document(&self, scene: &mut impl PaintScene) {
          if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
@@ -15840,7 +15848,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          }
      }
  
-@@ -1427,6 +9553,32 @@
+@@ -1427,6 +9561,32 @@
      }
  }
  
@@ -15873,7 +15881,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
      Insets {
          x0: input.left,
-@@ -1438,6 +9590,29 @@
+@@ -1438,6 +9598,29 @@
  
  /// Convert Stylo and Taffy types into Kurbo types
  fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
@@ -15903,7 +15911,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      // Resolve and rescale
      // We have to scale since document pixels are not same same as rendered pixels
      let width: f64 = layout.size.width as f64;
-@@ -1457,12 +9632,486 @@
+@@ -1457,12 +9640,486 @@
          }
      };
      let s_border = style.get_border();
