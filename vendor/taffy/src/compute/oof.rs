@@ -109,12 +109,14 @@ impl OofAlignment {
             AlignItemsKeyword::Center => Self::Center,
             AlignItemsKeyword::End
             | AlignItemsKeyword::FlexEnd
+            | AlignItemsKeyword::FlowEnd
             | AlignItemsKeyword::SelfEnd
             // pyro: the fallback alignment of `last baseline` is `end`
             | AlignItemsKeyword::LastBaseline => Self::End,
             // The fallback alignment of `baseline` is `start`
             AlignItemsKeyword::Start
             | AlignItemsKeyword::FlexStart
+            | AlignItemsKeyword::FlowStart
             | AlignItemsKeyword::SelfStart
             | AlignItemsKeyword::Baseline => Self::Start,
         }

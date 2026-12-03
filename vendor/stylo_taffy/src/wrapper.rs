@@ -1497,7 +1497,10 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
     /// formatting context, css-grid-2 §7.2).
     fn is_subgrid(&self, axis: taffy::AbsoluteAxis) -> bool {
         use style::values::computed::Contain;
-        if self.effective_display().inside() != stylo::DisplayInside::Grid {
+        if !matches!(
+            self.effective_display().inside(),
+            stylo::DisplayInside::Grid | stylo::DisplayInside::GridLanes
+        ) {
             return false;
         }
         if matches!(self.style.clone_position(), stylo::Position::Absolute | stylo::Position::Fixed) {

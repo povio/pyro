@@ -4826,7 +4826,13 @@ impl taffy::LayoutGridContainer for LayoutPassState<'_> {
         let parent = node.layout_parent.get()?;
         let parent_is_grid = self.nodes[parent]
             .primary_styles()
-            .is_some_and(|style| style.clone_display().inside() == style::values::specified::box_::DisplayInside::Grid);
+            .is_some_and(|style| {
+                matches!(
+                    style.clone_display().inside(),
+                    style::values::specified::box_::DisplayInside::Grid
+                        | style::values::specified::box_::DisplayInside::GridLanes
+                )
+            });
         if !parent_is_grid {
             return None;
         }

@@ -96,7 +96,7 @@ pub(crate) fn compute_alignment_offset(
     if is_first {
         match alignment_mode {
             AlignContentKeyword::Start | AlignContentKeyword::Baseline => 0.0,
-            AlignContentKeyword::FlexStart => {
+            AlignContentKeyword::FlexStart | AlignContentKeyword::FlowStart => {
                 if layout_is_flex_reversed {
                     free_space
                 } else {
@@ -104,7 +104,7 @@ pub(crate) fn compute_alignment_offset(
                 }
             }
             AlignContentKeyword::End | AlignContentKeyword::LastBaseline => free_space,
-            AlignContentKeyword::FlexEnd => {
+            AlignContentKeyword::FlexEnd | AlignContentKeyword::FlowEnd => {
                 if layout_is_flex_reversed {
                     0.0
                 } else {
@@ -134,8 +134,10 @@ pub(crate) fn compute_alignment_offset(
         gap + match alignment_mode {
             AlignContentKeyword::Start
             | AlignContentKeyword::FlexStart
+            | AlignContentKeyword::FlowStart
             | AlignContentKeyword::End
             | AlignContentKeyword::FlexEnd
+            | AlignContentKeyword::FlowEnd
             | AlignContentKeyword::Center
             | AlignContentKeyword::Normal
             | AlignContentKeyword::Stretch

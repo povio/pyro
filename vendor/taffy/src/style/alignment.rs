@@ -39,6 +39,10 @@ pub enum AlignItemsKeyword {
     /// For flex containers with flex_direction RowReverse or ColumnReverse this is
     /// equivalent to Start. In all other cases it is equivalent to End.
     FlexEnd,
+    /// Items are packed toward the flow-relative start of the axis.
+    FlowStart,
+    /// Items are packed toward the flow-relative end of the axis.
+    FlowEnd,
     /// Items are packed toward the start of the axis as determined by the item's own
     /// writing mode/direction (rather than the container's).
     ///
@@ -82,6 +86,10 @@ pub enum AlignContentKeyword {
     FlexStart,
     /// Items are packed towards the flex-relative end of the axis.
     FlexEnd,
+    /// Items are packed toward the flow-relative start of the axis.
+    FlowStart,
+    /// Items are packed toward the flow-relative end of the axis.
+    FlowEnd,
     /// Items are centered around the middle of the axis.
     Center,
     /// Items are stretched to fill the container.
@@ -113,6 +121,8 @@ impl AlignContentKeyword {
             Self::End => Self::Start,
             Self::FlexStart => Self::FlexEnd,
             Self::FlexEnd => Self::FlexStart,
+            Self::FlowStart => Self::FlowEnd,
+            Self::FlowEnd => Self::FlowStart,
             Self::Stretch => Self::End,
             Self::Normal
             | Self::Center
@@ -183,6 +193,10 @@ impl AlignItems {
     pub const FLEX_START: Self = Self { keyword: AlignItemsKeyword::FlexStart, safety: AlignmentSafety::Default };
     /// Items are packed towards the flex-relative end of the axis.
     pub const FLEX_END: Self = Self { keyword: AlignItemsKeyword::FlexEnd, safety: AlignmentSafety::Default };
+    /// Items are packed toward the flow-relative start of the axis.
+    pub const FLOW_START: Self = Self { keyword: AlignItemsKeyword::FlowStart, safety: AlignmentSafety::Default };
+    /// Items are packed toward the flow-relative end of the axis.
+    pub const FLOW_END: Self = Self { keyword: AlignItemsKeyword::FlowEnd, safety: AlignmentSafety::Default };
     /// Items are packed toward the start of the axis as determined by the item's own direction.
     pub const SELF_START: Self = Self { keyword: AlignItemsKeyword::SelfStart, safety: AlignmentSafety::Default };
     /// Items are packed toward the end of the axis as determined by the item's own direction.
@@ -378,6 +392,10 @@ impl AlignContent {
     pub const FLEX_START: Self = Self { keyword: AlignContentKeyword::FlexStart, safety: AlignmentSafety::Default };
     /// Items are packed towards the flex-relative end of the axis.
     pub const FLEX_END: Self = Self { keyword: AlignContentKeyword::FlexEnd, safety: AlignmentSafety::Default };
+    /// Items are packed toward the flow-relative start of the axis.
+    pub const FLOW_START: Self = Self { keyword: AlignContentKeyword::FlowStart, safety: AlignmentSafety::Default };
+    /// Items are packed toward the flow-relative end of the axis.
+    pub const FLOW_END: Self = Self { keyword: AlignContentKeyword::FlowEnd, safety: AlignmentSafety::Default };
     /// Items are centered around the middle of the axis.
     pub const CENTER: Self = Self { keyword: AlignContentKeyword::Center, safety: AlignmentSafety::Default };
     /// Items are stretched to fill the container.
