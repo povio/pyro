@@ -697,7 +697,7 @@ fn push_inside_marker(
                 shift: parley::BaselineShift::Length(*height / 2.0),
             };
             builder.push_style_span(marker_style);
-            builder.push_text("\u{a0}");
+            builder.push_text("\u{a0}\u{a0}");
             builder.pop_style_span();
         }
     }
@@ -707,6 +707,20 @@ fn push_inside_marker(
     if styled.is_some() {
         builder.pop_style_span();
     }
+    // pyro: marker boundary — keeps inside ::marker a separate box from item text for
+    // letter-spacing (WPT css-pseudo `marker-letter-spacing`).
+    builder.push_inline_box(InlineBox {
+        id: u64::MAX,
+        kind: InlineBoxKind::SpanEnd,
+        index: 0,
+        width: 0.0,
+        height: 0.0,
+        baseline: None,
+        vertical_align: Default::default(),
+        rtl: false,
+        central: false,
+        glue: true,
+    });
     // The marker is a separate box, so words in the content don't continue from it.
     text_transformer.word_break(builder);
     true

@@ -975,6 +975,16 @@ impl ContentWidthsMeasurer {
                             // pyro: white space before an end edge still hangs at the line's end: the
                             // line breaker puts the edge before it (`reorder_span_ends_before_trailing_space`).
                             self.after_span_start = false;
+                            if inline_box.id == u64::MAX {
+                                if let Some((_, letter, _, hangs, _)) = self.last_letter.take() {
+                                    if !hangs || self.hangs_conditionally {
+                                        self.running_max_width -= letter;
+                                    }
+                                }
+                                if let Some((letter, false)) = self.min_last_letter.take() {
+                                    self.running_min_width -= letter;
+                                }
+                            }
                         }
                         self.running_min_width += inline_box.width;
                         self.running_max_width += inline_box.width;

@@ -3113,7 +3113,7 @@ fn apply_line_letter_spacing<B: Brush>(
         }
     }
 
-    for pair in content.windows(2) {
+    'pairs: for pair in content.windows(2) {
         let (l_idx, _, l_style, l_inflow, _, l_bt, _, l_cursive) = pair[0];
         let (r_idx, r_style, _, r_inflow, r_nl, _, _, _) = pair[1];
         if (l_inflow && r_inflow) || l_bt || r_nl || l_cursive {
@@ -3129,6 +3129,9 @@ fn apply_line_letter_spacing<B: Brush>(
             if item.kind == LayoutItemKind::InlineBox {
                 let ibox = &layout.data.inline_boxes[item.index];
                 if ibox.inline_box.kind == InlineBoxKind::SpanEnd {
+                    if ibox.inline_box.id == u64::MAX {
+                        continue 'pairs;
+                    }
                     let box_style = u16::try_from(ibox.parent_style_index).unwrap_or(0);
                     if box_style != lca && crate::layout::spacing::lca_style(styles, box_style, lca) == lca {
                         place = k;
