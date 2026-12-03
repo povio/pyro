@@ -2147,7 +2147,10 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                 && atom.characters()[0].text_byte_start as usize >= end
                                 && atom.characters()[0].whitespace == Whitespace::None
                         });
-                        if next_x - autospace <= fit_advance + FIT_TOLERANCE && !past_first_line {
+                        let trailing_letter = spacing.trailing_letter(&atom);
+                        if next_x - autospace - trailing_letter <= fit_advance + FIT_TOLERANCE
+                            && !past_first_line
+                        {
                             if max_height_exceeded {
                                 return self.max_height_break_data(line_height);
                             }
@@ -2198,7 +2201,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                 };
                             if !wraps_before_ideographic_spaces
                                 && !past_first_line
-                                && (all_hang || next_x - hanging <= fit_advance + FIT_TOLERANCE)
+                                && (all_hang || next_x - hanging - trailing_letter <= fit_advance + FIT_TOLERANCE)
                             {
                                 if max_height_exceeded {
                                     return self.max_height_break_data(line_height);
@@ -2215,7 +2218,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                             // if the line then ends with it (CSS `text-spacing-trim`, not
                             // `space-all`).
                             else if let Some((cluster, removed, false)) = end_trim
-                                && next_x - removed <= fit_advance + FIT_TOLERANCE
+                                && next_x - removed - trailing_letter <= fit_advance + FIT_TOLERANCE
                             {
                                 if max_height_exceeded {
                                     return self.max_height_break_data(line_height);
@@ -2582,6 +2585,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     bidi_level: BidiLevel::new(0),
                     shaped_cluster_range: cluster..cluster,
                     text_range: text..text,
+                    trailing_letter_trim: 0.0,
+                    gap_after: 0.0,
                 });
                 line.item_range = run_index..run_index + 1;
             }
@@ -2811,6 +2816,8 @@ fn commit_line<B: Brush>(
                     // These properties are ignored for inline boxes. So we just put a dummy value.
                     shaped_cluster_range: 0..0,
                     text_range: 0..0,
+                    trailing_letter_trim: 0.0,
+                    gap_after: 0.0,
                 });
                 // pyro: a line of atomic inlines alone at a right-to-left level is reordered too
                 // (the second line of right-to-left images kept their logical order).
@@ -2869,6 +2876,8 @@ fn commit_line<B: Brush>(
                     bidi_level: shaped_run.bidi_level,
                     shaped_cluster_range: cluster_range,
                     text_range: item_text_range,
+                    trailing_letter_trim: 0.0,
+                    gap_after: 0.0,
                 });
             }
         }
@@ -2944,6 +2953,17 @@ fn commit_line<B: Brush>(
         place_span_edges(layout, &mut lines.line_items[start_item_idx..end_item_idx]);
     }
 
+    let mut line_advance = state.x;
+    let mut hanging_advance = hanging_advance;
+    let mut collapsed_advance = collapsed_advance;
+    apply_line_letter_spacing(
+        layout,
+        &mut lines.line_items[start_item_idx..end_item_idx],
+        &mut line_advance,
+        &mut hanging_advance,
+        &mut collapsed_advance,
+    );
+
     lines.lines.push(LineData {
         item_range: start_item_idx..end_item_idx,
         text_range: text_start..text_end,
@@ -2958,7 +2978,7 @@ fn commit_line<B: Brush>(
         },
         metrics: LineMetrics {
             indent: line_indent,
-            advance: state.x,
+            advance: line_advance,
             hanging_advance: hanging_advance + state.end_hang,
             collapsed_advance,
             ..Default::default()
@@ -2983,6 +3003,142 @@ fn commit_line<B: Brush>(
         // the first item of line N+1 to be the item AFTER the last item in line N.
         LayoutItemKind::InlineBox => state.items.end,
     };
+}
+
+/// pyro: applies CSS `letter-spacing` between visually adjacent items on a line (using their
+/// lowest common ancestor style, never at the start or end of a line, and never between two
+/// atomic inline boxes) and trims the trailing `letter-spacing` of each text run's last atom.
+fn apply_line_letter_spacing<B: Brush>(
+    layout: &Layout<B>,
+    line_items: &mut [LineItemData],
+    line_advance: &mut f32,
+    hanging_advance: &mut f32,
+    collapsed_advance: &mut f32,
+) {
+    let styles = &layout.data.styles;
+    let fast_skip = styles.iter().all(|s| s.letter_spacing == 0.0)
+        && layout.data.runs.iter().all(|r| r.spacing.letter == 0.0);
+    if fast_skip || line_items.is_empty() {
+        return;
+    }
+
+    // Helper: first and last visual atom with glyphs in a `TextRun` item.
+    let run_endpoints = |item: &LineItemData| -> Option<(u16, u16, bool, bool, f32, bool, bool)> {
+        if item.kind != LayoutItemKind::TextRun || item.shaped_cluster_range.is_empty() {
+            return None;
+        }
+        let run_data = &layout.data.runs[item.index];
+        let slice = layout
+            .data
+            .shaped_text
+            .run_slice(item.index as u32)
+            .narrow(item.shaped_cluster_range.clone());
+        let rtl = item.is_rtl();
+        let has_glyphs = |atom: &parley_engine::Atom<'_>| {
+            atom.shaped_clusters().iter().any(|c| c.glyph_len() != 0)
+                && (atom.advance() != 0.0 || atom.characters()[0].whitespace != Whitespace::None)
+        };
+        let (first, last) = if rtl {
+            let mut it = slice.atoms_end().rev();
+            let first = it.find(has_glyphs)?;
+            let mut last = first;
+            for a in it {
+                if has_glyphs(&a) {
+                    last = a;
+                }
+            }
+            (first, last)
+        } else {
+            let mut it = slice.atoms_start();
+            let first = it.find(has_glyphs)?;
+            let mut last = first;
+            for a in it {
+                if has_glyphs(&a) {
+                    last = a;
+                }
+            }
+            (first, last)
+        };
+        let first_ws = first.characters()[0].whitespace;
+        let last_ws = last.characters()[0].whitespace;
+        let first_style = first.characters()[0].style_index;
+        let last_style = last.characters()[0].style_index;
+        let spacing = EffectiveSpacing::new(run_data.spacing, Justification::NONE);
+        let trim = spacing.trailing_letter(&last);
+        let first_is_newline = first_ws == Whitespace::Newline;
+        let last_is_break_or_tab = matches!(last_ws, Whitespace::Newline | Whitespace::Tab);
+        let first_cursive = first_ws == Whitespace::None
+            && run_data.spacing.letter == 0.0
+            && styles[usize::from(first_style)].letter_spacing != 0.0;
+        let last_cursive = last_ws == Whitespace::None
+            && run_data.spacing.letter == 0.0
+            && styles[usize::from(last_style)].letter_spacing != 0.0;
+        Some((first_style, last_style, first_is_newline, last_is_break_or_tab, trim, first_cursive, last_cursive))
+    };
+
+    // Collect visual content items: (item_idx, first_style, last_style, is_inflow, first_nl, last_bt, first_cursive, last_cursive)
+    let mut content: SmallVec<[(usize, u16, u16, bool, bool, bool, bool, bool); 16]> = SmallVec::new();
+    for (idx, item) in line_items.iter_mut().enumerate() {
+        match item.kind {
+            LayoutItemKind::InlineBox => {
+                let ibox = &layout.data.inline_boxes[item.index];
+                if ibox.inline_box.kind == InlineBoxKind::InFlow {
+                    let s = u16::try_from(ibox.parent_style_index).unwrap_or(0);
+                    content.push((idx, s, s, true, false, false, false, false));
+                }
+            }
+            LayoutItemKind::TextRun => {
+                if let Some((fs, ls, first_nl, last_bt, trim, first_cursive, last_cursive)) = run_endpoints(item) {
+                    if trim != 0.0 {
+                        item.trailing_letter_trim = trim;
+                        *line_advance -= trim;
+                    }
+                    content.push((idx, fs, ls, false, first_nl, last_bt, first_cursive, last_cursive));
+                }
+            }
+        }
+    }
+
+    if *hanging_advance > 0.0 {
+        if let Some(&(idx, _, _, is_inflow, _, _, _, _)) = content.last() {
+            if !is_inflow {
+                let trim = line_items[idx].trailing_letter_trim;
+                if trim > 0.0 {
+                    *hanging_advance = (*hanging_advance - trim).max(0.0);
+                    if *collapsed_advance > 0.0 {
+                        *collapsed_advance = (*collapsed_advance - trim).max(0.0);
+                    }
+                }
+            }
+        }
+    }
+
+    for pair in content.windows(2) {
+        let (l_idx, _, l_style, l_inflow, _, l_bt, _, l_cursive) = pair[0];
+        let (r_idx, r_style, _, r_inflow, r_nl, _, _, _) = pair[1];
+        if (l_inflow && r_inflow) || l_bt || r_nl || l_cursive {
+            continue;
+        }
+        let lca = crate::layout::spacing::lca_style(styles, l_style, r_style);
+        let gap = styles[usize::from(lca)].letter_spacing;
+        if gap == 0.0 {
+            continue;
+        }
+        let mut place = l_idx;
+        for (k, item) in line_items.iter().enumerate().take(r_idx).skip(l_idx + 1) {
+            if item.kind == LayoutItemKind::InlineBox {
+                let ibox = &layout.data.inline_boxes[item.index];
+                if ibox.inline_box.kind == InlineBoxKind::SpanEnd {
+                    let box_style = u16::try_from(ibox.parent_style_index).unwrap_or(0);
+                    if box_style != lca && crate::layout::spacing::lca_style(styles, box_style, lca) == lca {
+                        place = k;
+                    }
+                }
+            }
+        }
+        line_items[place].gap_after += gap;
+        *line_advance += gap;
+    }
 }
 
 /// Returns the advance of the whitespace hanging past the end of the line made up of `line_items`,

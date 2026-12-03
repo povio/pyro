@@ -5,6 +5,44 @@
 
 use parley_engine::{Atom, Grapheme, ShapedSlice, shape::Whitespace};
 
+/// Returns the index of the lowest common ancestor style of `a` and `b` in `styles`.
+pub(crate) fn lca_style<B: crate::style::Brush>(
+    styles: &[crate::layout::Style<B>],
+    mut a: u16,
+    mut b: u16,
+) -> u16 {
+    let depth = |mut s: u16| -> u16 {
+        let mut d = 0;
+        while let Some(st) = styles.get(usize::from(s)) {
+            if st.parent == s || d > 128 {
+                break;
+            }
+            s = st.parent;
+            d += 1;
+        }
+        d
+    };
+    let (mut da, mut db) = (depth(a), depth(b));
+    while da > db {
+        a = styles[usize::from(a)].parent;
+        da -= 1;
+    }
+    while db > da {
+        b = styles[usize::from(b)].parent;
+        db -= 1;
+    }
+    while a != b {
+        let pa = styles[usize::from(a)].parent;
+        let pb = styles[usize::from(b)].parent;
+        if pa == a && pb == b {
+            break;
+        }
+        a = pa;
+        b = pb;
+    }
+    a
+}
+
 /// Whether the whitespace is a word separator.
 ///
 /// This mostly follows [CSS Text 3 § 7.1][css-word-separator], in that fixed-width spaces are not
@@ -215,6 +253,23 @@ impl EffectiveSpacing {
     #[inline(always)]
     pub(crate) const fn is_zero(self) -> bool {
         self.spacing.is_zero() && self.justification.amount_per_opportunity == 0.
+    }
+
+    /// The letter-spacing portion of `gaps(atom).after`.
+    #[inline(always)]
+    pub(crate) fn trailing_letter(self, atom: &Atom<'_>) -> f32 {
+        if self.spacing.letter == 0. {
+            return 0.;
+        }
+        let whitespace = atom.characters()[0].whitespace;
+        if matches!(whitespace, Whitespace::Newline | Whitespace::Tab)
+            || (whitespace == Whitespace::None && atom.advance() == 0.)
+            || atom.characters().last().is_some_and(|last| last.flags.is_linker())
+        {
+            0.
+        } else {
+            self.spacing.letter
+        }
     }
 
     /// The gaps around `atom`.

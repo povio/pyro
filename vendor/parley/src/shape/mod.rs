@@ -96,7 +96,9 @@ pub(crate) fn shape_text<'a, B: Brush>(
         .iter()
         .map(|style| {
             let style_features = rcx.features(style.font_features).unwrap_or(&[]);
-            if !nearly_zero(style.letter_spacing) {
+            if !nearly_zero(style.letter_spacing)
+                || style.text_justify == crate::style::TextJustify::InterCharacter
+            {
                 // Later values override earlier values.
                 OPTIONAL_LIGATURES_OFF
                     .into_iter()
@@ -122,6 +124,25 @@ pub(crate) fn shape_text<'a, B: Brush>(
 
     // pyro: the layout's scale (set before shaping), to shape with the unscaled size as the point size.
     let scale = layout.data.scale;
+
+    let style_has_letter_spacing: Vec<bool> = styles
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let mut idx = i;
+            for _ in 0..128 {
+                let s = &styles[idx];
+                if !nearly_zero(s.letter_spacing) {
+                    return true;
+                }
+                if usize::from(s.parent) == idx {
+                    break;
+                }
+                idx = usize::from(s.parent);
+            }
+            false
+        })
+        .collect();
 
     // Split when shaping-relevant style properties change and at inline boxes.
     let items = {
@@ -195,6 +216,8 @@ pub(crate) fn shape_text<'a, B: Brush>(
                         || style.font_variations != item_style.font_variations
                         || style.font_features != item_style.font_features
                         || !nearly_eq(style.letter_spacing, item_style.letter_spacing)
+                        || style_has_letter_spacing[usize::from(style_index)]
+                        || style_has_letter_spacing[usize::from(item_style_index)]
                         || !nearly_eq(style.word_spacing, item_style.word_spacing)
                         || spacing_trim(style) != spacing_trim(item_style)
                         // pyro: and where a span shifted by `vertical-align` starts or ends

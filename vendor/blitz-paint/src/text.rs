@@ -2642,15 +2642,20 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
                         if marked && kept {
                             // pyro: centred on the character, not on it and the letter spacing
                             // after it (WPT css-text `letter-spacing-211`).
-                            let spacing = doc
-                                .get_node(node_id)
-                                .and_then(|node| node.primary_styles())
-                                .map_or(0.0, |style| {
-                                    let spacing = &style.get_inherited_text().letter_spacing.0;
-                                    let em = style.get_font().font_size.computed_size().px();
-                                    f64::from(spacing.resolve(style::values::computed::Length::new(em)).px().max(0.0))
-                                })
-                                * scale;
+                            let spacing = if glyph_run.trailing_letter_trim() != 0.0
+                                && f64::from(glyph_run.offset() + glyph_run.advance()) - extent.1 < 0.01
+                            {
+                                0.0
+                            } else {
+                                doc.get_node(node_id)
+                                    .and_then(|node| node.primary_styles())
+                                    .map_or(0.0, |style| {
+                                        let spacing = &style.get_inherited_text().letter_spacing.0;
+                                        let em = style.get_font().font_size.computed_size().px();
+                                        f64::from(spacing.resolve(style::values::computed::Length::new(em)).px().max(0.0))
+                                    })
+                                    * scale
+                            };
                             let extent = (extent.0, (extent.1 - spacing).max(extent.0));
                             marks.push((index, extent, content));
                         }
@@ -2664,6 +2669,21 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
                         if !base.contains(&range.start) || blank {
                             continue;
                         }
+                        let trim = if glyph_run.trailing_letter_trim() != 0.0
+                            && f64::from(glyph_run.offset() + glyph_run.advance()) - extent.1 < 0.01
+                        {
+                            0.0
+                        } else {
+                            doc.get_node(node_id)
+                                .and_then(|node| node.primary_styles())
+                                .map_or(0.0, |style| {
+                                    let spacing = &style.get_inherited_text().letter_spacing.0;
+                                    let em = style.get_font().font_size.computed_size().px();
+                                    f64::from(spacing.resolve(style::values::computed::Length::new(em)).px().max(0.0))
+                                })
+                                * scale
+                        };
+                        let extent = (extent.0, (extent.1 - trim).max(extent.0));
                         let found = ruby_base.get_or_insert(RubyBase { first: range.start, extent, content });
                         found.extent = (found.extent.0.min(extent.0), found.extent.1.max(extent.1));
                         // The base's content area is that of its first character's style.

@@ -688,6 +688,7 @@ impl<B: Brush> ResolvedStyle<B> {
             soft_hyphen: self.soft_hyphen.clone(),
             text_spacing_trim: self.text_spacing_trim,
             upright: self.upright,
+            letter_spacing: self.letter_spacing,
             locale: self.locale,
         }
     }
