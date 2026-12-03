@@ -2036,10 +2036,12 @@ impl<'a> TElement for BlitzNode<'a> {
         value: &style::selector_parser::Lang,
     ) -> bool {
         // pyro: the element's language (`crate::lang`), or the attribute a snapshot had.
+        // Multiple comma-separated ranges in `:lang(a, b)` are stored comma-joined.
         match override_lang {
-            Some(Some(lang)) => crate::lang::range_matches(lang.as_ref(), value),
+            Some(Some(lang)) => value.split(',').any(|r| crate::lang::range_matches(lang.as_ref(), r)),
             Some(None) => false,
-            None => crate::lang::language(self).is_some_and(|lang| crate::lang::range_matches(lang, value)),
+            None => crate::lang::language(self)
+                .is_some_and(|lang| value.split(',').any(|r| crate::lang::range_matches(lang, r))),
         }
     }
 

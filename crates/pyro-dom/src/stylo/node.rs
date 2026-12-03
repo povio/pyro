@@ -852,7 +852,7 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
         value: &style::selector_parser::Lang,
     ) -> bool {
         match override_lang {
-            Some(Some(lang)) => crate::direction::lang_range_matches(lang.as_ref(), value),
+            Some(Some(lang)) => value.split(',').any(|r| crate::direction::lang_range_matches(lang.as_ref(), r.trim())),
             Some(None) => false,
             None => self.cx().dom.lang_matches(self.i(), value),
         }

@@ -27,6 +27,8 @@ pub(crate) fn enable_features() {
         style_config::set_pref!("layout.css.anchor-positioning.enabled", true);
         // pyro: `container-type: scroll-state` and `@container scroll-state(scrollable)`.
         style_config::set_pref!("layout.css.scroll-state.enabled", true);
+        // pyro: `@custom-media --name <media-query-list>` (Media Queries 5; WPT `at-custom-media-basic`).
+        style_config::set_pref!("layout.css.custom-media.enabled", true);
         style_config::set_pref!("layout.css.flexbox-balance.enabled", true);
         style_config::set_pref!("layout.css.text-box.enabled", true);
         // pyro: `font-format()`/`font-tech()` in `@supports`, `tech()` in `@font-face` sources.
