@@ -1,5 +1,4 @@
 :root {
-  --vp-layout-max-width: 1680px;
   --vp-c-brand-1: #c4161c;
   --vp-c-brand-2: #dc1f26;
   --vp-c-brand-3: #e8343a;
@@ -23,34 +22,57 @@
   .VPNavBarMenuLink { padding: 0 7px !important; }
 }
 
-/* Use available horizontal space on desktop so wide comparison tables don't clip or wrap awkwardly. */
+/* Give doc content clean breathing room without breaking VitePress's sidebar calc or overlapping .aside. */
 @media (min-width: 960px) {
-  .VPDoc:not(.has-sidebar) .content { max-width: 1040px; }
-  .VPDoc.has-aside .content-container { max-width: 960px !important; }
-  .VPDoc .content { padding: 0 24px 96px !important; }
+  .VPDoc {
+    padding: 32px 24px 0 !important;
+  }
+  .VPDoc .container {
+    max-width: 1180px !important;
+  }
+  .VPDoc .content {
+    max-width: none !important;
+    min-width: 0 !important;
+    padding: 0 24px 96px 0 !important;
+  }
+  .VPDoc.has-aside .content-container {
+    max-width: 100% !important;
+    margin: 0 !important;
+  }
+  .VPDoc .aside {
+    padding-left: 20px !important;
+    max-width: 220px !important;
+  }
 }
 
 .vp-doc table {
   display: table;
   width: 100%;
+  max-width: 100%;
+  table-layout: fixed;
   font-size: 13.5px;
   line-height: 1.45;
   border-collapse: collapse;
 }
 .vp-doc th,
 .vp-doc td {
-  padding: 8px 12px;
+  padding: 8px 10px;
   vertical-align: top;
+  overflow-wrap: anywhere;
+  word-break: break-word;
 }
 .vp-doc th {
-  white-space: nowrap;
+  text-align: left;
 }
-.vp-doc td code {
-  white-space: nowrap;
+.vp-doc td code,
+.vp-doc th code {
+  white-space: normal;
+  overflow-wrap: anywhere;
 }
-@media (max-width: 767px) {
+@media (max-width: 959px) {
   .vp-doc table {
     display: block;
+    table-layout: auto;
     overflow-x: auto;
   }
 }
