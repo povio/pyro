@@ -138,8 +138,9 @@ const RANGES = [
   { label: '1 year', days: 366 },
   { label: 'All time', days: 0 },
 ];
-const H = computed(() => (W.value < 500 ? 180 : 220));
-const L = 40, R = 8, T = 12, B = 24;
+const H = computed(() => (W.value < 500 ? 200 : 240));
+const L = 44, R = 16, T = 16, B = 28;
+const hoverIdx = ref<number | null>(null);
 const points = computed(() => {
   const h = (page.value?.history ?? []).filter((p) => p[2][kind.value]);
   if (!h.length) return [];
@@ -169,15 +170,54 @@ const chart = computed(() => {
   for (let v = lo; v <= hi + 1e-9; v += step) ticks.push({ y: y(v), label: `${v}%` });
   const fmt = (t: number) => new Date(t).toLocaleDateString('en-GB', { day: 'numeric', month: 'short' });
   let d = pts.map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)},${y(p.y).toFixed(1)}`).join(' ');
-  if (pts.length === 1) d = `M${L},${y(pts[0].y).toFixed(1)} L${W_ - R},${y(pts[0].y).toFixed(1)}`;
+  const baseY = (H_ - B).toFixed(1);
+  let area = '';
+  if (pts.length === 1) {
+    const py = y(pts[0].y).toFixed(1);
+    d = `M${L},${py} L${W_ - R},${py}`;
+    area = `M${L},${py} L${W_ - R},${py} L${W_ - R},${baseY} L${L},${baseY} Z`;
+  } else {
+    area = `${d} L${x(t1).toFixed(1)},${baseY} L${x(t0).toFixed(1)},${baseY} Z`;
+  }
   const ds = subs.map((p, i) => `${i ? 'L' : 'M'}${x(p.t).toFixed(1)},${y(p.ys!).toFixed(1)}`).join(' ');
+  const dots = pts.map((p) => ({
+    cx: x(p.t),
+    cy: y(p.y),
+    cys: p.ys !== null ? y(p.ys) : null,
+    date: p.date.slice(0, 10),
+    sha: p.sha.slice(0, 8),
+    pct: p.y.toFixed(1),
+    passed: p.v[0],
+    total: p.v[1],
+    subPct: p.ys !== null ? p.ys.toFixed(1) : null,
+  }));
   return {
-    d, ticks, ds,
-    dots: pts.map((p) => ({ cx: x(p.t), cy: y(p.y), title: `${p.date.slice(0, 10)} ${p.sha}: ${p.y.toFixed(2)}% (${num(p.v[0])} of ${num(p.v[1])})` })),
-    chrome: chromePct === null ? null : { y: y(chromePct), label: `Chrome ${chromePct.toFixed(1)}%` },
+    d, area, ticks, ds, dots,
+    chrome: chromePct === null ? null : { y: y(chromePct), pct: chromePct.toFixed(1), label: `Chrome ${chromePct.toFixed(1)}%` },
     xLabels: t1 === t0 ? [{ x: W_ - R, label: fmt(t1), anchor: 'end' }] : [{ x: L, label: fmt(t0), anchor: 'start' }, { x: W_ - R, label: fmt(t1), anchor: 'end' }],
   };
 });
+const activeDot = computed(() => {
+  const c = chart.value;
+  if (!c || hoverIdx.value === null) return null;
+  return c.dots[hoverIdx.value] ?? null;
+});
+function onChartMove(e: PointerEvent) {
+  const c = chart.value;
+  const el = e.currentTarget as SVGSVGElement | null;
+  if (!c || !el || !c.dots.length) return;
+  const rect = el.getBoundingClientRect();
+  const mx = ((e.clientX - rect.left) / rect.width) * W.value;
+  let best = 0;
+  let bestDist = Infinity;
+  for (let i = 0; i < c.dots.length; i++) {
+    const dist = Math.abs(c.dots[i].cx - mx);
+    if (dist < bestDist) { bestDist = dist; best = i; }
+  }
+  hoverIdx.value = best;
+}
+function onChartLeave() { hoverIdx.value = null; }
+watch([kind, range, dirPath], () => { hoverIdx.value = null; });
 </script>
 
 <template>
@@ -190,11 +230,6 @@ const chart = computed(() => {
       </template>
     </nav>
 
-    <p v-if="!props.path" class="round-progress">
-      <a :href="withBase('/reference/round-six.html')">Round six compatibility progress →</a>
-      <span>749 more CSS test pages pass in full on the 8,082-page comparison.</span>
-    </p>
-
     <p v-if="error" class="error">{{ error }}</p>
     <p v-else-if="!page" class="muted">Loading…</p>
     <template v-else>
@@ -204,36 +239,18 @@ const chart = computed(() => {
         </button>
       </div>
 
-      <p class="meta">
-        Main CI recorded results for {{ num(counts[1]) }} of {{ num(counts[0]) }} pages at
-        <code>{{ page.sha.slice(0, 10) }}</code>. A missing result leaves the outcome unknown for this snapshot.
-        Separate release-candidate measurements appear in the
-        <a :href="withBase('/reference/round-seven.html')">round seven report</a>.
-      </p>
-      <details v-if="!props.path && kind === 'testharness'">
-        <summary>Why 6,507 URLs had no CI result at fc180f6c5</summary>
-        <p>Of the 6,507 missing baseline rows, separate measurements covered 5,648 non-CSS URLs and 489 CSS URLs.
-          Earlier runs covered another 249. The inspected archives contained no observation for the remaining 121.</p>
-        <p>Within those same 6,507 URLs, 4,318 were worker variants and 2,021 appeared on the earlier dashboard
-          before a baseline run lost shard 0. These counts overlap the categories above.
-          <a href="https://github.com/povio/pyro/tree/166a2be8c4d1e0b9ec4762d2a2b37df194e1cfbd/evidence/wpt-status-fc180f6c5">Per-URL audit and baseline history</a></p>
-      </details>
       <div class="stats">
         <div class="stat">
           <div class="big">{{ pct(counts[2], counts[0]) }}</div>
           <div class="label">{{ PASSING[kind] }}: {{ num(counts[2]) }} of {{ num(counts[0]) }} in WPT</div>
         </div>
-        <div class="stat">
-          <div class="big">{{ num(counts[0] - counts[1]) }}</div>
-          <div class="label">without a CI result ({{ pct(counts[0] - counts[1], counts[0]) }})</div>
-        </div>
         <div v-if="subtests" class="stat">
           <div class="big">{{ pct(counts[3], counts[4]) }}</div>
-          <div class="label">subtests passing: {{ num(counts[3]) }} of {{ num(counts[4]) }}, in the {{ num(counts[1]) }} pages run</div>
+          <div class="label">subtests passing: {{ num(counts[3]) }} of {{ num(counts[4]) }}</div>
         </div>
         <div v-if="page.chrome && counts[6]" class="stat">
           <div class="big">{{ pct(counts[5], counts[0]) }}</div>
-          <div class="label">Chrome {{ page.chrome.version.split('.')[0] }}: {{ num(counts[5]) }} of {{ num(counts[0]) }} in WPT; {{ num(counts[7]) }} of the {{ num(counts[1]) }} pyro runs (pyro {{ num(counts[2]) }})</div>
+          <div class="label">Chrome {{ page.chrome.version.split('.')[0] }}: {{ num(counts[5]) }} of {{ num(counts[0]) }}</div>
         </div>
       </div>
 
@@ -244,24 +261,57 @@ const chart = computed(() => {
             <button v-for="(r, i) in RANGES" :key="r.label" :class="{ on: range === i }" @click="range = i">{{ r.label }}</button>
           </div>
         </div>
-        <svg v-if="chart" :viewBox="`0 0 ${W} ${H}`" class="chart" role="img" :aria-label="`Pass rate history, ${kind}`">
-          <g class="grid">
-            <template v-for="t in chart.ticks" :key="t.label">
-              <line :x1="L" :x2="W - R" :y1="t.y" :y2="t.y" />
-              <text :x="L - 6" :y="t.y + 4" text-anchor="end">{{ t.label }}</text>
-            </template>
-            <text v-for="xl in chart.xLabels" :key="xl.label + xl.anchor" :x="xl.x" :y="H - 8" :text-anchor="xl.anchor">{{ xl.label }}</text>
-          </g>
-          <g v-if="chart.chrome" class="chrome">
-            <line :x1="L" :x2="W - R" :y1="chart.chrome.y" :y2="chart.chrome.y" />
-            <text :x="W - R" :y="chart.chrome.y - 5" text-anchor="end">{{ chart.chrome.label }}</text>
-          </g>
-          <path v-if="chart.ds" class="line sub" :d="chart.ds" />
-          <path class="line" :d="chart.d" />
-          <circle v-for="(p, i) in chart.dots" :key="i" class="dot" :cx="p.cx" :cy="p.cy" r="3"><title>{{ p.title }}</title></circle>
-        </svg>
+        <div v-if="chart" class="chart-wrap">
+          <svg
+            :viewBox="`0 0 ${W} ${H}`"
+            class="chart"
+            role="img"
+            :aria-label="`Pass rate history, ${kind}`"
+            @pointermove="onChartMove"
+            @pointerleave="onChartLeave"
+          >
+            <defs>
+              <linearGradient id="wpt-area-grad" x1="0" y1="0" x2="0" y2="1">
+                <stop offset="0%" stop-color="var(--vp-c-brand-1)" stop-opacity="0.18" />
+                <stop offset="100%" stop-color="var(--vp-c-brand-1)" stop-opacity="0.0" />
+              </linearGradient>
+            </defs>
+            <g class="grid">
+              <template v-for="t in chart.ticks" :key="t.label">
+                <line :x1="L" :x2="W - R" :y1="t.y" :y2="t.y" />
+                <text :x="L - 8" :y="t.y + 4" text-anchor="end">{{ t.label }}</text>
+              </template>
+              <text v-for="xl in chart.xLabels" :key="xl.label + xl.anchor" :x="xl.x" :y="H - 8" :text-anchor="xl.anchor">{{ xl.label }}</text>
+            </g>
+            <g v-if="chart.chrome" class="chrome">
+              <line :x1="L" :x2="W - R" :y1="chart.chrome.y" :y2="chart.chrome.y" />
+              <text :x="W - R" :y="chart.chrome.y - 6" text-anchor="end">{{ chart.chrome.label }}</text>
+            </g>
+            <path v-if="chart.area" class="area" :d="chart.area" />
+            <path v-if="chart.ds" class="line sub" :d="chart.ds" />
+            <path class="line" :d="chart.d" />
+            <g v-if="activeDot" class="crosshair">
+              <line :x1="activeDot.cx" :x2="activeDot.cx" :y1="T" :y2="H - B" />
+              <circle v-if="activeDot.cys !== null" class="dot-active sub" :cx="activeDot.cx" :cy="activeDot.cys" r="4.5" />
+              <circle class="dot-active" :cx="activeDot.cx" :cy="activeDot.cy" r="5" />
+            </g>
+            <circle v-for="(p, i) in chart.dots" :key="i" class="dot" :cx="p.cx" :cy="p.cy" :r="chart.dots.length > 40 ? 2 : 3" />
+          </svg>
+          <div
+            v-if="activeDot"
+            class="tooltip"
+            :style="{
+              left: `${Math.min(Math.max(activeDot.cx / W * 100, 14), 86)}%`,
+            }"
+          >
+            <div class="tt-head">{{ activeDot.date }} <code>{{ activeDot.sha }}</code></div>
+            <div class="tt-row"><span class="tt-dot pyro" /> Pyro: <strong>{{ activeDot.pct }}%</strong> <span class="tt-muted">({{ num(activeDot.passed) }}/{{ num(activeDot.total) }})</span></div>
+            <div v-if="activeDot.subPct" class="tt-row"><span class="tt-dot sub" /> Subtests: <strong>{{ activeDot.subPct }}%</strong></div>
+            <div v-if="chart.chrome" class="tt-row"><span class="tt-dot chrome" /> Chrome: <strong>{{ chart.chrome.pct }}%</strong></div>
+          </div>
+        </div>
         <p v-else class="muted">No history in this range.</p>
-        <p class="legend"><span class="sw pyro" /> pyro, {{ PASSING[kind] }}, of all in WPT <template v-if="chart?.ds"><span class="sw sub" /> subtests passing, in the pages run</template> <template v-if="chart?.chrome"><span class="sw chrome" /> Chrome stable</template></p>
+        <p class="legend"><span class="sw pyro" /> Pyro ({{ PASSING[kind] }}) <template v-if="chart?.ds"><span class="sw sub" /> Subtests passing</template> <template v-if="chart?.chrome"><span class="sw chrome" /> Chrome stable</template></p>
       </section>
 
       <p class="meta">
@@ -353,12 +403,41 @@ button.on { background: var(--vp-c-brand-soft); border-color: var(--vp-c-brand-1
 .history-head { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: 8px; }
 h2 { border-top: none !important; margin: 1.5rem 0 0.75rem !important; padding-top: 0 !important; font-size: 1.15rem !important; }
 .history-head h2 { margin: 0 !important; }
-.chart { width: 100%; height: auto; margin-top: 10px; display: block; }
-.grid line { stroke: var(--vp-c-divider); stroke-width: 1; }
+.chart-wrap { position: relative; margin-top: 10px; }
+.chart { width: 100%; height: auto; display: block; cursor: crosshair; touch-action: pan-y; }
+.grid line { stroke: var(--vp-c-divider); stroke-width: 1; opacity: 0.65; }
 .grid text, .chrome text { fill: var(--vp-c-text-2); font-size: 11px; }
 .chrome line { stroke: var(--vp-c-text-3); stroke-dasharray: 5 4; stroke-width: 1.5; }
-.line { fill: none; stroke: var(--vp-c-brand-1); stroke-width: 2; stroke-linejoin: round; }
-.dot { fill: var(--vp-c-bg); stroke: var(--vp-c-brand-1); stroke-width: 2; }
+.area { fill: url(#wpt-area-grad); pointer-events: none; }
+.line { fill: none; stroke: var(--vp-c-brand-1); stroke-width: 2.2; stroke-linejoin: round; stroke-linecap: round; pointer-events: none; }
+.dot { fill: var(--vp-c-bg); stroke: var(--vp-c-brand-1); stroke-width: 1.75; pointer-events: none; }
+.crosshair line { stroke: var(--vp-c-text-3); stroke-width: 1; stroke-dasharray: 3 3; pointer-events: none; }
+.dot-active { fill: var(--vp-c-brand-1); stroke: var(--vp-c-bg); stroke-width: 2; pointer-events: none; }
+.dot-active.sub { fill: var(--vp-c-brand-3); }
+.tooltip {
+  position: absolute;
+  top: 8px;
+  transform: translateX(-50%);
+  pointer-events: none;
+  background: var(--vp-c-bg-elv, var(--vp-c-bg));
+  border: 1px solid var(--vp-c-divider);
+  border-radius: 8px;
+  padding: 8px 10px;
+  font-size: 0.78rem;
+  line-height: 1.45;
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.12);
+  white-space: nowrap;
+  z-index: 4;
+}
+.tt-head { font-weight: 600; margin-bottom: 3px; color: var(--vp-c-text-1); display: flex; gap: 6px; align-items: center; }
+.tt-head code { font-size: 0.72rem; padding: 0 4px; }
+.tt-row { display: flex; align-items: center; gap: 5px; color: var(--vp-c-text-2); }
+.tt-row strong { color: var(--vp-c-text-1); }
+.tt-muted { color: var(--vp-c-text-3); }
+.tt-dot { width: 7px; height: 7px; border-radius: 50%; display: inline-block; }
+.tt-dot.pyro { background: var(--vp-c-brand-1); }
+.tt-dot.sub { background: var(--vp-c-brand-3); }
+.tt-dot.chrome { background: var(--vp-c-text-3); }
 .legend { font-size: 0.8rem; color: var(--vp-c-text-2); margin: 4px 0 0; display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .sw { display: inline-block; width: 18px; height: 0; border-top: 2px solid var(--vp-c-brand-1); }
 .sw.sub { border-top: 2px dotted var(--vp-c-brand-3); margin-left: 10px; }
