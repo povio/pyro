@@ -853,7 +853,7 @@ impl LayoutPassState<'_> {
                 let none = |size: &style::values::computed::ContainIntrinsicSize| {
                     matches!(size, ContainIntrinsicSize::None | ContainIntrinsicSize::AutoNone)
                 };
-                if display.inside() == DisplayInside::Grid
+                if matches!(display.inside(), DisplayInside::Grid | DisplayInside::GridLanes)
                     && remembered[0].is_none()
                     && remembered[1].is_none()
                     && none(&position.contain_intrinsic_width)
