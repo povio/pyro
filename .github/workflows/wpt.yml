@@ -217,7 +217,7 @@ jobs:
           cache-key: wpt-registry-macos-arm64
           save-cache: ${{ github.ref == 'refs/heads/main' || startsWith(github.head_ref, 'integration/') }}
       - name: Build the browser against the patched JavaScriptCore
-        timeout-minutes: 20
+        timeout-minutes: 35
         env:
           RUSTC_WRAPPER: sccache
         run: |
