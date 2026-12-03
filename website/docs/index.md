@@ -10,17 +10,17 @@ hero:
     alt: Pyro
   actions:
     - theme: brand
-      text: AI Agents (CLI & MCP)
+      text: Agents
       link: /agents/overview
     - theme: alt
-      text: Get started
-      link: /guide/quick-start
+      text: E2E Testing
+      link: /playwright/overview
     - theme: alt
       text: HTML to PDF
       link: /pdf/overview
     - theme: alt
-      text: Live WPT score vs Chrome
-      link: /status/wpt.html
+      text: Get started
+      link: /guide/quick-start
 
 features:
   - icon: 🤖
