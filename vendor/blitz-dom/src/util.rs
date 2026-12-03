@@ -319,22 +319,35 @@ pub fn unfiltered_image(image: &style::values::computed::Image) -> &style::value
 /// too), in order. blitz-paint finds a `cross-fade()` argument's image among them by its URL.
 pub fn image_slots(images: &[style::values::computed::Image]) -> Vec<&style::values::computed::Image> {
     use style::values::generics::image::{GenericCrossFadeImage, GenericImage};
-    fn cross_fade_urls<'a>(image: &'a style::values::computed::Image, out: &mut Vec<&'a style::values::computed::Image>) {
-        let GenericImage::CrossFade(cross_fade) = image else { return };
-        for element in cross_fade.elements.iter() {
-            if let GenericCrossFadeImage::Image(image) = &element.image {
-                let image = unfiltered_image(image);
-                match image {
-                    GenericImage::Url(_) => out.push(image),
-                    GenericImage::CrossFade(_) => crate::util::ensure_stack(|| cross_fade_urls(image, out)),
-                    _ => {}
+    fn nested_urls<'a>(image: &'a style::values::computed::Image, out: &mut Vec<&'a style::values::computed::Image>) {
+        match image {
+            GenericImage::CrossFade(cross_fade) => {
+                for element in cross_fade.elements.iter() {
+                    if let GenericCrossFadeImage::Image(image) = &element.image {
+                        let image = unfiltered_image(image);
+                        match image {
+                            GenericImage::Url(_) => out.push(image),
+                            GenericImage::CrossFade(_) | GenericImage::Image(_) => {
+                                crate::util::ensure_stack(|| nested_urls(image, out));
+                            }
+                            _ => {}
+                        }
+                    }
                 }
             }
+            GenericImage::Image(fallback) => {
+                for image in fallback.images.iter() {
+                    if matches!(image, GenericImage::Url(_)) {
+                        out.push(image);
+                    }
+                }
+            }
+            _ => {}
         }
     }
     let mut slots: Vec<&style::values::computed::Image> = images.iter().map(unfiltered_image).collect();
     for image in images {
-        cross_fade_urls(unfiltered_image(image), &mut slots);
+        nested_urls(unfiltered_image(image), &mut slots);
     }
     slots
 }
@@ -857,7 +870,10 @@ fn svg_data_kind(mime: &str, bytes: Arc<Vec<u8>>, options: &usvg::Options, page:
                 let (_, prefix, handles, _) = inline.as_ref()?;
                 let index = href.strip_prefix(prefix)?.parse::<usize>().ok()?;
                 let (resource, kind) = handles.get(index)?;
-                Some(kind(resource.bytes.clone()))
+                match kind {
+                    Some(kind) => Some(kind(resource.bytes.clone())),
+                    None => svg_data_kind("image/svg+xml", resource.bytes.clone(), opt, page, owners, depth + 1),
+                }
             }),
         }, ..Default::default()
     };
@@ -871,8 +887,11 @@ fn svg_data_kind(mime: &str, bytes: Arc<Vec<u8>>, options: &usvg::Options, page:
     Some(usvg::ImageKind::SVG(tree))
 }
 
+/// `data:` URLs with `svgView(...)` fragments on `<image>` / `<feImage>` cannot be handled
+/// by usvg's `resolve_data` (which receives the decoded bytes without the fragment), so we
+/// rewrite them into synthetic `pyro-inline-*` hrefs with the fragment already applied.
 #[cfg(feature = "svg")]
-fn bind_inline_rasters(source: &[u8], page: &pyro_raster::PageRasters) -> Result<Option<(String, String, Vec<(Arc<SvgResource>, RasterConstructor)>, pyro_raster::Reservation)>, usvg::Error> {
+fn bind_inline_rasters(source: &[u8], page: &pyro_raster::PageRasters) -> Result<Option<(String, String, Vec<(Arc<SvgResource>, Option<RasterConstructor>)>, pyro_raster::Reservation)>, usvg::Error> {
     if !source.windows(5).any(|v| v.eq_ignore_ascii_case(b"data:")) { return Ok(None); }
     let text = std::str::from_utf8(source).map_err(|_| usvg::Error::NotAnUtf8Str)?;
     let doc = usvg::roxmltree::Document::parse_with_options(text, usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() })?;
@@ -887,9 +906,18 @@ fn bind_inline_rasters(source: &[u8], page: &pyro_raster::PageRasters) -> Result
         for href in node.attributes().filter(|attr| attr.name() == "href" && matches!(attr.namespace(), None | Some("http://www.w3.org/1999/xlink"))) {
             let range = href.range_value();
             if range.start < pos || range.len() < prefix.len() + 20 { continue; }
-            let Ok(url) = data_url::DataUrl::process(href.value()) else { continue };
+            let raw_href = href.value();
+            let (base_href, fragment) = match raw_href.split_once('#') {
+                Some((b, f)) if !f.is_empty() => (b, Some(f)),
+                _ => (raw_href, None),
+            };
+            let Ok(url) = data_url::DataUrl::process(base_href) else { continue };
             let mime = url.mime_type();
-            if mime.type_ != "image" || !matches!(mime.subtype.as_str(), "png" | "jpeg" | "jpg" | "webp" | "gif") { continue; }
+            let is_raster = mime.type_ == "image" && matches!(mime.subtype.as_str(), "png" | "jpeg" | "jpg" | "webp" | "gif");
+            let is_svg = mime.type_ == "image" && mime.subtype == "svg+xml";
+            let is_svg_view = is_svg && fragment.is_some_and(crate::node::svg::is_svg_view_fragment);
+            let is_fe_image_svg = is_svg && node.tag_name().name() == "feImage";
+            if !is_raster && !is_svg_view && !is_fe_image_svg { continue; }
             if output_charge.is_none() {
                 output_charge = Some(page.reserve(text.len()).map_err(|_| usvg::Error::ElementsLimitReached)?);
                 output.try_reserve_exact(text.len()).map_err(|_| usvg::Error::ElementsLimitReached)?;
@@ -902,8 +930,32 @@ fn bind_inline_rasters(source: &[u8], page: &pyro_raster::PageRasters) -> Result
             let mut bytes = Vec::new();
             if bytes.try_reserve_exact(length).is_err() { continue; }
             if url.decode(|chunk| { bytes.extend_from_slice(chunk); Ok::<_, ()>(()) }).is_err() { continue; }
-            let kind: RasterConstructor = match mime.subtype.as_str() {
-                "png" => usvg::ImageKind::PNG, "webp" => usvg::ImageKind::WEBP, "gif" => usvg::ImageKind::GIF, _ => usvg::ImageKind::JPEG,
+            if is_svg_view || is_fe_image_svg {
+                if let Ok(svg_text) = std::str::from_utf8(&bytes) {
+                    let viewed = if is_svg_view {
+                        fragment.and_then(|f| crate::node::svg::with_svg_view(svg_text, f))
+                    } else {
+                        None
+                    };
+                    let base_svg = viewed.as_deref().unwrap_or(svg_text);
+                    if is_fe_image_svg {
+                        // Filter Effects / SVG 2: feImage ignores the referenced SVG root's preserveAspectRatio.
+                        if let Some(updated) = crate::node::svg::with_root_attrs(base_svg, &[("preserveAspectRatio", "none".to_string())]) {
+                            bytes = updated.into_bytes();
+                        } else if let Some(v) = viewed {
+                            bytes = v.into_bytes();
+                        }
+                    } else if let Some(v) = viewed {
+                        bytes = v.into_bytes();
+                    }
+                }
+            }
+            let kind: Option<RasterConstructor> = if is_svg_view || is_fe_image_svg {
+                None
+            } else {
+                Some(match mime.subtype.as_str() {
+                    "png" => usvg::ImageKind::PNG, "webp" => usvg::ImageKind::WEBP, "gif" => usvg::ImageKind::GIF, _ => usvg::ImageKind::JPEG,
+                })
             };
             use std::fmt::Write;
             drop(charge);
@@ -1052,7 +1104,10 @@ pub fn parse_svg_resources(source: &[u8], resources: Option<&SvgResources>, page
                 }
                 if let Some((_, prefix, handles, _)) = &inline && let Some(key) = href.strip_prefix(prefix.as_str()) {
                     let (resource, kind) = handles.get(key.parse::<usize>().ok()?)?;
-                    return Some(kind(resource.bytes.clone()));
+                    return match kind {
+                        Some(kind) => Some(kind(resource.bytes.clone())),
+                        None => svg_data_kind("image/svg+xml", resource.bytes.clone(), options, page, &external_images, 0),
+                    };
                 }
                 let raw = href.strip_prefix("pyro-unoriented:");
                 let resource = resources?.read().ok()?.get(raw.unwrap_or(href))?.clone();

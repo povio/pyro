@@ -410,16 +410,20 @@ impl ElementCx<'_, '_> {
 
         for idx in (0..layer_count).rev() {
             let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
+            let blend = *get_cyclic(&bg_styles.background_blend_mode.0, idx);
             let layer_text_clip = layer.text_clip && text_clips;
             let layer_border_area = layer_text_clip && layer.text_border_area;
-            if layer_text_clip != text_run || (text_run && layer_border_area != run_border_area) {
+            let mask_text_in_layer =
+                layer_text_clip && blend != style::values::computed::effects::Blend::Normal;
+            let group_text_clip = layer_text_clip && !mask_text_in_layer;
+            if group_text_clip != text_run || (text_run && layer_border_area != run_border_area) {
                 if text_run {
                     self.end_text_clip_group(scene, canvas, text_mask, run_border_area);
                 }
-                if layer_text_clip {
+                if group_text_clip {
                     self.begin_text_clip_group(scene, canvas);
                 }
-                text_run = layer_text_clip;
+                text_run = group_text_clip;
                 run_border_area = layer_border_area;
             }
             if layer_paints_nothing(&layer) {
@@ -449,7 +453,6 @@ impl ElementCx<'_, '_> {
             // inside a rectangular clip box (Chromium clips a background to a pixel rectangle
             // without a layer; a vello_cpu layer rounds what it holds a level apart from the
             // same image drawn directly, as an `<img>` is: WPT css-images `object-position-svg-*`).
-            let blend = *get_cyclic(&bg_styles.background_blend_mode.0, idx);
             let unclipped = blend == style::values::computed::effects::Blend::Normal
                 && canvas.is_none()
                 && local.is_none()
@@ -478,6 +481,9 @@ impl ElementCx<'_, '_> {
                 }
             }
             cx.draw_image_layer_in(scene, &layer, area, &current_color);
+            if mask_text_in_layer {
+                self.apply_text_mask(scene, canvas, text_mask, layer_border_area);
+            }
             self.context.layer_manager.maybe_pop_layer(scene, clipped);
             if local.is_some() {
                 scene.pop_layer();
@@ -648,9 +654,8 @@ impl ElementCx<'_, '_> {
         );
     }
 
-    /// Ends the group started by [`begin_text_clip_group`](Self::begin_text_clip_group):
-    /// draws the text mask in a `DestIn` layer, then pops both layers.
-    fn end_text_clip_group(
+    /// Masks the current layer to the element's text (and optionally border area) via `DestIn`.
+    fn apply_text_mask(
         &self,
         scene: &mut impl PaintScene,
         canvas: Option<Rect>,
@@ -673,6 +678,18 @@ impl ElementCx<'_, '_> {
             scene.fill(Fill::NonZero, self.transform, Color::BLACK, None, &self.border_area_path());
         }
         scene.pop_layer();
+    }
+
+    /// Ends the group started by [`begin_text_clip_group`](Self::begin_text_clip_group):
+    /// draws the text mask in a `DestIn` layer, then pops both layers.
+    fn end_text_clip_group(
+        &self,
+        scene: &mut impl PaintScene,
+        canvas: Option<Rect>,
+        text_mask: Option<(NodeId, Affine)>,
+        border_area: bool,
+    ) {
+        self.apply_text_mask(scene, canvas, text_mask, border_area);
         scene.pop_layer();
     }
 
@@ -872,17 +889,46 @@ impl ElementCx<'_, '_> {
                 }
                 scene.pop_layer();
             }
-            // pyro: `image(<color>)`: an image of that colour without a natural size, sized,
-            // positioned and tiled as a gradient is.
-            GenericImage::Image(color) => {
-                let color = color.resolve_to_absolute(current_color).as_dynamic_color();
-                self.draw_generated_layer(scene, layer, area, |_, _| {
-                    let mut solid = peniko::Gradient::new_linear((0.0, 0.0), (1.0, 0.0));
-                    for offset in [0.0, 1.0] {
-                        solid.stops.push(peniko::ColorStop { color, offset });
+            // pyro: `image([<url-or-string>,]* [<url-or-string> | <color>])`: the first candidate
+            // image that loaded, or the solid-color fallback (sized, positioned and tiled as a
+            // gradient is).
+            GenericImage::Image(fallback) => {
+                for candidate in fallback.images.iter() {
+                    let GenericImage::Url(style::values::computed::url::ComputedUrl::Valid(url, modifiers)) =
+                        blitz_dom::util::unfiltered_image(candidate)
+                    else {
+                        continue;
+                    };
+                    let data = self
+                        .element
+                        .background_images
+                        .iter()
+                        .chain(&self.element.mask_images)
+                        .flatten()
+                        .find(|data| {
+                            *data.url == **url
+                                && blitz_dom::net::asks_same_request(&data.options, modifiers.as_deref())
+                        });
+                    if let Some(data) = data.filter(|d| !matches!(d.image, ImageData::None)) {
+                        let inner = ImageLayerStyles {
+                            stylo_image: candidate,
+                            image_data: Some(data),
+                            ..*layer
+                        };
+                        self.draw_image_layer_in(scene, &inner, area, current_color);
+                        return;
                     }
-                    (solid, None)
-                })
+                }
+                if let Some(color) = &fallback.color {
+                    let color = color.resolve_to_absolute(current_color).as_dynamic_color();
+                    self.draw_generated_layer(scene, layer, area, |_, _| {
+                        let mut solid = peniko::Gradient::new_linear((0.0, 0.0), (1.0, 0.0));
+                        for offset in [0.0, 1.0] {
+                            solid.stops.push(peniko::ColorStop { color, offset });
+                        }
+                        (solid, None)
+                    });
+                }
             }
             // pyro: `image-set()`: the option Stylo selected for the device's resolution (none
             // when every option was dropped: an unsupported `type()`, a resolution of 0).
@@ -1495,6 +1541,19 @@ impl ElementCx<'_, '_> {
             bg_size.height,
         );
         if x.count as u64 * y.count as u64 > 2_000 {
+            // Fast path for a solid-color SVG tiled thousands of times (e.g. near-zero
+            // background-size: WPT css-backgrounds `background-size-near-zero-svg`).
+            let contiguous_x = x.count == 1 || (x.stride == x.len && matches!(*repeat_x, BackgroundRepeatKeyword::Repeat | BackgroundRepeatKeyword::Round));
+            let contiguous_y = y.count == 1 || (y.stride == y.len && matches!(*repeat_y, BackgroundRepeatKeyword::Repeat | BackgroundRepeatKeyword::Round));
+            if contiguous_x && contiguous_y && let Some(color) = solid_svg_color(&svg.tree) {
+                let rect = Rect::new(
+                    x.start,
+                    y.start,
+                    x.start + x.len + (x.count - 1) as f64 * x.stride,
+                    y.start + y.len + (y.count - 1) as f64 * y.stride,
+                );
+                scene.fill(Fill::NonZero, base_transform, color, None, &rect);
+            }
             return;
         }
         // pyro: an image ends at its viewport: content past it (a stroke on the root's edges) is
@@ -2500,4 +2559,51 @@ pub fn collect_paint_worklets(
         }
     }
     out
+}
+
+/// If `tree` is a single solid-color opaque rectangle covering its entire viewport, returns that color.
+#[cfg(feature = "svg")]
+fn solid_svg_color(tree: &anyrender_svg::usvg::Tree) -> Option<peniko::Color> {
+    use anyrender_svg::usvg;
+    let size = tree.size();
+    let [usvg::Node::Path(path)] = tree.root().children() else {
+        return None;
+    };
+    if !path.is_visible() || path.stroke().is_some() {
+        return None;
+    }
+    let fill = path.fill()?;
+    if fill.opacity().get() < 1.0 {
+        return None;
+    }
+    let usvg::Paint::Color(c) = fill.paint() else {
+        return None;
+    };
+    let ts = path.abs_transform();
+    if ts.kx != 0.0 || ts.ky != 0.0 {
+        return None;
+    }
+    // Verify the path is an axis-aligned rectangle whose bounds cover the viewport.
+    let segs: Vec<_> = path.data().segments().collect();
+    if segs.len() < 4 || segs.len() > 5 {
+        return None;
+    }
+    if segs.iter().any(|s| !matches!(
+        s,
+        usvg::tiny_skia_path::PathSegment::MoveTo(_)
+            | usvg::tiny_skia_path::PathSegment::LineTo(_)
+            | usvg::tiny_skia_path::PathSegment::Close
+    )) {
+        return None;
+    }
+    let bbox = path.abs_bounding_box();
+    let eps = 0.01;
+    if bbox.left() > eps
+        || bbox.top() > eps
+        || bbox.right() < size.width() - eps
+        || bbox.bottom() < size.height() - eps
+    {
+        return None;
+    }
+    Some(peniko::Color::from_rgba8(c.red, c.green, c.blue, 255))
 }

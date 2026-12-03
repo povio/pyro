@@ -494,6 +494,38 @@ sub_properties = ["border-top-left-radius", "border-top-right-radius", "border-b
 spec = "https://drafts.csswg.org/css-backgrounds/#border-radius"
 extra_prefixes = ["webkit"]
 
+[border-top-radius]
+sub_properties = ["border-top-left-radius", "border-top-right-radius"]
+spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-top-radius"
+
+[border-right-radius]
+sub_properties = ["border-top-right-radius", "border-bottom-right-radius"]
+spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-right-radius"
+
+[border-bottom-radius]
+sub_properties = ["border-bottom-left-radius", "border-bottom-right-radius"]
+spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-bottom-radius"
+
+[border-left-radius]
+sub_properties = ["border-top-left-radius", "border-bottom-left-radius"]
+spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-left-radius"
+
+[border-block-start-radius]
+sub_properties = ["border-start-start-radius", "border-start-end-radius"]
+spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-block-start-radius"
+
+[border-block-end-radius]
+sub_properties = ["border-end-start-radius", "border-end-end-radius"]
+spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-block-end-radius"
+
+[border-inline-start-radius]
+sub_properties = ["border-start-start-radius", "border-end-start-radius"]
+spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-inline-start-radius"
+
+[border-inline-end-radius]
+sub_properties = ["border-start-end-radius", "border-end-end-radius"]
+spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-inline-end-radius"
+
 [corner-shape]
 sub_properties = ["corner-top-left-shape", "corner-top-right-shape", "corner-bottom-right-shape", "corner-bottom-left-shape"]
 spec = "https://drafts.csswg.org/css-borders-4/#propdef-corner-shape"

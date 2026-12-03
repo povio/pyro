@@ -231,6 +231,60 @@ pub mod border_radius {
     }
 }
 
+macro_rules! border_side_radius_shorthand {
+    ($mod_name:ident, $first:ident, $second:ident) => {
+        pub mod $mod_name {
+            pub use crate::properties::generated::shorthands::$mod_name::*;
+
+            use super::*;
+            use crate::values::specified::BorderCornerRadius;
+
+            pub fn parse_value(
+                context: &ParserContext,
+                input: &mut Parser,
+            ) -> Result<Longhands, ParseError> {
+                let first = BorderCornerRadius::parse(context, input)?;
+                let second = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
+                    BorderCornerRadius::parse(context, input)?
+                } else {
+                    first.clone()
+                };
+                Ok(expanded! {
+                    $first: first,
+                    $second: second,
+                })
+            }
+
+            impl<'a> ToCss for LonghandsToSerialize<'a> {
+                fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+                where
+                    W: fmt::Write,
+                {
+                    let LonghandsToSerialize {
+                        $first: first,
+                        $second: second,
+                    } = *self;
+                    first.to_css(dest)?;
+                    if second != first {
+                        dest.write_str(" / ")?;
+                        second.to_css(dest)?;
+                    }
+                    Ok(())
+                }
+            }
+        }
+    };
+}
+
+border_side_radius_shorthand!(border_top_radius, border_top_left_radius, border_top_right_radius);
+border_side_radius_shorthand!(border_right_radius, border_top_right_radius, border_bottom_right_radius);
+border_side_radius_shorthand!(border_bottom_radius, border_bottom_left_radius, border_bottom_right_radius);
+border_side_radius_shorthand!(border_left_radius, border_top_left_radius, border_bottom_left_radius);
+border_side_radius_shorthand!(border_block_start_radius, border_start_start_radius, border_start_end_radius);
+border_side_radius_shorthand!(border_block_end_radius, border_end_start_radius, border_end_end_radius);
+border_side_radius_shorthand!(border_inline_start_radius, border_start_start_radius, border_end_start_radius);
+border_side_radius_shorthand!(border_inline_end_radius, border_start_end_radius, border_end_end_radius);
+
 pub mod corner_shape {
     pub use crate::properties::generated::shorthands::corner_shape::*;
 

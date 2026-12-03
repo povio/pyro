@@ -2910,7 +2910,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// `column` (a column's range of a multi-column container, in `transform`'s space), the
     /// out-of-flow boxes it keeps not (they are placed in the columns themselves: WPT css-break
     /// `out-of-flow-in-multicolumn-089`).
-    fn draw_inline_pass_entry_in(&self, scene: &mut impl PaintScene, span_id: NodeId, root_id: NodeId, transform: Affine, pos: Point, column: Option<Rect>) {
+    fn draw_inline_pass_entry_in<S: PaintScene>(&self, scene: &mut S, span_id: NodeId, root_id: NodeId, transform: Affine, pos: Point, column: Option<Rect>) {
         let push_column = |scene: &mut _| {
             column.map(|range| self.layer_manager.maybe_push_layer(scene, true, peniko::BlendMode::default(), 1.0, transform, &range, None, None))
         };
@@ -2922,77 +2922,114 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let Some(root) = self.dom.get_node(root_id) else { return };
         let cx = self.element_cx(root, root.final_layout().clone(), transform, None);
         // pyro: a faded or filtered inline box (blitz-dom `effect_entry`) paints all it holds in its
-        // effect's group.
-        let effect = self.dom.get_node(span_id).and_then(|span| span.primary_styles()).and_then(|style| {
-            if !blitz_dom::inline_effect_entry(&style) {
-                return None;
-            }
-            let opacity = style.get_effects().opacity;
-            let filters = crate::filters::applicable_filters(self.dom, span_id, &style.get_effects().filter.0);
-            let filter = convert_filters(filters, self.scale, &style.clone_color(), self.dom).map(Arc::new);
-            Some((opacity, filter))
+        // effect's group. If the inline root has `::first-line` with a different color and the
+        // filter uses `currentcolor` (e.g. `drop-shadow`), paint line 0 in a separate filter layer
+        // with the first-line `currentcolor` (WPT css-color `currentcolor-003`).
+        let first_line_id = root
+            .element_data()
+            .and_then(|el| el.inline_layout_data.as_ref())
+            .and_then(|tl| tl.first_line);
+        let first_line_color = first_line_id.and_then(|fl| {
+            let mut cache = Vec::new();
+            self.dom
+                .first_line_style(root_id, fl, span_id, &mut cache)
+                .map(|s| s.clone_color())
         });
-        if let Some((opacity, filter)) = effect.clone() {
-            let viewport = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
-            scene.push_layer(Fill::NonZero, BlendMode::default(), opacity, Affine::IDENTITY, &viewport, filter, None);
-        }
-        // pyro: an inline stacking context keeping out-of-flow boxes (blitz-dom
-        // `restore_out_of_flow_stacking_owners`) paints them after its fragments, in a group that is
-        // their backdrop root (WPT filter-effects `backdrop-filter-backdrop-root-clip-path-2`).
+        let (effect, first_line_filter) = self
+            .dom
+            .get_node(span_id)
+            .and_then(|span| span.primary_styles())
+            .and_then(|style| {
+                if !blitz_dom::inline_effect_entry(&style) {
+                    return None;
+                }
+                let opacity = style.get_effects().opacity;
+                let span_color = style.clone_color();
+                let filters = crate::filters::applicable_filters(self.dom, span_id, &style.get_effects().filter.0);
+                let filter = convert_filters(filters, self.scale, &span_color, self.dom).map(Arc::new);
+                let fl_filter = first_line_color
+                    .filter(|fl_c| *fl_c != span_color)
+                    .and_then(|fl_c| convert_filters(filters, self.scale, &fl_c, self.dom).map(Arc::new))
+                    .filter(|fl_f| Some(fl_f) != filter.as_ref());
+                Some(((opacity, filter), fl_filter))
+            })
+            .map_or((None, None), |(e, fl)| (Some(e), fl));
         let owned = clip_path::owned_hoisted(self.dom.as_ref(), span_id);
-        if !owned.is_empty() {
-            let viewport = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
-            scene.push_layer(
-                Fill::NonZero,
-                BlendMode::default(),
-                1.0,
-                Affine::IDENTITY,
-                &viewport,
-                Some(crate::layers::backdrop_root_marker()),
-                None,
-            );
-        }
-        let pushed = push_column(scene);
-        cx.draw_inline_pass(scene, pos, span_id);
-        pop_column(scene, pushed);
-        if !owned.is_empty() {
-            let everything = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
-            // pyro: under its clip path (WPT filter-effects `backdrop-filter-backdrop-root-clip-path-2`).
-            cx.with_inline_clip_path(scene, span_id, |scene| {
-                cx.draw_hoisted_children(scene, owned.iter(), transform, everything);
-            });
-            scene.pop_layer();
-        }
-        // Then the atomic inline boxes in it (badges), which its root skipped (`draw_paint_child`), moved
-        // by the sticky offsets of the inline boxes around them (layout placed them with the relative ones).
         let children: Vec<NodeId> = root.paint_children.borrow().iter().flatten().copied().collect();
-        for child_id in children {
-            let Some(child) = self.dom.get_node(child_id) else { continue };
-            if self.inline_entry_owner(child, root_id) != Some(span_id) {
-                continue;
+        let draw_rest_of_entry = |scene: &mut S, line_filter: Option<bool>| {
+            if line_filter != Some(false) && !owned.is_empty() {
+                let viewport = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
+                scene.push_layer(
+                    Fill::NonZero,
+                    BlendMode::default(),
+                    1.0,
+                    Affine::IDENTITY,
+                    &viewport,
+                    Some(crate::layers::backdrop_root_marker()),
+                    None,
+                );
             }
-            let mut sticky = (0.0f64, 0.0f64);
-            let mut current = child.parent;
-            while let Some(id) = current.filter(|&id| id != root_id) {
-                let Some(node) = self.dom.get_node(id) else { break };
-                let Some(style) = node.primary_styles() else { break };
-                if !style.clone_display().is_inline_flow() {
-                    break;
-                }
-                if style.clone_position() == style::computed_values::position::T::Sticky {
-                    let own = node.sticky_offset();
-                    sticky = (sticky.0 + own.x, sticky.1 + own.y);
-                }
-                current = node.parent;
-            }
-            let child_transform = transform.pre_translate(Vec2::new(sticky.0 * self.scale, sticky.1 * self.scale));
-            let everything = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
             let pushed = push_column(scene);
-            self.render_node(scene, child_id, child_transform, everything);
+            cx.draw_inline_pass_lines(scene, pos, span_id, line_filter);
             pop_column(scene, pushed);
-        }
-        if effect.is_some() {
+            if line_filter != Some(false) && !owned.is_empty() {
+                let everything = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+                cx.with_inline_clip_path(scene, span_id, |scene| {
+                    cx.draw_hoisted_children(scene, owned.iter(), transform, everything);
+                });
+                scene.pop_layer();
+            }
+            if line_filter != Some(false) {
+                for &child_id in &children {
+                    let Some(child) = self.dom.get_node(child_id) else { continue };
+                    if self.inline_entry_owner(child, root_id) != Some(span_id) {
+                        continue;
+                    }
+                    let mut sticky = (0.0f64, 0.0f64);
+                    let mut current = child.parent;
+                    while let Some(id) = current.filter(|&id| id != root_id) {
+                        let Some(node) = self.dom.get_node(id) else { break };
+                        let Some(style) = node.primary_styles() else { break };
+                        if !style.clone_display().is_inline_flow() {
+                            break;
+                        }
+                        if style.clone_position() == style::computed_values::position::T::Sticky {
+                            let own = node.sticky_offset();
+                            sticky = (sticky.0 + own.x, sticky.1 + own.y);
+                        }
+                        current = node.parent;
+                    }
+                    let child_transform = transform.pre_translate(Vec2::new(sticky.0 * self.scale, sticky.1 * self.scale));
+                    let everything = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+                    let pushed = push_column(scene);
+                    self.render_node(scene, child_id, child_transform, everything);
+                    pop_column(scene, pushed);
+                }
+            }
+        };
+        if let (Some((opacity, filter)), Some(fl_filter)) = (&effect, first_line_filter) {
+            let viewport = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
+            scene.push_layer(Fill::NonZero, BlendMode::default(), *opacity, Affine::IDENTITY, &viewport, Some(fl_filter), None);
+            draw_rest_of_entry(scene, Some(true));
             scene.pop_layer();
+            let has_later_lines = root
+                .element_data()
+                .and_then(|el| el.inline_layout_data.as_ref())
+                .is_some_and(|tl| tl.layout.len() > 1);
+            if has_later_lines {
+                scene.push_layer(Fill::NonZero, BlendMode::default(), *opacity, Affine::IDENTITY, &viewport, filter.clone(), None);
+                draw_rest_of_entry(scene, Some(false));
+                scene.pop_layer();
+            }
+        } else {
+            if let Some((opacity, filter)) = effect.clone() {
+                let viewport = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
+                scene.push_layer(Fill::NonZero, BlendMode::default(), opacity, Affine::IDENTITY, &viewport, filter, None);
+            }
+            draw_rest_of_entry(scene, None);
+            if effect.is_some() {
+                scene.pop_layer();
+            }
         }
     }
 
@@ -4906,6 +4943,11 @@ impl ElementCx<'_, '_> {
         ) {
             return;
         }
+        if let Some(want_first) = self.context.draw_text_context.borrow().line_filter
+            && (fragment.line == 0) != want_first
+        {
+            return;
+        }
         let Some(node) = self.context.dom.get_node(fragment.node) else {
             return;
         };
@@ -5523,7 +5565,7 @@ impl ElementCx<'_, '_> {
     /// pyro: paints the content of the positioned inline box `span` of this inline root, as
     /// `draw_inline_layout` paints each positioned pass (its fragments, then its text), for its entry in
     /// the paint tree (`draw_inline_pass_entry`). `pos` is the position `draw_inline_layout` was given.
-    fn draw_inline_pass(&self, scene: &mut impl PaintScene, pos: Point, span: NodeId) {
+    fn draw_inline_pass_lines(&self, scene: &mut impl PaintScene, pos: Point, span: NodeId, line_filter: Option<bool>) {
         let Some(text_layout) = self.element.inline_layout_data.as_ref() else { return };
         // pyro: on vertical lines, as `draw_vertical_inline_layout` paints its passes (WPT
         // css-position `position-sticky-writing-modes`).
@@ -5539,7 +5581,11 @@ impl ElementCx<'_, '_> {
         let transform = self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
         let (text_shift, tops) = self.text_placement(text_layout.block_offset as f64);
         let fragments = self.inline_box_fragments(text_layout, transform, tops, None);
-        for fragment in fragments.iter().filter(|fragment| self.fragment_in_pass(fragment.node, Some(Some(span)))) {
+        for fragment in fragments
+            .iter()
+            .filter(|fragment| self.fragment_in_pass(fragment.node, Some(Some(span))))
+            .filter(|fragment| line_filter.is_none_or(|want_first| (fragment.line == 0) == want_first))
+        {
             self.paint_inline_box_fragment(scene, fragment, transform, tops);
         }
         let options = TextPaintOptions { scale: self.scale, brush_override: None, shadows: true };
@@ -5547,6 +5593,7 @@ impl ElementCx<'_, '_> {
         draw_text_context.text_shift = text_shift;
         draw_text_context.line_tops = tops;
         draw_text_context.first_line = text_layout.first_line;
+        draw_text_context.line_filter = line_filter;
         draw_text_context.positioned_pass = Some(Some(span));
         stroke_inline_text(
             scene,
@@ -5563,6 +5610,7 @@ impl ElementCx<'_, '_> {
         draw_text_context.text_shift = 0.0;
         draw_text_context.line_tops = None;
         draw_text_context.first_line = None;
+        draw_text_context.line_filter = None;
     }
 
     /// pyro: paints the lines of a vertical writing mode's inline layout, each with its
@@ -6701,9 +6749,11 @@ impl ElementCx<'_, '_> {
 
     fn draw_marker_gradient(&self, scene: &mut impl PaintScene, origin: Affine, width: f32, height: f32) {
         let rect = Rect::new(0.0, 0.0, f64::from(width) * self.scale, f64::from(height) * self.scale);
-        if let style::values::computed::Image::Image(color) = &self.style.get_list().list_style_image {
-            let color = color.resolve_to_absolute(&self.style.clone_color()).as_srgb_color();
-            scene.fill(peniko::Fill::NonZero, self.transform * origin, color, None, &rect);
+        if let style::values::computed::Image::Image(fallback) = &self.style.get_list().list_style_image {
+            if let Some(color) = &fallback.color {
+                let color = color.resolve_to_absolute(&self.style.clone_color()).as_srgb_color();
+                scene.fill(peniko::Fill::NonZero, self.transform * origin, color, None, &rect);
+            }
             return;
         }
         let Some(gradient) = self.marker_gradient() else { return };

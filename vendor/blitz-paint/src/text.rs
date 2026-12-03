@@ -777,6 +777,9 @@ pub(crate) struct DrawTextContext {
     /// its content were in an inline box of that style, the elements on it with their styles on
     /// the first line (`BaseDocument::first_line_style`, found once per `stroke_text`).
     pub(crate) first_line: Option<NodeId>,
+    /// pyro: when `Some(true)`, only draw the first line (`text_range().start == 0`); when
+    /// `Some(false)`, only draw subsequent lines.
+    pub(crate) line_filter: Option<bool>,
     first_line_styles: Vec<(NodeId, style::servo_arc::Arc<style::properties::ComputedValues>)>,
     /// pyro: the next `stroke_text` draws selected text (`highlight`): in the colours of its
     /// highlight, found once per inline root (`highlights`).
@@ -1832,6 +1835,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
         run_filter,
         positioned_pass,
         first_line,
+        line_filter,
         first_line_styles,
         highlighting,
         highlight_spans,
@@ -1853,6 +1857,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
     let shift = *text_shift;
     let cut = *cut;
     let only_within = *only_within;
+    let line_filter = *line_filter;
     // pyro: the first line of the root's layout (an ellipsis has none), and its styles.
     let first_line = (*first_line).filter(|_| layout.is_some());
     // Where its box goes on a run's path: inside the root, or inside the element an anonymous
@@ -1895,6 +1900,11 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
     // for each run, only resolve styles for the nodes newly descended into (popping
     // as we ascend). `path_scratch` is a reusable buffer for the run's node path.
     for line in lines {
+        if let Some(want_first) = line_filter
+            && (line.text_range().start == 0) != want_first
+        {
+            continue;
+        }
         // pyro: the first line has the `::first-line` box in its stack (see below).
         let on_first_line = first_line.filter(|_| line.text_range().start == 0);
         if on_first_line.is_some() != stack_first_line {
