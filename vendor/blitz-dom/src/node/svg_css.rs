@@ -889,6 +889,7 @@ fn uses_current_color(color: &style::values::computed::Color) -> bool {
         GenericColor::CurrentColor => true,
         GenericColor::ColorMix(mix) => mix.items.iter().any(|item| uses_current_color(&item.color)),
         GenericColor::ContrastColor(color) => uses_current_color(color),
+        GenericColor::ColorLayers(layers) => layers.iter().any(uses_current_color),
         GenericColor::ColorFunction(function) => function.origin_color().is_some_and(uses_current_color),
     }
 }

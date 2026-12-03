@@ -618,17 +618,31 @@ impl ElementCx<'_, '_> {
                 CssBox::new(hole, Insets::ZERO, Insets::ZERO, 0.0, radii).contoured_like(&self.frame)
             });
 
+            // pyro: shaped corners: the hole is the border box inset by the border and the
+            // spread along its contour, its radii not scaled to fit the hole (Blink). (A
+            // negative spread keeps the padding box's own corners.)
+            let b = self.frame.border_width;
+            let inset = Insets::new(b.x0 + spread, b.y0 + spread, b.x1 + spread, b.y1 + spread);
+            let contour = (hole.width() > 0.0 && hole.height() > 0.0 && spread >= 0.0)
+                .then(|| {
+                    self.frame.inset_contour(inset).or_else(|| {
+                        hole_shape.as_ref().and_then(|shape| {
+                            let unscaled = spread_radii(&inner_radii, self.frame.padding_box.size(), -spread);
+                            (shape.border_radii != unscaled).then(|| {
+                                self.frame
+                                    .clone()
+                                    .with_corner_curvature(crate::kurbo_css::contoured::CornerCurvature::ROUND)
+                                    .inset_contour(inset)
+                            }).flatten()
+                        })
+                    })
+                })
+                .flatten();
+
             // pyro: without blur the shadow is the padding box less the moved hole, one fill in
             // a clip to the padding box (no layers: the colour blends as a box's does).
             if blur == 0.0 {
                 let mut path = padding_box.clone();
-                // pyro: shaped corners: the hole is the border box inset by the border and the
-                // spread along its contour, its radii not scaled to fit the hole (Blink). (A
-                // negative spread keeps the padding box's own corners.)
-                let b = self.frame.border_width;
-                let contour = (hole.width() > 0.0 && hole.height() > 0.0 && spread >= 0.0)
-                    .then(|| self.frame.inset_contour(Insets::new(b.x0 + spread, b.y0 + spread, b.x1 + spread, b.y1 + spread)))
-                    .flatten();
                 if let Some(contour) = contour {
                     let mut hole_path = contour.path();
                     hole_path.apply_affine(kurbo::Affine::translate(offset));
@@ -670,10 +684,13 @@ impl ElementCx<'_, '_> {
                 None,
                 None,
             );
-            if let Some(shape) = &hole_shape {
-                let radius = uniform_radius(&shape.border_radii)
-                    .unwrap_or_else(|| shape.border_radii.average());
-                scene.draw_box_shadow(transform, hole, Color::WHITE, radius, blur / 2.0);
+            if let Some(contour) = contour {
+                self.fill_shadow_path(scene, &contour.path(), Color::WHITE, offset, blur);
+            } else if let Some(shape) = &hole_shape {
+                match uniform_radius(&shape.border_radii).filter(|_| shape.corner_curvature.is_none()) {
+                    Some(radius) => scene.draw_box_shadow(transform, hole, Color::WHITE, radius, blur / 2.0),
+                    None => self.fill_shadow_path(scene, &shape.border_box_path(), Color::WHITE, offset, blur),
+                }
             }
 
             scene.pop_layer();

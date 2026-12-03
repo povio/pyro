@@ -938,9 +938,21 @@ impl BuildBezpath for BezPath {
 
 /// Get the start angle of the arc based on the border width and the radii
 fn start_angle(bt_width: f64, br_width: f64, radii: Vec2) -> f64 {
+    if bt_width <= 0.0 {
+        return std::f64::consts::FRAC_PI_2;
+    }
+    if br_width <= 0.0 || radii.y <= 0.0 {
+        return 0.0;
+    }
+    if radii.x <= 0.0 {
+        return std::f64::consts::FRAC_PI_2;
+    }
     // slope of the border intersection split
     let w = bt_width / br_width;
     let x = radii.y / (w * radii.x);
+    if !x.is_finite() {
+        return std::f64::consts::FRAC_PI_2;
+    }
 
     /*
     Any point on an ellipse is given by:

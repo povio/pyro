@@ -526,6 +526,21 @@ spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-inline-start-radi
 sub_properties = ["border-start-end-radius", "border-end-end-radius"]
 spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-inline-end-radius"
 
+[corner]
+sub_properties = [
+    "border-top-left-radius",
+    "border-top-right-radius",
+    "border-bottom-right-radius",
+    "border-bottom-left-radius",
+    "corner-top-left-shape",
+    "corner-top-right-shape",
+    "corner-bottom-right-shape",
+    "corner-bottom-left-shape",
+]
+spec = "https://drafts.csswg.org/css-borders-4/#propdef-corner"
+gecko_pref = "layout.css.corner-shape.enabled"
+servo_pref = "layout.css.corner-shape.enabled"
+
 [corner-shape]
 sub_properties = ["corner-top-left-shape", "corner-top-right-shape", "corner-bottom-right-shape", "corner-bottom-left-shape"]
 spec = "https://drafts.csswg.org/css-borders-4/#propdef-corner-shape"

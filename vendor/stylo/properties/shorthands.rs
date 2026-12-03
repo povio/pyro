@@ -323,6 +323,132 @@ pub mod corner_shape {
     }
 }
 
+pub mod corner {
+    pub use crate::properties::generated::shorthands::corner::*;
+
+    use super::*;
+    use crate::values::specified::{BorderCornerRadius, CornerShape};
+    use crate::Zero;
+
+    fn parse_corner_spec(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<(BorderCornerRadius, CornerShape), ParseError> {
+        let mut radius = None;
+        let mut shape = None;
+        loop {
+            if radius.is_none() {
+                if let Ok(r) = input.try_parse(|i| BorderCornerRadius::parse(context, i)) {
+                    radius = Some(r);
+                    continue;
+                }
+            }
+            if shape.is_none() {
+                if let Ok(s) = input.try_parse(|i| CornerShape::parse(context, i)) {
+                    shape = Some(s);
+                    continue;
+                }
+            }
+            break;
+        }
+        if radius.is_none() && shape.is_none() {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        Ok((
+            radius.unwrap_or_else(BorderCornerRadius::zero),
+            shape.unwrap_or_else(CornerShape::round),
+        ))
+    }
+
+    /// Parses 1-4 `/`-separated corner specifications (`<border-radius> || <corner-shape>`).
+    pub fn parse_value(
+        context: &ParserContext,
+        input: &mut Parser,
+    ) -> Result<Longhands, ParseError> {
+        let tl = parse_corner_spec(context, input)?;
+        let tr = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
+            parse_corner_spec(context, input)?
+        } else {
+            return Ok(expanded! {
+                border_top_left_radius: tl.0.clone(),
+                border_top_right_radius: tl.0.clone(),
+                border_bottom_right_radius: tl.0.clone(),
+                border_bottom_left_radius: tl.0,
+                corner_top_left_shape: tl.1.clone(),
+                corner_top_right_shape: tl.1.clone(),
+                corner_bottom_right_shape: tl.1.clone(),
+                corner_bottom_left_shape: tl.1,
+            });
+        };
+        let br = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
+            parse_corner_spec(context, input)?
+        } else {
+            return Ok(expanded! {
+                border_top_left_radius: tl.0.clone(),
+                border_top_right_radius: tr.0.clone(),
+                border_bottom_right_radius: tl.0,
+                border_bottom_left_radius: tr.0,
+                corner_top_left_shape: tl.1.clone(),
+                corner_top_right_shape: tr.1.clone(),
+                corner_bottom_right_shape: tl.1,
+                corner_bottom_left_shape: tr.1,
+            });
+        };
+        let bl = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
+            parse_corner_spec(context, input)?
+        } else {
+            tr.clone()
+        };
+        Ok(expanded! {
+            border_top_left_radius: tl.0,
+            border_top_right_radius: tr.0,
+            border_bottom_right_radius: br.0,
+            border_bottom_left_radius: bl.0,
+            corner_top_left_shape: tl.1,
+            corner_top_right_shape: tr.1,
+            corner_bottom_right_shape: br.1,
+            corner_bottom_left_shape: bl.1,
+        })
+    }
+
+    impl<'a> ToCss for LonghandsToSerialize<'a> {
+        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+        where
+            W: fmt::Write,
+        {
+            let write_spec = |dest: &mut CssWriter<W>,
+                              r: &BorderCornerRadius,
+                              s: &CornerShape|
+             -> fmt::Result {
+                r.to_css(dest)?;
+                dest.write_char(' ')?;
+                s.to_css(dest)
+            };
+            let tl = (self.border_top_left_radius, self.corner_top_left_shape);
+            let tr = (self.border_top_right_radius, self.corner_top_right_shape);
+            let br = (self.border_bottom_right_radius, self.corner_bottom_right_shape);
+            let bl = (self.border_bottom_left_radius, self.corner_bottom_left_shape);
+
+            write_spec(dest, tl.0, tl.1)?;
+            if tr == tl && br == tl && bl == tl {
+                return Ok(());
+            }
+            dest.write_str(" / ")?;
+            write_spec(dest, tr.0, tr.1)?;
+            if br == tl && bl == tr {
+                return Ok(());
+            }
+            dest.write_str(" / ")?;
+            write_spec(dest, br.0, br.1)?;
+            if bl == tr {
+                return Ok(());
+            }
+            dest.write_str(" / ")?;
+            write_spec(dest, bl.0, bl.1)
+        }
+    }
+}
+
 /// pyro: `mask-border` (css-masking-1 §8.6): `border-image`'s grammar plus `<'mask-border-mode'>`.
 pub mod mask_border {
     pub use crate::properties::generated::shorthands::mask_border::*;

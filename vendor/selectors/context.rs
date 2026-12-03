@@ -154,6 +154,12 @@ where
     /// The current shadow host we're collecting :host rules for.
     pub current_host: Option<OpaqueElement>,
 
+    /// Whether `::part()` matching should resolve up to `current_host` itself (for `:host::part()`).
+    pub(crate) part_host_is_current: bool,
+
+    /// Set when `matches_part` is evaluated during complex selector matching.
+    pub(crate) saw_part: bool,
+
     /// Controls how matching for links is handled.
     visited_handling: VisitedHandlingMode,
 
@@ -290,6 +296,8 @@ where
             matching_for_revalidation,
             scope_element: None,
             current_host: None,
+            part_host_is_current: false,
+            saw_part: false,
             featureless: false,
             nesting_level: 0,
             in_negation: false,
