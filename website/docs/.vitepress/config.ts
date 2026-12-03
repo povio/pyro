@@ -166,9 +166,8 @@ export default defineConfig({
     logo: '/logo.svg',
     nav: [
       { text: 'Agents', link: '/scraping/agents', activeMatch: '^/scraping/agents' },
-      { text: 'Guide', link: '/guide/introduction', activeMatch: '^/guide/(?!comparisons)' },
       {
-        text: 'E2E & Playwright',
+        text: 'E2E',
         activeMatch: '^/(playwright|e2e|recipes)/',
         items: [
           { text: 'Playwright drop-in', link: '/playwright/overview' },
@@ -176,10 +175,18 @@ export default defineConfig({
           { text: 'Recipes', link: '/recipes/overview' },
         ],
       },
-      { text: 'Scraping', link: '/scraping/overview', activeMatch: '^/scraping/(?!agents)' },
-      { text: 'Compare', link: '/guide/comparisons', activeMatch: '^/guide/comparisons' },
-      { text: 'Reference', link: '/reference/cli', activeMatch: '^/reference/' },
-      { text: 'Status', link: '/status/wpt.html', activeMatch: '^/status/' },
+      { text: 'PDF', link: '/scraping/pdf', activeMatch: '^/scraping/pdf' },
+      { text: 'Scraping', link: '/scraping/overview', activeMatch: '^/scraping/(?!agents|pdf)' },
+      {
+        text: 'Docs',
+        activeMatch: '^/(guide|reference|status)/',
+        items: [
+          { text: 'Guide', link: '/guide/introduction' },
+          { text: 'Compare', link: '/guide/comparisons' },
+          { text: 'Reference', link: '/reference/cli' },
+          { text: 'WPT Status', link: '/status/wpt.html' },
+        ],
+      },
     ],
     sidebar: {
       '/guide/': guide,
