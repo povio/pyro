@@ -936,8 +936,8 @@ jobs:
         run: |
           echo "$(sysctl -n machdep.cpu.brand_string), $(sysctl -n hw.ncpu) CPUs, $(( $(sysctl -n hw.memsize) / 1073741824 )) GB, macOS $(sw_vers -productVersion)"
           read -r -a extra <<< "$RUNNER_ARGS"
-          full=()
-          if [ "$FULL" = true ]; then full=(--full); fi
+          # Always run every reftest in CI (no PR-plan skips).
+          full=(--full)
           # Two pages per CPU: a reftest page mostly waits (2026-11-18, per-page stages: settle 69 ms of 100, mostly
           # the two real 60 Hz frames, capture 22 ms), so at one per CPU the M1s ran at 30%. Measured on both lp-m1
           # machines (runs 44292757214, 44295604936, 44298843277): --jobs 8 130 s per shard, 30% of 8 CPUs; 12 101-111 s,
@@ -1091,8 +1091,8 @@ jobs:
           OUT: wpt-crashtest-shard-0.json
         run: |
           read -r -a extra <<< "$RUNNER_ARGS"
-          full=()
-          if [ "$FULL" = true ]; then full=(--full); fi
+          # Always run every reftest in CI (no PR-plan skips).
+          full=(--full)
           # Two pages per CPU, as the reftests: at one per CPU the M1s ran at 36%. Measured 2026-11-18 (runs 44305495715,
           # A runner can cap its share with PYRO_CI_CPUS in its .env (the Mac Studio runner uses 4).
           # 44307460716): --jobs 8 21.0 s, 36% of 8 CPUs; --jobs 16 15.5 s, 59%; all 1,979 pages pass in both, no reruns,
