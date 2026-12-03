@@ -22,31 +22,28 @@
   .VPNavBarMenuLink { padding: 0 7px !important; }
 }
 
-/* Give doc content clean symmetric breathing room aligned with the navbar without breaking VitePress's sidebar calc or overlapping .aside. */
+/* Align doc content pixel-for-pixel with the navbar (32px from sidebar & right edge)
+   without touching .VPDocAsideOutline .content's own padding-left. */
 @media (min-width: 960px) {
   .VPDoc {
     padding: 36px 32px 0 !important;
   }
-  .VPDoc .container {
-    max-width: 1180px !important;
+  .VPDoc > .container {
+    max-width: 100% !important;
+    margin: 0 !important;
   }
-  .VPDoc .content {
+  .VPDoc > .container > .content {
     max-width: none !important;
     min-width: 0 !important;
     padding: 0 32px 96px 0 !important;
   }
-  .VPDoc.has-aside .content-container {
+  .VPDoc.has-aside > .container > .content > .content-container {
     max-width: 100% !important;
     margin: 0 !important;
   }
-  .VPDoc .aside {
+  .VPDoc > .container > .aside {
     padding-left: 24px !important;
-    max-width: 224px !important;
-  }
-}
-@media (min-width: 1280px) {
-  .VPDoc {
-    padding: 40px 48px 0 !important;
+    max-width: 240px !important;
   }
 }
 
