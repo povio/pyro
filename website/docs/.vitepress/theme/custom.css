@@ -22,30 +22,30 @@
   .VPNavBarMenuLink { padding: 0 7px !important; }
 }
 
-/* Align doc content pixel-for-pixel with the navbar (32px from sidebar & right edge)
-   without touching .VPDocAsideOutline .content's own padding-left. */
+/* Align sidebar doc content pixel-for-pixel with the navbar (32px from sidebar & right edge)
+   without touching .VPDocAsideOutline .content's own padding-left or no-sidebar pages. */
 @media (min-width: 960px) {
-  .VPDoc {
+  .VPDoc.has-sidebar {
     padding: 36px 32px 0 !important;
   }
-  .VPDoc > .container {
+  .VPDoc.has-sidebar > .container {
     max-width: 100% !important;
     margin: 0 !important;
   }
-  .VPDoc > .container > .content {
+  .VPDoc.has-sidebar > .container > .content {
     max-width: none !important;
     min-width: 0 !important;
     padding: 0 8px 96px 0 !important;
   }
-  .VPDoc.has-aside > .container > .content > .content-container {
+  .VPDoc.has-sidebar.has-aside > .container > .content > .content-container {
     max-width: 100% !important;
     margin: 0 !important;
   }
-  .VPDoc > .container > .aside {
+  .VPDoc.has-sidebar > .container > .aside {
     padding-left: 24px !important;
     max-width: 206px !important;
   }
-  .VPDoc > .container > .aside .aside-container {
+  .VPDoc.has-sidebar > .container > .aside .aside-container {
     width: 190px !important;
   }
 }
@@ -82,9 +82,29 @@
   }
 }
 
-/* WPT status pages (status/*.md, WptStatus.vue): wide tables, no sidebar. */
-.wpt-status-page .VPDoc .container,
-.wpt-status-page .VPDoc .content,
-.wpt-status-page .VPDoc .content-container { max-width: 1100px !important; }
-.wpt-status-standalone { max-width: 1100px; margin: 0 auto; padding: 32px 24px 96px; }
-@media (min-width: 768px) { .wpt-status-standalone { padding: 48px 32px 128px; } }
+/* WPT status pages (status/*.md, WptStatus.vue): centered to match the no-sidebar navbar. */
+.wpt-status-page .VPDoc {
+  padding: 36px 24px 96px !important;
+}
+@media (min-width: 768px) {
+  .wpt-status-page .VPDoc {
+    padding: 36px 32px 96px !important;
+  }
+}
+.wpt-status-page .VPDoc > .container,
+.wpt-status-page .VPDoc > .container > .content,
+.wpt-status-page .VPDoc > .container > .content > .content-container {
+  max-width: calc(var(--vp-layout-max-width) - 64px) !important;
+  margin: 0 auto !important;
+  padding: 0 !important;
+}
+.wpt-status-standalone {
+  max-width: var(--vp-layout-max-width);
+  margin: 0 auto;
+  padding: 36px 24px 96px;
+}
+@media (min-width: 768px) {
+  .wpt-status-standalone {
+    padding: 36px 32px 96px;
+  }
+}
