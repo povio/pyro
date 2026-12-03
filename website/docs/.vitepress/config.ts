@@ -1,5 +1,25 @@
 import { defineConfig } from 'vitepress';
 
+const agents = [
+  {
+    text: 'AI Agents',
+    items: [
+      { text: 'Overview & Parity', link: '/agents/overview' },
+      { text: 'Native Agent CLI', link: '/agents/cli' },
+      { text: 'MCP Server (pyro mcp)', link: '/agents/mcp' },
+      { text: 'Tool-Calling SDK', link: '/agents/sdk' },
+      { text: 'Security & Stored Identities', link: '/agents/security' },
+    ],
+  },
+  {
+    text: 'Related',
+    items: [
+      { text: 'Writing E2E tests with agents', link: '/e2e/ai-agents' },
+      { text: 'PDF capture from CLI & MCP', link: '/pdf/cli' },
+    ],
+  },
+];
+
 const guide = [
   {
     text: 'Getting started',
@@ -109,7 +129,6 @@ const scraping = [
       { text: 'Concurrency at scale', link: '/scraping/concurrency' },
       { text: 'Screenshots and PDFs', link: '/scraping/pdf' },
       { text: 'Puppeteer and raw CDP', link: '/scraping/cdp' },
-      { text: 'AI agents: CLI, MCP and SDK', link: '/scraping/agents' },
       { text: 'Running as a service', link: '/scraping/service' },
     ],
   },
@@ -185,7 +204,7 @@ export default defineConfig({
   themeConfig: {
     logo: '/logo.svg',
     nav: [
-      { text: 'Agents', link: '/scraping/agents', activeMatch: '^/scraping/agents' },
+      { text: 'Agents', link: '/agents/overview', activeMatch: '^/agents/' },
       {
         text: 'E2E',
         activeMatch: '^/(playwright|e2e|recipes)/',
@@ -196,7 +215,7 @@ export default defineConfig({
         ],
       },
       { text: 'PDF', link: '/pdf/overview', activeMatch: '^/pdf/' },
-      { text: 'Scraping', link: '/scraping/overview', activeMatch: '^/scraping/(?!agents)' },
+      { text: 'Scraping', link: '/scraping/overview', activeMatch: '^/scraping/' },
       {
         text: 'Docs',
         activeMatch: '^/(guide|reference|status)/',
@@ -209,13 +228,14 @@ export default defineConfig({
       },
     ],
     sidebar: {
-      '/guide/': guide,
-      '/playwright/': [...playwright, pwRecipes],
-      '/e2e/': [...e2e, e2eRecipes],
+      '/agents/': agents,
+      '/playwright/': [...playwright, pwRecipes, ...e2e],
+      '/e2e/': [...e2e, e2eRecipes, ...playwright],
       '/pdf/': pdf,
       '/scraping/': [...scraping, scrapingRecipes],
       '/recipes/': recipes,
-      '/reference/': reference,
+      '/guide/': [...guide, ...reference],
+      '/reference/': [...reference, ...guide],
     },
     search: { provider: 'local' },
     outline: { level: [2, 3] },

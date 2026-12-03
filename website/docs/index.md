@@ -11,13 +11,13 @@ hero:
   actions:
     - theme: brand
       text: AI Agents (CLI & MCP)
-      link: /scraping/agents
+      link: /agents/overview
     - theme: alt
       text: Get started
       link: /guide/quick-start
     - theme: alt
-      text: How Pyro compares
-      link: /guide/comparisons
+      text: HTML to PDF
+      link: /pdf/overview
     - theme: alt
       text: Live WPT score vs Chrome
       link: /status/wpt.html
@@ -26,7 +26,7 @@ features:
   - icon: 🤖
     title: Native AI agent CLI & MCP
     details: Drop-in compatible with agent-browser (pyro open, snapshot -i, click @e1, diff snapshot, batch) backed by an auto-starting Rust daemon — plus pyro mcp, locked origin policies and stored identities.
-    link: /scraping/agents
+    link: /agents/overview
     linkText: AI agents & parity
   - icon: 🔁
     title: Playwright, unchanged
