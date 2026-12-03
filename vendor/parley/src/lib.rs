@@ -164,6 +164,12 @@ pub fn upright_in_vertical(c: char) -> bool {
         | 0x20000..=0x3FFFF)
 }
 
+/// pyro: whether `c` belongs to a vertical-only script (Mongolian, Phags-pa), which stays
+/// sideways even under `text-orientation: upright` (CSS Writing Modes 3 § 5.1).
+pub fn is_vertical_only_script(c: char) -> bool {
+    matches!(c as u32, 0x1800..=0x18AF | 0xA840..=0xA87F | 0x11660..=0x1167F)
+}
+
 pub use editing::*;
 pub use layout::*;
 pub use style::*;

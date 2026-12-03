@@ -812,7 +812,7 @@ pub(crate) fn analyze_text(
         prev_is_break_space = break_spaces_iter
             .peek()
             .is_some_and(|range| range.contains(&byte_pos))
-            && matches!(ch, ' ' | '\t' | '\u{3000}');
+            && matches!(ch, ' ' | '\r' | '\t' | '\u{3000}');
 
         while break_anywhere_iter
             .peek()
@@ -828,7 +828,7 @@ pub(crate) fn analyze_text(
             .peek()
             .is_some_and(|range| range.contains(&byte_pos));
 
-        let is_mandatory_linebreak = properties.is_mandatory_linebreak();
+        let is_mandatory_linebreak = properties.is_mandatory_linebreak() && ch != '\r';
 
         // We never have a soft wrap opportunity before a mandatory break (following UAX #14 LB6),
         // and we never have one right after a mandatory break: the mandatory break is handled
@@ -852,17 +852,22 @@ pub(crate) fn analyze_text(
                 let punctuation_pair = is_break_all
                     && ch.is_ascii_punctuation()
                     && prev_char.is_some_and(|prev: char| prev.is_ascii_punctuation());
-                let is_icu_line = match punctuation_pair {
-                    true => is_icu_line
-                        && crate::break_overrides::CHROMIUM_LINE_BREAK_TABLE
-                            .lookup(prev_char.unwrap_or(' '), ch)
-                            .unwrap_or(true),
-                    false => is_icu_line,
+                let is_icu_line = if prev_char == Some('\r') || ch == '\r' {
+                    false
+                } else {
+                    match punctuation_pair {
+                        true => is_icu_line
+                            && crate::break_overrides::CHROMIUM_LINE_BREAK_TABLE
+                                .lookup(prev_char.unwrap_or(' '), ch)
+                                .unwrap_or(true),
+                        false => is_icu_line,
+                    }
                 };
                 (is_icu_line && !(prev_char == Some('!') && ch.is_ascii_alphanumeric()))
                     // (Nor before a word joiner or zero width space, which UAX #14 LB7 and LB11
                     // keep: `a &#x2060;b`.)
-                    || (prev_char == Some(' ') && !matches!(ch, ' ' | ')' | ']' | '}' | '\u{2060}' | '\u{FEFF}' | '\u{200B}'))
+                    || (matches!(prev_char, Some(' ' | '\r'))
+                        && !matches!(ch, ' ' | '\r' | ')' | ']' | '}' | '\u{2060}' | '\u{FEFF}' | '\u{200B}'))
                     || after_break_space
             };
             // Consumers can override soft wrap opportunities, except around a mandatory

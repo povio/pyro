@@ -798,7 +798,7 @@ fn shape_segment(
             let ch = match ch {
                 // pyro: and so are the line and paragraph separators, which CSS displays as a
                 // space (WPT css-fonts `separators`): in the space's font, not a fallback's.
-                '\t' | '\u{a0}' | '\u{2028}' | '\u{2029}' => ' ',
+                '\t' | '\r' | '\u{a0}' | '\u{2028}' | '\u{2029}' => ' ',
                 '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}'..='\u{84}' | '\u{86}'..='\u{9f}' => '\u{FFFF}',
                 ch => ch,
             };
@@ -903,10 +903,19 @@ fn shape_segment(
             }
             continue;
         }
-        let joined = pending_joiner.take();
-        if let Some((_, held)) = &joined {
-            grapheme.byte_range.start = held.byte_range.start;
-            grapheme.char_range.start = held.char_range.start;
+        if let Some((held_font, held)) = pending_joiner.take() {
+            if text[grapheme.byte_range.clone()].chars().next().is_some_and(char::is_whitespace) {
+                match &mut run {
+                    Some((_, run_range)) => {
+                        run_range.byte_range.end = held.byte_range.end;
+                        run_range.char_range.end = held.char_range.end;
+                    }
+                    None => run = Some((held_font, held)),
+                }
+            } else {
+                grapheme.byte_range.start = held.byte_range.start;
+                grapheme.char_range.start = held.char_range.start;
+            }
         }
 
         // pyro: Blink shapes word by word (a space or no-break space alone, each word between
@@ -1137,7 +1146,7 @@ fn vertical_positions(
         #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
         for (i, ch) in run_text.chars().enumerate() {
             let ch = match ch {
-                '\t' | '\u{a0}' | '\u{2028}' | '\u{2029}' => ' ',
+                '\t' | '\r' | '\u{a0}' | '\u{2028}' | '\u{2029}' => ' ',
                 ch => ch,
             };
             buffer.add(ch, i as u32);

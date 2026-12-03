@@ -196,9 +196,17 @@ pub fn span_edge_margins(style: &style::properties::ComputedValues, basis: f32) 
 
 /// pyro: the bidi formatting characters that the start and the end of an inline box stand for,
 /// by its `unicode-bidi` and `direction` (CSS Writing Modes 3 § 2.4.2), as Blink inserts them.
-fn bidi_controls(style: &style::properties::ComputedValues) -> Option<(&'static [char], &'static [char])> {
+fn bidi_controls(style: &style::properties::ComputedValues, upright: bool) -> Option<(&'static [char], &'static [char])> {
     use style::computed_values::direction::T as Direction;
     use style::computed_values::unicode_bidi::T as UnicodeBidi;
+    if upright {
+        return Some(match style.clone_unicode_bidi() {
+            UnicodeBidi::Isolate | UnicodeBidi::IsolateOverride | UnicodeBidi::Plaintext => {
+                (&['\u{2066}', '\u{202D}'], &['\u{202C}', '\u{2069}'])
+            }
+            _ => (&['\u{202D}'], &['\u{202C}']),
+        });
+    }
     let rtl = style.clone_direction() == Direction::Rtl;
     Some(match style.clone_unicode_bidi() {
         UnicodeBidi::Normal => return None,
@@ -438,12 +446,13 @@ fn open_span(
                 == style::properties::longhands::text_orientation::computed_value::T::Upright;
     }
     parley_style.text_box_trim = crate::layout::text_box::span_trim(style);
+    let upright = parley_style.upright;
     builder.push_style_span(parley_style);
     // (A sticky one is painted moved too: `BaseDocument::inline_span_relative_offset`.)
     bidi_scan.relative |= matches!(style.clone_position(), PositionProperty::Relative | PositionProperty::Sticky)
         || crate::layout::inline::relative::effect_entry(style);
-    let rtl = style.clone_direction() == style::computed_values::direction::T::Rtl;
-    let controls = bidi_controls(style);
+    let rtl = !upright && style.clone_direction() == style::computed_values::direction::T::Rtl;
+    let controls = bidi_controls(style, upright);
     if let Some((start_controls, _)) = controls {
         bidi_scan.controls = true;
         bidi_scan.rtl |= rtl;
@@ -1019,7 +1028,11 @@ fn build_inline_layout_with(
     // Create a parley tree builder
     let mut builder = layout_ctx.tree_builder(font_ctx, scale, true, &parley_style);
     if let Some(style) = root_node_style.as_deref() {
-        let direction = principal_direction(nodes, inline_context_root_node_id).unwrap_or_else(|| style.clone_direction());
+        let direction = if parley_style.upright {
+            style::computed_values::direction::T::Ltr
+        } else {
+            principal_direction(nodes, inline_context_root_node_id).unwrap_or_else(|| style.clone_direction())
+        };
         builder.set_base_direction(stylo_to_parley::base_direction(
             direction,
             root_unicode_bidi(nodes, inline_context_root_node_id, style),
@@ -1045,13 +1058,19 @@ fn build_inline_layout_with(
         use style::computed_values::direction::T as Direction;
         use style::computed_values::unicode_bidi::T as UnicodeBidi;
         // (The root's anonymous text takes `<body>`'s direction, `principal_direction`.)
-        let direction = principal_direction(nodes, inline_context_root_node_id).unwrap_or_else(|| style.clone_direction());
+        let direction = if parley_style.upright {
+            Direction::Ltr
+        } else {
+            principal_direction(nodes, inline_context_root_node_id).unwrap_or_else(|| style.clone_direction())
+        };
         let rtl = direction == Direction::Rtl;
         bidi_scan.rtl = rtl;
-        if matches!(
-            root_unicode_bidi(nodes, inline_context_root_node_id, style),
-            UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride
-        ) {
+        if parley_style.upright
+            || matches!(
+                root_unicode_bidi(nodes, inline_context_root_node_id, style),
+                UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride
+            )
+        {
             bidi_scan.controls = true;
             if bidi {
                 let control: &'static [char] = if rtl { &['\u{202E}'] } else { &['\u{202D}'] };
@@ -1836,6 +1855,7 @@ fn build_inline_layout_with(
                             if trim.contains(WhiteSpaceTrim::DISCARD_BEFORE) {
                                 builder.discard_pending_whitespace();
                             }
+                            let span_upright = style.upright;
                             let marker_style = style.clone();
                             builder.push_style_span(style);
                             if trim.contains(WhiteSpaceTrim::DISCARD_INNER) {
@@ -1862,9 +1882,9 @@ fn build_inline_layout_with(
                             // pyro: the bidi formatting characters its `unicode-bidi` stands for,
                             // around its edges, as Blink places them.
                             let controls = node.primary_styles().and_then(|style| {
-                                let controls = bidi_controls(&style)?;
+                                let controls = bidi_controls(&style, span_upright)?;
                                 bidi_scan.controls = true;
-                                bidi_scan.rtl |= style.clone_direction() == style::computed_values::direction::T::Rtl;
+                                bidi_scan.rtl |= !span_upright && style.clone_direction() == style::computed_values::direction::T::Rtl;
                                 Some(controls)
                             });
                             if let (true, Some((start, _))) = (bidi, controls) {
@@ -2754,7 +2774,7 @@ pub(crate) fn line_end_ellipsis(style: &style::properties::ComputedValues, clips
         TextOverflowSide::Ellipsis => Some("\u{2026}".to_string()),
         TextOverflowSide::String(string) => {
             let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
-            let is_seg = |c: char| matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
+            let is_seg = |c: char| matches!(c, '\n' | '\u{85}' | '\u{2028}' | '\u{2029}');
             let mut text = String::new();
             let mut chars = AsRef::<str>::as_ref(string).chars().peekable();
             while let Some(c) = chars.next() {
