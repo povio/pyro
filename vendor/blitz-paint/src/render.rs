@@ -1369,9 +1369,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if node.flags.is_inline_root() {
             if let Some(layout) = &cx.element.inline_layout_data {
                 let origin = node.content_box_origin();
-                let x = origin.x as f64 - node.scroll_offset().x;
-                let y = origin.y as f64 - node.scroll_offset().y
-                    + layout.block_offset as f64;
+                let x = origin.x as f64;
+                let y = origin.y as f64 + layout.block_offset as f64;
                 let text_transform =
                     transform * Affine::translate((x * self.scale, y * self.scale));
                 // pyro: the glyphs where `draw_inline_layout` draws them, cut by an ellipsis as
@@ -2319,10 +2318,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let outer_defers = self.positioned_after_outline_of.replace(if defers { Some(node.id) } else { None });
         let outer_neg = self.neg_z_outside_clip_of.replace(if escapes { Some(node.id) } else { None });
         if escapes {
-            let content_position = Point {
-                x: content_position.x - node.scroll_offset().x,
-                y: content_position.y - node.scroll_offset().y,
-            };
             let transform = self.scrolled_transform(node, cx.transform);
             let saved = cx.transform;
             cx.transform = transform;
@@ -2365,12 +2360,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             }
         }
         'content: {
-                // Now that background has been drawn, offset pos and cx in order to draw our contents scrolled
-                let content_position = Point {
-                    x: content_position.x - node.scroll_offset().x,
-                    y: content_position.y - node.scroll_offset().y,
-                };
-
+                // Offset cx.transform in order to draw our contents scrolled (content_position stays
+                // relative to the element's own origin).
                 cx.transform = self.scrolled_transform(node, cx.transform);
                 // pyro: an `<svg>` paints whatever its own visibility: what in it is visible
                 // (`visibility: visible` on a child, a filter's region) is (usvg drops the hidden
@@ -3801,9 +3792,20 @@ fn line_truncation<'a>(
     // `text-overflow`: the ellipsis shows at the visible edge; WPT css-overflow `text-overflow-021`).
     // (Scroll offsets are kept in whole px: one up to half a px short of the fractional maximum
     // still shows the content's end.)
-    let scroll_x = (node.scroll_offset().x as f32).max(0.0);
-    let scrolled = if scroll_x > 0.0 { (scroll_x + 0.5) * scale } else { 0.0 };
+    let scrolled = scroll_truncation_offset(node.scroll_offset().x as f32, line.is_rtl(), scale);
     line_truncation_scrolled(text_layout, line, index, scale, width, wraps(node), scrolled)
+}
+
+/// pyro: how far `scroll` (CSS px along the inline axis) moves the line's end edge for
+/// `text-overflow: ellipsis` (positive in LTR, negative in RTL).
+fn scroll_truncation_offset(scroll: f32, rtl: bool, scale: f32) -> f32 {
+    if rtl {
+        if scroll < 0.0 { (scroll - 0.5) * scale } else { 0.0 }
+    } else if scroll > 0.0 {
+        (scroll + 0.5) * scale
+    } else {
+        0.0
+    }
 }
 
 /// pyro: whether the lines of the inline root `node` have soft wrap opportunities: none where
@@ -4007,8 +4009,8 @@ fn truncate_line(
     // (An empty one, `block-ellipsis: no-ellipsis`, has no lines and no width.)
     let ellipsis_width = Some(ellipsis.full_width()).filter(|w| w.is_finite()).map_or(0.0, |w| w.max(0.0));
     // pyro: the line's own edges where floats shorten it (Blink truncates at the line box's end).
-    let width = if metrics.inline_max_coord > 0.0 { width.min(metrics.inline_max_coord) } else { width } + scrolled;
-    let start = metrics.inline_min_coord.clamp(0.0, width);
+    let width = if metrics.inline_max_coord > 0.0 { width.min(metrics.inline_max_coord) } else { width } + scrolled.max(0.0);
+    let start = metrics.inline_min_coord.clamp(0.0, width) + scrolled.min(0.0);
     // A line that ends with the ellipsis whether it overflows or not (`forced`: a line
     // clamp's) keeps all of its atoms when the ellipsis fits after them.
     if forced {
@@ -5739,7 +5741,8 @@ impl ElementCx<'_, '_> {
             }
             let vertical = vertical(&line);
             let truncation = inline_size.and_then(|width| {
-                line_truncation_at(text_layout, &line, index, self.scale as f32, width, wraps(self.node))
+                let scrolled = scroll_truncation_offset(self.node.scroll_offset().y as f32, line.is_rtl(), self.scale as f32);
+                line_truncation_scrolled(text_layout, &line, index, self.scale as f32, width, wraps(self.node), scrolled)
             });
             draw_text_context.cut = truncation.as_ref().map(|truncation| truncation.cut);
             if highlight.is_none() { crate::text::stroke_text(
@@ -5853,9 +5856,8 @@ impl ElementCx<'_, '_> {
         let unrounded = self.node.unrounded_layout();
         let content_width = unrounded.content_box_width() as f64;
         let content_height = unrounded.content_box_height() as f64;
-        let scroll = self.node.scroll_offset();
-        let left = pos.x + scroll.x + input_data.content_box_subpixel_offset.x as f64;
-        let top = pos.y + scroll.y + input_data.content_box_subpixel_offset.y as f64;
+        let left = pos.x + input_data.content_box_subpixel_offset.x as f64;
+        let top = pos.y + input_data.content_box_subpixel_offset.y as f64;
         // The block-axis offset of the first line: a single line is centred.
         let centred = |height: f32| {
             if input_data.is_multiline { 0.0 } else { ((content_width - height as f64 / s) / 2.0).max(0.0) }
@@ -6018,11 +6020,6 @@ impl ElementCx<'_, '_> {
             let subpixel_offset = input_data.content_box_subpixel_offset;
             // pyro: the value, placeholder and caret at the content box's layout-unit x, as
             // inline text (`fractional_text_x_of_node`).
-            // pyro: `pos` is the content box less the element's scroll offset, which this
-            // element's transform (scrolled for its content) applies already: the offset is added
-            // back, or `scrollLeft` moved a control's text twice (WPT css-overflow
-            // `scrollable-overflow-input-001`: 80px for 40).
-            let scroll = self.node.scroll_offset();
             let text_indent_px = if !input_data.is_multiline {
                 let ti = &self.style.get_inherited_text().text_indent;
                 if ti.hanging {
@@ -6035,8 +6032,8 @@ impl ElementCx<'_, '_> {
                 0.0
             };
             let content_origin = Point {
-                x: pos.x + scroll.x + text_indent_px + subpixel_offset.x as f64 + self.fractional_text_x_of_node() / self.scale,
-                y: pos.y + scroll.y + subpixel_offset.y as f64,
+                x: pos.x + text_indent_px + subpixel_offset.x as f64 + self.fractional_text_x_of_node() / self.scale,
+                y: pos.y + subpixel_offset.y as f64,
             };
             let pos = Point {
                 x: content_origin.x,

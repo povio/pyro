@@ -88,15 +88,6 @@ pub(crate) fn span_edge_widths_in(
         _ => false,
     };
     let (b, p, m) = (style.get_border(), style.get_padding(), style.get_margin());
-    if style.writing_mode.is_vertical() {
-        let edge = |v: &Margin| {
-            let (width, percent) = (margin(v), margin_percent(v));
-            ((width != 0.0 || percent).then_some(width), percent)
-        };
-        let ((top, top_percent), (bottom, bottom_percent)) = (edge(&m.margin_top), edge(&m.margin_bottom));
-        let percent = top_percent || bottom_percent;
-        return if style.writing_mode.is_inline_tb() { (top, bottom, percent) } else { (bottom, top, percent) };
-    }
     // The used width: none where the side has no border style.
     let border = |width: &style::values::computed::BorderSideWidth, style: style::values::computed::BorderStyle| {
         if style.none_or_hidden() { 0.0 } else { width.0.to_f32_px() }
@@ -104,6 +95,24 @@ pub(crate) fn span_edge_widths_in(
     let side = |margin: f32, border: f32, padding: f32, percent: bool| {
         (margin != 0.0 || border != 0.0 || padding != 0.0 || percent).then_some(margin + border + padding)
     };
+    if style.writing_mode.is_vertical() {
+        let top_percent = margin_percent(&m.margin_top) || p.padding_top.0.has_percentage();
+        let bottom_percent = margin_percent(&m.margin_bottom) || p.padding_bottom.0.has_percentage();
+        let top = side(
+            margin(&m.margin_top),
+            border(&b.border_top_width, b.border_top_style),
+            length(&p.padding_top.0),
+            top_percent,
+        );
+        let bottom = side(
+            margin(&m.margin_bottom),
+            border(&b.border_bottom_width, b.border_bottom_style),
+            length(&p.padding_bottom.0),
+            bottom_percent,
+        );
+        let percent = top_percent || bottom_percent;
+        return if style.writing_mode.is_inline_tb() { (top, bottom, percent) } else { (bottom, top, percent) };
+    }
     let left_percent = margin_percent(&m.margin_left) || p.padding_left.0.has_percentage();
     let right_percent = margin_percent(&m.margin_right) || p.padding_right.0.has_percentage();
     let left = side(
