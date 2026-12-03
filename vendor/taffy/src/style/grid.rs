@@ -307,6 +307,28 @@ pub trait GridContainerStyle: CoreStyle {
     fn baseline_synthesis(&self) -> Size<f32> {
         Size { width: 1.0, height: 1.0 }
     }
+
+    /// pyro: the grid lanes (css-grid-3, "masonry") parameters of a `display: grid-lanes` container, else `None`
+    #[inline(always)]
+    fn grid_lanes(&self) -> Option<GridLanes> {
+        None
+    }
+}
+
+/// pyro: how a grid lanes container (css-grid-3) lays out its items
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct GridLanes {
+    /// The axis items stack in (the other one, the grid axis, has the tracks): `Vertical` for column lanes
+    pub stacking_axis: AbsoluteAxis,
+    /// The tie threshold of placement (`fit-tolerance`) resolved to a length or a percentage of the grid-axis
+    /// content box size; `None` is `infinite`
+    pub tolerance: Option<LengthPercentage>,
+    /// `dense` packing (`grid-lanes-pack: dense` or `grid-auto-flow: dense`)
+    pub dense: bool,
+    /// Items stack from the end edge of the stacking axis (`fill-reverse`)
+    pub fill_reverse: bool,
+    /// Auto-placement starts at the last track (`track-reverse`)
+    pub track_reverse: bool,
 }
 
 /// pyro: the `<line-name-list>` of a `subgrid` axis (css-grid-2 §7.2): the line name sets in order,

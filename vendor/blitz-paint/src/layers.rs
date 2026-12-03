@@ -164,7 +164,7 @@ pub(crate) fn document_effects(dom: &BaseDocument) -> DocumentEffects {
                 .is_some_and(|style| {
                     matches!(
                         style.get_box().display.inside(),
-                        DisplayInside::Flex | DisplayInside::Grid
+                        DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
                     )
                 });
             if candidate.is_root_element() || candidate.is_stacking_context_root(flex_or_grid_item)

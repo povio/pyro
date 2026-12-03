@@ -97,6 +97,8 @@ pub(crate) fn init_stylo_prefs() {
         // pyro: `@custom-media --name <media-query-list>` (Media Queries 5; WPT `at-custom-media-basic`).
         style_config::set_pref!("layout.css.custom-media.enabled", true);
         style_config::set_pref!("layout.css.flexbox-balance.enabled", true);
+        // pyro: `display: grid-lanes`, `fit-tolerance`, `grid-lanes-direction`, `grid-lanes-pack` (css-grid-3).
+        style_config::set_pref!("layout.css.display-grid-lanes.enabled", true);
         // pyro: `offset-path: url()` to an SVG shape element (resolve.rs `motion_url_path`).
         style_config::set_pref!("layout.css.motion-path-url.enabled", true);
         style_config::set_pref!("layout.css.text-box.enabled", true);

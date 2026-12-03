@@ -352,7 +352,7 @@ impl TableTreeWrapper<'_, '_> {
             // there, a table with a 100% column was as wide as `f32::MAX / 4` (WPT
             // `table-with-infinite-max-intrinsic-width`, in css-flexbox and css-grid)
             if node.primary_styles().is_some_and(|s| {
-                matches!(s.clone_display().inside(), DisplayInside::TableCell | DisplayInside::Flex | DisplayInside::Grid)
+                matches!(s.clone_display().inside(), DisplayInside::TableCell | DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes)
             }) {
                 return true;
             }
@@ -2903,7 +2903,7 @@ fn update_rows(doc: &mut BaseDocument, table: NodeId, ctx: &mut TableContext) ->
                     None => return None,
                 }
             }
-            DisplayInside::Flow | DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid if !own => {}
+            DisplayInside::Flow | DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes if !own => {}
             _ => return None,
         }
     }

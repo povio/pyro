@@ -302,9 +302,9 @@ pub fn fieldset_display(input: stylo::Display) -> stylo::Display {
     use stylo::{DisplayInside, DisplayOutside};
     match (input.outside(), input.inside()) {
         (DisplayOutside::None, _) => input,
-        (DisplayOutside::Inline, DisplayInside::Flex | DisplayInside::Grid) => input,
+        (DisplayOutside::Inline, DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes) => input,
         (DisplayOutside::Inline, _) => stylo::Display::InlineBlock,
-        (DisplayOutside::Block, DisplayInside::Flex | DisplayInside::Grid | DisplayInside::Flow | DisplayInside::FlowRoot) => input,
+        (DisplayOutside::Block, DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes | DisplayInside::Flow | DisplayInside::FlowRoot) => input,
         _ => stylo::Display::Block,
     }
 }
@@ -327,6 +327,9 @@ pub fn display(input: stylo::Display) -> taffy::Display {
         stylo::DisplayInside::Flex => taffy::Display::Flex,
         #[cfg(feature = "grid")]
         stylo::DisplayInside::Grid => taffy::Display::Grid,
+        // pyro: a grid lanes container (css-grid-3) is a grid container (`GridContainerStyle::grid_lanes`)
+        #[cfg(feature = "grid")]
+        stylo::DisplayInside::GridLanes => taffy::Display::Grid,
         #[cfg(feature = "block")]
         stylo::DisplayInside::Flow => taffy::Display::Block,
         #[cfg(feature = "block")]

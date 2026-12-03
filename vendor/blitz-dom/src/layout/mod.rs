@@ -4257,7 +4257,7 @@ impl LayoutPassState<'_> {
             box_style.display.outside() == DisplayOutside::Block
                 && matches!(
                     box_style.display.inside(),
-                    DisplayInside::Flow | DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid
+                    DisplayInside::Flow | DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
                 )
                 && !box_style.position.is_absolutely_positioned()
                 && box_style.float == style::computed_values::float::T::None
@@ -5128,7 +5128,7 @@ impl BaseDocument {
             .is_some_and(|parent| {
                 matches!(
                     parent.get_box().display.inside(),
-                    DisplayInside::TableCell | DisplayInside::Flex | DisplayInside::Grid
+                    DisplayInside::TableCell | DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
                 )
             });
         matches!(box_style.display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot)

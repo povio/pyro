@@ -39,6 +39,7 @@ mod alignment;
 mod baseline;
 mod explicit_grid;
 mod implicit_grid;
+mod masonry;
 mod placement;
 mod subgrid;
 mod table_baseline;
@@ -257,6 +258,13 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     let LayoutInput { known_dimensions, run_mode, .. } = inputs;
 
     let table_rows = tree.grid_rows_are_table_rows(node);
+    // pyro: a grid lanes container (css-grid-3) has its own layout (`masonry`).
+    if !table_rows {
+        let lanes = tree.get_grid_container_style(node).grid_lanes();
+        if let Some(lanes) = lanes {
+            return masonry::compute_grid_lanes_layout(tree, node, inputs, lanes);
+        }
+    }
     // pyro: a table's last layout, to lay out again only what changed since (`table_reuse`).
     let reuse = if table_rows && run_mode == RunMode::PerformLayout { tree.take_table_grid_state(node) } else { None };
     let style = tree.get_grid_container_style(node);
