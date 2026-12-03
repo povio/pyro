@@ -293,6 +293,38 @@ impl<'a, C: CxSource<'a>> SNode<'a, C> {
     fn matches(&self, pc: PseudoClass) -> bool {
         self.cx().dom.matches_state(self.i(), &pc)
     }
+    fn heading_level(&self) -> Option<i32> {
+        let el = self.element();
+        if el.name.ns != ns!(html) {
+            return None;
+        }
+        let base: i32 = match &*el.name.local {
+            "h1" => 1,
+            "h2" => 2,
+            "h3" => 3,
+            "h4" => 4,
+            "h5" => 5,
+            "h6" => 6,
+            _ => return None,
+        };
+        let mut offset: i32 = 0;
+        let mut cur = Some(*self);
+        while let Some(node) = cur {
+            let e = node.element();
+            if let Some(val) = e.attrs.iter().find(|a| &*a.name.local == "headingoffset").map(|a| &*a.value) {
+                if let Ok(n) = val.trim_start_matches(|c: char| c.is_ascii_whitespace()).parse::<i32>() {
+                    if n >= 0 {
+                        offset = (offset + n.min(8)).min(8);
+                    }
+                }
+            }
+            if e.attrs.iter().any(|a| &*a.name.local == "headingreset") {
+                break;
+            }
+            cur = TNode::traversal_parent(&node).and_then(|p| TNode::as_element(&p));
+        }
+        Some((base + offset).min(9))
+    }
 }
 
 impl<'a, C: CxSource<'a>> NodeInfo for SNode<'a, C> {
@@ -539,6 +571,13 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
                 _ => false,
             },
             N::CustomState(state) => self.cx().dom.has_custom_state_idx(self.i(), &state.0 .0),
+            N::Heading(levels) => {
+                let Some(level) = self.heading_level() else { return false };
+                match levels {
+                    None => true,
+                    Some(list) => list.contains(&level),
+                }
+            }
             _ => false,
         }
     }

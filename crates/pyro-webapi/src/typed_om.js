@@ -53,9 +53,9 @@
 
   class CSSStyleValue {
     #text;
-    constructor(token, text) {
-      if (token !== ILLEGAL) throw illegal();
-      this.#text = text;
+    constructor(...args) {
+      if (args[0] !== ILLEGAL) throw illegal();
+      this.#text = args[1];
     }
     toString() {
       if (!(this instanceof CSSStyleValue)) throw new TypeError('Illegal invocation');
@@ -1277,9 +1277,9 @@
   const NUMBER_ONLY = new Set(['shape-image-threshold']);
   // Longhands whose values are several components ({1,2}, {1,4}) or whose grammar level 1 does not
   // reify (as in Chromium): always a plain CSSStyleValue.
-  const UNREIFIED = new Set(['border-top-left-radius', 'border-top-right-radius', 'border-bottom-left-radius',
-    'border-bottom-right-radius',
-    'border-spacing', 'vertical-align']);
+  const UNREIFIED = new Set(['border-spacing', 'vertical-align']);
+  const BORDER_RADIUS = new Set(['border-top-left-radius', 'border-top-right-radius',
+    'border-bottom-left-radius', 'border-bottom-right-radius']);
   const CSS_WIDE = /^(inherit|initial|unset|revert|revert-layer|default)$/i;
   const OPAQUE_PROPERTIES = new Set(['margin', 'padding', 'border-radius', 'border-width', 'border-color', 'transition', 'flex-flow', 'font', 'font-family', 'font-variant', 'gap', 'grid-gap',
     'grid', 'grid-area', 'grid-template', 'marker', 'mask', 'offset', 'scroll-margin', 'scroll-padding',
@@ -1342,6 +1342,7 @@
     if (which === 2) return [unparsedFrom(text)];
     if (CSS_WIDE.test(text) || /var\(/i.test(text)) return [reifyOne(name, text, false)];
     if (COLUMN_RULE_VALUES.has(name) || (computed && BORDER_IMAGE_TUPLES.has(name))) return [plain(name, text)];
+    if (BORDER_RADIUS.has(name) && (computed || splitSpaces(text).length > 1)) return [plain(name, text)];
     // A declared transition-property list is an opaque value unless it is 'none'.
     // A single computed property name reifies as a keyword.
     if (name === 'transition-property' && text !== 'none' && (!computed || splitTop(text).length > 1)) {
@@ -1613,7 +1614,7 @@
   };
   const attributeStyleMap = (el) => declarationMap(declOf(el));
   // `element.computedStyleMap()`: the element's computed values (`getComputedStyle`).
-  const RESOLVED = /^((min-|max-)?(width|height|inline-size|block-size)|(margin|padding|inset)(-(top|right|bottom|left|block|inline|block-start|block-end|inline-start|inline-end))?|top|right|bottom|left|transform|line-height|letter-spacing|animation-duration|offset-rotate|border-(top|right|bottom|left|(block|inline)-(start|end))-width)$/;
+  const RESOLVED = /^((min-|max-)?(width|height|inline-size|block-size)|(margin|padding|inset)(-(top|right|bottom|left|block|inline|block-start|block-end|inline-start|inline-end))?|top|right|bottom|left|transform|line-height|letter-spacing|animation-duration|offset-rotate|border-(top|right|bottom|left|(block|inline)-(start|end))-(width|color)|accent-color|background-color|caret-color|column-rule-color|flood-color|lighting-color|outline-color|stop-color|text-decoration-color|text-emphasis-color)$/;
   // Standard names precede vendor-prefixed names, then custom names. Chrome orders custom
   // names by UTF-16 code unit (so `--💩`, a surrogate pair, sorts before `--豈` U+F900),
   // which is what css-typed-om's computed iterable test expects.

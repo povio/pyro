@@ -109,7 +109,7 @@ pub fn rgb_to_hsl(from: &ColorComponents) -> ColorComponents {
         hue = normalize_hue(hue + 180.0);
         saturation = -saturation;
     }
-    if saturation <= 0.00001 {
+    if saturation <= 0.0000101 {
         hue = f32::NAN;
         saturation = 0.0;
     }

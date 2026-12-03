@@ -128,7 +128,7 @@ pub struct GenericCrossFade<Image, Color, Percentage> {
 
 /// An optional percent and a cross fade image.
 #[derive(
-    Clone, Debug, MallocSizeOf, PartialEq, ToComputedValue, ToResolvedValue, ToShmem, ToCss,
+    Clone, Debug, MallocSizeOf, PartialEq, ToComputedValue, ToResolvedValue, ToShmem,
 )]
 #[repr(C)]
 pub struct GenericCrossFadeElement<Image, Color, Percentage> {
@@ -137,6 +137,22 @@ pub struct GenericCrossFadeElement<Image, Color, Percentage> {
     /// A color or image that will be blended when cross-fade is
     /// evaluated.
     pub image: GenericCrossFadeImage<Image, Color>,
+}
+
+impl<Image: ToCss, Color: ToCss, Percentage: ToCss> ToCss
+    for GenericCrossFadeElement<Image, Color, Percentage>
+{
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        self.image.to_css(dest)?;
+        if let Some(ref percent) = self.percent.as_ref() {
+            dest.write_char(' ')?;
+            percent.to_css(dest)?;
+        }
+        Ok(())
+    }
 }
 
 /// An image or a color. `cross-fade` takes either when blending
