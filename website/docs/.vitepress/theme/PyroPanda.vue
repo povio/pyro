@@ -400,10 +400,15 @@ onMounted(() => {
   let escale = 1;
   let wind = 0;
   let windTarget = 0;
+  let lift = 0;
+  let liftTarget = 0;
   let flare = 0;
+  let flareTarget = 0;
   let time = 0;
   let flameDebt = 0;
+  let flameBurstDebt = 0;
   let sparkDebt = 0;
+  let sparkBurstDebt = 0;
   let last = performance.now();
   let running = false;
   let visible = true;
@@ -481,12 +486,27 @@ onMounted(() => {
 
   function step(dt: number) {
     time += dt;
-    wind += (windTarget - wind) * Math.min(1, dt * 3);
-    flare *= Math.exp(-dt * 2.2);
+    // Frame-rate-independent smooth tracking so wind, lift and click stoking feel continuous.
+    const follow = 1 - Math.exp(-dt * 5.5);
+    wind += (windTarget - wind) * follow;
+    lift += (liftTarget - lift) * follow;
+    flare += (flareTarget - flare) * (1 - Math.exp(-dt * 9));
+    flareTarget *= Math.exp(-dt * 2.2);
+
     flameDebt += dt * 430;
     while (flameDebt > 1) { if (!glFire) spawnFlame(); flameDebt--; }
+    if (flameBurstDebt > 0) {
+      const n = Math.min(flameBurstDebt, dt * 260);
+      flameBurstDebt -= n;
+      for (let i = 0; i < Math.floor(n); i++) if (!glFire) spawnFlame(true);
+    }
     sparkDebt += dt * 16;
     while (sparkDebt > 1) { spawnSpark(); sparkDebt--; }
+    if (sparkBurstDebt > 0) {
+      const n = Math.min(sparkBurstDebt, dt * 160);
+      sparkBurstDebt -= n;
+      for (let i = 0; i < Math.ceil(n); i++) spawnSpark(true);
+    }
 
     for (let i = flames.length - 1; i >= 0; i--) {
       const p = flames[i];
@@ -532,8 +552,9 @@ onMounted(() => {
     bx.clearRect(0, 0, bc.width, bc.height);
     if (backFire) {
       const flicker = 0.95 + 0.035 * Math.sin(time * 7.1) * Math.sin(time * 3.3) + 0.025 * Math.sin(time * 13.7);
-      backFire.draw(time, wind / 120, flare, dark, flicker);
-      frontFire?.draw(time, wind / 120, flare, dark, flicker);
+      const boost = flare + lift;
+      backFire.draw(time, wind / 120, boost, dark, flicker);
+      frontFire?.draw(time, wind / 120, boost, dark, flicker);
     }
     fx.clearRect(0, 0, fc.width, fc.height);
 
@@ -620,14 +641,25 @@ onMounted(() => {
 
   function onMove(e: PointerEvent) {
     const r = el.getBoundingClientRect();
-    const k = ((e.clientX - r.left) / r.width - 0.5) * 2; // -1 .. 1
-    windTarget = -k * 120; // the flames lean away from the cursor
+    if (r.width === 0 || r.height === 0) return;
+    const cx = r.left + r.width * 0.5;
+    const cy = r.top + r.height * 0.55;
+    // Normalized horizontal offset from the panda; clamped smoothly across the hero.
+    const dx = Math.max(-1.35, Math.min(1.35, (e.clientX - cx) / (r.width * 0.9)));
+    const dy = (cy - e.clientY) / r.height;
+    // Flames lean toward and follow the cursor; moving above the fire gently lifts the tips.
+    windTarget = dx * 145;
+    liftTarget = Math.max(-0.08, Math.min(0.28, dy * 0.25));
   }
-  function onLeave() { windTarget = 0; }
+  function onLeave() {
+    windTarget = 0;
+    liftTarget = 0;
+  }
   function onDown() {
-    flare = 1;
-    for (let i = 0; i < 70; i++) if (!glFire) spawnFlame(true);
-    for (let i = 0; i < 60; i++) spawnSpark(true);
+    // Continuously stoke the fire instead of snapping/resetting flare or dumping all sparks at once.
+    flareTarget = Math.min(1.8, flareTarget + 0.85);
+    flameBurstDebt = Math.min(90, flameBurstDebt + 45);
+    sparkBurstDebt = Math.min(80, sparkBurstDebt + 38);
     if (reduced) { for (let i = 0; i < 20; i++) step(1 / 30); draw(); }
   }
 
@@ -641,8 +673,8 @@ onMounted(() => {
   io.observe(el);
   const onVis = () => (document.hidden ? stop() : start());
   document.addEventListener('visibilitychange', onVis);
-  el.addEventListener('pointermove', onMove);
-  el.addEventListener('pointerleave', onLeave);
+  window.addEventListener('pointermove', onMove, { passive: true });
+  document.documentElement.addEventListener('pointerleave', onLeave);
   el.addEventListener('pointerdown', onDown);
 
   if (reduced) {
@@ -659,8 +691,8 @@ onMounted(() => {
     mo.disconnect();
     io.disconnect();
     document.removeEventListener('visibilitychange', onVis);
-    el.removeEventListener('pointermove', onMove);
-    el.removeEventListener('pointerleave', onLeave);
+    window.removeEventListener('pointermove', onMove);
+    document.documentElement.removeEventListener('pointerleave', onLeave);
     el.removeEventListener('pointerdown', onDown);
   };
 });
