@@ -184,7 +184,7 @@ usage: pyro <command> [options]
 
 commands:
   version                      print version and engine capabilities
-  eval [--timeout-ms N] (-e CODE | FILE | -)
+  run-js [--timeout-ms N] (-e CODE | FILE | -)
                                run JavaScript in an about:blank page until no
                                task, timer or request is left
   serve [--host H] [--port P]  CDP server (see `serve --help`)
@@ -249,17 +249,20 @@ fn main() -> ExitCode {
     pyro_render::worker::set_idle_release(release_allocator);
     pyro_js::configure_process();
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = pyro_agent::try_run(&args) {
+        return code;
+    }
     match args.first().map(String::as_str) {
         Some("version") | Some("--version") => version(),
-        Some("eval") => eval(&args[1..]),
+        Some("run-js") => eval(&args[1..]),
         Some("serve") => pyro_cdp::serve_main(&args[1..]),
         Some("fetch") => fetch(&args[1..]),
         Some("help") | Some("--help") | Some("-h") | None => {
-            print!("{USAGE}");
+            print!("{USAGE}\n{}", pyro_agent::AGENT_COMMANDS_HELP);
             ExitCode::SUCCESS
         }
         Some(other) => {
-            eprintln!("pyro: unknown command '{other}'\n\n{USAGE}");
+            eprintln!("pyro: unknown command '{other}'\n\n{USAGE}\n{}", pyro_agent::AGENT_COMMANDS_HELP);
             ExitCode::from(2)
         }
     }

@@ -333,7 +333,7 @@ fn eval_runs_until_its_fetch_is_answered() {
         _ => None,
     });
     let code = format!("fetch('{}').then(r => r.text()).then(console.log)", server.url("/text"));
-    let run = pyro(&["eval", "-e", &code]);
+    let run = pyro(&["run-js", "-e", &code]);
     assert!(run.status.success(), "{}", run.stderr);
     assert_eq!(run.stdout, "from the server\n");
 }
@@ -365,7 +365,7 @@ fn a_closed_stdout_ends_fetch_and_eval_quietly() {
     assert!(stderr.is_empty(), "{stderr}");
 
     let (first, status, stderr, elapsed) =
-        first_line_then_close(&["eval", "--timeout-ms", "15000", "-e", "for (let i = 0; ; i++) console.log(i)"]);
+        first_line_then_close(&["run-js", "--timeout-ms", "15000", "-e", "for (let i = 0; ; i++) console.log(i)"]);
     assert_eq!(first, "0\n");
     assert!(status.success(), "{status:?}: {stderr}");
     assert!(stderr.is_empty(), "{stderr}");

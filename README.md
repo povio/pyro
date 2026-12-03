@@ -128,8 +128,13 @@ pages 3-6 points faster without costing cdp-perf. Fat LTO on top of PGO was meas
 
 ```sh
 pyro version
-pyro eval -e 'setTimeout(() => console.log("hi"), 10)'
-pyro eval script.js --timeout-ms 5000
+pyro run-js -e 'setTimeout(() => console.log("hi"), 10)'
+pyro run-js script.js --timeout-ms 5000
+# Agent-browser compatible CLI (persistent per-session Rust daemon, no Chrome):
+pyro open https://example.com
+pyro snapshot -i
+pyro click @e1
+pyro close
 # Load a page, run its scripts and print its DOM once it is quiet (its
 # requests answered, its timers run), at most 5 s after `load`:
 pyro fetch --wait-ms 5000 https://example.com

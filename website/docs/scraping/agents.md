@@ -1,14 +1,44 @@
 # AI agents: CLI, MCP and tool calling
 
-Pyro can be the browser of an LLM agent. The agent reads a page as an accessibility snapshot in which every element it can act on has a ref (`button "Sign in" [ref=e11]`), acts by ref, and gets the page's new snapshot back from the action. Pyro waits until the page is quiet before an action returns, so that snapshot is the action's outcome.
+Pyro can be the browser of an LLM agent. The agent reads a page as a compact accessibility snapshot in which every interactive element has a ref (`@e1`, `@e2`), acts by ref, and lets Pyro's native quiet/idle wait settle the page before returning.
 
-There are three ways in, backed by the same snapshot/ref engine:
+There are three ways in, backed by the same native snapshot/ref engine:
 
-- **Stateful agent CLI (`pyro open`, `snapshot -i`, `click @e1`, `fill`, `pdf`, `close`)** — zero-MCP-schema CLI ergonomics (like `agent-browser`) for bash-first coding agents (Claude Code, Codex, OpenCode, scripts).
+- **Native agent CLI (`pyro open`, `snapshot -i`, `click @e1`, `diff snapshot`, `batch`, `close`)** — shell-first, drop-in compatible with [agent-browser](https://agent-browser.dev/), backed by an auto-starting per-session Rust daemon (zero MCP schema overhead, zero Chrome dependency). Ships `SKILL.md` (`node_modules/@povio/pyro/SKILL.md`) and a `pyro-agent-browser` compat shim.
 - **`pyro mcp`** — an MCP server for agent apps (Claude Code, Claude Desktop, Cursor, Codex, VS Code and other MCP clients) with 24 tools.
 - **`@povio/pyro/agent`** — a TypeScript module for your own agent loop with a model API's tool calling.
 
-The package ships `AGENTS.md` (`node_modules/@povio/pyro/AGENTS.md`), which explains how a model should use the tools. The MCP server sends its essentials to the client as the server's `instructions`.
+### Parity: Pyro CLI vs. Pyro MCP vs. `agent-browser`
+
+Pyro's agent CLI is kept in sync with [agent-browser](https://agent-browser.dev/) so prompts, skills, and scripts carry over directly, while sharing Pyro's native engine, security policies, and stored identities with `pyro mcp`:
+
+| Capability | Pyro CLI (`pyro` / `pyro-agent-browser`) | Pyro MCP (`pyro mcp` / `@povio/pyro/agent`) | `agent-browser` |
+| --- | --- | --- | --- |
+| **Interface & transport** | Native Rust CLI + per-session Unix-socket daemon (zero MCP schema tax) | MCP server (`stdio` / Streamable HTTP) + JS/TS tool-calling SDK | Native Rust CLI + per-session daemon + MCP |
+| **Browser engine** | **Built-in Pyro** (Rust + JavaScriptCore + Blitz/Vello) — single binary | **Built-in Pyro** (same binary, launched or `--ws`) | Launches external **Chromium / Chrome** over CDP |
+| **Install footprint** | One self-contained binary (no browser download, no V8) | Same `@povio/pyro` package (Node 22+ or Bun) | CLI binary + Chromium download (~150–300 MB+) |
+| **Snapshots & refs** | `snapshot -i/-c/-d/-s`, `@eN` refs, **`diff snapshot`** | `browser_snapshot`, `[ref=eN]` refs (returned after actions by default) | `snapshot -i/-c/-d/-s`, `@eN` refs, `diff snapshot` |
+| **Action output** | Concise by default (`--snapshot` opt-in, `--json` everywhere) | Full snapshot + state after every action (`--no-snapshot-after-action` opt-out) | Concise by default (`--json` everywhere) |
+| **Action settling** | **Native quiet/idle settle** on the browser thread | **Native quiet/idle settle** on the browser thread | Explicit `wait` commands / CDP round-trips |
+| **Multi-step / batch** | `batch` (pipe JSON or line commands in one round-trip) | `browser_fill_form` (multi-field fill in one tool call) | `batch` |
+| **Semantic locators & frames** | `find role\|text\|label\|placeholder\|testid\|first\|last\|nth`, `frame <sel\|main>` | Refs from `browser_snapshot` (includes nested iframes `f1eN`) | `find ...`, `frame` |
+| **Network & state** | `network requests`, `network route`/`unroute`, `cookies`, `storage`, `state save/load` | `browser_network_requests`, `browser_console_messages`, `browser_profiles` | `network`, `cookies`, `storage`, `state save/load` |
+| **Screenshots & PDFs** | `--full`, `--clip`, `--element`, `--scale css\|device`, `--device-scale-factor`, **`--annotate`**, `get box` (CSS + device px), `pdf` | `browser_take_screenshot` (lossless device px + vision preview), `browser_get_bounding_box`, `browser_pdf_save` | Standard Chrome screenshots + `--annotate`, `pdf` |
+| **Security boundaries** | **Immutable daemon-start lock** on `--allowed-origins`, `--blocked-origins`, `--output-dir`, `--file-roots`, `--caps`, `--isolated`; opt-in `--fence` | Same flags locked at MCP server start; **always-on** untrusted-content fencing | Session isolation |
+| **Stored identities** | Shared `~/.pyro/profiles` (`--profile`, `profile list/load/save/delete`) + `state save/load` | Shared `~/.pyro/profiles` (`--profile`, `browser_profiles`, `pyro profile login`) | `state save/load` & Chrome profiles |
+| **Headed mode** | Headless only | Headless only | `--headed` (opens Chrome window) |
+
+To switch an existing `agent-browser` workflow to Pyro without editing prompts or scripts:
+
+```sh
+# Option 1: use the bundled compat binary
+npx @povio/pyro-agent-browser open https://example.com
+
+# Option 2: shell alias
+alias agent-browser=pyro
+```
+
+The package ships `SKILL.md` (for the CLI) and `AGENTS.md` (`node_modules/@povio/pyro/AGENTS.md`, for MCP / `@povio/pyro/agent`). The MCP server sends its essentials to the client as the server's `instructions`.
 
 This page is about an agent that drives the browser. For a coding agent that writes tests, see [Writing tests with AI agents](/e2e/ai-agents).
 

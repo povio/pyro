@@ -15,7 +15,8 @@
     "access": "public"
   },
   "bin": {
-    "pyro": "./dist/cli.js"
+    "pyro": "./dist/cli.js",
+    "pyro-agent-browser": "./dist/cli.js"
   },
   "type": "module",
   "exports": {
@@ -51,6 +52,7 @@
     "README.md",
     "LLM.md",
     "AGENTS.md",
+    "SKILL.md",
     "native",
     "LICENSE",
     "NOTICE"

@@ -1,0 +1,30 @@
+[package]
+name = "pyro-agent"
+description = "Native agent-browser CLI and per-session daemon for Pyro."
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+rust-version.workspace = true
+
+[features]
+default = ["render"]
+render = ["pyro-cdp/render"]
+
+[dependencies]
+pyro-cdp.workspace = true
+pyro-browser.workspace = true
+pyro-webapi.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json.workspace = true
+tokio = { version = "1", features = ["rt", "net", "io-util", "sync", "macros", "time", "signal"] }
+url = "2"
+libc = "0.2"
+base64 = "0.22"
+getrandom = "0.3"
+sha2 = "0.10"
+png = "0.18"
+regress = "0.12"
+
+[lints]
+workspace = true

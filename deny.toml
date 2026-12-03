@@ -55,6 +55,7 @@ confidence-threshold = 0.9
 # so it is excepted by crate name instead of being added to the allow list.
 exceptions = [
     { allow = ["AGPL-3.0-only"], crate = "pyro" },
+    { allow = ["AGPL-3.0-only"], crate = "pyro-agent" },
     { allow = ["AGPL-3.0-only"], crate = "pyro-browser" },
     { allow = ["AGPL-3.0-only"], crate = "pyro-canvas" },
     { allow = ["AGPL-3.0-only"], crate = "pyro-cdp" },

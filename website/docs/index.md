@@ -4,7 +4,7 @@ layout: home
 hero:
   name: Pyro
   text: The Rust headless browser for tests, agents & PDFs
-  tagline: Built on JavaScriptCore, Stylo, Blitz and Vello. Run Playwright suites unchanged in milliseconds, drive AI agents from the CLI or MCP, or render pixel-accurate screenshots and PDFs — without Chromium.
+  tagline: Built on JavaScriptCore, Stylo, Blitz and Vello. Run Playwright suites unchanged in milliseconds, drive AI agents from the native agent-browser CLI or MCP, or render pixel-accurate screenshots and PDFs — without Chromium.
   image:
     src: /logo.svg
     alt: Pyro
@@ -35,9 +35,9 @@ features:
     linkText: Fastest E2E tests
   - icon: 🤖
     title: Native AI agent CLI & MCP
-    details: Drive pages from bash with stateful sessions (pyro open, snapshot -i, click @e1, fill, pdf) or connect Claude Code, Cursor and Codex via pyro mcp.
+    details: Drop-in compatible with agent-browser (pyro open, snapshot -i, click @e1, diff snapshot, batch) backed by an auto-starting Rust daemon — plus pyro mcp, locked origin policies and stored identities.
     link: /scraping/agents
-    linkText: AI agents
+    linkText: AI agents & parity
   - icon: 📄
     title: HTML & CSS to PDF — no Chromium
     details: Render real HTML, CSS Grid, Flexbox, Tailwind, SVG, Canvas and @page print layouts to vector PDFs and screenshots on the CPU — replacing headless Chrome, PDFKit and React-PDF.
