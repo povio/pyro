@@ -1964,6 +1964,7 @@ impl PageDom {
         crate::custom::release_document(self);
         crate::eme::release_document(self);
         crate::payment::release_document(self);
+        crate::webmcp::release_document(self);
         let hooks: Vec<_> = self.dispose_hooks.borrow_mut().drain(..).collect();
         for hook in hooks {
             hook(self);
@@ -2011,6 +2012,7 @@ impl PageDom {
         // record of it when it is a Picture-in-Picture window's document that a navigation replaced.
         crate::popup::close_document_pips(self);
         crate::popup::document_pip_left(self);
+        crate::webmcp::release_document(self);
         self.release_activity();
     }
 
