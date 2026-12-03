@@ -250,6 +250,18 @@ pub fn can_take_emphasis_mark(c: char) -> bool {
     if matches!(c, '\u{1361}' | '\u{10100}' | '\u{10101}' | '\u{1039F}' | '\u{1091F}') {
         return false;
     }
+    // pyro: CSS Text Decor 3 § 3.1: these punctuation characters (and their NFKD equivalents)
+    // do take emphasis marks (WPT css-text-decor `text-emphasis-punctuation-3`).
+    if matches!(
+        c,
+        '#' | '%' | '&' | '@' | '\u{00A7}' | '\u{00B6}'
+            | '\u{0609}' | '\u{060A}' | '\u{066A}'
+            | '\u{2030}' | '\u{2031}' | '\u{204A}' | '\u{204B}' | '\u{2053}' | '\u{303D}'
+            | '\u{FE5F}' | '\u{FE60}' | '\u{FE6A}' | '\u{FE6B}'
+            | '\u{FF03}' | '\u{FF05}' | '\u{FF06}' | '\u{FF20}'
+    ) {
+        return true;
+    }
     let category = CodePointMapData::<GeneralCategory>::new().get(c);
     !(GeneralCategoryGroup::Separator.contains(category)
         || GeneralCategoryGroup::Punctuation.contains(category)

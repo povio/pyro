@@ -409,6 +409,7 @@ pub struct GlyphRun<'a, B: Brush> {
     offset: f32,
     baseline: f32,
     advance: f32,
+    trailing_letter_trim: f32,
 }
 
 impl<'a, B: Brush> GlyphRun<'a, B> {
@@ -550,11 +551,28 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
         self.advance
     }
 
+    /// pyro: letter-spacing trimmed from the last glyph of this run.
+    pub fn trailing_letter_trim(&self) -> f32 {
+        self.trailing_letter_trim
+    }
+
     /// Returns an iterator over the glyphs in the run.
     pub fn glyphs(&'a self) -> impl Iterator<Item = Glyph> + 'a + Clone {
         let glyphs = self.run.glyphs_in(self.shaped_clusters.clone());
-        let count = if self.glyph_slice.1 != 0 { glyphs.clone().count() - self.glyph_slice.1 } else { usize::MAX };
-        glyphs.take(count).skip(self.glyph_slice.0)
+        let trim = self.trailing_letter_trim;
+        let (count, yield_count) = if self.glyph_slice.1 != 0 || trim != 0.0 {
+            let total = glyphs.clone().count();
+            let count = total.saturating_sub(self.glyph_slice.1);
+            (count, count.saturating_sub(self.glyph_slice.0))
+        } else {
+            (usize::MAX, 0)
+        };
+        glyphs.take(count).skip(self.glyph_slice.0).enumerate().map(move |(i, mut g)| {
+            if trim != 0.0 && i + 1 == yield_count {
+                g.advance -= trim;
+            }
+            g
+        })
     }
 
     /// Returns an iterator over the fully positioned glyphs in the run.
@@ -583,12 +601,14 @@ struct AtomIter<'a> {
     /// pyro: the run's `text-fit` scale.
     scale: f32,
     is_rtl: bool,
+    /// pyro: letter-spacing to trim from the visually last non-zero-advance atom in this slice.
+    trailing_letter_trim: f32,
     /// The next atom in visual order, if it has been peeked but not yet consumed.
     peeked: Option<Atom<'a>>,
 }
 
 impl<'a> AtomIter<'a> {
-    fn new<B: Brush>(run: Run<'a, B>) -> Self {
+    fn new<B: Brush>(run: Run<'a, B>, trailing_letter_trim: f32) -> Self {
         let slice = run.line_slice();
         let is_rtl = run.is_rtl();
         Self {
@@ -600,6 +620,7 @@ impl<'a> AtomIter<'a> {
             spacing: run.line_spacing(),
             scale: run.text_fit_scale(),
             is_rtl,
+            trailing_letter_trim,
             peeked: None,
         }
     }
@@ -635,6 +656,19 @@ impl<'a> AtomIter<'a> {
         let mut advance = atom.advance() * self.scale;
         if glyph_count != 0 && !self.spacing.is_zero() {
             advance += self.spacing.gaps(atom).total();
+        }
+        if self.trailing_letter_trim != 0.0 && glyph_count != 0 && self.spacing.trailing_letter(atom) != 0.0 {
+            let mut rest = self.atoms.clone();
+            let has_more = core::iter::from_fn(move || {
+                if self.is_rtl { rest.prev() } else { rest.next() }
+            })
+            .any(|next| {
+                next.shaped_clusters().iter().any(|c| c.glyph_len() != 0)
+                    && self.spacing.trailing_letter(&next) != 0.0
+            });
+            if !has_more {
+                advance -= self.trailing_letter_trim;
+            }
         }
         (glyph_count, advance)
     }
@@ -683,6 +717,7 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                     if inline_box.kind.takes_inline_space() {
                         self.offset += inline_box.width;
                     }
+                    self.offset += line_item.gap_after;
                     return Some(PositionedLayoutItem::InlineBox(PositionedInlineBox {
                         vertical_align: inline_box.vertical_align,
                         x,
@@ -697,10 +732,14 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                     }));
                 }
                 LineItem::Run(run) => {
+                    let line_item = &self.line.layout.data.line_items
+                        [self.line.data.item_range.start + self.item_index];
+                    let trailing_letter_trim = line_item.trailing_letter_trim;
+                    let gap_after = line_item.gap_after;
                     // TODO: style indices are taken from the atom's first character, matching
                     // `Cluster::style_index`. We could get the style index from `parley_engine`'s
                     // `ShapedCluster` instead, which would be somewhat finer-grained.
-                    let atoms = self.atoms.get_or_insert_with(|| AtomIter::new(run));
+                    let atoms = self.atoms.get_or_insert_with(|| AtomIter::new(run, trailing_letter_trim));
 
                     // Styles are uniform within an atom, so glyph runs always end on atom
                     // boundaries and the iterator only needs to resume at atom granularity.
@@ -740,6 +779,7 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                                             part.offset = x + part.offset * scale;
                                             part.advance *= scale;
                                             part.baseline = baseline;
+                                            part.trailing_letter_trim = 0.0;
                                             pending.push(part);
                                         }
                                     }
@@ -757,13 +797,13 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                                     run, style_index, shaped_clusters: range.clone(),
                                     origin: Some((run, SourceMapping::Replacement(source))),
                                     glyph_slice: (usize::from(!rtl), usize::from(rtl)), advance: atom_advance - own_width,
-                                    baseline, offset: replacement_offset,
+                                    baseline, offset: replacement_offset, trailing_letter_trim: 0.0,
                                 });
                             }
                             if fragment.is_none() && replacement.is_some_and(|(_, keep)| keep) {
                                 let own = GlyphRun {
                                     run, style_index, shaped_clusters: range, origin: None,
-                                    glyph_slice: (usize::from(rtl), usize::from(!rtl)), advance: own_width, baseline, offset: own_offset,
+                                    glyph_slice: (usize::from(rtl), usize::from(!rtl)), advance: own_width, baseline, offset: own_offset, trailing_letter_trim: 0.0,
                                 };
                                 self.pending.insert(if rtl { self.pending.len() } else { 0 }, own);
                             } else if rtl {
@@ -808,6 +848,7 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                         );
                         let offset = self.offset;
                         self.offset += advance;
+                        let is_end_of_run = atoms.peek().is_none();
                         return Some(PositionedLayoutItem::GlyphRun(GlyphRun {
                             run,
                             origin: None,
@@ -819,10 +860,12 @@ impl<'a, B: Brush> Iterator for GlyphRunIter<'a, B> {
                                 + self.line.data.metrics.offset,
                             baseline: self.line.style_baseline(style_index),
                             advance,
+                            trailing_letter_trim: if is_end_of_run { trailing_letter_trim } else { 0.0 },
                         }));
                     }
                     // Any atoms left have no glyphs and thus nothing to yield.
                     self.atoms = None;
+                    self.offset += gap_after;
                     self.item_index += 1;
                 }
             }

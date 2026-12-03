@@ -28,8 +28,13 @@ use crate::{
 /// pyro: the text style a `display: contents` element gives its text: its own, but the box
 /// properties it has none for (`vertical-align` applies to inline boxes: a `display: contents`
 /// table cell's inherited `middle` must not shift its text, WPT css-display
-/// `display-contents-td-001`).
-fn contents_style(id: NodeId, style: &style::properties::ComputedValues) -> parley::TextStyle<'static, 'static, TextBrush> {
+/// `display-contents-td-001`; `line-height` applies to its parent box, not to a `display: contents`
+/// element, WPT css-display `display-contents-text-line-height`).
+fn contents_style(
+    _nodes: &crate::NodeTree,
+    id: NodeId,
+    style: &style::properties::ComputedValues,
+) -> parley::TextStyle<'static, 'static, TextBrush> {
     let mut text_style = stylo_to_parley::style(id, style);
     text_style.vertical_align = Default::default();
     text_style
@@ -76,6 +81,14 @@ pub(crate) fn span_edge_widths_in(
     style: &style::properties::ComputedValues,
     basis: f32,
 ) -> (Option<f32>, Option<f32>, bool) {
+    span_edge_widths_with_wm(style, basis, style.writing_mode)
+}
+
+fn span_edge_widths_with_wm(
+    style: &style::properties::ComputedValues,
+    basis: f32,
+    wm: style::logical_geometry::WritingMode,
+) -> (Option<f32>, Option<f32>, bool) {
     use style::values::computed::{Length, LengthPercentage, Margin};
     use style::values::generics::length::GenericMargin;
     let length = |v: &LengthPercentage| v.resolve(Length::new(basis)).px();
@@ -88,15 +101,6 @@ pub(crate) fn span_edge_widths_in(
         _ => false,
     };
     let (b, p, m) = (style.get_border(), style.get_padding(), style.get_margin());
-    if style.writing_mode.is_vertical() {
-        let edge = |v: &Margin| {
-            let (width, percent) = (margin(v), margin_percent(v));
-            ((width != 0.0 || percent).then_some(width), percent)
-        };
-        let ((top, top_percent), (bottom, bottom_percent)) = (edge(&m.margin_top), edge(&m.margin_bottom));
-        let percent = top_percent || bottom_percent;
-        return if style.writing_mode.is_inline_tb() { (top, bottom, percent) } else { (bottom, top, percent) };
-    }
     // The used width: none where the side has no border style.
     let border = |width: &style::values::computed::BorderSideWidth, style: style::values::computed::BorderStyle| {
         if style.none_or_hidden() { 0.0 } else { width.0.to_f32_px() }
@@ -104,6 +108,24 @@ pub(crate) fn span_edge_widths_in(
     let side = |margin: f32, border: f32, padding: f32, percent: bool| {
         (margin != 0.0 || border != 0.0 || padding != 0.0 || percent).then_some(margin + border + padding)
     };
+    if wm.is_vertical() {
+        let top_percent = margin_percent(&m.margin_top) || p.padding_top.0.has_percentage();
+        let bottom_percent = margin_percent(&m.margin_bottom) || p.padding_bottom.0.has_percentage();
+        let top = side(
+            margin(&m.margin_top),
+            border(&b.border_top_width, b.border_top_style),
+            length(&p.padding_top.0),
+            top_percent,
+        );
+        let bottom = side(
+            margin(&m.margin_bottom),
+            border(&b.border_bottom_width, b.border_bottom_style),
+            length(&p.padding_bottom.0),
+            bottom_percent,
+        );
+        let percent = top_percent || bottom_percent;
+        return if wm.is_inline_tb() { (top, bottom, percent) } else { (bottom, top, percent) };
+    }
     let left_percent = margin_percent(&m.margin_left) || p.padding_left.0.has_percentage();
     let right_percent = margin_percent(&m.margin_right) || p.padding_right.0.has_percentage();
     let left = side(
@@ -247,6 +269,35 @@ struct BidiScan {
     /// is open, outermost first: a forced line break (a paragraph separator to the bidi
     /// algorithm, which closes them) opens them again (`reopen_bidi_controls`).
     open_controls: Vec<&'static [char]>,
+    /// pyro: when building the root element's (or its anonymous block's) inline layout, the
+    /// principal writing mode propagated from `<body>` (css-writing-modes-4 §8).
+    principal_wm: Option<(NodeId, style::logical_geometry::WritingMode)>,
+    /// pyro: the inline context root node ID (for `word-space-transform` forced-break lookahead).
+    root_id: Option<NodeId>,
+    /// pyro: `builder.text().len()` at the last forced break (or 0 at start).
+    last_break_len: usize,
+    /// pyro: `builder.text().len()` when the last in-flow atomic inline box was pushed.
+    last_atomic_len: Option<usize>,
+}
+
+impl BidiScan {
+    fn record_atomic(&mut self, text_len: usize) {
+        self.atomic_boxes += 1;
+        self.last_atomic_len = Some(text_len);
+    }
+
+    fn at_line_start(&self, text: &str, collapses_spaces: bool) -> bool {
+        if self.last_atomic_len.is_some_and(|len| len >= self.last_break_len) {
+            return false;
+        }
+        text.get(self.last_break_len..).is_some_and(|s| {
+            s.chars().all(|c| {
+                is_bidi_control(c)
+                    || c == '\u{200B}'
+                    || (collapses_spaces && matches!(c, ' ' | '\t' | '\n'))
+            })
+        })
+    }
 }
 
 /// pyro: after a forced line break (`<br>`), the bidi formatting characters still open before it,
@@ -369,6 +420,7 @@ fn has_block_edges(style: &style::properties::ComputedValues) -> bool {
 fn open_span(
     builder: &mut TreeBuilder<TextBrush>,
     node_id: NodeId,
+    parent_id: Option<NodeId>,
     style: &style::properties::ComputedValues,
     start: bool,
     end: bool,
@@ -377,6 +429,14 @@ fn open_span(
     strut: &mut bool,
 ) -> SpanEnd {
     let mut parley_style = stylo_to_parley::style(node_id, style);
+    if let Some((html_id, wm)) = bidi_scan.principal_wm
+        && parent_id == Some(html_id)
+    {
+        parley_style.vertical = wm.is_vertical() && !wm.is_sideways();
+        parley_style.upright = parley_style.vertical
+            && style.get_inherited_box().text_orientation
+                == style::properties::longhands::text_orientation::computed_value::T::Upright;
+    }
     parley_style.text_box_trim = crate::layout::text_box::span_trim(style);
     builder.push_style_span(parley_style);
     // (A sticky one is painted moved too: `BaseDocument::inline_span_relative_offset`.)
@@ -392,7 +452,11 @@ fn open_span(
             bidi_scan.open_controls.push(start_controls);
         }
     }
-    let (start_edge, end_edge, percent) = span_edge_widths_in(style, 0.0);
+    let wm = match bidi_scan.principal_wm {
+        Some((html_id, wm)) if parent_id == Some(html_id) => wm,
+        _ => style.writing_mode,
+    };
+    let (start_edge, end_edge, percent) = span_edge_widths_with_wm(style, 0.0, wm);
     bidi_scan.percent_edges |= percent;
     bidi_scan.block_edges |= has_block_edges(style);
     let (start_edge, end_edge) = (start_edge.filter(|_| start), end_edge.filter(|_| end));
@@ -485,29 +549,180 @@ fn word_space_char(style: &style::properties::ComputedValues) -> Option<char> {
     }
 }
 
+/// pyro: next node in tree order within `root_id`.
+fn next_in_inline_root(
+    nodes: &crate::NodeTree,
+    mut id: NodeId,
+    root_id: NodeId,
+    descend: bool,
+) -> Option<NodeId> {
+    if descend {
+        if let Some(&first) = nodes[id].children.first() {
+            return Some(first);
+        }
+    }
+    while id != root_id {
+        let parent = nodes[id].parent?;
+        let siblings = &nodes[parent].children;
+        if let Some(pos) = siblings.iter().position(|&c| c == id) {
+            if let Some(&next) = siblings.get(pos + 1) {
+                return Some(next);
+            }
+        }
+        id = parent;
+    }
+    None
+}
+
+/// pyro: whether `from_id` is followed (in the inline formatting context `root_id`, ignoring
+/// intervening inline box boundaries, empty inline boxes, and collapsible white space) by a
+/// forced line break (`<br>`, preserved newline, or the end of `root_id`).
+fn precedes_forced_break(nodes: &crate::NodeTree, from_id: NodeId, root_id: NodeId) -> bool {
+    let mut cur = next_in_inline_root(nodes, from_id, root_id, false);
+    while let Some(id) = cur {
+        let node = &nodes[id];
+        match &node.data {
+            NodeData::Comment { .. } => {
+                cur = next_in_inline_root(nodes, id, root_id, false);
+            }
+            NodeData::Text(data) => {
+                let style = node.parent.and_then(|p| nodes[p].primary_styles());
+                let preserves_newlines = style.as_ref().is_some_and(|s| {
+                    use style::computed_values::white_space_collapse::T as Collapse;
+                    !matches!(
+                        s.get_inherited_text().white_space_collapse,
+                        Collapse::Collapse | Collapse::PreserveSpaces
+                    )
+                });
+                let collapses_spaces = style.as_ref().is_some_and(|s| {
+                    use style::computed_values::white_space_collapse::T as Collapse;
+                    matches!(
+                        s.get_inherited_text().white_space_collapse,
+                        Collapse::Collapse | Collapse::PreserveBreaks
+                    )
+                });
+                for c in data.content.chars() {
+                    if is_bidi_control(c) || c == '\u{200B}' {
+                        continue;
+                    }
+                    if c == '\n' {
+                        if preserves_newlines {
+                            return true;
+                        }
+                        continue;
+                    }
+                    if collapses_spaces && matches!(c, ' ' | '\t') {
+                        continue;
+                    }
+                    return false;
+                }
+                cur = next_in_inline_root(nodes, id, root_id, false);
+            }
+            NodeData::Element(el) | NodeData::AnonymousBlock(el) => {
+                if node.is_line_break() {
+                    return true;
+                }
+                let display = node.display_style().unwrap_or(Display::inline());
+                if matches!(display.outside(), DisplayOutside::None)
+                    || matches!(display.inside(), DisplayInside::None)
+                {
+                    cur = next_in_inline_root(nodes, id, root_id, false);
+                    continue;
+                }
+                if el.name.local.eq_str_ignore_ascii_case("wbr")
+                    && el.name.ns == markup5ever::ns!(html)
+                {
+                    cur = next_in_inline_root(nodes, id, root_id, false);
+                    continue;
+                }
+                let position = node
+                    .primary_styles()
+                    .map(|s| s.clone_position())
+                    .unwrap_or(PositionProperty::Static);
+                let float = node
+                    .primary_styles()
+                    .map(|s| s.clone_float())
+                    .unwrap_or(Float::None);
+                if position.is_absolutely_positioned() || float.is_floating() {
+                    cur = next_in_inline_root(nodes, id, root_id, false);
+                    continue;
+                }
+                if display.outside() == DisplayOutside::Inline
+                    && display.inside() == DisplayInside::Flow
+                    && !crate::layout::replaced::is_replaced(el)
+                    && !crate::layout::replaced::is_inline_box(el)
+                {
+                    cur = next_in_inline_root(nodes, id, root_id, true);
+                    continue;
+                }
+                return false;
+            }
+            NodeData::Document(_) => return true,
+        }
+    }
+    true
+}
+
+/// pyro: pushes `piece` while updating `bidi_scan.last_break_len` on preserved newlines and
+/// reopening bidi controls when `reopen_bidi`.
+fn push_piece_with_breaks(
+    builder: &mut TreeBuilder<TextBrush>,
+    piece: &str,
+    newlines: bool,
+    reopen_bidi: bool,
+    bidi_scan: &mut BidiScan,
+) {
+    if newlines && piece.contains('\n') {
+        for sub in piece.split_inclusive('\n') {
+            builder.push_text(sub);
+            if sub.ends_with('\n') {
+                bidi_scan.last_break_len = builder.text().len();
+                if reopen_bidi {
+                    reopen_bidi_controls(builder, bidi_scan);
+                }
+            }
+        }
+    } else {
+        builder.push_text(piece);
+    }
+}
+
 /// pyro: pushes `text` with each U+200B ZERO WIDTH SPACE as `word_space` (`word-space-transform`);
 /// a space collapses with the spaces next to it (WPT css-text `word-space-transform-007`). One next
-/// to a forced line break stays (a preserved
-/// newline when `newlines`, a `<br>` after the text when `before_break`, or one before it).
-fn push_word_spaces(builder: &mut TreeBuilder<TextBrush>, text: &str, word_space: Option<char>, newlines: bool, before_break: bool) {
+/// to a forced line break stays (a preserved newline when `newlines`, a `<br>` or block end after
+/// the text when `before_break`, or one before it).
+#[allow(clippy::too_many_arguments)]
+fn push_word_spaces(
+    builder: &mut TreeBuilder<TextBrush>,
+    text: &str,
+    word_space: Option<char>,
+    newlines: bool,
+    collapses_spaces: bool,
+    before_break: bool,
+    reopen_bidi: bool,
+    bidi_scan: &mut BidiScan,
+) {
     let Some(word_space) = word_space else {
-        builder.push_text(text);
+        push_piece_with_breaks(builder, text, newlines, reopen_bidi, bidi_scan);
         return;
     };
-    // The zero width spaces that end the text (before a `<br>` when `before_break`), found once.
-    let trailing = text.trim_end_matches('\u{200B}').len();
     let mut rest = text;
     while let Some(at) = rest.find('\u{200B}') {
         let (head, tail) = rest.split_at(at);
-        let offset = text.len() - tail.len();
-        builder.push_text(head);
+        push_piece_with_breaks(builder, head, newlines, reopen_bidi, bidi_scan);
         let after = &tail['\u{200B}'.len_utf8()..];
-        let previous = builder.text().chars().rev().find(|&c| !is_bidi_control(c));
-        let next = after.chars().next();
-        let at_break = previous.is_some_and(|c| c == '\n' && (newlines || head.is_empty()))
-            || (newlines && next == Some('\n'))
-            || (before_break && offset >= trailing);
-        if at_break {
+        let at_start = bidi_scan.at_line_start(builder.text(), collapses_spaces);
+        let at_end = (newlines
+            && after
+                .trim_start_matches(|c| c == '\u{200B}' || is_bidi_control(c))
+                .starts_with('\n'))
+            || (before_break
+                && after.chars().all(|c| {
+                    c == '\u{200B}'
+                        || is_bidi_control(c)
+                        || (collapses_spaces && matches!(c, ' ' | '\t' | '\n'))
+                }));
+        if at_start || at_end {
             builder.push_text("\u{200B}");
         } else {
             let mut buf = [0u8; 4];
@@ -515,7 +730,7 @@ fn push_word_spaces(builder: &mut TreeBuilder<TextBrush>, text: &str, word_space
         }
         rest = after;
     }
-    builder.push_text(rest);
+    push_piece_with_breaks(builder, rest, newlines, reopen_bidi, bidi_scan);
 }
 
 /// pyro: whether the inline root is a list item with an outside marker (`layout::list`).
@@ -523,6 +738,174 @@ fn outside_marker(root: &crate::Node) -> bool {
     root.element_data()
         .and_then(|element| element.list_item_data.as_deref())
         .is_some_and(|item| matches!(item.position, ListItemLayoutPosition::Outside(_)))
+}
+
+/// pyro: pushes the `ListItemLayoutPosition::Inside` marker of `node` (either the inline root or
+/// an inline list item span) into `builder`, returning whether a marker was pushed.
+#[allow(clippy::too_many_arguments)]
+fn push_inside_marker(
+    builder: &mut TreeBuilder<TextBrush>,
+    text_transformer: &mut TextTransformer,
+    nodes: &crate::NodeTree,
+    node: &crate::Node,
+    parley_style: &parley::TextStyle<'static, 'static, TextBrush>,
+    rtl: bool,
+    annotations: &mut FoundAnnotations,
+    bidi: bool,
+    bidi_scan: &mut BidiScan,
+) -> bool {
+    let Some(ListItemLayout {
+        marker,
+        style_node,
+        position: ListItemLayoutPosition::Inside,
+        tabular_nums,
+        isolate,
+        image_gap,
+        ..
+    }) = node
+        .element_data()
+        .and_then(|el| el.list_item_data.as_deref())
+    else {
+        return false;
+    };
+    // pyro: in the item's `::marker` style, when a rule styles the marker.
+    let styled = style_node
+        .and_then(|id| nodes.get(id).and_then(|node| node.primary_styles().map(|style| (id, style))))
+        .map(|(id, style)| {
+            annotations.enter(id, &style);
+            let mut parley_style = stylo_to_parley::style(id, &style);
+            // (With the room its emphasis marks take, `FoundAnnotations`.)
+            parley_style.annotation_space = space_of(&annotations.space, id);
+            parley_style
+        });
+    if let Some(style) = &styled {
+        builder.push_style_span(style.clone());
+    }
+    let root_line_height = parley_style.line_height;
+    let parley_style = styled.as_ref().unwrap_or(parley_style);
+    // pyro: a string marker is bidi-isolated in the item's direction (the UA's `::marker {
+    // unicode-bidi: isolate }`; WPT css-lists `list-style-type-string-006`).
+    // (`unicode-bidi: normal` in a `::marker` rule leaves it in the item's paragraph; WPT
+    // css-pseudo `marker-unicode-bidi-normal`.)
+    // (A symbol too: WPT css-lists `list-marker-symbol-bidi`.)
+    let isolate = *isolate && matches!(marker, Marker::String(_) | Marker::Char(_));
+    if isolate {
+        if bidi {
+            builder.push_bidi_control(if rtl { '\u{2067}' } else { '\u{2066}' });
+        } else {
+            bidi_scan.controls = true;
+            bidi_scan.rtl |= rtl;
+        }
+    }
+    // pyro: combined in a vertical line: its box (`layout::combined_text`), placed as one
+    // letter.
+    let combined = node
+        .element_data()
+        .and_then(|element| element.marker_combined_box)
+        .filter(|&id| nodes.get(id).is_some());
+    if let Some(box_id) = combined {
+        bidi_scan.record_atomic(builder.text().len());
+        builder.push_inline_box(InlineBox {
+            id: box_id.as_u64(),
+            kind: InlineBoxKind::InFlow,
+            index: 0,
+            width: 0.0,
+            height: 0.0,
+            baseline: None,
+            vertical_align: Default::default(),
+            rtl: false,
+            central: false,
+            glue: true,
+        });
+    }
+    let inline_item = node
+        .primary_styles()
+        .is_some_and(|s| s.get_box().display.outside() == style::values::specified::box_::DisplayOutside::Inline);
+    let space = if inline_item { '\u{a0}' } else { ' ' };
+    match marker {
+        _ if combined.is_some() => {}
+        // Bullet glyphs live in the bundled bullet font. The position-outside
+        // path already asks for it; without the same span here a marker like
+        // disclosure-closed (U+25B8) falls back to the element's own font and
+        // renders as a missing glyph.
+        Marker::Char(char) => {
+            let mut marker_style = parley_style.clone();
+            marker_style.font_family = BULLET_FONT_FAMILY.into();
+            // pyro: without a `::marker` line-height override, keep the item's own font strut
+            // in charge of line height so the bundled bullet font's ascent/descent split
+            // doesn't add 1px to the first line (WPT quirks `line-height-in-list-item.html`).
+            if marker_style.line_height == root_line_height {
+                marker_style.line_height = parley::LineHeight::Absolute(0.0);
+            }
+            // pyro: a symbol and its space are not spaced by `letter-spacing` or
+            // `word-spacing` (Blink; WPT css-pseudo `marker-word-spacing`).
+            marker_style.letter_spacing = 0.0;
+            marker_style.word_spacing = 0.0;
+            builder.push_style_span(marker_style);
+            builder.push_text(&format!("{char}{space}"));
+            builder.pop_style_span();
+        }
+        // pyro: with tabular digits (`ListItemLayout::tabular_nums`).
+        Marker::String(str) if *tabular_nums => {
+            let features = stylo_to_parley::with_tabular_nums(&parley_style.font_features);
+            builder.push_style_modification_span(&[parley::StyleProperty::FontFeatures(
+                parley::FontFeatures::List(std::borrow::Cow::Owned(features)),
+            )]);
+            if inline_item && let Some(prefix) = str.strip_suffix(' ') {
+                builder.push_text(&format!("{prefix}\u{a0}"));
+            } else {
+                builder.push_text(str);
+            }
+            builder.pop_style_span();
+        }
+        Marker::String(str) => {
+            if inline_item && let Some(prefix) = str.strip_suffix(' ') {
+                builder.push_text(&format!("{prefix}\u{a0}"));
+            } else {
+                builder.push_text(str);
+            }
+        }
+        // pyro: an image marker inside the item: room for it at the start of the first
+        // line, as a run of no size of its own that is as tall as the image above the
+        // baseline and as wide as it plus Blink's 7px after a marker (blitz-paint draws
+        // the image there, `draw_inside_marker_image`).
+        Marker::Image { width, height } => {
+            let mut marker_style = parley_style.clone();
+            marker_style.font_size = 0.0;
+            marker_style.line_height = parley::LineHeight::Absolute(*height);
+            marker_style.letter_spacing = *width + *image_gap;
+            marker_style.vertical_align = parley::VerticalAlign {
+                alignment: parley::AlignmentBaseline::Baseline,
+                shift: parley::BaselineShift::Length(*height / 2.0),
+            };
+            builder.push_style_span(marker_style);
+            builder.push_text("\u{a0}\u{a0}");
+            builder.pop_style_span();
+        }
+    }
+    if isolate && bidi {
+        builder.push_bidi_control('\u{2069}');
+    }
+    if styled.is_some() {
+        builder.pop_style_span();
+    }
+    // pyro: marker boundary — keeps inside ::marker a separate box from item text for
+    // letter-spacing (WPT css-pseudo `marker-letter-spacing`).
+    builder.push_inline_box(InlineBox {
+        id: u64::MAX,
+        kind: InlineBoxKind::SpanEnd,
+        index: 0,
+        width: 0.0,
+        height: 0.0,
+        baseline: None,
+        vertical_align: Default::default(),
+        rtl: false,
+        central: false,
+        glue: true,
+    });
+    // The marker is a separate box, so words in the content don't continue from it.
+    text_transformer.word_break(builder);
+    true
 }
 
 /// Builds the inline layout of `inline_context_root_node_id`. pyro: without `bidi`, returns
@@ -553,10 +936,38 @@ fn build_inline_layout_with(
             .parent
             .and_then(|parent_id| nodes[parent_id].primary_styles())
     });
+    // pyro: when this inline root is the root `<html>` (or its anonymous block), its used writing
+    // mode is the principal one propagated from `<body>` (css-writing-modes-4 §8).
+    let principal_wm = {
+        let html_id = if root_node.is_anonymous() {
+            root_node.layout_parent.get().or(root_node.parent)
+        } else {
+            Some(inline_context_root_node_id)
+        };
+        html_id.and_then(|id| {
+            let html = &nodes[id];
+            if !html.data.is_element_with_tag_name(&local_name!("html")) || html.has_containment() {
+                return None;
+            }
+            if html.before() == Some(inline_context_root_node_id) || html.after() == Some(inline_context_root_node_id) {
+                return None;
+            }
+            html.children
+                .iter()
+                .map(|&c| &nodes[c])
+                .find(|c| c.data.is_element_with_tag_name(&local_name!("body")))
+                .filter(|body| !body.has_containment())
+                .map(|body| (id, body.writing_mode()))
+        })
+    };
     // pyro: vertical lines of text that is not sideways align on the central baseline.
-    let central_baseline = root_node_style
-        .as_deref()
-        .is_some_and(|s| s.writing_mode.is_vertical() && !s.writing_mode.is_sideways());
+    let central_baseline = principal_wm
+        .map(|(_, wm)| wm.is_vertical() && !wm.is_sideways())
+        .unwrap_or_else(|| {
+            root_node_style
+                .as_deref()
+                .is_some_and(|s| s.writing_mode.is_vertical() && !s.writing_mode.is_sideways())
+        });
 
     let mut parley_style = root_node_style
         .as_ref()
@@ -565,6 +976,13 @@ fn build_inline_layout_with(
             white_space_collapse: WhiteSpaceCollapse::Collapse,
             ..Default::default()
         });
+    if let Some((_, wm)) = principal_wm {
+        parley_style.vertical = wm.is_vertical() && !wm.is_sideways();
+        parley_style.upright = parley_style.vertical
+            && root_node_style
+                .as_deref()
+                .is_some_and(|s| s.writing_mode.contains(style::logical_geometry::WritingMode::UPRIGHT));
+    }
 
     // pyro: combined text (`text-combine-upright: all`, a horizontal box in a vertical line) of
     // two, three or four characters takes the font's half-, third- or quarter-width forms
@@ -614,7 +1032,11 @@ fn build_inline_layout_with(
         .unwrap_or(CaseTransform::NONE);
 
     // pyro: a root's `bidi-override` overrides the levels of its whole inline content.
-    let mut bidi_scan = BidiScan::default();
+    let mut bidi_scan = BidiScan {
+        principal_wm,
+        root_id: Some(inline_context_root_node_id),
+        ..Default::default()
+    };
     bidi_scan.line_height_quirk = nodes.line_height_quirk
         && !root_node_style
             .as_deref()
@@ -640,131 +1062,7 @@ fn build_inline_layout_with(
     }
 
     // Render position-inside list items
-    if let Some(ListItemLayout {
-        marker,
-        style_node,
-        position: ListItemLayoutPosition::Inside,
-        tabular_nums,
-        isolate,
-        image_gap,
-        ..
-    }) = root_node
-        .element_data()
-        .and_then(|el| el.list_item_data.as_deref())
-    {
-        // pyro: in the item's `::marker` style, when a rule styles the marker.
-        let styled = style_node
-            .and_then(|id| nodes.get(id).and_then(|node| node.primary_styles().map(|style| (id, style))))
-            .map(|(id, style)| {
-                let mut parley_style = stylo_to_parley::style(id, &style);
-                // (With the room its emphasis marks take, `FoundAnnotations`.)
-                parley_style.annotation_space = space_of(annotation_space, id);
-                parley_style
-            });
-        if let Some(style) = &styled {
-            builder.push_style_span(style.clone());
-        }
-        let root_line_height = parley_style.line_height;
-        let parley_style = styled.as_ref().unwrap_or(&parley_style);
-        // pyro: a string marker is bidi-isolated in the item's direction (the UA's `::marker {
-        // unicode-bidi: isolate }`; WPT css-lists `list-style-type-string-006`).
-        // (`unicode-bidi: normal` in a `::marker` rule leaves it in the item's paragraph; WPT
-        // css-pseudo `marker-unicode-bidi-normal`.)
-        // (A symbol too: WPT css-lists `list-marker-symbol-bidi`.)
-        let isolate = *isolate && matches!(marker, Marker::String(_) | Marker::Char(_));
-        if isolate {
-            let rtl = root_node_style
-                .as_deref()
-                .is_some_and(|style| style.clone_direction() == style::computed_values::direction::T::Rtl);
-            if bidi {
-                builder.push_bidi_control(if rtl { '\u{2067}' } else { '\u{2066}' });
-            } else {
-                bidi_scan.controls = true;
-                bidi_scan.rtl |= rtl;
-            }
-        }
-        // pyro: combined in a vertical line: its box (`layout::combined_text`), placed as one
-        // letter.
-        let combined = root_node
-            .element_data()
-            .and_then(|element| element.marker_combined_box)
-            .filter(|&id| nodes.get(id).is_some());
-        if let Some(box_id) = combined {
-            bidi_scan.atomic_boxes += 1;
-            builder.push_inline_box(InlineBox {
-                id: box_id.as_u64(),
-                kind: InlineBoxKind::InFlow,
-                index: 0,
-                width: 0.0,
-                height: 0.0,
-                baseline: None,
-                vertical_align: Default::default(),
-                rtl: false,
-                central: false,
-                glue: true,
-            });
-        }
-        match marker {
-            _ if combined.is_some() => {}
-            // Bullet glyphs live in the bundled bullet font. The position-outside
-            // path already asks for it; without the same span here a marker like
-            // disclosure-closed (U+25B8) falls back to the element's own font and
-            // renders as a missing glyph.
-            Marker::Char(char) => {
-                let mut marker_style = parley_style.clone();
-                marker_style.font_family = BULLET_FONT_FAMILY.into();
-                // pyro: without a `::marker` line-height override, keep the item's own font strut
-                // in charge of line height so the bundled bullet font's ascent/descent split
-                // doesn't add 1px to the first line (WPT quirks `line-height-in-list-item.html`).
-                if marker_style.line_height == root_line_height {
-                    marker_style.line_height = parley::LineHeight::Absolute(0.0);
-                }
-                // pyro: a symbol and its space are not spaced by `letter-spacing` or
-                // `word-spacing` (Blink; WPT css-pseudo `marker-word-spacing`).
-                marker_style.letter_spacing = 0.0;
-                marker_style.word_spacing = 0.0;
-                builder.push_style_span(marker_style);
-                builder.push_text(&format!("{char} "));
-                builder.pop_style_span();
-            }
-            // pyro: with tabular digits (`ListItemLayout::tabular_nums`).
-            Marker::String(str) if *tabular_nums => {
-                let features = stylo_to_parley::with_tabular_nums(&parley_style.font_features);
-                builder.push_style_modification_span(&[parley::StyleProperty::FontFeatures(
-                    parley::FontFeatures::List(std::borrow::Cow::Owned(features)),
-                )]);
-                builder.push_text(str);
-                builder.pop_style_span();
-            }
-            Marker::String(str) => builder.push_text(str),
-            // pyro: an image marker inside the item: room for it at the start of the first
-            // line, as a run of no size of its own that is as tall as the image above the
-            // baseline and as wide as it plus Blink's 7px after a marker (blitz-paint draws
-            // the image there, `draw_inside_marker_image`).
-            Marker::Image { width, height } => {
-                let mut marker_style = parley_style.clone();
-                marker_style.font_size = 0.0;
-                marker_style.line_height = parley::LineHeight::Absolute(*height);
-                marker_style.letter_spacing = *width + *image_gap;
-                marker_style.vertical_align = parley::VerticalAlign {
-                    alignment: parley::AlignmentBaseline::Baseline,
-                    shift: parley::BaselineShift::Length(*height / 2.0),
-                };
-                builder.push_style_span(marker_style);
-                builder.push_text("\u{a0}");
-                builder.pop_style_span();
-            }
-        }
-        if isolate && bidi {
-            builder.push_bidi_control('\u{2069}');
-        }
-        if styled.is_some() {
-            builder.pop_style_span();
-        }
-    };
-    // The marker is a separate box, so words in the content don't continue from it.
     let mut text_transformer = TextTransformer::default();
-    text_transformer.word_break(&builder);
     let text_nodes = &mut Vec::new();
     // pyro: ruby annotations and emphasis marks found on the way (see `TextAnnotation`).
     let annotations = &mut FoundAnnotations {
@@ -776,14 +1074,19 @@ fn build_inline_layout_with(
     if let Some(style) = root_node.primary_styles() {
         annotations.enter(inline_context_root_node_id, &style);
     }
-    // pyro: an inside marker's `::marker` style has emphasis marks of its own (WPT css-pseudo
-    // `marker-text-emphasis`): its text's brush is the style's node.
-    if let Some(ListItemLayout { style_node: Some(id), position: ListItemLayoutPosition::Inside, .. }) =
-        root_node.element_data().and_then(|el| el.list_item_data.as_deref())
-        && let Some(style) = nodes.get(*id).and_then(|node| node.primary_styles())
-    {
-        annotations.enter(*id, &style);
-    }
+    push_inside_marker(
+        &mut builder,
+        &mut text_transformer,
+        nodes,
+        root_node,
+        &parley_style,
+        root_node_style
+            .as_deref()
+            .is_some_and(|style| style.clone_direction() == style::computed_values::direction::T::Rtl),
+        annotations,
+        bidi,
+        &mut bidi_scan,
+    );
     if root_node.data.is_element_with_tag_name(&local_name!("ruby")) {
         annotations.ruby_base_start = Some(builder.text().len());
         annotations.ruby_base_pending_ws = builder.has_pending_whitespace();
@@ -832,7 +1135,7 @@ fn build_inline_layout_with(
     for &(id, _, _) in pieces.iter().rev() {
         let end = nodes[id]
             .primary_styles()
-            .map(|style| open_span(&mut builder, id, &style, false, false, bidi, &mut bidi_scan, strut));
+            .map(|style| open_span(&mut builder, id, nodes[id].parent, &style, false, false, bidi, &mut bidi_scan, strut));
         piece_ends.push(end);
     }
     bidi_scan.split_pieces.extend(pieces.iter().copied());
@@ -883,7 +1186,7 @@ fn build_inline_layout_with(
             open_contents.truncate(common);
             for &id in &chain[common..] {
                 match nodes[id].primary_styles() {
-                    Some(style) => builder.push_style_span(contents_style(id, &style)),
+                    Some(style) => builder.push_style_span(contents_style(nodes, id, &style)),
                     None => builder.push_style_modification_span(&[]),
                 }
                 open_contents.push(id);
@@ -985,6 +1288,9 @@ fn build_inline_layout_with(
         }
         if line.word_spacing != root.word_spacing {
             changes.push(parley::StyleProperty::WordSpacing(line.word_spacing));
+        }
+        if line.vertical_align != root.vertical_align {
+            changes.push(parley::StyleProperty::VerticalAlign(line.vertical_align));
         }
         if !changes.is_empty() {
             builder.set_first_line(text_layout.first_line_end.unwrap_or(usize::MAX), &changes);
@@ -1192,8 +1498,32 @@ fn build_inline_layout_with(
             return;
         };
         let text_transform = CaseTransform::from_style(&style);
-        let end = open_span(builder, node_id, &style, !tail, tail, bidi, bidi_scan, strut);
+        let parley_style = stylo_to_parley::style(node_id, &style);
+        let rtl = style.clone_direction() == style::computed_values::direction::T::Rtl;
+        let trim = style.get_text().white_space_trim;
+        if !tail && trim.contains(WhiteSpaceTrim::DISCARD_BEFORE) {
+            builder.discard_pending_whitespace();
+        }
+        let end = open_span(builder, node_id, node.parent, &style, !tail, tail, bidi, bidi_scan, strut);
         drop(style);
+        if !tail && trim.contains(WhiteSpaceTrim::DISCARD_INNER) {
+            builder.discard_next_whitespace();
+        }
+        if !tail
+            && push_inside_marker(
+                builder,
+                text_transformer,
+                nodes,
+                node,
+                &parley_style,
+                rtl,
+                annotations,
+                bidi,
+                bidi_scan,
+            )
+        {
+            *strut = false;
+        }
         bidi_scan.split_pieces.push((node_id, !tail, tail));
         let (part, nested) = crate::layout::construct::split_inline_part(nodes, node_id, tail);
         if let (true, Some(nested)) = (tail, nested) {
@@ -1214,7 +1544,13 @@ fn build_inline_layout_with(
                 bidi_scan,
             ));
         }
+        if tail && trim.contains(WhiteSpaceTrim::DISCARD_INNER) {
+            builder.discard_pending_whitespace();
+        }
         close_span(builder, end, bidi, bidi_scan);
+        if tail && trim.contains(WhiteSpaceTrim::DISCARD_AFTER) {
+            builder.discard_next_whitespace();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1293,8 +1629,10 @@ fn build_inline_layout_with(
                         .is_some_and(|d| matches!(d.inside(), DisplayInside::None))
                 {
                     let wst = node.primary_styles().and_then(|style| word_space_char(&style));
-                    let before_break = node.forward(1).is_some_and(|next| next.is_line_break());
-                    push_word_spaces(builder, "\u{200B}", wst, false, before_break);
+                    let before_break = bidi_scan
+                        .root_id
+                        .is_some_and(|root_id| precedes_forced_break(nodes, node_id, root_id));
+                    push_word_spaces(builder, "\u{200B}", wst, false, true, before_break, false, bidi_scan);
                     return;
                 }
 
@@ -1322,6 +1660,7 @@ fn build_inline_layout_with(
                     }
                     bidi_scan.br_offsets.push((builder.text().len(), node_id));
                     builder.push_text("\n");
+                    bidi_scan.last_break_len = builder.text().len();
                     builder.pop_style_span();
                     if bidi {
                         reopen_bidi_controls(builder, bidi_scan);
@@ -1353,7 +1692,7 @@ fn build_inline_layout_with(
                         // `display-contents-text-inherit`, `-line-height`, a slot's text,
                         // css-shadow `reslot-text-inheritance`). Upstream took only its white space.
                         match style {
-                            Some(s) => builder.push_style_span(contents_style(node.id, s)),
+                            Some(s) => builder.push_style_span(contents_style(nodes, node.id, s)),
                             None => builder.push_style_modification_span(&[]),
                         }
                         // pyro: with its `::before` and `::after`.
@@ -1381,7 +1720,7 @@ fn build_inline_layout_with(
 
                         if is_inline_box(element_data) {
                             if box_kind == InlineBoxKind::InFlow {
-                                bidi_scan.atomic_boxes += 1;
+                                bidi_scan.record_atomic(builder.text().len());
                                 text_transformer.word_break(builder);
                                 if std::mem::take(strut) {
                                     builder.push_text("\u{2060}");
@@ -1452,6 +1791,15 @@ fn build_inline_layout_with(
                                     ..Default::default()
                                 });
                             style.annotation_space = space_of(&annotations.space, node_id);
+                            if let Some((html_id, wm)) = bidi_scan.principal_wm
+                                && node.parent == Some(html_id)
+                                && let Some(computed) = node.primary_styles()
+                            {
+                                style.vertical = wm.is_vertical() && !wm.is_sideways();
+                                style.upright = style.vertical
+                                    && computed.get_inherited_box().text_orientation
+                                        == style::properties::longhands::text_orientation::computed_value::T::Upright;
+                            }
                             if let Some(computed) = node.primary_styles() {
                                 style.text_box_trim = crate::layout::text_box::span_trim(&computed);
                                 // pyro: an inline bidi isolate breaks shaping at its edges (CSS
@@ -1488,6 +1836,7 @@ fn build_inline_layout_with(
                             if trim.contains(WhiteSpaceTrim::DISCARD_BEFORE) {
                                 builder.discard_pending_whitespace();
                             }
+                            let marker_style = style.clone();
                             builder.push_style_span(style);
                             if trim.contains(WhiteSpaceTrim::DISCARD_INNER) {
                                 builder.discard_next_whitespace();
@@ -1527,17 +1876,21 @@ fn build_inline_layout_with(
                             // pyro: the span's inline-axis margin, border and padding take space
                             // at its start and its end (CSS 2.1 9.4.2): an edge box at each, inside
                             // the span's style, when there is any.
+                            let wm_override = bidi_scan
+                                .principal_wm
+                                .filter(|&(html_id, _)| node.parent == Some(html_id))
+                                .map(|(_, wm)| wm);
                             let (start_edge, end_edge, percent, has_inline_bp) =
                                 // pyro: on the first line, with its `::first-line` style there.
                                 match annotations.first_line_style(node_id, builder.text().len()) {
                                     Some(s) => {
-                                        let (st, en, pct) = span_edge_widths_in(&s, 0.0);
+                                        let (st, en, pct) = span_edge_widths_with_wm(&s, 0.0, wm_override.unwrap_or(s.writing_mode));
                                         (st, en, pct, span_has_inline_border_or_padding(&s))
                                     }
                                     None => node
                                         .primary_styles()
                                         .map(|s| {
-                                            let (st, en, pct) = span_edge_widths_in(&s, 0.0);
+                                            let (st, en, pct) = span_edge_widths_with_wm(&s, 0.0, wm_override.unwrap_or(s.writing_mode));
                                             (st, en, pct, span_has_inline_border_or_padding(&s))
                                         })
                                         .unwrap_or((None, None, false, false)),
@@ -1593,6 +1946,19 @@ fn build_inline_layout_with(
                                 }
                             } else if (start_edge.is_some() || end_edge.is_some()) && std::mem::take(strut) {
                                 builder.push_text("\u{2060}");
+                            }
+                            if push_inside_marker(
+                                builder,
+                                text_transformer,
+                                nodes,
+                                node,
+                                &marker_style,
+                                rtl,
+                                annotations,
+                                bidi,
+                                bidi_scan,
+                            ) {
+                                *strut = false;
                             }
 
                             if let Some(before_id) = node.before() {
@@ -1679,13 +2045,26 @@ fn build_inline_layout_with(
                             Some((_, false)) => return,
                             None => (node_id, node),
                         };
-                        // pyro: CSS Text 4 `white-space-trim` around an atomic inline.
-                        let trim = node.primary_styles().map_or(WhiteSpaceTrim::NONE, |s| s.get_text().white_space_trim);
-                        if box_kind == InlineBoxKind::InFlow && trim.contains(WhiteSpaceTrim::DISCARD_BEFORE) {
+                        // pyro: CSS Text 4 `white-space-trim` around an atomic inline (applies only
+                        // to block containers, not inline-flex/grid/table or replaced elements).
+                        let trim_block = (box_kind == InlineBoxKind::InFlow
+                            && !node.element_data().is_some_and(|el| {
+                                crate::layout::replaced::is_replaced(el)
+                                    || crate::layout::replaced::is_inline_box(el)
+                            })
+                            && node.display_style().is_some_and(|d| {
+                                matches!(d.inside(), DisplayInside::Flow | DisplayInside::FlowRoot)
+                            }))
+                        .then(|| {
+                            node.primary_styles()
+                                .map_or(WhiteSpaceTrim::NONE, |s| s.get_text().white_space_trim)
+                        })
+                        .unwrap_or(WhiteSpaceTrim::NONE);
+                        if trim_block.contains(WhiteSpaceTrim::DISCARD_BEFORE) {
                             builder.discard_pending_whitespace();
                         }
                         if box_kind == InlineBoxKind::InFlow {
-                            bidi_scan.atomic_boxes += 1;
+                            bidi_scan.record_atomic(builder.text().len());
                             text_transformer.word_break(builder);
                             if std::mem::take(strut) {
                                 builder.push_text("\u{2060}");
@@ -1711,7 +2090,7 @@ fn build_inline_layout_with(
                             glue: box_kind == InlineBoxKind::InFlow
                                 && node.primary_styles().is_some_and(|style| style.flags.contains(style::computed_value_flags::ComputedValueFlags::IS_TEXT_COMBINED)),
                         });
-                        if box_kind == InlineBoxKind::InFlow && trim.contains(WhiteSpaceTrim::DISCARD_AFTER) {
+                        if trim_block.contains(WhiteSpaceTrim::DISCARD_AFTER) {
                             builder.discard_next_whitespace();
                         }
                     }
@@ -1721,7 +2100,7 @@ fn build_inline_layout_with(
                 // pyro: combined text no inline element holds is a box of its own, placed as one
                 // letter (`layout::combined_text`, `InlineBox::glue`).
                 if let Some(box_id) = data.combined_box.filter(|&id| nodes.get(id).is_some()) {
-                    bidi_scan.atomic_boxes += 1;
+                    bidi_scan.record_atomic(builder.text().len());
                     text_transformer.word_break(builder);
                     builder.push_inline_box(InlineBox {
                         id: box_id.as_u64(),
@@ -1817,20 +2196,30 @@ fn build_inline_layout_with(
                             });
                         // pyro: CSS Text 4 `word-space-transform`.
                         let wst = parent_style.as_ref().and_then(|style| word_space_char(style));
-                        if preserves_newlines && text.contains('\n') {
-                            for piece in text.split_inclusive('\n') {
-                                builder.push_text(piece);
-                                if piece.ends_with('\n') {
-                                    reopen_bidi_controls(builder, bidi_scan);
-                                }
-                            }
-                        } else if wst.is_some() && text.contains('\u{200B}') {
+                        if wst.is_some() || text.contains('\n') {
                             let newlines = parent_style.as_ref().is_some_and(|style| {
                                 use style::computed_values::white_space_collapse::T as Collapse;
                                 !matches!(style.get_inherited_text().white_space_collapse, Collapse::Collapse | Collapse::PreserveSpaces)
                             });
-                            let before_break = node.forward(1).is_some_and(|next| next.is_line_break());
-                            push_word_spaces(builder, &text, wst, newlines, before_break);
+                            let collapses_spaces = parent_style.as_ref().is_some_and(|style| {
+                                use style::computed_values::white_space_collapse::T as Collapse;
+                                matches!(style.get_inherited_text().white_space_collapse, Collapse::Collapse | Collapse::PreserveBreaks)
+                            });
+                            let before_break = wst.is_some()
+                                && text.contains('\u{200B}')
+                                && bidi_scan
+                                    .root_id
+                                    .is_some_and(|root_id| precedes_forced_break(nodes, node_id, root_id));
+                            push_word_spaces(
+                                builder,
+                                &text,
+                                wst,
+                                newlines,
+                                collapses_spaces,
+                                before_break,
+                                preserves_newlines,
+                                bidi_scan,
+                            );
                         } else if text.chars().any(|c| matches!(c, '\u{25B8}' | '\u{25C2}' | '\u{25BE}' | '\u{25B4}'))
                             && node.parent.and_then(|p| nodes.get(p)).is_some_and(|p| {
                                 p.parent.and_then(|gp| nodes.get(gp)).is_some_and(|gp| {
@@ -1849,7 +2238,7 @@ fn build_inline_layout_with(
                             builder.push_text(&text);
                             builder.pop_style_span();
                         } else {
-                            builder.push_text(&text);
+                            push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s));
                         }
                     }
                 }
@@ -1859,6 +2248,81 @@ fn build_inline_layout_with(
                 // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             }
             NodeData::Document(_) => unreachable!(),
+        }
+    }
+}
+
+/// pyro: synthesizes `font-variant-caps: small-caps` when `font-synthesis-small-caps` is `auto`
+/// and the first available font lacks `smcp`, uppercasing lowercase/ligature characters at 0.8x size.
+fn push_text_with_small_caps(
+    builder: &mut TreeBuilder<TextBrush>,
+    text: &str,
+    style: Option<&style::properties::ComputedValues>,
+) {
+    let Some(style) = style else {
+        builder.push_text(text);
+        return;
+    };
+    let font = style.get_font();
+    if font.font_variant_caps != style::computed_values::font_variant_caps::T::SmallCaps
+        || font.font_synthesis_small_caps != style::values::computed::font::FontSynthesis::Auto
+    {
+        builder.push_text(text);
+        return;
+    }
+    let is_small_cap = |c: char| c.is_lowercase() || matches!(c, '\u{FB00}'..='\u{FB06}');
+    let is_combining = |c: char| {
+        matches!(
+            c,
+            '\u{0300}'..='\u{036F}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE20}'..='\u{FE2F}'
+        )
+    };
+    if !text.chars().any(is_small_cap) {
+        builder.push_text(text);
+        return;
+    }
+    if crate::font_metrics::font_has_gsub_feature(
+        builder.font_context_mut(),
+        font,
+        skrifa::Tag::new(b"smcp"),
+    ) {
+        builder.push_text(text);
+        return;
+    }
+    let small_size = font.font_size.used_size.0.px() * 0.8;
+    let mut start = 0;
+    let mut in_small = false;
+    for (idx, ch) in text.char_indices() {
+        let sc = if idx > 0 && is_combining(ch) { in_small } else { is_small_cap(ch) };
+        if idx == 0 {
+            in_small = sc;
+        } else if sc != in_small {
+            let slice = &text[start..idx];
+            if in_small {
+                let upper: String = slice.chars().flat_map(|c| c.to_uppercase()).collect();
+                builder.push_style_modification_span(&[parley::StyleProperty::FontSize(small_size)]);
+                builder.push_text(&upper);
+                builder.pop_style_span();
+            } else {
+                builder.push_text(slice);
+            }
+            start = idx;
+            in_small = sc;
+        }
+    }
+    let slice = &text[start..];
+    if !slice.is_empty() {
+        if in_small {
+            let upper: String = slice.chars().flat_map(|c| c.to_uppercase()).collect();
+            builder.push_style_modification_span(&[parley::StyleProperty::FontSize(small_size)]);
+            builder.push_text(&upper);
+            builder.pop_style_span();
+        } else {
+            builder.push_text(slice);
         }
     }
 }
@@ -2290,11 +2754,27 @@ pub(crate) fn line_end_ellipsis(style: &style::properties::ComputedValues, clips
         TextOverflowSide::Ellipsis => Some("\u{2026}".to_string()),
         TextOverflowSide::String(string) => {
             let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
+            let is_seg = |c: char| matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
             let mut text = String::new();
-            for c in AsRef::<str>::as_ref(string).chars() {
+            let mut chars = AsRef::<str>::as_ref(string).chars().peekable();
+            while let Some(c) = chars.next() {
                 if !is_space(c) {
                     text.push(c);
-                } else if !text.ends_with(' ') {
+                    continue;
+                }
+                let mut seg = is_seg(c);
+                while let Some(&next) = chars.peek() {
+                    if !is_space(next) {
+                        break;
+                    }
+                    seg |= is_seg(next);
+                    chars.next();
+                }
+                let remove = seg
+                    && text.chars().next_back().is_some_and(|before| {
+                        chars.peek().is_some_and(|&after| parley::removes_segment_break(before, after))
+                    });
+                if !remove && !text.ends_with(' ') {
                     text.push(' ');
                 }
             }

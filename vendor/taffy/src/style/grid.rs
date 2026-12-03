@@ -415,6 +415,12 @@ pub trait GridItemStyle: CoreStyle {
     fn subgrid_reversed(&self, _axis: AbsoluteAxis) -> bool {
         false
     }
+
+    /// The item's `align-content` property (used for baseline content-alignment in its own block axis).
+    #[inline(always)]
+    fn align_content(&self) -> AlignContent {
+        AlignContent::NORMAL
+    }
 }
 
 /// Controls whether grid items are placed row-wise or column-wise. And whether the sparse or dense packing algorithm is used.

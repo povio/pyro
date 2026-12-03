@@ -14,7 +14,7 @@ use style::values::computed::{
     Length, LengthPercentage, TextDecorationLength, TextDecorationLine, TextUnderlinePosition,
 };
 use style::properties::generated::longhands::visibility::computed_value::T as Visibility;
-use style::values::computed::TextDecorationSkipInk;
+use style::values::computed::{TextDecorationSkipInk, TextDecorationSkipSpaces};
 use style::values::generics::text::{GenericTextDecorationInset, GenericTextDecorationLength};
 
 use crate::color::{Color, ToColorColor as _};
@@ -479,6 +479,8 @@ pub(crate) struct ResolvedDecoration {
     /// pyro: `text-decoration-skip-ink`: underlines and overlines leave gaps where glyphs cross
     /// them, but for `auto` not where CJK glyphs do.
     skip_ink: TextDecorationSkipInk,
+    /// pyro: `text-decoration-skip-spaces`: which spaces decoration lines skip.
+    skip_spaces: TextDecorationSkipSpaces,
 }
 
 /// An element on the current ancestor path (inline root -> run node), caching the
@@ -775,6 +777,9 @@ pub(crate) struct DrawTextContext {
     /// its content were in an inline box of that style, the elements on it with their styles on
     /// the first line (`BaseDocument::first_line_style`, found once per `stroke_text`).
     pub(crate) first_line: Option<NodeId>,
+    /// pyro: when `Some(true)`, only draw the first line (`text_range().start == 0`); when
+    /// `Some(false)`, only draw subsequent lines.
+    pub(crate) line_filter: Option<bool>,
     first_line_styles: Vec<(NodeId, style::servo_arc::Arc<style::properties::ComputedValues>)>,
     /// pyro: the next `stroke_text` draws selected text (`highlight`): in the colours of its
     /// highlight, found once per inline root (`highlights`).
@@ -1306,9 +1311,11 @@ fn flush_line_decorations<S: PaintScene>(
     phase: DecorationPhase,
     line_runs: &[parley::GlyphRun<'_, TextBrush>],
     run_skip_ink: &[Option<TextDecorationSkipInk>],
+    run_letter_spacing: &[f64],
     run_shadows: &[TextShadow],
     source: Option<&str>,
     vertical: Option<VerticalLine>,
+    rtl: bool,
 ) {
     let TextPaintOptions {
         scale,
@@ -1402,7 +1409,7 @@ fn flush_line_decorations<S: PaintScene>(
                 Some(_) => snap_turned_band(transform, top, size),
                 None => (top, size),
             };
-            let gaps = match skip {
+            let mut gaps = match skip {
                 Some(t) => ink_gaps(
                     line_runs,
                     run_skip_ink,
@@ -1416,6 +1423,25 @@ fn flush_line_decorations<S: PaintScene>(
                 ),
                 _ => SmallVec::new(),
             };
+            if !deco.skip_spaces.is_empty() {
+                let s_gaps = space_gaps(line_runs, run_letter_spacing, deco.skip_spaces, source, (acc.min_x, acc.max_x), rtl);
+                if !s_gaps.is_empty() {
+                    if gaps.is_empty() {
+                        gaps = s_gaps;
+                    } else {
+                        gaps.extend(s_gaps);
+                        gaps.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                        let mut merged: SmallVec<[(f64, f64); 8]> = SmallVec::new();
+                        for (a, b) in gaps {
+                            match merged.last_mut() {
+                                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                                _ => merged.push((a, b)),
+                            }
+                        }
+                        gaps = merged;
+                    }
+                }
+            }
             let line = |scene: &mut S, brush: &anyrender::Paint, transform: Affine| {
                 let draw = |scene: &mut S, x0: f64, width: f64, inset_start: f64, inset_end: f64| {
                     draw_decoration_line(
@@ -1651,6 +1677,7 @@ pub(crate) fn own_decoration(styles: &style::properties::ComputedValues) -> Opti
         inset,
         inset_edges,
         skip_ink: itext.text_decoration_skip_ink,
+        skip_spaces: itext.text_decoration_skip_spaces,
     })
 }
 
@@ -1808,6 +1835,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
         run_filter,
         positioned_pass,
         first_line,
+        line_filter,
         first_line_styles,
         highlighting,
         highlight_spans,
@@ -1829,6 +1857,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
     let shift = *text_shift;
     let cut = *cut;
     let only_within = *only_within;
+    let line_filter = *line_filter;
     // pyro: the first line of the root's layout (an ellipsis has none), and its styles.
     let first_line = (*first_line).filter(|_| layout.is_some());
     // Where its box goes on a run's path: inside the root, or inside the element an anonymous
@@ -1871,6 +1900,11 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
     // for each run, only resolve styles for the nodes newly descended into (popping
     // as we ascend). `path_scratch` is a reusable buffer for the run's node path.
     for line in lines {
+        if let Some(want_first) = line_filter
+            && (line.text_range().start == 0) != want_first
+        {
+            continue;
+        }
         // pyro: the first line has the `::first-line` box in its stack (see below).
         let on_first_line = first_line.filter(|_| line.text_range().start == 0);
         if on_first_line.is_some() != stack_first_line {
@@ -1975,6 +2009,17 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                 doc.get_node(run.style().brush.id)
                     .and_then(|node| node.primary_styles())
                     .map(|style| style.get_inherited_text().text_decoration_skip_ink)
+            })
+            .collect();
+        let run_letter_spacing: SmallVec<[f64; 16]> = glyph_runs
+            .iter()
+            .map(|run| {
+                doc.get_node(run.style().brush.id)
+                    .and_then(|node| node.primary_styles())
+                    .map_or(0.0, |style| {
+                        let fs = run.run().font_size() / run.run().synthesis().size_adjust();
+                        f64::from(style.get_inherited_text().letter_spacing.0.resolve(Length::new(fs)).px())
+                    })
             })
             .collect();
 
@@ -2327,9 +2372,11 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                 phase,
                 &glyph_runs,
                 &run_skip_ink,
+                &run_letter_spacing,
                 run_shadows,
                 source,
                 vertical,
+                layout.is_some_and(|l| l.is_rtl()),
             )
         };
 
@@ -2351,21 +2398,33 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                 _ => glyph_run.style().brush.id,
             };
             let (fake_bold, fake_slant) = synthesis_allowed(doc, synthesis_node);
-            let glyph_xform = synthesis
-                .skew()
-                .filter(|_| fake_slant)
-                .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
+            let skew_angle = synthesis.skew().filter(|_| fake_slant);
             let (transform, glyph_xform) = match vertical {
                 Some(vertical) => {
                     let (shift, upright) = vertical.run_placement(glyph_run, source);
-                    let glyph_xform = match (upright, glyph_xform) {
-                        (Some(upright), Some(skew)) => Some(upright * skew),
-                        (Some(upright), None) => Some(upright),
-                        (None, skew) => skew,
+                    let glyph_xform = match upright {
+                        Some(upright) => {
+                            let skew = skew_angle.map(|angle| {
+                                let ky = angle.to_radians().tan() as f64;
+                                let half = (font_size / 2.0) as f64;
+                                Affine::translate((half, 0.0))
+                                    * Affine::skew(0.0, ky)
+                                    * Affine::translate((-half, 0.0))
+                            });
+                            Some(match skew {
+                                Some(skew) => upright * skew,
+                                None => upright,
+                            })
+                        }
+                        None => skew_angle
+                            .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0)),
                     };
                     (transform * shift, glyph_xform)
                 }
-                None => (transform, glyph_xform),
+                None => (
+                    transform,
+                    skew_angle.map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0)),
+                ),
             };
             let transform = if relative {
                 let (dx, dy) = relative_offset(glyph_run.style().brush.id);
@@ -2605,15 +2664,20 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
                         if marked && kept {
                             // pyro: centred on the character, not on it and the letter spacing
                             // after it (WPT css-text `letter-spacing-211`).
-                            let spacing = doc
-                                .get_node(node_id)
-                                .and_then(|node| node.primary_styles())
-                                .map_or(0.0, |style| {
-                                    let spacing = &style.get_inherited_text().letter_spacing.0;
-                                    let em = style.get_font().font_size.computed_size().px();
-                                    f64::from(spacing.resolve(style::values::computed::Length::new(em)).px().max(0.0))
-                                })
-                                * scale;
+                            let spacing = if glyph_run.trailing_letter_trim() != 0.0
+                                && f64::from(glyph_run.offset() + glyph_run.advance()) - extent.1 < 0.01
+                            {
+                                0.0
+                            } else {
+                                doc.get_node(node_id)
+                                    .and_then(|node| node.primary_styles())
+                                    .map_or(0.0, |style| {
+                                        let spacing = &style.get_inherited_text().letter_spacing.0;
+                                        let em = style.get_font().font_size.computed_size().px();
+                                        f64::from(spacing.resolve(style::values::computed::Length::new(em)).px().max(0.0))
+                                    })
+                                    * scale
+                            };
                             let extent = (extent.0, (extent.1 - spacing).max(extent.0));
                             marks.push((index, extent, content));
                         }
@@ -2627,6 +2691,21 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
                         if !base.contains(&range.start) || blank {
                             continue;
                         }
+                        let trim = if glyph_run.trailing_letter_trim() != 0.0
+                            && f64::from(glyph_run.offset() + glyph_run.advance()) - extent.1 < 0.01
+                        {
+                            0.0
+                        } else {
+                            doc.get_node(node_id)
+                                .and_then(|node| node.primary_styles())
+                                .map_or(0.0, |style| {
+                                    let spacing = &style.get_inherited_text().letter_spacing.0;
+                                    let em = style.get_font().font_size.computed_size().px();
+                                    f64::from(spacing.resolve(style::values::computed::Length::new(em)).px().max(0.0))
+                                })
+                                * scale
+                        };
+                        let extent = (extent.0, (extent.1 - trim).max(extent.0));
                         let found = ruby_base.get_or_insert(RubyBase { first: range.start, extent, content });
                         found.extent = (found.extent.0.min(extent.0), found.extent.1.max(extent.1));
                         // The base's content area is that of its first character's style.
@@ -2959,6 +3038,128 @@ fn embolden_scale(color: Color) -> f64 {
 /// edge), grown by `dilation` on each side (the line's thickness, at most 13px); not around CJK
 /// glyphs unless `cjk` (`skip-ink: all`). Merged and in order. pyro: in a `vertical` line, the
 /// glyphs turned with it are where they are drawn, and upright ones leave no gap.
+/// pyro: whether a character is a space skipped by `text-decoration-skip-spaces` (CSS Text Decor 4
+/// § 2.4: Unicode space separators `Zs`, plus tab, line feed, form feed, carriage return).
+fn is_decoration_space(c: char) -> bool {
+    matches!(
+        c,
+        ' ' | '\t' | '\n' | '\r' | '\u{000C}' | '\u{00A0}' | '\u{1680}'
+            | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
+    )
+}
+
+/// pyro: the spans along the line (layout x) skipped by `text-decoration-skip-spaces`: all spaces
+/// (and trailing letter-spacing at line end) for `all`, or leading/trailing spaces at the line's
+/// start/end edges for `start`/`end`. Merged and in order.
+fn space_gaps(
+    runs: &[parley::GlyphRun<'_, TextBrush>],
+    run_letter_spacing: &[f64],
+    skip_spaces: TextDecorationSkipSpaces,
+    source: Option<&str>,
+    extent: (f64, f64),
+    rtl: bool,
+) -> SmallVec<[(f64, f64); 8]> {
+    let mut gaps: SmallVec<[(f64, f64); 8]> = SmallVec::new();
+    let Some(source) = source else {
+        return gaps;
+    };
+    let all = skip_spaces.contains(TextDecorationSkipSpaces::ALL);
+    let skip_left = all
+        || if rtl {
+            skip_spaces.contains(TextDecorationSkipSpaces::END)
+        } else {
+            skip_spaces.contains(TextDecorationSkipSpaces::START)
+        };
+    let skip_right = all
+        || if rtl {
+            skip_spaces.contains(TextDecorationSkipSpaces::START)
+        } else {
+            skip_spaces.contains(TextDecorationSkipSpaces::END)
+        };
+
+    // Collect each atom's visual span, whether it is a decoration space, and any positive
+    // letter-spacing trailing it.
+    let mut atoms: SmallVec<[(f64, f64, bool, f64); 32]> = SmallVec::new();
+    for (run_idx, glyph_run) in runs.iter().enumerate() {
+        let letter_spacing = run_letter_spacing.get(run_idx).copied().unwrap_or(0.0).max(0.0);
+        let mut x = f64::from(glyph_run.offset());
+        let mut glyphs = glyph_run.glyphs();
+        for (range, count) in glyph_run.atom_texts() {
+            let adv: f64 = glyphs.by_ref().take(count).map(|g| f64::from(g.advance)).sum();
+            let text = source.get(range).unwrap_or("");
+            if text.is_empty() && adv == 0.0 {
+                continue;
+            }
+            let is_space = !text.is_empty() && text.chars().all(is_decoration_space);
+            atoms.push((x, x + adv, is_space, letter_spacing));
+            x += adv;
+        }
+    }
+    if atoms.is_empty() {
+        return gaps;
+    }
+
+    let first_non_space = atoms.iter().position(|a| !a.2);
+    let last_non_space = atoms.iter().rposition(|a| !a.2);
+
+    if all {
+        for &(x0, x1, is_space, _) in &atoms {
+            if is_space && x1 > extent.0 && x0 < extent.1 {
+                gaps.push((x0, x1));
+            }
+        }
+        // CSS Text Decor 4 § 2.4: `all` also trims trailing letter-spacing at line end.
+        if let Some(last_idx) = last_non_space {
+            let (x0, x1, _, ls) = atoms[last_idx];
+            if ls > 0.0 && x1 - ls >= x0 && x1 > extent.0 && x1 - ls < extent.1 {
+                gaps.push((x1 - ls, x1));
+            }
+        }
+    } else {
+        match (first_non_space, last_non_space) {
+            (Some(first), Some(last)) => {
+                if skip_left && first > 0 {
+                    let g0 = atoms[0].0;
+                    let g1 = atoms[first].0;
+                    if g1 > g0 && g1 > extent.0 && g0 < extent.1 {
+                        gaps.push((g0, g1));
+                    }
+                }
+                if skip_right && last + 1 < atoms.len() {
+                    let g0 = atoms[last].1;
+                    let g1 = atoms[atoms.len() - 1].1;
+                    if g1 > g0 && g1 > extent.0 && g0 < extent.1 {
+                        gaps.push((g0, g1));
+                    }
+                }
+            }
+            _ => {
+                // Entire line is spaces.
+                if skip_left || skip_right {
+                    let g0 = atoms[0].0;
+                    let g1 = atoms[atoms.len() - 1].1;
+                    if g1 > g0 && g1 > extent.0 && g0 < extent.1 {
+                        gaps.push((g0, g1));
+                    }
+                }
+            }
+        }
+    }
+
+    if gaps.len() > 1 {
+        gaps.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+        let mut merged: SmallVec<[(f64, f64); 8]> = SmallVec::new();
+        for (a, b) in gaps {
+            match merged.last_mut() {
+                Some(last) if a <= last.1 => last.1 = last.1.max(b),
+                _ => merged.push((a, b)),
+            }
+        }
+        return merged;
+    }
+    gaps
+}
+
 #[allow(clippy::too_many_arguments)]
 fn ink_gaps(
     runs: &[parley::GlyphRun<'_, TextBrush>],
@@ -2987,12 +3188,12 @@ fn ink_gaps(
         if run_x1 + dilation < extent.0 || run_x0 - dilation > extent.1 {
             continue;
         }
-        let shift = match vertical {
-            Some(vertical) => match vertical.turned_run_shift(glyph_run, source) {
-                Some(shift) => shift,
-                None => continue,
-            },
-            None => 0.0,
+        let (shift, upright_ascent) = match vertical {
+            Some(vertical) => {
+                let (s, upright) = vertical.run_placement(glyph_run, source);
+                (s.translation().y, upright.map(|a| a.as_coeffs()[4]))
+            }
+            None => (0.0, None),
         };
         let run = glyph_run.run();
         let position = glyph_grid(transform, vertical.is_none() && run.synthesis().skew().is_none());
@@ -3016,7 +3217,7 @@ fn ink_gaps(
                 // The band in the glyph's own space (y up from its origin).
                 let y = f64::from(glyph.y) + shift;
                 let (lo, hi) = ((y - band.1) as f32, (y - band.0) as f32);
-                let Some((a, b)) = glyph_intercept(font, coords, size, glyph.id, lo, hi) else {
+                let Some((a, b)) = glyph_intercept(font, coords, size, glyph.id, lo, hi, upright_ascent.is_some()) else {
                     continue;
                 };
                 // CJK glyphs are skipped unless `cjk`.
@@ -3027,7 +3228,13 @@ fn ink_gaps(
                 {
                     continue;
                 }
-                gaps.push((x + f64::from(a) - dilation, x + f64::from(b) + dilation));
+                if let Some(ascent) = upright_ascent {
+                    // pyro: upright glyph in vertical line: line_x = x + ascent - oy, so
+                    // [oy_min, oy_max] = [a, b] maps to [x + ascent - b, x + ascent - a].
+                    gaps.push((x + ascent - f64::from(b) - dilation, x + ascent - f64::from(a) + dilation));
+                } else {
+                    gaps.push((x + f64::from(a) - dilation, x + f64::from(b) + dilation));
+                }
             }
         }
     }
@@ -3063,7 +3270,7 @@ fn is_cjk_char(c: char) -> bool {
 /// baseline, y up), as Skia's `SkFont::getIntercepts` gives it: the leftmost and rightmost
 /// points of the outline inside the band. Cached by font, size, glyph and band (a paint asks for
 /// the same glyphs of the same links again and again).
-fn glyph_intercept(font: &parley::FontData, coords: &[i16], size: f32, glyph: u32, lo: f32, hi: f32) -> Option<(f32, f32)> {
+fn glyph_intercept(font: &parley::FontData, coords: &[i16], size: f32, glyph: u32, lo: f32, hi: f32, swap_xy: bool) -> Option<(f32, f32)> {
     use skrifa::MetadataProvider as _;
     use skrifa::instance::{LocationRef, NormalizedCoord, Size};
     use std::cell::RefCell;
@@ -3097,7 +3304,7 @@ fn glyph_intercept(font: &parley::FontData, coords: &[i16], size: f32, glyph: u3
         hasher.finish()
     };
     let key = [
-        font.data.id(),
+        font.data.id() ^ u64::from(swap_xy),
         u64::from(font.index) << 32 | u64::from(glyph),
         u64::from(size.to_bits()) << 32 | u64::from(coords_hash as u32),
         u64::from(lo.to_bits()) << 32 | u64::from(hi.to_bits()),
@@ -3106,15 +3313,21 @@ fn glyph_intercept(font: &parley::FontData, coords: &[i16], size: f32, glyph: u3
         return known;
     }
 
-    /// The x extent of the parts of an outline inside a horizontal band.
+    /// The x extent of the parts of an outline inside a horizontal band (or y extent inside a
+    /// vertical band when `swap_xy` is true, for upright glyphs in vertical lines).
     struct BandPen {
         lo: f32,
         hi: f32,
+        swap_xy: bool,
         at: (f32, f32),
         start: (f32, f32),
         extent: Option<(f32, f32)>,
     }
     impl BandPen {
+        #[inline]
+        fn pt(&self, x: f32, y: f32) -> (f32, f32) {
+            if self.swap_xy { (y, x) } else { (x, y) }
+        }
         fn segment(&mut self, to: (f32, f32)) {
             let (from, (lo, hi)) = (self.at, (self.lo, self.hi));
             self.at = to;
@@ -3140,14 +3353,18 @@ fn glyph_intercept(font: &parley::FontData, coords: &[i16], size: f32, glyph: u3
     }
     impl skrifa::outline::OutlinePen for BandPen {
         fn move_to(&mut self, x: f32, y: f32) {
-            self.at = (x, y);
-            self.start = (x, y);
+            let p = self.pt(x, y);
+            self.at = p;
+            self.start = p;
         }
         fn line_to(&mut self, x: f32, y: f32) {
-            self.segment((x, y));
+            let p = self.pt(x, y);
+            self.segment(p);
         }
         fn quad_to(&mut self, cx0: f32, cy0: f32, x: f32, y: f32) {
             let (x0, y0) = self.at;
+            let (cx0, cy0) = self.pt(cx0, cy0);
+            let (x, y) = self.pt(x, y);
             const STEPS: usize = 8;
             for i in 1..=STEPS {
                 let t = i as f32 / STEPS as f32;
@@ -3157,6 +3374,9 @@ fn glyph_intercept(font: &parley::FontData, coords: &[i16], size: f32, glyph: u3
         }
         fn curve_to(&mut self, cx0: f32, cy0: f32, cx1: f32, cy1: f32, x: f32, y: f32) {
             let (x0, y0) = self.at;
+            let (cx0, cy0) = self.pt(cx0, cy0);
+            let (cx1, cy1) = self.pt(cx1, cy1);
+            let (x, y) = self.pt(x, y);
             const STEPS: usize = 12;
             for i in 1..=STEPS {
                 let t = i as f32 / STEPS as f32;
@@ -3175,7 +3395,7 @@ fn glyph_intercept(font: &parley::FontData, coords: &[i16], size: f32, glyph: u3
         let font_ref = skrifa::FontRef::from_index(font.data.as_ref(), font.index).ok()?;
         let outline = font_ref.outline_glyphs().get(skrifa::GlyphId::new(glyph))?;
         let location: Vec<NormalizedCoord> = coords.iter().map(|&c| NormalizedCoord::from_bits(c)).collect();
-        let mut pen = BandPen { lo, hi, at: (0.0, 0.0), start: (0.0, 0.0), extent: None };
+        let mut pen = BandPen { lo, hi, swap_xy, at: (0.0, 0.0), start: (0.0, 0.0), extent: None };
         outline
             .draw(skrifa::outline::DrawSettings::unhinted(Size::new(size), LocationRef::new(&location)), &mut pen)
             .ok()?;

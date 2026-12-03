@@ -608,6 +608,12 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
         false
     }
 
+    /// pyro: the `clear` of a `display: run-in` box that ran into `child_node_id` (CSS 2.1 § 9.5.2).
+    fn block_child_run_in_clear(&self, child_node_id: NodeId) -> crate::Clear {
+        let _ = child_node_id;
+        crate::Clear::None
+    }
+
     /// pyro: for a block-level child that is an inline-size container query container, the border-box
     /// width it was last styled at (its container query width; `Some(None)` before any), else `None`.
     fn block_child_container_query_width(&self, child_node_id: NodeId) -> Option<Option<f32>> {
@@ -752,6 +758,32 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
         axis: AbsoluteAxis,
         vertical_margins_are_collapsible: Line<bool>,
     ) -> f32 {
+        self.measure_child_size_with_extra_padding(
+            node_id,
+            known_dimensions,
+            parent_size,
+            available_space,
+            sizing_mode,
+            axis,
+            vertical_margins_are_collapsible,
+            crate::geometry::Rect::ZERO,
+        )
+    }
+
+    /// Compute the size of the node given the specified constraints and extra padding
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn measure_child_size_with_extra_padding(
+        &mut self,
+        node_id: NodeId,
+        known_dimensions: Size<Option<f32>>,
+        parent_size: Size<Option<f32>>,
+        available_space: Size<AvailableSpace>,
+        sizing_mode: SizingMode,
+        axis: AbsoluteAxis,
+        vertical_margins_are_collapsible: Line<bool>,
+        extra_padding: crate::geometry::Rect<f32>,
+    ) -> f32 {
         self.compute_child_layout(
             node_id,
             LayoutInput {
@@ -763,6 +795,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                 axis: axis.into(),
                 run_mode: RunMode::ComputeSize,
                 vertical_margins_are_collapsible,
+                extra_padding,
             },
         )
         .size
@@ -792,6 +825,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                 axis: RequestedAxis::Both,
                 run_mode: RunMode::ComputeSize,
                 vertical_margins_are_collapsible,
+                extra_padding: crate::geometry::Rect::ZERO,
             },
         )
         .size
@@ -808,6 +842,30 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
         sizing_mode: SizingMode,
         vertical_margins_are_collapsible: Line<bool>,
     ) -> LayoutOutput {
+        self.perform_child_layout_with_extra_padding(
+            node_id,
+            known_dimensions,
+            parent_size,
+            available_space,
+            sizing_mode,
+            vertical_margins_are_collapsible,
+            crate::geometry::Rect::ZERO,
+        )
+    }
+
+    /// Perform a full layout on the node given the specified constraints and extra padding
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn perform_child_layout_with_extra_padding(
+        &mut self,
+        node_id: NodeId,
+        known_dimensions: Size<Option<f32>>,
+        parent_size: Size<Option<f32>>,
+        available_space: Size<AvailableSpace>,
+        sizing_mode: SizingMode,
+        vertical_margins_are_collapsible: Line<bool>,
+        extra_padding: crate::geometry::Rect<f32>,
+    ) -> LayoutOutput {
         self.compute_child_layout(
             node_id,
             LayoutInput {
@@ -819,6 +877,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                 axis: RequestedAxis::Both,
                 run_mode: RunMode::PerformLayout,
                 vertical_margins_are_collapsible,
+                extra_padding,
             },
         )
     }

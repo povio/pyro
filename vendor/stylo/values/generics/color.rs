@@ -29,6 +29,8 @@ pub enum GenericColor<Percentage> {
     ColorMix(Box<GenericColorMix<Self, Percentage>>),
     /// The contrast-color() function.
     ContrastColor(Box<Self>),
+    /// The color-layers() function (CSS Color 6).
+    ColorLayers(Box<OwnedSlice<Self>>),
 }
 
 /// Flags used to modify the calculation of a color mix result.

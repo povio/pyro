@@ -116,7 +116,7 @@ fn compute_container_constants<Tree: LayoutGridContainer>(
     // 1. Compute "available grid space"
     // https://www.w3.org/TR/css-grid-1/#available-grid-space
     let aspect_ratio = style.aspect_ratio();
-    let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
+    let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis)) + inputs.extra_padding;
     let border = style.border().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let padding_border = padding + border;
     let padding_border_size = padding_border.sum_axes();
@@ -1259,11 +1259,16 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                         top: baseline_shim,
                         bottom: item.baseline_shim_block_end,
                     },
+                    extra_padding: item.content_baseline_padding,
                     end: Size {
-                        width: (has_baseline_aligned_item && item.participates_in_inline_baseline_alignment())
-                            .then(|| item.baseline_group_is_end(AbstractAxis::Inline)),
-                        height: (has_baseline_aligned_item && item.participates_in_baseline_alignment())
-                            .then(|| item.baseline_group_is_end(AbstractAxis::Block)),
+                        width: (has_baseline_aligned_item
+                            && item.participates_in_inline_baseline_alignment()
+                            && !item.participates_via_content_baseline(AbstractAxis::Inline))
+                        .then(|| item.baseline_group_is_end(AbstractAxis::Inline)),
+                        height: (has_baseline_aligned_item
+                            && item.participates_in_baseline_alignment()
+                            && !item.participates_via_content_baseline(AbstractAxis::Block))
+                        .then(|| item.baseline_group_is_end(AbstractAxis::Block)),
                     },
                 };
                 align_and_position_item(
@@ -1374,7 +1379,8 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             // coinciding with the grid's content edges (grid placement does not apply when the
             // grid is not the containing block).
             // https://www.w3.org/TR/css-grid-1/#static-position
-            let area = if containing_block_claims.for_position(position) {
+            let is_cb = containing_block_claims.for_position(position);
+            let area = if is_cb {
                 resolve_static_position_grid_area(
                     &child_style,
                     &name_resolver,
@@ -1400,22 +1406,32 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             };
             drop(child_style);
 
+            let mut x_sp = AxisStaticPosition::from_alignment(
+                justify_self,
+                Line { start: area.left, end: area.right },
+                direction.is_rtl(),
+            );
+            let mut y_sp = AxisStaticPosition::from_alignment(
+                align_self,
+                Line { start: area.top, end: area.bottom },
+                false,
+            );
+            if is_cb {
+                x_sp = x_sp.with_safe_area(Line {
+                    start: border.left + if direction.is_rtl() { scrollbar_gutter.x } else { 0.0 },
+                    end: container_border_box.width - border.right - if direction.is_rtl() { 0.0 } else { scrollbar_gutter.x },
+                });
+                y_sp = y_sp.with_safe_area(Line {
+                    start: border.top,
+                    end: container_border_box.height - border.bottom - scrollbar_gutter.y,
+                });
+            }
+
             oof_candidates.push(OofCandidate { containing_block: None,
                 node: child,
                 order,
                 position,
-                static_position: Point {
-                    x: AxisStaticPosition::from_alignment(
-                        justify_self,
-                        Line { start: area.left, end: area.right },
-                        direction.is_rtl(),
-                    ),
-                    y: AxisStaticPosition::from_alignment(
-                        align_self,
-                        Line { start: area.top, end: area.bottom },
-                        false,
-                    ),
-                },
+                static_position: Point { x: x_sp, y: y_sp },
             });
 
             order += 1;

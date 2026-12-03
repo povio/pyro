@@ -1139,6 +1139,7 @@ impl LayoutPassState<'_> {
                 },
             },
             vertical_margins_are_collapsible: Line::FALSE,
+            extra_padding: taffy::Rect::ZERO,
         };
         // Column spanners (`column-span: all` children) are laid out as wide as the container.
         let spanning = (!inline_root).then(|| (dom_id, content_width)).filter(|_| self.doc.has_column_spanners(dom_id));
@@ -2572,6 +2573,7 @@ impl LayoutPassState<'_> {
                 parent_size: inputs.parent_size,
                 available_space: Size { width: available, height: AvailableSpace::MaxContent },
                 vertical_margins_are_collapsible: Line::FALSE,
+                extra_padding: taffy::Rect::ZERO,
             };
             let output = if inline_root {
                 this.compute_inline_layout(dom_node_id(node_id), input, None)
@@ -2613,6 +2615,7 @@ impl LayoutPassState<'_> {
                     parent_size: inputs.parent_size,
                     available_space: Size { width: available, height: AvailableSpace::MaxContent },
                     vertical_margins_are_collapsible: Line::FALSE,
+                    extra_padding: taffy::Rect::ZERO,
                 };
                 use taffy::LayoutPartialTree as _;
                 let width = self.compute_child_layout(child, input).size.width + margins;
@@ -2621,7 +2624,10 @@ impl LayoutPassState<'_> {
         }
         if let Some(width) = multicol.width {
             min = min.min(width);
-            max = max.max(width).max(min);
+            // pyro: with `column-count: auto` the container is one column of `column-width`
+            // when sized to its max-content width, whatever its content's (Chromium; WPT
+            // css-multicol `multicol-width-005` case 1); with a count, the wider of the two.
+            max = if multicol.count.is_none() { width } else { max.max(width) }.max(min);
         }
         let count = multicol.count.unwrap_or(1) as f32;
         let gaps = multicol.gap(None) * (count - 1.0);

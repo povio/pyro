@@ -42,6 +42,31 @@ pub(crate) struct BlitzFontMetricsProvider {
     pub(crate) font_ctx: Arc<Mutex<FontContext>>,
 }
 
+/// pyro: whether the first available font of `font_styles` has OpenType `GSUB` feature `tag`.
+pub(crate) fn font_has_gsub_feature(
+    font_ctx: &mut parley::FontContext,
+    font_styles: &FontStyles,
+    tag: skrifa::Tag,
+) -> bool {
+    use parley::fontique::{QueryFont, QueryStatus};
+    use skrifa::raw::TableProvider as _;
+
+    let mut query = query_for_font_styles(font_ctx, font_styles);
+    let mut found = false;
+    query.matches_with(|q_font: &QueryFont| {
+        let Ok(font_ref) = skrifa::FontRef::from_index(q_font.blob.as_ref(), q_font.index) else {
+            return QueryStatus::Continue;
+        };
+        found = font_ref
+            .gsub()
+            .ok()
+            .and_then(|gsub| gsub.feature_list().ok())
+            .is_some_and(|fl| fl.feature_records().iter().any(|r| r.feature_tag() == tag));
+        QueryStatus::Stop
+    });
+    found
+}
+
 pub fn font_metrics_provider(font_ctx: Arc<Mutex<FontContext>>) -> Box<dyn FontMetricsProvider> {
     Box::new(BlitzFontMetricsProvider { font_ctx })
 }

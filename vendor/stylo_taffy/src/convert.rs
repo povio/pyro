@@ -588,10 +588,8 @@ pub fn content_alignment(
         stylo::AlignFlags::SPACE_BETWEEN => taffy::AlignContent::SPACE_BETWEEN,
         stylo::AlignFlags::SPACE_AROUND => taffy::AlignContent::SPACE_AROUND,
         stylo::AlignFlags::SPACE_EVENLY => taffy::AlignContent::SPACE_EVENLY,
-        // Baseline content-alignment is not supported: it falls back to start/end
-        // (<https://www.w3.org/TR/css-align-3/#baseline-align-self>)
-        stylo::AlignFlags::BASELINE => taffy::AlignContent::START,
-        stylo::AlignFlags::LAST_BASELINE => taffy::AlignContent::END,
+        stylo::AlignFlags::BASELINE => taffy::AlignContent::BASELINE,
+        stylo::AlignFlags::LAST_BASELINE => taffy::AlignContent::LAST_BASELINE,
         // Should never be hit. But no real reason to panic here.
         _ => return taffy::AlignContent::NORMAL,
     };

@@ -142,3 +142,17 @@ fn an_inline_elements_backdrop_filter_is_painted() {
         assert_eq!(pixel(&img, scale, 5, 150), [255, 165, 0], "below it, scale {scale}");
     }
 }
+
+#[test]
+fn an_svg_elements_backdrop_filter_is_painted() {
+    let img = render(
+        "<svg width='200' height='200' style='display:block'>
+           <rect width='50' height='50' fill='blue'/>
+           <rect x='20' y='20' width='50' height='50' fill='green' opacity='0.5' style='backdrop-filter:blur(10px)'/>
+         </svg>",
+        1.0,
+    );
+    // At (60, 40) (outside the 50x50 blue rect, inside the 20..70 green rect), blur(10px) spreads blue onto it.
+    let px = pixel(&img, 1.0, 60, 40);
+    assert!(px[2] > 10, "expected blurred blue in backdrop at (60, 40), got {px:?}");
+}

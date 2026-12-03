@@ -499,3 +499,30 @@ fn no_svg_filter_reaches_an_unreadable_frame_by_use_symbol_marker_or_important()
         assert!(seen[0] == seen[1] && seen[1] == seen[2] && seen[0] > 10 && seen[0] < 245, "{name}: a readable frame keeps the filter: {seen:?}");
     }
 }
+
+#[test]
+fn feimage_svg_fragment_and_preserve_aspect_ratio() {
+    let frag = render(
+        "<svg width='100' height='100' style='display:block'>
+          <filter id='filter' filterUnits='userSpaceOnUse' x='0' y='0' width='100' height='100'>
+            <feImage preserveAspectRatio='none' href=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'><rect width='50' height='100' fill='red'/><rect x='50' width='50' height='100' fill='green'/></svg>#svgView(viewBox(50,0,50,100))\"/>
+          </filter>
+          <rect width='100' height='100' fill='red'/>
+          <rect width='100' height='100' filter='url(#filter)'/>
+        </svg>",
+    );
+    assert_eq!(pixel(&frag, 25, 50), GREEN, "fragment left half");
+    assert_eq!(pixel(&frag, 75, 50), GREEN, "fragment right half");
+
+    let par = render(
+        "<svg width='100' height='100' style='display:block'>
+          <filter id='filter' filterUnits='userSpaceOnUse' x='0' y='0' width='100' height='100'>
+            <feImage href=\"data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' width='100' height='100' viewBox='0 0 50 100' preserveAspectRatio='xMaxYMid meet'><rect width='50' height='100' fill='green'/></svg>\"/>
+          </filter>
+          <rect width='100' height='100' fill='red'/>
+          <rect width='100' height='100' filter='url(#filter)'/>
+        </svg>",
+    );
+    assert_eq!(pixel(&par, 25, 50), GREEN, "preserveAspectRatio left half");
+    assert_eq!(pixel(&par, 75, 50), GREEN, "preserveAspectRatio right half");
+}

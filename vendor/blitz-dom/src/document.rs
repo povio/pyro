@@ -94,6 +94,8 @@ pub(crate) fn init_stylo_prefs() {
         style_config::set_pref!("layout.css.anchor-positioning.enabled", true);
         // pyro: `container-type: scroll-state` and `@container scroll-state(scrollable)`.
         style_config::set_pref!("layout.css.scroll-state.enabled", true);
+        // pyro: `@custom-media --name <media-query-list>` (Media Queries 5; WPT `at-custom-media-basic`).
+        style_config::set_pref!("layout.css.custom-media.enabled", true);
         style_config::set_pref!("layout.css.flexbox-balance.enabled", true);
         // pyro: `offset-path: url()` to an SVG shape element (resolve.rs `motion_url_path`).
         style_config::set_pref!("layout.css.motion-path-url.enabled", true);

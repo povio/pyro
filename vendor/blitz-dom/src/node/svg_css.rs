@@ -781,6 +781,33 @@ fn in_group_container(node: &Node) -> bool {
         && matches!(&*parent.name.local, "svg" | "g" | "a" | "symbol" | "defs" | "mask" | "pattern" | "marker")
 }
 
+/// Encodes a CSS `backdrop-filter` list on an SVG element into a group id suffix for `anyrender_svg`.
+fn svg_backdrop_marker(filters: &[style::values::computed::Filter]) -> Option<String> {
+    use style::values::computed::Filter as F;
+    if filters.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for filter in filters {
+        if !out.is_empty() {
+            out.push('+');
+        }
+        match filter {
+            F::Blur(r) => { let _ = write!(out, "b:{}", num(f64::from(r.px()))); }
+            F::Brightness(a) => { let _ = write!(out, "br:{}", num(f64::from(a.0))); }
+            F::Contrast(a) => { let _ = write!(out, "c:{}", num(f64::from(a.0))); }
+            F::Grayscale(a) => { let _ = write!(out, "g:{}", num(f64::from(a.0))); }
+            F::HueRotate(a) => { let _ = write!(out, "h:{}", num(f64::from(a.degrees()))); }
+            F::Invert(a) => { let _ = write!(out, "i:{}", num(f64::from(a.0))); }
+            F::Opacity(a) => { let _ = write!(out, "o:{}", num(f64::from(a.0))); }
+            F::Saturate(a) => { let _ = write!(out, "sa:{}", num(f64::from(a.0))); }
+            F::Sepia(a) => { let _ = write!(out, "se:{}", num(f64::from(a.0))); }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 /// An element's own fill (or stroke) as usvg reads it: from author CSS (which is written for it)
 /// or else its attribute; `Some(None)` for `none`, `Some(Some(alpha))` for a paint (its colour's
 /// alpha, 1 for others), `None` when it has none of its own (it inherits).
@@ -862,6 +889,7 @@ fn uses_current_color(color: &style::values::computed::Color) -> bool {
         GenericColor::CurrentColor => true,
         GenericColor::ColorMix(mix) => mix.items.iter().any(|item| uses_current_color(&item.color)),
         GenericColor::ContrastColor(color) => uses_current_color(color),
+        GenericColor::ColorLayers(layers) => layers.iter().any(uses_current_color),
         GenericColor::ColorFunction(function) => function.origin_color().is_some_and(uses_current_color),
     }
 }
@@ -1172,7 +1200,7 @@ fn is_handled_property(name: &str) -> bool {
             name,
             "transform" | "translate" | "rotate" | "scale" | "transform-origin" | "transform-box"
                 | "clip-path" | "mask" | "mask-image" | "x" | "y" | "width" | "height" | "cx" | "cy"
-                | "r" | "rx" | "ry" | "d"
+                | "r" | "rx" | "ry" | "d" | "baseline-shift"
                 // Its longhands are written instead (usvg reads no line height in it).
                 | "font"
         )
@@ -1905,6 +1933,13 @@ impl<'a> Writer<'a> {
                     rewrites.push(Rewrite { name: "transform-origin", value: None, in_style: false });
                 }
                 self.geometry_rewrites(tag, data, style, &author, &mut rewrites);
+                if matches!(tag, "tspan" | "text" | "textPath" | "a")
+                    && (author.contains(&LonghandId::BaselineShift) || data.attr(local_name!("baseline-shift")).is_some())
+                {
+                    if let Some(val) = self.baseline_shift_value(node, style) {
+                        rewrites.push(Rewrite { name: "baseline-shift", value: Some(val), in_style: true });
+                    }
+                }
                 // A shape of no geometry renders nothing, its filter included (SVG 2, as
                 // Chromium paints it); usvg keeps the group the filter makes, where a flood
                 // would show.
@@ -2011,8 +2046,17 @@ impl<'a> Writer<'a> {
                     .vector_effect
                     .contains(style::values::specified::svg::VectorEffect::NON_SCALING_STROKE)
             });
+        let backdrop_filter = if is_svg && !is_root && in_group_container(node) {
+            styles.as_ref().and_then(|style| svg_backdrop_marker(&style.get_effects().backdrop_filter.0))
+        } else {
+            None
+        };
         if let Some(clip) = &marker_clip {
             let _ = write!(self.out, "<g clip-path=\"url(#{clip})\">");
+        }
+        if let Some(ops) = &backdrop_filter {
+            let id = self.new_id("backdrop");
+            let _ = write!(self.out, "<g id=\"__pyro_backdrop_{ops}_{}\">", &id["__pyro_backdrop_".len()..]);
         }
         if plus_lighter {
             let id = self.new_id("compose");
@@ -2336,6 +2380,9 @@ impl<'a> Writer<'a> {
             self.out.push_str("</g>");
         }
         if plus_lighter {
+            self.out.push_str("</g>");
+        }
+        if backdrop_filter.is_some() {
             self.out.push_str("</g>");
         }
         if marker_clip.is_some() {
@@ -2773,6 +2820,68 @@ impl<'a> Writer<'a> {
         }
     }
 
+    /// Resolves CSS/SVG `baseline-shift` (including `top`/`center`/`bottom` and `line-height`
+    /// percentages) into a value `usvg` understands.
+    fn baseline_shift_value(&self, node: &Node, style: &ComputedValues) -> Option<String> {
+        use style::values::computed::LineHeight;
+        use style::values::generics::box_::{BaselineShift, BaselineShiftKeyword};
+        let font_styles = style.get_font();
+        let fs = font_styles.font_size.used_size.0.px();
+        match style.get_box().slow_clone_baseline_shift() {
+            BaselineShift::Keyword(BaselineShiftKeyword::Sub) => Some("sub".to_string()),
+            BaselineShift::Keyword(BaselineShiftKeyword::Super) => Some("super".to_string()),
+            BaselineShift::Keyword(kw @ (BaselineShiftKeyword::Top | BaselineShiftKeyword::Center | BaselineShiftKeyword::Bottom)) => {
+                let nodes = node.tree();
+                let mut text_id = node.id;
+                while text_id != self.root.id {
+                    let cur = &nodes[text_id];
+                    if cur.element_data().is_some_and(|e| e.name.local == local_name!("text")) {
+                        break;
+                    }
+                    let Some(parent) = cur.parent else { break };
+                    text_id = parent;
+                }
+                let mut max_ascent = 0.8f32 * fs;
+                let mut max_descent = 0.2f32 * fs;
+                let mut stack = vec![text_id];
+                while let Some(id) = stack.pop() {
+                    let n = &nodes[id];
+                    if let Some(el) = n.element_data()
+                        && matches!(el.name.local.as_ref(), "text" | "tspan" | "a" | "textPath")
+                        && let Some(s) = n.primary_styles()
+                    {
+                        let s_fs = s.get_font().font_size.used_size.0.px();
+                        max_ascent = max_ascent.max(0.8 * s_fs);
+                        max_descent = max_descent.max(0.2 * s_fs);
+                    }
+                    stack.extend(n.children.iter().copied());
+                }
+                let my_ascent = 0.8 * fs;
+                let my_descent = 0.2 * fs;
+                let shift = match kw {
+                    BaselineShiftKeyword::Top => max_ascent - my_ascent,
+                    BaselineShiftKeyword::Bottom => -(max_descent - my_descent),
+                    BaselineShiftKeyword::Center => (max_ascent - max_descent) * 0.5 - (my_ascent - my_descent) * 0.5,
+                    _ => unreachable!(),
+                };
+                Some(format!("{}px", num(f64::from(shift))))
+            }
+            BaselineShift::Length(lp) => {
+                let px = if lp.has_percentage() {
+                    let line_height = match font_styles.line_height {
+                        LineHeight::Normal => fs * 1.2,
+                        LineHeight::Number(n) => fs * n.0,
+                        LineHeight::Length(l) => l.0.px(),
+                    };
+                    lp.resolve(style::values::computed::Length::new(line_height)).px()
+                } else {
+                    lp.resolve(style::values::computed::Length::new(0.0)).px()
+                };
+                Some(format!("{}px", num(f64::from(px))))
+            }
+        }
+    }
+
     /// CSS geometry properties (`x`, `cx`, `r`, `width`, `d`, ...) as the
     /// attributes of the elements they apply to.
     fn geometry_rewrites(
@@ -2888,6 +2997,27 @@ impl<'a> Writer<'a> {
         total.is_finite().then_some(total)
     }
 
+    /// Returns true if any descendant element has `vector-effect: non-scaling-stroke`.
+    fn subtree_has_non_scaling_stroke(&self, root: &Node) -> bool {
+        use style::values::specified::svg::VectorEffect;
+        let tree = root.tree();
+        for &child_id in &root.children {
+            let Some(child) = tree.get(child_id) else {
+                continue;
+            };
+            if child
+                .primary_styles()
+                .is_some_and(|s| s.get_svg().vector_effect.contains(VectorEffect::NON_SCALING_STROKE))
+            {
+                return true;
+            }
+            if self.subtree_has_non_scaling_stroke(child) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The element's transform (CSS `transform`, `translate`, `rotate` and
     /// `scale`, or its `transform` attribute) about its `transform-origin` in
     /// the `transform-box` reference box, as a matrix.
@@ -2931,13 +3061,16 @@ impl<'a> Writer<'a> {
             }
             TransformBox::FillBox | TransformBox::ContentBox => self.boxes(node, data, temp_id).fill,
             // pyro: a non-scaling stroke's width is the `<svg>`'s, which the transform this box
-            // places would change: as in Chromium, its stroke box is its fill box (WPT
-            // css-transforms `svgbox-stroke-box-003`, `-004`).
+            // places would change: as in Chromium/Firefox, its stroke box is its fill box (WPT
+            // css-transforms `svgbox-stroke-box-003`, `-004`, `-005`). If this element is a
+            // container (e.g. `<a>` or `<g>`), check its descendants too.
             TransformBox::StrokeBox | TransformBox::BorderBox
                 if style
                     .get_svg()
                     .vector_effect
-                    .contains(style::values::specified::svg::VectorEffect::NON_SCALING_STROKE) =>
+                    .contains(style::values::specified::svg::VectorEffect::NON_SCALING_STROKE)
+                    || (!matches!(tag, "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon")
+                        && self.subtree_has_non_scaling_stroke(node)) =>
             {
                 self.boxes(node, data, temp_id).fill
             }

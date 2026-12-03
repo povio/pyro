@@ -342,7 +342,7 @@ pub(crate) fn font_variant_east_asian(
 /// Parley stably sorts the feature list by tag and HarfBuzz applies the last of any
 /// duplicate tags, so appending `font-feature-settings` after the `font-variant-*`
 /// features gives it the higher precedence required by the spec.
-pub(crate) fn font_features(font_styles: &stylo::Font) -> Vec<parley::FontFeature> {
+pub(crate) fn font_features(font_styles: &stylo::Font, disable_optional_ligatures: bool) -> Vec<parley::FontFeature> {
     let mut features = Vec::new();
 
     // pyro: `font-kerning` and `font-variant-alternates` were not applied.
@@ -354,6 +354,14 @@ pub(crate) fn font_features(font_styles: &stylo::Font) -> Vec<parley::FontFeatur
     self::font_variant_numeric(font_styles.font_variant_numeric, &mut features);
     self::font_variant_east_asian(font_styles.font_variant_east_asian, &mut features);
     self::font_variant_position(font_styles.font_variant_position, &mut features);
+
+    // pyro: CSS Fonts 3 § 7.1: `letter-spacing` disables optional ligatures after `font-variant-*`
+    // and before `font-feature-settings` (WPT css-fonts `font-feature-resolution-001/002`).
+    if disable_optional_ligatures {
+        for tag in [b"liga", b"clig", b"dlig", b"hlig"] {
+            features.push(feature(tag, 0));
+        }
+    }
 
     self::font_feature_settings(&font_styles.font_feature_settings, &mut features);
 
@@ -379,30 +387,6 @@ pub(crate) fn font_kerning(
         FontKerning::None => out.push(feature(b"kern", 0)),
         FontKerning::Normal => out.push(feature(b"kern", 1)),
     }
-}
-
-thread_local! {
-    /// pyro: for the layout running on this thread: the factor `font-size-adjust` scales the
-    /// font size by, by the address of the font style struct of each style that has the
-    /// property (`BaseDocument::publish_font_size_adjustments`). The conversions have neither
-    /// the document nor its fonts (which the layout has locked).
-    static FONT_SIZE_ADJUSTMENTS: std::cell::RefCell<std::collections::HashMap<usize, f32>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-/// pyro: see `FONT_SIZE_ADJUSTMENTS`.
-pub(crate) fn set_font_size_adjustments(scales: std::collections::HashMap<usize, f32>) {
-    FONT_SIZE_ADJUSTMENTS.with(|slot| *slot.borrow_mut() = scales);
-}
-
-/// pyro: the factor `font-size-adjust` scales this font style's size by (1 without it).
-pub(crate) fn font_size_adjustment(font_styles: &stylo::Font) -> f32 {
-    use style::values::computed::font::FontSizeAdjust;
-    if font_styles.font_size_adjust == FontSizeAdjust::None {
-        return 1.0;
-    }
-    let key = font_styles as *const stylo::Font as usize;
-    FONT_SIZE_ADJUSTMENTS.with(|scales| scales.borrow().get(&key).copied().unwrap_or(1.0))
 }
 
 thread_local! {
@@ -739,16 +723,37 @@ pub(crate) fn style(
 
     // Convert font size and line height
     let font_size = font_styles.font_size.used_size.0.px();
-    // pyro: `font-size-adjust` scales the used font size (`set_font_size_adjustments`), not the
-    // computed one a `line-height` number multiplies.
-    let adjust = font_size_adjustment(font_styles);
     let line_height = match font_styles.line_height {
         stylo::LineHeight::Normal => parley::LineHeight::NORMAL,
-        stylo::LineHeight::Number(num) if adjust != 1.0 => parley::LineHeight::Absolute(num.0 * font_size),
         stylo::LineHeight::Number(num) => parley::LineHeight::FontSizeRelative(num.0),
         stylo::LineHeight::Length(value) => parley::LineHeight::Absolute(value.0.px()),
     };
-    let font_size = font_size * adjust;
+    let font_size_adjust = {
+        use style::values::computed::font::FontSizeAdjust;
+        match font_styles.font_size_adjust {
+            FontSizeAdjust::None => None,
+            FontSizeAdjust::ExHeight(v) => Some(parley::FontSizeAdjust {
+                metric: parley::FontSizeAdjustMetric::ExHeight,
+                value: v.0,
+            }),
+            FontSizeAdjust::CapHeight(v) => Some(parley::FontSizeAdjust {
+                metric: parley::FontSizeAdjustMetric::CapHeight,
+                value: v.0,
+            }),
+            FontSizeAdjust::ChWidth(v) => Some(parley::FontSizeAdjust {
+                metric: parley::FontSizeAdjustMetric::ChWidth,
+                value: v.0,
+            }),
+            FontSizeAdjust::IcWidth(v) => Some(parley::FontSizeAdjust {
+                metric: parley::FontSizeAdjustMetric::IcWidth,
+                value: v.0,
+            }),
+            FontSizeAdjust::IcHeight(v) => Some(parley::FontSizeAdjust {
+                metric: parley::FontSizeAdjustMetric::IcHeight,
+                value: v.0,
+            }),
+        }
+    };
     let vertical_align = self::vertical_align(style);
 
     // pyro: combined text (`text-combine-upright: all`, the horizontal box Stylo makes of it in a
@@ -771,7 +776,7 @@ pub(crate) fn style(
     let font_style = self::font_style(font_styles.font_style);
     let font_width = self::font_width(font_styles.font_width);
     let font_variations = self::font_variations(font_styles, font_size);
-    let font_features = self::font_features(font_styles);
+    let font_features = self::font_features(font_styles, letter_spacing != 0.0);
 
     // Convert font family
     let mut families: Vec<_> = font_styles
@@ -875,8 +880,21 @@ pub(crate) fn style(
                 | (u8::from(value.contains(H::LAST)) << 3)
         },
         phrase_breaks: itext_styles.word_break == stylo::WordBreak::AutoPhrase,
-        // pyro: `font-size-adjust` sets the size (a face's `size-adjust` is then not applied).
-        font_size_adjusted: font_styles.font_size_adjust != style::values::computed::font::FontSizeAdjust::None,
+        // pyro: `font-size-adjust` scales each font per its own metric (a face's `size-adjust` is not applied).
+        font_size_adjust,
+        // pyro: `font-variant-position` synthesizes `sub`/`super` when `subs`/`sups` is missing
+        // and `font-synthesis-position` is `auto`.
+        font_variant_position: if font_styles.font_synthesis_position
+            == style::values::computed::font::FontSynthesis::Auto
+        {
+            match font_styles.font_variant_position {
+                stylo::FontVariantPosition::Normal => None,
+                stylo::FontVariantPosition::Sub => Some(parley::FontVariantPosition::Sub),
+                stylo::FontVariantPosition::Super => Some(parley::FontVariantPosition::Super),
+            }
+        } else {
+            None
+        },
         // pyro: the first variation is the automatic `opsz` (`font_variations`).
         auto_optical_size: auto_optical_size(font_styles),
         // pyro: `font-language-override` names the OpenType language system to shape with.

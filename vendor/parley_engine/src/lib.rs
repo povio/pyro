@@ -131,7 +131,10 @@ pub use analyzer::{AnalysisOptions, Analyzer, LineBreakConfig};
 pub use glyph::Glyph;
 pub use shape::atom::{Atom, Atoms, Grapheme, Graphemes, ShapedClusterGlyphs, ShapedSlice};
 pub use shape::shaped_text::{ClusterGlyphs, FontMetrics, IdeographicBaselines, ShapedRun, ShapedText};
-pub use shape::shaper::{FontInstance, FontInstanceRef, FontSelector, ShapeOptions, Shaper};
+pub use shape::shaper::{
+    FontInstance, FontInstanceRef, FontSelector, FontSizeAdjust, FontSizeAdjustMetric,
+    FontVariantPosition, ShapeOptions, Shaper, font_size_adjust_scale,
+};
 
 /// pyro: whether the font at `index` in `data` draws colour glyphs (a `COLR`, `CBDT`, `sbix` or
 /// `SVG ` table): an emoji font for emoji presentation.

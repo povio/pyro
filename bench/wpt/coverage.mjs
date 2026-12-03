@@ -61,8 +61,8 @@ const top = fs.readdirSync(WPT, { withFileTypes: true }).filter((e) => e.isDirec
 
 const th = { reasons: new Map() }, rt = { reasons: new Map() }, ct = { reasons: new Map() };
 th.urls = new Set(discover(WPT, top, { reasons: th.reasons }).tests.map((t) => t.url));
-rt.urls = new Set(discoverReftests(WPT, top, { reasons: rt.reasons }).tests.map((t) => t.url));
-ct.urls = new Set(discoverCrashtests(WPT, ['.'], { reasons: ct.reasons }).tests.map((t) => t.url));
+rt.urls = new Set(discoverReftests(WPT, top, { reasons: rt.reasons, wptserve: true, testdriver: true }).tests.map((t) => t.url));
+ct.urls = new Set(discoverCrashtests(WPT, ['.'], { reasons: ct.reasons, wptserve: true, testdriver: true }).tests.map((t) => t.url));
 const GATE_DIRS = { testharness: DEFAULT_DIRS, reftest: REFTEST_DIRS, crashtest: ['.'] };
 const DISC = { testharness: th, reftest: rt, crashtest: ct };
 

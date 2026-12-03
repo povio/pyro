@@ -139,12 +139,6 @@ impl Parse for AttrName {
         if let Ok(ns) =
             input.try_parse(|input| ParsedNamespace::parse(&context.namespaces.prefixes, input))
         {
-            // pyro: Chromium takes no namespace prefix in `attr()`: `attr(x|href)` is invalid
-            // (`@supports (content: attr(x|href))` is false; WPT css-conditional
-            // `at-supports-namespace-001` as Chrome renders it).
-            if cfg!(feature = "servo") {
-                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
-            }
             namespace = ns;
             let prev = input.state();
             let is_ident = matches!(input.next_including_whitespace(), Ok(Token::Ident(_)));

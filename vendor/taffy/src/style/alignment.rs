@@ -95,6 +95,10 @@ pub enum AlignContentKeyword {
     /// The gap between the first and last items is exactly HALF the gap between
     /// items. The gaps are distributed evenly in proportion to these ratios.
     SpaceAround,
+    /// Baseline content alignment (first baseline).
+    Baseline,
+    /// Baseline content alignment (last baseline).
+    LastBaseline,
 }
 
 impl AlignContentKeyword {
@@ -110,7 +114,13 @@ impl AlignContentKeyword {
             Self::FlexStart => Self::FlexEnd,
             Self::FlexEnd => Self::FlexStart,
             Self::Stretch => Self::End,
-            Self::Normal | Self::Center | Self::SpaceBetween | Self::SpaceEvenly | Self::SpaceAround => self,
+            Self::Normal
+            | Self::Center
+            | Self::SpaceBetween
+            | Self::SpaceEvenly
+            | Self::SpaceAround
+            | Self::Baseline
+            | Self::LastBaseline => self,
         }
     }
 }
@@ -379,6 +389,11 @@ impl AlignContent {
     pub const SPACE_EVENLY: Self = Self { keyword: AlignContentKeyword::SpaceEvenly, safety: AlignmentSafety::Default };
     /// The gap between the first and last items is half the gap between items.
     pub const SPACE_AROUND: Self = Self { keyword: AlignContentKeyword::SpaceAround, safety: AlignmentSafety::Default };
+    /// Baseline content alignment (first baseline).
+    pub const BASELINE: Self = Self { keyword: AlignContentKeyword::Baseline, safety: AlignmentSafety::Default };
+    /// Baseline content alignment (last baseline).
+    pub const LAST_BASELINE: Self =
+        Self { keyword: AlignContentKeyword::LastBaseline, safety: AlignmentSafety::Default };
     /// Like [`AlignContent::START`], but falls back to [`AlignContent::START`] when the
     /// content overflows the alignment container, to avoid data loss.
     pub const SAFE_START: Self = Self { keyword: AlignContentKeyword::Start, safety: AlignmentSafety::Safe };
@@ -452,6 +467,7 @@ impl FromCss for AlignContent {
             "space-between" => Ok(Self::SPACE_BETWEEN),
             "space-evenly" => Ok(Self::SPACE_EVENLY),
             "space-around" => Ok(Self::SPACE_AROUND),
+            "baseline" => Ok(Self::BASELINE),
             _ => Err(input.new_unexpected_token_error(Token::Ident(first))),
         }
     }
@@ -625,6 +641,8 @@ impl serde::Serialize for AlignContent {
             (AlignContentKeyword::SpaceBetween, _) => "SpaceBetween",
             (AlignContentKeyword::SpaceEvenly, _) => "SpaceEvenly",
             (AlignContentKeyword::SpaceAround, _) => "SpaceAround",
+            (AlignContentKeyword::Baseline, _) => "Baseline",
+            (AlignContentKeyword::LastBaseline, _) => "LastBaseline",
             (AlignContentKeyword::Start, AlignmentSafety::Safe) => "SafeStart",
             (AlignContentKeyword::End, AlignmentSafety::Safe) => "SafeEnd",
             (AlignContentKeyword::FlexStart, AlignmentSafety::Safe) => "SafeFlexStart",
@@ -656,6 +674,8 @@ impl<'de> serde::Deserialize<'de> for AlignContent {
                     "SpaceBetween" => AlignContent::SPACE_BETWEEN,
                     "SpaceEvenly" => AlignContent::SPACE_EVENLY,
                     "SpaceAround" => AlignContent::SPACE_AROUND,
+                    "Baseline" => AlignContent::BASELINE,
+                    "LastBaseline" => AlignContent::LAST_BASELINE,
                     "SafeStart" => AlignContent::SAFE_START,
                     "SafeEnd" => AlignContent::SAFE_END,
                     "SafeFlexStart" => AlignContent::SAFE_FLEX_START,

@@ -1290,6 +1290,19 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         })
     }
 
+    fn is_collapsed_table_cell_span(&self, node: &Node) -> bool {
+        node.layout_parent
+            .get()
+            .and_then(|parent| self.dom.as_ref().get_node(parent))
+            .and_then(|table| table.element_data())
+            .is_some_and(|el| {
+                matches!(
+                    &el.special_data,
+                    blitz_dom::node::SpecialElementData::TableRoot(context) if context.cell_spans_collapsed(node.id)
+                )
+            })
+    }
+
     fn should_clip_node(&self, node: &Node, styles: &ComputedValues) -> bool {
         let box_style = styles.get_box();
         let contain_paint = box_style.used_containment().contains(Contain::PAINT) && {
@@ -1309,8 +1322,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // pyro: an image whose author made its `overflow` visible shows its content past its
         // box (the UA sheet's `overflow: clip` is the default; `ElementCx::draw_image`).
         let overflows_visibly = element.is_some_and(|e| replaced_overflow_is_visible(e, styles));
+        let collapsed_span = self.is_collapsed_table_cell_span(node);
         self.root_element_id != Some(node.id)
-            && (element.and_then(|e| e.raster_image_data()).is_some() && !overflows_visibly
+            && (collapsed_span
+                || (element.and_then(|e| e.raster_image_data()).is_some() && !overflows_visibly)
                 || element.and_then(|e| e.sub_doc_data()).is_some()
                 || element.and_then(|e| e.text_input_data()).is_some()
                 || contain_paint
@@ -1369,9 +1384,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         if node.flags.is_inline_root() {
             if let Some(layout) = &cx.element.inline_layout_data {
                 let origin = node.content_box_origin();
-                let x = origin.x as f64 - node.scroll_offset().x;
-                let y = origin.y as f64 - node.scroll_offset().y
-                    + layout.block_offset as f64;
+                let x = origin.x as f64;
+                let y = origin.y as f64 + layout.block_offset as f64;
                 let text_transform =
                     transform * Affine::translate((x * self.scale, y * self.scale));
                 // pyro: the glyphs where `draw_inline_layout` draws them, cut by an ellipsis as
@@ -1814,7 +1828,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // pyro: a scroll container painted in its painter's phases (`scroller_in_phases`): its own
         // box unclipped, its content clipped by its overflow clip and scrolled, its overlay
         // scrollbars over its inline content, its classic ones with its box.
-        if phase != FlowPhase::All && should_clip && node.scroller_paints_in_ancestor_phases() {
+        if phase != FlowPhase::All
+            && should_clip
+            && (node.scroller_paints_in_ancestor_phases() || self.is_collapsed_table_cell_span(node))
+        {
             let clip = cx.overflow_clip_path(&styles);
             let mut shared_background = false;
             match phase {
@@ -2319,10 +2336,6 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let outer_defers = self.positioned_after_outline_of.replace(if defers { Some(node.id) } else { None });
         let outer_neg = self.neg_z_outside_clip_of.replace(if escapes { Some(node.id) } else { None });
         if escapes {
-            let content_position = Point {
-                x: content_position.x - node.scroll_offset().x,
-                y: content_position.y - node.scroll_offset().y,
-            };
             let transform = self.scrolled_transform(node, cx.transform);
             let saved = cx.transform;
             cx.transform = transform;
@@ -2365,12 +2378,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             }
         }
         'content: {
-                // Now that background has been drawn, offset pos and cx in order to draw our contents scrolled
-                let content_position = Point {
-                    x: content_position.x - node.scroll_offset().x,
-                    y: content_position.y - node.scroll_offset().y,
-                };
-
+                // Offset cx.transform in order to draw our contents scrolled (content_position stays
+                // relative to the element's own origin).
                 cx.transform = self.scrolled_transform(node, cx.transform);
                 // pyro: an `<svg>` paints whatever its own visibility: what in it is visible
                 // (`visibility: visible` on a child, a filter's region) is (usvg drops the hidden
@@ -2919,7 +2928,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     /// `column` (a column's range of a multi-column container, in `transform`'s space), the
     /// out-of-flow boxes it keeps not (they are placed in the columns themselves: WPT css-break
     /// `out-of-flow-in-multicolumn-089`).
-    fn draw_inline_pass_entry_in(&self, scene: &mut impl PaintScene, span_id: NodeId, root_id: NodeId, transform: Affine, pos: Point, column: Option<Rect>) {
+    fn draw_inline_pass_entry_in<S: PaintScene>(&self, scene: &mut S, span_id: NodeId, root_id: NodeId, transform: Affine, pos: Point, column: Option<Rect>) {
         let push_column = |scene: &mut _| {
             column.map(|range| self.layer_manager.maybe_push_layer(scene, true, peniko::BlendMode::default(), 1.0, transform, &range, None, None))
         };
@@ -2931,77 +2940,114 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let Some(root) = self.dom.get_node(root_id) else { return };
         let cx = self.element_cx(root, root.final_layout().clone(), transform, None);
         // pyro: a faded or filtered inline box (blitz-dom `effect_entry`) paints all it holds in its
-        // effect's group.
-        let effect = self.dom.get_node(span_id).and_then(|span| span.primary_styles()).and_then(|style| {
-            if !blitz_dom::inline_effect_entry(&style) {
-                return None;
-            }
-            let opacity = style.get_effects().opacity;
-            let filters = crate::filters::applicable_filters(self.dom, span_id, &style.get_effects().filter.0);
-            let filter = convert_filters(filters, self.scale, &style.clone_color(), self.dom).map(Arc::new);
-            Some((opacity, filter))
+        // effect's group. If the inline root has `::first-line` with a different color and the
+        // filter uses `currentcolor` (e.g. `drop-shadow`), paint line 0 in a separate filter layer
+        // with the first-line `currentcolor` (WPT css-color `currentcolor-003`).
+        let first_line_id = root
+            .element_data()
+            .and_then(|el| el.inline_layout_data.as_ref())
+            .and_then(|tl| tl.first_line);
+        let first_line_color = first_line_id.and_then(|fl| {
+            let mut cache = Vec::new();
+            self.dom
+                .first_line_style(root_id, fl, span_id, &mut cache)
+                .map(|s| s.clone_color())
         });
-        if let Some((opacity, filter)) = effect.clone() {
-            let viewport = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
-            scene.push_layer(Fill::NonZero, BlendMode::default(), opacity, Affine::IDENTITY, &viewport, filter, None);
-        }
-        // pyro: an inline stacking context keeping out-of-flow boxes (blitz-dom
-        // `restore_out_of_flow_stacking_owners`) paints them after its fragments, in a group that is
-        // their backdrop root (WPT filter-effects `backdrop-filter-backdrop-root-clip-path-2`).
+        let (effect, first_line_filter) = self
+            .dom
+            .get_node(span_id)
+            .and_then(|span| span.primary_styles())
+            .and_then(|style| {
+                if !blitz_dom::inline_effect_entry(&style) {
+                    return None;
+                }
+                let opacity = style.get_effects().opacity;
+                let span_color = style.clone_color();
+                let filters = crate::filters::applicable_filters(self.dom, span_id, &style.get_effects().filter.0);
+                let filter = convert_filters(filters, self.scale, &span_color, self.dom).map(Arc::new);
+                let fl_filter = first_line_color
+                    .filter(|fl_c| *fl_c != span_color)
+                    .and_then(|fl_c| convert_filters(filters, self.scale, &fl_c, self.dom).map(Arc::new))
+                    .filter(|fl_f| Some(fl_f) != filter.as_ref());
+                Some(((opacity, filter), fl_filter))
+            })
+            .map_or((None, None), |(e, fl)| (Some(e), fl));
         let owned = clip_path::owned_hoisted(self.dom.as_ref(), span_id);
-        if !owned.is_empty() {
-            let viewport = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
-            scene.push_layer(
-                Fill::NonZero,
-                BlendMode::default(),
-                1.0,
-                Affine::IDENTITY,
-                &viewport,
-                Some(crate::layers::backdrop_root_marker()),
-                None,
-            );
-        }
-        let pushed = push_column(scene);
-        cx.draw_inline_pass(scene, pos, span_id);
-        pop_column(scene, pushed);
-        if !owned.is_empty() {
-            let everything = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
-            // pyro: under its clip path (WPT filter-effects `backdrop-filter-backdrop-root-clip-path-2`).
-            cx.with_inline_clip_path(scene, span_id, |scene| {
-                cx.draw_hoisted_children(scene, owned.iter(), transform, everything);
-            });
-            scene.pop_layer();
-        }
-        // Then the atomic inline boxes in it (badges), which its root skipped (`draw_paint_child`), moved
-        // by the sticky offsets of the inline boxes around them (layout placed them with the relative ones).
         let children: Vec<NodeId> = root.paint_children.borrow().iter().flatten().copied().collect();
-        for child_id in children {
-            let Some(child) = self.dom.get_node(child_id) else { continue };
-            if self.inline_entry_owner(child, root_id) != Some(span_id) {
-                continue;
+        let draw_rest_of_entry = |scene: &mut S, line_filter: Option<bool>| {
+            if line_filter != Some(false) && !owned.is_empty() {
+                let viewport = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
+                scene.push_layer(
+                    Fill::NonZero,
+                    BlendMode::default(),
+                    1.0,
+                    Affine::IDENTITY,
+                    &viewport,
+                    Some(crate::layers::backdrop_root_marker()),
+                    None,
+                );
             }
-            let mut sticky = (0.0f64, 0.0f64);
-            let mut current = child.parent;
-            while let Some(id) = current.filter(|&id| id != root_id) {
-                let Some(node) = self.dom.get_node(id) else { break };
-                let Some(style) = node.primary_styles() else { break };
-                if !style.clone_display().is_inline_flow() {
-                    break;
-                }
-                if style.clone_position() == style::computed_values::position::T::Sticky {
-                    let own = node.sticky_offset();
-                    sticky = (sticky.0 + own.x, sticky.1 + own.y);
-                }
-                current = node.parent;
-            }
-            let child_transform = transform.pre_translate(Vec2::new(sticky.0 * self.scale, sticky.1 * self.scale));
-            let everything = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
             let pushed = push_column(scene);
-            self.render_node(scene, child_id, child_transform, everything);
+            cx.draw_inline_pass_lines(scene, pos, span_id, line_filter);
             pop_column(scene, pushed);
-        }
-        if effect.is_some() {
+            if line_filter != Some(false) && !owned.is_empty() {
+                let everything = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+                cx.with_inline_clip_path(scene, span_id, |scene| {
+                    cx.draw_hoisted_children(scene, owned.iter(), transform, everything);
+                });
+                scene.pop_layer();
+            }
+            if line_filter != Some(false) {
+                for &child_id in &children {
+                    let Some(child) = self.dom.get_node(child_id) else { continue };
+                    if self.inline_entry_owner(child, root_id) != Some(span_id) {
+                        continue;
+                    }
+                    let mut sticky = (0.0f64, 0.0f64);
+                    let mut current = child.parent;
+                    while let Some(id) = current.filter(|&id| id != root_id) {
+                        let Some(node) = self.dom.get_node(id) else { break };
+                        let Some(style) = node.primary_styles() else { break };
+                        if !style.clone_display().is_inline_flow() {
+                            break;
+                        }
+                        if style.clone_position() == style::computed_values::position::T::Sticky {
+                            let own = node.sticky_offset();
+                            sticky = (sticky.0 + own.x, sticky.1 + own.y);
+                        }
+                        current = node.parent;
+                    }
+                    let child_transform = transform.pre_translate(Vec2::new(sticky.0 * self.scale, sticky.1 * self.scale));
+                    let everything = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+                    let pushed = push_column(scene);
+                    self.render_node(scene, child_id, child_transform, everything);
+                    pop_column(scene, pushed);
+                }
+            }
+        };
+        if let (Some((opacity, filter)), Some(fl_filter)) = (&effect, first_line_filter) {
+            let viewport = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
+            scene.push_layer(Fill::NonZero, BlendMode::default(), *opacity, Affine::IDENTITY, &viewport, Some(fl_filter), None);
+            draw_rest_of_entry(scene, Some(true));
             scene.pop_layer();
+            let has_later_lines = root
+                .element_data()
+                .and_then(|el| el.inline_layout_data.as_ref())
+                .is_some_and(|tl| tl.layout.len() > 1);
+            if has_later_lines {
+                scene.push_layer(Fill::NonZero, BlendMode::default(), *opacity, Affine::IDENTITY, &viewport, filter.clone(), None);
+                draw_rest_of_entry(scene, Some(false));
+                scene.pop_layer();
+            }
+        } else {
+            if let Some((opacity, filter)) = effect.clone() {
+                let viewport = Rect::new(0.0, 0.0, self.width as f64, self.height as f64);
+                scene.push_layer(Fill::NonZero, BlendMode::default(), opacity, Affine::IDENTITY, &viewport, filter, None);
+            }
+            draw_rest_of_entry(scene, None);
+            if effect.is_some() {
+                scene.pop_layer();
+            }
         }
     }
 
@@ -3710,6 +3756,21 @@ fn stroke_inline_text(
                         .and_then(|node| node.primary_styles().map(|style| style.clone_color().as_srgb_color()));
                 }
             }
+            let mut to_cut = None;
+            let mut to_trunc: Option<(f32, &parley::Layout<blitz_dom::node::TextBrush>, &str)> = None;
+            if clamp.is_some()
+                && let Some(to_ellipsis) = text_layout.ellipsis.as_deref()
+                && let Some(ellipsis_line) = ellipsis.lines().next()
+            {
+                let content_width = node.unrounded_layout().content_box_width() * scale as f32;
+                let ew = Some(ellipsis.full_width()).filter(|w| w.is_finite()).map_or(0.0, |w| w.max(0.0));
+                let avail = if line.is_rtl() { x + ew } else { (content_width - x).max(0.0) };
+                if let Some((cut, to_x)) = truncate_line(&ellipsis_line, to_ellipsis, avail, scale as f32, line.is_rtl(), false, 0.0) {
+                    to_cut = Some(cut);
+                    to_trunc = Some((x + to_x, to_ellipsis, text_layout.ellipsis_text.as_str()));
+                }
+            }
+            context.cut = to_cut;
             crate::text::stroke_text(
                 scene,
                 ellipsis.lines(),
@@ -3722,6 +3783,23 @@ fn stroke_inline_text(
                 None,
                 None,
             );
+            context.cut = None;
+            if let Some((to_x, to_ellipsis, to_text)) = to_trunc {
+                let to_baseline = to_ellipsis.lines().next().map_or(0.0, |l| l.metrics().baseline);
+                let to_y = if relaid { line.metrics().block_min_coord } else { line.metrics().baseline - to_baseline };
+                crate::text::stroke_text(
+                    scene,
+                    to_ellipsis.lines(),
+                    dom,
+                    transform * Affine::translate((to_x as f64, to_y as f64 + shift)),
+                    options,
+                    node.id,
+                    Some(to_text),
+                    context,
+                    None,
+                    None,
+                );
+            }
             context.line_tops = tops;
             context.run_filter = filter;
         }
@@ -3801,9 +3879,20 @@ fn line_truncation<'a>(
     // `text-overflow`: the ellipsis shows at the visible edge; WPT css-overflow `text-overflow-021`).
     // (Scroll offsets are kept in whole px: one up to half a px short of the fractional maximum
     // still shows the content's end.)
-    let scroll_x = (node.scroll_offset().x as f32).max(0.0);
-    let scrolled = if scroll_x > 0.0 { (scroll_x + 0.5) * scale } else { 0.0 };
+    let scrolled = scroll_truncation_offset(node.scroll_offset().x as f32, line.is_rtl(), scale);
     line_truncation_scrolled(text_layout, line, index, scale, width, wraps(node), scrolled)
+}
+
+/// pyro: how far `scroll` (CSS px along the inline axis) moves the line's end edge for
+/// `text-overflow: ellipsis` (positive in LTR, negative in RTL).
+fn scroll_truncation_offset(scroll: f32, rtl: bool, scale: f32) -> f32 {
+    if rtl {
+        if scroll < 0.0 { (scroll - 0.5) * scale } else { 0.0 }
+    } else if scroll > 0.0 {
+        (scroll + 0.5) * scale
+    } else {
+        0.0
+    }
 }
 
 /// pyro: whether the lines of the inline root `node` have soft wrap opportunities: none where
@@ -3908,6 +3997,8 @@ fn truncate_line_at_soft_wrap(
     // (An empty one, `block-ellipsis: no-ellipsis`, has no lines and no width.)
     let ellipsis_width = Some(ellipsis.full_width()).filter(|w| w.is_finite()).map_or(0.0, |w| w.max(0.0));
     let hyphenated_width = Some(hyphenated.full_width()).filter(|w| w.is_finite()).map_or(ellipsis_width, |w| w.max(0.0));
+    let ellipsis_fit_width = ellipsis.lines().next().map_or(ellipsis_width, |l| (ellipsis_width - l.metrics().hanging_advance).max(0.0));
+    let hyphenated_fit_width = hyphenated.lines().next().map_or(hyphenated_width, |l| (hyphenated_width - l.metrics().hanging_advance).max(0.0));
     let width = if metrics.inline_max_coord > 0.0 { width.min(metrics.inline_max_coord) } else { width } + scrolled;
     // The line's atoms: (logical key, x0, x1, whether it is white space, the byte offset a soft
     // wrap opportunity before it breaks at). A cluster's key is its text offset; an atomic
@@ -3919,7 +4010,10 @@ fn truncate_line_at_soft_wrap(
                 let mut x = run.offset();
                 for cluster in run.run().visual_clusters() {
                     let advance = cluster.advance();
-                    let space = cluster.is_space_or_nbsp() || cluster.is_hard_line_break() || advance <= 0.0;
+                    let space = cluster.is_space_or_nbsp()
+                        || text.get(cluster.text_range()).is_some_and(|s| s == "\u{1680}")
+                        || cluster.is_hard_line_break()
+                        || advance <= 0.0;
                     // (Without soft wrapping, a `<wbr>` (U+200B) still is one, as Chromium has it;
                     // the wrapping of the cluster before the opportunity, the one the line would
                     // break after, decides: WPT css-overflow `line-clamp/block-ellipsis-027`.)
@@ -3959,7 +4053,7 @@ fn truncate_line_at_soft_wrap(
     let line_start = if rtl { metrics.inline_min_coord + metrics.offset + metrics.advance } else { metrics.inline_min_coord + metrics.offset };
     let mut far = line_start;
     let fits_with = |far: f32, w: f32| if rtl { far - w >= -epsilon } else { far + w <= width + epsilon };
-    let fits = |far: f32| fits_with(far, ellipsis_width);
+    let fits = |far: f32| fits_with(far, ellipsis_fit_width);
     // (A break at a soft hyphen shows a hyphen too.)
     let after_hyphen = |offset: usize| text.get(..offset).is_some_and(|before| before.ends_with('\u{AD}'));
     // The last break that fits: its byte offset, where the content before it ends, and whether
@@ -3970,7 +4064,7 @@ fn truncate_line_at_soft_wrap(
             && let Some(offset) = opportunity
         {
             let hyphen = after_hyphen(offset);
-            if fits_with(far, if hyphen { hyphenated_width } else { ellipsis_width }) {
+            if fits_with(far, if hyphen { hyphenated_fit_width } else { ellipsis_fit_width }) {
                 best = Some((offset, far, hyphen));
             }
         }
@@ -4006,9 +4100,10 @@ fn truncate_line(
     let metrics = line.metrics();
     // (An empty one, `block-ellipsis: no-ellipsis`, has no lines and no width.)
     let ellipsis_width = Some(ellipsis.full_width()).filter(|w| w.is_finite()).map_or(0.0, |w| w.max(0.0));
+    let ellipsis_fit_width = ellipsis.lines().next().map_or(ellipsis_width, |l| (ellipsis_width - l.metrics().hanging_advance).max(0.0));
     // pyro: the line's own edges where floats shorten it (Blink truncates at the line box's end).
-    let width = if metrics.inline_max_coord > 0.0 { width.min(metrics.inline_max_coord) } else { width } + scrolled;
-    let start = metrics.inline_min_coord.clamp(0.0, width);
+    let width = if metrics.inline_max_coord > 0.0 { width.min(metrics.inline_max_coord) } else { width } + scrolled.max(0.0);
+    let start = metrics.inline_min_coord.clamp(0.0, width) + scrolled.min(0.0);
     // A line that ends with the ellipsis whether it overflows or not (`forced`: a line
     // clamp's) keeps all of its atoms when the ellipsis fits after them.
     if forced {
@@ -4016,11 +4111,11 @@ fn truncate_line(
         // css-overflow `line-clamp-with-floats-005`).
         let line_start = metrics.inline_min_coord + metrics.offset;
         let (start, end) = (line_start, line_start + metrics.advance);
-        if !rtl && end - metrics.hanging_advance + ellipsis_width <= width + epsilon {
+        if !rtl && end - metrics.hanging_advance + ellipsis_fit_width <= width + epsilon {
             let cut = crate::text::TextCut { edge: f32::INFINITY, keep_left: true, split: None };
             return Some((cut, end - metrics.hanging_advance));
         }
-        if rtl && start + metrics.hanging_advance - ellipsis_width >= -epsilon {
+        if rtl && start + metrics.hanging_advance - ellipsis_fit_width >= -epsilon {
             let cut = crate::text::TextCut { edge: f32::NEG_INFINITY, keep_left: false, split: None };
             return Some((cut, start + metrics.hanging_advance - ellipsis_width));
         }
@@ -4036,7 +4131,39 @@ fn truncate_line(
             return None;
         }
         let cut = crate::text::TextCut { edge: width - ellipsis_width, keep_left: true, split: None };
-        let end = runs().filter_map(|run| cut.kept(&run).1).map(|(_, x1)| x1).fold(None, |a: Option<f32>, x| Some(a.map_or(x, |a| a.max(x))));
+        let mut end = runs().filter_map(|run| cut.kept(&run).1).map(|(_, x1)| x1).fold(None, |a: Option<f32>, x| Some(a.map_or(x, |a| a.max(x))));
+        let first_box = line
+            .items()
+            .filter_map(|item| match item {
+                parley::PositionedLayoutItem::InlineBox(ibox) if ibox.kind == parley::InlineBoxKind::InFlow => Some(ibox),
+                _ => None,
+            })
+            .min_by(|a, b| a.x.total_cmp(&b.x));
+        if !forced
+            && let Some(ibox) = first_box.as_ref()
+            && ibox.x + ibox.width > cut.edge + epsilon
+        {
+            let has_atom_before = runs().any(|run| {
+                let mut x = run.offset();
+                run.run().visual_clusters().any(|cluster| {
+                    let adv = cluster.advance();
+                    let before = adv > 0.0 && x < ibox.x + epsilon;
+                    x += adv;
+                    before
+                })
+            });
+            if !has_atom_before {
+                return None;
+            }
+        }
+        for item in line.items() {
+            if let parley::PositionedLayoutItem::InlineBox(ibox) = item
+                && ibox.kind == parley::InlineBoxKind::InFlow
+                && ibox.x + ibox.width <= cut.edge + epsilon
+            {
+                end = Some(end.map_or(ibox.x + ibox.width, |e| e.max(ibox.x + ibox.width)));
+            }
+        }
         // pyro: a line clamp's ellipsis follows the kept content less the spaces at its end
         // (Chromium; WPT css-overflow `line-clamp/webkit-line-clamp-024`).
         if forced && let Some(end) = end {
@@ -4060,8 +4187,24 @@ fn truncate_line(
         }
         // Nothing fits beside the ellipsis: the line keeps its first atom (Blink's
         // `LineTruncator` never hides the first child whole).
-        let first = runs().min_by(|a, b| a.offset().total_cmp(&b.offset()));
-        let Some(edge) = first.and_then(|run| crate::text::TextCut::end_atom(&run, false)).map(|(_, x1)| x1) else {
+        let first_run = runs().min_by(|a, b| a.offset().total_cmp(&b.offset()));
+        let first_box = line
+            .items()
+            .filter_map(|item| match item {
+                parley::PositionedLayoutItem::InlineBox(ibox) if ibox.kind == parley::InlineBoxKind::InFlow => Some(ibox),
+                _ => None,
+            })
+            .min_by(|a, b| a.x.total_cmp(&b.x));
+        if let Some(ibox) = first_box
+            && first_run.as_ref().is_none_or(|run| ibox.x <= run.offset())
+        {
+            if !forced {
+                return None;
+            }
+            let edge = ibox.x + ibox.width;
+            return Some((crate::text::TextCut { edge, keep_left: true, split: None }, edge));
+        }
+        let Some(edge) = first_run.and_then(|run| crate::text::TextCut::end_atom(&run, false)).map(|(_, x1)| x1) else {
             return Some((cut, metrics.offset));
         };
         Some((crate::text::TextCut { edge, keep_left: true, split: None }, edge))
@@ -4904,6 +5047,11 @@ impl ElementCx<'_, '_> {
         ) {
             return;
         }
+        if let Some(want_first) = self.context.draw_text_context.borrow().line_filter
+            && (fragment.line == 0) != want_first
+        {
+            return;
+        }
         let Some(node) = self.context.dom.get_node(fragment.node) else {
             return;
         };
@@ -5498,7 +5646,7 @@ impl ElementCx<'_, '_> {
         let top = pos.y + inline_start - inline_start.round();
         // pyro: `sideways-lr` turns its lines the other way, a quarter counterclockwise: they
         // run bottom to top, from the content box's bottom, with their line-over side on the left.
-        let sideways_lr = self.style.writing_mode.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR);
+        let sideways_lr = self.node.layout_data().writing_mode.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR);
         let inset = unrounded.border + unrounded.padding + g;
         let bottom = top + (unrounded.size.height - inset.top - inset.bottom) as f64;
         move |index: usize| {
@@ -5521,7 +5669,7 @@ impl ElementCx<'_, '_> {
     /// pyro: paints the content of the positioned inline box `span` of this inline root, as
     /// `draw_inline_layout` paints each positioned pass (its fragments, then its text), for its entry in
     /// the paint tree (`draw_inline_pass_entry`). `pos` is the position `draw_inline_layout` was given.
-    fn draw_inline_pass(&self, scene: &mut impl PaintScene, pos: Point, span: NodeId) {
+    fn draw_inline_pass_lines(&self, scene: &mut impl PaintScene, pos: Point, span: NodeId, line_filter: Option<bool>) {
         let Some(text_layout) = self.element.inline_layout_data.as_ref() else { return };
         // pyro: on vertical lines, as `draw_vertical_inline_layout` paints its passes (WPT
         // css-position `position-sticky-writing-modes`).
@@ -5537,7 +5685,11 @@ impl ElementCx<'_, '_> {
         let transform = self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
         let (text_shift, tops) = self.text_placement(text_layout.block_offset as f64);
         let fragments = self.inline_box_fragments(text_layout, transform, tops, None);
-        for fragment in fragments.iter().filter(|fragment| self.fragment_in_pass(fragment.node, Some(Some(span)))) {
+        for fragment in fragments
+            .iter()
+            .filter(|fragment| self.fragment_in_pass(fragment.node, Some(Some(span))))
+            .filter(|fragment| line_filter.is_none_or(|want_first| (fragment.line == 0) == want_first))
+        {
             self.paint_inline_box_fragment(scene, fragment, transform, tops);
         }
         let options = TextPaintOptions { scale: self.scale, brush_override: None, shadows: true };
@@ -5545,6 +5697,7 @@ impl ElementCx<'_, '_> {
         draw_text_context.text_shift = text_shift;
         draw_text_context.line_tops = tops;
         draw_text_context.first_line = text_layout.first_line;
+        draw_text_context.line_filter = line_filter;
         draw_text_context.positioned_pass = Some(Some(span));
         stroke_inline_text(
             scene,
@@ -5561,6 +5714,7 @@ impl ElementCx<'_, '_> {
         draw_text_context.text_shift = 0.0;
         draw_text_context.line_tops = None;
         draw_text_context.first_line = None;
+        draw_text_context.line_filter = None;
     }
 
     /// pyro: paints the lines of a vertical writing mode's inline layout, each with its
@@ -5615,13 +5769,15 @@ impl ElementCx<'_, '_> {
         entry_pos: Point,
         only_pass: Option<NodeId>,
     ) {
+        let used_wm = self.node.layout_data().writing_mode;
         let wm = self.style.writing_mode;
-        let sideways = wm.intersects(WritingMode::TEXT_SIDEWAYS | WritingMode::VERTICAL_SIDEWAYS);
-        let all_upright = wm.contains(WritingMode::UPRIGHT);
+        let sideways = used_wm.is_sideways() || wm.intersects(WritingMode::TEXT_SIDEWAYS);
+        let all_upright = !used_wm.is_sideways() && wm.contains(WritingMode::UPRIGHT);
+        let counterclockwise = used_wm.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR);
         let vertical = |line: &parley::Line<'_, blitz_dom::node::TextBrush>| {
             Some(
                 crate::text::VerticalLine::new(line, sideways, all_upright)
-                    .counterclockwise(wm.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR)),
+                    .counterclockwise(counterclockwise),
             )
         };
         // pyro: one positioned inline box's pass: its fragments, then its text.
@@ -5661,7 +5817,7 @@ impl ElementCx<'_, '_> {
         let passes = match self.context.highlight_ranges.get(&self.node.id).is_none()
             && text_layout.ellipsis.is_none()
             && text_layout.clamp.is_none()
-            && !wm.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR)
+            && !counterclockwise
         {
             true => self.positioned_passes(text_layout),
             false => Vec::new(),
@@ -5739,7 +5895,8 @@ impl ElementCx<'_, '_> {
             }
             let vertical = vertical(&line);
             let truncation = inline_size.and_then(|width| {
-                line_truncation_at(text_layout, &line, index, self.scale as f32, width, wraps(self.node))
+                let scrolled = scroll_truncation_offset(self.node.scroll_offset().y as f32, line.is_rtl(), self.scale as f32);
+                line_truncation_scrolled(text_layout, &line, index, self.scale as f32, width, wraps(self.node), scrolled)
             });
             draw_text_context.cut = truncation.as_ref().map(|truncation| truncation.cut);
             if highlight.is_none() { crate::text::stroke_text(
@@ -5765,12 +5922,8 @@ impl ElementCx<'_, '_> {
                 let offset = (x as f64, (line.metrics().baseline - baseline) as f64);
                 for ellipsis_line in ellipsis.lines() {
                     let ellipsis_vertical = vertical.map(|_| {
-                        crate::text::VerticalLine::new(
-                            &ellipsis_line,
-                            self.style.writing_mode.intersects(WritingMode::TEXT_SIDEWAYS | WritingMode::VERTICAL_SIDEWAYS),
-                            self.style.writing_mode.contains(WritingMode::UPRIGHT),
-                        )
-                        .counterclockwise(self.style.writing_mode.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR))
+                        crate::text::VerticalLine::new(&ellipsis_line, sideways, all_upright)
+                            .counterclockwise(counterclockwise)
                     });
                     crate::text::stroke_text(
                         scene,
@@ -5853,15 +6006,14 @@ impl ElementCx<'_, '_> {
         let unrounded = self.node.unrounded_layout();
         let content_width = unrounded.content_box_width() as f64;
         let content_height = unrounded.content_box_height() as f64;
-        let scroll = self.node.scroll_offset();
-        let left = pos.x + scroll.x + input_data.content_box_subpixel_offset.x as f64;
-        let top = pos.y + scroll.y + input_data.content_box_subpixel_offset.y as f64;
+        let left = pos.x + input_data.content_box_subpixel_offset.x as f64;
+        let top = pos.y + input_data.content_box_subpixel_offset.y as f64;
         // The block-axis offset of the first line: a single line is centred.
         let centred = |height: f32| {
             if input_data.is_multiline { 0.0 } else { ((content_width - height as f64 / s) / 2.0).max(0.0) }
         };
         let block_offset = centred(layout.height());
-        let sideways_lr = self.style.writing_mode.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR);
+        let sideways_lr = self.node.layout_data().writing_mode.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR);
         // The editor's scroll, in its logical device pixels.
         let scroll_offset = if self.node.is_focussed() { input_data.scroll_offset as f64 * s } else { 0.0 };
         let (scroll_x, scroll_y) = if input_data.is_multiline { (0.0, scroll_offset) } else { (scroll_offset, 0.0) };
@@ -6018,11 +6170,6 @@ impl ElementCx<'_, '_> {
             let subpixel_offset = input_data.content_box_subpixel_offset;
             // pyro: the value, placeholder and caret at the content box's layout-unit x, as
             // inline text (`fractional_text_x_of_node`).
-            // pyro: `pos` is the content box less the element's scroll offset, which this
-            // element's transform (scrolled for its content) applies already: the offset is added
-            // back, or `scrollLeft` moved a control's text twice (WPT css-overflow
-            // `scrollable-overflow-input-001`: 80px for 40).
-            let scroll = self.node.scroll_offset();
             let text_indent_px = if !input_data.is_multiline {
                 let ti = &self.style.get_inherited_text().text_indent;
                 if ti.hanging {
@@ -6035,8 +6182,8 @@ impl ElementCx<'_, '_> {
                 0.0
             };
             let content_origin = Point {
-                x: pos.x + scroll.x + text_indent_px + subpixel_offset.x as f64 + self.fractional_text_x_of_node() / self.scale,
-                y: pos.y + scroll.y + subpixel_offset.y as f64,
+                x: pos.x + text_indent_px + subpixel_offset.x as f64 + self.fractional_text_x_of_node() / self.scale,
+                y: pos.y + subpixel_offset.y as f64,
             };
             let pos = Point {
                 x: content_origin.x,
@@ -6706,9 +6853,11 @@ impl ElementCx<'_, '_> {
 
     fn draw_marker_gradient(&self, scene: &mut impl PaintScene, origin: Affine, width: f32, height: f32) {
         let rect = Rect::new(0.0, 0.0, f64::from(width) * self.scale, f64::from(height) * self.scale);
-        if let style::values::computed::Image::Image(color) = &self.style.get_list().list_style_image {
-            let color = color.resolve_to_absolute(&self.style.clone_color()).as_srgb_color();
-            scene.fill(peniko::Fill::NonZero, self.transform * origin, color, None, &rect);
+        if let style::values::computed::Image::Image(fallback) = &self.style.get_list().list_style_image {
+            if let Some(color) = &fallback.color {
+                let color = color.resolve_to_absolute(&self.style.clone_color()).as_srgb_color();
+                scene.fill(peniko::Fill::NonZero, self.transform * origin, color, None, &rect);
+            }
             return;
         }
         let Some(gradient) = self.marker_gradient() else { return };

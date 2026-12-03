@@ -231,7 +231,10 @@ fn resolve_layer(
         if node.is_element()
             && let Some(style) = style_of(id)
         {
-            if color.is_none() && doc.style_declares(&style, &[LonghandId::Color]) {
+            if color.is_none()
+                && doc.style_declares(&style, &[LonghandId::Color])
+                && !doc.style_declares_inherit(&style, LonghandId::Color)
+            {
                 color = Some(style.clone());
             }
             if background.is_none() && doc.style_declares(&style, &[LonghandId::BackgroundColor]) {
@@ -420,6 +423,42 @@ struct Piece {
 }
 
 /// The highlighted stretches of `line` (`ranges`: each a highlight's index and bytes of the
+fn lca_node(doc: &BaseDocument, mut a: NodeId, mut b: NodeId) -> NodeId {
+    if a == b {
+        return a;
+    }
+    let depth = |mut id: NodeId| {
+        let mut d = 0usize;
+        while let Some(p) = doc.get_node(id).and_then(|n| n.parent) {
+            id = p;
+            d += 1;
+        }
+        d
+    };
+    let (mut da, mut db) = (depth(a), depth(b));
+    while da > db {
+        let Some(p) = doc.get_node(a).and_then(|n| n.parent) else { break };
+        a = p;
+        da -= 1;
+    }
+    while db > da {
+        let Some(p) = doc.get_node(b).and_then(|n| n.parent) else { break };
+        b = p;
+        db -= 1;
+    }
+    while a != b {
+        let (Some(pa), Some(pb)) = (
+            doc.get_node(a).and_then(|n| n.parent),
+            doc.get_node(b).and_then(|n| n.parent),
+        ) else {
+            break;
+        };
+        a = pa;
+        b = pb;
+    }
+    a
+}
+
 /// layout's text), in visual order; atoms of one run next to each other with the same highlights
 /// make one.
 fn line_pieces(
@@ -441,10 +480,29 @@ fn line_pieces(
         true => (metrics.inline_min_coord + hang, metrics.inline_min_coord + metrics.advance),
         false => (metrics.inline_min_coord, metrics.inline_min_coord + metrics.advance - hang),
     };
+    let mut prev_selected: Option<(NodeId, u32, f32, f32, f32)> = None;
+    let push_piece = |pieces: &mut SmallVec<[Piece; 4]>, x0: f32, x1: f32, top: f32, bottom: f32, mask: u32, backgrounds: SmallVec<[Color; 2]>| {
+        match pieces.last_mut() {
+            Some(last) if (last.x1 - x0).abs() < 0.01 && last.mask == mask && last.backgrounds == backgrounds => {
+                last.x1 = x1;
+                last.top = last.top.min(top);
+                last.bottom = last.bottom.max(bottom);
+            }
+            _ => pieces.push(Piece { x0, x1, top, bottom, mask, backgrounds }),
+        }
+    };
     for item in line.items() {
-        let PositionedLayoutItem::GlyphRun(glyph_run) = item else { continue };
+        let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+            if let PositionedLayoutItem::InlineBox(ib) = item
+                && ib.width > 0.0
+            {
+                prev_selected = None;
+            }
+            continue;
+        };
         let run_range = glyph_run.run().text_range();
         if !ranges.iter().any(|&(_, start, end)| run_range.end > start && run_range.start < end) {
+            prev_selected = None;
             continue;
         }
         let node_id = glyph_run.style().brush.id;
@@ -476,15 +534,30 @@ fn line_pieces(
                 (pen, pen + advance)
             };
             if mask != 0 && ax1 > ax0 {
-                let (backgrounds, _) = cache.stack(doc, node_id, mask);
-                match pieces.last_mut() {
-                    Some(last) if (last.x1 - ax0).abs() < 0.01 && last.mask == mask && last.backgrounds == backgrounds => {
-                        last.x1 = ax1;
-                        last.top = last.top.min(top);
-                        last.bottom = last.bottom.max(bottom);
+                // pyro: inter-item letter-spacing gap between two selected atoms belongs to their
+                // lowest common ancestor element (CSS Pseudo 4 § 3.4; WPT selection-intercharacter-011/012).
+                if let Some((prev_node, prev_mask, prev_x1, prev_top, prev_bottom)) = prev_selected
+                    && ax0 > prev_x1 + 0.01
+                {
+                    let mut gap_mask = prev_mask & mask;
+                    if gap_mask != 0 {
+                        let lca = lca_node(doc, prev_node, node_id);
+                        for layer in 0..cache.layers.len() {
+                            if gap_mask & (1 << layer) != 0 && cache.layer_style(doc, lca, layer).is_none() {
+                                gap_mask &= !(1 << layer);
+                            }
+                        }
+                        if gap_mask != 0 {
+                            let (gap_bg, _) = cache.stack(doc, lca, gap_mask);
+                            push_piece(&mut pieces, prev_x1, ax0, prev_top.min(top), prev_bottom.max(bottom), gap_mask, gap_bg);
+                        }
                     }
-                    _ => pieces.push(Piece { x0: ax0, x1: ax1, top, bottom, mask, backgrounds }),
                 }
+                let (backgrounds, _) = cache.stack(doc, node_id, mask);
+                push_piece(&mut pieces, ax0, ax1, top, bottom, mask, backgrounds);
+                prev_selected = Some((node_id, mask, ax1, top, bottom));
+            } else if advance > 0.0 {
+                prev_selected = None;
             }
             pen += advance;
             index += count;

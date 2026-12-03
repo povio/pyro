@@ -786,6 +786,8 @@ impl ShapedText {
         // pyro: the glyphs' positions shaped top to bottom (`ShapeOptions::vertical_upright`),
         // in place of `glyph_buffer`'s.
         vertical: Option<&[harfrust::GlyphPosition]>,
+        // pyro: vertical offset added to each glyph (synthetic `font-variant-position`).
+        y_shift: f32,
     ) -> RunMetrics {
         debug_assert_eq!(
             range.char_range.len(),
@@ -894,6 +896,7 @@ impl ShapedText {
                 &mut self.shaped_clusters,
                 &mut self.glyphs,
                 scale_factor,
+                y_shift,
                 glyph_infos.iter(),
                 glyph_positions.iter(),
                 &self.characters,
@@ -904,6 +907,7 @@ impl ShapedText {
                 &mut self.shaped_clusters,
                 &mut self.glyphs,
                 scale_factor,
+                y_shift,
                 glyph_infos.iter().rev(),
                 glyph_positions.iter().rev(),
                 &self.characters,
@@ -1005,6 +1009,7 @@ fn process_shaped_clusters<'a>(
     shaped_clusters: &mut Vec<ShapedCluster>,
     glyphs: &mut Vec<Glyph>,
     scale_factor: f32,
+    y_shift: f32,
     glyph_infos: impl Iterator<Item = &'a harfrust::GlyphInfo>,
     glyph_positions: impl Iterator<Item = &'a harfrust::GlyphPosition>,
     characters: &[Character],
@@ -1107,7 +1112,7 @@ fn process_shaped_clusters<'a>(
             id: glyph_info.glyph_id,
             x: (glyph_pos.x_offset as f32) * scale_factor,
             // Convert from font space (Y-up) to layout space (Y-down)
-            y: -(glyph_pos.y_offset as f32) * scale_factor,
+            y: -(glyph_pos.y_offset as f32) * scale_factor + y_shift,
             advance: (glyph_pos.x_advance as f32) * scale_factor,
         };
         // pyro: an opening bracket that the line breaker may trim at a line's start keeps its
@@ -1236,6 +1241,8 @@ mod tests {
                 features: &[],
                 variations: &[],
                 face_size_adjust: true,
+                font_size_adjust: None,
+                variant_position: None,
                 auto_opsz: false,
                 language_override: None,
                 spacing_trim: Default::default(),
@@ -1404,6 +1411,8 @@ mod tests {
                     features: &[],
                     variations: &[],
                     face_size_adjust: true,
+                font_size_adjust: None,
+                variant_position: None,
                     auto_opsz: false,
                     language_override: None,
                     spacing_trim: Default::default(),
@@ -1422,6 +1431,8 @@ mod tests {
                     features: &[],
                     variations: &[],
                     face_size_adjust: true,
+                font_size_adjust: None,
+                variant_position: None,
                     auto_opsz: false,
                     language_override: None,
                     spacing_trim: Default::default(),

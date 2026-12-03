@@ -61,9 +61,9 @@ pub enum GenericImage<G, ImageUrl, Color, Percentage, Resolution, Filter> {
     /// A `light-dark()` function.
     LightDark(Box<GenericLightDark<Self>>),
 
-    /// An `image(<color>)` function.
+    /// An `image(<image-src>*, <color>?)` function.
     #[css(function)]
-    Image(#[value_info(skip)] Box<Color>),
+    Image(#[value_info(skip)] Box<GenericImageFallback<Self, Color>>),
 
     /// pyro: a `filter(<image>, <filter-value-list>)` function: the image with the filters
     /// applied. <https://drafts.fxtf.org/filter-effects-1/#FilterCSSImageValue>
@@ -72,6 +72,17 @@ pub enum GenericImage<G, ImageUrl, Color, Percentage, Resolution, Filter> {
 }
 
 pub use self::GenericImage as Image;
+
+/// pyro: the arguments of an `image()` function: zero or more fallback images, and an optional
+/// fallback color at the end. <https://drafts.csswg.org/css-images-3/#image-notation>
+#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToComputedValue, ToResolvedValue, ToShmem)]
+#[repr(C)]
+pub struct GenericImageFallback<Image, Color> {
+    /// The candidate images, in fallback order.
+    pub images: crate::OwnedSlice<Image>,
+    /// The optional solid-color fallback at the end.
+    pub color: Option<Color>,
+}
 
 /// pyro: the arguments of a `filter()` image.
 /// <https://drafts.fxtf.org/filter-effects-1/#FilterCSSImageValue>
@@ -476,9 +487,22 @@ where
                 serialize_atom_identifier(id, dest)?;
                 dest.write_char(')')
             },
-            Image::Image(ref color) => {
+            Image::Image(ref fallback) => {
                 dest.write_str("image(")?;
-                color.to_css(dest)?;
+                let mut first = true;
+                for image in fallback.images.iter() {
+                    if !first {
+                        dest.write_str(", ")?;
+                    }
+                    first = false;
+                    image.to_css(dest)?;
+                }
+                if let Some(ref color) = fallback.color {
+                    if !first {
+                        dest.write_str(", ")?;
+                    }
+                    color.to_css(dest)?;
+                }
                 dest.write_char(')')
             },
             Image::ImageSet(ref is) => is.to_css(dest),

@@ -928,7 +928,12 @@ impl ToCss for NonTSPseudoClass {
         use self::NonTSPseudoClass::*;
         if let Lang(ref lang) = *self {
             dest.write_str(":lang(")?;
-            serialize_identifier(lang, dest)?;
+            for (i, range) in lang.split(',').enumerate() {
+                if i != 0 {
+                    dest.write_str(", ")?;
+                }
+                serialize_identifier(range, dest)?;
+            }
             return dest.write_char(')');
         }
         if let Dir(ref dir) = *self {
@@ -1264,8 +1269,13 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
         let pseudo_class = match_ignore_ascii_case! { &name,
             // pyro: `:lang()` and `:dir()` are not tree-structural, so they may follow `::part()`
             // as Chrome allows (WPT css/selectors/parsing `parse-part`, invalidation `part-lang`).
+            // Selectors 4 takes a comma-separated list of language ranges (`:lang(de, nl, fr)`,
+            // `:lang("fr", "nl", "de")`), stored comma-joined (WPT selectors-4 `lang-011`/`lang-012`).
             "lang" => {
-                NonTSPseudoClass::Lang(parser.expect_ident_or_string()?.as_ref().into())
+                let ranges = parser.parse_comma_separated(|p| -> Result<String, ParseError> {
+                    Ok(p.expect_ident_or_string()?.as_ref().to_owned())
+                })?;
+                NonTSPseudoClass::Lang(ranges.join(",").into())
             },
             "state" => {
                 let result = AtomIdent::from(parser.expect_ident()?.as_ref());

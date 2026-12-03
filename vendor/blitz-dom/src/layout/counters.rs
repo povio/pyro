@@ -785,12 +785,23 @@ fn reversed_initial(doc: &BaseDocument, node: NodeId, name: &Atom, siblings: boo
         || (siblings && doc.nodes[node].parent.is_some_and(|parent| {
             let siblings = &doc.nodes[parent].children;
             let at = siblings.iter().position(|&id| id == node).map_or(siblings.len(), |at| at + 1);
+            // pyro: a following sibling that resets the counter again replaces the instance
+            // (`Walk::reset`): the scope ends there (WPT css-lists `foo-counter-reversed-006d`).
             siblings[at..]
                 .iter()
+                .take_while(|&&sibling| !resets_counter(doc, sibling, name))
                 .any(|&sibling| scan_reversed_element(doc, sibling, name, &mut num, &mut last, false))
         }));
     let _ = done;
     num.saturating_add(last)
+}
+
+/// pyro: whether the element `node` generates a box that resets the counter `name`.
+fn resets_counter(doc: &BaseDocument, node: NodeId, name: &Atom) -> bool {
+    doc.nodes[node].primary_styles().is_some_and(|style| {
+        style.clone_display() != Display::None
+            && style.get_counters().counter_reset.iter().any(|pair| pair.name.0 == *name)
+    })
 }
 
 /// `true` when a box that sets the counter ended the scan.

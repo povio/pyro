@@ -293,6 +293,19 @@ impl ElementCx<'_, '_> {
         if x1 - x0 <= 2.0 * track_inset || thickness <= 0.0 {
             return;
         }
+        let pseudo_bg = |pseudo: style::selector_parser::PseudoElement| -> Option<Color> {
+            let style = self.context.dom.matched_pseudo_element_style(self.node.id, &pseudo)?;
+            let bg = style
+                .get_background()
+                .background_color
+                .resolve_to_absolute(&style.clone_color())
+                .as_srgb_color();
+            (bg.components[3] > 0.0).then_some(bg)
+        };
+        let track_override = pseudo_bg(style::selector_parser::PseudoElement::SliderTrack);
+        let fill_override = pseudo_bg(style::selector_parser::PseudoElement::SliderFill);
+        let thumb_override = (name == "input").then(|| pseudo_bg(style::selector_parser::PseudoElement::SliderThumb)).flatten();
+
         let thumb_x = |share: Option<f64>| {
             share.map(|share| if name == "input" { x0 + 8.0 + share * (x1 - x0 - 16.0).max(0.0) } else { x0 + share * (x1 - x0) })
         };
@@ -303,10 +316,10 @@ impl ElementCx<'_, '_> {
             match name {
                 "progress" => {
                     let bar = kurbo::Rect::new(0.0, 0.0, length, thickness);
-                    scene.fill(Fill::NonZero, transform, Color::from_rgba8(0x80, 0x80, 0x80, 255), None, &bar);
+                    scene.fill(Fill::NonZero, transform, track_override.unwrap_or(Color::from_rgba8(0x80, 0x80, 0x80, 255)), None, &bar);
                     if let Some(share) = share {
                         let value = kurbo::Rect::new(0.0, 0.0, length * share, thickness);
-                        scene.fill(Fill::NonZero, transform, Color::from_rgba8(0, 0x80, 0, 255), None, &value);
+                        scene.fill(Fill::NonZero, transform, fill_override.unwrap_or(Color::from_rgba8(0, 0x80, 0, 255)), None, &value);
                     }
                 }
                 "meter" => {
@@ -320,26 +333,50 @@ impl ElementCx<'_, '_> {
                             .with_stops([(0.0, a), (0.2, b), (0.45, c), (0.55, c), (1.0, a)].as_slice())
                     };
                     let bar = kurbo::Rect::new(0.0, y0, length, y1);
-                    scene.fill(Fill::NonZero, transform, &gradient([0xdddddd, 0xeeeeee, 0xcccccc]), None, &bar);
-                    let stops = if fill == Color::from_rgba8(0x10, 0x7c, 0x10, 255) {
-                        [0xaadd77, 0xcceeaa, 0x77aa33]
-                    } else if fill == Color::from_rgba8(0xff, 0xb9, 0x00, 255) {
-                        [0xffee77, 0xffffcc, 0xddbb33]
+                    if let Some(c) = track_override {
+                        scene.fill(Fill::NonZero, transform, c, None, &bar);
                     } else {
-                        [0xff7777, 0xffcccc, 0xdd4444]
-                    };
+                        scene.fill(Fill::NonZero, transform, &gradient([0xdddddd, 0xeeeeee, 0xcccccc]), None, &bar);
+                    }
                     let value = kurbo::Rect::new(0.0, y0, length * share.unwrap_or(0.0), y1);
-                    scene.fill(Fill::NonZero, transform, &gradient(stops), None, &value);
+                    if let Some(c) = fill_override {
+                        scene.fill(Fill::NonZero, transform, c, None, &value);
+                    } else {
+                        let stops = if fill == Color::from_rgba8(0x10, 0x7c, 0x10, 255) {
+                            [0xaadd77, 0xcceeaa, 0x77aa33]
+                        } else if fill == Color::from_rgba8(0xff, 0xb9, 0x00, 255) {
+                            [0xffee77, 0xffffcc, 0xddbb33]
+                        } else {
+                            [0xff7777, 0xffcccc, 0xdd4444]
+                        };
+                        scene.fill(Fill::NonZero, transform, &gradient(stops), None, &value);
+                    }
                 }
                 _ => {
+                    let half = 4.0f64.min(thickness / 2.0);
+                    let track_rect = kurbo::Rect::new(x0 + track_inset, mid - half, x1 - track_inset, mid + half);
+                    if let Some(c) = track_override {
+                        scene.fill(Fill::NonZero, transform, c, None, &track_rect);
+                    }
+                    if let Some(c) = fill_override
+                        && let Some(end) = thumb_x(share)
+                    {
+                        let end = end.clamp(track_rect.x0, track_rect.x1);
+                        if end > track_rect.x0 {
+                            let value = kurbo::Rect::new(track_rect.x0, track_rect.y0, end, track_rect.y1);
+                            scene.fill(Fill::NonZero, transform, c, None, &value);
+                        }
+                    }
                     if let Some(x) = thumb_x(share) {
                         let radius = 8.0f64.min(thickness / 2.0);
-                        scene.fill(Fill::NonZero, transform, fill, None, &Circle::new(Point::new(x, mid), radius));
+                        scene.fill(Fill::NonZero, transform, thumb_override.unwrap_or(fill), None, &Circle::new(Point::new(x, mid), radius));
                     }
                 }
             }
             return;
         }
+        let track = track_override.unwrap_or(track);
+        let fill = fill_override.unwrap_or(fill);
         let half = 4.0f64.min(thickness / 2.0);
         let track_rect = kurbo::Rect::new(x0 + track_inset, mid - half, x1 - track_inset, mid + half);
         let pill = track_rect.to_rounded_rect(half);
@@ -400,7 +437,7 @@ impl ElementCx<'_, '_> {
             }
             if let Some(x) = thumb_x {
                 let radius = 8.0f64.min(thickness / 2.0);
-                scene.fill(Fill::NonZero, transform, fill, None, &Circle::new(Point::new(x, mid), radius));
+                scene.fill(Fill::NonZero, transform, thumb_override.unwrap_or(fill), None, &Circle::new(Point::new(x, mid), radius));
             }
         }
     }

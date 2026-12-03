@@ -652,7 +652,7 @@ pub fn compute_block_layout(
         || contain.establishes_independent_formatting_context()
         || style.establishes_independent_formatting_context();
     let aspect_ratio = style.aspect_ratio();
-    let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
+    let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis)) + inputs.extra_padding;
     let border = style.border().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let padding_border_size = (padding + border).sum_axes();
     let box_sizing_adjustment =
@@ -1088,6 +1088,7 @@ fn compute_inner(
                 parent_size: parent,
                 available_space: Size { width: AvailableSpace::Definite(width), height: AvailableSpace::MaxContent },
                 vertical_margins_are_collapsible: Line::FALSE,
+                extra_padding: Rect::ZERO,
             },
         );
         let (margin_top, margin_bottom) = (margin.top.unwrap_or(0.0), margin.bottom.unwrap_or(0.0));
@@ -1609,7 +1610,15 @@ fn generate_item_list(
                 float,
                 #[cfg(feature = "float_layout")]
                 // pyro: see `LayoutBlockContainer::block_child_clears_floats`.
-                clear: if tree.block_child_clears_floats(child_node_id) { Clear::Both } else { child_style.clear() },
+                clear: if tree.block_child_clears_floats(child_node_id) {
+                    Clear::Both
+                } else {
+                    match (child_style.clear(), tree.block_child_run_in_clear(child_node_id)) {
+                        (Clear::Both, _) | (_, Clear::Both) | (Clear::Left, Clear::Right) | (Clear::Right, Clear::Left) => Clear::Both,
+                        (Clear::None, other) | (other, Clear::None) => other,
+                        (a, _) => a,
+                    }
+                },
                 size_style: child_style.size(),
                 // pyro: a height the aspect ratio gives is the item's own layout's to settle
                 // (its content can make it taller): it is not handed down as known.
@@ -2517,6 +2526,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                 parent_size,
                 available_space: available_space.map_width(|_| AvailableSpace::Definite(stretch_width)),
                 vertical_margins_are_collapsible: if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE },
+                extra_padding: Rect::ZERO,
             };
 
             let mut y_margin_offset: f32 = 0.0;

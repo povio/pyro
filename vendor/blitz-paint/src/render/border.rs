@@ -822,7 +822,7 @@ impl ElementCx<'_, '_> {
         // The round dots already in `path`: two dotted sides share their corner's dot, which
         // must be in the path once (twice, its edge came out bolder).
         let mut dots = Vec::new();
-        for (edge, style) in sides {
+        for (i, &(edge, style)) in sides.iter().enumerate() {
             let width = self.edge_width(edge);
             if style.none_or_hidden() || width <= 0.0 {
                 continue;
@@ -839,7 +839,25 @@ impl ElementCx<'_, '_> {
                         Edge::Left => (Point::new(bb.x0, bb.y0), Vec2::new(0.0, 1.0), Vec2::new(1.0, 0.0), bb.height()),
                         Edge::Right => (Point::new(bb.x1, bb.y0), Vec2::new(0.0, 1.0), Vec2::new(-1.0, 0.0), bb.height()),
                     };
-                    straight_side_marks(&mut path, &mut dots, style, origin, (along, across), (length, width), self.scale, None);
+                    let (before_edge, before_style) = sides[(i + 3) % 4];
+                    let (after_edge, after_style) = sides[(i + 1) % 4];
+                    let is_mitred = |n_edge: Edge, n_style: BorderStyle| {
+                        !n_style.none_or_hidden() && self.edge_width(n_edge) > 0.0 && n_style != style
+                    };
+                    let miter_before = is_mitred(before_edge, before_style);
+                    let miter_after = is_mitred(after_edge, after_style);
+                    if !miter_before && !miter_after {
+                        straight_side_marks(&mut path, &mut dots, style, origin, (along, across), (length, width), self.scale, None);
+                    } else {
+                        let mut marks = BezPath::new();
+                        straight_side_marks(&mut marks, &mut Vec::new(), style, origin, (along, across), (length, width), self.scale, None);
+                        // Clip the straight-side marks to the side's mitered trapezoid so they
+                        // don't protrude into adjacent sides of a different border-style.
+                        let clip = self.frame.border_edge_shape(edge);
+                        use crate::kurbo_css::contoured::{boolean, flatten};
+                        let shapes = [flatten(&marks), flatten(&clip)];
+                        path.extend(&boolean(&shapes, |inside| inside[0] && inside[1]));
+                    }
                 }
                 _ => path.extend(&self.frame.border_edge_shape(edge)),
             }

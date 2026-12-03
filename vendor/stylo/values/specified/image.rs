@@ -268,7 +268,7 @@ impl Image {
             "paint" => Self::PaintWorklet(Box::new(<PaintWorklet>::parse_args(context, input)?)),
             "cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(CrossFade::parse_args(context, input, cors_mode, flags)?)),
             "-webkit-cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(CrossFade::parse_webkit_args(context, input, cors_mode, flags)?)),
-            "image" => Self::Image(Box::new(Color::parse(context, input)?)),
+            "image" => Self::Image(Box::new(Self::parse_image_args(context, input, cors_mode)?)),
             // pyro: `filter(<image>, <filter-value-list>)`.
             "filter" if !flags.contains(ParseImageFlags::FORBID_FILTER) => {
                 Self::Filter(Box::new(Self::parse_filter_args(context, input, cors_mode, flags)?))
@@ -289,6 +289,45 @@ impl Image {
 }
 
 impl Image {
+    /// pyro: the arguments of `image()`: `[ <image-src> , ]* [ <image-src> | <color> ]`
+    /// where `<image-src> = <url> | <string>`.
+    fn parse_image_args(
+        context: &ParserContext,
+        input: &mut Parser,
+        cors_mode: CorsMode,
+    ) -> Result<generic::GenericImageFallback<Self, Color>, ParseError> {
+        let mut images = Vec::new();
+        let mut color = None;
+        loop {
+            let start = input.position().byte_index();
+            if let Ok(url) = input.try_parse(|i| SpecifiedUrl::parse_with_cors_mode(context, i, cors_mode)) {
+                images.push(generic::Image::Url(url));
+            } else if let Ok(s) = input.try_parse(|i| i.expect_string().map(|s| s.as_ref().to_owned())) {
+                let end = input.position().byte_index();
+                images.push(generic::Image::Url(SpecifiedUrl::parse_from_string(
+                    s.into(),
+                    start,
+                    end,
+                    context,
+                    cors_mode,
+                )?));
+            } else {
+                color = Some(Color::parse(context, input)?);
+                break;
+            }
+            if input.try_parse(|i| i.expect_comma()).is_err() {
+                break;
+            }
+        }
+        if images.is_empty() && color.is_none() {
+            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
+        }
+        Ok(generic::GenericImageFallback {
+            images: images.into(),
+            color,
+        })
+    }
+
     /// pyro: the arguments of `filter()`: an image (a string is a URL), a comma, then one or more
     /// filter functions. <https://drafts.fxtf.org/filter-effects-1/#FilterCSSImageValue>
     fn parse_filter_args(

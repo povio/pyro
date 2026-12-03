@@ -43,6 +43,16 @@ impl ToCss for Color {
                 c.to_css(dest)?;
                 dest.write_char(')')
             },
+            Self::ColorLayers(ref layers) => {
+                dest.write_str("color-layers(")?;
+                for (i, layer) in layers.iter().enumerate() {
+                    if i > 0 {
+                        dest.write_str(", ")?;
+                    }
+                    layer.to_css(dest)?;
+                }
+                dest.write_char(')')
+            },
         }
     }
 }
@@ -109,6 +119,41 @@ impl Color {
                 let bg_color = c.resolve_to_absolute(current_color);
                 Self::resolve_contrast_color(&bg_color)
             },
+            Self::ColorLayers(ref layers) => {
+                let resolved: Vec<AbsoluteColor> = layers
+                    .iter()
+                    .map(|c| c.resolve_to_absolute(current_color))
+                    .collect();
+                Self::resolve_color_layers(&resolved)
+            },
+        }
+    }
+
+    /// Composite `layers` (top-first) using normal sRGB source-over compositing.
+    pub fn resolve_color_layers(layers: &[AbsoluteColor]) -> AbsoluteColor {
+        use crate::color::ColorSpace;
+        let mut acc = [0.0f32; 4];
+        for color in layers.iter().rev() {
+            let srgb = color.to_color_space(ColorSpace::Srgb);
+            let [r, g, b, a] = srgb.raw_components();
+            let (r, g, b) = (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
+            let a = a.clamp(0.0, 1.0);
+            let inv_a = 1.0 - a;
+            acc[0] = r * a + acc[0] * inv_a;
+            acc[1] = g * a + acc[1] * inv_a;
+            acc[2] = b * a + acc[2] * inv_a;
+            acc[3] = a + acc[3] * inv_a;
+        }
+        if acc[3] > 0.0 {
+            AbsoluteColor::new(
+                ColorSpace::Srgb,
+                acc[0] / acc[3],
+                acc[1] / acc[3],
+                acc[2] / acc[3],
+                acc[3],
+            )
+        } else {
+            AbsoluteColor::TRANSPARENT_BLACK
         }
     }
 

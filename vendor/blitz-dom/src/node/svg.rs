@@ -496,6 +496,8 @@ impl crate::BaseDocument {
         }
         let root = root?;
         let source = self.with_svg_sprites(root.svg_source());
+        let source = with_root_attrs(&source, &[("width", "100%".to_string()), ("height", "100%".to_string())])
+            .unwrap_or(source);
         // pyro: `content` in a group anyrender_svg knows a box's reference by (its masks of
         // opaque shapes are drawn as the shapes).
         let document = format!(
@@ -608,7 +610,7 @@ fn with_target(source: &str, fragment: &str) -> Option<String> {
 }
 
 /// Whether a URL fragment is an SVG view specification (`svgView(...)`, spaces allowed inside).
-fn is_svg_view_fragment(fragment: &str) -> bool {
+pub(crate) fn is_svg_view_fragment(fragment: &str) -> bool {
     decoded_fragment(fragment).trim_start().starts_with("svgView(")
 }
 
@@ -626,7 +628,7 @@ fn decoded_fragment(fragment: &str) -> String {
 /// negative size too; one of no size disables rendering, as it does on an element), an unknown
 /// attribute, or anything after the `)` but a time segment (`&t=...`), makes the whole fragment
 /// invalid: `None`, the document as it is, like Chromium.
-fn with_svg_view(source: &str, fragment: &str) -> Option<String> {
+pub(crate) fn with_svg_view(source: &str, fragment: &str) -> Option<String> {
     let fragment = decoded_fragment(fragment);
     let rest = fragment.trim_start().strip_prefix("svgView(")?;
     // The `)` that closes `svgView(`: parentheses of the attributes nest inside it.
@@ -752,7 +754,7 @@ fn with_root_size(source: &str, width: f32, height: f32) -> Option<String> {
 
 /// pyro: `source` (an SVG document whose root is `<svg`) with the root's attributes named in
 /// `attrs` set to their values there (first, in that order); its other attributes are kept.
-fn with_root_attrs(source: &str, set: &[(&str, String)]) -> Option<String> {
+pub(crate) fn with_root_attrs(source: &str, set: &[(&str, String)]) -> Option<String> {
     root_attrs_replaced(source, set, &[])
 }
 

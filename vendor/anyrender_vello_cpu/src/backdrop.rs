@@ -173,33 +173,61 @@ impl VelloCpuScenePainter {
         if shown.is_empty() {
             return;
         }
-        let region = plan.source_region(shown);
-        let out = boxed.intersect(region);
-        let backdrop = self.render_commands(&commands[start..i], out, transform);
-        let input = if region == out { backdrop.clone() } else { mirrored(&backdrop, out, region) };
-        let mut sources: Vec<Option<Pixmap>> = Vec::new();
-        if plan.reads_images() && end > i + 1 {
-            let mut j = i + 1;
-            while j < end {
-                let sub_end = crate::scene::matching_pop(commands, j);
-                if let RenderCommand::PushLayer(sub) = &commands[j]
-                    && let Some(k) = sub.filter.as_deref().and_then(crate::graph::image_source_marker)
-                    && k < 64
-                {
-                    if sources.len() <= k {
-                        sources.resize_with(k + 1, || None);
-                    }
-                    sources[k] = Some(self.render_commands(&commands[j + 1..sub_end], region, transform));
-                }
-                j = sub_end + 1;
-            }
-        }
         let ctx_to_frame = self.frame_to_ctx.inverse();
-        let mut images: Vec<(Arc<Pixmap>, Affine)> = plan
-            .render(input, &sources, region, None)
-            .into_iter()
-            .map(|image| (Arc::new(image.pixels), ctx_to_frame * image.transform))
-            .collect();
+        let (out, backdrop, mut images): (PixelRect, Pixmap, Vec<(Arc<Pixmap>, Affine)>) = if plan.is_uniform_backdrop_blur(boxed) {
+            let out = boxed.intersect(self.bounds());
+            let backdrop = self.render_commands(&commands[start..i], out, transform);
+            let data = backdrop.data();
+            let count = data.len() as u64;
+            let (mut r, mut g, mut b, mut a) = (0u64, 0u64, 0u64, 0u64);
+            for p in data {
+                r += u64::from(p.r);
+                g += u64::from(p.g);
+                b += u64::from(p.b);
+                a += u64::from(p.a);
+            }
+            let mut mean = Pixmap::new(1, 1);
+            if count > 0 {
+                let half = count / 2;
+                let dst = mean.data_as_u8_slice_mut();
+                dst[0] = ((r + half) / count) as u8;
+                dst[1] = ((g + half) / count) as u8;
+                dst[2] = ((b + half) / count) as u8;
+                dst[3] = ((a + half) / count) as u8;
+            }
+            let placement = ctx_to_frame
+                * Affine::translate((f64::from(shown.x0), f64::from(shown.y0)))
+                * Affine::scale_non_uniform(f64::from(shown.width()), f64::from(shown.height()));
+            (out, backdrop, vec![(Arc::new(mean), placement)])
+        } else {
+            let region = plan.source_region(shown);
+            let out = boxed.intersect(region);
+            let backdrop = self.render_commands(&commands[start..i], out, transform);
+            let input = if region == out { backdrop.clone() } else { mirrored(&backdrop, out, region) };
+            let mut sources: Vec<Option<Pixmap>> = Vec::new();
+            if plan.reads_images() && end > i + 1 {
+                let mut j = i + 1;
+                while j < end {
+                    let sub_end = crate::scene::matching_pop(commands, j);
+                    if let RenderCommand::PushLayer(sub) = &commands[j]
+                        && let Some(k) = sub.filter.as_deref().and_then(crate::graph::image_source_marker)
+                        && k < 64
+                    {
+                        if sources.len() <= k {
+                            sources.resize_with(k + 1, || None);
+                        }
+                        sources[k] = Some(self.render_commands(&commands[j + 1..sub_end], region, transform));
+                    }
+                    j = sub_end + 1;
+                }
+            }
+            let images = plan
+                .render(input, &sources, region, None)
+                .into_iter()
+                .map(|image| (Arc::new(image.pixels), ctx_to_frame * image.transform))
+                .collect();
+            (out, backdrop, images)
+        };
         // A backdrop of one colour (a flat background, filtered) is drawn as that colour: a fill of
         // one colour costs less than an image, and vello_cpu's u8 compositing rounds an image under
         // a clip a level apart from one without (a masked backdrop in an `overflow: hidden` box).

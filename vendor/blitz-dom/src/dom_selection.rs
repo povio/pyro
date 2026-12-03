@@ -237,6 +237,37 @@ impl BaseDocument {
         false
     }
 
+    /// pyro: whether `style` explicitly declares `inherit` (or `unset` for an inherited property
+    /// like `color`) on `longhand`.
+    pub fn style_declares_inherit(
+        &self,
+        style: &style::properties::ComputedValues,
+        longhand: style::properties::LonghandId,
+    ) -> bool {
+        use style::properties::{CSSWideKeyword, PropertyDeclaration, PropertyDeclarationId};
+        use style::stylesheets::Origin;
+        let guard = self.guard.read();
+        for node in style.rules().self_and_ancestors() {
+            if node.cascade_level().origin().origin() == Origin::UserAgent {
+                continue;
+            }
+            let Some(source) = node.style_source() else { continue };
+            let Some((declaration, _)) = source.read(&guard).get(PropertyDeclarationId::Longhand(longhand)) else {
+                continue;
+            };
+            return match declaration {
+                PropertyDeclaration::CSSWideKeyword(wide) => match wide.keyword {
+                    CSSWideKeyword::RevertLayer | CSSWideKeyword::RevertRule => continue,
+                    CSSWideKeyword::Inherit => true,
+                    CSSWideKeyword::Unset => longhand.inherited(),
+                    _ => false,
+                },
+                _ => false,
+            };
+        }
+        false
+    }
+
     /// pyro: the CSS text of the author or user declaration of `longhand` that `style`'s rules
     /// give (the highest priority one), `None` without one or for a CSS-wide keyword.
     pub(crate) fn declared_css(

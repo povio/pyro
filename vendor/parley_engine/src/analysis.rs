@@ -1128,21 +1128,46 @@ pub fn removes_segment_break(before: char, after: char) -> bool {
         let width = CodePointMapData::<EastAsianWidth>::new().get(ch);
         matches!(width, EastAsianWidth::Fullwidth | EastAsianWidth::Wide | EastAsianWidth::Halfwidth)
             && CodePointMapData::<Script>::new().get(ch) != Script::Hangul
+            && CodePointMapData::<GeneralCategory>::new().get(ch) != GeneralCategory::CurrencySymbol
+    };
+    let is_punct = |cat: GeneralCategory| {
+        matches!(
+            cat,
+            GeneralCategory::ConnectorPunctuation
+                | GeneralCategory::DashPunctuation
+                | GeneralCategory::OpenPunctuation
+                | GeneralCategory::ClosePunctuation
+                | GeneralCategory::InitialPunctuation
+                | GeneralCategory::FinalPunctuation
+                | GeneralCategory::OtherPunctuation
+        )
     };
     let punctuation = |ch: char| {
-        east_asian(ch)
+        ch == '\u{3000}'
+            || (east_asian(ch)
+                && (ch == '\u{FF5E}'
+                    || is_punct(CodePointMapData::<GeneralCategory>::new().get(ch))))
+    };
+    let ambiguous_punct_with_cjk = |a: char, b: char| {
+        let width_a = CodePointMapData::<EastAsianWidth>::new().get(a);
+        if width_a != EastAsianWidth::Ambiguous {
+            return false;
+        }
+        let cat_a = CodePointMapData::<GeneralCategory>::new().get(a);
+        if !is_punct(cat_a) {
+            return false;
+        }
+        east_asian(b)
             && matches!(
-                CodePointMapData::<GeneralCategory>::new().get(ch),
-                GeneralCategory::ConnectorPunctuation
-                    | GeneralCategory::DashPunctuation
-                    | GeneralCategory::OpenPunctuation
-                    | GeneralCategory::ClosePunctuation
-                    | GeneralCategory::InitialPunctuation
-                    | GeneralCategory::FinalPunctuation
-                    | GeneralCategory::OtherPunctuation
+                CodePointMapData::<Script>::new().get(b),
+                Script::Han | Script::Hiragana | Script::Katakana | Script::Bopomofo | Script::Yi
             )
     };
-    (east_asian(before) && east_asian(after)) || punctuation(before) || punctuation(after)
+    (east_asian(before) && east_asian(after))
+        || punctuation(before)
+        || punctuation(after)
+        || ambiguous_punct_with_cjk(before, after)
+        || ambiguous_punct_with_cjk(after, before)
 }
 
 /// pyro: punctuation that `hanging-punctuation: first` hangs at the start of a first line

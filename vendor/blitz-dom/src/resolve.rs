@@ -1941,6 +1941,26 @@ impl BaseDocument {
                             overflow = unite_overflow(overflow, padded.union(scrollport));
                         }
                     }
+                } else if !in_columns
+                    && !in_vertical_columns
+                    && float_clip_bottom.is_none()
+                    && node_id != self.root_element().id
+                    && !self.body_overflow_goes_to_viewport(node_id)
+                    && self.nodes[child_id]
+                        .primary_styles()
+                        .is_none_or(|s| s.clone_float() == style::computed_values::float::T::None)
+                    && self.has_ancestor_scroll_container(node_id)
+                {
+                    let c = self.transform_pass_layout(child_id);
+                    if c.size.width > 0.0 || c.size.height > 0.0 {
+                        let mb = self.collapsed_end_margin(child_id, c.margin.bottom, 0);
+                        if mb > 0.0 {
+                            overflow.y1 = overflow.y1.max((c.location.y + c.size.height + mb) as f64 * scale);
+                        }
+                        if c.margin.right > 0.0 {
+                            overflow.x1 = overflow.x1.max((c.location.x + c.size.width + c.margin.right) as f64 * scale);
+                        }
+                    }
                 }
             }
         }
@@ -2072,6 +2092,32 @@ impl BaseDocument {
             }
         }
         *self.nodes[node_id].scrollable_overflow_mut() = overflow;
+        let has_ink_overflow = {
+            let hoisted = self.nodes[node_id].hoisted_children.borrow();
+            let child_ink = layout_children
+                .as_deref()
+                .into_iter()
+                .flatten()
+                .chain(hoisted.iter())
+                .chain([self.nodes[node_id].before(), self.nodes[node_id].after()].iter().flatten())
+                .any(|&id| self.nodes.get(id).is_some_and(|n| n.flags.contains(NodeFlags::HAS_INK_OVERFLOW)));
+            drop(hoisted);
+            let border_box = Rect::new(0.0, 0.0, layout.size.width as f64 * scale, layout.size.height as f64 * scale);
+            let node = &self.nodes[node_id];
+            node.primary_styles().is_some_and(|s| {
+                use style::values::computed::Overflow;
+                use style::values::specified::box_::Contain;
+                let contain = s.get_box().used_containment();
+                let unclipped = !contain.contains(Contain::PAINT)
+                    && (self.body_overflow_goes_to_viewport(node_id)
+                        || (s.clone_overflow_x() == Overflow::Visible && s.clone_overflow_y() == Overflow::Visible));
+                if !unclipped {
+                    return false;
+                }
+                child_ink || (contain.contains(Contain::LAYOUT) && overflow.union(border_box) != border_box)
+            }) || (node.is_anonymous() && child_ink)
+        };
+        self.nodes[node_id].flags.set(NodeFlags::HAS_INK_OVERFLOW, has_ink_overflow);
         *self.nodes[node_id].layout_children.get_mut() = layout_children;
 
         let scaled_x = layout.location.x as f64 * scale;
@@ -2709,6 +2755,29 @@ impl BaseDocument {
         out
     }
 
+    /// pyro: whether `node_id` has an ancestor scroll container (`overflow: hidden | scroll | auto`,
+    /// excluding the root element and a body whose overflow propagates to the viewport).
+    fn has_ancestor_scroll_container(&self, node_id: NodeId) -> bool {
+        use style::values::computed::Overflow;
+        let root_id = self.root_element().id;
+        let mut cur = self.nodes[node_id].parent;
+        while let Some(id) = cur {
+            if id == root_id {
+                break;
+            }
+            if !self.body_overflow_goes_to_viewport(id)
+                && self.nodes[id].primary_styles().is_some_and(|s| {
+                    let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
+                    scrolls(s.clone_overflow_x()) || scrolls(s.clone_overflow_y())
+                })
+            {
+                return true;
+            }
+            cur = self.nodes[id].parent;
+        }
+        false
+    }
+
     /// pyro: whether `node_id` is a `body` whose `overflow` applies
     /// to the viewport instead of to it (CSS Overflow 3 3.3): the root's is
     /// `visible`, and neither has containment.
@@ -2786,34 +2855,8 @@ impl BaseDocument {
         crate::stylo_to_parley::set_font_feature_values(rules);
     }
 
-    /// pyro: `font-size-adjust` (CSS Fonts 5 §3.6): the used font size is the font size times
-    /// the property's value over the first available font's ratio of the named metric to its
-    /// size (`ex-height`, `cap-height`, `ch-width`, `ic-width`, `ic-height`), so that fallback
-    /// fonts keep the metric's size. Computed here for every style that has the property, for
-    /// the style conversions of the layout about to run (which cannot ask for font metrics).
-    fn publish_font_size_adjustments(&self) {
-        use style::values::computed::font::FontSizeAdjust;
-        let provider = crate::font_metrics::BlitzFontMetricsProvider { font_ctx: self.font_ctx.clone() };
-        let mut scales = std::collections::HashMap::new();
-        for (_, node) in self.nodes.iter() {
-            let Some(style) = node.primary_styles() else { continue };
-            let font = style.get_font();
-            if font.font_size_adjust == FontSizeAdjust::None {
-                continue;
-            }
-            let key = font as *const style::properties::style_structs::Font as usize;
-            if scales.contains_key(&key) {
-                continue;
-            }
-            let size = font.font_size.used_size.0;
-            scales.insert(key, provider.font_size_adjust_scale(font, size));
-        }
-        crate::stylo_to_parley::set_font_size_adjustments(scales);
-    }
-
     pub fn resolve_layout_children(&mut self) {
         self.publish_font_feature_values();
-        self.publish_font_size_adjustments();
         // pyro: the boxes that left a container's list this pass and that no container
         // collected again are out of the layout tree, with what their subtrees built
         // (`BaseDocument::leave_layout_tree`).

@@ -20,6 +20,7 @@ pub use font::{
     FontVariations, FontWeight, FontWidth, GenericFamily,
 };
 pub use fontique::Language;
+pub use parley_engine::{FontSizeAdjust, FontSizeAdjustMetric, FontVariantPosition};
 pub use parlance::{LineBreak, OverflowWrap, TextWrapMode, WordBreak};
 pub use styleset::StyleSet;
 
@@ -511,9 +512,11 @@ pub enum StyleProperty<'a, B: Brush> {
     Isolates(bool),
     /// pyro: whether lines break between phrases (CSS `word-break: auto-phrase`).
     PhraseBreaks(bool),
-    /// pyro: whether the font size is set by `font-size-adjust` (a face's `size-adjust` is then
-    /// not applied).
-    FontSizeAdjusted(bool),
+    /// pyro: CSS `font-size-adjust` (each font's size is scaled so its named metric matches
+    /// `value` times `font_size`, and a face's `size-adjust` is not applied).
+    FontSizeAdjust(Option<FontSizeAdjust>),
+    /// pyro: CSS `font-variant-position` (synthesizes `sub`/`super` when `subs`/`sups` is missing).
+    FontVariantPosition(Option<FontVariantPosition>),
     /// pyro: whether the first font variation is the automatic `opsz` (`font-optical-sizing`).
     AutoOpticalSize(bool),
     /// pyro: the OpenType language system to shape with (`font-language-override`).
@@ -613,9 +616,11 @@ pub struct TextStyle<'family, 'settings, B: Brush> {
     /// break between Japanese phrases, and a line whose phrase does not fit breaks as under
     /// [`WordBreak::Normal`].
     pub phrase_breaks: bool,
-    /// pyro: whether the font size is set by CSS `font-size-adjust`: it fixes the size of the
-    /// metric it names for every font, so a face's `size-adjust` (`@font-face`) is not applied.
-    pub font_size_adjusted: bool,
+    /// pyro: CSS `font-size-adjust`: scales each font used in a run so its named metric matches
+    /// `value` times `font_size` (a face's `size-adjust` is not applied).
+    pub font_size_adjust: Option<FontSizeAdjust>,
+    /// pyro: CSS `font-variant-position`: synthesizes `sub`/`super` when `subs`/`sups` is missing.
+    pub font_variant_position: Option<FontVariantPosition>,
     /// pyro: whether the first of `font_variations` is the `opsz` value CSS
     /// `font-optical-sizing: auto` gives (the font size): a face's `font-variation-settings`
     /// descriptor overrides it, and it follows the face's `size-adjust`.
@@ -732,7 +737,8 @@ impl<B: Brush> Default for TextStyle<'static, 'static, B> {
             full_width_space: false,
             isolates: false,
             phrase_breaks: false,
-            font_size_adjusted: false,
+            font_size_adjust: None,
+            font_variant_position: None,
             auto_optical_size: false,
             language_override: None,
             text_spacing_trim: TextSpacingTrim::default(),

@@ -922,6 +922,8 @@ mod tests {
                 features: &[],
                 variations: &[],
                 face_size_adjust: true,
+                font_size_adjust: None,
+                variant_position: None,
                 auto_opsz: false,
                 language_override: None,
                 spacing_trim: Default::default(),

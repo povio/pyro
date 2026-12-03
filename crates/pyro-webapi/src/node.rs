@@ -2810,6 +2810,8 @@ impl JsClass for Document {
         def.method("writeln", 0, |s, n, a| crate::html::document_write(s, n, a, true));
         // CSS Font Loading: the document's `FontFaceSet` (font_loading.rs).
         def.getter("fonts", |s, n| crate::font_loading::fonts(s, n.page()));
+        // WebMCP: `[SecureContext, SameObject] readonly attribute ModelContext modelContext`.
+        def.getter_this("modelContext", |s, n, this| crate::webmcp::model_context(s, this, n));
     }
 }
 

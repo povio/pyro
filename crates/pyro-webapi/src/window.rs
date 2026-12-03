@@ -385,6 +385,7 @@ where
     crate::credentials::define_globals(def);
     crate::wake_lock::define_globals(def);
     crate::battery::define_globals(def);
+    crate::webmcp::define_globals(def);
     crate::fedcm::define_globals(def);
     crate::sensors::define_globals(def);
     crate::media_stream::define_globals(def);

@@ -177,7 +177,8 @@ impl ResolveContext {
             StyleProperty::FullWidthSpace(value) => FullWidthSpace(*value),
             StyleProperty::Isolates(value) => Isolates(*value),
             StyleProperty::PhraseBreaks(value) => PhraseBreaks(*value),
-            StyleProperty::FontSizeAdjusted(value) => FontSizeAdjusted(*value),
+            StyleProperty::FontSizeAdjust(value) => FontSizeAdjust(*value),
+            StyleProperty::FontVariantPosition(value) => FontVariantPosition(*value),
             StyleProperty::AutoOpticalSize(value) => AutoOpticalSize(*value),
             StyleProperty::LanguageOverride(value) => LanguageOverride(*value),
             StyleProperty::TextSpacingTrim(value) => TextSpacingTrim(*value),
@@ -236,7 +237,8 @@ impl ResolveContext {
             full_width_space: raw_style.full_width_space,
             isolates: raw_style.isolates,
             phrase_breaks: raw_style.phrase_breaks,
-            font_size_adjusted: raw_style.font_size_adjusted,
+            font_size_adjust: raw_style.font_size_adjust,
+            font_variant_position: raw_style.font_variant_position,
             auto_optical_size: raw_style.auto_optical_size,
             language_override: raw_style.language_override,
             text_spacing_trim: raw_style.text_spacing_trim,
@@ -450,8 +452,10 @@ pub(crate) enum ResolvedProperty<B: Brush> {
     Isolates(bool),
     /// pyro: whether lines break between phrases (CSS `word-break: auto-phrase`).
     PhraseBreaks(bool),
-    /// pyro: whether the font size is set by `font-size-adjust`.
-    FontSizeAdjusted(bool),
+    /// pyro: CSS `font-size-adjust`.
+    FontSizeAdjust(Option<crate::style::FontSizeAdjust>),
+    /// pyro: CSS `font-variant-position`.
+    FontVariantPosition(Option<crate::style::FontVariantPosition>),
     /// pyro: whether the first font variation is the automatic `opsz`.
     AutoOpticalSize(bool),
     /// pyro: the OpenType language system to shape with.
@@ -542,8 +546,10 @@ pub(crate) struct ResolvedStyle<B: Brush> {
     pub(crate) isolates: bool,
     /// pyro: whether lines break between phrases ([`TextStyle::phrase_breaks`]).
     pub(crate) phrase_breaks: bool,
-    /// pyro: whether the font size is set by `font-size-adjust` ([`TextStyle::font_size_adjusted`]).
-    pub(crate) font_size_adjusted: bool,
+    /// pyro: CSS `font-size-adjust` ([`TextStyle::font_size_adjust`]).
+    pub(crate) font_size_adjust: Option<crate::style::FontSizeAdjust>,
+    /// pyro: CSS `font-variant-position` ([`TextStyle::font_variant_position`]).
+    pub(crate) font_variant_position: Option<crate::style::FontVariantPosition>,
     /// pyro: whether the first font variation is the automatic `opsz`
     /// ([`TextStyle::auto_optical_size`]).
     pub(crate) auto_optical_size: bool,
@@ -608,7 +614,8 @@ impl<B: Brush> ResolvedStyle<B> {
             FullWidthSpace(value) => self.full_width_space = value,
             Isolates(value) => self.isolates = value,
             PhraseBreaks(value) => self.phrase_breaks = value,
-            FontSizeAdjusted(value) => self.font_size_adjusted = value,
+            FontSizeAdjust(value) => self.font_size_adjust = value,
+            FontVariantPosition(value) => self.font_variant_position = value,
             AutoOpticalSize(value) => self.auto_optical_size = value,
             LanguageOverride(value) => self.language_override = value,
             TextSpacingTrim(value) => self.text_spacing_trim = value,
@@ -658,7 +665,8 @@ impl<B: Brush> ResolvedStyle<B> {
             FullWidthSpace(value) => self.full_width_space == *value,
             Isolates(value) => self.isolates == *value,
             PhraseBreaks(value) => self.phrase_breaks == *value,
-            FontSizeAdjusted(value) => self.font_size_adjusted == *value,
+            FontSizeAdjust(value) => self.font_size_adjust == *value,
+            FontVariantPosition(value) => self.font_variant_position == *value,
             AutoOpticalSize(value) => self.auto_optical_size == *value,
             LanguageOverride(value) => self.language_override == *value,
             TextSpacingTrim(value) => self.text_spacing_trim == *value,
@@ -688,6 +696,7 @@ impl<B: Brush> ResolvedStyle<B> {
             soft_hyphen: self.soft_hyphen.clone(),
             text_spacing_trim: self.text_spacing_trim,
             upright: self.upright,
+            letter_spacing: self.letter_spacing,
             locale: self.locale,
         }
     }

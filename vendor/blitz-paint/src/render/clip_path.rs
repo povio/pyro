@@ -1043,6 +1043,8 @@ struct InlineFragment {
     /// What it may paint into: the border box, as tall as the line box at least (glyphs overflow
     /// their content area).
     area: Rect,
+    /// Its line index in the inline layout.
+    line: usize,
 }
 
 impl ElementCx<'_, '_> {
@@ -1325,7 +1327,7 @@ impl ElementCx<'_, '_> {
                     }
                     None => (border_box, area),
                 };
-                fragments[slot].push(InlineFragment { border_box, area });
+                fragments[slot].push(InlineFragment { border_box, area, line: line_index });
             }
         }
 
@@ -1508,14 +1510,16 @@ impl ElementCx<'_, '_> {
                     layered_filter(dom, node, &style, self.scale, size)
                 });
                 if let Some(steps) = steps {
-                    let mut group = anyrender::Scene::new();
-                    if !pieces.iter().all(Vec::is_empty) {
-                        set_filter(Some(pieces.iter().flatten().copied().collect()));
-                        group.push_clip_layer(Fill::NonZero, transform, &areas);
-                        self.draw_inline_layout(&mut group, pos);
-                        group.pop_layer();
-                        set_filter(None);
-                    }
+                    let fl_steps = text_layout.first_line.and_then(|fl| {
+                        let mut cache = Vec::new();
+                        let fl_style = dom.first_line_style(root, fl, node.id, &mut cache)?;
+                        let own_color = node.primary_styles()?.clone_color();
+                        if fl_style.clone_color() == own_color {
+                            return None;
+                        }
+                        let size = ((bounds.width() / self.scale) as f32, (bounds.height() / self.scale) as f32);
+                        layered_filter(dom, node, &fl_style, self.scale, size)
+                    });
                     let painter = self.context;
                     let viewport = Rect::new(0.0, 0.0, painter.width as f64, painter.height as f64);
                     // pyro: its clip path, against its first fragment's border box (as below).
@@ -1524,23 +1528,50 @@ impl ElementCx<'_, '_> {
                         self.context.element_cx(node, box_layout(first.border_box, first_edges), first_transform, None);
                     let clip = first_cx.element_clip();
                     let first_visible = visible - first.border_box.origin().to_vec2();
-                    with_element_clip(scene, clip.as_ref(), first_transform, self.scale, first_visible, |scene| {
-                        painter.paint_filter_steps(
-                            scene,
-                            group,
-                            super::EffectLayer {
-                                transform,
-                                visible: viewport,
-                                border_box: bounds,
-                                opacity,
-                                filter: None,
-                                backdrop_filter: None,
-                                backdrop_clip: None,
-                                steps: None,
-                            },
-                            steps,
-                        );
-                    });
+                    let paint_step_pass = |scene: &mut _, pass_steps: Vec<crate::filters::FilterStep>, line_filter: Option<bool>| {
+                        let mut group = anyrender::Scene::new();
+                        let mut pass_pieces = Vec::new();
+                        for (frag, frag_pieces) in fragments.iter().zip(pieces.iter()) {
+                            if line_filter.is_none_or(|want_first| (frag.line == 0) == want_first) {
+                                pass_pieces.extend_from_slice(frag_pieces);
+                            }
+                        }
+                        if !pass_pieces.is_empty() {
+                            let pass_areas = path_of(&mut pass_pieces.iter());
+                            set_filter(Some(pass_pieces));
+                            text.borrow_mut().line_filter = line_filter;
+                            group.push_clip_layer(Fill::NonZero, transform, &pass_areas);
+                            self.draw_inline_layout(&mut group, pos);
+                            group.pop_layer();
+                            text.borrow_mut().line_filter = None;
+                            set_filter(None);
+                        }
+                        with_element_clip(scene, clip.as_ref(), first_transform, self.scale, first_visible, |scene| {
+                            painter.paint_filter_steps(
+                                scene,
+                                group,
+                                super::EffectLayer {
+                                    transform,
+                                    visible: viewport,
+                                    border_box: bounds,
+                                    opacity,
+                                    filter: None,
+                                    backdrop_filter: None,
+                                    backdrop_clip: None,
+                                    steps: None,
+                                },
+                                pass_steps,
+                            );
+                        });
+                    };
+                    if let Some(fl_steps) = fl_steps {
+                        paint_step_pass(scene, fl_steps, Some(true));
+                        if fragments.iter().any(|frag| frag.line > 0) {
+                            paint_step_pass(scene, steps, Some(false));
+                        }
+                    } else {
+                        paint_step_pass(scene, steps, None);
+                    }
                     continue;
                 }
             }

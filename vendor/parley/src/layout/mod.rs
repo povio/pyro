@@ -81,6 +81,8 @@ pub struct Style<B: Brush> {
     pub(crate) text_spacing_trim: crate::style::TextSpacingTrim,
     /// pyro: upright glyphs in a vertical line (`text-orientation: upright` on this span).
     pub upright: bool,
+    /// pyro: extra spacing between letters, in layout units.
+    pub(crate) letter_spacing: f32,
     /// The locale of the text, if any.
     ///
     /// This is useful for consumers exposing the text to assistive technologies,

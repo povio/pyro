@@ -3161,6 +3161,7 @@ dependencies = [
  "imagesize 0.14.0",
  "libjpeg-turbo-rs",
  "linebender_resource_handle",
+ "miniz_oxide 0.8.9",
  "moxcms",
  "png",
  "rustc-hash 2.1.3",

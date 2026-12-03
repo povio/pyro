@@ -1485,6 +1485,41 @@ impl WordSpaceTransform {
     }
 }
 
+/// pyro: the `text-decoration-skip-spaces` property: which spaces line decorations skip.
+///
+/// https://drafts.csswg.org/css-text-decor-4/#text-decoration-skip-spaces-property
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToCss,
+    ToComputedValue,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[css(bitflags(single = "none,all", mixed = "start,end"))]
+#[repr(C)]
+pub struct TextDecorationSkipSpaces(u8);
+bitflags! {
+    impl TextDecorationSkipSpaces: u8 {
+        /// No spaces are skipped.
+        const NONE = 0;
+        /// Spaces at the start of a line are skipped.
+        const START = 1 << 0;
+        /// Spaces at the end of a line are skipped.
+        const END = 1 << 1;
+        /// All spaces are skipped.
+        const ALL = 1 << 2;
+    }
+}
+
 /// pyro: the `hanging-punctuation` property: which punctuation may hang outside the line box.
 ///
 /// https://drafts.csswg.org/css-text-3/#hanging-punctuation-property

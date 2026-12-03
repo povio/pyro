@@ -650,6 +650,31 @@ impl crate::document::BaseDocument {
         Some(self.stylist.compute_for_declarations::<&crate::Node>(&guards, &base, block))
     }
 
+    /// Returns the computed style of `pseudo` on `node_id` only if at least one CSS rule matches it.
+    pub fn matched_pseudo_element_style(
+        &self,
+        node_id: NodeId,
+        pseudo: &style::selector_parser::PseudoElement,
+    ) -> Option<Arc<ComputedValues>> {
+        let node = self.nodes.get(node_id)?;
+        if !node.is_element() || !node.flags.is_in_document() {
+            return None;
+        }
+        let primary = node.primary_styles()?;
+        let _layout_thread_scope = LayoutThreadScope::enter();
+        let read_guard = self.guard.read();
+        let guards = StylesheetGuards::same(&read_guard);
+        self.stylist.lazily_compute_pseudo_element_style(
+            &guards,
+            node,
+            pseudo,
+            RuleInclusion::All,
+            &primary,
+            true,
+            None,
+        )
+    }
+
     pub fn pseudo_element_style(
         &self,
         node_id: NodeId,
@@ -2036,10 +2061,12 @@ impl<'a> TElement for BlitzNode<'a> {
         value: &style::selector_parser::Lang,
     ) -> bool {
         // pyro: the element's language (`crate::lang`), or the attribute a snapshot had.
+        // Multiple comma-separated ranges in `:lang(a, b)` are stored comma-joined.
         match override_lang {
-            Some(Some(lang)) => crate::lang::range_matches(lang.as_ref(), value),
+            Some(Some(lang)) => value.split(',').any(|r| crate::lang::range_matches(lang.as_ref(), r)),
             Some(None) => false,
-            None => crate::lang::language(self).is_some_and(|lang| crate::lang::range_matches(lang, value)),
+            None => crate::lang::language(self)
+                .is_some_and(|lang| value.split(',').any(|r| crate::lang::range_matches(lang, r))),
         }
     }
 

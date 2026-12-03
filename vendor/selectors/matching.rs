@@ -484,7 +484,27 @@ where
         debug_assert_eq!(next_sequence, Combinator::PseudoElement);
     }
 
-    matches_complex_selector_internal(iter, element, context, rightmost).into()
+    let prev_saw_part = context.saw_part;
+    context.saw_part = false;
+    let result: KleeneValue =
+        matches_complex_selector_internal(iter.clone(), element, context, rightmost).into();
+    let saw_part = context.saw_part;
+    context.saw_part = prev_saw_part;
+    if result == KleeneValue::False
+        && saw_part
+        && !context.part_host_is_current
+        && context.current_host.is_some()
+        && element
+            .containing_shadow_host()
+            .is_some_and(|h| Some(h.opaque()) != context.current_host)
+    {
+        context.part_host_is_current = true;
+        let retry: KleeneValue =
+            matches_complex_selector_internal(iter, element, context, rightmost).into();
+        context.part_host_is_current = false;
+        return retry;
+    }
+    result
 }
 
 /// Matches each selector of a list as a complex selector
@@ -775,7 +795,11 @@ where
     loop {
         let parent = curr.containing_shadow_host();
         if parent.as_ref().map(|h| h.opaque()) == scope {
-            return Some(curr);
+            return if context.part_host_is_current {
+                parent
+            } else {
+                Some(curr)
+            };
         }
         curr = parent?;
     }
@@ -1013,6 +1037,7 @@ fn matches_part<E>(
 where
     E: Element,
 {
+    context.saw_part = true;
     let mut hosts = SmallVec::<[E; 4]>::new();
 
     let mut host = match element.containing_shadow_host() {
@@ -1025,6 +1050,12 @@ where
         loop {
             let outer_host = host.containing_shadow_host();
             if outer_host.as_ref().map(|h| h.opaque()) == current_host {
+                if context.part_host_is_current {
+                    if outer_host.is_none() {
+                        return false;
+                    }
+                    hosts.push(host);
+                }
                 break;
             }
             let outer_host = match outer_host {

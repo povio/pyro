@@ -143,6 +143,7 @@ impl TableTreeWrapper<'_, '_> {
                 parent_size: taffy::Size { width: Some(0.0), height: None },
                 available_space: taffy::Size { width: space, height: taffy::AvailableSpace::MaxContent },
                 vertical_margins_are_collapsible: taffy::Line::FALSE,
+                extra_padding: taffy::Rect::ZERO,
             };
             // A width-hinted cell's preferred width is its hint or its
             // min-content width, whichever is larger (Chromium's automatic
@@ -423,6 +424,7 @@ impl TableTreeWrapper<'_, '_> {
                 parent_size: taffy::Size::NONE,
                 available_space: taffy::Size { width: space, height: taffy::AvailableSpace::MaxContent },
                 vertical_margins_are_collapsible: taffy::Line::FALSE,
+                extra_padding: taffy::Rect::ZERO,
             };
             let cell = crate::taffy_node_id(this.ctx.cells[idx].node_id);
             this.doc.compute_child_layout(cell, input).size.width
@@ -1605,6 +1607,30 @@ impl TableContext {
         self.cells.iter().find(|cell| cell.node_id == node_id).is_some_and(|cell| {
             let span = cell.colspan.max(1);
             (cell.column..cell.column.saturating_add(span)).all(|column| self.style.collapsed_columns.contains(&column))
+        })
+    }
+
+    /// pyro: whether cell `node_id` spans any collapsed column or row (`visibility: collapse`):
+    /// its contents are clipped to its border box (CSS Tables 3 § 4.4).
+    pub fn cell_spans_collapsed(&self, node_id: NodeId) -> bool {
+        let has_collapsed_cols = !self.style.collapsed_columns.is_empty();
+        let has_collapsed_rows = !self.style.collapsed_rows.is_empty();
+        if !has_collapsed_cols && !has_collapsed_rows {
+            return false;
+        }
+        self.cells.iter().find(|cell| cell.node_id == node_id).is_some_and(|cell| {
+            let col_collapsed = has_collapsed_cols && {
+                let span = cell.colspan.max(1);
+                (cell.column..cell.column.saturating_add(span))
+                    .any(|column| self.style.collapsed_columns.contains(&column))
+            };
+            let row_collapsed = has_collapsed_rows && {
+                let span = cell.rowspan.max(1);
+                let start = cell.row;
+                (start..start.saturating_add(span))
+                    .any(|row| self.style.collapsed_rows.contains(&row))
+            };
+            col_collapsed || row_collapsed
         })
     }
 }

@@ -243,6 +243,11 @@ pub struct TreeBuilder<'a, B: Brush> {
 }
 
 impl<'b, B: Brush> TreeBuilder<'b, B> {
+    /// pyro: access the underlying font context to inspect font tables (e.g. `smcp`).
+    pub fn font_context_mut(&mut self) -> &mut FontContext {
+        self.fcx
+    }
+
     pub fn push_style_span(&mut self, style: TextStyle<'_, '_, B>) {
         let resolved = self
             .lcx

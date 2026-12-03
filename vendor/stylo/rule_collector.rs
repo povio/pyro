@@ -451,6 +451,17 @@ where
                 ),
             };
 
+            let mut new_parts = SmallVec::<[_; 3]>::new();
+            if outer_shadow.is_some() {
+                for part in &parts {
+                    inner_shadow_host.each_exported_part(part, |exported_part| {
+                        if !new_parts.contains(exported_part) {
+                            new_parts.push(exported_part.clone());
+                        }
+                    });
+                }
+            }
+
             if let Some(cascade_data) = cascade_data
                 && let Some(part_rules) = cascade_data.part_rules(self.pseudo_elements)
             {
@@ -466,6 +477,17 @@ where
                             );
                         }
                     }
+                    for p in &new_parts {
+                        if !parts.contains(p)
+                            && let Some(part_rules) = part_rules.get(&p.0)
+                        {
+                            collector.collect_rules_in_list(
+                                part_rules,
+                                cascade_level,
+                                cascade_data,
+                            );
+                        }
+                    }
                 });
                 shadow_cascade_order.inc();
             }
@@ -474,13 +496,6 @@ where
                 Some(s) => s,
                 None => break, // Nowhere to export to.
             };
-
-            let mut new_parts = SmallVec::new();
-            for part in &parts {
-                inner_shadow_host.each_exported_part(part, |exported_part| {
-                    new_parts.push(exported_part.clone());
-                });
-            }
             parts = new_parts;
         }
     }

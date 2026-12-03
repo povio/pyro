@@ -2871,6 +2871,7 @@ fn determine_hypothetical_cross_size(
                         height: if constants.is_row { child_available_cross } else { child_available_main },
                     },
                     vertical_margins_are_collapsible: Line::FALSE,
+                    extra_padding: Rect::ZERO,
                 },
             )
             .size
@@ -2959,6 +2960,7 @@ fn calculate_children_base_lines(
                     .maybe_sub(child.margin.sum_axes())
                     .maybe_max(Size::ZERO),
                     vertical_margins_are_collapsible: Line::FALSE,
+                    extra_padding: Rect::ZERO,
                 },
             );
 
@@ -3572,6 +3574,7 @@ fn calculate_flex_item(
             // The available space passed to the child excludes the child's margins
             available_space: (container_size - item.margin.sum_axes()).map(|s| s.max(0.0).into()),
             vertical_margins_are_collapsible: Line::FALSE,
+            extra_padding: Rect::ZERO,
         },
     );
     let LayoutOutput {
@@ -3921,8 +3924,8 @@ fn collect_oof_candidates(
         // distributed keywords' fallbacks are flex-relative.
         let main_keyword = constants.justify_content.keyword();
         let main_start_position = match main_keyword {
-            AlignContentKeyword::Start => !main_is_rtl,
-            AlignContentKeyword::End => main_is_rtl,
+            AlignContentKeyword::Start | AlignContentKeyword::Baseline => !main_is_rtl,
+            AlignContentKeyword::End | AlignContentKeyword::LastBaseline => main_is_rtl,
             _ => true,
         };
         let main_edge = match (main_keyword, main_axis_flex_start_reversed) {
@@ -3930,7 +3933,13 @@ fn collect_oof_candidates(
             | (AlignContentKeyword::Normal | AlignContentKeyword::Stretch, false)
             | (AlignContentKeyword::FlexStart, false)
             | (AlignContentKeyword::FlexEnd, true) => AxisStaticEdge::Start,
-            (AlignContentKeyword::Start | AlignContentKeyword::End, _) => {
+            (
+                AlignContentKeyword::Start
+                | AlignContentKeyword::End
+                | AlignContentKeyword::Baseline
+                | AlignContentKeyword::LastBaseline,
+                _,
+            ) => {
                 if main_start_position {
                     AxisStaticEdge::Start
                 } else {
@@ -3994,8 +4003,9 @@ fn collect_oof_candidates(
                 safety: align_self.safety,
                 fallback: cross_edge_for(resolve_self_alignment_safety(align_self, true)),
             },
+            safe_area: None,
         };
-        let main = AxisStaticPosition { area: main_area, align: AxisStaticAlign::from_keyword(main_edge) };
+        let main = AxisStaticPosition { area: main_area, align: AxisStaticAlign::from_keyword(main_edge), safe_area: None };
 
         let static_position = if constants.is_row { Point { x: main, y: cross } } else { Point { x: cross, y: main } };
         candidates.push(OofCandidate { containing_block: None, node: child, order: order as u32, position, static_position });

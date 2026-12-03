@@ -108,6 +108,7 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("serial", SelfOrigin),
         ("storage-access", Star),
         ("sync-xhr", Star),
+        ("tools", SelfOrigin),
         ("unload", Delegated),
         ("usb", SelfOrigin),
         ("web-share", SelfOrigin),

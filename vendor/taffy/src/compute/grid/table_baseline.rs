@@ -107,6 +107,7 @@ fn cell_baseline<Tree: LayoutGridContainer>(
         axis: RequestedAxis::Both,
         run_mode: RunMode::PerformLayout,
         vertical_margins_are_collapsible: Line::FALSE,
+        extra_padding: crate::geometry::Rect::ZERO,
     };
     tree.table_cell_baseline(node, item.node, inputs)
 }

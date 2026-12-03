@@ -181,15 +181,10 @@ fn glyph_ink_bounds(layout: &parley::Layout<crate::node::TextBrush>) -> Option<[
 /// text moves down (raised and sunken letters): Blink's legacy `ComputeInitialLetterBoxBlockOffset`
 /// (the size rounded up for the lines, but not for the cap height), in the lines' axes.
 fn initial_letter_offset(letter: &crate::node::InitialLetter, ascent: f32, height: f32) -> (f32, f32) {
-    let size = letter.size.ceil() as i32;
-    if size < letter.sink {
-        // Its bottom at the bottom of the sink's line.
-        return (letter.line_height * letter.sink as f32 - height, 0.0);
-    }
-    let shift = letter.line_height * (size - letter.sink) as f32;
+    let shift = (letter.line_height * (letter.size - letter.sink as f32)).max(0.0);
     if letter.centered {
         // Vertical lines of glyphs that are not sideways: centred on the lines it spans.
-        return ((letter.line_height * size as f32 - height) / 2.0, shift);
+        return ((letter.line_height * letter.size - height) / 2.0, shift);
     }
     (letter.line_height * letter.size - ascent - letter.descent, shift)
 }
@@ -753,7 +748,8 @@ impl LayoutPassState<'_> {
             style.overflow().x.is_scroll_container() || style.overflow().y.is_scroll_container();
         let padding = style
             .padding()
-            .resolve_or_zero(parent_size.width, resolve_calc_value);
+            .resolve_or_zero(parent_size.width, resolve_calc_value)
+            + inputs.extra_padding;
         let border = style
             .border()
             .resolve_or_zero(parent_size.width, resolve_calc_value);
@@ -964,7 +960,8 @@ impl LayoutPassState<'_> {
         // This is not a bug, but is how CSS is specified (see: https://developer.mozilla.org/en-US/docs/Web/CSS/padding#values)
         let padding = style
             .padding()
-            .resolve_or_zero(parent_size.width, resolve_calc_value);
+            .resolve_or_zero(parent_size.width, resolve_calc_value)
+            + inputs.extra_padding;
         let border = style
             .border()
             .resolve_or_zero(parent_size.width, resolve_calc_value);
@@ -1475,7 +1472,11 @@ impl LayoutPassState<'_> {
                 s.get_inherited_text().hanging_punctuation.contains(style::values::computed::HangingPunctuation::FIRST)
             })
             .filter(|_| has_first_line && initial_letter.is_none() && !text_indent.each_line && !text_indent.hanging)
-            .and_then(|_| inline_layout.layout.first_cluster_hang(&inline_layout.text, |ch| parley::hangs_at_edge(ch, true)))
+            .and_then(|_| {
+                inline_layout
+                    .layout
+                    .first_cluster_hang(&inline_layout.text, |ch| parley::hangs_at_edge(ch, true) || ch == '\u{3000}')
+            })
             .unwrap_or(0.0);
         // Percentage indents do not contribute to intrinsic widths.
         let intrinsic_indent = text_indent.length.resolve(CSSPixelLength::new(0.0)).px() * scale - hang_first;
@@ -2111,7 +2112,10 @@ impl LayoutPassState<'_> {
                                         shift = 0.0;
                                     }
                                     let extent_top = offset.min(0.0);
-                                    let extent_bottom = border_top + size.height + margin.bottom;
+                                    let mut extent_bottom = border_top + size.height + margin.bottom;
+                                    if letter.size < letter.sink as f32 {
+                                        extent_bottom = extent_bottom.max(letter.line_height * letter.sink as f32);
+                                    }
                                     let slot = block_ctx.find_content_slot(
                                         line_top,
                                         extent_bottom.max(letter.line_height),
@@ -2524,7 +2528,15 @@ impl LayoutPassState<'_> {
         // Unbreakable content (e.g. `white-space: pre` text) may overflow the max advance the
         // lines were broken at. `width` is the advance the lines were broken at, so the actual
         // extent of the line boxes must be taken from the laid-out lines for `content_size`.
-        let content_width = f32_max(width, inline_layout.layout.width()) / scale;
+        let max_line_scrollable = inline_layout
+            .layout
+            .lines()
+            .map(|line| {
+                let m = line.metrics();
+                m.offset + m.advance - m.collapsed_advance
+            })
+            .fold(0.0f32, f32::max);
+        let content_width = f32_max(width, f32_max(inline_layout.layout.width(), max_line_scrollable)) / scale;
 
         let clamped_size = inputs
             .known_dimensions

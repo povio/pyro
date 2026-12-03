@@ -152,7 +152,16 @@ fn node_list_item_child(
 
     let styles = style::servo_arc::Arc::clone(&*node.primary_styles().unwrap());
     let list_style_type = styles.get_list_style_type();
-    let list_style_position = styles.clone_list_style_position();
+    // pyro: an inline list item's marker is always inside its inline box (CSS Lists 3 § 3.2; WPT
+    // css-lists `inline-list`, `inline-list-marker`).
+    let list_style_position = if styles.get_box().display.outside()
+        == style::values::specified::box_::DisplayOutside::Inline
+        && styles.get_box().display.inside() == style::values::specified::box_::DisplayInside::Flow
+    {
+        ListStylePosition::Inside
+    } else {
+        styles.clone_list_style_position()
+    };
     // pyro: an outside item's loaded `list-style-image` is its marker; while it loads, when it
     // fails and inside the item (not supported), the `list-style-type` marker is.
     // pyro: inside the item too (a box at the start of its first line, `inline::build`), and

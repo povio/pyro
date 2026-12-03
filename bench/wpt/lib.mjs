@@ -295,15 +295,8 @@ export const LAYOUT_DIRS = [
 ];
 // scroll-animations: scroll-driven animations' reftests (lane F2; 33 pages, 18 pass).
 export const REFTEST_DIRS = [...PAINT_DIRS, 'css/selectors', 'html/dom', 'shadow-dom', 'dom', 'encoding', ...LAYOUT_DIRS, 'scroll-animations'];
-// Reftests left out by path, with the reason discovery counts them under (`excluded`). A pattern is a prefix of the
-// page's URL or a whole URL.
-//   css/css-grid/grid-lanes/: masonry layout, which pyro (Taffy) does not implement and Chrome ships behind a flag:
-//     911 reftests of which Chrome passes 120 (13%). Failing pages still run on every pull request (only a page
-//     that times out with nothing passing is skipped), so these would cost about a fifth of the layout directories'
-//     time and protect nothing.
-export const REFTEST_SKIP = [
-  { prefix: 'css/css-grid/grid-lanes/', why: 'css-grid grid-lanes (masonry: not implemented)' },
-];
+// Reftests left out by path, with the reason discovery counts them under (`excluded`). Empty: CI runs all reftests with no skips.
+export const REFTEST_SKIP = [];
 const skipReftest = (rel) => REFTEST_SKIP.find((x) => rel === x.prefix || (x.prefix.endsWith('/') && rel.startsWith(x.prefix)));
 
 // Markup files as WPT's manifest reads them (tools/manifest/sourcefile.py): the tags it looks for, by regular

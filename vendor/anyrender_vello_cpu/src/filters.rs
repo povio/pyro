@@ -258,6 +258,19 @@ impl FilterPlan {
         }
     }
 
+    /// Whether this is a single blur whose standard deviation exceeds both `MAX_REACH / 3` and
+    /// twice the backdrop box's largest dimension, so the Gaussian of its infinitely mirrored
+    /// backdrop is its uniform mean pixel.
+    pub(crate) fn is_uniform_backdrop_blur(&self, box_rect: PixelRect) -> bool {
+        self.graph.is_none()
+            && matches!(
+                self.steps[..],
+                [Step::Blur { sigma }]
+                    if 3.0 * sigma >= f64::from(MAX_REACH)
+                        && sigma >= 2.0 * f64::from(box_rect.width().max(box_rect.height()))
+            )
+    }
+
     /// The pixels of the layer's unfiltered content the steps read to produce `out`.
     pub(crate) fn source_region(&self, out: PixelRect) -> PixelRect {
         if let Some(graph) = &self.graph {

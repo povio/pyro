@@ -129,6 +129,10 @@ impl LayoutPassState<'_> {
             core::mem::replace(&mut self.current_align_axis_is_inline, false);
 
         let mut output = if node_wm.is_vertical() == parent_wm.is_vertical() {
+            let mut inputs = inputs;
+            if node_wm.is_vertical() && node_wm.is_vertical_lr() != parent_wm.is_vertical_lr() {
+                core::mem::swap(&mut inputs.extra_padding.top, &mut inputs.extra_padding.bottom);
+            }
             let mut output = self.compute_child_layout_in_current_wm(node_id, inputs, block_ctx);
             if node_wm.is_vertical() && node_wm.is_vertical_lr() != parent_wm.is_vertical_lr() {
                 core::mem::swap(&mut output.top_margin, &mut output.bottom_margin);
@@ -243,6 +247,9 @@ impl LayoutPassState<'_> {
         ));
 
         let mut inputs = inputs.transpose();
+        if self.layout_wm.block_left_is_end() {
+            core::mem::swap(&mut inputs.extra_padding.top, &mut inputs.extra_padding.bottom);
+        }
 
         // pyro: css-writing-modes-3 §7.3: where the containing block's size in the orthogonal
         // box's inline axis (its block size) is indefinite, the box's percentages in that axis
@@ -342,15 +349,23 @@ impl LayoutPassState<'_> {
                 } else {
                     None
                 };
+                let scroller_limit = if placed_by_block_container {
+                    let child_wm = self.layout_wm_of(dom_node_id(node_id));
+                    self.nearest_scroll_container_inline_limit(node_id, child_wm, icb_inline)
+                } else {
+                    None
+                };
                 let cb_block_definite = cb_block_definite
                     .filter(|_| cb_limit.is_none() && !(placed_by_block_container && self.containing_block_size_contained_auto(node_id, parent_wm)));
                 let available = match (inputs.available_space.width, cb_block_definite) {
                     (AvailableSpace::Definite(size), _) => size,
-                    (_, Some(size)) => size,
-                    _ => cb_limit.map_or_else(
-                        || self.grid_parent_definite_block_size(node_id).unwrap_or(icb_inline),
-                        |limit| limit.min(icb_inline),
-                    ),
+                    (_, Some(size)) => scroller_limit.map_or(size, |limit| limit.min(size)),
+                    _ => cb_limit
+                        .or(scroller_limit)
+                        .map_or_else(
+                            || self.grid_parent_definite_block_size(node_id).unwrap_or(icb_inline),
+                            |limit| limit.min(icb_inline),
+                        ),
                 };
                 // pyro: in block flow, less the box's margins in that axis (percentages of the
                 // containing block's inline size; `auto` is zero), as a block's stretched size is
@@ -445,35 +460,78 @@ impl LayoutPassState<'_> {
     /// floored by its `min-` block size (css-writing-modes-3 §7.3.1), when its block size is `auto`.
     /// Lengths only.
     fn containing_block_block_limit(&self, node_id: NodeId, parent_wm: WritingMode) -> Option<f32> {
+        use taffy::MaybeResolve as _;
         let parent = self.nodes[dom_node_id(node_id)].layout_parent.get()?;
-        let computed = self.nodes[parent].primary_styles()?;
-        let position = computed.get_position();
-        let block_size = if parent_wm.is_vertical() { &position.width } else { &position.height };
-        if !matches!(block_size, style::values::computed::Size::Auto) {
+        let style = self.nodes[parent].layout_style_in(parent_wm);
+        if !taffy::CoreStyle::size(&style).height.is_auto() {
             return None;
         }
-        let length = |value: Option<&style::values::computed::LengthPercentage>| value.and_then(|v| v.to_length()).map(|l| l.px());
-        let (min, max) = if parent_wm.is_vertical() {
-            (
-                match &position.min_width { style::values::computed::Size::LengthPercentage(v) => length(Some(&v.0)), _ => None },
-                match &position.max_width { style::values::computed::MaxSize::LengthPercentage(v) => length(Some(&v.0)), _ => None },
-            )
-        } else {
-            (
-                match &position.min_height { style::values::computed::Size::LengthPercentage(v) => length(Some(&v.0)), _ => None },
-                match &position.max_height { style::values::computed::MaxSize::LengthPercentage(v) => length(Some(&v.0)), _ => None },
-            )
-        };
-        let max = max?;
-        let limit = max.max(min.unwrap_or(0.0));
-        // As a content-box length.
-        if computed.get_position().box_sizing == style::computed_values::box_sizing::T::BorderBox {
-            let style = self.nodes[parent].layout_style_in(parent_wm);
+        let max = taffy::CoreStyle::max_size(&style).height.maybe_resolve(None, resolve_calc_value)?;
+        let min = taffy::CoreStyle::min_size(&style).height.maybe_resolve(None, resolve_calc_value).unwrap_or(0.0);
+        let limit = max.max(min);
+        if taffy::CoreStyle::box_sizing(&style) == taffy::BoxSizing::BorderBox {
             let pb = taffy::CoreStyle::padding(&style).resolve_or_zero(None, resolve_calc_value)
                 + taffy::CoreStyle::border(&style).resolve_or_zero(None, resolve_calc_value);
             return Some((limit - pb.top - pb.bottom).max(0.0));
         }
         Some(limit)
+    }
+
+    /// pyro: the available inline space from the nearest ancestor scroll container (css-writing-modes-3
+    /// §7.3.1) with a definite size or max-size constraint in the orthogonal box's inline axis,
+    /// as a content-box length capped by `icb_inline`.
+    fn nearest_scroll_container_inline_limit(&self, node_id: NodeId, box_wm: WritingMode, icb_inline: f32) -> Option<f32> {
+        use style::values::computed::Overflow;
+        use taffy::MaybeResolve as _;
+        let vertical = box_wm.is_vertical();
+        let mut cur = self.nodes[dom_node_id(node_id)].layout_parent.get();
+        while let Some(anc) = cur {
+            let node = &self.nodes[anc];
+            if let Some(computed) = node.primary_styles() {
+                let b = computed.get_box();
+                let overflow = if vertical { b.overflow_y } else { b.overflow_x };
+                if matches!(overflow, Overflow::Hidden | Overflow::Scroll | Overflow::Auto) {
+                    let style = node.layout_style_in(WritingMode::empty());
+                    let (sz, min_sz, max_sz, pb_a, pb_b) = if vertical {
+                        let pb = taffy::CoreStyle::padding(&style).resolve_or_zero(None, resolve_calc_value)
+                            + taffy::CoreStyle::border(&style).resolve_or_zero(None, resolve_calc_value);
+                        (
+                            taffy::CoreStyle::size(&style).height.maybe_resolve(None, resolve_calc_value),
+                            taffy::CoreStyle::min_size(&style).height.maybe_resolve(None, resolve_calc_value),
+                            taffy::CoreStyle::max_size(&style).height.maybe_resolve(None, resolve_calc_value),
+                            pb.top,
+                            pb.bottom,
+                        )
+                    } else {
+                        let pb = taffy::CoreStyle::padding(&style).resolve_or_zero(None, resolve_calc_value)
+                            + taffy::CoreStyle::border(&style).resolve_or_zero(None, resolve_calc_value);
+                        (
+                            taffy::CoreStyle::size(&style).width.maybe_resolve(None, resolve_calc_value),
+                            taffy::CoreStyle::min_size(&style).width.maybe_resolve(None, resolve_calc_value),
+                            taffy::CoreStyle::max_size(&style).width.maybe_resolve(None, resolve_calc_value),
+                            pb.left,
+                            pb.right,
+                        )
+                    };
+                    if sz.is_some() || max_sz.is_some() {
+                        let mut limit = sz.unwrap_or(f32::INFINITY);
+                        if let Some(m) = max_sz {
+                            limit = limit.min(m);
+                        }
+                        if let Some(m) = min_sz {
+                            limit = limit.max(m);
+                        }
+                        if taffy::CoreStyle::box_sizing(&style) == taffy::BoxSizing::BorderBox {
+                            limit = (limit - pb_a - pb_b).max(0.0);
+                        }
+                        return Some(limit.max(0.0).min(icb_inline));
+                    }
+                    return None;
+                }
+            }
+            cur = node.layout_parent.get();
+        }
+        None
     }
 
     /// pyro: an orthogonal box's `size`, `min-` and `max-` sizes in its inline axis as border-box
@@ -803,6 +861,10 @@ fn mirror_static_position(position: AxisStaticPosition, extent: f32) -> AxisStat
             fallback: flip(position.align.fallback),
             ..position.align
         },
+        safe_area: position.safe_area.map(|l| taffy::Line {
+            start: extent - l.end,
+            end: extent - l.start,
+        }),
     }
 }
 
