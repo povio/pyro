@@ -116,6 +116,9 @@ pub(crate) fn enable_features() {
         style_config::set_pref!("layout.css.line-clamp.enabled", true);
         style_config::set_pref!("layout.css.fit-content-function.enabled", true);
         style_config::set_pref!("layout.css.supports.at-rule.enabled", true);
+        style_config::set_pref!("layout.css.color-mix-multi-color.enabled", true);
+        style_config::set_pref!("layout.css.cross-fade.enabled", true);
+        style_config::set_pref!("layout.css.background-clip.border-area.enabled", true);
     });
 }
 

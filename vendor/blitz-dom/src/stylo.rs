@@ -1554,6 +1554,7 @@ impl selectors::Element for BlitzNode<'_> {
                         wanted.iter().map(|w| &*w.0),
                     )
             }
+            NonTSPseudoClass::Heading(_) => false,
         }
     }
 

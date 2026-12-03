@@ -876,6 +876,8 @@ pub enum NonTSPseudoClass {
     /// pyro: `:has-slotted` and `:has-slotted(<selector-list>)` (CSS Scoping 1 § 3.2.5): a slot
     /// whose flattened assigned nodes are not empty (of which an element matches the argument).
     HasSlotted(Option<HasSlottedArgument>),
+    /// pyro: `:heading` and `:heading(<integer>#)` (Selectors 5).
+    Heading(Option<Box<[i32]>>),
     UserInvalid,
     UserValid,
     Valid,
@@ -960,6 +962,20 @@ impl ToCss for NonTSPseudoClass {
             }
             return Ok(());
         }
+        if let Heading(ref levels) = *self {
+            dest.write_str(":heading")?;
+            if let Some(levels) = levels {
+                dest.write_char('(')?;
+                for (i, level) in levels.iter().enumerate() {
+                    if i != 0 {
+                        dest.write_str(", ")?;
+                    }
+                    write!(dest, "{level}")?;
+                }
+                dest.write_char(')')?;
+            }
+            return Ok(());
+        }
 
         dest.write_str(match *self {
             Self::Active => ":active",
@@ -1017,7 +1033,7 @@ impl ToCss for NonTSPseudoClass {
             Self::UserValid => ":user-valid",
             Self::Valid => ":valid",
             Self::Visited => ":visited",
-            Self::Lang(_) | Self::Dir(_) | Self::HasSlotted(_) | Self::ActiveViewTransitionType(_) => unreachable!(),
+            Self::Lang(_) | Self::Dir(_) | Self::HasSlotted(_) | Self::Heading(_) | Self::ActiveViewTransitionType(_) => unreachable!(),
         })
     }
 }
@@ -1080,6 +1096,7 @@ impl NonTSPseudoClass {
             | Self::Lang(_)
             | Self::Dir(_)
             | Self::HasSlotted(_)
+            | Self::Heading(_)
             | Self::ServoNonZeroBorder => {
                 ElementState::empty()
             },
@@ -1215,6 +1232,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "target-before" => NonTSPseudoClass::TargetBefore,
             "target-after" => NonTSPseudoClass::TargetAfter,
             "has-slotted" => NonTSPseudoClass::HasSlotted(None),
+            "heading" => NonTSPseudoClass::Heading(None),
             "user-invalid" => NonTSPseudoClass::UserInvalid,
             "user-valid" => NonTSPseudoClass::UserValid,
             "valid" => NonTSPseudoClass::Valid,
@@ -1310,6 +1328,12 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                     return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent));
                 }
                 NonTSPseudoClass::HasSlotted(Some(HasSlottedArgument(list)))
+            },
+            "heading" => {
+                let levels = parser.parse_comma_separated(|p| -> Result<i32, ParseError> {
+                    Ok(p.expect_integer()?)
+                })?;
+                NonTSPseudoClass::Heading(Some(levels.into_boxed_slice()))
             },
             _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
         };
