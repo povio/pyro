@@ -2888,6 +2888,27 @@ impl<'a> Writer<'a> {
         total.is_finite().then_some(total)
     }
 
+    /// Returns true if any descendant element has `vector-effect: non-scaling-stroke`.
+    fn subtree_has_non_scaling_stroke(&self, root: &Node) -> bool {
+        use style::values::specified::svg::VectorEffect;
+        let tree = root.tree();
+        for &child_id in &root.children {
+            let Some(child) = tree.get(child_id) else {
+                continue;
+            };
+            if child
+                .primary_styles()
+                .is_some_and(|s| s.get_svg().vector_effect.contains(VectorEffect::NON_SCALING_STROKE))
+            {
+                return true;
+            }
+            if self.subtree_has_non_scaling_stroke(child) {
+                return true;
+            }
+        }
+        false
+    }
+
     /// The element's transform (CSS `transform`, `translate`, `rotate` and
     /// `scale`, or its `transform` attribute) about its `transform-origin` in
     /// the `transform-box` reference box, as a matrix.
@@ -2931,13 +2952,16 @@ impl<'a> Writer<'a> {
             }
             TransformBox::FillBox | TransformBox::ContentBox => self.boxes(node, data, temp_id).fill,
             // pyro: a non-scaling stroke's width is the `<svg>`'s, which the transform this box
-            // places would change: as in Chromium, its stroke box is its fill box (WPT
-            // css-transforms `svgbox-stroke-box-003`, `-004`).
+            // places would change: as in Chromium/Firefox, its stroke box is its fill box (WPT
+            // css-transforms `svgbox-stroke-box-003`, `-004`, `-005`). If this element is a
+            // container (e.g. `<a>` or `<g>`), check its descendants too.
             TransformBox::StrokeBox | TransformBox::BorderBox
                 if style
                     .get_svg()
                     .vector_effect
-                    .contains(style::values::specified::svg::VectorEffect::NON_SCALING_STROKE) =>
+                    .contains(style::values::specified::svg::VectorEffect::NON_SCALING_STROKE)
+                    || (!matches!(tag, "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon")
+                        && self.subtree_has_non_scaling_stroke(node)) =>
             {
                 self.boxes(node, data, temp_id).fill
             }

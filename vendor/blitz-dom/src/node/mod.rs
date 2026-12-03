@@ -9,7 +9,7 @@ pub(crate) mod scrollbar;
 mod serialize;
 mod stylo_data;
 #[cfg(feature = "svg")]
-mod svg;
+pub(crate) mod svg;
 #[cfg(feature = "svg")]
 pub(crate) mod svg_css;
 mod text;
