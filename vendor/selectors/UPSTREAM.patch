@@ -44,10 +44,23 @@ index bbcd0d2..19a83d2 100644
              | Component::AttributeInNoNamespaceExists { .. }
              | Component::AttributeOther(..)
 diff --git a/context.rs b/context.rs
-index 4dffd8f..660ea6d 100644
+index 4dffd8f..3fb0129 100644
 --- a/context.rs
 +++ b/context.rs
-@@ -171,6 +171,13 @@ where
+@@ -154,6 +154,12 @@ where
+     /// The current shadow host we're collecting :host rules for.
+     pub current_host: Option<OpaqueElement>,
+ 
++    /// Whether `::part()` matching should resolve up to `current_host` itself (for `:host::part()`).
++    pub(crate) part_host_is_current: bool,
++
++    /// Set when `matches_part` is evaluated during complex selector matching.
++    pub(crate) saw_part: bool,
++
+     /// Controls how matching for links is handled.
+     visited_handling: VisitedHandlingMode,
+ 
+@@ -171,6 +177,13 @@ where
      #[allow(clippy::type_complexity)]
      pub pseudo_element_matching_fn: Option<&'a dyn Fn(&Impl::PseudoElement) -> bool>,
  
@@ -61,7 +74,13 @@ index 4dffd8f..660ea6d 100644
      /// Extra implementation-dependent matching data.
      pub extra_data: Impl::ExtraMatchingData<'a>,
  
-@@ -287,6 +294,8 @@ where
+@@ -283,10 +296,14 @@ where
+             matching_for_revalidation,
+             scope_element: None,
+             current_host: None,
++            part_host_is_current: false,
++            saw_part: false,
+             featureless: false,
              nesting_level: 0,
              in_negation: false,
              pseudo_element_matching_fn: None,
@@ -71,7 +90,7 @@ index 4dffd8f..660ea6d 100644
              current_relative_selector_anchor: None,
              selector_caches,
 diff --git a/matching.rs b/matching.rs
-index 475e776..9e8a4a8 100644
+index 475e776..27750b2 100644
 --- a/matching.rs
 +++ b/matching.rs
 @@ -475,7 +475,7 @@ where
@@ -83,7 +102,36 @@ index 475e776..9e8a4a8 100644
              return KleeneValue::False;
          }
  
-@@ -620,6 +620,7 @@ fn match_relative_selectors<E: Element>(
+@@ -484,7 +484,27 @@ where
+         debug_assert_eq!(next_sequence, Combinator::PseudoElement);
+     }
+ 
+-    matches_complex_selector_internal(iter, element, context, rightmost).into()
++    let prev_saw_part = context.saw_part;
++    context.saw_part = false;
++    let result: KleeneValue =
++        matches_complex_selector_internal(iter.clone(), element, context, rightmost).into();
++    let saw_part = context.saw_part;
++    context.saw_part = prev_saw_part;
++    if result == KleeneValue::False
++        && saw_part
++        && !context.part_host_is_current
++        && context.current_host.is_some()
++        && element
++            .containing_shadow_host()
++            .is_some_and(|h| Some(h.opaque()) != context.current_host)
++    {
++        context.part_host_is_current = true;
++        let retry: KleeneValue =
++            matches_complex_selector_internal(iter, element, context, rightmost).into();
++        context.part_host_is_current = false;
++        return retry;
++    }
++    result
+ }
+ 
+ /// Matches each selector of a list as a complex selector
+@@ -620,6 +640,7 @@ fn match_relative_selectors<E: Element>(
      element: E,
      context: &mut MatchingContext<E::Impl>,
      rightmost: SubjectOrPseudoElement,
@@ -91,7 +139,7 @@ index 475e776..9e8a4a8 100644
  ) -> KleeneValue {
      if context.relative_selector_anchor().is_some() {
          // FIXME(emilio): This currently can happen with nesting, and it's not fully
-@@ -641,7 +642,7 @@ fn match_relative_selectors<E: Element>(
+@@ -641,7 +662,7 @@ fn match_relative_selectors<E: Element>(
      }
      context
          .nest_for_relative_selector(element.opaque(), |context| {
@@ -100,7 +148,7 @@ index 475e776..9e8a4a8 100644
          })
          .into()
  }
-@@ -652,6 +653,7 @@ fn do_match_relative_selectors<E: Element>(
+@@ -652,6 +673,7 @@ fn do_match_relative_selectors<E: Element>(
      element: E,
      context: &mut MatchingContext<E::Impl>,
      rightmost: SubjectOrPseudoElement,
@@ -108,7 +156,7 @@ index 475e776..9e8a4a8 100644
  ) -> bool {
      // Due to style sharing implications (See style sharing code), we mark the current styling context
      // to mark elements considered for :has matching. Additionally, we want to mark the elements themselves,
-@@ -668,6 +670,10 @@ fn do_match_relative_selectors<E: Element>(
+@@ -668,6 +690,10 @@ fn do_match_relative_selectors<E: Element>(
      }
  
      for relative_selector in selectors.iter() {
@@ -119,7 +167,41 @@ index 475e776..9e8a4a8 100644
          if let Some(result) = relative_selector_match_early(relative_selector, element, context) {
              if result {
                  return true;
-@@ -1065,8 +1071,47 @@ where
+@@ -769,7 +795,11 @@ where
+     loop {
+         let parent = curr.containing_shadow_host();
+         if parent.as_ref().map(|h| h.opaque()) == scope {
+-            return Some(curr);
++            return if context.part_host_is_current {
++                parent
++            } else {
++                Some(curr)
++            };
+         }
+         curr = parent?;
+     }
+@@ -1007,6 +1037,7 @@ fn matches_part<E>(
+ where
+     E: Element,
+ {
++    context.saw_part = true;
+     let mut hosts = SmallVec::<[E; 4]>::new();
+ 
+     let mut host = match element.containing_shadow_host() {
+@@ -1019,6 +1050,12 @@ where
+         loop {
+             let outer_host = host.containing_shadow_host();
+             if outer_host.as_ref().map(|h| h.opaque()) == current_host {
++                if context.part_host_is_current {
++                    if outer_host.is_none() {
++                        return false;
++                    }
++                    hosts.push(host);
++                }
+                 break;
+             }
+             let outer_host = match outer_host {
+@@ -1065,8 +1102,47 @@ where
          return KleeneValue::True;
      };
      context.nest(|context| {
@@ -169,7 +251,7 @@ index 475e776..9e8a4a8 100644
          })
      })
  }
-@@ -1128,13 +1173,23 @@ pub(crate) fn compound_matches_featureless_host<Impl: SelectorImpl>(
+@@ -1128,13 +1204,23 @@ pub(crate) fn compound_matches_featureless_host<Impl: SelectorImpl>(
      scope_matches_featureless_host: bool,
  ) -> MatchesFeaturelessHost {
      let mut matches = MatchesFeaturelessHost::Only;
@@ -195,7 +277,7 @@ index 475e776..9e8a4a8 100644
              // We allow logical pseudo-classes, but we'll fail matching of the inner selectors if
              // necessary.
              Component::Is(l) | Component::Where(l) => {
-@@ -1161,23 +1216,32 @@ pub(crate) fn compound_matches_featureless_host<Impl: SelectorImpl>(
+@@ -1161,23 +1247,32 @@ pub(crate) fn compound_matches_featureless_host<Impl: SelectorImpl>(
                      // Potentially downgrade since we might match non-featureless elements too.
                      matches = MatchesFeaturelessHost::Yes;
                  }
@@ -237,7 +319,7 @@ index 475e776..9e8a4a8 100644
      matches
  }
  
-@@ -1233,6 +1297,7 @@ where
+@@ -1233,6 +1328,7 @@ where
          Component::Class(ref class) => {
              element.has_class(class, context.shared.classes_and_ids_case_sensitivity())
          },
@@ -245,7 +327,7 @@ index 475e776..9e8a4a8 100644
          Component::LocalName(ref local_name) => matches_local_name(element, local_name),
          Component::AttributeInNoNamespaceExists {
              ref local_name,
-@@ -1290,6 +1355,9 @@ where
+@@ -1290,6 +1386,9 @@ where
          Component::Host(ref selector) => {
              return matches_host(element, selector.as_ref(), context.shared, rightmost);
          },
@@ -255,7 +337,7 @@ index 475e776..9e8a4a8 100644
          Component::ParentSelector => match context.shared.scope_element {
              Some(ref scope_element) => element.opaque() == *scope_element,
              None => element.is_root(),
-@@ -1334,18 +1402,27 @@ where
+@@ -1334,18 +1433,27 @@ where
              });
          },
          Component::Has(ref relative_selectors) => {
@@ -290,7 +372,7 @@ index 475e776..9e8a4a8 100644
              anchor.is_none_or(|a| a == element.opaque())
          },
 diff --git a/parser.rs b/parser.rs
-index cac3c1d..dad4e60 100644
+index cac3c1d..1468540 100644
 --- a/parser.rs
 +++ b/parser.rs
 @@ -55,6 +55,20 @@ pub trait PseudoElement: Sized + ToCss {
@@ -563,7 +645,21 @@ index cac3c1d..dad4e60 100644
                  }
                  if p.is_in_pseudo_element_tree() {
                      state.insert(SelectorParsingState::IN_PSEUDO_ELEMENT_TREE);
-@@ -3505,6 +3591,12 @@ where
+@@ -3468,10 +3554,12 @@ where
+     // Note: The spec defines ":has-allowed pseudo-element," but there's no
+     // pseudo-element defined as such at the moment.
+     // https://w3c.github.io/csswg-drafts/selectors-4/#has-allowed-pseudo-element
++    // pyro: its arguments are relative selectors, combinators and all, also in a compound
++    // (`:host(:has(section h1))`, WPT css-shadow host-has-002).
+     let inner = SelectorList::parse_with_state(
+         parser,
+         input,
+-        state
++        (state - SelectorParsingState::DISALLOW_COMBINATORS)
+             | SelectorParsingState::SKIP_DEFAULT_NAMESPACE
+             | SelectorParsingState::DISALLOW_PSEUDOS
+             | SelectorParsingState::DISALLOW_RELATIVE_SELECTOR,
+@@ -3505,6 +3593,12 @@ where
              }
              return Ok(Component::Host(Some(parse_inner_compound_selector(parser, input, state)?)));
          },
@@ -576,7 +672,7 @@ index cac3c1d..dad4e60 100644
          "not" => {
              return parse_negation(parser, input, state)
          },
-@@ -3628,7 +3720,15 @@ where
+@@ -3628,7 +3722,15 @@ where
                          return Err(ParseError::custom(e));
                      },
                  };
@@ -593,7 +689,7 @@ index cac3c1d..dad4e60 100644
              })
          },
          Token::SquareBracketBlock => {
-@@ -3773,8 +3873,18 @@ where
+@@ -3773,8 +3875,18 @@ where
      }
  
      let pseudo_class = P::parse_non_ts_pseudo_class(parser, name)?;

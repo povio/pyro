@@ -2704,11 +2704,13 @@ diff -ruN a/properties/counted_unknown_properties.py b/properties/counted_unknow
      "-webkit-app-region",
 diff -ruN a/properties/data.py b/properties/data.py
 --- a/properties/data.py	2026-11-11 19:55:57
-+++ b/properties/data.py	2026-12-02 14:44:10
-@@ -248,6 +248,21 @@
++++ b/properties/data.py	2026-12-03 10:29:47
+@@ -246,6 +246,21 @@
+ 
+ def to_phys(name, logical, physical):
      return name.replace(logical, physical).replace("inset-", "")
- 
- 
++
++
 +PAGE_BOX_PROPERTIES = set('''
 +    direction unicode-bidi background background-color background-image background-repeat
 +    background-attachment background-position background-position-x background-position-y
@@ -2722,11 +2724,9 @@ diff -ruN a/properties/data.py b/properties/data.py
 +    text-align text-decoration text-indent text-transform white-space word-spacing visibility
 +    width min-width max-width
 +'''.split())
-+
-+
+ 
+ 
  class Property(object):
-     def __init__(
-         self,
 @@ -271,6 +286,8 @@
          self.gecko_pref = gecko_pref
          self.idl_method = idl_method(name, self.camel_case)
@@ -2866,7 +2866,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "PositionTryOrder",
                  "PositionVisibility",
                  "PrintColorAdjust",
-@@ -681,11 +758,18 @@
+@@ -681,11 +758,19 @@
                  "ScrollSnapAlign",
                  "ScrollSnapAxis",
                  "ScrollSnapStop",
@@ -2877,6 +2877,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TextAlignLast",
                  "TextAutospace",
 +                "WordSpaceTransform",
++                "TextDecorationSkipSpaces",
 +                "WhiteSpaceTrim",
 +                "WrapInside",
 +                "HangingPunctuation",
@@ -2885,7 +2886,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  "TextBoxEdge",
                  "TextBoxTrim",
                  "TextDecorationLine",
-@@ -1226,6 +1310,7 @@
+@@ -1226,6 +1311,7 @@
                  "baseline-shift",
                  "baseline-source",
                  "line-height",
@@ -2893,7 +2894,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  # Kinda like css-backgrounds?
                  "background-blend-mode",
                  # Not yet in css-text spec, but coming
-@@ -1261,6 +1346,7 @@
+@@ -1261,6 +1347,7 @@
                  "baseline-shift",
                  "baseline-source",
                  "line-height",
@@ -2901,7 +2902,7 @@ diff -ruN a/properties/data.py b/properties/data.py
                  # Kinda like css-backgrounds?
                  "background-blend-mode",
                  # Not yet in css-text spec, but coming
-@@ -1323,8 +1409,17 @@
+@@ -1323,8 +1410,17 @@
                  "cursor",
                  "direction",
                  "hyphens",
@@ -3420,7 +3421,7 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
                  self.${shorthand.sub_properties[i].ident},
 diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 --- a/properties/longhands.toml	2026-11-11 19:55:57
-+++ b/properties/longhands.toml	2026-12-02 14:44:10
++++ b/properties/longhands.toml	2026-12-03 10:29:47
 @@ -129,7 +129,6 @@
  type = "ColorOrAuto"
  initial = "generics::color::ColorOrAuto::Auto"
@@ -3572,10 +3573,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/masking.html#ClipRuleProperty"
  affects = "paint"
-@@ -569,6 +618,62 @@
+@@ -567,8 +616,64 @@
+ animation_type = "discrete"
+ ignored_when_colors_disabled = true
  servo_restyle_damage = "repaint"
- affects = "paint"
- 
++affects = "paint"
++
 +[column-rule-inset-cap-start]
 +type = "length::RuleInset"
 +initial = "computed::length::RuleInset::LengthPercentage(computed::LengthPercentage::zero())"
@@ -3616,8 +3619,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial = "computed::length::RuleInset::LengthPercentage(computed::LengthPercentage::zero())"
 +struct = "column"
 +spec = "https://drafts.csswg.org/css-gaps-1/#inset"
-+affects = "paint"
-+
+ affects = "paint"
+ 
 +[row-rule-inset-junction-start]
 +type = "length::RuleInset"
 +initial = "computed::length::RuleInset::LengthPercentage(computed::LengthPercentage::zero())"
@@ -3672,7 +3675,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial_specified_value = "specified::BorderSideWidth::medium().into()"
  spec = "https://drafts.csswg.org/css-multicol/#propdef-column-rule-width"
  affects = "layout"
-+
+ 
 +[column-rule-break]
 +type = "column::RuleBreak"
 +initial = "computed::column::RuleBreak::Normal"
@@ -3736,7 +3739,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +spec = "https://drafts.csswg.org/css-gaps-1/#column-row-rule-style"
 +servo_restyle_damage = "rebuild_box" # pyro: a flex container keeps its lines for its rules (`Node::paints_gap_rules`)
 +affects = "paint"
- 
++
 +[row-rule-width]
 +type = "column::RuleWidth"
 +initial = "computed::BorderSideWidth::medium().into()"
@@ -3802,10 +3805,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-contain/#content-visibility"
  affects = "layout"
  
-@@ -759,6 +935,15 @@
+@@ -758,6 +934,15 @@
+ spec = "https://drafts.csswg.org/css-display/#propdef-display"
  servo_restyle_damage = "rebuild_box"
  affects = "layout"
- 
++
 +[dynamic-range-limit]
 +type = "color::DynamicRangeLimit"
 +initial = "computed::color::DynamicRangeLimit::no_limit()"
@@ -3814,10 +3818,9 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +spec = "https://drafts.csswg.org/css-color-hdr/#the-dynamic-range-limit-property"
 +affects = "paint"
 +servo_restyle_damage = "repaint"
-+
+ 
  [fill]
  type = "SVGPaint"
- initial = "crate::values::computed::SVGPaint::BLACK"
 @@ -844,7 +1029,6 @@
  type = "Color"
  initial = "computed::Color::BLACK"
@@ -3844,22 +3847,22 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-fonts/#font-palette-prop"
  affects = "layout"
  
-@@ -1138,6 +1320,15 @@
- animation_type = "discrete"
- affects = "paint"
- 
+@@ -1135,6 +1317,15 @@
+ initial = "computed::ImageRendering::Auto"
+ struct = "inherited_box"
+ spec = "https://drafts.csswg.org/css-images/#propdef-image-rendering"
++animation_type = "discrete"
++affects = "paint"
++
 +[image-animation]
 +type = "ImageAnimation"
 +initial = "computed::ImageAnimation::Normal"
 +struct = "inherited_box"
 +engine = "servo"
 +spec = "https://drafts.csswg.org/css-image-animation-1/#image-animation"
-+animation_type = "discrete"
-+affects = "paint"
-+
- [-moz-image-decoding]
- type = "ImageDecoding"
- initial = "specified::ImageDecoding::Auto"
+ animation_type = "discrete"
+ affects = "paint"
+ 
 @@ -1255,7 +1446,6 @@
  type = "Color"
  initial = "computed::Color::WHITE"
@@ -3900,10 +3903,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1427,11 +1615,20 @@
+@@ -1425,13 +1613,22 @@
+ struct = "position"
+ boxed = true
  spec = "https://drafts.csswg.org/css-images-3/#the-object-position"
- affects = "layout"
- 
++affects = "layout"
++
 +# pyro: `object-view-box: none | <basic-shape-rect>` (CSS Images 5): the part of a replaced
 +# element's content that is its view, as a `clip-path` value of `none` or one rectangle.
 +[object-view-box]
@@ -3912,8 +3917,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +struct = "position"
 +parse_method = "parse_object_view_box"
 +spec = "https://drafts.csswg.org/css-images-5/#the-object-view-box"
-+affects = "layout"
-+
+ affects = "layout"
+ 
  [offset-anchor]
  type = "PositionOrAuto"
  initial = "computed::PositionOrAuto::auto()"
@@ -4065,9 +4070,9 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "box"
 -engine = "gecko"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-stop"
- animation_type = "discrete"
- affects = "paint"
- 
++animation_type = "discrete"
++affects = "paint"
++
 +[scroll-initial-target]
 +type = "ScrollInitialTarget"
 +initial = "computed::ScrollInitialTarget::None"
@@ -4093,11 +4098,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial = "computed::ScrollTargetGroup::None"
 +struct = "box"
 +engine = "servo"
-+animation_type = "discrete"
+ animation_type = "discrete"
 +servo_restyle_damage = "repaint"
 +spec = "https://drafts.csswg.org/css-overflow-5/#scroll-target-group"
-+affects = "paint"
-+
+ affects = "paint"
+ 
  [scroll-snap-type]
  type = "ScrollSnapType"
  initial = "computed::ScrollSnapType::none()"
@@ -4178,7 +4183,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-transforms/#transform-box"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2150,8 +2377,24 @@
+@@ -2150,6 +2377,22 @@
  vector = { need_index = true }
  animation_type = "none"
  spec = "https://drafts.csswg.org/css-transitions-2/#transition-behavior-property"
@@ -4190,19 +4195,17 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +struct = "ui"
 +animation_type = "normal"
 +spec = "https://open-ui.org/components/interest-invokers.explainer/"
- affects = ""
- 
++affects = ""
++
 +[interest-delay-end]
 +type = "InterestDelay"
 +initial = "computed::InterestDelay::normal()"
 +struct = "ui"
 +animation_type = "normal"
 +spec = "https://open-ui.org/components/interest-invokers.explainer/"
-+affects = ""
-+
+ affects = ""
+ 
  [transition-delay]
- type = "Time"
- initial = "computed::Time::zero()"
 @@ -2272,10 +2515,10 @@
  type = "ScrollAxis"
  initial = "computed::ScrollAxis::default()"
@@ -4263,12 +4266,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-name"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2335,8 +2578,28 @@
- servo_pref = "layout.css.view-transitions.enabled"
- animation_type = "discrete"
+@@ -2337,6 +2580,26 @@
  spec = "https://drafts.csswg.org/css-view-transitions-2/#view-transition-class-prop"
-+affects = ""
-+
+ affects = ""
+ 
 +[view-transition-scope]
 +type = "ViewTransitionScope"
 +initial = "computed::ViewTransitionScope::None"
@@ -4277,8 +4278,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +servo_pref = "layout.css.view-transitions.enabled"
 +animation_type = "discrete"
 +spec = "https://drafts.csswg.org/css-view-transitions-2/#view-transition-scope-prop"
- affects = ""
- 
++affects = ""
++
 +[view-transition-group]
 +type = "ViewTransitionGroup"
 +initial = "computed::ViewTransitionGroup::Normal"
@@ -4316,10 +4317,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-width"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2588,6 +2848,56 @@
+@@ -2586,8 +2846,58 @@
+ struct = "inherited_text"
+ spec = "https://drafts.csswg.org/css-text-3/#tab-size-property"
  extra_gecko_aliases = ["-moz-tab-size"]
- affects = "layout"
- 
++affects = "layout"
++
 +[hanging-punctuation]
 +type = "HangingPunctuation"
 +initial = "computed::text::HangingPunctuation::NONE"
@@ -4338,8 +4341,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +engine = "servo"
 +spec = "https://drafts.csswg.org/css-text-4/#text-group-align-property"
 +servo_restyle_damage = "rebuild_box"
-+affects = "layout"
-+
+ affects = "layout"
+ 
 +[wrap-inside]
 +type = "WrapInside"
 +initial = "computed::text::WrapInside::Auto"
@@ -4373,12 +4376,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-autospace]
  type = "TextAutospace"
  initial = "computed::text::TextAutospace::NO_AUTOSPACE"
-@@ -2597,6 +2907,28 @@
- gecko_pref = "layout.css.text-autospace.enabled"
- has_effect_on_gecko_scrollbars = false
+@@ -2599,6 +2909,28 @@
  spec = "https://drafts.csswg.org/css-text-4/#text-autospace-property"
-+affects = "layout"
-+
+ affects = "layout"
+ 
 +# pyro: CSS Text 4 `text-spacing-trim` (fullwidth punctuation trimming), for Servo: blitz-dom
 +# passes it to parley's shaping and line breaking.
 +[text-spacing-trim]
@@ -4399,10 +4400,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +engine = "servo"
 +animation_type = "discrete"
 +spec = "https://drafts.csswg.org/css-text-5/#text-fit-property"
- affects = "layout"
- 
++affects = "layout"
++
  [text-autospace-size]
-@@ -2635,7 +2967,6 @@
+ type = "Number"
+ initial = "0.125"
+@@ -2635,11 +2967,19 @@
  type = "TextDecorationSkipInk"
  initial = "computed::TextDecorationSkipInk::Auto"
  struct = "inherited_text"
@@ -4410,7 +4413,20 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-text-decor-4/#text-decoration-skip-ink-property"
  affects = "overflow"
-@@ -2665,6 +2996,7 @@
+ 
++[text-decoration-skip-spaces]
++type = "TextDecorationSkipSpaces"
++initial = "computed::TextDecorationSkipSpaces::START | computed::TextDecorationSkipSpaces::END"
++struct = "inherited_text"
++animation_type = "discrete"
++engine = "servo"
++spec = "https://drafts.csswg.org/css-text-decor-4/#text-decoration-skip-spaces-property"
++affects = "overflow"
++
+ [text-emphasis-color]
+ type = "Color"
+ initial = "computed_value::T::currentcolor()"
+@@ -2665,6 +3005,7 @@
  servo_pref = "layout.css.text-emphasis.enabled"
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-emphasis-style"
@@ -4418,22 +4434,22 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = "overflow"
  
  [text-underline-offset]
-@@ -3171,6 +3503,14 @@
- boxed = true
- logical_group = "border-radius"
+@@ -3173,6 +3514,14 @@
  logical = true
-+affects = "paint"
-+
+ affects = "paint"
+ 
 +[border-shape]
 +type = "basic_shape::BorderShape"
 +initial = "generics::basic_shape::BorderShape::None"
 +struct = "border"
 +boxed = true
 +spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-shape"
- affects = "paint"
- 
++affects = "paint"
++
  [corner-top-left-shape]
-@@ -3383,9 +3723,9 @@
+ type = "CornerShape"
+ initial = "computed::CornerShape::round()"
+@@ -3383,9 +3732,9 @@
  type = "MarginTrim"
  initial = "computed::MarginTrim::empty()"
  struct = "margin"
@@ -4444,7 +4460,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-box-4/#propdef-margin-trim"
  affects = "layout"
  
-@@ -3393,7 +3733,6 @@
+@@ -3393,7 +3742,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4452,7 +4468,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-top"
-@@ -3403,7 +3742,6 @@
+@@ -3403,7 +3751,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4460,7 +4476,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-right"
-@@ -3413,7 +3751,6 @@
+@@ -3413,7 +3760,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4468,7 +4484,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-bottom"
-@@ -3423,7 +3760,6 @@
+@@ -3423,7 +3769,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4476,7 +4492,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-left"
-@@ -3433,7 +3769,6 @@
+@@ -3433,7 +3778,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4484,7 +4500,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.4"
-@@ -3444,7 +3779,6 @@
+@@ -3444,7 +3788,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4492,7 +4508,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.5"
-@@ -3455,7 +3789,6 @@
+@@ -3455,7 +3798,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4500,7 +4516,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.6"
-@@ -3466,7 +3799,6 @@
+@@ -3466,7 +3808,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4508,7 +4524,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.7"
-@@ -3567,7 +3899,6 @@
+@@ -3567,7 +3908,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4516,7 +4532,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-top"
-@@ -3577,7 +3908,6 @@
+@@ -3577,7 +3917,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4524,7 +4540,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-right"
-@@ -3587,7 +3917,6 @@
+@@ -3587,7 +3926,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4532,7 +4548,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-bottom"
-@@ -3597,7 +3926,6 @@
+@@ -3597,7 +3935,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4540,7 +4556,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-left"
-@@ -3607,7 +3935,6 @@
+@@ -3607,7 +3944,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4548,7 +4564,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.4"
-@@ -3618,7 +3945,6 @@
+@@ -3618,7 +3954,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4556,7 +4572,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.5"
-@@ -3629,7 +3955,6 @@
+@@ -3629,7 +3964,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4564,7 +4580,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.6"
-@@ -3640,7 +3965,6 @@
+@@ -3640,7 +3974,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4572,7 +4588,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.7"
-@@ -3694,6 +4018,7 @@
+@@ -3694,6 +4027,7 @@
  [box-decoration-break]
  struct = "border"
  spec = "https://drafts.csswg.org/css-break/#propdef-box-decoration-break"
@@ -4580,10 +4596,14 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  affects = "layout"
  type = "BoxDecorationBreak"
-@@ -3730,6 +4055,27 @@
- type = "TopLayer"
- initial = "computed::TopLayer::None"
- 
+@@ -3726,10 +4060,31 @@
+ spec = "Internal (not web-exposed)"
+ animation_type = "none"
+ enabled_in = "ua"
++affects = "layout"
++type = "TopLayer"
++initial = "computed::TopLayer::None"
++
 +# pyro: css-position-4 `overlay`, for Servo: whether an element in the top layer is rendered there
 +# (`auto`). The UA sheet sets it on top-layer elements; a discrete transition keeps it, and the element in
 +# the top layer, past their removal (pyro-dom, blitz-paint).
@@ -4592,10 +4612,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +engine = "servo"
 +spec = "https://drafts.csswg.org/css-position-4/#overlay"
 +animation_type = "discrete"
-+affects = "layout"
-+type = "TopLayer"
-+initial = "computed::TopLayer::None"
-+
+ affects = "layout"
+ type = "TopLayer"
+ initial = "computed::TopLayer::None"
+ 
 +[scroll-axis-lock]
 +struct = "box"
 +engine = "servo"
@@ -4608,7 +4628,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [scroll-behavior]
  struct = "box"
  servo_pref = "layout.css.scroll-behavior.enabled"
-@@ -3770,13 +4116,31 @@
+@@ -3770,13 +4125,31 @@
  
  [column-fill]
  struct = "column"
@@ -4641,7 +4661,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [column-span]
  struct = "column"
  spec = "https://drafts.csswg.org/css-multicol/#propdef-column-span"
-@@ -3845,7 +4209,7 @@
+@@ -3845,7 +4218,7 @@
  
  [math-shift]
  struct = "font"
@@ -4650,7 +4670,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://w3c.github.io/mathml-core/#the-math-shift"
  animation_type = "discrete"
  affects = "layout"
-@@ -3864,6 +4228,15 @@
+@@ -3864,6 +4237,15 @@
  has_effect_on_gecko_scrollbars = false
  type = "FontSmoothing"
  initial = "computed::FontSmoothing::Auto"
@@ -4666,7 +4686,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  
  [visibility]
  struct = "inherited_box"
-@@ -3873,6 +4246,15 @@
+@@ -3873,6 +4255,15 @@
  type = "Visibility"
  initial = "computed::Visibility::Visible"
  
@@ -4682,7 +4702,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [direction]
  struct = "inherited_box"
  spec = "https://drafts.csswg.org/css-writing-modes/#propdef-direction"
-@@ -3901,9 +4283,9 @@
+@@ -3901,9 +4292,9 @@
  type = "TextOrientation"
  initial = "computed::TextOrientation::Mixed"
  
@@ -4693,7 +4713,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-images/#propdef-image-orientation"
  animation_type = "discrete"
  affects = "layout"
-@@ -3912,7 +4294,6 @@
+@@ -3912,7 +4303,6 @@
  
  [text-anchor]
  struct = "inherited_svg"
@@ -4701,7 +4721,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/text.html#TextAnchorProperty"
  animation_type = "discrete"
  affects = "layout"
-@@ -3921,7 +4302,6 @@
+@@ -3921,7 +4311,6 @@
  
  [color-interpolation]
  struct = "inherited_svg"
@@ -4709,7 +4729,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3930,7 +4310,6 @@
+@@ -3930,7 +4319,6 @@
  
  [color-interpolation-filters]
  struct = "inherited_svg"
@@ -4717,7 +4737,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationFiltersProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3939,7 +4318,6 @@
+@@ -3939,7 +4327,6 @@
  
  [shape-rendering]
  struct = "inherited_svg"
@@ -4725,10 +4745,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ShapeRenderingProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -4001,6 +4379,16 @@
+@@ -4000,6 +4387,16 @@
+ aliases = ["-webkit-text-size-adjust"]
  type = "TextSizeAdjust"
  initial = "computed::TextSizeAdjust::Auto"
- 
++
 +[text-size-adjust]
 +struct = "inherited_text"
 +engine = "servo"
@@ -4738,11 +4759,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +aliases = ["-webkit-text-size-adjust"]
 +type = "TextAdjustment"
 +initial = "computed::TextAdjustment::Auto"
-+
+ 
  [ruby-align]
  struct = "inherited_text"
- servo_pref = "layout.css.ruby.enabled"
-@@ -4010,6 +4398,16 @@
+@@ -4010,6 +4407,16 @@
  type = "RubyAlign"
  initial = "computed::RubyAlign::SpaceAround"
  
@@ -4759,7 +4779,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-combine-upright]
  struct = "inherited_text"
  servo_pref = "layout.css.text-combine-upright.enabled"
-@@ -4093,6 +4491,17 @@
+@@ -4093,6 +4500,17 @@
  type = "BoxSizing"
  initial = "computed::BoxSizing::ContentBox"
  
@@ -4777,7 +4797,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [object-fit]
  struct = "position"
  spec = "https://drafts.csswg.org/css-images/#propdef-object-fit"
-@@ -4109,7 +4518,62 @@
+@@ -4109,7 +4527,62 @@
  affects = "paint"
  type = "MaskType"
  initial = "computed::MaskType::Luminance"
@@ -4840,7 +4860,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [mask-mode]
  struct = "svg"
  servo_pref = "layout.css.masking.enabled"
-@@ -4249,7 +4713,7 @@
+@@ -4249,7 +4722,7 @@
  
  [field-sizing]
  struct = "ui"
@@ -4849,11 +4869,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-ui/#field-sizing"
  animation_type = "discrete"
  affects = "layout"
-@@ -4289,6 +4753,61 @@
- aliases = ["-webkit-box-orient"]
+@@ -4290,6 +4763,61 @@
  type = "BoxOrient"
  initial = "computed::BoxOrient::Horizontal"
-+
+ 
 +# pyro: `-webkit-box-orient` for the servo engine (the gecko one is `-moz-box-orient`'s alias):
 +# with `display: -webkit-box` and `-webkit-line-clamp` it makes the legacy line clamp apply
 +# (`StyleAdjuster::adjust_for_webkit_box`).
@@ -4908,10 +4927,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +servo_restyle_damage = "rebuild_box"
 +type = "NonNegativeNumber"
 +initial = "From::from(0.)"
- 
++
  [-moz-box-pack]
  struct = "xul"
-@@ -4344,8 +4863,92 @@
+ engine = "gecko"
+@@ -4344,8 +4872,92 @@
  type = "ScopedName"
  initial = "computed::ScopedName::none()"
  struct = "ui"
@@ -5363,8 +5383,69 @@ diff -ruN a/properties/properties.mako.rs b/properties/properties.mako.rs
  size_of_test!(Option<Arc<ComputedValues>>, 8);
 diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 --- a/properties/shorthands.rs	2026-11-11 19:55:57
-+++ b/properties/shorthands.rs	2026-12-02 15:17:55
-@@ -265,6 +265,152 @@
++++ b/properties/shorthands.rs	2026-12-03 10:29:47
+@@ -231,6 +231,60 @@
+     }
+ }
+ 
++macro_rules! border_side_radius_shorthand {
++    ($mod_name:ident, $first:ident, $second:ident) => {
++        pub mod $mod_name {
++            pub use crate::properties::generated::shorthands::$mod_name::*;
++
++            use super::*;
++            use crate::values::specified::BorderCornerRadius;
++
++            pub fn parse_value(
++                context: &ParserContext,
++                input: &mut Parser,
++            ) -> Result<Longhands, ParseError> {
++                let first = BorderCornerRadius::parse(context, input)?;
++                let second = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
++                    BorderCornerRadius::parse(context, input)?
++                } else {
++                    first.clone()
++                };
++                Ok(expanded! {
++                    $first: first,
++                    $second: second,
++                })
++            }
++
++            impl<'a> ToCss for LonghandsToSerialize<'a> {
++                fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++                where
++                    W: fmt::Write,
++                {
++                    let LonghandsToSerialize {
++                        $first: first,
++                        $second: second,
++                    } = *self;
++                    first.to_css(dest)?;
++                    if second != first {
++                        dest.write_str(" / ")?;
++                        second.to_css(dest)?;
++                    }
++                    Ok(())
++                }
++            }
++        }
++    };
++}
++
++border_side_radius_shorthand!(border_top_radius, border_top_left_radius, border_top_right_radius);
++border_side_radius_shorthand!(border_right_radius, border_top_right_radius, border_bottom_right_radius);
++border_side_radius_shorthand!(border_bottom_radius, border_bottom_left_radius, border_bottom_right_radius);
++border_side_radius_shorthand!(border_left_radius, border_top_left_radius, border_bottom_left_radius);
++border_side_radius_shorthand!(border_block_start_radius, border_start_start_radius, border_start_end_radius);
++border_side_radius_shorthand!(border_block_end_radius, border_end_start_radius, border_end_end_radius);
++border_side_radius_shorthand!(border_inline_start_radius, border_start_start_radius, border_end_start_radius);
++border_side_radius_shorthand!(border_inline_end_radius, border_start_end_radius, border_end_end_radius);
++
+ pub mod corner_shape {
+     pub use crate::properties::generated::shorthands::corner_shape::*;
+ 
+@@ -265,10 +319,282 @@
                  self.corner_bottom_left_shape,
              )
              .to_css(dest)
@@ -5372,6 +5453,132 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +    }
 +}
 +
++pub mod corner {
++    pub use crate::properties::generated::shorthands::corner::*;
++
++    use super::*;
++    use crate::values::specified::{BorderCornerRadius, CornerShape};
++    use crate::Zero;
++
++    fn parse_corner_spec(
++        context: &ParserContext,
++        input: &mut Parser,
++    ) -> Result<(BorderCornerRadius, CornerShape), ParseError> {
++        let mut radius = None;
++        let mut shape = None;
++        loop {
++            if radius.is_none() {
++                if let Ok(r) = input.try_parse(|i| BorderCornerRadius::parse(context, i)) {
++                    radius = Some(r);
++                    continue;
++                }
++            }
++            if shape.is_none() {
++                if let Ok(s) = input.try_parse(|i| CornerShape::parse(context, i)) {
++                    shape = Some(s);
++                    continue;
++                }
++            }
++            break;
++        }
++        if radius.is_none() && shape.is_none() {
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++        }
++        Ok((
++            radius.unwrap_or_else(BorderCornerRadius::zero),
++            shape.unwrap_or_else(CornerShape::round),
++        ))
++    }
++
++    /// Parses 1-4 `/`-separated corner specifications (`<border-radius> || <corner-shape>`).
++    pub fn parse_value(
++        context: &ParserContext,
++        input: &mut Parser,
++    ) -> Result<Longhands, ParseError> {
++        let tl = parse_corner_spec(context, input)?;
++        let tr = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
++            parse_corner_spec(context, input)?
++        } else {
++            return Ok(expanded! {
++                border_top_left_radius: tl.0.clone(),
++                border_top_right_radius: tl.0.clone(),
++                border_bottom_right_radius: tl.0.clone(),
++                border_bottom_left_radius: tl.0,
++                corner_top_left_shape: tl.1.clone(),
++                corner_top_right_shape: tl.1.clone(),
++                corner_bottom_right_shape: tl.1.clone(),
++                corner_bottom_left_shape: tl.1,
++            });
++        };
++        let br = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
++            parse_corner_spec(context, input)?
++        } else {
++            return Ok(expanded! {
++                border_top_left_radius: tl.0.clone(),
++                border_top_right_radius: tr.0.clone(),
++                border_bottom_right_radius: tl.0,
++                border_bottom_left_radius: tr.0,
++                corner_top_left_shape: tl.1.clone(),
++                corner_top_right_shape: tr.1.clone(),
++                corner_bottom_right_shape: tl.1,
++                corner_bottom_left_shape: tr.1,
++            });
++        };
++        let bl = if input.try_parse(|i| i.expect_delim('/')).is_ok() {
++            parse_corner_spec(context, input)?
++        } else {
++            tr.clone()
++        };
++        Ok(expanded! {
++            border_top_left_radius: tl.0,
++            border_top_right_radius: tr.0,
++            border_bottom_right_radius: br.0,
++            border_bottom_left_radius: bl.0,
++            corner_top_left_shape: tl.1,
++            corner_top_right_shape: tr.1,
++            corner_bottom_right_shape: br.1,
++            corner_bottom_left_shape: bl.1,
++        })
++    }
++
++    impl<'a> ToCss for LonghandsToSerialize<'a> {
++        fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++        where
++            W: fmt::Write,
++        {
++            let write_spec = |dest: &mut CssWriter<W>,
++                              r: &BorderCornerRadius,
++                              s: &CornerShape|
++             -> fmt::Result {
++                r.to_css(dest)?;
++                dest.write_char(' ')?;
++                s.to_css(dest)
++            };
++            let tl = (self.border_top_left_radius, self.corner_top_left_shape);
++            let tr = (self.border_top_right_radius, self.corner_top_right_shape);
++            let br = (self.border_bottom_right_radius, self.corner_bottom_right_shape);
++            let bl = (self.border_bottom_left_radius, self.corner_bottom_left_shape);
++
++            write_spec(dest, tl.0, tl.1)?;
++            if tr == tl && br == tl && bl == tl {
++                return Ok(());
++            }
++            dest.write_str(" / ")?;
++            write_spec(dest, tr.0, tr.1)?;
++            if br == tl && bl == tr {
++                return Ok(());
++            }
++            dest.write_str(" / ")?;
++            write_spec(dest, br.0, br.1)?;
++            if bl == tr {
++                return Ok(());
++            }
++            dest.write_str(" / ")?;
++            write_spec(dest, bl.0, bl.1)
+         }
+     }
+ }
+ 
 +/// pyro: `mask-border` (css-masking-1 §8.6): `border-image`'s grammar plus `<'mask-border-mode'>`.
 +pub mod mask_border {
 +    pub use crate::properties::generated::shorthands::mask_border::*;
@@ -5514,10 +5721,14 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                self.mask_border_mode.to_css(dest)?;
 +            }
 +            Ok(())
-         }
-     }
- }
-@@ -542,7 +688,6 @@
++        }
++    }
++}
++
+ pub mod border_image {
+     pub use crate::properties::generated::shorthands::border_image::*;
+ 
+@@ -542,7 +868,6 @@
      }
  }
  
@@ -5525,7 +5736,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod container {
      use super::*;
      pub use crate::properties::generated::shorthands::container::*;
-@@ -611,9 +756,13 @@
+@@ -611,9 +936,13 @@
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
  
@@ -5540,7 +5751,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              baseline_shift: baseline_shift.unwrap_or(BaselineShift::zero()),
          })
      }
-@@ -641,7 +790,6 @@
+@@ -641,7 +970,6 @@
      }
  }
  
@@ -5548,7 +5759,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod offset {
      use super::*;
      use crate::Zero;
-@@ -707,7 +855,12 @@
+@@ -707,7 +1035,12 @@
          {
              // The basic concept is: we must serialize offset-position or offset-path group.
              // offset-path group means "offset-path offset-distance offset-rotate".
@@ -5562,7 +5773,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  || (!self.offset_distance.is_zero() || !self.offset_rotate.is_auto());
              let position_is_default = matches!(self.offset_position, OffsetPosition::Normal);
              if !position_is_default || !must_serialize_path {
-@@ -718,7 +871,7 @@
+@@ -718,7 +1051,7 @@
                  if !position_is_default {
                      dest.write_char(' ')?;
                  }
@@ -5571,7 +5782,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              }
  
              if !self.offset_distance.is_zero() {
-@@ -744,7 +897,7 @@
+@@ -744,7 +1077,7 @@
      pub use crate::properties::generated::shorthands::columns::*;
  
      use super::*;
@@ -5580,7 +5791,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  
      pub fn parse_value(
          context: &ParserContext,
-@@ -783,13 +936,21 @@
+@@ -783,13 +1116,21 @@
  
          let values = autos + column_count.iter().len() + column_width.iter().len();
          if values == 0 || values > 2 {
@@ -5608,7 +5819,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
      }
  
      impl<'a> ToCss for LonghandsToSerialize<'a> {
-@@ -797,52 +958,64 @@
+@@ -797,54 +1138,66 @@
          where
              W: fmt::Write,
          {
@@ -5678,9 +5889,9 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +impl Parse for GapRule {
 +    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
 +        parse_border(context, input).map(|(width, style, color)| Self(width, style, color))
-+    }
-+}
-+
+     }
+ }
+ 
 +impl ToCss for GapRule {
 +    fn to_css<W: Write>(&self, dest: &mut CssWriter<W>) -> fmt::Result {
 +        serialize_directional_border(dest, &self.0, &self.1, &self.2)
@@ -5703,12 +5914,14 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +            }
 +            _ => return Ok(()),
 +        });
-     }
++    }
 +    RuleList(rules.into_boxed_slice()).to_css(dest)
- }
- 
++}
++
  pub mod text_wrap {
-@@ -1000,7 +1173,7 @@
+     pub use crate::properties::generated::shorthands::text_wrap::*;
+ 
+@@ -1000,7 +1353,7 @@
      }
  }
  
@@ -5717,7 +5930,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod _webkit_text_stroke {
      pub use crate::properties::generated::shorthands::_webkit_text_stroke::*;
  
-@@ -1178,7 +1351,42 @@
+@@ -1178,7 +1531,42 @@
      }
  }
  
@@ -5761,7 +5974,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod marker {
      pub use crate::properties::generated::shorthands::marker::*;
  
-@@ -1653,7 +1861,7 @@
+@@ -1653,7 +2041,7 @@
      }
  }
  
@@ -5770,7 +5983,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod scroll_timeline {
      pub use crate::properties::generated::shorthands::scroll_timeline::*;
  
-@@ -1710,7 +1918,7 @@
+@@ -1710,7 +2098,7 @@
      }
  }
  
@@ -5779,7 +5992,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod view_timeline {
      pub use crate::properties::generated::shorthands::view_timeline::*;
  
-@@ -1797,7 +2005,7 @@
+@@ -1797,7 +2185,7 @@
      }
  }
  
@@ -5788,7 +6001,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod animation_range {
      pub use crate::properties::generated::shorthands::animation_range::*;
  
-@@ -1872,9 +2080,412 @@
+@@ -1872,9 +2260,412 @@
              }
              Ok(())
          }
@@ -5821,13 +6034,13 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +    use crate::values::specified::animation::TimelineRangeName;
 +    if matches!(value.name, TimelineRangeName::Normal) {
 +        return dest.write_str("normal");
-+    }
+     }
 +    if matches!(value.name, TimelineRangeName::Auto) {
 +        return dest.write_str("auto");
 +    }
 +    if matches!(value.name, TimelineRangeName::None) {
 +        return value.lp.to_css(dest);
-     }
++    }
 +    value.name.to_css(dest)?;
 +    if !trigger_range_lp_equals_percentage(&value.lp, default) {
 +        dest.write_char(' ')?;
@@ -5835,7 +6048,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +    }
 +    Ok(())
  }
- 
++
 +// pyro: timeline triggers (css-animations-2): `timeline-trigger-activation-range`, the same
 +// shape as `animation-range` (an omitted end is the start's range name at 100%, else `normal`).
 +pub mod timeline_trigger_activation_range {
@@ -5862,7 +6075,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
 +                    use crate::values::specified::animation::{
 +                        AnimationRangeValue, TimelineRangeName,
 +                    };
-+
+ 
 +                    let name = if start.0.name.is_none() {
 +                        TimelineRangeName::Normal
 +                    } else {
@@ -6201,7 +6414,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
  pub mod transition {
      pub use crate::properties::generated::shorthands::transition::*;
  
-@@ -2092,7 +2703,13 @@
+@@ -2092,7 +2883,13 @@
              return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
          }
          Ok(expanded! {
@@ -6216,7 +6429,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              outline_style: unwrap_or_initial!(outline_style, style),
              outline_width: unwrap_or_initial!(outline_width, width),
          })
-@@ -2103,15 +2720,17 @@
+@@ -2103,15 +2900,17 @@
          where
              W: fmt::Write,
          {
@@ -6238,7 +6451,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              }
              if !writer.has_written() {
                  self.outline_style.to_css(dest)?;
-@@ -2455,7 +3074,7 @@
+@@ -2455,7 +3254,7 @@
          let mut variant_caps = None;
          let mut weight = None;
          let mut width = None;
@@ -6247,7 +6460,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              return Ok(Longhands {
                  font_family: font_family::SpecifiedValue::system_font(sys),
                  font_size: font_size::SpecifiedValue::system_font(sys),
-@@ -2555,12 +3174,6 @@
+@@ -2555,12 +3354,6 @@
          where
              W: fmt::Write,
          {
@@ -6260,7 +6473,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              #[cfg(feature = "gecko")]
              if self.font_optical_sizing != &font_optical_sizing::get_initial_specified_value() {
                  return Ok(());
-@@ -2633,6 +3246,12 @@
+@@ -2633,6 +3426,12 @@
              }
              if self.font_feature_settings != &font_feature_settings::get_initial_specified_value() {
                  return Ok(());
@@ -6273,7 +6486,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              }
  
              let font_width = match self.font_width {
-@@ -2700,7 +3319,7 @@
+@@ -2700,7 +3499,7 @@
                  ($v:expr) => {
                      match $v.get_system() {
                          Some(s) => {
@@ -6282,7 +6495,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                              sys = Some(s);
                          },
                          None => {
-@@ -3399,8 +4018,9 @@
+@@ -3399,8 +4198,9 @@
                      dest.write_str(", ")?;
                  }
  
@@ -6294,7 +6507,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  let has_timing_function = !self.animation_timing_function.0[i].is_ease();
                  let has_delay = !self.animation_delay.0[i].is_zero();
                  let has_iteration_count = !self.animation_iteration_count.0[i].is_one();
-@@ -3455,6 +4075,10 @@
+@@ -3455,6 +4255,10 @@
      pub use crate::properties::generated::shorthands::mask::*;
  
      use super::*;
@@ -6305,7 +6518,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
      use crate::parser::Parse;
      use crate::properties::longhands::{
          mask_clip, mask_composite, mask_mode, mask_origin, mask_position_x, mask_position_y,
-@@ -3581,6 +4205,12 @@
+@@ -3581,6 +4385,12 @@
             mask_origin: mask_origin::SpecifiedValue(mask_origin.into()),
             mask_clip: mask_clip::SpecifiedValue(mask_clip.into()),
             mask_composite: mask_composite::SpecifiedValue(mask_composite.into()),
@@ -6318,7 +6531,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
          })
      }
  
-@@ -3594,6 +4224,15 @@
+@@ -3594,6 +4404,15 @@
              use style_traits::values::SequenceWriter;
  
              let len = self.mask_image.0.len();
@@ -6334,7 +6547,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
              if len == 0 {
                  return Ok(());
              }
-@@ -3682,18 +4321,8 @@
+@@ -3682,18 +4501,8 @@
                      writer.item(repeat)?;
                  }
  
@@ -6357,7 +6570,7 @@ diff -ruN a/properties/shorthands.rs b/properties/shorthands.rs
                  if has_clip && *clip != From::from(*origin) {
 diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
 --- a/properties/shorthands.toml	2026-11-11 19:55:57
-+++ b/properties/shorthands.toml	2026-11-28 23:01:13
++++ b/properties/shorthands.toml	2026-12-03 10:29:47
 @@ -1,3 +1,78 @@
 +[column-rule-inset]
 +sub_properties = ["column-rule-inset-cap-start", "column-rule-inset-cap-end", "column-rule-inset-junction-start", "column-rule-inset-junction-end"]
@@ -6477,18 +6690,18 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  sub_properties = ["scroll-padding-inline-start", "scroll-padding-inline-end"]
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-inline"
  kind = "two_properties"
-@@ -169,6 +238,11 @@
+@@ -168,6 +237,11 @@
+ [border-inline]
  sub_properties = ["border-inline-start-width", "border-inline-start-style", "border-inline-start-color", "border-inline-end-width", "border-inline-end-style", "border-inline-end-color"]
  spec = "https://drafts.csswg.org/css-logical/#propdef-border-inline"
- 
++
 +[mask-border]
 +sub_properties = ["mask-border-mode", "mask-border-outset", "mask-border-repeat", "mask-border-slice", "mask-border-source", "mask-border-width"]
 +servo_pref = "layout.css.masking.enabled"
 +spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-border"
-+
+ 
  [border-image]
  sub_properties = ["border-image-outset", "border-image-repeat", "border-image-slice", "border-image-source", "border-image-width"]
- extra_prefixes = ["moz:layout.css.prefixes.border-image", "webkit"]
 @@ -209,7 +283,7 @@
  kind = "two_properties"
  
@@ -6605,7 +6818,61 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  spec = "https://drafts.fxtf.org/css-masking/#propdef-mask"
  extra_prefixes = ["webkit"]
  servo_pref = "layout.css.masking.enabled"
-@@ -471,16 +561,58 @@
+@@ -404,6 +494,53 @@
+ spec = "https://drafts.csswg.org/css-backgrounds/#border-radius"
+ extra_prefixes = ["webkit"]
+ 
++[border-top-radius]
++sub_properties = ["border-top-left-radius", "border-top-right-radius"]
++spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-top-radius"
++
++[border-right-radius]
++sub_properties = ["border-top-right-radius", "border-bottom-right-radius"]
++spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-right-radius"
++
++[border-bottom-radius]
++sub_properties = ["border-bottom-left-radius", "border-bottom-right-radius"]
++spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-bottom-radius"
++
++[border-left-radius]
++sub_properties = ["border-top-left-radius", "border-bottom-left-radius"]
++spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-left-radius"
++
++[border-block-start-radius]
++sub_properties = ["border-start-start-radius", "border-start-end-radius"]
++spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-block-start-radius"
++
++[border-block-end-radius]
++sub_properties = ["border-end-start-radius", "border-end-end-radius"]
++spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-block-end-radius"
++
++[border-inline-start-radius]
++sub_properties = ["border-start-start-radius", "border-end-start-radius"]
++spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-inline-start-radius"
++
++[border-inline-end-radius]
++sub_properties = ["border-start-end-radius", "border-end-end-radius"]
++spec = "https://drafts.csswg.org/css-borders-4/#propdef-border-inline-end-radius"
++
++[corner]
++sub_properties = [
++    "border-top-left-radius",
++    "border-top-right-radius",
++    "border-bottom-right-radius",
++    "border-bottom-left-radius",
++    "corner-top-left-shape",
++    "corner-top-right-shape",
++    "corner-bottom-right-shape",
++    "corner-bottom-left-shape",
++]
++spec = "https://drafts.csswg.org/css-borders-4/#propdef-corner"
++gecko_pref = "layout.css.corner-shape.enabled"
++servo_pref = "layout.css.corner-shape.enabled"
++
+ [corner-shape]
+ sub_properties = ["corner-top-left-shape", "corner-top-right-shape", "corner-bottom-right-shape", "corner-bottom-left-shape"]
+ spec = "https://drafts.csswg.org/css-borders-4/#propdef-corner-shape"
+@@ -471,16 +608,58 @@
  spec = "https://drafts.csswg.org/css-ui/#propdef-outline"
  
  [columns]
@@ -6621,13 +6888,13 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  sub_properties = ["column-rule-width", "column-rule-style", "column-rule-color"]
  spec = "https://drafts.csswg.org/css-multicol/#propdef-column-rule"
 -derive_serialize = true
-+
+ 
 +[row-rule]
 +sub_properties = ["row-rule-width", "row-rule-style", "row-rule-color"]
 +engine = "servo"
 +spec = "https://drafts.csswg.org/css-gaps-1/#propdef-row-rule"
 +kind = "gap_rule"
- 
++
 +[rule-break]
 +sub_properties = ["column-rule-break", "row-rule-break"]
 +engine = "servo"
@@ -6667,7 +6934,7 @@ diff -ruN a/properties/shorthands.toml b/properties/shorthands.toml
  [text-decoration]
  sub_properties = ["text-decoration-color", "text-decoration-line", "text-decoration-style", "text-decoration-thickness"]
  spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-decoration"
-@@ -550,13 +682,11 @@
+@@ -550,13 +729,11 @@
  derive_value_info = false
  
  [-webkit-text-stroke]
@@ -8101,6 +8368,59 @@ diff -ruN a/rule_cache.rs b/rule_cache.rs
          };
          self.map
              .entry(rules)
+diff -ruN a/rule_collector.rs b/rule_collector.rs
+--- a/rule_collector.rs	2026-11-11 19:55:57
++++ b/rule_collector.rs	2026-12-03 10:29:47
+@@ -450,6 +450,17 @@
+                         .borrow_for_origin(Origin::Author),
+                 ),
+             };
++
++            let mut new_parts = SmallVec::<[_; 3]>::new();
++            if outer_shadow.is_some() {
++                for part in &parts {
++                    inner_shadow_host.each_exported_part(part, |exported_part| {
++                        if !new_parts.contains(exported_part) {
++                            new_parts.push(exported_part.clone());
++                        }
++                    });
++                }
++            }
+ 
+             if let Some(cascade_data) = cascade_data
+                 && let Some(part_rules) = cascade_data.part_rules(self.pseudo_elements)
+@@ -466,6 +477,17 @@
+                             );
+                         }
+                     }
++                    for p in &new_parts {
++                        if !parts.contains(p)
++                            && let Some(part_rules) = part_rules.get(&p.0)
++                        {
++                            collector.collect_rules_in_list(
++                                part_rules,
++                                cascade_level,
++                                cascade_data,
++                            );
++                        }
++                    }
+                 });
+                 shadow_cascade_order.inc();
+             }
+@@ -474,13 +496,6 @@
+                 Some(s) => s,
+                 None => break, // Nowhere to export to.
+             };
+-
+-            let mut new_parts = SmallVec::new();
+-            for part in &parts {
+-                inner_shadow_host.each_exported_part(part, |exported_part| {
+-                    new_parts.push(exported_part.clone());
+-                });
+-            }
+             parts = new_parts;
+         }
+     }
 diff -ruN a/servo/media_features.rs b/servo/media_features.rs
 --- a/servo/media_features.rs	2026-11-11 19:55:57
 +++ b/servo/media_features.rs	2026-11-28 20:05:28
@@ -8657,7 +8977,7 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
          !self.transform.0.is_empty()
 diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 --- a/servo/selector_parser.rs	2026-11-11 19:55:57
-+++ b/servo/selector_parser.rs	2026-12-02 15:31:26
++++ b/servo/selector_parser.rs	2026-12-03 10:29:47
 @@ -24,7 +24,6 @@
  use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
  use selectors::parser::SelectorParseErrorKind;
@@ -9039,7 +9359,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          result
      }
  
-@@ -159,13 +447,70 @@
+@@ -159,7 +447,7 @@
      /// Whether this is an unknown ::-webkit- pseudo-element.
      #[inline]
      pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
@@ -9048,11 +9368,10 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Whether this pseudo-element is the ::marker pseudo.
-     #[inline]
-     pub fn is_marker(&self) -> bool {
+@@ -168,6 +456,63 @@
          *self == PseudoElement::Marker
-+    }
-+
+     }
+ 
 +    /// pyro: whether this pseudo-element is `::scroll-marker`.
 +    #[inline]
 +    pub fn is_scroll_marker(&self) -> bool {
@@ -9108,9 +9427,11 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +            Self::WebkitScrollbarHorizontal => Some(NonTSPseudoClass::ScrollbarHorizontal),
 +            _ => None,
 +        }
-     }
- 
++    }
++
      /// Whether this pseudo-element is the ::selection pseudo.
+     #[inline]
+     pub fn is_selection(&self) -> bool {
 @@ -249,6 +594,9 @@
              | PseudoElement::Before
              | PseudoElement::FirstLetter
@@ -9208,7 +9529,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              || matches!(
                  self,
                  Self::Placeholder
-@@ -357,13 +743,62 @@
+@@ -357,12 +743,61 @@
      }
  }
  
@@ -9261,16 +9582,15 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +        self.0.to_css_string().hash(state)
 +    }
 +}
- 
++
 +impl malloc_size_of::MallocSizeOf for HasSlottedArgument {
 +    fn size_of(&self, _: &mut malloc_size_of::MallocSizeOfOps) -> usize {
 +        0
 +    }
 +}
-+
+ 
  /// A non tree-structural pseudo-class.
  /// See https://drafts.csswg.org/selectors-4/#structural-pseudos
- #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
 @@ -373,9 +808,16 @@
      AnyLink,
      Autofill,
@@ -9369,8 +9689,17 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      fn visit<V>(&self, _: &mut V) -> bool {
          true
      }
-@@ -441,12 +931,37 @@
-             serialize_identifier(lang, dest)?;
+@@ -438,15 +928,45 @@
+         use self::NonTSPseudoClass::*;
+         if let Lang(ref lang) = *self {
+             dest.write_str(":lang(")?;
+-            serialize_identifier(lang, dest)?;
++            for (i, range) in lang.split(',').enumerate() {
++                if i != 0 {
++                    dest.write_str(", ")?;
++                }
++                serialize_identifier(range, dest)?;
++            }
              return dest.write_char(')');
          }
 +        if let Dir(ref dir) = *self {
@@ -9407,7 +9736,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::CustomState(ref state) => {
                  dest.write_str(":state(")?;
                  state.0.to_css(dest)?;
-@@ -471,21 +986,33 @@
+@@ -471,21 +991,33 @@
              Self::MozMeterSubOptimum => ":-moz-meter-sub-optimum",
              Self::MozMeterSubSubOptimum => ":-moz-meter-sub-sub-optimum",
              Self::MozTopmostModal => ":-moz-topmost-modal",
@@ -9442,7 +9771,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          })
      }
  }
-@@ -518,20 +1045,37 @@
+@@ -518,20 +1050,37 @@
              Self::MozMeterSubOptimum => ElementState::SUB_OPTIMUM,
              Self::MozMeterSubSubOptimum => ElementState::SUB_SUB_OPTIMUM,
              Self::MozTopmostModal => ElementState::TOPMOST_MODAL,
@@ -9481,7 +9810,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
                  ElementState::empty()
              },
          }
-@@ -567,6 +1111,11 @@
+@@ -567,6 +1116,11 @@
      /// The style of the originating element in order to evaluate @container
      /// size queries affecting pseudo-elements.
      pub originating_element_style: Option<&'a ComputedValues>,
@@ -9493,14 +9822,13 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  }
  
  impl ::selectors::SelectorImpl for SelectorImpl {
-@@ -620,9 +1169,13 @@
+@@ -620,9 +1174,13 @@
      fn parse_non_ts_pseudo_class(&self, name: &str) -> Result<NonTSPseudoClass, ParseError> {
          let pseudo_class = match_ignore_ascii_case! { &name,
              "active" => NonTSPseudoClass::Active,
--            "any-link" => NonTSPseudoClass::AnyLink,
--            "autofill" => NonTSPseudoClass::Autofill,
 +            "active-view-transition" => NonTSPseudoClass::ActiveViewTransition,
-+            "any-link" => NonTSPseudoClass::AnyLink,
+             "any-link" => NonTSPseudoClass::AnyLink,
+-            "autofill" => NonTSPseudoClass::Autofill,
 +            // pyro: the legacy alias Chromium and WebKit keep (WPT html/semantics/selectors
 +            // pseudo-classes/autofill.html); it serializes as `:autofill`.
 +            "autofill" | "-webkit-autofill" => NonTSPseudoClass::Autofill,
@@ -9509,7 +9837,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "default" => NonTSPseudoClass::Default,
              "defined" => NonTSPseudoClass::Defined,
              "disabled" => NonTSPseudoClass::Disabled,
-@@ -640,12 +1193,23 @@
+@@ -640,12 +1198,23 @@
              "open" => NonTSPseudoClass::Open,
              "optional" => NonTSPseudoClass::Optional,
              "out-of-range" => NonTSPseudoClass::OutOfRange,
@@ -9533,7 +9861,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "user-invalid" => NonTSPseudoClass::UserInvalid,
              "user-valid" => NonTSPseudoClass::UserValid,
              "valid" => NonTSPseudoClass::Valid,
-@@ -669,6 +1233,14 @@
+@@ -669,6 +1238,14 @@
                  }
                  NonTSPseudoClass::MozTopmostModal
              },
@@ -9548,7 +9876,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-nonzero-border" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -687,15 +1259,47 @@
+@@ -687,16 +1264,53 @@
          &self,
          name: &str,
          parser: &mut CssParser<'i>,
@@ -9557,15 +9885,21 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      ) -> Result<NonTSPseudoClass, ParseError> {
          let pseudo_class = match_ignore_ascii_case! { &name,
 -            "lang" if !after_part => {
+-                NonTSPseudoClass::Lang(parser.expect_ident_or_string()?.as_ref().into())
 +            // pyro: `:lang()` and `:dir()` are not tree-structural, so they may follow `::part()`
 +            // as Chrome allows (WPT css/selectors/parsing `parse-part`, invalidation `part-lang`).
++            // Selectors 4 takes a comma-separated list of language ranges (`:lang(de, nl, fr)`,
++            // `:lang("fr", "nl", "de")`), stored comma-joined (WPT selectors-4 `lang-011`/`lang-012`).
 +            "lang" => {
-                 NonTSPseudoClass::Lang(parser.expect_ident_or_string()?.as_ref().into())
++                let ranges = parser.parse_comma_separated(|p| -> Result<String, ParseError> {
++                    Ok(p.expect_ident_or_string()?.as_ref().to_owned())
++                })?;
++                NonTSPseudoClass::Lang(ranges.join(",").into())
              },
              "state" => {
                  let result = AtomIdent::from(parser.expect_ident()?.as_ref());
                  NonTSPseudoClass::CustomState(CustomState(result))
-+            },
+             },
 +            "dir" => {
 +                NonTSPseudoClass::Dir(parser.expect_ident()?.to_ascii_lowercase().into())
 +            },
@@ -9595,10 +9929,11 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +                    return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent));
 +                }
 +                NonTSPseudoClass::HasSlotted(Some(HasSlottedArgument(list)))
-             },
++            },
              _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
          };
-@@ -714,9 +1318,29 @@
+ 
+@@ -714,9 +1328,29 @@
              "first-letter" => FirstLetter,
              "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
              "marker" => Marker,
@@ -9629,7 +9964,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-text-control-inner-container" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-@@ -769,13 +1393,61 @@
+@@ -769,11 +1403,59 @@
                  }
                  ServoTableWrapper
              },
@@ -9650,8 +9985,8 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          };
  
          Ok(pseudo_element)
-     }
- 
++    }
++
 +    // pyro: `::scroll-button(<direction> | *)` (CSS Overflow 5 § 3.2).
 +    fn parse_functional_pseudo_element(
 +        &self,
@@ -9687,11 +10022,9 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +            "right" => ScrollButtonRight,
 +            _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
 +        })
-+    }
-+
-     fn default_namespace(&self) -> Option<Namespace> {
-         self.namespaces.default.as_ref().map(|ns| ns.clone())
      }
+ 
+     fn default_namespace(&self) -> Option<Namespace> {
 diff -ruN a/sharing/checks.rs b/sharing/checks.rs
 --- a/sharing/checks.rs	2026-11-11 19:55:57
 +++ b/sharing/checks.rs	2026-11-23 06:58:46
@@ -12339,7 +12672,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          }
 diff -ruN a/substitution/attr.rs b/substitution/attr.rs
 --- a/substitution/attr.rs	2026-11-11 19:55:57
-+++ b/substitution/attr.rs	2026-11-23 06:58:46
++++ b/substitution/attr.rs	2026-12-03 10:29:47
 @@ -12,14 +12,15 @@
  use crate::custom_properties::{ComputedValue, Name, VariableValue};
  use crate::parser::{Parse, ParserContext};
@@ -12402,20 +12735,7 @@ diff -ruN a/substitution/attr.rs b/substitution/attr.rs
                      _ => return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
                  })
              })
-@@ -131,6 +139,12 @@
-         if let Ok(ns) =
-             input.try_parse(|input| ParsedNamespace::parse(&context.namespaces.prefixes, input))
-         {
-+            // pyro: Chromium takes no namespace prefix in `attr()`: `attr(x|href)` is invalid
-+            // (`@supports (content: attr(x|href))` is false; WPT css-conditional
-+            // `at-supports-namespace-001` as Chrome renders it).
-+            if cfg!(feature = "servo") {
-+                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
-+            }
-             namespace = ns;
-             let prev = input.state();
-             let is_ident = matches!(input.next_including_whitespace(), Ok(Token::Ident(_)));
-@@ -188,6 +202,11 @@
+@@ -188,6 +196,11 @@
          context: &mut SubstitutionParserContext,
      ) -> Result<Self, ParseError> {
          let arg = SubstitutionArgument::try_parse(input, context, Delimiter::Comma)?;
@@ -12427,7 +12747,7 @@ diff -ruN a/substitution/attr.rs b/substitution/attr.rs
          let namespaces = match arg {
              SubstitutionArgument::Unparsed(..) => {
                  Some(context.parser_context.namespaces.prefixes.clone())
-@@ -209,6 +228,9 @@
+@@ -209,6 +222,9 @@
          source: &'a VariableValue,
          context: &mut SubstitutionReplacementContext<'a, '_, '_, '_>,
      ) -> Result<Substitution<'a>, ()> {
@@ -12437,7 +12757,7 @@ diff -ruN a/substitution/attr.rs b/substitution/attr.rs
          let arg = self.replace_arg(source, context);
          let is_type_omitted = arg
              .value
-@@ -257,19 +279,30 @@
+@@ -257,19 +273,30 @@
                      };
                      let mut parser = Parser::new(&attr);
                      match &arg.ty {
@@ -12480,7 +12800,7 @@ diff -ruN a/substitution/attr.rs b/substitution/attr.rs
                              let value = ComputedValue::new(
                                  css,
                                  &source.url_data,
-@@ -305,7 +338,9 @@
+@@ -305,7 +332,9 @@
              .or_else(|_| {
                  context.substitute_declaration_value(self.fallback.as_ref().ok_or(())?, source)
              })?;
@@ -14671,7 +14991,7 @@ diff -ruN a/values/computed/calc.rs b/values/computed/calc.rs
                  *value = op(*value);
 diff -ruN a/values/computed/color.rs b/values/computed/color.rs
 --- a/values/computed/color.rs	2026-11-11 19:55:57
-+++ b/values/computed/color.rs	2026-11-23 06:58:46
++++ b/values/computed/color.rs	2026-12-03 10:29:47
 @@ -5,6 +5,8 @@
  //! Computed color values.
  
@@ -14681,7 +15001,69 @@ diff -ruN a/values/computed/color.rs b/values/computed/color.rs
  use crate::typed_om::{KeywordValue, ToTyped, TypedValue};
  use crate::values::animated::ToAnimatedZero;
  use crate::values::computed::percentage::Percentage;
-@@ -155,3 +157,93 @@
+@@ -41,6 +43,16 @@
+                 c.to_css(dest)?;
+                 dest.write_char(')')
+             },
++            Self::ColorLayers(ref layers) => {
++                dest.write_str("color-layers(")?;
++                for (i, layer) in layers.iter().enumerate() {
++                    if i > 0 {
++                        dest.write_str(", ")?;
++                    }
++                    layer.to_css(dest)?;
++                }
++                dest.write_char(')')
++            },
+         }
+     }
+ }
+@@ -107,9 +119,44 @@
+                 let bg_color = c.resolve_to_absolute(current_color);
+                 Self::resolve_contrast_color(&bg_color)
+             },
++            Self::ColorLayers(ref layers) => {
++                let resolved: Vec<AbsoluteColor> = layers
++                    .iter()
++                    .map(|c| c.resolve_to_absolute(current_color))
++                    .collect();
++                Self::resolve_color_layers(&resolved)
++            },
+         }
+     }
+ 
++    /// Composite `layers` (top-first) using normal sRGB source-over compositing.
++    pub fn resolve_color_layers(layers: &[AbsoluteColor]) -> AbsoluteColor {
++        use crate::color::ColorSpace;
++        let mut acc = [0.0f32; 4];
++        for color in layers.iter().rev() {
++            let srgb = color.to_color_space(ColorSpace::Srgb);
++            let [r, g, b, a] = srgb.raw_components();
++            let (r, g, b) = (r.clamp(0.0, 1.0), g.clamp(0.0, 1.0), b.clamp(0.0, 1.0));
++            let a = a.clamp(0.0, 1.0);
++            let inv_a = 1.0 - a;
++            acc[0] = r * a + acc[0] * inv_a;
++            acc[1] = g * a + acc[1] * inv_a;
++            acc[2] = b * a + acc[2] * inv_a;
++            acc[3] = a + acc[3] * inv_a;
++        }
++        if acc[3] > 0.0 {
++            AbsoluteColor::new(
++                ColorSpace::Srgb,
++                acc[0] / acc[3],
++                acc[1] / acc[3],
++                acc[2] / acc[3],
++                acc[3],
++            )
++        } else {
++            AbsoluteColor::TRANSPARENT_BLACK
++        }
++    }
++
+     /// Performs the resolution of contrast-color given a background color.
+     pub fn resolve_contrast_color(bg_color: &AbsoluteColor) -> AbsoluteColor {
+         if Self::contrast_ratio(bg_color, &AbsoluteColor::BLACK)
+@@ -155,3 +202,93 @@
  
  /// caret-color
  pub type CaretColor = GenericCaretColor<Color>;
@@ -14908,7 +15290,7 @@ diff -ruN a/values/computed/font.rs b/values/computed/font.rs
          Ok(())
 diff -ruN a/values/computed/image.rs b/values/computed/image.rs
 --- a/values/computed/image.rs	2026-11-11 19:55:57
-+++ b/values/computed/image.rs	2026-12-02 14:44:10
++++ b/values/computed/image.rs	2026-12-03 10:29:47
 @@ -25,11 +25,12 @@
  use style_traits::{CssString, CssWriter, ToCss};
  use thin_vec::ThinVec;
@@ -14924,18 +15306,30 @@ diff -ruN a/values/computed/image.rs b/values/computed/image.rs
  
  impl ToTyped for Image {
      fn to_typed(&self, dest: &mut ThinVec<TypedValue>) -> Result<(), ()> {
-@@ -242,6 +243,7 @@
+@@ -241,11 +242,15 @@
+             Self::PaintWorklet(w) => Image::PaintWorklet(w.to_computed_value(context)),
              Self::CrossFade(f) => Image::CrossFade(f.to_computed_value(context)),
              Self::ImageSet(s) => Image::ImageSet(s.to_computed_value(context)),
-             Self::Image(color) => Image::Image(color.to_computed_value(context)),
+-            Self::Image(color) => Image::Image(color.to_computed_value(context)),
++            Self::Image(fallback) => Image::Image(fallback.to_computed_value(context)),
 +            Self::Filter(f) => Image::Filter(f.to_computed_value(context)),
              Self::LightDark(ld) => match ld.compute(context) {
                  // none computes to image(transparent) in light-dark(), see
                  // https://github.com/w3c/csswg-drafts/issues/13866.
-@@ -267,6 +269,7 @@
+-                Image::None => Image::Image(Color::TRANSPARENT_BLACK.into()),
++                Image::None => Image::Image(Box::new(generic::GenericImageFallback {
++                    images: Default::default(),
++                    color: Some(Color::TRANSPARENT_BLACK.into()),
++                })),
+                 other => other,
+             },
+         }
+@@ -266,7 +271,8 @@
+             Image::PaintWorklet(w) => Self::PaintWorklet(ToComputedValue::from_computed_value(w)),
              Image::CrossFade(f) => Self::CrossFade(ToComputedValue::from_computed_value(f)),
              Image::ImageSet(s) => Self::ImageSet(ToComputedValue::from_computed_value(s)),
-             Image::Image(color) => Self::Image(ToComputedValue::from_computed_value(color)),
+-            Image::Image(color) => Self::Image(ToComputedValue::from_computed_value(color)),
++            Image::Image(fallback) => Self::Image(ToComputedValue::from_computed_value(fallback)),
 +            Image::Filter(f) => Self::Filter(ToComputedValue::from_computed_value(f)),
              Image::LightDark(_) => unreachable!("Shouldn't have computed image-set values"),
          }
@@ -15450,7 +15844,7 @@ diff -ruN a/values/computed/length_percentage.rs b/values/computed/length_percen
 +}
 diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 --- a/values/computed/mod.rs	2026-11-11 19:55:57
-+++ b/values/computed/mod.rs	2026-12-02 18:02:08
++++ b/values/computed/mod.rs	2026-12-03 10:29:47
 @@ -51,7 +51,8 @@
  pub use self::animation::{
      AnimationComposition, AnimationDirection, AnimationDuration, AnimationFillMode,
@@ -15519,7 +15913,7 @@ diff -ruN a/values/computed/mod.rs b/values/computed/mod.rs
 +pub use self::text::{OverflowWrap, RubyOverhang, RubyPosition, TextOverflow, WordBreak, WordSpacing};
  pub use self::text::{TextAlign, TextAlignLast, TextEmphasisPosition, TextEmphasisStyle};
 -pub use self::text::{TextAutospace, TextUnderlinePosition};
-+pub use self::text::{TextAutospace, TextFit, WhiteSpaceTrim, WordSpaceTransform, WrapInside, HangingPunctuation, TextGroupAlign, TextSpacingTrim, TextUnderlinePosition};
++pub use self::text::{TextAutospace, TextDecorationSkipSpaces, TextFit, WhiteSpaceTrim, WordSpaceTransform, WrapInside, HangingPunctuation, TextGroupAlign, TextSpacingTrim, TextUnderlinePosition};
  pub use self::text::{TextBoxEdge, TextBoxTrim};
  pub use self::text::{
      TextDecorationInset, TextDecorationLength, TextDecorationSkipInk, TextJustify,
@@ -15733,13 +16127,13 @@ diff -ruN a/values/computed/position.rs b/values/computed/position.rs
      //
 diff -ruN a/values/computed/text.rs b/values/computed/text.rs
 --- a/values/computed/text.rs	2026-11-11 19:55:57
-+++ b/values/computed/text.rs	2026-11-27 21:31:57
++++ b/values/computed/text.rs	2026-12-03 10:29:47
 @@ -26,7 +26,7 @@
  
  pub use crate::values::specified::text::{
      HyphenateCharacter, Hyphens, LineBreak, MozControlCharacterVisibility, OverflowWrap, RubyAlign,
 -    RubyPosition, TextAlignLast, TextAutospace, TextBoxEdge, TextBoxTrim, TextCombineUpright,
-+    RubyOverhang, RubyPosition, TextAlignLast, TextAutospace, WhiteSpaceTrim, WordSpaceTransform, WrapInside, HangingPunctuation, TextGroupAlign, TextSpacingTrim, TextBoxEdge, TextBoxTrim, TextCombineUpright,
++    RubyOverhang, RubyPosition, TextAlignLast, TextAutospace, TextDecorationSkipSpaces, WhiteSpaceTrim, WordSpaceTransform, WrapInside, HangingPunctuation, TextGroupAlign, TextSpacingTrim, TextBoxEdge, TextBoxTrim, TextCombineUpright,
      TextDecorationLine, TextDecorationSkipInk, TextDecorationStyle, TextEmphasisPosition,
      TextJustify, TextOverflow, TextRendering, TextSecurity, TextSizeAdjust, TextTransform,
      TextUnderlinePosition, TextWrapMode, TextWrapStyle, UnicodeBidi, WhiteSpaceCollapse, WordBreak,
@@ -16612,8 +17006,17 @@ diff -ruN a/values/generics/calc.rs b/values/generics/calc.rs
          }
 diff -ruN a/values/generics/color.rs b/values/generics/color.rs
 --- a/values/generics/color.rs	2026-11-11 19:55:57
-+++ b/values/generics/color.rs	2026-11-23 06:58:46
-@@ -41,6 +41,8 @@
++++ b/values/generics/color.rs	2026-12-03 10:29:47
+@@ -29,6 +29,8 @@
+     ColorMix(Box<GenericColorMix<Self, Percentage>>),
+     /// The contrast-color() function.
+     ContrastColor(Box<Self>),
++    /// The color-layers() function (CSS Color 6).
++    ColorLayers(Box<OwnedSlice<Self>>),
+ }
+ 
+ /// Flags used to modify the calculation of a color mix result.
+@@ -41,6 +43,8 @@
          const NORMALIZE_WEIGHTS = 1 << 0;
          /// The result should always be converted to the modern color syntax.
          const RESULT_IN_MODERN_SYNTAX = 1 << 1;
@@ -16622,7 +17025,7 @@ diff -ruN a/values/generics/color.rs b/values/generics/color.rs
      }
  }
  
-@@ -240,6 +242,9 @@
+@@ -240,6 +244,9 @@
  
  /// Caret color is effectively a ColorOrAuto, but resolves `auto` to
  /// currentColor.
@@ -16632,7 +17035,7 @@ diff -ruN a/values/generics/color.rs b/values/generics/color.rs
  #[derive(
      Animate,
      Clone,
-@@ -252,22 +257,65 @@
+@@ -252,22 +259,65 @@
      ToAnimatedValue,
      ToAnimatedZero,
      ToComputedValue,
@@ -16650,9 +17053,9 @@ diff -ruN a/values/generics/color.rs b/values/generics/color.rs
      pub fn auto() -> Self {
 -        GenericCaretColor(GenericColorOrAuto::Auto)
 +        GenericCaretColor(GenericColorOrAuto::Auto, GenericColorOrAuto::Auto)
-+    }
-+}
-+
+     }
+ }
+ 
 +impl<C: ToCss> ToCss for GenericCaretColor<C> {
 +    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
 +    where
@@ -16664,9 +17067,9 @@ diff -ruN a/values/generics/color.rs b/values/generics/color.rs
 +            text.to_css(dest)?;
 +        }
 +        Ok(())
-     }
- }
- 
++    }
++}
++
  pub use self::GenericCaretColor as CaretColor;
 +
 +/// pyro: outline-color, `auto | <color>` (CSS UI 4): `auto` is the accent colour (else
@@ -17004,7 +17407,7 @@ diff -ruN a/values/generics/easing.rs b/values/generics/easing.rs
      *position == StepPosition::JumpEnd || *position == StepPosition::End
 diff -ruN a/values/generics/image.rs b/values/generics/image.rs
 --- a/values/generics/image.rs	2026-11-11 19:55:57
-+++ b/values/generics/image.rs	2026-11-15 07:03:49
++++ b/values/generics/image.rs	2026-12-03 10:29:47
 @@ -21,7 +21,7 @@
  /// https://drafts.csswg.org/css-images/#image-values
  #[derive(Clone, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToResolvedValue, ToShmem)]
@@ -17014,10 +17417,15 @@ diff -ruN a/values/generics/image.rs b/values/generics/image.rs
      /// `none` variant.
      None,
  
-@@ -64,9 +64,43 @@
-     /// An `image(<color>)` function.
+@@ -61,12 +61,57 @@
+     /// A `light-dark()` function.
+     LightDark(Box<GenericLightDark<Self>>),
+ 
+-    /// An `image(<color>)` function.
++    /// An `image(<image-src>*, <color>?)` function.
      #[css(function)]
-     Image(#[value_info(skip)] Box<Color>),
+-    Image(#[value_info(skip)] Box<Color>),
++    Image(#[value_info(skip)] Box<GenericImageFallback<Self, Color>>),
 +
 +    /// pyro: a `filter(<image>, <filter-value-list>)` function: the image with the filters
 +    /// applied. <https://drafts.fxtf.org/filter-effects-1/#FilterCSSImageValue>
@@ -17026,6 +17434,17 @@ diff -ruN a/values/generics/image.rs b/values/generics/image.rs
  }
  
  pub use self::GenericImage as Image;
++
++/// pyro: the arguments of an `image()` function: zero or more fallback images, and an optional
++/// fallback color at the end. <https://drafts.csswg.org/css-images-3/#image-notation>
++#[derive(Clone, Debug, MallocSizeOf, PartialEq, ToComputedValue, ToResolvedValue, ToShmem)]
++#[repr(C)]
++pub struct GenericImageFallback<Image, Color> {
++    /// The candidate images, in fallback order.
++    pub images: crate::OwnedSlice<Image>,
++    /// The optional solid-color fallback at the end.
++    pub color: Option<Color>,
++}
 +
 +/// pyro: the arguments of a `filter()` image.
 +/// <https://drafts.fxtf.org/filter-effects-1/#FilterCSSImageValue>
@@ -17058,7 +17477,7 @@ diff -ruN a/values/generics/image.rs b/values/generics/image.rs
  
  /// <https://drafts.csswg.org/css-images-4/#cross-fade-function>
  #[derive(
-@@ -402,22 +436,23 @@
+@@ -402,22 +447,23 @@
      }
  }
  
@@ -17085,7 +17504,30 @@ diff -ruN a/values/generics/image.rs b/values/generics/image.rs
  {
      fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
      where
-@@ -449,6 +484,7 @@
+@@ -441,14 +487,28 @@
+                 serialize_atom_identifier(id, dest)?;
+                 dest.write_char(')')
+             },
+-            Image::Image(ref color) => {
++            Image::Image(ref fallback) => {
+                 dest.write_str("image(")?;
+-                color.to_css(dest)?;
++                let mut first = true;
++                for image in fallback.images.iter() {
++                    if !first {
++                        dest.write_str(", ")?;
++                    }
++                    first = false;
++                    image.to_css(dest)?;
++                }
++                if let Some(ref color) = fallback.color {
++                    if !first {
++                        dest.write_str(", ")?;
++                    }
++                    color.to_css(dest)?;
++                }
+                 dest.write_char(')')
+             },
              Image::ImageSet(ref is) => is.to_css(dest),
              Image::CrossFade(ref cf) => cf.to_css(dest),
              Image::LightDark(ref ld) => ld.to_css(dest),
@@ -19509,8 +19951,64 @@ diff -ruN a/values/specified/calc.rs b/values/specified/calc.rs
          context: &ParserContext,
 diff -ruN a/values/specified/color.rs b/values/specified/color.rs
 --- a/values/specified/color.rs	2026-11-11 19:55:57
-+++ b/values/specified/color.rs	2026-12-02 14:41:22
-@@ -841,6 +841,11 @@
++++ b/values/specified/color.rs	2026-12-03 10:29:47
+@@ -195,6 +195,8 @@
+     LightDark(Box<GenericLightDark<Self>>),
+     /// The contrast-color function.
+     ContrastColor(Box<Color>),
++    /// The color-layers() function (CSS Color 6).
++    ColorLayers(Box<OwnedSlice<Color>>),
+     /// Quirksmode-only rule for inheriting color from the body
+     MozInheritFromBody,
+ }
+@@ -603,6 +605,19 @@
+                     return Ok(Color::ContrastColor(Box::new(c)));
+                 }
+ 
++                if let Ok(layers) = input.try_parse(|i| {
++                    i.expect_function_matching("color-layers")?;
++                    i.parse_nested_block(|i| {
++                        let _ = i.try_parse(|i| {
++                            i.expect_ident_matching("normal")?;
++                            i.expect_comma()
++                        });
++                        i.parse_comma_separated(|i| Self::parse_internal(context, i, preserve_authored))
++                    })
++                }) {
++                    return Ok(Color::ColorLayers(Box::new(OwnedSlice::from_slice(&layers))));
++                }
++
+                 Err(e)
+             },
+         }
+@@ -656,6 +671,16 @@
+                 c.to_css(dest)?;
+                 dest.write_char(')')
+             },
++            Color::ColorLayers(ref layers) => {
++                dest.write_str("color-layers(")?;
++                for (i, layer) in layers.iter().enumerate() {
++                    if i > 0 {
++                        dest.write_str(", ")?;
++                    }
++                    layer.to_css(dest)?;
++                }
++                dest.write_char(')')
++            },
+             Color::System(system) => system.to_css(dest),
+             Color::MozInheritFromBody => dest.write_str("-moz-inherit-from-body"),
+         }
+@@ -712,6 +737,9 @@
+             Self::ContrastColor(ref c) => {
+                 c.honored_in_forced_colors_mode(context, allow_transparent)
+             },
++            Self::ColorLayers(ref layers) => layers
++                .iter()
++                .all(|c| c.honored_in_forced_colors_mode(context, allow_transparent)),
+         }
+     }
+ 
+@@ -841,6 +869,11 @@
                  ) {
                      $color.components.0 = normalize($color.components.0);
                  }
@@ -19522,7 +20020,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
  
                  // Computed RGB and XYZ components can not be NaN.
                  if !$color.is_legacy_syntax() && $color.color_space.is_rgb_or_xyz_like() {
-@@ -859,7 +864,15 @@
+@@ -859,7 +892,15 @@
                  ComputedColor::Absolute(color)
              },
              Color::ColorFunction(ref color_function) => {
@@ -19539,7 +20037,43 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
              },
              Color::LightDark(ref ld) => ld.compute(context.ok_or(())?),
              Color::ColorMix(ref mix) => {
-@@ -966,12 +979,21 @@
+@@ -889,6 +930,21 @@
+                     ComputedColor::Absolute(ComputedColor::resolve_contrast_color(abs))
+                 } else {
+                     ComputedColor::ContrastColor(Box::new(computed))
++                }
++            },
++            Color::ColorLayers(ref layers) => {
++                let mut computed = Vec::with_capacity(layers.len());
++                for c in layers.iter() {
++                    computed.push(c.to_computed_color(context)?);
++                }
++                if computed.iter().all(|c| c.as_absolute().is_some()) {
++                    let abs: Vec<AbsoluteColor> = computed
++                        .iter()
++                        .map(|c| *c.as_absolute().unwrap())
++                        .collect();
++                    ComputedColor::Absolute(ComputedColor::resolve_color_layers(&abs))
++                } else {
++                    ComputedColor::ColorLayers(Box::new(OwnedSlice::from_slice(&computed)))
+                 }
+             },
+             Color::System(system) => system.compute(context.ok_or(())?),
+@@ -928,6 +984,13 @@
+             ComputedColor::ContrastColor(ref c) => {
+                 Self::ContrastColor(Box::new(ToComputedValue::from_computed_value(&**c)))
+             },
++            ComputedColor::ColorLayers(ref layers) => {
++                let specified: Vec<Color> = layers
++                    .iter()
++                    .map(ToComputedValue::from_computed_value)
++                    .collect();
++                Self::ColorLayers(Box::new(OwnedSlice::from_slice(&specified)))
++            },
+         }
+     }
+ }
+@@ -966,12 +1029,21 @@
  #[derive(Clone, Debug, MallocSizeOf, PartialEq, SpecifiedValueInfo, ToCss, ToShmem, ToTyped)]
  pub struct ColorPropertyValue(pub Color);
  
@@ -19562,13 +20096,14 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
          self.0
              .to_computed_value(context)
              .resolve_to_absolute(current_color)
-@@ -995,9 +1017,20 @@
+@@ -994,10 +1066,21 @@
+ 
  /// caret-color
  pub type CaretColor = GenericCaretColor<Color>;
- 
++
 +/// pyro: outline-color.
 +pub type OutlineColor = crate::values::generics::color::GenericOutlineColor<Color>;
-+
+ 
  impl Parse for CaretColor {
      fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
 -        ColorOrAuto::parse(context, input).map(GenericCaretColor)
@@ -19584,7 +20119,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
      }
  }
  
-@@ -1184,6 +1217,8 @@
+@@ -1184,6 +1267,8 @@
      Auto,
      /// Respect specified colors.
      None,
@@ -19593,7 +20128,7 @@ diff -ruN a/values/specified/color.rs b/values/specified/color.rs
  }
  
  /// Possible values for the forced-colors media query.
-@@ -1206,3 +1241,117 @@
+@@ -1206,3 +1291,117 @@
          matches!(self, Self::Active)
      }
  }
@@ -20345,7 +20880,7 @@ diff -ruN a/values/specified/font.rs b/values/specified/font.rs
  
 diff -ruN a/values/specified/image.rs b/values/specified/image.rs
 --- a/values/specified/image.rs	2026-11-11 19:55:57
-+++ b/values/specified/image.rs	2026-12-02 15:27:08
++++ b/values/specified/image.rs	2026-12-03 10:29:47
 @@ -38,7 +38,8 @@
  
  /// Specified values for an image according to CSS-IMAGES.
@@ -20405,8 +20940,9 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
              #[cfg(feature = "servo")]
              "paint" => Self::PaintWorklet(Box::new(<PaintWorklet>::parse_args(context, input)?)),
              "cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(CrossFade::parse_args(context, input, cors_mode, flags)?)),
+-            "image" => Self::Image(Box::new(Color::parse(context, input)?)),
 +            "-webkit-cross-fade" if cross_fade_enabled() => Self::CrossFade(Box::new(CrossFade::parse_webkit_args(context, input, cors_mode, flags)?)),
-             "image" => Self::Image(Box::new(Color::parse(context, input)?)),
++            "image" => Self::Image(Box::new(Self::parse_image_args(context, input, cors_mode)?)),
 +            // pyro: `filter(<image>, <filter-value-list>)`.
 +            "filter" if !flags.contains(ParseImageFlags::FORBID_FILTER) => {
 +                Self::Filter(Box::new(Self::parse_filter_args(context, input, cors_mode, flags)?))
@@ -20414,10 +20950,49 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
              "light-dark" if crate::pref!("layout.css.light-dark.images.enabled", gecko = true) => {
                  Self::LightDark(Box::new(GenericLightDark::parse_args_with(input, |input| {
                      // `none` in `light-dark()` has a special meaning.
-@@ -261,6 +289,41 @@
+@@ -261,6 +289,80 @@
  }
  
  impl Image {
++    /// pyro: the arguments of `image()`: `[ <image-src> , ]* [ <image-src> | <color> ]`
++    /// where `<image-src> = <url> | <string>`.
++    fn parse_image_args(
++        context: &ParserContext,
++        input: &mut Parser,
++        cors_mode: CorsMode,
++    ) -> Result<generic::GenericImageFallback<Self, Color>, ParseError> {
++        let mut images = Vec::new();
++        let mut color = None;
++        loop {
++            let start = input.position().byte_index();
++            if let Ok(url) = input.try_parse(|i| SpecifiedUrl::parse_with_cors_mode(context, i, cors_mode)) {
++                images.push(generic::Image::Url(url));
++            } else if let Ok(s) = input.try_parse(|i| i.expect_string().map(|s| s.as_ref().to_owned())) {
++                let end = input.position().byte_index();
++                images.push(generic::Image::Url(SpecifiedUrl::parse_from_string(
++                    s.into(),
++                    start,
++                    end,
++                    context,
++                    cors_mode,
++                )?));
++            } else {
++                color = Some(Color::parse(context, input)?);
++                break;
++            }
++            if input.try_parse(|i| i.expect_comma()).is_err() {
++                break;
++            }
++        }
++        if images.is_empty() && color.is_none() {
++            return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
++        }
++        Ok(generic::GenericImageFallback {
++            images: images.into(),
++            color,
++        })
++    }
++
 +    /// pyro: the arguments of `filter()`: an image (a string is a URL), a comma, then one or more
 +    /// filter functions. <https://drafts.fxtf.org/filter-effects-1/#FilterCSSImageValue>
 +    fn parse_filter_args(
@@ -20456,7 +21031,7 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
      /// Creates an already specified image value from an already resolved URL
      /// for insertion in the cascade.
      #[cfg(feature = "servo")]
-@@ -280,6 +343,11 @@
+@@ -280,6 +382,11 @@
  
      /// Provides an alternate method for parsing that associates the URL with
      /// anonymous CORS headers.
@@ -20468,7 +21043,7 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
      pub fn parse_with_cors_anonymous(
          context: &ParserContext,
          input: &mut Parser,
-@@ -288,7 +356,7 @@
+@@ -288,7 +395,7 @@
              context,
              input,
              CorsMode::Anonymous,
@@ -20477,12 +21052,10 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
          )
      }
  
-@@ -298,6 +366,37 @@
-         input: &mut Parser,
-     ) -> Result<Image, ParseError> {
+@@ -300,6 +407,37 @@
          Self::parse_with_cors_mode(context, input, CorsMode::None, ParseImageFlags::FORBID_NONE)
-+    }
-+
+     }
+ 
 +    /// pyro: [`Self::parse_forbid_none`] without `filter()` images (`content`), which blitz-dom
 +    /// does not generate. Registered custom properties of `<image>` syntax keep `filter()`, as
 +    /// `background-image` does.
@@ -20512,15 +21085,15 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
 +            CorsMode::None,
 +            ParseImageFlags::FORBID_FILTER,
 +        )
-     }
- 
-     /// Provides an alternate method for parsing, but only for urls.
-@@ -325,21 +424,59 @@
-         let elements = crate::OwnedSlice::from(input.parse_comma_separated(|input| {
-             CrossFadeElement::parse(context, input, cors_mode, flags)
-         })?);
-+        Ok(Self { elements })
 +    }
++
+     /// Provides an alternate method for parsing, but only for urls.
+     pub fn parse_only_url(
+         context: &ParserContext,
+@@ -327,19 +465,57 @@
+         })?);
+         Ok(Self { elements })
+     }
 +
 +    /// Legacy `-webkit-cross-fade(<image>, <image>, <percentage> | <number>)`
 +    fn parse_webkit_args(
@@ -20560,8 +21133,8 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
 +                image: CrossFadeImage::Image(img2),
 +            },
 +        ]);
-         Ok(Self { elements })
-     }
++        Ok(Self { elements })
++    }
  }
  
  impl CrossFadeElement {
@@ -20584,12 +21157,10 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
      }
  
      /// <cf-image> = <percentage>? && [ <image> | <color> ]
-@@ -1345,6 +1482,35 @@
-     Optimizespeed,
-     #[cfg(feature = "gecko")]
+@@ -1347,6 +1523,35 @@
      Optimizequality,
-+}
-+
+ }
+ 
 +/// Specified/computed value for `image-animation` (CSS Image Animation 1).
 +#[derive(
 +    Clone,
@@ -20617,9 +21188,11 @@ diff -ruN a/values/specified/image.rs b/values/specified/image.rs
 +    Paused,
 +    /// Animated images are stopped and reset to their first frame.
 +    Stopped,
- }
- 
++}
++
  /// Internal -moz-image-decoding property. This allows images to be forcefully sync-decoded.
+ ///
+ /// We use different defaults for sync vs. async decoding, which sometimes cause site issues.
 diff -ruN a/values/specified/length.rs b/values/specified/length.rs
 --- a/values/specified/length.rs	2026-11-11 19:55:57
 +++ b/values/specified/length.rs	2026-11-27 23:49:20
@@ -20953,7 +21526,7 @@ diff -ruN a/values/specified/list.rs b/values/specified/list.rs
              .try_parse(|input| input.expect_ident_matching("none"))
 diff -ruN a/values/specified/mod.rs b/values/specified/mod.rs
 --- a/values/specified/mod.rs	2026-11-11 19:55:57
-+++ b/values/specified/mod.rs	2026-12-02 14:44:10
++++ b/values/specified/mod.rs	2026-12-03 10:29:47
 @@ -30,7 +30,8 @@
  pub use self::animation::{
      AnimationComposition, AnimationDirection, AnimationDuration, AnimationFillMode,
@@ -21028,7 +21601,7 @@ diff -ruN a/values/specified/mod.rs b/values/specified/mod.rs
  pub use self::text::{OverflowWrap, TextEmphasisPosition, TextEmphasisStyle, WordBreak};
  pub use self::text::{TextAlignKeyword, TextDecorationLine, TextOverflow, WordSpacing};
 -pub use self::text::{TextAlignLast, TextAutospace, TextUnderlinePosition};
-+pub use self::text::{TextAlignLast, TextAutospace, WhiteSpaceTrim, WordSpaceTransform, WrapInside, HangingPunctuation, TextGroupAlign, TextFit, TextSpacingTrim, TextUnderlinePosition};
++pub use self::text::{TextAlignLast, TextAutospace, TextDecorationSkipSpaces, WhiteSpaceTrim, WordSpaceTransform, WrapInside, HangingPunctuation, TextGroupAlign, TextFit, TextSpacingTrim, TextUnderlinePosition};
  pub use self::text::{TextBoxEdge, TextBoxTrim};
  pub use self::text::{
      TextDecorationInset, TextDecorationLength, TextDecorationSkipInk, TextJustify, TextTransform,
@@ -21526,7 +22099,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
              return Ok(generic::SVGStrokeDashArray::Values(values.into()));
 diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 --- a/values/specified/text.rs	2026-11-11 19:55:57
-+++ b/values/specified/text.rs	2026-11-29 00:17:19
++++ b/values/specified/text.rs	2026-12-03 10:29:47
 @@ -25,6 +25,23 @@
  use style_traits::{CssWriter, ParseError, StyleParseErrorKind, ToCss};
  use style_traits::{KeywordsCollectFn, SpecifiedValueInfo};
@@ -21580,12 +22153,10 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
      }
  }
  
-@@ -358,6 +390,30 @@
-     Capitalize,
-     /// Automatic italicization of math variables.
+@@ -360,6 +392,30 @@
      MathAuto,
-+}
-+
+ }
+ 
 +/// Maps one mathematical identifier character to its italic counterpart.
 +pub fn math_auto_char(c: char) -> char {
 +    let codepoint = match c {
@@ -21608,9 +22179,11 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +        _ => return c,
 +    };
 +    char::from_u32(codepoint).unwrap_or(c)
- }
- 
++}
++
  #[derive(
+     Clone,
+     Copy,
 @@ -500,6 +556,8 @@
      Center,
      Justify,
@@ -21646,10 +22219,13 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  }
  
  /// Values for the `text-justify` CSS property.
-@@ -1333,6 +1403,225 @@
-     }
- }
- 
+@@ -1330,7 +1400,261 @@
+         /// Auto-spacing may replace an existing U+0020 space with custom space.
+         const REPLACE = 1 << 6;
+         */
++    }
++}
++
 +/// pyro: the `white-space-trim` property: which collapsible white space at a box's edges is
 +/// discarded.
 +///
@@ -21732,6 +22308,41 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +    }
 +}
 +
++/// pyro: the `text-decoration-skip-spaces` property: which spaces line decorations skip.
++///
++/// https://drafts.csswg.org/css-text-decor-4/#text-decoration-skip-spaces-property
++#[derive(
++    Clone,
++    Copy,
++    Debug,
++    Eq,
++    MallocSizeOf,
++    Parse,
++    PartialEq,
++    Serialize,
++    SpecifiedValueInfo,
++    ToCss,
++    ToComputedValue,
++    ToResolvedValue,
++    ToShmem,
++    ToTyped,
++)]
++#[css(bitflags(single = "none,all", mixed = "start,end"))]
++#[repr(C)]
++pub struct TextDecorationSkipSpaces(u8);
++bitflags! {
++    impl TextDecorationSkipSpaces: u8 {
++        /// No spaces are skipped.
++        const NONE = 0;
++        /// Spaces at the start of a line are skipped.
++        const START = 1 << 0;
++        /// Spaces at the end of a line are skipped.
++        const END = 1 << 1;
++        /// All spaces are skipped.
++        const ALL = 1 << 2;
++    }
++}
++
 +/// pyro: the `hanging-punctuation` property: which punctuation may hang outside the line box.
 +///
 +/// https://drafts.csswg.org/css-text-3/#hanging-punctuation-property
@@ -21770,7 +22381,7 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +        const ALLOW_END = 1 << 2;
 +        /// Closing punctuation at the end of an element's last line hangs.
 +        const LAST = 1 << 3;
-+    }
+     }
 +}
 +
 +impl HangingPunctuation {
@@ -21867,12 +22478,10 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +    TrimBoth,
 +    TrimAll,
 +    Auto,
-+}
-+
+ }
+ 
  /* Bug 1980111: Uncomment the following to support 'replace' value.
- impl TextAutospace {
-     fn validate_mixed_flags(&self) -> bool {
-@@ -1643,7 +1932,8 @@
+@@ -1643,7 +1967,8 @@
      SpaceBetween,
  }
  
@@ -21882,7 +22491,7 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  #[allow(missing_docs)]
  #[derive(
      Clone,
-@@ -1660,6 +1950,31 @@
+@@ -1660,6 +1985,31 @@
      SpecifiedValueInfo,
      ToComputedValue,
      ToCss,
@@ -21914,7 +22523,7 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
      ToResolvedValue,
      ToShmem,
      ToTyped,
-@@ -1668,8 +1983,60 @@
+@@ -1668,8 +2018,60 @@
  pub enum TextCombineUpright {
      None,
      All,
@@ -21922,8 +22531,8 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +    Digits2,
 +    Digits3,
 +    Digits4,
-+}
-+
+ }
+ 
 +impl TextCombineUpright {
 +    /// pyro: the most ASCII digits a run of `digits N` combines (`None` for other values).
 +    pub fn digits(self) -> Option<usize> {
@@ -21934,8 +22543,8 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +            _ => None,
 +        }
 +    }
- }
- 
++}
++
 +impl Parse for TextCombineUpright {
 +    fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
 +        if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {

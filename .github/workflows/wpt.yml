@@ -236,7 +236,7 @@ jobs:
           if otool -L browser/pyro | grep -F JavaScriptCore; then exit 1; fi
           codesign --verify --strict browser/pyro
           browser/pyro version | grep -q 'fork: true'
-          browser/pyro eval -e 'console.log("ok")' | grep -Fx ok
+          browser/pyro run-js -e 'console.log("ok")' | grep -Fx ok
           tar -czf browser.tgz browser
       # For later runs with the same inputs (pull requests restore their own entries and main's).
       - uses: actions/cache/save@v4
@@ -432,7 +432,7 @@ jobs:
           # Linked against the system framework: no patched JavaScriptCore, so no fork.
           otool -L browser/pyro | grep -F /System/Library/Frameworks/JavaScriptCore.framework
           browser/pyro version | grep -q 'fork: false'
-          browser/pyro eval -e 'console.log("ok")' | grep -Fx ok
+          browser/pyro run-js -e 'console.log("ok")' | grep -Fx ok
           tar -czf browser-system-jsc.tgz browser
       - uses: actions/cache/save@v4
         if: steps.cache.outputs.cache-hit != 'true'
@@ -696,7 +696,7 @@ jobs:
           scripts/release/bundle-icu-linux.sh browser
           if ldd browser/pyro | grep -E 'not found|libJavaScriptCore|libfontconfig'; then exit 1; fi
           browser/pyro version | grep -q 'fork: true'
-          browser/pyro eval -e 'console.log("ok")' | grep -Fx ok
+          browser/pyro run-js -e 'console.log("ok")' | grep -Fx ok
           tar -czf browser-linux.tgz browser
       - uses: actions/cache/save@v4
         with:
