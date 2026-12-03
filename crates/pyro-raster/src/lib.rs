@@ -810,6 +810,21 @@ fn decode_reserved(
         // A PNG's cICP chunk names its colour space directly and wins over an embedded profile.
         let profile = icc::png_cicp_profile(bytes).or(profile);
         let orientation = decoder.orientation().unwrap_or(Orientation::NoTransforms);
+        // CSS Images 3 §5.1 / PNG spec: late eXIf chunks after the first IDAT must be ignored.
+        // The `image` crate's PNG decoder reads metadata chunks after IDAT too, so for PNGs,
+        // drop any orientation if eXIf only appears after IDAT, and fall back to a pre-IDAT
+        // `zTXt` "Raw profile type exif" chunk if present.
+        let orientation = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+            if png_has_late_exif(bytes) {
+                Orientation::NoTransforms
+            } else if orientation == Orientation::NoTransforms {
+                png_ztxt_exif_orientation(bytes).unwrap_or(orientation)
+            } else {
+                orientation
+            }
+        } else {
+            orientation
+        };
         #[cfg(any(test, feature = "test-budgets"))]
         PIXEL_DECODES.update(|count| count + 1);
         let decoded = match contained(img_format, || image::DynamicImage::from_decoder(decoder)) {
@@ -938,6 +953,100 @@ fn decode_png_progressive(
         }
         _ => None,
     }
+}
+
+/// Returns `true` if `png` has an `eXIf` chunk after its first `IDAT` (and none before).
+fn png_has_late_exif(png: &[u8]) -> bool {
+    let Some(mut rest) = png.strip_prefix(b"\x89PNG\r\n\x1a\n") else {
+        return false;
+    };
+    let mut seen_idat = false;
+    while rest.len() >= 12 {
+        let Ok(len_bytes) = rest[..4].try_into() else {
+            break;
+        };
+        let length = u32::from_be_bytes(len_bytes) as usize;
+        let kind = &rest[4..8];
+        if kind == b"IDAT" {
+            seen_idat = true;
+        } else if kind == b"eXIf" {
+            return seen_idat;
+        }
+        let Some(next) = 12usize.checked_add(length).and_then(|n| rest.get(n..)) else {
+            break;
+        };
+        rest = next;
+    }
+    false
+}
+
+/// Parses an ImageMagick `zTXt` `"Raw profile type exif"` chunk before the first `IDAT`.
+fn png_ztxt_exif_orientation(png: &[u8]) -> Option<Orientation> {
+    let mut rest = png.strip_prefix(b"\x89PNG\r\n\x1a\n")?;
+    while rest.len() >= 12 {
+        let length = u32::from_be_bytes(rest[..4].try_into().ok()?) as usize;
+        let kind = &rest[4..8];
+        if kind == b"IDAT" {
+            return None;
+        }
+        let body = rest.get(8..8usize.checked_add(length)?)?;
+        if kind == b"zTXt" {
+            if let Some(nul) = body.iter().position(|&b| b == 0) {
+                if &body[..nul] == b"Raw profile type exif" && body.get(nul + 1) == Some(&0) {
+                    let compressed = &body[nul + 2..];
+                    let decompressed = miniz_oxide::inflate::decompress_to_vec_zlib_with_limit(compressed, 256 * 1024).ok()?;
+                    let text = std::str::from_utf8(&decompressed).ok()?;
+                    let mut lines = text.trim_start().lines();
+                    let _profile_name = lines.next()?;
+                    let _byte_len = lines.next()?;
+                    let mut raw = Vec::new();
+                    for line in lines {
+                        let line = line.trim();
+                        let iter = line.as_bytes().chunks_exact(2);
+                        for pair in iter {
+                            let hi = (pair[0] as char).to_digit(16)? as u8;
+                            let lo = (pair[1] as char).to_digit(16)? as u8;
+                            raw.push((hi << 4) | lo);
+                        }
+                    }
+                    let tiff = raw.strip_prefix(b"Exif\0\0").unwrap_or(&raw);
+                    return tiff_orientation(tiff).and_then(Orientation::from_exif);
+                }
+            }
+        }
+        rest = rest.get(12usize.checked_add(length)?..)?;
+    }
+    None
+}
+
+/// Reads the TIFF IFD0 Orientation tag (`0x0112`) from a TIFF header.
+fn tiff_orientation(tiff: &[u8]) -> Option<u8> {
+    let little = match tiff.get(..4)? {
+        b"II*\0" => true,
+        b"MM\0*" => false,
+        _ => return None,
+    };
+    let u16_at = |off: usize| -> Option<u16> {
+        let b: [u8; 2] = tiff.get(off..off + 2)?.try_into().ok()?;
+        Some(if little { u16::from_le_bytes(b) } else { u16::from_be_bytes(b) })
+    };
+    let u32_at = |off: usize| -> Option<u32> {
+        let b: [u8; 4] = tiff.get(off..off + 4)?.try_into().ok()?;
+        Some(if little { u32::from_le_bytes(b) } else { u32::from_be_bytes(b) })
+    };
+    let ifd0 = u32_at(4)? as usize;
+    let count = u16_at(ifd0)? as usize;
+    for i in 0..count {
+        let entry = ifd0.checked_add(2 + i * 12)?;
+        if u16_at(entry)? == 0x0112 {
+            // SHORT (type 3), count 1: value is in the first 2 bytes of the value/offset field.
+            if u16_at(entry + 2)? == 3 && u32_at(entry + 4)? == 1 {
+                let val = u16_at(entry + 8)?;
+                return u8::try_from(val).ok();
+            }
+        }
+    }
+    None
 }
 
 #[cfg(test)]
