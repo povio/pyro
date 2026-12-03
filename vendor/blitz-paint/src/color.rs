@@ -12,11 +12,25 @@ pub trait ToColorColor {
 }
 impl ToColorColor for AbsoluteColor {
     fn as_srgb_color(&self) -> Color {
-        Color::new(
-            *self
-                .to_color_space(style::color::ColorSpace::Srgb)
-                .raw_components(),
-        )
+        // CSS Color 4 §13.2: in Lab/LCH/Oklab/Oklch, L >= 100% always maps to white
+        // and L <= 0% always maps to black (even when chroma is non-zero).
+        use style::color::ColorSpace;
+        let srgb = match self.color_space {
+            ColorSpace::Lab | ColorSpace::Lch if self.components.0 >= 100.0 => {
+                AbsoluteColor::new(ColorSpace::Srgb, 1.0, 1.0, 1.0, self.alpha)
+            }
+            ColorSpace::Lab | ColorSpace::Lch if self.components.0 <= 0.0 => {
+                AbsoluteColor::new(ColorSpace::Srgb, 0.0, 0.0, 0.0, self.alpha)
+            }
+            ColorSpace::Oklab | ColorSpace::Oklch if self.components.0 >= 1.0 - 1e-5 => {
+                AbsoluteColor::new(ColorSpace::Srgb, 1.0, 1.0, 1.0, self.alpha)
+            }
+            ColorSpace::Oklab | ColorSpace::Oklch if self.components.0 <= 1e-5 => {
+                AbsoluteColor::new(ColorSpace::Srgb, 0.0, 0.0, 0.0, self.alpha)
+            }
+            _ => self.to_color_space(ColorSpace::Srgb),
+        };
+        Color::new(*srgb.raw_components())
     }
 
     fn as_dynamic_color(&self) -> DynamicColor {
