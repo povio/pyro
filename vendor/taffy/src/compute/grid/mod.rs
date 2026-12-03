@@ -774,7 +774,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
 
     // pyro: the widths of the items of subgrids in their rows only, in their own columns.
     if has_subgrid_items {
-        subgrid::resolve_standalone_widths(tree, &mut items, own_item_count, &columns, &subgrid_parent);
+        subgrid::resolve_standalone_widths(tree, &mut items, own_item_count, Some(&columns), &subgrid_parent);
     }
     // (A table laid out again sizes the rows of the items that changed from their items.)
     let mut rows_sized = table_rows.then(GridTrackVec::new);
@@ -981,7 +981,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         columns.iter_mut().for_each(GridTrack::collapse_sized);
         if has_subgrid_items {
             subgrid::update_subgrid_track_sizes(tree, &items[..own_item_count], AbsoluteAxis::Horizontal, &columns, false, &subgrid_parent);
-            subgrid::resolve_standalone_widths(tree, &mut items, own_item_count, &columns, &subgrid_parent);
+            subgrid::resolve_standalone_widths(tree, &mut items, own_item_count, Some(&columns), &subgrid_parent);
         }
         if records_own_columns {
             if let Some(width) = inner_node_size.width {

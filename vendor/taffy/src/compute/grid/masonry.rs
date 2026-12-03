@@ -567,7 +567,13 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
             match gaxis {
                 AbsoluteAxis::Horizontal => subgrid::resolve_standalone_heights(tree, &mut standalone_buf, owner_count, &s_tracks),
                 AbsoluteAxis::Vertical => {
-                    subgrid::resolve_standalone_widths(tree, &mut standalone_buf, owner_count, &s_tracks, &subgrid_parent);
+                    if let Some(s_width) = inner_node_size.width {
+                        s_tracks[1].base_size = s_width;
+                        subgrid::resolve_standalone_widths(tree, &mut standalone_buf, owner_count, Some(&s_tracks), &subgrid_parent);
+                        s_tracks[1].base_size = 0.0;
+                    } else {
+                        subgrid::resolve_standalone_widths(tree, &mut standalone_buf, owner_count, None, &subgrid_parent);
+                    }
                 }
             }
             for (dst, src) in sizing_items.iter_mut().zip(standalone_buf.into_iter().skip(owner_count)) {
@@ -782,9 +788,13 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                         continue;
                     }
                     // The starts of the spaces in these tracks (or a track's open running end) are where it could go
+                    let can_beat_auto = |virtual_start: usize, start: f32| {
+                        start < position - 0.01
+                            || (start <= position + 0.01 && auto_virtual_start.is_some_and(|auto_v| virtual_start < auto_v))
+                    };
                     for track in candidate.start..candidate.end {
                         for start in free_spaces[track].iter().map(|space| space.start).chain(core::iter::once(running[track])) {
-                            if start >= position - 0.01 || !fits_in_tracks(candidate, start) {
+                            if !can_beat_auto(virtual_start, start) || !fits_in_tracks(candidate, start) {
                                 continue;
                             }
                             let better = match best {
@@ -814,9 +824,13 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                         if (track_size(&g_tracks, candidate) - area).abs() > 0.01 {
                             continue;
                         }
+                        let can_beat_auto = |virtual_start: usize, start: f32| {
+                            start < position - 0.01
+                                || (start <= position + 0.01 && auto_virtual_start.is_some_and(|auto_v| virtual_start < auto_v))
+                        };
                         for track in candidate.start..candidate.end {
                             for start in free_spaces[track].iter().map(|space| space.start).chain(core::iter::once(running[track])) {
-                                if start >= position - 0.01 || !tie(start, highest) || !fits_in_tracks(candidate, start) {
+                                if !can_beat_auto(virtual_start, start) || !tie(start, highest) || !fits_in_tracks(candidate, start) {
                                     continue;
                                 }
                                 if chosen.map_or(true, |chosen: (usize, Line<usize>, f32)| virtual_start < chosen.0) {
@@ -879,6 +893,53 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         }
     }
 
+    // Collapse any `auto-fit` tracks that ended up empty after placement
+    let has_auto_fit = g_auto_repetitions > 0
+        && tree
+            .get_grid_container_style(node)
+            .grid_template_tracks(gaxis)
+            .is_some_and(|mut template| {
+                use crate::GenericRepetition;
+                template.any(|c| {
+                    matches!(
+                        c,
+                        crate::GenericGridTemplateComponent::Repeat(r)
+                            if r.count() == crate::RepetitionCount::AutoFit
+                    )
+                })
+            });
+    if has_auto_fit && track_items.iter().enumerate().any(|(t, items)| items.is_empty() && !collapsed(&g_tracks, t)) {
+        let style = tree.get_grid_container_style(node);
+        let mut rebuilt: GridTrackVec<GridTrack> = GridTrackVec::new();
+        initialize_grid_tracks(&mut rebuilt, g_counts, &style, gaxis, g_auto_repetitions, |index| {
+            track_items.get(index).is_some_and(|items| !items.is_empty())
+        });
+        drop(style);
+        let newly_collapsed = (0..track_count).any(|t| rebuilt[2 * t + 1].is_collapsed && !g_tracks[2 * t + 1].is_collapsed);
+        if newly_collapsed {
+            g_tracks = rebuilt;
+            let mut placed_items: Vec<GridItem> = lane_items
+                .iter()
+                .map(|lane_item| {
+                    let mut item = lane_item.item.clone();
+                    let start = OriginZeroLine((lane_item.tracks.start as i32 + min_line) as i16);
+                    let end = OriginZeroLine((lane_item.tracks.end as i32 + min_line) as i16);
+                    set_lines(&mut item, Line { start, end });
+                    item
+                })
+                .collect();
+            resolve_item_track_indexes(&mut placed_items, col_counts, row_counts);
+            {
+                let (columns, rows) = match gaxis {
+                    AbsoluteAxis::Horizontal => (&g_tracks, &s_tracks),
+                    AbsoluteAxis::Vertical => (&s_tracks, &g_tracks),
+                };
+                determine_if_item_crosses_flexible_or_intrinsic_tracks(&mut placed_items, columns, rows, None);
+            }
+            size_grid_axis(tree, &mut g_tracks, &mut s_tracks, &mut placed_items, inner_node_size);
+        }
+    }
+
     // The stacking range: from the start to the endmost outer edge of the last items of the tracks
     let stacking_range = lane_items
         .iter()
@@ -934,12 +995,22 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         AbsoluteAxis::Horizontal => Line { start: border.left, end: border.right },
         AbsoluteAxis::Vertical => Line { start: border.top, end: border.bottom },
     };
+    let used_grid_size: f32 = g_tracks.iter().map(|track| track.base_size).sum();
+    let grid_free_space = container_content_box.get_abs(gaxis) - used_grid_size;
+    let effective_grid_alignment = if lanes.track_reverse
+        && grid_free_space < 0.0
+        && matches!(grid_axis_alignment.keyword, AlignContentKeyword::Normal | AlignContentKeyword::Stretch)
+    {
+        AlignContent { keyword: AlignContentKeyword::End, safety: crate::style::AlignmentSafety::Unsafe }
+    } else {
+        grid_axis_alignment
+    };
     align_tracks(
         container_content_box.get_abs(gaxis),
         padding_line(gaxis),
         border_line(gaxis),
         &mut g_tracks,
-        grid_axis_alignment,
+        effective_grid_alignment,
         rtl && gaxis == AbsoluteAxis::Horizontal,
     );
     if let Some(axis) = own_subgrid_g {
@@ -1102,8 +1173,10 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         };
     #[cfg(feature = "content_size")]
     let overflow_reversed = Point {
-        x: (saxis == AbsoluteAxis::Horizontal && physical_reverse) || (gaxis == AbsoluteAxis::Horizontal && rtl),
-        y: saxis == AbsoluteAxis::Vertical && lanes.fill_reverse,
+        x: (saxis == AbsoluteAxis::Horizontal && physical_reverse)
+            || (gaxis == AbsoluteAxis::Horizontal && (rtl != lanes.track_reverse)),
+        y: (saxis == AbsoluteAxis::Vertical && lanes.fill_reverse)
+            || (gaxis == AbsoluteAxis::Vertical && lanes.track_reverse),
     };
     #[cfg(feature = "content_size")]
     let overflow_container = ScrollableOverflowContainer {
@@ -1625,6 +1698,7 @@ fn intrinsic_auto_repetitions<Tree: LayoutGridContainer>(
         determine_if_item_crosses_flexible_or_intrinsic_tracks(&mut sizing_items, columns, rows, None);
     }
     let g_abstract = abstract_axis(gaxis);
+    let hypothetical_available = with_abs(inputs.available_grid_space, gaxis, AvailableSpace::MaxContent);
     track_sizing_algorithm(
         tree,
         g_abstract,
@@ -1632,7 +1706,7 @@ fn intrinsic_auto_repetitions<Tree: LayoutGridContainer>(
         inputs.inner_max_size.get(g_abstract),
         AlignContent::START,
         AlignContent::START,
-        inputs.available_grid_space,
+        hypothetical_available,
         inputs.inner_node_size,
         &mut tracks,
         &mut stacking,
@@ -1654,14 +1728,19 @@ fn intrinsic_auto_repetitions<Tree: LayoutGridContainer>(
         return Some((1, one(non_repeating + repeat_len)));
     };
     let gap = gap.resolve_or_zero(Some(available), |val, basis| tree.calc(val, basis));
-    let per_repetition: f32 = repeated.iter().sum::<f32>() + repeat_len as f32 * gap;
-    let first = non_repeating_sum
-        + repeated.iter().sum::<f32>()
-        + (non_repeating + repeat_len).saturating_sub(1) as f32 * gap;
+    let repeated_sum: f32 = repeated.iter().sum();
+    let per_repetition: f32 = if repeated_sum <= 0.0 && gap <= 0.0 {
+        repeat_len as f32
+    } else {
+        repeated_sum + repeat_len as f32 * gap
+    };
+    let first = if non_repeating_sum <= 0.0 && repeated_sum <= 0.0 && gap <= 0.0 {
+        (non_repeating + repeat_len) as f32
+    } else {
+        non_repeating_sum + repeated_sum + (non_repeating + repeat_len).saturating_sub(1) as f32 * gap
+    };
     let count = if first > available {
         1
-    } else if per_repetition <= 0.0 {
-        (super::MAX_GRID_TRACKS as usize).saturating_sub(non_repeating) / repeat_len
     } else {
         let fit = (available - first) / per_repetition;
         let extra = if max_repetitions_that_fit { crate::util::sys::floor(fit) } else { crate::util::sys::ceil(fit) };
