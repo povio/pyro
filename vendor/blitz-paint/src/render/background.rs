@@ -288,13 +288,7 @@ impl ElementCx<'_, '_> {
         // The background color is clipped by the clip of the last layer in the list
         let last_clip = *get_cyclic(&bg_styles.background_clip.0, layer_count - 1);
         let last_attachment = *get_cyclic(&bg_styles.background_attachment.0, layer_count - 1);
-        let mut background_clip: BoxModelBox = last_clip.into();
-        // pyro: in the collapsing border model, a cell's background does not extend into
-        // the collapsed border space shared with other cells (CSS Tables 3 / Blink / Gecko;
-        // WPT css-tables `collapsed-border-background-inset`).
-        if self.node.layout_data().collapsed_border.is_some() && background_clip == BoxModelBox::BorderBox {
-            background_clip = BoxModelBox::PaddingBox;
-        }
+        let background_clip: BoxModelBox = last_clip.into();
         // pyro: Chromium's bleed avoidance for a rounded box whose border hides its edge, worked
         // out when a layer cut to the border box paints.
         let shrunk_border_box = std::cell::OnceCell::new();

@@ -1290,6 +1290,7 @@ impl LayoutPassState<'_> {
                 height: inputs.available_space.height,
             },
             vertical_margins_are_collapsible: taffy::Line::FALSE,
+            extra_padding: taffy::Rect::ZERO,
         };
         let fit_border_w = run(self, measure_inputs).size.width;
         let fit_content_w = (fit_border_w - border_x - padding_x).max(0.0);
@@ -1412,6 +1413,7 @@ impl LayoutPassState<'_> {
                             parent_size: legend_parent,
                             available_space: Size { width: space, height: AvailableSpace::MaxContent },
                             vertical_margins_are_collapsible: taffy::Line::FALSE,
+                            extra_padding: taffy::Rect::ZERO,
                         },
                     )
                     .size
@@ -1445,6 +1447,7 @@ impl LayoutPassState<'_> {
                 parent_size: legend_parent,
                 available_space: Size { width: AvailableSpace::Definite(legend_w), height: AvailableSpace::MaxContent },
                 vertical_margins_are_collapsible: taffy::Line::FALSE,
+                extra_padding: taffy::Rect::ZERO,
             },
         );
         let legend_outer_h = legend_out.size.height + mt + mb;

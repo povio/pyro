@@ -5771,7 +5771,7 @@ impl ElementCx<'_, '_> {
     ) {
         let used_wm = self.node.layout_data().writing_mode;
         let wm = self.style.writing_mode;
-        let sideways = used_wm.is_sideways() || (!self.node.is_anonymous() && wm.intersects(WritingMode::TEXT_SIDEWAYS));
+        let sideways = used_wm.is_sideways() || wm.intersects(WritingMode::TEXT_SIDEWAYS);
         let all_upright = !used_wm.is_sideways() && wm.contains(WritingMode::UPRIGHT);
         let counterclockwise = used_wm.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR);
         let vertical = |line: &parley::Line<'_, blitz_dom::node::TextBrush>| {

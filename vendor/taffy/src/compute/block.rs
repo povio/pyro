@@ -805,27 +805,10 @@ fn compute_inner(
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
     // pyro: css-sizing-4 §5 ([`RatioSizes`])
     let ratio_inset = aspect_ratio_inset(&style, padding_border_size);
-    let mut raw_min_size = crate::util::maybe_resolve_min_size(style.min_size(), parent_size, |val, basis| tree.calc(val, basis));
-    let mut raw_max_size = resolve_block_maximum(&style, parent_size, |val, basis| tree.calc(val, basis));
-    // pyro: when measuring a flex item's content size (flex base size, CSS Flexbox §9.2.3),
-    // its min and max main sizes are ignored (and must not transfer through `aspect-ratio`).
-    if inputs.sizing_mode == SizingMode::ContentSize {
-        match inputs.axis {
-            RequestedAxis::Horizontal => {
-                raw_min_size.width = None;
-                raw_max_size.width = None;
-            }
-            RequestedAxis::Vertical => {
-                raw_min_size.height = None;
-                raw_max_size.height = None;
-            }
-            RequestedAxis::Both => {}
-        }
-    }
     let sizes = resolve_sizes_with_aspect_ratio(
         style.size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)),
-        raw_min_size,
-        raw_max_size,
+        crate::util::maybe_resolve_min_size(style.min_size(), parent_size, |val, basis| tree.calc(val, basis)),
+        resolve_block_maximum(&style, parent_size, |val, basis| tree.calc(val, basis)),
         aspect_ratio,
         ratio_inset,
         box_sizing_adjustment,
@@ -847,11 +830,7 @@ fn compute_inner(
         let ratio = aspect_ratio.filter(|_| height_follows_ratio)?;
         let ratio_box_inset = box_sizing_adjustment + ratio_inset;
         let height = (outer_width - ratio_box_inset.width).max(0.0) / ratio + ratio_box_inset.height;
-        Some(if inputs.sizing_mode == SizingMode::ContentSize {
-            height
-        } else {
-            height.maybe_clamp(min_size.height, max_size.height)
-        })
+        Some(height.maybe_clamp(min_size.height, max_size.height))
     };
     // pyro: the automatic minimum size in the block axis of a box whose height follows its ratio is
     // its content height (css-sizing-4 §5.1), unless it is a scroll container.
@@ -1227,11 +1206,7 @@ fn compute_inner(
                     Some(function) => function.apply(intrinsic_outer_height, parent_size.height, |val, size, percent| tree.resolve_size_calculation(val, size, percent)),
                     None => intrinsic_outer_height,
                 };
-                height.max(if inputs.sizing_mode == SizingMode::ContentSize {
-                    content
-                } else {
-                    content.maybe_min(max_size.height)
-                })
+                height.max(content.maybe_min(max_size.height))
             }
             Some(height) => height,
             None if inputs.sizing_mode == SizingMode::ContentSize => intrinsic_outer_height,
