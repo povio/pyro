@@ -253,6 +253,8 @@ pub enum ImageLayerKind {
     Shape,
     /// pyro: `cursor: url(...)` images.
     Cursor,
+    /// pyro: `content: cross-fade(...)` images.
+    ContentCrossFade,
 }
 
 impl ImageLayerKind {
@@ -264,6 +266,7 @@ impl ImageLayerKind {
             Self::ListStyle => ImageType::ListStyle(idx),
             Self::Shape => ImageType::Shape(idx),
             Self::Cursor => ImageType::Cursor(idx),
+            Self::ContentCrossFade => ImageType::ContentCrossFade(idx),
         }
     }
 }
@@ -281,6 +284,8 @@ pub enum ImageType {
     Shape(usize),
     /// pyro: `cursor: url(...)`.
     Cursor(usize),
+    /// pyro: `content: cross-fade(...)`.
+    ContentCrossFade(usize),
     /// pyro: an SVG document an element's `clip-path` or `filter` references an element of
     /// (`ElementData::reference_images`).
     Reference(usize),
@@ -373,6 +378,22 @@ pub fn content_gradient(style: &style::properties::ComputedValues) -> Option<&st
     let [ContentItem::Image(image)] = &items.items[..] else { return None };
     match unfiltered_image(image) {
         GenericImage::Gradient(gradient) => Some(gradient),
+        _ => None,
+    }
+}
+
+/// pyro: the `cross-fade()` image `style`'s `content` is when it is one `cross-fade()` image:
+/// the box shows it in place of content (CSS Content 3 §2).
+pub fn content_cross_fade(style: &style::properties::ComputedValues) -> Option<&style::values::computed::Image> {
+    use style::values::computed::{Content, ContentItem};
+    use style::values::generics::image::GenericImage;
+    if style.get_box().display.is_contents() {
+        return None;
+    }
+    let Content::Items(items) = &style.get_counters().content else { return None };
+    let [ContentItem::Image(image)] = &items.items[..] else { return None };
+    match unfiltered_image(image) {
+        GenericImage::CrossFade(_) => Some(image),
         _ => None,
     }
 }

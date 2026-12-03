@@ -79,6 +79,7 @@ pub(crate) fn is_document_object(element: &ElementData) -> bool {
 /// and painted like `<img>`, once the image has loaded.
 pub(crate) fn is_content_image(element: &ElementData) -> bool {
     element.content_gradient
+        || element.content_cross_fade
         || element.content_image.is_some()
         && matches!(&element.special_data, crate::node::SpecialElementData::Image(image)
             if !matches!(**image, crate::node::ImageData::None))
@@ -207,6 +208,7 @@ pub(crate) fn is_inline_box(element: &ElementData) -> bool {
     is_inline_box_element(&element.name.local)
         || is_image_object(element)
         || is_document_object(element)
+        || is_content_image(element)
         // pyro: a MathML `math` root and fraction are atomic inlines (`layout::math`; one that is
         // not built as a box holds its children's inline layout, as an inline-block would).
         || crate::layout::math::is_atomic_inline(element)

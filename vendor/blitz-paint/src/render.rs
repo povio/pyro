@@ -2488,6 +2488,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         }
                         cx.draw_selection_tint(scene);
                         cx.draw_content_gradient(scene);
+                        cx.draw_content_cross_fade(scene);
                     }
                     cx.draw_math_fraction_bar(scene);
                     cx.draw_math_radical(scene);
@@ -9018,6 +9019,44 @@ impl ElementCx<'_, '_> {
         );
         let transform = self.transform * Affine::translate(content.origin().to_vec2());
         scene.fill(Fill::NonZero, transform, anyrender::Paint::Gradient(&gradient), gradient_transform, &tile);
+    }
+
+    /// pyro: the `cross-fade()` image a box's `content` replaces it with (`ElementData::content_cross_fade`).
+    fn draw_content_cross_fade(&self, scene: &mut impl PaintScene) {
+        if !self.element.content_cross_fade {
+            return;
+        }
+        let Some(stylo_image) = blitz_dom::util::content_cross_fade(&self.style) else { return };
+        let content = self.frame.content_box;
+        if content.width() <= 0.0 || content.height() <= 0.0 {
+            return;
+        }
+        let zero_lp = style::values::computed::LengthPercentage::new_length(
+            style::values::computed::Length::new(0.0),
+        );
+        let no_repeat = style::values::computed::BackgroundRepeat(
+            style::values::specified::background::BackgroundRepeatKeyword::NoRepeat,
+            style::values::specified::background::BackgroundRepeatKeyword::NoRepeat,
+        );
+        let contain = style::values::computed::background::BackgroundSize::Contain;
+        let layer = crate::render::background::ImageLayerStyles {
+            stylo_image,
+            image_data: None,
+            position_x: &zero_lp,
+            position_y: &zero_lp,
+            repeat: &no_repeat,
+            size: &contain,
+            clip: crate::render::background::BoxModelBox::ContentBox,
+            text_clip: false,
+            text_border_area: false,
+            border_area: false,
+            origin: crate::render::background::BoxModelBox::ContentBox,
+            attachment: style::properties::generated::longhands::background_attachment::single_value::computed_value::T::Scroll,
+            resolution: blitz_dom::util::image_resolution(stylo_image),
+            paint_slot: blitz_dom::PaintWorkletSlot::Background(0),
+        };
+        let current_color = self.style.clone_color();
+        self.draw_image_layer_in(scene, &layer, content, &current_color);
     }
 
     /// pyro: an ordinary MathML fraction's bar (`blitz_dom::layout::math`), across its content

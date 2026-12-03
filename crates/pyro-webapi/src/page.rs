@@ -616,9 +616,9 @@ pub struct PageDom {
     /// pyro: the URL each `<link>`'s current style sheet was requested at (CSSOM `href` is the
     /// sheet's own location: the link's `href` attribute may name its next sheet already).
     pub(crate) sheet_hrefs: RefCell<FxHashMap<NodeId, String>>,
-    /// The constructed sheets each document or shadow root adopts
+    /// The constructed or node-backed sheets each document or shadow root adopts
     /// (`adoptedStyleSheets`), in order; empty unless a script adopted one.
-    pub(crate) adopted_sheets: RefCell<FxHashMap<NodeId, Vec<Rc<crate::css::Constructed>>>>,
+    pub(crate) adopted_sheets: RefCell<FxHashMap<NodeId, Vec<crate::css::AdoptedSheet>>>,
     /// The CSS-connected font faces of the document as of an author sheets key (`css_font_faces`).
     css_font_faces: RefCell<Option<(pyro_dom::style::AuthorSheetsKey, Rc<Vec<pyro_dom::font_face::CssFace>>)>>,
     /// pyro: the loaded faces of this realm's `FontFaceSet` (a document's or a worker's) for
@@ -5107,6 +5107,7 @@ impl PageDom {
         drop(responses);
         // pyro: the link's new sheet object starts enabled (CSSOM; Chrome).
         crate::css::new_link_sheet(self, node);
+        crate::css::refresh_adopted_node_sheets(self, node);
     }
 
     /// pyro: the sheet of `node` (a `<link>`) is the one requested at `href`.

@@ -721,7 +721,7 @@ impl ElementCx<'_, '_> {
 
     /// Draw a single layer over `area`, its background painting area (this element's space, device
     /// px): the clip box, or the canvas. `current_color` resolves `currentcolor` in gradients.
-    fn draw_image_layer_in(
+    pub(super) fn draw_image_layer_in(
         &self,
         scene: &mut impl PaintScene,
         layer: &ImageLayerStyles,
@@ -798,6 +798,7 @@ impl ElementCx<'_, '_> {
                         .background_images
                         .iter()
                         .chain(&self.element.mask_images)
+                        .chain(&self.element.content_cross_fade_images)
                         .flatten()
                         .find(|data| {
                             *data.url == **url && blitz_dom::net::asks_same_request(&data.options, modifiers.as_deref())
@@ -904,6 +905,7 @@ impl ElementCx<'_, '_> {
                         .background_images
                         .iter()
                         .chain(&self.element.mask_images)
+                        .chain(&self.element.content_cross_fade_images)
                         .flatten()
                         .find(|data| {
                             *data.url == **url

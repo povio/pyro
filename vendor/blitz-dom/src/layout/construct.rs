@@ -1729,15 +1729,21 @@ fn sync_generated_children(
     pe_style: &style::servo_arc::Arc<style::properties::ComputedValues>,
     pieces: &[Piece],
 ) -> bool {
-    // pyro: a `content` that is one gradient makes the pseudo-element's box replaced by it.
+    // pyro: a `content` that is one gradient or `cross-fade()` makes the pseudo-element's box replaced by it.
     let gradient = crate::util::content_gradient(pe_style).is_some();
+    let cross_fade = crate::util::content_cross_fade(pe_style).is_some();
     let gradient_changed = doc.nodes[pe_node_id].element_data_mut().is_some_and(|element| {
-        let changed = element.content_gradient != gradient;
+        let changed = element.content_gradient != gradient || element.content_cross_fade != cross_fade;
         element.content_gradient = gradient;
+        element.content_cross_fade = cross_fade;
         changed
     });
+    if cross_fade {
+        doc.flush_image_layers_from_style(pe_node_id, crate::util::ImageLayerKind::ContentCrossFade);
+    }
     if gradient_changed {
         doc.nodes[pe_node_id].clear_layout_cache();
+        doc.nodes[pe_node_id].update_layout_styles();
     }
     let same = {
         let children = &doc.nodes[pe_node_id].children;
