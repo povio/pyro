@@ -749,9 +749,10 @@ fn list_attributes(doc: &BaseDocument, node: NodeId, style: &ComputedValues, lis
     let value = match (reversed, start) {
         (true, Some(start)) => start.saturating_add(1),
         (true, None) => {
-            // pyro: HTML § 4.4.5: an `<ol reversed>` counts only its own descendant list items,
-            // never its following siblings (WPT grouping-ol-rev-reftest-001).
-            reversed_initial(doc, node, &name, false)
+            // pyro: HTML § 4.4.5: an `<ol reversed>` counts its scope (its descendants and, when
+            // its `list-item` counter is visible to following siblings, those too).
+            let siblings = reversed_scope_has_siblings(walk, &name);
+            reversed_initial(doc, node, &name, siblings)
         }
         (false, Some(start)) => start.saturating_sub(1),
         (false, None) => return,
