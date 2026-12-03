@@ -1,6 +1,6 @@
 # CLI
 
-The `pyro` command ships in the npm package `@povio/pyro` (its `bin`). It has three parts: the native browser binary (`version`, `eval`, `serve`, `fetch`), two commands for AI agents written in TypeScript that run under Node.js 22+ or Bun (`mcp`, `profile`), and two test runners written in TypeScript that need [Bun](https://bun.sh) (`run`, `e2e`).
+The `pyro` command ships in the npm package `@povio/pyro` (its `bin`, alongside the `pyro-agent-browser` compatibility alias). It has three parts: the native browser binary (`version`, `run-js`, `serve`, `fetch`, plus the full `agent-browser`-compatible CLI `open`, `snapshot`, `click`, `fill`, `eval`, `screenshot`, `batch`, `sessions`, `close`, …), two commands written in TypeScript that run under Node.js 22+ or Bun (`mcp`, `profile login/list/show/delete`), and two test runners written in TypeScript that need [Bun](https://bun.sh) (`run`, `e2e`).
 
 ```sh
 bunx pyro <command> [options]
@@ -11,12 +11,13 @@ bun add -d @povio/pyro
 
 | Command | What it does | Runs on |
 | --- | --- | --- |
+| [`open`, `snapshot`, `click`, `fill`, `eval`, …](/scraping/agents) | `agent-browser`-compatible CLI backed by an auto-starting per-session Rust daemon | native binary |
 | [`version`](#version) | Prints the version and engine capabilities | native binary |
-| [`eval`](#eval) | Runs JavaScript in an `about:blank` page until no task, timer or request is left | native binary |
+| [`run-js`](#run-js) | Runs standalone JavaScript in an `about:blank` page until idle (formerly `eval`) | native binary |
 | [`serve`](#serve) | CDP server over WebSocket | native binary |
 | [`fetch`](#fetch) | Loads a URL (scripts run) and prints the DOM after `load` | native binary |
 | [`mcp`](#pyro-mcp) | MCP server that gives an AI agent a browser | Node.js or Bun |
-| [`profile`](#profile) | Stored identities for agents, signed in by a person | Node.js or Bun |
+| [`profile`](#profile) | Stored identities (`login`/`show` in TS; `load`/`save` in native session daemon) | Node.js/Bun + native |
 | [`run`](#run) | Playwright-style test runner (`playwright test` replacement) | Bun |
 | [`e2e`](#e2e) | One-process runner for `@povio/pyro/e2e` specs | Bun |
 | `help`, `--help`, `-h`, no command | Prints the usage summary: the native binary's commands, then the npm package's | native binary |
@@ -65,13 +66,13 @@ engine: JavaScriptCore; capabilities: Capabilities { weak_refs: true, modules: t
 
 `fork: true` means the binary supports [`serve --fork`](/reference/serve#fork); the `e2e` runner checks this line before it adds `--fork`.
 
-## eval {#eval}
+## run-js {#run-js}
 
 ```text
-pyro eval [--timeout-ms N] (-e CODE | FILE | -)
+pyro run-js [--timeout-ms N] (-e CODE | FILE | -)
 ```
 
-Runs JavaScript in a fresh `about:blank` page, then keeps the event loop running until no task, timer or request is left, or the deadline passes.
+Runs standalone JavaScript in a fresh `about:blank` page, then keeps the event loop running until no task, timer or request is left, or the deadline passes. (For evaluating JavaScript inside a persistent browser session, use `pyro eval <expr>`.)
 
 The network is on: `fetch()`, XHR and `import()` work, and the run waits for their responses. The page's origin is opaque (`about:blank`), so a response from another origin needs CORS headers, as in a browser. Releases up to 0.0.33 set up no network for `eval`. To load a page, use [`fetch`](#fetch) or [`serve`](#serve).
 
@@ -136,7 +137,7 @@ Loads `URL` with the network enabled, runs its scripts, waits for the `load` eve
 | `--timeout-ms N` | integer (ms) | `30000` | Overall deadline. If `load` has not fired by then, or the wait runs past it, the command exits `124`. |
 | `--bytecode-cache DIR` | path | `$PYRO_BYTECODE_CACHE`, else off | Keep the bytecode of the page's scripts and modules in `DIR` and load it from there in later runs, as [`serve --bytecode-cache`](/reference/serve#bytecode-cache) does. The command writes what it compiled before it exits. A directory that cannot be used prints `pyro: --bytecode-cache <dir>: <error>` and exits `2`. Newer than 0.0.33. |
 
-Console output of the page goes to stdout/stderr as for [`eval`](#eval). A failed navigation prints `pyro: <url>: <error>` (for example `net::ERR_CONNECTION_REFUSED`) and exits `1`. `fetch` has no `--help` (it is a usage error). When the reader of stdout goes away (`pyro fetch URL | head -1`), the command ends at once, quietly, with status `0`.
+Console output of the page goes to stdout/stderr as for [`run-js`](#run-js). A failed navigation prints `pyro: <url>: <error>` (for example `net::ERR_CONNECTION_REFUSED`) and exits `1`. `fetch` has no `--help` (it is a usage error). When the reader of stdout goes away (`pyro fetch URL | head -1`), the command ends at once, quietly, with status `0`.
 
 ```sh
 pyro fetch https://example.com > page.html

@@ -88,7 +88,13 @@ Pyro implements most of the CDP commands Playwright 1.59 sends (stock Playwright
 
 ## AI agents
 
-Newer than 0.0.33, a model can drive the browser through tools instead of code you write. `pyro mcp` is a Model Context Protocol server for clients that speak MCP, and `@povio/pyro/agent` gives the same tools as functions for your own tool-calling loop. Both are built on the Playwright module. See [AI agents: MCP and tool calling](/scraping/agents).
+A model can drive Pyro directly from the shell or through tool calling:
+
+- **Native agent CLI (`pyro open`, `pyro snapshot -i`, `pyro click @e2`, ...)** — shell-first, drop-in compatible with `agent-browser`, backed by an auto-starting per-session Rust daemon with zero Chrome or MCP schema overhead. Ships `SKILL.md` and `pyro-agent-browser`.
+- **`pyro mcp`** — a Model Context Protocol server for clients that speak MCP.
+- **`@povio/pyro/agent`** — the same tools as TypeScript functions for your own tool-calling loop.
+
+See [AI agents: CLI, MCP and tool calling](/scraping/agents) (including a side-by-side comparison with `agent-browser`).
 
 ## Mixing them
 

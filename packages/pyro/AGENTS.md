@@ -1,11 +1,12 @@
 # Pyro for AI agents
 
-How an AI agent uses the Pyro browser tools. The tools are the same whether
-they come from the MCP server (`pyro mcp`, for Claude Code, Claude Desktop,
-Cursor, Codex, VS Code and other MCP clients) or from the tool-calling module
-(`@povio/pyro/agent`, for your own agent loop). The text between the markers
-below is what the MCP server sends clients as its `instructions`; give it to
-your model as part of the system prompt when you use the module.
+There are three ways an AI agent can drive Pyro:
+
+1. **Native CLI (`pyro open`, `pyro snapshot -i`, `pyro click @e2`, ...)** — recommended for coding agents with shell access (zero MCP schema overhead, drop-in compatible with `agent-browser`, backed by a persistent per-session Rust daemon). See `SKILL.md` (`node_modules/@povio/pyro/SKILL.md`).
+2. **MCP server (`pyro mcp`)** — for Claude Code, Claude Desktop, Cursor, Codex, VS Code and other MCP clients.
+3. **Tool-calling module (`@povio/pyro/agent`)** — for your own agent loop against a model API.
+
+The text between the markers below is what the MCP server sends clients as its `instructions`; give it to your model as part of the system prompt when you use the module.
 
 <!-- instructions:start -->
 Pyro is a headless browser you drive with the browser_* tools.

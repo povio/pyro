@@ -69,7 +69,8 @@ if (process.argv[2] === 'mcp') {
   process.exit(await main(process.argv.slice(3)));
 }
 // `pyro profile`: stored identities for agents, signed in by a person (Node or Bun).
-if (process.argv[2] === 'profile') {
+// In-session `profile load` / `profile save` delegate to the native Rust CLI daemon.
+if (process.argv[2] === 'profile' && !['load', 'save'].includes(process.argv[3] ?? '')) {
   const { main } = await import('./profile/cli.js');
   process.exit(await main(process.argv.slice(3)));
 }

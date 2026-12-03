@@ -1,0 +1,327 @@
+//! Minimal async RFC 6455 WebSocket + CDP JSON-RPC client over `tokio::net::TcpStream`.
+//!
+//! Used by the `pyro-agent` daemon to talk both to its in-process `pyro-cdp`
+//! loopback server (`ws://127.0.0.1:<port>/`) and to remote `--ws <url>`
+//! endpoints (`ws://...` or `http://host:port` via `/json/version`).
+
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
+
+use base64::Engine as _;
+use serde_json::{json, Value};
+use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+use tokio::net::TcpStream;
+use tokio::sync::{broadcast, mpsc, oneshot, Mutex};
+use url::Url;
+
+/// A CDP event received from the server.
+#[derive(Debug, Clone)]
+pub struct CdpEvent {
+    pub method: String,
+    pub params: Value,
+    pub session_id: Option<String>,
+}
+
+/// Async handle to a CDP WebSocket connection.
+#[derive(Clone)]
+pub struct CdpClient {
+    next_id: Arc<AtomicU64>,
+    tx: mpsc::UnboundedSender<String>,
+    pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    events: broadcast::Sender<CdpEvent>,
+}
+
+impl CdpClient {
+    /// Connect to a `ws://...` URL, or resolve `http://host:port` via `/json/version`.
+    pub async fn connect(endpoint: &str) -> Result<Self, String> {
+        let ws_url = if endpoint.starts_with("http://") || endpoint.starts_with("https://") {
+            discover_ws_url(endpoint).await?
+        } else {
+            endpoint.to_string()
+        };
+        let url = Url::parse(&ws_url).map_err(|e| format!("invalid ws URL '{ws_url}': {e}"))?;
+        if url.scheme() != "ws" {
+            return Err(format!("unsupported WebSocket scheme '{}': only ws:// is supported", url.scheme()));
+        }
+        let host = url.host_str().ok_or_else(|| format!("ws URL '{ws_url}' has no host"))?;
+        let port = url.port().unwrap_or(80);
+        let path = match url.query() {
+            Some(q) => format!("{}?{q}", url.path()),
+            None => {
+                if url.path().is_empty() {
+                    "/".to_string()
+                } else {
+                    url.path().to_string()
+                }
+            }
+        };
+
+        let mut stream = TcpStream::connect((host, port))
+            .await
+            .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+        let _ = stream.set_nodelay(true);
+
+        // RFC 6455 client opening handshake.
+        let mut key_bytes = [0u8; 16];
+        getrandom::fill(&mut key_bytes).map_err(|e| format!("rng failed: {e}"))?;
+        let key = base64::engine::general_purpose::STANDARD.encode(key_bytes);
+        let req = format!(
+            "GET {path} HTTP/1.1\r\nHost: {host}:{port}\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: {key}\r\nSec-WebSocket-Version: 13\r\n\r\n"
+        );
+        stream
+            .write_all(req.as_bytes())
+            .await
+            .map_err(|e| format!("ws handshake write: {e}"))?;
+
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+
+        // Read HTTP status line + headers until empty line.
+        let mut status_line = String::new();
+        reader
+            .read_line(&mut status_line)
+            .await
+            .map_err(|e| format!("ws handshake read: {e}"))?;
+        if !status_line.contains("101") {
+            return Err(format!("ws upgrade rejected: {}", status_line.trim()));
+        }
+        loop {
+            let mut line = String::new();
+            let n = reader
+                .read_line(&mut line)
+                .await
+                .map_err(|e| format!("ws handshake header read: {e}"))?;
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+        }
+
+        let (tx, mut rx) = mpsc::unbounded_channel::<String>();
+        let (pong_tx, mut pong_rx) = mpsc::unbounded_channel::<Vec<u8>>();
+        let pending: Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let (events, _) = broadcast::channel::<CdpEvent>(1024);
+
+        // Writer task: sends masked RFC 6455 text/pong frames.
+        tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    Some(text) = rx.recv() => {
+                        if write_client_frame(&mut write_half, 0x1, text.as_bytes()).await.is_err() {
+                            break;
+                        }
+                    }
+                    Some(payload) = pong_rx.recv() => {
+                        if write_client_frame(&mut write_half, 0xA, &payload).await.is_err() {
+                            break;
+                        }
+                    }
+                    else => break,
+                }
+            }
+        });
+
+        // Reader task: decodes server frames and dispatches replies/events.
+        let pending_r = pending.clone();
+        let events_r = events.clone();
+        tokio::spawn(async move {
+            let mut frag_buf: Vec<u8> = Vec::new();
+            let mut in_frag = false;
+            while let Ok(Some((fin, opcode, payload))) = read_server_frame(&mut reader).await {
+                match opcode {
+                    0x8 => break, // Close
+                    0x9 => {
+                        let _ = pong_tx.send(payload);
+                        continue;
+                    }
+                    0xA => continue, // Pong
+                    0x1 | 0x2 => {
+                        if fin {
+                            dispatch_cdp_message(&payload, &pending_r, &events_r).await;
+                        } else {
+                            frag_buf.clear();
+                            frag_buf.extend_from_slice(&payload);
+                            in_frag = true;
+                        }
+                    }
+                    0x0 if in_frag => {
+                        frag_buf.extend_from_slice(&payload);
+                        if fin {
+                            in_frag = false;
+                            let msg = std::mem::take(&mut frag_buf);
+                            dispatch_cdp_message(&msg, &pending_r, &events_r).await;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // Fail any in-flight waiters on disconnect.
+            let mut map = pending_r.lock().await;
+            for (_, waiter) in map.drain() {
+                let _ = waiter.send(Err("CDP connection closed".into()));
+            }
+        });
+
+        Ok(Self {
+            next_id: Arc::new(AtomicU64::new(1)),
+            tx,
+            pending,
+            events,
+        })
+    }
+
+    pub fn subscribe(&self) -> broadcast::Receiver<CdpEvent> {
+        self.events.subscribe()
+    }
+
+    /// Send a CDP command and await its `result` object.
+    pub async fn send(
+        &self,
+        method: &str,
+        params: Value,
+        session_id: Option<&str>,
+    ) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        let mut msg = json!({
+            "id": id,
+            "method": method,
+            "params": params,
+        });
+        if let Some(sid) = session_id {
+            msg["sessionId"] = Value::String(sid.to_string());
+        }
+        let (tx, rx) = oneshot::channel();
+        self.pending.lock().await.insert(id, tx);
+        let raw = serde_json::to_string(&msg).map_err(|e| format!("serialize CDP: {e}"))?;
+        if self.tx.send(raw).is_err() {
+            self.pending.lock().await.remove(&id);
+            return Err("CDP connection closed".into());
+        }
+        rx.await.map_err(|_| "CDP connection closed".to_string())?
+    }
+}
+
+async fn dispatch_cdp_message(
+    payload: &[u8],
+    pending: &Arc<Mutex<HashMap<u64, oneshot::Sender<Result<Value, String>>>>>,
+    events: &broadcast::Sender<CdpEvent>,
+) {
+    let Ok(val) = serde_json::from_slice::<Value>(payload) else {
+        return;
+    };
+    if let Some(id) = val.get("id").and_then(Value::as_u64) {
+        if let Some(waiter) = pending.lock().await.remove(&id) {
+            if let Some(err) = val.get("error") {
+                let msg = err
+                    .get("message")
+                    .and_then(Value::as_str)
+                    .unwrap_or("CDP error")
+                    .to_string();
+                let _ = waiter.send(Err(msg));
+            } else {
+                let _ = waiter.send(Ok(val.get("result").cloned().unwrap_or(Value::Null)));
+            }
+        }
+    } else if let Some(method) = val.get("method").and_then(Value::as_str) {
+        let ev = CdpEvent {
+            method: method.to_string(),
+            params: val.get("params").cloned().unwrap_or(Value::Null),
+            session_id: val.get("sessionId").and_then(Value::as_str).map(String::from),
+        };
+        let _ = events.send(ev);
+    }
+}
+
+async fn discover_ws_url(http_url: &str) -> Result<String, String> {
+    let url = Url::parse(http_url).map_err(|e| format!("invalid URL '{http_url}': {e}"))?;
+    let host = url.host_str().ok_or_else(|| format!("URL '{http_url}' has no host"))?;
+    let port = url.port_or_known_default().unwrap_or(9222);
+    let mut stream = TcpStream::connect((host, port))
+        .await
+        .map_err(|e| format!("connect {host}:{port}: {e}"))?;
+    let req = format!("GET /json/version HTTP/1.1\r\nHost: {host}:{port}\r\nConnection: close\r\n\r\n");
+    stream.write_all(req.as_bytes()).await.map_err(|e| e.to_string())?;
+    let mut buf = Vec::new();
+    stream.read_to_end(&mut buf).await.map_err(|e| e.to_string())?;
+    let s = String::from_utf8_lossy(&buf);
+    let body = s
+        .split_once("\r\n\r\n")
+        .map(|(_, b)| b)
+        .ok_or_else(|| "invalid HTTP response from /json/version".to_string())?;
+    let json: Value = serde_json::from_str(body)
+        .map_err(|e| format!("invalid JSON from /json/version: {e}"))?;
+    json.get("webSocketDebuggerUrl")
+        .and_then(Value::as_str)
+        .map(String::from)
+        .ok_or_else(|| "/json/version missing webSocketDebuggerUrl".to_string())
+}
+
+async fn write_client_frame<W: AsyncWriteExt + Unpin>(
+    w: &mut W,
+    opcode: u8,
+    payload: &[u8],
+) -> std::io::Result<()> {
+    let mut mask = [0u8; 4];
+    let _ = getrandom::fill(&mut mask);
+    let len = payload.len();
+    let mut header = Vec::with_capacity(14);
+    header.push(0x80 | (opcode & 0x0F));
+    if len < 126 {
+        header.push(0x80 | (len as u8));
+    } else if len <= 0xFFFF {
+        header.push(0x80 | 126);
+        header.extend_from_slice(&(len as u16).to_be_bytes());
+    } else {
+        header.push(0x80 | 127);
+        header.extend_from_slice(&(len as u64).to_be_bytes());
+    }
+    header.extend_from_slice(&mask);
+    w.write_all(&header).await?;
+    let mut masked = payload.to_vec();
+    for (i, b) in masked.iter_mut().enumerate() {
+        *b ^= mask[i & 3];
+    }
+    w.write_all(&masked).await?;
+    w.flush().await
+}
+
+async fn read_server_frame<R: AsyncReadExt + Unpin>(
+    r: &mut R,
+) -> std::io::Result<Option<(bool, u8, Vec<u8>)>> {
+    let mut hdr = [0u8; 2];
+    if let Err(e) = r.read_exact(&mut hdr).await {
+        if e.kind() == std::io::ErrorKind::UnexpectedEof {
+            return Ok(None);
+        }
+        return Err(e);
+    }
+    let fin = (hdr[0] & 0x80) != 0;
+    let opcode = hdr[0] & 0x0F;
+    let masked = (hdr[1] & 0x80) != 0;
+    let mut len = (hdr[1] & 0x7F) as u64;
+    if len == 126 {
+        let mut ext = [0u8; 2];
+        r.read_exact(&mut ext).await?;
+        len = u16::from_be_bytes(ext) as u64;
+    } else if len == 127 {
+        let mut ext = [0u8; 8];
+        r.read_exact(&mut ext).await?;
+        len = u64::from_be_bytes(ext);
+    }
+    let mask = if masked {
+        let mut m = [0u8; 4];
+        r.read_exact(&mut m).await?;
+        Some(m)
+    } else {
+        None
+    };
+    let mut payload = vec![0u8; len as usize];
+    r.read_exact(&mut payload).await?;
+    if let Some(m) = mask {
+        for (i, b) in payload.iter_mut().enumerate() {
+            *b ^= m[i & 3];
+        }
+    }
+    Ok(Some((fin, opcode, payload)))
+}

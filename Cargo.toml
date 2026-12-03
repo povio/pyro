@@ -9,6 +9,7 @@ exclude = ["fuzz"]
 # Every crate (pyro-render's Blitz lays pages out, so it is no longer optional).
 default-members = [
     "crates/pyro",
+    "crates/pyro-agent",
     "crates/pyro-browser",
     "crates/pyro-canvas",
     "crates/pyro-cdp",
@@ -46,6 +47,7 @@ pyro-webapi = { path = "crates/pyro-webapi" }
 pyro-webapi-crypto = { path = "crates/pyro-webapi-crypto" }
 pyro-cdp-protocol = { path = "crates/pyro-cdp-protocol" }
 pyro-cdp = { path = "crates/pyro-cdp" }
+pyro-agent = { path = "crates/pyro-agent" }
 pyro-render = { path = "crates/pyro-render" }
 pyro-layout = { path = "crates/pyro-layout" }
 pyro-canvas = { path = "crates/pyro-canvas" }

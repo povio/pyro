@@ -35,6 +35,7 @@ pyro-runtime.workspace = true
 pyro-browser.workspace = true
 pyro-net.workspace = true
 pyro-cdp.workspace = true
+pyro-agent.workspace = true
 pyro-render = { workspace = true, optional = true }
 # Only for the codec features above.
 pyro-media.workspace = true

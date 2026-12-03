@@ -94,4 +94,4 @@ Yes. The package ships `LLM.md`, a complete guide for coding agents writing nati
 
 ## Can an AI agent drive the browser?
 
-Yes. `pyro mcp` is an MCP server with browser tools (navigate, snapshot, click, type, screenshot and more), and `@povio/pyro/agent` gives the same tools to code that calls a model API itself. See [AI agents: MCP and tool calling](/scraping/agents).
+Yes — three ways. For coding agents with shell access, the **native agent CLI** (`pyro open`, `pyro snapshot -i`, `pyro click @e2`, `pyro diff snapshot`, `pyro batch`, `pyro close`) is drop-in compatible with `agent-browser` with zero Chrome or MCP overhead (point your agent at `node_modules/@povio/pyro/SKILL.md`). For MCP clients, `pyro mcp` exposes the browser over stdio or Streamable HTTP; for custom agent loops, `@povio/pyro/agent` gives the same tools as functions. See [AI agents: CLI, MCP and tool calling](/scraping/agents).
