@@ -181,15 +181,10 @@ fn glyph_ink_bounds(layout: &parley::Layout<crate::node::TextBrush>) -> Option<[
 /// text moves down (raised and sunken letters): Blink's legacy `ComputeInitialLetterBoxBlockOffset`
 /// (the size rounded up for the lines, but not for the cap height), in the lines' axes.
 fn initial_letter_offset(letter: &crate::node::InitialLetter, ascent: f32, height: f32) -> (f32, f32) {
-    let size = letter.size.ceil() as i32;
-    if size < letter.sink {
-        // Its bottom at the bottom of the sink's line.
-        return (letter.line_height * letter.sink as f32 - height, 0.0);
-    }
-    let shift = letter.line_height * (size - letter.sink) as f32;
+    let shift = (letter.line_height * (letter.size - letter.sink as f32)).max(0.0);
     if letter.centered {
         // Vertical lines of glyphs that are not sideways: centred on the lines it spans.
-        return ((letter.line_height * size as f32 - height) / 2.0, shift);
+        return ((letter.line_height * letter.size - height) / 2.0, shift);
     }
     (letter.line_height * letter.size - ascent - letter.descent, shift)
 }
@@ -2111,7 +2106,10 @@ impl LayoutPassState<'_> {
                                         shift = 0.0;
                                     }
                                     let extent_top = offset.min(0.0);
-                                    let extent_bottom = border_top + size.height + margin.bottom;
+                                    let mut extent_bottom = border_top + size.height + margin.bottom;
+                                    if letter.size < letter.sink as f32 {
+                                        extent_bottom = extent_bottom.max(letter.line_height * letter.sink as f32);
+                                    }
                                     let slot = block_ctx.find_content_slot(
                                         line_top,
                                         extent_bottom.max(letter.line_height),

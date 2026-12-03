@@ -504,11 +504,11 @@ fn initial_letter(doc: &BaseDocument, root: NodeId, letter: &ComputedValues) -> 
         font_size -= 1.0;
     }
     let (text_ascent, text_descent, _, _) = provider.extents_for(letter_font, font_size, ' ')?;
-    // The sink of Blink's legacy positioning: `drop` and no sink are the size rounded up.
+    // CSS Inline 3 § 7.2: `drop` and an omitted sink compute to the size floored.
     let sink = match value.keyword {
         InitialLetterKeyword::Raise => 1,
         InitialLetterKeyword::None if value.sink > 0 => value.sink,
-        _ => value.size.ceil() as i32,
+        _ => (value.size.floor() as i32).max(1),
     };
     Some((
         InitialLetter { size: value.size, sink, line_height, descent, centered },
