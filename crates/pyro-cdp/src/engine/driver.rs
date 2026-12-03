@@ -8499,7 +8499,7 @@ mod tests {
                 json!({ "locator": { "css": "body" }, "action": "press", "value": value }),
             )
             .unwrap()
-            .step(false)
+            .step(Settle::None)
         };
         assert!(step("Alt+KeyD").is_ok());
         assert!(step("Control+Shift++").is_ok());
