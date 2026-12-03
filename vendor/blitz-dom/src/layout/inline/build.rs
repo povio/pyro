@@ -76,6 +76,14 @@ pub(crate) fn span_edge_widths_in(
     style: &style::properties::ComputedValues,
     basis: f32,
 ) -> (Option<f32>, Option<f32>, bool) {
+    span_edge_widths_with_wm(style, basis, style.writing_mode)
+}
+
+fn span_edge_widths_with_wm(
+    style: &style::properties::ComputedValues,
+    basis: f32,
+    wm: style::logical_geometry::WritingMode,
+) -> (Option<f32>, Option<f32>, bool) {
     use style::values::computed::{Length, LengthPercentage, Margin};
     use style::values::generics::length::GenericMargin;
     let length = |v: &LengthPercentage| v.resolve(Length::new(basis)).px();
@@ -95,7 +103,7 @@ pub(crate) fn span_edge_widths_in(
     let side = |margin: f32, border: f32, padding: f32, percent: bool| {
         (margin != 0.0 || border != 0.0 || padding != 0.0 || percent).then_some(margin + border + padding)
     };
-    if style.writing_mode.is_vertical() {
+    if wm.is_vertical() {
         let top_percent = margin_percent(&m.margin_top) || p.padding_top.0.has_percentage();
         let bottom_percent = margin_percent(&m.margin_bottom) || p.padding_bottom.0.has_percentage();
         let top = side(
@@ -111,7 +119,7 @@ pub(crate) fn span_edge_widths_in(
             bottom_percent,
         );
         let percent = top_percent || bottom_percent;
-        return if style.writing_mode.is_inline_tb() { (top, bottom, percent) } else { (bottom, top, percent) };
+        return if wm.is_inline_tb() { (top, bottom, percent) } else { (bottom, top, percent) };
     }
     let left_percent = margin_percent(&m.margin_left) || p.padding_left.0.has_percentage();
     let right_percent = margin_percent(&m.margin_right) || p.padding_right.0.has_percentage();
@@ -256,6 +264,9 @@ struct BidiScan {
     /// is open, outermost first: a forced line break (a paragraph separator to the bidi
     /// algorithm, which closes them) opens them again (`reopen_bidi_controls`).
     open_controls: Vec<&'static [char]>,
+    /// pyro: when building the root element's (or its anonymous block's) inline layout, the
+    /// principal writing mode propagated from `<body>` (css-writing-modes-4 §8).
+    principal_wm: Option<(NodeId, style::logical_geometry::WritingMode)>,
 }
 
 /// pyro: after a forced line break (`<br>`), the bidi formatting characters still open before it,
@@ -378,6 +389,7 @@ fn has_block_edges(style: &style::properties::ComputedValues) -> bool {
 fn open_span(
     builder: &mut TreeBuilder<TextBrush>,
     node_id: NodeId,
+    parent_id: Option<NodeId>,
     style: &style::properties::ComputedValues,
     start: bool,
     end: bool,
@@ -386,6 +398,14 @@ fn open_span(
     strut: &mut bool,
 ) -> SpanEnd {
     let mut parley_style = stylo_to_parley::style(node_id, style);
+    if let Some((html_id, wm)) = bidi_scan.principal_wm
+        && parent_id == Some(html_id)
+    {
+        parley_style.vertical = wm.is_vertical() && !wm.is_sideways();
+        parley_style.upright = parley_style.vertical
+            && style.get_inherited_box().text_orientation
+                == style::properties::longhands::text_orientation::computed_value::T::Upright;
+    }
     parley_style.text_box_trim = crate::layout::text_box::span_trim(style);
     builder.push_style_span(parley_style);
     // (A sticky one is painted moved too: `BaseDocument::inline_span_relative_offset`.)
@@ -401,7 +421,11 @@ fn open_span(
             bidi_scan.open_controls.push(start_controls);
         }
     }
-    let (start_edge, end_edge, percent) = span_edge_widths_in(style, 0.0);
+    let wm = match bidi_scan.principal_wm {
+        Some((html_id, wm)) if parent_id == Some(html_id) => wm,
+        _ => style.writing_mode,
+    };
+    let (start_edge, end_edge, percent) = span_edge_widths_with_wm(style, 0.0, wm);
     bidi_scan.percent_edges |= percent;
     bidi_scan.block_edges |= has_block_edges(style);
     let (start_edge, end_edge) = (start_edge.filter(|_| start), end_edge.filter(|_| end));
@@ -716,10 +740,38 @@ fn build_inline_layout_with(
             .parent
             .and_then(|parent_id| nodes[parent_id].primary_styles())
     });
+    // pyro: when this inline root is the root `<html>` (or its anonymous block), its used writing
+    // mode is the principal one propagated from `<body>` (css-writing-modes-4 §8).
+    let principal_wm = {
+        let html_id = if root_node.is_anonymous() {
+            root_node.layout_parent.get().or(root_node.parent)
+        } else {
+            Some(inline_context_root_node_id)
+        };
+        html_id.and_then(|id| {
+            let html = &nodes[id];
+            if !html.data.is_element_with_tag_name(&local_name!("html")) || html.has_containment() {
+                return None;
+            }
+            if html.before() == Some(inline_context_root_node_id) || html.after() == Some(inline_context_root_node_id) {
+                return None;
+            }
+            html.children
+                .iter()
+                .map(|&c| &nodes[c])
+                .find(|c| c.data.is_element_with_tag_name(&local_name!("body")))
+                .filter(|body| !body.has_containment())
+                .map(|body| (id, body.writing_mode()))
+        })
+    };
     // pyro: vertical lines of text that is not sideways align on the central baseline.
-    let central_baseline = root_node_style
-        .as_deref()
-        .is_some_and(|s| s.writing_mode.is_vertical() && !s.writing_mode.is_sideways());
+    let central_baseline = principal_wm
+        .map(|(_, wm)| wm.is_vertical() && !wm.is_sideways())
+        .unwrap_or_else(|| {
+            root_node_style
+                .as_deref()
+                .is_some_and(|s| s.writing_mode.is_vertical() && !s.writing_mode.is_sideways())
+        });
 
     let mut parley_style = root_node_style
         .as_ref()
@@ -728,6 +780,13 @@ fn build_inline_layout_with(
             white_space_collapse: WhiteSpaceCollapse::Collapse,
             ..Default::default()
         });
+    if let Some((_, wm)) = principal_wm {
+        parley_style.vertical = wm.is_vertical() && !wm.is_sideways();
+        parley_style.upright = parley_style.vertical
+            && root_node_style
+                .as_deref()
+                .is_some_and(|s| s.writing_mode.contains(style::logical_geometry::WritingMode::UPRIGHT));
+    }
 
     // pyro: combined text (`text-combine-upright: all`, a horizontal box in a vertical line) of
     // two, three or four characters takes the font's half-, third- or quarter-width forms
@@ -777,7 +836,7 @@ fn build_inline_layout_with(
         .unwrap_or(CaseTransform::NONE);
 
     // pyro: a root's `bidi-override` overrides the levels of its whole inline content.
-    let mut bidi_scan = BidiScan::default();
+    let mut bidi_scan = BidiScan { principal_wm, ..Default::default() };
     bidi_scan.line_height_quirk = nodes.line_height_quirk
         && !root_node_style
             .as_deref()
@@ -876,7 +935,7 @@ fn build_inline_layout_with(
     for &(id, _, _) in pieces.iter().rev() {
         let end = nodes[id]
             .primary_styles()
-            .map(|style| open_span(&mut builder, id, &style, false, false, bidi, &mut bidi_scan, strut));
+            .map(|style| open_span(&mut builder, id, nodes[id].parent, &style, false, false, bidi, &mut bidi_scan, strut));
         piece_ends.push(end);
     }
     bidi_scan.split_pieces.extend(pieces.iter().copied());
@@ -1241,7 +1300,7 @@ fn build_inline_layout_with(
         let text_transform = CaseTransform::from_style(&style);
         let parley_style = stylo_to_parley::style(node_id, &style);
         let rtl = style.clone_direction() == style::computed_values::direction::T::Rtl;
-        let end = open_span(builder, node_id, &style, !tail, tail, bidi, bidi_scan, strut);
+        let end = open_span(builder, node_id, node.parent, &style, !tail, tail, bidi, bidi_scan, strut);
         drop(style);
         if !tail
             && push_inside_marker(
@@ -1516,6 +1575,15 @@ fn build_inline_layout_with(
                                     ..Default::default()
                                 });
                             style.annotation_space = space_of(&annotations.space, node_id);
+                            if let Some((html_id, wm)) = bidi_scan.principal_wm
+                                && node.parent == Some(html_id)
+                                && let Some(computed) = node.primary_styles()
+                            {
+                                style.vertical = wm.is_vertical() && !wm.is_sideways();
+                                style.upright = style.vertical
+                                    && computed.get_inherited_box().text_orientation
+                                        == style::properties::longhands::text_orientation::computed_value::T::Upright;
+                            }
                             if let Some(computed) = node.primary_styles() {
                                 style.text_box_trim = crate::layout::text_box::span_trim(&computed);
                                 // pyro: an inline bidi isolate breaks shaping at its edges (CSS
@@ -1592,17 +1660,21 @@ fn build_inline_layout_with(
                             // pyro: the span's inline-axis margin, border and padding take space
                             // at its start and its end (CSS 2.1 9.4.2): an edge box at each, inside
                             // the span's style, when there is any.
+                            let wm_override = bidi_scan
+                                .principal_wm
+                                .filter(|&(html_id, _)| node.parent == Some(html_id))
+                                .map(|(_, wm)| wm);
                             let (start_edge, end_edge, percent, has_inline_bp) =
                                 // pyro: on the first line, with its `::first-line` style there.
                                 match annotations.first_line_style(node_id, builder.text().len()) {
                                     Some(s) => {
-                                        let (st, en, pct) = span_edge_widths_in(&s, 0.0);
+                                        let (st, en, pct) = span_edge_widths_with_wm(&s, 0.0, wm_override.unwrap_or(s.writing_mode));
                                         (st, en, pct, span_has_inline_border_or_padding(&s))
                                     }
                                     None => node
                                         .primary_styles()
                                         .map(|s| {
-                                            let (st, en, pct) = span_edge_widths_in(&s, 0.0);
+                                            let (st, en, pct) = span_edge_widths_with_wm(&s, 0.0, wm_override.unwrap_or(s.writing_mode));
                                             (st, en, pct, span_has_inline_border_or_padding(&s))
                                         })
                                         .unwrap_or((None, None, false, false)),

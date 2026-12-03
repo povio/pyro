@@ -5500,7 +5500,7 @@ impl ElementCx<'_, '_> {
         let top = pos.y + inline_start - inline_start.round();
         // pyro: `sideways-lr` turns its lines the other way, a quarter counterclockwise: they
         // run bottom to top, from the content box's bottom, with their line-over side on the left.
-        let sideways_lr = self.style.writing_mode.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR);
+        let sideways_lr = self.node.layout_data().writing_mode.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR);
         let inset = unrounded.border + unrounded.padding + g;
         let bottom = top + (unrounded.size.height - inset.top - inset.bottom) as f64;
         move |index: usize| {
@@ -5617,13 +5617,15 @@ impl ElementCx<'_, '_> {
         entry_pos: Point,
         only_pass: Option<NodeId>,
     ) {
+        let used_wm = self.node.layout_data().writing_mode;
         let wm = self.style.writing_mode;
-        let sideways = wm.intersects(WritingMode::TEXT_SIDEWAYS | WritingMode::VERTICAL_SIDEWAYS);
-        let all_upright = wm.contains(WritingMode::UPRIGHT);
+        let sideways = used_wm.is_sideways() || wm.intersects(WritingMode::TEXT_SIDEWAYS);
+        let all_upright = !used_wm.is_sideways() && wm.contains(WritingMode::UPRIGHT);
+        let counterclockwise = used_wm.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR);
         let vertical = |line: &parley::Line<'_, blitz_dom::node::TextBrush>| {
             Some(
                 crate::text::VerticalLine::new(line, sideways, all_upright)
-                    .counterclockwise(wm.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR)),
+                    .counterclockwise(counterclockwise),
             )
         };
         // pyro: one positioned inline box's pass: its fragments, then its text.
@@ -5663,7 +5665,7 @@ impl ElementCx<'_, '_> {
         let passes = match self.context.highlight_ranges.get(&self.node.id).is_none()
             && text_layout.ellipsis.is_none()
             && text_layout.clamp.is_none()
-            && !wm.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR)
+            && !counterclockwise
         {
             true => self.positioned_passes(text_layout),
             false => Vec::new(),
@@ -5768,12 +5770,8 @@ impl ElementCx<'_, '_> {
                 let offset = (x as f64, (line.metrics().baseline - baseline) as f64);
                 for ellipsis_line in ellipsis.lines() {
                     let ellipsis_vertical = vertical.map(|_| {
-                        crate::text::VerticalLine::new(
-                            &ellipsis_line,
-                            self.style.writing_mode.intersects(WritingMode::TEXT_SIDEWAYS | WritingMode::VERTICAL_SIDEWAYS),
-                            self.style.writing_mode.contains(WritingMode::UPRIGHT),
-                        )
-                        .counterclockwise(self.style.writing_mode.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR))
+                        crate::text::VerticalLine::new(&ellipsis_line, sideways, all_upright)
+                            .counterclockwise(counterclockwise)
                     });
                     crate::text::stroke_text(
                         scene,
@@ -5863,7 +5861,7 @@ impl ElementCx<'_, '_> {
             if input_data.is_multiline { 0.0 } else { ((content_width - height as f64 / s) / 2.0).max(0.0) }
         };
         let block_offset = centred(layout.height());
-        let sideways_lr = self.style.writing_mode.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR);
+        let sideways_lr = self.node.layout_data().writing_mode.contains(WritingMode::WRITING_MODE_SIDEWAYS_LR);
         // The editor's scroll, in its logical device pixels.
         let scroll_offset = if self.node.is_focussed() { input_data.scroll_offset as f64 * s } else { 0.0 };
         let (scroll_x, scroll_y) = if input_data.is_multiline { (0.0, scroll_offset) } else { (scroll_offset, 0.0) };
