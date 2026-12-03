@@ -3767,6 +3767,14 @@ impl BaseDocument {
         let Some(children) = children.as_deref() else {
             return;
         };
+        let (first_spanner, last_spanner) = if container_content_top.is_some() && found.container == Some(parent) {
+            (
+                children.iter().position(|&id| self.is_column_spanner_of(parent, id)),
+                children.iter().rposition(|&id| self.is_column_spanner_of(parent, id)),
+            )
+        } else {
+            (None, None)
+        };
         // The previous in-flow block's border-box bottom and bottom margin.
         let mut previous: Option<(f32, f32)> = None;
         // pyro: the previous in-flow block has `break-after: avoid`; where a break avoided after it
@@ -4071,7 +4079,11 @@ impl BaseDocument {
                     if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON && layout.size.height > EPSILON {
                         found.constrained_end = Some(found.constrained_end.map_or(child_bottom, |e| e.min(child_bottom)));
                     }
-                    crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, trims));
+                    let child_trims = (
+                        trims.0 && first_spanner.is_none_or(|s| child_index < s),
+                        trims.1 && last_spanner.is_none_or(|s| child_index > s),
+                    );
+                    crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, child_trims));
                     if found.parallel_break_after {
                         if parallel_ends.get(child_index).is_some_and(|&end| end > child_bottom + EPSILON) {
                             next_parallel_break = true;

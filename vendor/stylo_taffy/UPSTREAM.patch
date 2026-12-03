@@ -353,6 +353,15 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          item_is_replaced: false,
          item_is_compressible_replaced: false,
          position: self::position(style.clone_position()),
+@@ -974,7 +1096,7 @@
+             x: self::overflow(style.clone_overflow_x()),
+             y: self::overflow(style.clone_overflow_y()),
+         },
+-        direction: self::direction(style.clone_direction()),
++        direction: self::direction(if style.writing_mode.is_bidi_ltr() { stylo::Direction::Ltr } else { stylo::Direction::Rtl }),
+         scrollbar_width: 0.0,
+         contain: self::contain(style.clone_contain(), style.clone_display()),
+ 
 @@ -995,7 +1117,21 @@
              width: self::max_size(&pos.max_width),
              height: self::max_size(&pos.max_height),
@@ -376,6 +385,30 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  
          inset: self::inset_rect(style),
          margin: taffy::Rect {
+@@ -1031,7 +1167,7 @@
+         justify_content: self::justify_content(
+             pos.justify_content,
+             pos.flex_direction,
+-            style.clone_direction(),
++            if style.writing_mode.is_bidi_ltr() { stylo::Direction::Ltr } else { stylo::Direction::Rtl },
+             display,
+         ),
+         #[cfg(any(feature = "flexbox", feature = "grid"))]
+@@ -1041,12 +1177,12 @@
+         #[cfg(feature = "grid")]
+         justify_items: self::default_item_alignment(
+             (pos.justify_items.computed.0).0,
+-            style.clone_direction() == stylo::Direction::Rtl,
++            !style.writing_mode.is_bidi_ltr(),
+         ),
+         #[cfg(feature = "grid")]
+         justify_self: self::item_alignment(
+             pos.justify_self.0,
+-            style.clone_direction() == stylo::Direction::Rtl,
++            !style.writing_mode.is_bidi_ltr(),
+         ),
+         #[cfg(feature = "block")]
+         text_align: self::text_align(style.clone_text_align()),
 diff --git a/packages/stylo_taffy/src/lib.rs b/packages/stylo_taffy/src/lib.rs
 --- a/packages/stylo_taffy/src/lib.rs
 +++ b/packages/stylo_taffy/src/lib.rs

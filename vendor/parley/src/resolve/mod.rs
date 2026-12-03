@@ -188,6 +188,7 @@ impl ResolveContext {
             StyleProperty::FontVariantEmoji(value) => FontVariantEmoji(*value),
             StyleProperty::TextJustify(value) => TextJustify(*value),
             StyleProperty::SpacingScales(value) => SpacingScales(*value),
+            StyleProperty::AnnotationSpace(value) => AnnotationSpace(*value),
         }
     }
 
@@ -474,6 +475,7 @@ pub(crate) enum ResolvedProperty<B: Brush> {
     TextJustify(crate::style::TextJustify),
     /// pyro: which of the letter and word spacing scale with the font size.
     SpacingScales(crate::style::SpacingScales),
+    AnnotationSpace(crate::style::AnnotationSpace),
 }
 
 /// pyro: `tab_size` with a length in layout units.
@@ -625,6 +627,7 @@ impl<B: Brush> ResolvedStyle<B> {
             FontVariantEmoji(value) => self.font_variant_emoji = value,
             TextJustify(value) => self.text_justify = value,
             SpacingScales(value) => self.spacing_scales = value,
+            AnnotationSpace(value) => self.annotation_space = value,
         }
     }
 
@@ -676,6 +679,7 @@ impl<B: Brush> ResolvedStyle<B> {
             FontVariantEmoji(value) => self.font_variant_emoji == *value,
             TextJustify(value) => self.text_justify == *value,
             SpacingScales(value) => self.spacing_scales == *value,
+            AnnotationSpace(value) => self.annotation_space == *value,
         }
     }
 

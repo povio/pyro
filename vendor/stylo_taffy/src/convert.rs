@@ -1096,7 +1096,7 @@ pub fn to_taffy_style(style: &stylo::ComputedValues) -> taffy::Style<Atom> {
             x: self::overflow(style.clone_overflow_x()),
             y: self::overflow(style.clone_overflow_y()),
         },
-        direction: self::direction(style.clone_direction()),
+        direction: self::direction(if style.writing_mode.is_bidi_ltr() { stylo::Direction::Ltr } else { stylo::Direction::Rtl }),
         scrollbar_width: 0.0,
         contain: self::contain(style.clone_contain(), style.clone_display()),
 
@@ -1167,7 +1167,7 @@ pub fn to_taffy_style(style: &stylo::ComputedValues) -> taffy::Style<Atom> {
         justify_content: self::justify_content(
             pos.justify_content,
             pos.flex_direction,
-            style.clone_direction(),
+            if style.writing_mode.is_bidi_ltr() { stylo::Direction::Ltr } else { stylo::Direction::Rtl },
             display,
         ),
         #[cfg(any(feature = "flexbox", feature = "grid"))]
@@ -1177,12 +1177,12 @@ pub fn to_taffy_style(style: &stylo::ComputedValues) -> taffy::Style<Atom> {
         #[cfg(feature = "grid")]
         justify_items: self::default_item_alignment(
             (pos.justify_items.computed.0).0,
-            style.clone_direction() == stylo::Direction::Rtl,
+            !style.writing_mode.is_bidi_ltr(),
         ),
         #[cfg(feature = "grid")]
         justify_self: self::item_alignment(
             pos.justify_self.0,
-            style.clone_direction() == stylo::Direction::Rtl,
+            !style.writing_mode.is_bidi_ltr(),
         ),
         #[cfg(feature = "block")]
         text_align: self::text_align(style.clone_text_align()),

@@ -6439,6 +6439,26 @@ impl ElementCx<'_, '_> {
                 );
                 scene.pop_layer();
             }
+            if let Some(emphasis) = &input_data.emphasis {
+                let recording = draw_text_context.runs.is_some();
+                let raw_text = input_data.editor.raw_text();
+                for line in layout.lines() {
+                    crate::text::draw_text_annotations(
+                        scene,
+                        &line,
+                        std::slice::from_ref(emphasis),
+                        raw_text,
+                        self.context.dom,
+                        transform,
+                        self.scale,
+                        recording,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
+            }
             if let Some((color, rect)) = caret_text {
                 scene.push_clip_layer(Fill::NonZero, transform, &rect);
                 crate::text::stroke_text(

@@ -169,7 +169,13 @@ pub(crate) fn shape_text<'a, B: Brush>(
             // never a split point.
             // pyro: in a vertical line (not upright throughout) an item keeps one vertical
             // orientation, which paint draws a run by (`upright_in_vertical`).
-            let item_upright = chars.next().map(|(_, (_, c))| crate::upright_in_vertical(c));
+            let item_upright = chars.next().map(|(_, (_, c))| {
+                if item_style.upright {
+                    !crate::is_vertical_only_script(c)
+                } else {
+                    crate::upright_in_vertical(c)
+                }
+            });
 
             let char_end = 'item: loop {
                 let Some(&(char_index, (byte_index, _))) = chars.peek() else {
@@ -236,11 +242,15 @@ pub(crate) fn shape_text<'a, B: Brush>(
                 // UTR #50, so a ZWJ sequence or a variation selector stays with it.)
                 if !split
                     && item_style.vertical
-                    && !item_style.upright
                     && analysis.char_info().get(char_index).is_some_and(|info| info.is_grapheme_start())
                     && let Some(&(_, (_, c))) = chars.peek()
                 {
-                    split = Some(crate::upright_in_vertical(c)) != item_upright;
+                    let char_upright = if item_style.upright {
+                        !crate::is_vertical_only_script(c)
+                    } else {
+                        crate::upright_in_vertical(c)
+                    };
+                    split = Some(char_upright) != item_upright;
                 }
 
                 if split {
@@ -260,7 +270,7 @@ pub(crate) fn shape_text<'a, B: Brush>(
                     font_size: item_style.font_size,
                     // pyro: tracking follows the unscaled size (styles hold sizes times the scale).
                     point_size: if scale > 0.0 { item_style.font_size / scale } else { item_style.font_size },
-                    features: if item_style.vertical && (item_style.upright || item_upright == Some(true)) {
+                    features: if item_style.vertical && item_upright == Some(true) {
                         &upright_features[item_style_index as usize]
                     } else {
                         &style_features[item_style_index as usize]
@@ -274,7 +284,7 @@ pub(crate) fn shape_text<'a, B: Brush>(
                     spacing_trim: spacing_trim(item_style),
                     isolated_before,
                     isolated_after,
-                    vertical_upright: item_style.vertical && (item_style.upright || item_upright == Some(true)),
+                    vertical_upright: item_style.vertical && item_upright == Some(true),
                     preserved_breaks: preserves_breaks(item_style),
                 },
             })

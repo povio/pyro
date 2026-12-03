@@ -170,16 +170,14 @@ impl VerticalLine {
         // pyro: by the run's first visible character: an empty inline box's strut (U+2061) or a
         // bidi control before it decides nothing.
         // pyro: by the run's own `text-orientation` (a `mixed` span in an `upright` block).
-        let run_upright = run.style().upright;
+        let first_visible = source.and_then(|text| {
+            text.get(run.run().text_range())?.chars().find(|&c| {
+                !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+            })
+        });
+        let run_upright = run.style().upright && !first_visible.is_some_and(parley::is_vertical_only_script);
         // (In a sideways line only an upright span's glyphs stand up.)
-        let upright = run_upright
-            || !self.sideways && source
-                .and_then(|text| {
-                    text.get(run.run().text_range())?.chars().find(|&c| {
-                        !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
-                    })
-                })
-                .is_some_and(is_upright_char);
+        let upright = run_upright || (!self.sideways && first_visible.is_some_and(is_upright_char));
         if !upright {
             return (self.fragment_shift(run), None);
         }
@@ -527,6 +525,7 @@ fn draw_shadow<S: PaintScene>(
         return;
     }
     let offset = Vec2::new(shadow.x * scale, shadow.y * scale);
+    let [a, b, c, d, e, f] = transform.as_coeffs();
     let moved = transform * Affine::translate(offset);
     let sigma = shadow.blur * scale / 2.0;
     if sigma > 0.0 {
@@ -534,7 +533,6 @@ fn draw_shadow<S: PaintScene>(
         let mut clip = (ink + offset).inflate(reach, reach);
         // On whole device pixels where the text is only moved (the backend then needs no
         // layer of its own for it).
-        let [a, b, c, d, e, f] = transform.as_coeffs();
         if (a, b, c, d) == (1.0, 0.0, 0.0, 1.0) {
             clip = (clip + Vec2::new(e, f)).expand() - Vec2::new(e, f);
         }
@@ -2324,8 +2322,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                 let own_style = highlight.owner == Some(acc.node_id);
                 let recolour = acc.deco.current_color
                     || acc.deco.line == TextDecorationLine::LINE_THROUGH
-                    || !highlight.decorations.is_empty()
-                    || own_style;
+                    || !highlight.decorations.is_empty();
                 // (A style of its own without a colour of its own, or `currentcolor`: the
                 // element's text colour.)
                 let color = highlight.color.or_else(|| own_style.then(|| text_fill_color(doc, acc.node_id)));

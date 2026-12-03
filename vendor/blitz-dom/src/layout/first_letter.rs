@@ -595,6 +595,7 @@ fn clear_letter_text(doc: &mut BaseDocument, style_node: NodeId) {
 
 /// pyro: an initial letter box is no longer among the layout children of the root it started.
 fn leave_layout_parent(doc: &mut BaseDocument, box_id: NodeId) {
+    doc.nodes[box_id].layout_child_of.set(None);
     if let Some(parent) = doc.nodes[box_id].layout_parent.take()
         && let Some(parent) = doc.nodes.get(parent)
         && let Some(children) = parent.layout_children.borrow_mut().as_mut()
@@ -615,6 +616,7 @@ pub(crate) fn build_initial_letter_box(doc: &mut BaseDocument, root: NodeId, box
             children.insert(0, box_id);
         }
     }
+    doc.nodes[box_id].layout_child_of.set(Some(root));
     let scale = doc.viewport.scale();
     let mut layout = doc.nodes[box_id]
         .element_data_mut()

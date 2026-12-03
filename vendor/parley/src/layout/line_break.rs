@@ -1308,6 +1308,58 @@ impl<'a, B: Brush> BreakLines<'a, B> {
         false
     }
 
+    /// pyro: whether the line may end after `atom` (in `self.state.item_idx`) so that
+    /// `hanging-punctuation` can hang it: either the next cluster in the run has a soft wrap
+    /// opportunity before it or is whitespace, or no non-zero span edge or non-wrapping in-flow
+    /// box intervenes before such a cluster or the end of the layout.
+    fn can_hang_after_atom(&self, atom: &Atom<'_>, run_end: u32) -> bool {
+        let atom_end = atom.shaped_clusters_range().end;
+        let data = &self.layout.data;
+        if atom_end < run_end {
+            return data.shaped_text.shaped_clusters().get(atom_end as usize).is_none_or(|next| {
+                next.is_soft_wrap_opportunity_before() || next.whitespace() != Whitespace::None
+            });
+        }
+        let atom_wraps = atom.characters().last().is_some_and(|c| {
+            data.styles[usize::from(c.style_index)].text_wrap_mode == TextWrapMode::Wrap
+        });
+        for item in data.items.get(self.state.item_idx + 1..).unwrap_or_default() {
+            match item.kind {
+                LayoutItemKind::InlineBox => {
+                    let layout_box = &data.inline_boxes[item.index];
+                    let ibox = &layout_box.inline_box;
+                    match ibox.kind {
+                        InlineBoxKind::InFlow => {
+                            return atom_wraps
+                                && data.styles[usize::from(layout_box.parent_style_index)]
+                                    .text_wrap_mode
+                                    == TextWrapMode::Wrap;
+                        }
+                        InlineBoxKind::SpanStart | InlineBoxKind::SpanEnd if ibox.width > 0.0 => {
+                            return false;
+                        }
+                        _ => {}
+                    }
+                }
+                LayoutItemKind::TextRun => {
+                    let slice = data.shaped_text.run_slice(item.index as u32);
+                    if let Some(next) = slice.shaped_clusters().first() {
+                        if next.advance == 0.0
+                            && next.whitespace() == Whitespace::None
+                            && !next.is_soft_wrap_opportunity_before()
+                            && slice.shaped_clusters().len() == 1
+                        {
+                            continue;
+                        }
+                        return next.is_soft_wrap_opportunity_before()
+                            || next.whitespace() != Whitespace::None;
+                    }
+                }
+            }
+        }
+        true
+    }
+
     /// Add the layout's inline box `index` to the current line. Out-of-flow boxes contribute
     /// nothing to the line's metrics.
     fn append_layout_inline_box(&mut self, index: usize, next_x: f32) {
@@ -2236,8 +2288,9 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                             // what is before it fits and the line may end after it.
                             else if let Some((hanging, _)) = hang
                                 && next_x - hanging <= fit_advance + FIT_TOLERANCE
-                                && self.layout.data.shaped_text.shaped_clusters().get(atom.shaped_clusters_range().end as usize).is_none_or(
-                                    |next| next.is_soft_wrap_opportunity_before() || next.whitespace() != Whitespace::None,
+                                && self.can_hang_after_atom(
+                                    &atom,
+                                    self.layout.data.shaped_text.runs()[run_idx].shaped_clusters_range.end,
                                 )
                             {
                                 if max_height_exceeded {

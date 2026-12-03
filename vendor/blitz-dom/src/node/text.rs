@@ -382,6 +382,8 @@ pub struct TextInputData {
     /// focused ("…" or the property's string, shaped in the control's style) and its text;
     /// `None` for `clip`. Built with the editor.
     pub ellipsis: Option<(Box<parley::layout::Layout<TextBrush>>, String)>,
+    /// pyro: emphasis marks (`text-emphasis`) for the control's text, if any.
+    pub emphasis: Option<crate::node::TextAnnotation>,
 }
 
 /// pyro: the placeholder text of an `<input>` or `<textarea>`, laid out in its
@@ -464,6 +466,7 @@ impl TextInputData {
             content_box_subpixel_offset: taffy::Point::ZERO,
             placeholder: None,
             ellipsis: None,
+            emphasis: None,
         }
     }
 
