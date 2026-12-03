@@ -10,6 +10,9 @@ hero:
     alt: Pyro
   actions:
     - theme: brand
+      text: AI Agents (CLI & MCP)
+      link: /scraping/agents
+    - theme: alt
       text: Get started
       link: /guide/quick-start
     - theme: alt
@@ -18,11 +21,13 @@ hero:
     - theme: alt
       text: Live WPT score vs Chrome
       link: /status/wpt.html
-    - theme: alt
-      text: AI agents (CLI & MCP)
-      link: /scraping/agents
 
 features:
+  - icon: 🤖
+    title: Native AI agent CLI & MCP
+    details: Drop-in compatible with agent-browser (pyro open, snapshot -i, click @e1, diff snapshot, batch) backed by an auto-starting Rust daemon — plus pyro mcp, locked origin policies and stored identities.
+    link: /scraping/agents
+    linkText: AI agents & parity
   - icon: 🔁
     title: Playwright, unchanged
     details: Swap playwright or @playwright/test imports for @povio/pyro/wright. Your tests, config, fixtures and expect calls keep working — with zero Playwright or Chromium download.
@@ -33,11 +38,6 @@ features:
     details: Send a whole scenario in one Pyro.run round trip (~3 ms/test), or fork a pre-booted signed-in page with copy-on-write in ~20 ms.
     link: /e2e/overview
     linkText: Fastest E2E tests
-  - icon: 🤖
-    title: Native AI agent CLI & MCP
-    details: Drop-in compatible with agent-browser (pyro open, snapshot -i, click @e1, diff snapshot, batch) backed by an auto-starting Rust daemon — plus pyro mcp, locked origin policies and stored identities.
-    link: /scraping/agents
-    linkText: AI agents & parity
   - icon: 📄
     title: HTML & CSS to PDF — no Chromium
     details: Render real HTML, CSS Grid, Flexbox, Tailwind, SVG, Canvas and @page print layouts to vector PDFs and screenshots on the CPU — replacing headless Chrome, PDFKit and React-PDF.

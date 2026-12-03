@@ -167,12 +167,19 @@ export default defineConfig({
   themeConfig: {
     logo: '/logo.svg',
     nav: [
-      { text: 'Guide', link: '/guide/introduction', activeMatch: '^/guide/' },
+      { text: 'Agents', link: '/scraping/agents', activeMatch: '^/scraping/agents' },
+      { text: 'Guide', link: '/guide/introduction', activeMatch: '^/guide/(?!comparisons)' },
+      {
+        text: 'E2E & Playwright',
+        activeMatch: '^/(playwright|e2e|recipes)/',
+        items: [
+          { text: 'Playwright drop-in', link: '/playwright/overview' },
+          { text: 'Native E2E driver', link: '/e2e/overview' },
+          { text: 'Recipes', link: '/recipes/overview' },
+        ],
+      },
+      { text: 'Scraping', link: '/scraping/overview', activeMatch: '^/scraping/(?!agents)' },
       { text: 'Compare', link: '/guide/comparisons', activeMatch: '^/guide/comparisons' },
-      { text: 'Playwright', link: '/playwright/overview', activeMatch: '^/playwright/' },
-      { text: 'E2E', link: '/e2e/overview', activeMatch: '^/e2e/' },
-      { text: 'Scraping', link: '/scraping/overview', activeMatch: '^/scraping/' },
-      { text: 'Recipes', link: '/recipes/overview', activeMatch: '^/recipes/' },
       { text: 'Reference', link: '/reference/cli', activeMatch: '^/reference/' },
       { text: 'Status', link: '/status/wpt.html', activeMatch: '^/status/' },
     ],
