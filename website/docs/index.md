@@ -3,7 +3,7 @@ layout: home
 
 hero:
   name: Pyro
-  text: The Rust headless browser for tests, agents & PDFs
+  text: Headless browser for Agents, E2E & PDFs
   tagline: Built on JavaScriptCore, Stylo, Blitz and Vello. Run Playwright suites unchanged in milliseconds, drive AI agents from the native agent-browser CLI or MCP, or render pixel-accurate screenshots and PDFs — without Chromium.
   image:
     src: /logo.svg
