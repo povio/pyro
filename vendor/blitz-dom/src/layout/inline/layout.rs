@@ -748,7 +748,8 @@ impl LayoutPassState<'_> {
             style.overflow().x.is_scroll_container() || style.overflow().y.is_scroll_container();
         let padding = style
             .padding()
-            .resolve_or_zero(parent_size.width, resolve_calc_value);
+            .resolve_or_zero(parent_size.width, resolve_calc_value)
+            + inputs.extra_padding;
         let border = style
             .border()
             .resolve_or_zero(parent_size.width, resolve_calc_value);
@@ -959,7 +960,8 @@ impl LayoutPassState<'_> {
         // This is not a bug, but is how CSS is specified (see: https://developer.mozilla.org/en-US/docs/Web/CSS/padding#values)
         let padding = style
             .padding()
-            .resolve_or_zero(parent_size.width, resolve_calc_value);
+            .resolve_or_zero(parent_size.width, resolve_calc_value)
+            + inputs.extra_padding;
         let border = style
             .border()
             .resolve_or_zero(parent_size.width, resolve_calc_value);
@@ -1181,7 +1183,7 @@ impl LayoutPassState<'_> {
                     // (`LayoutPassState::cell_percent_height`).
                     match self.cell_percent_height.filter(|(cell, _)| *cell == node_id) {
                         Some((_, height)) => Some((height - content_box_inset.vertical_axis_sum()).max(0.0)),
-                        None => available_space.height.into_option(),
+                        None => None,
                     }
                 } else {
                     available_space.height.into_option()
@@ -1235,10 +1237,13 @@ impl LayoutPassState<'_> {
                 height: inputs.parent_size.height,
             };
             let margin = style.margin().resolve_or_zero(margin_basis, resolve_calc_value);
-            // pyro: a button with no baseline (empty, or layout-contained) has one synthesized at
+            // pyro: a button or select with no baseline (empty, or layout-contained) has one synthesized at
             // its block-end content edge (HTML § 15.5.2 "the button element"; Chromium), not at
-            // its bottom margin edge (WPT css-contain `contain-layout-button-001`).
-            let button_content_end = style.flags.intersects(StyleFlags::IS_BUTTON | StyleFlags::IS_BUTTON_INPUT).then(|| {
+            // its bottom margin edge (WPT css-contain `contain-layout-button-001`, `contain-layout-select-001`).
+            let is_select = self.nodes[NodeId::from_u64(ibox.id)]
+                .element_data()
+                .is_some_and(|el| el.name.local == markup5ever::local_name!("select"));
+            let button_content_end = (style.flags.intersects(StyleFlags::IS_BUTTON | StyleFlags::IS_BUTTON_INPUT) || is_select).then(|| {
                 style.border().resolve_or_zero(margin_basis.width, resolve_calc_value).bottom
                     + style.padding().resolve_or_zero(margin_basis.width, resolve_calc_value).bottom
             });

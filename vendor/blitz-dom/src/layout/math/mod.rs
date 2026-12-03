@@ -432,6 +432,7 @@ impl LayoutPassState<'_> {
             parent_size: Size::NONE,
             available_space: Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent },
             vertical_margins_are_collapsible: taffy::Line::FALSE,
+            extra_padding: taffy::Rect::ZERO,
         };
         let mut output = self.compute_child_layout(taffy_node_id(child), inputs);
         if let Some(oofs) = out_oofs.as_deref_mut()

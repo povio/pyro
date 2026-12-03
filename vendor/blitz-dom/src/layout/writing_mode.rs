@@ -129,6 +129,10 @@ impl LayoutPassState<'_> {
             core::mem::replace(&mut self.current_align_axis_is_inline, false);
 
         let mut output = if node_wm.is_vertical() == parent_wm.is_vertical() {
+            let mut inputs = inputs;
+            if node_wm.is_vertical() && node_wm.is_vertical_lr() != parent_wm.is_vertical_lr() {
+                core::mem::swap(&mut inputs.extra_padding.top, &mut inputs.extra_padding.bottom);
+            }
             let mut output = self.compute_child_layout_in_current_wm(node_id, inputs, block_ctx);
             if node_wm.is_vertical() && node_wm.is_vertical_lr() != parent_wm.is_vertical_lr() {
                 core::mem::swap(&mut output.top_margin, &mut output.bottom_margin);
@@ -243,6 +247,9 @@ impl LayoutPassState<'_> {
         ));
 
         let mut inputs = inputs.transpose();
+        if self.layout_wm.block_left_is_end() {
+            core::mem::swap(&mut inputs.extra_padding.top, &mut inputs.extra_padding.bottom);
+        }
 
         // pyro: css-writing-modes-3 §7.3: where the containing block's size in the orthogonal
         // box's inline axis (its block size) is indefinite, the box's percentages in that axis
@@ -854,6 +861,10 @@ fn mirror_static_position(position: AxisStaticPosition, extent: f32) -> AxisStat
             fallback: flip(position.align.fallback),
             ..position.align
         },
+        safe_area: position.safe_area.map(|l| taffy::Line {
+            start: extent - l.end,
+            end: extent - l.start,
+        }),
     }
 }
 

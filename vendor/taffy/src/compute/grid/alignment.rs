@@ -90,6 +90,8 @@ pub(super) fn align_tracks(
 pub(super) struct ItemBaselineAlignment {
     /// The baseline shims, as extra margins on the physical sides
     pub shim: Rect<f32>,
+    /// Extra intrinsic padding on physical sides from `align-content: baseline` / `last baseline`
+    pub extra_padding: Rect<f32>,
     /// Per axis (`width`: inline, `height`: block) in which the item is baseline-aligned, whether its group
     /// aligns to the end
     pub end: Size<Option<bool>>,
@@ -166,7 +168,8 @@ pub(super) fn align_and_position_item(
         .map(|size| size.resolve_to_option(containing_block_size.height, |val, basis| tree.calc(val, basis)));
     let padding = style
         .padding()
-        .map(|p| p.resolve_or_zero(Some(containing_block_size.width), |val, basis| tree.calc(val, basis)));
+        .map(|p| p.resolve_or_zero(Some(containing_block_size.width), |val, basis| tree.calc(val, basis)))
+        + baseline.extra_padding;
     let border = style
         .border()
         .map(|p| p.resolve_or_zero(Some(containing_block_size.width), |val, basis| tree.calc(val, basis)));
@@ -495,13 +498,14 @@ pub(super) fn align_and_position_item(
         Size { width, height }
     };
 
-    let mut layout_output = tree.perform_child_layout(
+    let mut layout_output = tree.perform_child_layout_with_extra_padding(
         node,
         size,
         containing_block_size.map(Option::Some),
         grid_area_minus_item_margins_size.map(AvailableSpace::Definite),
         SizingMode::InherentSize,
         Line::FALSE,
+        baseline.extra_padding,
     );
 
     // Resolve final size

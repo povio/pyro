@@ -28,10 +28,16 @@ use crate::{
 /// pyro: the text style a `display: contents` element gives its text: its own, but the box
 /// properties it has none for (`vertical-align` applies to inline boxes: a `display: contents`
 /// table cell's inherited `middle` must not shift its text, WPT css-display
-/// `display-contents-td-001`).
-fn contents_style(id: NodeId, style: &style::properties::ComputedValues) -> parley::TextStyle<'static, 'static, TextBrush> {
+/// `display-contents-td-001`; `line-height` applies to its parent box, not to a `display: contents`
+/// element, WPT css-display `display-contents-text-line-height`).
+fn contents_style(
+    _nodes: &crate::NodeTree,
+    id: NodeId,
+    style: &style::properties::ComputedValues,
+) -> parley::TextStyle<'static, 'static, TextBrush> {
     let mut text_style = stylo_to_parley::style(id, style);
     text_style.vertical_align = Default::default();
+    text_style.line_height = parley::LineHeight::Absolute(0.0);
     text_style
 }
 
@@ -1181,7 +1187,7 @@ fn build_inline_layout_with(
             open_contents.truncate(common);
             for &id in &chain[common..] {
                 match nodes[id].primary_styles() {
-                    Some(style) => builder.push_style_span(contents_style(id, &style)),
+                    Some(style) => builder.push_style_span(contents_style(nodes, id, &style)),
                     None => builder.push_style_modification_span(&[]),
                 }
                 open_contents.push(id);
@@ -1687,7 +1693,7 @@ fn build_inline_layout_with(
                         // `display-contents-text-inherit`, `-line-height`, a slot's text,
                         // css-shadow `reslot-text-inheritance`). Upstream took only its white space.
                         match style {
-                            Some(s) => builder.push_style_span(contents_style(node.id, s)),
+                            Some(s) => builder.push_style_span(contents_style(nodes, node.id, s)),
                             None => builder.push_style_modification_span(&[]),
                         }
                         // pyro: with its `::before` and `::after`.

@@ -182,7 +182,9 @@ pub(super) fn compute_alignment_gutter_adjustment(
         | AlignContentKeyword::FlexStart
         | AlignContentKeyword::End
         | AlignContentKeyword::FlexEnd
-        | AlignContentKeyword::Center => 1,
+        | AlignContentKeyword::Center
+        | AlignContentKeyword::Baseline
+        | AlignContentKeyword::LastBaseline => 1,
         // Normal is resolved to Stretch in `compute_grid_layout`
         AlignContentKeyword::Normal | AlignContentKeyword::Stretch => 0,
         AlignContentKeyword::SpaceBetween => 0,
@@ -197,7 +199,9 @@ pub(super) fn compute_alignment_gutter_adjustment(
         | AlignContentKeyword::End
         | AlignContentKeyword::Center
         | AlignContentKeyword::Normal
-        | AlignContentKeyword::Stretch => 0,
+        | AlignContentKeyword::Stretch
+        | AlignContentKeyword::Baseline
+        | AlignContentKeyword::LastBaseline => 0,
         AlignContentKeyword::SpaceBetween => 1,
         AlignContentKeyword::SpaceAround => 2,
         AlignContentKeyword::SpaceEvenly => 1,

@@ -54,8 +54,14 @@ pub(super) fn resolve_baseline_shims(
             AbstractAxis::Block => {
                 item.baseline_shim = 0.0;
                 item.baseline_shim_block_end = 0.0;
+                item.content_baseline_padding.top = 0.0;
+                item.content_baseline_padding.bottom = 0.0;
             }
-            AbstractAxis::Inline => item.baseline_shim_inline = Line { start: 0.0, end: 0.0 },
+            AbstractAxis::Inline => {
+                item.baseline_shim_inline = Line { start: 0.0, end: 0.0 };
+                item.content_baseline_padding.left = 0.0;
+                item.content_baseline_padding.right = 0.0;
+            }
         }
         item.baseline_distance = None;
         if !item.participates_in_baseline_alignment_in(axis) {
@@ -92,13 +98,26 @@ pub(super) fn resolve_baseline_shims(
                 })
                 .unwrap_or(AvailableSpace::MaxContent),
         };
-        let output = tree.perform_child_layout(item.node, known, area, available, SizingMode::InherentSize, Line::FALSE);
+        let output = tree.perform_child_layout_with_extra_padding(
+            item.node,
+            known,
+            area,
+            available,
+            SizingMode::InherentSize,
+            Line::FALSE,
+            item.content_baseline_padding,
+        );
         let size = known.get(axis).unwrap_or(output.size.get(axis));
 
-        let is_last = match axis {
-            AbstractAxis::Inline => item.justify_self.keyword,
-            AbstractAxis::Block => item.align_self.keyword,
-        } == AlignItemsKeyword::LastBaseline;
+        let is_last = if item.participates_via_content_baseline(axis) {
+            item.align_content.keyword == crate::style::AlignContentKeyword::LastBaseline
+        } else {
+            let kw = match axis {
+                AbstractAxis::Inline => item.justify_self.keyword,
+                AbstractAxis::Block => item.align_self.keyword,
+            };
+            kw == AlignItemsKeyword::LastBaseline
+        };
         let (flow, raw, overflow) = match axis {
             AbstractAxis::Inline => (
                 item.baseline_flow.width,
@@ -167,15 +186,29 @@ pub(super) fn resolve_baseline_shims(
         let shim = group_max - distance;
         let item = &mut items[index];
         item.baseline_distance = Some(group_max - extra);
-        match axis {
-            AbstractAxis::Block if is_end => item.baseline_shim_block_end = shim,
-            AbstractAxis::Block => item.baseline_shim = shim,
-            AbstractAxis::Inline => {
-                // `baseline_shim_inline` is physical: the logical start is the right side in `rtl`
-                if is_end != direction.is_rtl() {
-                    item.baseline_shim_inline.end = shim;
-                } else {
-                    item.baseline_shim_inline.start = shim;
+        if item.participates_via_content_baseline(axis) {
+            match axis {
+                AbstractAxis::Block if is_end => item.content_baseline_padding.bottom = shim,
+                AbstractAxis::Block => item.content_baseline_padding.top = shim,
+                AbstractAxis::Inline => {
+                    if is_end != direction.is_rtl() {
+                        item.content_baseline_padding.right = shim;
+                    } else {
+                        item.content_baseline_padding.left = shim;
+                    }
+                }
+            }
+        } else {
+            match axis {
+                AbstractAxis::Block if is_end => item.baseline_shim_block_end = shim,
+                AbstractAxis::Block => item.baseline_shim = shim,
+                AbstractAxis::Inline => {
+                    // `baseline_shim_inline` is physical: the logical start is the right side in `rtl`
+                    if is_end != direction.is_rtl() {
+                        item.baseline_shim_inline.end = shim;
+                    } else {
+                        item.baseline_shim_inline.start = shim;
+                    }
                 }
             }
         }

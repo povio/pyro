@@ -252,7 +252,7 @@ impl Cache {
     /// Try to retrieve a cached result from the cache
     #[inline]
     pub fn get(&mut self, input: &LayoutInput) -> Option<LayoutOutput> {
-        if self.mode != CacheMode::from(input) {
+        if input.extra_padding != crate::geometry::Rect::ZERO || self.mode != CacheMode::from(input) {
             return None;
         }
         let key = CacheKey::from(input);
@@ -281,7 +281,7 @@ impl Cache {
 
     /// Store a computed size in the cache
     pub fn store(&mut self, input: &LayoutInput, layout_output: LayoutOutput) {
-        if input.run_mode == RunMode::PerformHiddenLayout {
+        if input.run_mode == RunMode::PerformHiddenLayout || input.extra_padding != crate::geometry::Rect::ZERO {
             return;
         }
         let mode = CacheMode::from(input);
@@ -382,6 +382,7 @@ mod tests {
             parent_size: Size::NONE,
             available_space: Size { width: AvailableSpace::MaxContent, height: AvailableSpace::MaxContent },
             vertical_margins_are_collapsible: Line::FALSE,
+            extra_padding: crate::geometry::Rect::ZERO,
         }
     }
 

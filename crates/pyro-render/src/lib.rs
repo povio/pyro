@@ -3977,6 +3977,8 @@ impl Renderer {
             return false;
         }
         m.doc.resolve(0.0);
+        self.geometry.remove(&page);
+        self.geometry.entry(page).or_default();
         true
     }
 

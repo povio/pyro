@@ -1451,6 +1451,11 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
         self.grid_row_placement()
     }
 
+    #[inline]
+    fn align_content(&self) -> taffy::AlignContent {
+        <Self as taffy::BlockContainerStyle>::align_content(self)
+    }
+
     /// pyro: a grid container in flow whose template in the parent's `axis` is `subgrid` (its own other axis
     /// in an orthogonal flow), with neither layout nor paint containment (each makes it an independent
     /// formatting context, css-grid-2 §7.2).

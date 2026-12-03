@@ -58,9 +58,13 @@ pub fn resolve_static_offset(
 /// Single-axis version of [`resolve_static_offset`]
 fn resolve_static_offset_axis(sp: AxisStaticPosition, size: f32, margin: Line<f32>) -> f32 {
     let margin_box_size = size + margin.start + margin.end;
-    let overflows = matches!(sp.align.safety, AlignmentSafety::Safe) && margin_box_size > sp.area.end - sp.area.start;
-    let keyword = if overflows { sp.align.fallback } else { sp.align.keyword };
-    align_in_line(sp.area, margin_box_size, keyword) + margin.start
+    let safe_area = sp.safe_area.unwrap_or(sp.area);
+    let overflows = matches!(sp.align.safety, AlignmentSafety::Safe) && margin_box_size > safe_area.end - safe_area.start;
+    if overflows {
+        align_in_line(safe_area, margin_box_size, sp.align.fallback) + margin.start
+    } else {
+        align_in_line(sp.area, margin_box_size, sp.align.keyword) + margin.start
+    }
 }
 
 /// Position a box of `size` within `container` so that it is aligned to the given physical edge
@@ -282,8 +286,9 @@ impl OofAxis {
             (None, None) => {
                 let sp = self.static_position;
                 let margin_box_size = size + margin.start + margin.end;
-                let offset = if sp.align.safety == AlignmentSafety::Safe && margin_box_size > imcb.end - imcb.start {
-                    align_in_line(imcb, margin_box_size, self.start_edge())
+                let safe_area = sp.safe_area.unwrap_or(imcb);
+                let offset = if sp.align.safety == AlignmentSafety::Safe && margin_box_size > safe_area.end - safe_area.start {
+                    align_in_line(safe_area, margin_box_size, self.start_edge())
                 } else {
                     align_in_line(sp.area, margin_box_size, sp.align.keyword)
                 };
@@ -747,10 +752,12 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
             x: AxisStaticPosition {
                 area: candidate.static_position.x.area.map(|v| v - area_offset.x),
                 align: candidate.static_position.x.align,
+                safe_area: candidate.static_position.x.safe_area.map(|l| l.map(|v| v - area_offset.x)),
             },
             y: AxisStaticPosition {
                 area: candidate.static_position.y.area.map(|v| v - area_offset.y),
                 align: candidate.static_position.y.align,
+                safe_area: candidate.static_position.y.safe_area.map(|l| l.map(|v| v - area_offset.y)),
             },
         }
     };
@@ -1134,6 +1141,7 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         axis: RequestedAxis::Both,
         run_mode: RunMode::PerformLayout,
         vertical_margins_are_collapsible: Line::FALSE,
+        extra_padding: Rect::ZERO,
     };
     before_layout(tree, &layout_input);
     let mut layout_output = tree.compute_child_layout(candidate.node, layout_input);
@@ -1381,7 +1389,7 @@ mod tests {
         safety: AlignmentSafety,
         fallback: AxisStaticEdge,
     ) -> AxisStaticPosition {
-        AxisStaticPosition { area, align: AxisStaticAlign { keyword, safety, fallback } }
+        AxisStaticPosition { area, align: AxisStaticAlign { keyword, safety, fallback }, safe_area: None }
     }
 
     fn resolve_x(sp_x: AxisStaticPosition, width: f32, margin: Rect<f32>) -> f32 {

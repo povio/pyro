@@ -1193,6 +1193,7 @@ impl LayoutPassState<'_> {
                 height: taffy::AvailableSpace::Definite(size.height),
             },
             vertical_margins_are_collapsible: taffy::Line::FALSE,
+            extra_padding: taffy::Rect::ZERO,
         };
         let inner = if self.nodes[dom_node_id(node_id)].flags.is_inline_root() {
             self.inline_layout(node_id, inputs, None)
@@ -1819,6 +1820,13 @@ impl LayoutPassState<'_> {
         let content_sized = node.primary_styles().is_some_and(|style| {
             style.get_ui().field_sizing == style::values::computed::FieldSizing::Content
         });
+        let (max_content_w, max_content_h) = {
+            let s = node.layout_style();
+            (
+                s.size().width.tag() == CompactLength::MAX_CONTENT_TAG,
+                s.size().height.tag() == CompactLength::MAX_CONTENT_TAG,
+            )
+        };
         // pyro: the physical axes (width, height) `frame-sizing` sizes from the content: `content-width`,
         // `content-height`, or a logical value in the iframe's own writing mode (see the iframe step below)
         let frame_sizing_axes = node.primary_styles().map_or((false, false), |style| {
@@ -1886,15 +1894,19 @@ impl LayoutPassState<'_> {
                             .map_or(20.0, |cols| cols as f32),
                     );
 
-                    // `field-sizing: content` measures the editor's shaped text (or its
-                    // placeholder), not the HTML rows/cols hints. Use a private layout for
-                    // intrinsic measurement: a min-content probe must not change the editor
+                    // `field-sizing: content` (or `width`/`height: max-content`) measures the editor's
+                    // shaped text (or its placeholder), not the HTML rows/cols hints. Use a private
+                    // layout for intrinsic measurement: a min-content probe must not change the editor
                     // that paint and caret geometry share.
-                    let mut content_layout = content_sized
+                    let mut content_layout = (content_sized || max_content_w || max_content_h)
                         .then(|| {
                             element_data.text_input_data().and_then(|input| {
-                                input.shown_placeholder().map(|p| p.layout.clone())
-                                    .or_else(|| input.editor.try_layout().cloned())
+                                if content_sized {
+                                    input.shown_placeholder().map(|p| p.layout.clone())
+                                        .or_else(|| input.editor.try_layout().cloned())
+                                } else {
+                                    input.editor.try_layout().cloned()
+                                }
                             })
                         })
                         .flatten();
@@ -1915,9 +1927,9 @@ impl LayoutPassState<'_> {
                         inputs,
                         &node.layout_style(),
                         resolve_calc_value,
-                        |_known_size, available_space| {
+                        |known_size, available_space| {
+                            let line_height = resolved_line_height.unwrap_or(16.0);
                             if content_sized {
-                                let line_height = resolved_line_height.unwrap_or(16.0);
                                 if let Some(layout) = content_layout.as_mut() {
                                     let width = match available_space.width {
                                         taffy::AvailableSpace::Definite(width) => Some(width.max(0.0) * scale),
@@ -1932,12 +1944,32 @@ impl LayoutPassState<'_> {
                                 }
                                 return taffy::Size { width: 1.0, height: line_height };
                             }
+                            let default_cols_width = cols.map(|cols| cols * font_size.unwrap_or(16.0) * 0.6).unwrap_or(300.0);
+                            let default_width = compressible_min_content.unwrap_or(default_cols_width + scrollbar_room);
+                            let default_height = line_height * rows;
+                            if (max_content_w || max_content_h)
+                                && let Some(layout) = content_layout.as_mut()
+                            {
+                                let width = if max_content_w {
+                                    layout.break_all_lines(None);
+                                    (layout.width() / scale).max(1.0) + scrollbar_room
+                                } else {
+                                    default_width
+                                };
+                                let height = if max_content_h {
+                                    if !max_content_w {
+                                        let wrap_w = known_size.width.unwrap_or(default_cols_width).max(0.0) * scale;
+                                        layout.break_all_lines(Some(wrap_w));
+                                    }
+                                    (layout.lines().count() as f32 * line_height).max(line_height)
+                                } else {
+                                    default_height
+                                };
+                                return taffy::Size { width, height };
+                            }
                             taffy::Size {
-                                width: compressible_min_content.unwrap_or_else(|| {
-                                    cols.map(|cols| cols * font_size.unwrap_or(16.0) * 0.6).unwrap_or(300.0)
-                                        + scrollbar_room
-                                }),
-                                height: resolved_line_height.unwrap_or(16.0) * rows,
+                                width: default_width,
+                                height: default_height,
                             }
                         },
                     );
@@ -2199,13 +2231,27 @@ impl LayoutPassState<'_> {
                                 }
                                 _ => w,
                             };
-                            // pyro: `min-width: min-content` / `max-content` floor it at that width, whatever its
-                            // `max-width` (the minimum wins; the keyword is no `min_size`): its natural width, none
-                            // for the min-content width of a percentage `width` (WPT css-sizing
-                            // `range-percent-intrinsic-size-1`)
+                            let percent_height = kind == Some("range")
+                                && inputs.known_dimensions.height.is_none()
+                                && style.size().height.into_raw().uses_percentage();
+                            let h = match inputs.available_space.height {
+                                AvailableSpace::Definite(space) if percent_height && inputs.parent_size.height.is_none() => {
+                                    h.min(space.max(padding.vertical_axis_sum() + border.vertical_axis_sum()))
+                                }
+                                _ => h,
+                            };
+                            // pyro: `min-width`/`min-height: min-content` / `max-content` floor it at that size,
+                            // whatever its `max-*` (the minimum wins; the keyword is no `min_size`): its natural
+                            // size, none for the min-content size of a percentage size (WPT css-sizing
+                            // `range-percent-intrinsic-size-1`, `range-percent-intrinsic-size-2`)
                             let keyword_min_width = match taffy::BlockItemStyle::min_size_keyword(&style).width.tag() {
                                 CompactLength::MIN_CONTENT_TAG if kind == Some("range") && !style.size().width.into_raw().uses_percentage() => Some(w),
                                 CompactLength::MAX_CONTENT_TAG if kind == Some("range") => Some(w),
+                                _ => None,
+                            };
+                            let keyword_min_height = match taffy::BlockItemStyle::min_size_keyword(&style).height.tag() {
+                                CompactLength::MIN_CONTENT_TAG if kind == Some("range") && !style.size().height.into_raw().uses_percentage() => Some(h),
+                                CompactLength::MAX_CONTENT_TAG if kind == Some("range") => Some(h),
                                 _ => None,
                             };
                             let natural = taffy::Size {
@@ -2227,6 +2273,10 @@ impl LayoutPassState<'_> {
                             let known_from_ratio = inputs.known_dimensions.width.is_some() && style.aspect_ratio().is_some();
                             if let Some(min) = keyword_min_width.filter(|_| !known_from_ratio) {
                                 out.size.width = out.size.width.max(min);
+                            }
+                            let known_from_ratio_h = inputs.known_dimensions.height.is_some() && style.aspect_ratio().is_some();
+                            if let Some(min) = keyword_min_height.filter(|_| !known_from_ratio_h) {
+                                out.size.height = out.size.height.max(min);
                             }
                             return ChildLayout::Done(out);
                         }
@@ -2270,9 +2320,14 @@ impl LayoutPassState<'_> {
                                     kind,
                                     None | Some("text" | "password" | "email" | "tel" | "url" | "search" | "number")
                                 );
-                            let shown = content_text
+                            let max_content_width = max_content_w
+                                && matches!(
+                                    kind,
+                                    None | Some("text" | "password" | "email" | "tel" | "url" | "search" | "number")
+                                );
+                            let shown = (content_text || max_content_width)
                                 .then(|| {
-                                    element_data.text_input_data().and_then(|input| match input.shown_placeholder() {
+                                    element_data.text_input_data().and_then(|input| match input.shown_placeholder().filter(|_| content_text) {
                                         Some(placeholder) => {
                                             // (A private copy broken at its own line breaks only: the
                                             // placeholder the control paints keeps its wrapping.)
@@ -2289,7 +2344,7 @@ impl LayoutPassState<'_> {
                                 })
                                 .flatten();
                             let style = node.layout_style();
-                            let contribution_width = if content_text {
+                            let contribution_width = if content_text || max_content_width {
                                 shown.map_or(1.0, |(text_width, _)| text_width.max(1.0))
                             } else {
                                 compressible_min_content.unwrap_or(width)
@@ -3091,6 +3146,7 @@ impl LayoutPassState<'_> {
                     height: taffy::AvailableSpace::MaxContent,
                 },
                 vertical_margins_are_collapsible: taffy::Line::FALSE,
+                extra_padding: taffy::Rect::ZERO,
             };
             width = width.max(self.compute_child_layout(taffy_node_id(child), measure).size.width + margins);
         }
@@ -3113,6 +3169,7 @@ impl LayoutPassState<'_> {
                     height: taffy::AvailableSpace::MaxContent,
                 },
                 vertical_margins_are_collapsible: taffy::Line::FALSE,
+                extra_padding: taffy::Rect::ZERO,
             };
             let out = self.compute_child_layout(taffy_node_id(child), child_inputs);
             if inputs.run_mode == RunMode::PerformLayout {
@@ -3249,6 +3306,7 @@ impl LayoutPassState<'_> {
                     height: taffy::AvailableSpace::MaxContent,
                 },
                 vertical_margins_are_collapsible: taffy::Line::FALSE,
+                extra_padding: taffy::Rect::ZERO,
             };
             let width = self.compute_child_layout(taffy_node_id(caption), measure).size.width;
             widest = widest.max(width + margin.left + margin.right);
@@ -3322,6 +3380,7 @@ impl LayoutPassState<'_> {
                     height: taffy::AvailableSpace::MaxContent,
                 },
                 vertical_margins_are_collapsible: taffy::Line::FALSE,
+                extra_padding: taffy::Rect::ZERO,
             };
             let caption_output = self.compute_child_layout(taffy_node_id(caption), caption_inputs);
             // pyro: the `auto` margins of a caption narrower than the table share the room (CSS 2.1
@@ -4429,6 +4488,20 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
         // pyro: a column spanner comes after the floats before it: they are in the row of columns
         // it ends (Chromium; WPT css-multicol `spanner-in-child-after-parallel-flow-*`).
         self.is_current_column_spanner(dom_node_id(child_node_id))
+    }
+
+    fn block_child_run_in_clear(&self, child_node_id: NodeId) -> taffy::Clear {
+        let Some(&run_in) = self.doc.run_in_targets.get(&dom_node_id(child_node_id)) else {
+            return taffy::Clear::None;
+        };
+        let Some(node) = self.doc.nodes.get(run_in) else {
+            return taffy::Clear::None;
+        };
+        if !node.flags.contains(crate::node::NodeFlags::RUNS_IN) {
+            return taffy::Clear::None;
+        }
+        node.primary_styles()
+            .map_or(taffy::Clear::None, |s| stylo_taffy::convert::clear(s.get_box().clear))
     }
 
     fn block_child_container_query_width(&self, child_node_id: NodeId) -> Option<Option<f32>> {

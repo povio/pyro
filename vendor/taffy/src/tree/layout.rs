@@ -270,6 +270,8 @@ pub struct LayoutInput {
     pub available_space: Size<AvailableSpace>,
     /// Specific to CSS Block layout. Used for correctly computing margin collapsing. You probably want to set this to `Line::FALSE`.
     pub vertical_margins_are_collapsible: Line<bool>,
+    /// Extra intrinsic padding added by the parent (e.g. grid item `align-content: baseline` shim).
+    pub extra_padding: Rect<f32>,
 }
 
 impl LayoutInput {
@@ -285,6 +287,7 @@ impl LayoutInput {
         sizing_mode: SizingMode::InherentSize,
         axis: RequestedAxis::Both,
         vertical_margins_are_collapsible: Line::FALSE,
+        extra_padding: Rect::ZERO,
     };
 
     /// Swap the horizontal and vertical axes of every per-axis input.
@@ -303,6 +306,7 @@ impl LayoutInput {
             parent_size: self.parent_size.transpose(),
             available_space: self.available_space.transpose(),
             vertical_margins_are_collapsible: Line::FALSE,
+            extra_padding: self.extra_padding.transpose(),
         }
     }
 }
@@ -434,13 +438,16 @@ pub struct AxisStaticPosition {
     pub area: Line<f32>,
     /// The alignment to apply to the box's margin box within `area`
     pub align: AxisStaticAlign,
+    /// Optional larger bounds (e.g. a grid container's padding box) for `safe` overflow checks
+    /// and fallback alignment when the grid area is smaller than the containing block.
+    pub safe_area: Option<Line<f32>>,
 }
 
 impl AxisStaticPosition {
     /// Create a `AxisStaticPosition` with a degenerate (zero-extent) area at `anchor` and no
     /// safe fallback
     pub const fn from_edge(anchor: f32, edge: AxisStaticEdge) -> Self {
-        Self { area: Line { start: anchor, end: anchor }, align: AxisStaticAlign::from_keyword(edge) }
+        Self { area: Line { start: anchor, end: anchor }, align: AxisStaticAlign::from_keyword(edge), safe_area: None }
     }
 
     /// Create a `AxisStaticPosition` which aligns the box within `area` according to its
@@ -485,7 +492,14 @@ impl AxisStaticPosition {
                 safety: alignment.safety,
                 fallback: edge_for(fallback, axis_is_rtl),
             },
+            safe_area: None,
         }
+    }
+
+    /// Set the bounds used for `safe` overflow checking and fallback alignment.
+    pub fn with_safe_area(mut self, safe_area: Line<f32>) -> Self {
+        self.safe_area = Some(safe_area);
+        self
     }
 }
 

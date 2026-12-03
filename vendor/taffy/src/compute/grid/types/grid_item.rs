@@ -4,7 +4,7 @@ use crate::compute::common::sizing_keyword::{resolve_sizing_keyword, SizingKeywo
 use crate::compute::grid::OriginZeroLine;
 use crate::geometry::AbstractAxis;
 use crate::geometry::{Line, Point, Rect, Size};
-use crate::style::{AlignItems, AlignSelf, AvailableSpace, Dimension, LengthPercentageAuto, Overflow};
+use crate::style::{AlignContent, AlignContentKeyword, AlignItems, AlignSelf, AvailableSpace, Dimension, LengthPercentageAuto, Overflow};
 use crate::tree::{LayoutPartialTree, LayoutPartialTreeExt, NodeId, OofCandidates, SizingMode};
 use crate::util::sys::f32_max;
 use crate::util::{MaybeMath, MaybeResolve, ResolveOrZero};
@@ -66,6 +66,8 @@ pub(in super::super) struct GridItem {
     pub align_self: AlignSelf,
     /// The item's justify_self property, or the parent's justify_items property if it is `None`
     pub justify_self: AlignSelf,
+    /// The item's align_content property (for baseline content-alignment in its own block axis)
+    pub align_content: AlignContent,
     /// The item's first baseline (horizontal), measured from the top of its border box. Set from the item's
     /// intrinsic layout when resolving baseline alignment during track sizing, then from its final layout.
     pub baseline: Option<f32>,
@@ -87,6 +89,8 @@ pub(in super::super) struct GridItem {
     /// pyro: shims for baseline alignment in the inline axis (`justify-self`), as extra margins on the
     /// physical left (`start`) and right (`end`) sides
     pub baseline_shim_inline: Line<f32>,
+    /// Extra intrinsic padding on physical sides from `align-content: baseline` / `last baseline`
+    pub content_baseline_padding: Rect<f32>,
     /// pyro: per axis (`width`: inline, `height`: block), whether the item's block axis lies along it and its
     /// block flow then runs the other way from the grid's (`Some(true)`); `None` if it is perpendicular, so
     /// that the item's baselines in that axis are synthesized (css-align-3 §9.1).
@@ -197,6 +201,7 @@ impl GridItem {
             margin: style.margin(),
             align_self: style.align_self().unwrap_or(parent_align_items),
             justify_self: style.justify_self().unwrap_or(parent_justify_items),
+            align_content: style.align_content(),
             baseline: None,
             last_baseline: None,
             dominant_baseline: None,
@@ -205,6 +210,7 @@ impl GridItem {
             baseline_shim: 0.0,
             baseline_shim_block_end: 0.0,
             baseline_shim_inline: Line { start: 0.0, end: 0.0 },
+            content_baseline_padding: Rect::ZERO,
             baseline_flow: Size {
                 width: (style.subgrid_axis(crate::AbsoluteAxis::Horizontal) == crate::AbsoluteAxis::Vertical)
                     .then(|| style.subgrid_reversed(crate::AbsoluteAxis::Horizontal)),
@@ -254,26 +260,63 @@ impl GridItem {
         self.size.height.0.uses_percentage() && (self.crosses_intrinsic_row || self.crosses_flexible_row)
     }
 
-    /// Returns true if the item participates in baseline alignment: it has `align-self: baseline`
-    /// and neither of its block-axis margins are `auto`.
-    /// See <https://www.w3.org/TR/css-align-3/#baseline-align-self>
     #[inline(always)]
-    pub fn participates_in_baseline_alignment(&self) -> bool {
-        // pyro: a subgrid's items and a subgrid stretched in its rows take no part (yet).
-        // pyro: a subgrid's items in this grid's tracks (virtual items) take part (css-grid-2 §9)
+    fn self_baseline_in_block(&self) -> bool {
         !self.excluded.height
             && matches!(self.align_self.keyword, AlignItemsKeyword::Baseline | AlignItemsKeyword::LastBaseline)
             && !self.has_auto_block_margin()
             && !self.has_cyclic_block_size_dependency()
     }
 
-    /// pyro: whether the item takes part in baseline alignment in the inline axis (`justify-self: baseline`)
     #[inline(always)]
-    pub fn participates_in_inline_baseline_alignment(&self) -> bool {
+    fn self_baseline_in_inline(&self) -> bool {
         !self.excluded.width
             && matches!(self.justify_self.keyword, AlignItemsKeyword::Baseline | AlignItemsKeyword::LastBaseline)
             && !(self.margin.left.is_auto() || self.margin.right.is_auto())
             && !(self.size.width.0.uses_percentage() && (self.crosses_intrinsic_column || self.crosses_flexible_column))
+    }
+
+    /// Whether the item participates in baseline alignment in `axis` via `align-content: baseline`
+    /// (on its own block axis, when not already baseline self-aligned in `axis`).
+    #[inline(always)]
+    pub fn participates_via_content_baseline(&self, axis: AbstractAxis) -> bool {
+        let is_content_baseline =
+            matches!(self.align_content.keyword, AlignContentKeyword::Baseline | AlignContentKeyword::LastBaseline);
+        if !is_content_baseline {
+            return false;
+        }
+        match axis {
+            AbstractAxis::Block => {
+                !self.excluded.height
+                    && self.baseline_flow.height.is_some()
+                    && !self.self_baseline_in_block()
+                    && !self.has_auto_block_margin()
+                    && !self.has_cyclic_block_size_dependency()
+            }
+            AbstractAxis::Inline => {
+                !self.excluded.width
+                    && self.baseline_flow.width.is_some()
+                    && !self.self_baseline_in_inline()
+                    && !(self.margin.left.is_auto() || self.margin.right.is_auto())
+                    && !(self.size.width.0.uses_percentage()
+                        && (self.crosses_intrinsic_column || self.crosses_flexible_column))
+            }
+        }
+    }
+
+    /// Returns true if the item participates in baseline alignment: it has `align-self: baseline`
+    /// (or `align-content: baseline` on its own block axis) and neither of its block-axis margins are `auto`.
+    /// See <https://www.w3.org/TR/css-align-3/#baseline-align-self>
+    #[inline(always)]
+    pub fn participates_in_baseline_alignment(&self) -> bool {
+        self.self_baseline_in_block() || self.participates_via_content_baseline(AbstractAxis::Block)
+    }
+
+    /// pyro: whether the item takes part in baseline alignment in the inline axis (`justify-self: baseline`
+    /// or `align-content: baseline` on an orthogonal item)
+    #[inline(always)]
+    pub fn participates_in_inline_baseline_alignment(&self) -> bool {
+        self.self_baseline_in_inline() || self.participates_via_content_baseline(AbstractAxis::Inline)
     }
 
     /// pyro: whether the item takes part in baseline alignment in `axis`
@@ -289,6 +332,14 @@ impl GridItem {
     /// §9.1: `last baseline`, flipped when the item's block flow runs the other way from the grid's)
     #[inline(always)]
     pub fn baseline_group_is_end(&self, axis: AbstractAxis) -> bool {
+        if self.participates_via_content_baseline(axis) {
+            let is_last = self.align_content.keyword == AlignContentKeyword::LastBaseline;
+            let reversed = match axis {
+                AbstractAxis::Inline => self.baseline_flow.width,
+                AbstractAxis::Block => self.baseline_flow.height,
+            };
+            return is_last != reversed.unwrap_or(false);
+        }
         let (keyword, reversed) = match axis {
             AbstractAxis::Inline => (self.justify_self.keyword, self.baseline_flow.width),
             AbstractAxis::Block => (self.align_self.keyword, self.baseline_flow.height),
@@ -464,7 +515,8 @@ impl GridItem {
         // Spec:
         // https://www.w3.org/TR/css-grid-1/#item-margins
         // https://www.w3.org/TR/CSS22/box.html#padding-properties
-        let padding = self.padding.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
+        let padding = self.padding.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis))
+            + self.content_baseline_padding;
         let border = self.border.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
         let padding_border_size = (padding + border).sum_axes();
         let box_sizing_adjustment =
@@ -699,7 +751,7 @@ impl GridItem {
         // Spec:
         // https://www.w3.org/TR/css-grid-1/#grid-item-sizing
         // https://www.w3.org/TR/css-grid-1/#algo-overview
-        let size = tree.measure_child_size(
+        let size = tree.measure_child_size_with_extra_padding(
             self.node,
             known_dimensions,
             grid_area_size,
@@ -714,6 +766,7 @@ impl GridItem {
             SizingMode::InherentSize,
             axis.as_abs_naive(),
             Line::FALSE,
+            self.content_baseline_padding,
         );
         self.floor_by_keyword_min(axis, tree, grid_area_size, size)
     }
@@ -752,7 +805,7 @@ impl GridItem {
         // See the min-content path above. Max-content measurement uses the same containing-block
         // basis so percentage-dependent item geometry is measured from the grid area rather than
         // from the container.
-        let size = tree.measure_child_size(
+        let size = tree.measure_child_size_with_extra_padding(
             self.node,
             known_dimensions,
             grid_area_size,
@@ -767,6 +820,7 @@ impl GridItem {
             SizingMode::InherentSize,
             axis.as_abs_naive(),
             Line::FALSE,
+            self.content_baseline_padding,
         );
         self.floor_by_keyword_min(axis, tree, grid_area_size, size)
     }
@@ -879,7 +933,8 @@ impl GridItem {
         grid_area_size: Size<Option<f32>>,
         inner_node_size: Size<Option<f32>>,
     ) -> f32 {
-        let padding = self.padding.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
+        let padding = self.padding.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis))
+            + self.content_baseline_padding;
         let border = self.border.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
         let padding_border_size = (padding + border).sum_axes();
         let box_sizing_adjustment =

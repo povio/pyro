@@ -1765,6 +1765,10 @@ impl<S: CheapCloneStr> GridItemStyle for Style<S> {
     fn justify_self(&self) -> Option<AlignSelf> {
         self.justify_self
     }
+    #[inline(always)]
+    fn align_content(&self) -> AlignContent {
+        self.align_content
+    }
 }
 
 #[cfg(feature = "grid")]
@@ -1792,6 +1796,10 @@ impl<T: GridItemStyle> GridItemStyle for &'_ T {
     #[inline(always)]
     fn justify_self(&self) -> Option<AlignSelf> {
         (*self).justify_self()
+    }
+    #[inline(always)]
+    fn align_content(&self) -> AlignContent {
+        (*self).align_content()
     }
 }
 

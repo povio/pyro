@@ -1290,6 +1290,19 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         })
     }
 
+    fn is_collapsed_table_cell_span(&self, node: &Node) -> bool {
+        node.layout_parent
+            .get()
+            .and_then(|parent| self.dom.as_ref().get_node(parent))
+            .and_then(|table| table.element_data())
+            .is_some_and(|el| {
+                matches!(
+                    &el.special_data,
+                    blitz_dom::node::SpecialElementData::TableRoot(context) if context.cell_spans_collapsed(node.id)
+                )
+            })
+    }
+
     fn should_clip_node(&self, node: &Node, styles: &ComputedValues) -> bool {
         let box_style = styles.get_box();
         let contain_paint = box_style.used_containment().contains(Contain::PAINT) && {
@@ -1309,8 +1322,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // pyro: an image whose author made its `overflow` visible shows its content past its
         // box (the UA sheet's `overflow: clip` is the default; `ElementCx::draw_image`).
         let overflows_visibly = element.is_some_and(|e| replaced_overflow_is_visible(e, styles));
+        let collapsed_span = self.is_collapsed_table_cell_span(node);
         self.root_element_id != Some(node.id)
-            && (element.and_then(|e| e.raster_image_data()).is_some() && !overflows_visibly
+            && (collapsed_span
+                || (element.and_then(|e| e.raster_image_data()).is_some() && !overflows_visibly)
                 || element.and_then(|e| e.sub_doc_data()).is_some()
                 || element.and_then(|e| e.text_input_data()).is_some()
                 || contain_paint
@@ -1813,7 +1828,10 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         // pyro: a scroll container painted in its painter's phases (`scroller_in_phases`): its own
         // box unclipped, its content clipped by its overflow clip and scrolled, its overlay
         // scrollbars over its inline content, its classic ones with its box.
-        if phase != FlowPhase::All && should_clip && node.scroller_paints_in_ancestor_phases() {
+        if phase != FlowPhase::All
+            && should_clip
+            && (node.scroller_paints_in_ancestor_phases() || self.is_collapsed_table_cell_span(node))
+        {
             let clip = cx.overflow_clip_path(&styles);
             let mut shared_background = false;
             match phase {

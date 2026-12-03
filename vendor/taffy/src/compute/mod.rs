@@ -123,6 +123,7 @@ pub fn compute_root_layout_in(
                     } else {
                         AxisStaticEdge::Start
                     }),
+                    safe_area: None,
                 },
                 y: AxisStaticPosition::from_edge(0.0, AxisStaticEdge::Start),
             },
@@ -295,6 +296,7 @@ fn compute_in_flow_root_layout(
                                 axis: RequestedAxis::Horizontal,
                                 run_mode: RunMode::ComputeSize,
                                 vertical_margins_are_collapsible: Line::FALSE,
+                                extra_padding: crate::geometry::Rect::ZERO,
                             },
                         )
                         .size
@@ -333,6 +335,7 @@ fn compute_in_flow_root_layout(
         axis: RequestedAxis::Both,
         run_mode: RunMode::PerformLayout,
         vertical_margins_are_collapsible: Line::FALSE,
+        extra_padding: crate::geometry::Rect::ZERO,
     };
     *root_is_cached = tree.cache_get(root, &inputs).is_some();
 

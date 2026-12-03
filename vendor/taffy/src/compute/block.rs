@@ -652,7 +652,7 @@ pub fn compute_block_layout(
         || contain.establishes_independent_formatting_context()
         || style.establishes_independent_formatting_context();
     let aspect_ratio = style.aspect_ratio();
-    let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
+    let padding = style.padding().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis)) + inputs.extra_padding;
     let border = style.border().resolve_or_zero(parent_size.width, |val, basis| tree.calc(val, basis));
     let padding_border_size = (padding + border).sum_axes();
     let box_sizing_adjustment =
@@ -805,10 +805,27 @@ fn compute_inner(
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
     // pyro: css-sizing-4 §5 ([`RatioSizes`])
     let ratio_inset = aspect_ratio_inset(&style, padding_border_size);
+    let mut raw_min_size = crate::util::maybe_resolve_min_size(style.min_size(), parent_size, |val, basis| tree.calc(val, basis));
+    let mut raw_max_size = resolve_block_maximum(&style, parent_size, |val, basis| tree.calc(val, basis));
+    // pyro: when measuring a flex item's content size (flex base size, CSS Flexbox §9.2.3),
+    // its min and max main sizes are ignored (and must not transfer through `aspect-ratio`).
+    if inputs.sizing_mode == SizingMode::ContentSize {
+        match inputs.axis {
+            RequestedAxis::Horizontal => {
+                raw_min_size.width = None;
+                raw_max_size.width = None;
+            }
+            RequestedAxis::Vertical => {
+                raw_min_size.height = None;
+                raw_max_size.height = None;
+            }
+            RequestedAxis::Both => {}
+        }
+    }
     let sizes = resolve_sizes_with_aspect_ratio(
         style.size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)),
-        crate::util::maybe_resolve_min_size(style.min_size(), parent_size, |val, basis| tree.calc(val, basis)),
-        resolve_block_maximum(&style, parent_size, |val, basis| tree.calc(val, basis)),
+        raw_min_size,
+        raw_max_size,
         aspect_ratio,
         ratio_inset,
         box_sizing_adjustment,
@@ -830,7 +847,11 @@ fn compute_inner(
         let ratio = aspect_ratio.filter(|_| height_follows_ratio)?;
         let ratio_box_inset = box_sizing_adjustment + ratio_inset;
         let height = (outer_width - ratio_box_inset.width).max(0.0) / ratio + ratio_box_inset.height;
-        Some(height.maybe_clamp(min_size.height, max_size.height))
+        Some(if inputs.sizing_mode == SizingMode::ContentSize {
+            height
+        } else {
+            height.maybe_clamp(min_size.height, max_size.height)
+        })
     };
     // pyro: the automatic minimum size in the block axis of a box whose height follows its ratio is
     // its content height (css-sizing-4 §5.1), unless it is a scroll container.
@@ -1088,6 +1109,7 @@ fn compute_inner(
                 parent_size: parent,
                 available_space: Size { width: AvailableSpace::Definite(width), height: AvailableSpace::MaxContent },
                 vertical_margins_are_collapsible: Line::FALSE,
+                extra_padding: Rect::ZERO,
             },
         );
         let (margin_top, margin_bottom) = (margin.top.unwrap_or(0.0), margin.bottom.unwrap_or(0.0));
@@ -1205,7 +1227,11 @@ fn compute_inner(
                     Some(function) => function.apply(intrinsic_outer_height, parent_size.height, |val, size, percent| tree.resolve_size_calculation(val, size, percent)),
                     None => intrinsic_outer_height,
                 };
-                height.max(content.maybe_min(max_size.height))
+                height.max(if inputs.sizing_mode == SizingMode::ContentSize {
+                    content
+                } else {
+                    content.maybe_min(max_size.height)
+                })
             }
             Some(height) => height,
             None if inputs.sizing_mode == SizingMode::ContentSize => intrinsic_outer_height,
@@ -1609,7 +1635,15 @@ fn generate_item_list(
                 float,
                 #[cfg(feature = "float_layout")]
                 // pyro: see `LayoutBlockContainer::block_child_clears_floats`.
-                clear: if tree.block_child_clears_floats(child_node_id) { Clear::Both } else { child_style.clear() },
+                clear: if tree.block_child_clears_floats(child_node_id) {
+                    Clear::Both
+                } else {
+                    match (child_style.clear(), tree.block_child_run_in_clear(child_node_id)) {
+                        (Clear::Both, _) | (_, Clear::Both) | (Clear::Left, Clear::Right) | (Clear::Right, Clear::Left) => Clear::Both,
+                        (Clear::None, other) | (other, Clear::None) => other,
+                        (a, _) => a,
+                    }
+                },
                 size_style: child_style.size(),
                 // pyro: a height the aspect ratio gives is the item's own layout's to settle
                 // (its content can make it taller): it is not handed down as known.
@@ -2517,6 +2551,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                 parent_size,
                 available_space: available_space.map_width(|_| AvailableSpace::Definite(stretch_width)),
                 vertical_margins_are_collapsible: if item.is_in_same_bfc { Line::TRUE } else { Line::FALSE },
+                extra_padding: Rect::ZERO,
             };
 
             let mut y_margin_offset: f32 = 0.0;
