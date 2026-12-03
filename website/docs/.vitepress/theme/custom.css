@@ -35,11 +35,11 @@
   .VPDoc > .container > .content {
     max-width: none !important;
     min-width: 0 !important;
-    padding: 0 32px 96px 0 !important;
+    padding: 0 32px 96px 32px !important;
   }
   .VPDoc.has-aside > .container > .content > .content-container {
-    max-width: 100% !important;
-    margin: 0 !important;
+    max-width: 820px !important;
+    margin: 0 auto !important;
   }
   .VPDoc > .container > .aside {
     padding-left: 24px !important;
