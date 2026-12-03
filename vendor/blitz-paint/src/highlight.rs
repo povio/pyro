@@ -231,7 +231,10 @@ fn resolve_layer(
         if node.is_element()
             && let Some(style) = style_of(id)
         {
-            if color.is_none() && doc.style_declares(&style, &[LonghandId::Color]) {
+            if color.is_none()
+                && doc.style_declares(&style, &[LonghandId::Color])
+                && !doc.style_declares_inherit(&style, LonghandId::Color)
+            {
                 color = Some(style.clone());
             }
             if background.is_none() && doc.style_declares(&style, &[LonghandId::BackgroundColor]) {
