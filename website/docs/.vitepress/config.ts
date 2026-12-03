@@ -75,6 +75,26 @@ const e2e = [
   },
 ];
 
+const pdf = [
+  {
+    text: 'HTML & CSS to PDF',
+    items: [
+      { text: 'Overview', link: '/pdf/overview' },
+      { text: 'CLI & agent capture', link: '/pdf/cli' },
+      { text: 'SDK & print options', link: '/pdf/sdk' },
+      { text: 'Batch & production scale', link: '/pdf/batch' },
+    ],
+  },
+  {
+    text: 'Related',
+    items: [
+      { text: 'Rendering: screenshots & fonts', link: '/guide/rendering' },
+      { text: 'Recipe: batch of URLs to PDF', link: '/recipes/scraping-pdf-batch' },
+      { text: 'Compare PDF engines', link: '/guide/comparisons#pdf-generation-pyro-vs-chrome-vs-pdfkit-vs-react-pdf' },
+    ],
+  },
+];
+
 const scraping = [
   {
     text: 'Scraping and automation',
@@ -175,8 +195,8 @@ export default defineConfig({
           { text: 'Recipes', link: '/recipes/overview' },
         ],
       },
-      { text: 'PDF', link: '/scraping/pdf', activeMatch: '^/scraping/pdf' },
-      { text: 'Scraping', link: '/scraping/overview', activeMatch: '^/scraping/(?!agents|pdf)' },
+      { text: 'PDF', link: '/pdf/overview', activeMatch: '^/pdf/' },
+      { text: 'Scraping', link: '/scraping/overview', activeMatch: '^/scraping/(?!agents)' },
       {
         text: 'Docs',
         activeMatch: '^/(guide|reference|status)/',
@@ -192,6 +212,7 @@ export default defineConfig({
       '/guide/': guide,
       '/playwright/': [...playwright, pwRecipes],
       '/e2e/': [...e2e, e2eRecipes],
+      '/pdf/': pdf,
       '/scraping/': [...scraping, scrapingRecipes],
       '/recipes/': recipes,
       '/reference/': reference,
