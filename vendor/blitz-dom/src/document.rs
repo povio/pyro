@@ -2495,6 +2495,7 @@ impl BaseDocument {
                 .chain(element.list_style_images.iter())
                 .chain(element.shape_images.iter())
                 .chain(element.cursor_images.iter())
+                .chain(element.content_cross_fade_images.iter())
                 .flatten()
             {
                 out.push((slot.url.as_str().to_owned(), slot.options.clone()));
@@ -2515,6 +2516,7 @@ impl BaseDocument {
                 .chain(element.list_style_images.iter())
                 .chain(element.shape_images.iter())
                 .chain(element.cursor_images.iter())
+                .chain(element.content_cross_fade_images.iter())
                 .flatten()
             {
                 urls.insert(slot.url.as_str().to_owned());
@@ -3241,6 +3243,7 @@ impl BaseDocument {
                             ImageType::BorderImage(idx) => el.border_images.get_mut(idx),
                             ImageType::Reference(idx) => el.reference_images.get_mut(idx),
                             ImageType::Cursor(idx) => el.cursor_images.get_mut(idx),
+                            ImageType::ContentCrossFade(idx) => el.content_cross_fade_images.get_mut(idx),
                             ImageType::Image | ImageType::Shape(_) => None,
                         };
                         if let Some(Some(image)) = slot {
@@ -3547,7 +3550,8 @@ impl BaseDocument {
                 | ImageType::Mask(idx)
                 | ImageType::BorderImage(idx)
                 | ImageType::ListStyle(idx)
-                | ImageType::Cursor(idx) => {
+                | ImageType::Cursor(idx)
+                | ImageType::ContentCrossFade(idx) => {
                     let layer_image = node.element_data_mut().and_then(|el| {
                         let images = match image_type {
                             ImageType::Background(_) => &mut el.background_images,
@@ -3555,6 +3559,7 @@ impl BaseDocument {
                             ImageType::BorderImage(_) => &mut el.border_images,
                             ImageType::ListStyle(_) => &mut el.list_style_images,
                             ImageType::Cursor(_) => &mut el.cursor_images,
+                            ImageType::ContentCrossFade(_) => &mut el.content_cross_fade_images,
                             ImageType::Image | ImageType::Reference(_) | ImageType::Shape(_) => unreachable!(),
                         };
                         images.get_mut(idx)
@@ -3565,8 +3570,8 @@ impl BaseDocument {
                         layer_image.status = Status::Ok;
                         layer_image.image = image.clone();
                     }
-                    // pyro: a list item's image is its marker: the list builds it again.
-                    if matches!(image_type, ImageType::ListStyle(_)) {
+                    // pyro: a list item's image or `content: cross-fade()` affects layout size.
+                    if matches!(image_type, ImageType::ListStyle(_) | ImageType::ContentCrossFade(_)) {
                         node.clear_layout_cache();
                         node.insert_damage(ALL_DAMAGE);
                     }

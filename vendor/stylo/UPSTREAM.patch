@@ -11968,7 +11968,7 @@ diff -ruN a/stylesheets/supports_rule.rs b/stylesheets/supports_rule.rs
  }
 diff -ruN a/stylist.rs b/stylist.rs
 --- a/stylist.rs	2026-11-11 19:55:57
-+++ b/stylist.rs	2026-12-02 17:04:56
++++ b/stylist.rs	2026-12-03 16:18:35
 @@ -31,8 +31,8 @@
  use crate::parser::ParserContext;
  use crate::properties::StyleBuilder;
@@ -12098,7 +12098,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          let cascade_inputs = self.lazy_pseudo_rules(
              guards,
              element,
-@@ -1360,11 +1457,71 @@
+@@ -1360,6 +1457,7 @@
              is_probe,
              rule_inclusion,
              matching_fn,
@@ -12106,14 +12106,10 @@ diff -ruN a/stylist.rs b/stylist.rs
          )?;
  
          Some(self.compute_pseudo_element_style_with_inputs(
-             cascade_inputs,
-             pseudo,
-+            guards,
-+            Some(originating_element_style),
-+            Some(element),
-+        ))
-+    }
-+
+@@ -1371,6 +1469,65 @@
+         ))
+     }
+ 
 +    /// pyro: the style of a node that is a pseudo-element's box (`element.implemented_pseudo_element()`,
 +    /// which reaches its originating element through `pseudo_element_originating_element()`), whose
 +    /// rules are matched against the node itself in normal mode: state pseudo-classes after the
@@ -12167,10 +12163,16 @@ diff -ruN a/stylist.rs b/stylist.rs
 +        Some(self.compute_pseudo_element_style_with_inputs(
 +            inputs,
 +            &pseudo,
-             guards,
-             Some(originating_element_style),
-             Some(element),
-@@ -1583,6 +1740,7 @@
++            guards,
++            Some(originating_element_style),
++            Some(element),
++        ))
++    }
++
+     /// Computes a pseudo-element style lazily using the given CascadeInputs.
+     /// This can be used for truly lazy pseudo-elements or to avoid redoing
+     /// selector matching for eager pseudo-elements when we need to recompute
+@@ -1583,11 +1740,12 @@
          is_probe: bool,
          rule_inclusion: RuleInclusion,
          matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
@@ -12178,6 +12180,12 @@ diff -ruN a/stylist.rs b/stylist.rs
      ) -> Option<CascadeInputs>
      where
          E: TElement,
+     {
+-        debug_assert!(pseudo.is_lazy());
++        debug_assert!(pseudo.is_lazy() || matches!(pseudo, PseudoElement::Selection));
+ 
+         let mut selector_caches = SelectorCaches::default();
+         // No need to bother setting the selector flags when we're computing
 @@ -1610,7 +1768,9 @@
          );
  
@@ -12292,16 +12300,16 @@ diff -ruN a/stylist.rs b/stylist.rs
          &'a self,
          name: &Atom,
          scope: CascadeLevel,
-@@ -2408,6 +2610,9 @@
+@@ -2407,6 +2609,9 @@
+ 
      /// A list of effective font-palette-values rules.
      pub font_palette_values: LayerOrderedVec<Arc<FontPaletteValuesRule>>,
- 
++
 +    /// Effective custom functions by dashed name.
 +    pub functions: LayerOrderedMap<Arc<crate::stylesheets::FunctionRule>>,
-+
+ 
      /// A map of effective counter-style rules.
      pub counter_styles: LayerOrderedMap<Arc<Locked<CounterStyleRule>>>,
- 
 @@ -2490,6 +2695,7 @@
      fn sort_by_layer(&mut self, layers: &[CascadeLayer]) {
          self.font_faces.sort(layers);
@@ -12568,10 +12576,11 @@ diff -ruN a/stylist.rs b/stylist.rs
                  let rules = if matches_featureless_host_only {
                      self.featureless_host_rules.get_or_insert_with(Box::default)
                  } else if rule.selector.is_slotted() {
-@@ -4249,6 +4610,47 @@
+@@ -4248,6 +4609,47 @@
+                     // (Same elsewhere)
                      self.extra_data
                          .add_font_face(rule, containing_rule_state.layer_id);
-                 },
++                },
 +                CssRule::Function(ref rule) => {
 +                    if rebuild_kind.should_rebuild_invalidation() {
 +                        fn record_function_media(
@@ -12612,10 +12621,9 @@ diff -ruN a/stylist.rs b/stylist.rs
 +                        );
 +                    }
 +                    self.extra_data.functions.try_insert(&rule.name, rule.clone(), containing_rule_state.layer_id)?;
-+                },
+                 },
                  CssRule::FontFeatureValues(ref rule) => {
                      self.extra_data
-                         .add_font_feature_values(rule, containing_rule_state.layer_id);
 @@ -4476,6 +4878,13 @@
                                  | ImplicitScopeRoot::DocumentElement => {
                                      StylistImplicitScopeRoot::Normal(root)

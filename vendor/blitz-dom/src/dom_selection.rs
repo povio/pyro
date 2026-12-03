@@ -476,16 +476,25 @@ impl BaseDocument {
                 // (Stylo's cascade keeps only the colours of a highlight pseudo-element: the
                 // declared values are read from its rules.)
                 let mut attrs = String::new();
+                let mut has_fill = false;
                 for (longhand, name) in [
                     (LonghandId::Fill, "fill"),
                     (LonghandId::Stroke, "stroke"),
                     (LonghandId::StrokeWidth, "stroke-width"),
                 ] {
                     if let Some(value) = self.declared_css(&style, longhand) {
+                        if longhand == LonghandId::Fill {
+                            has_fill = true;
+                        }
                         let mut escaped = String::new();
                         let _ = html_escape::encode_double_quoted_attribute_to_string(&value, &mut escaped);
                         attrs.push_str(&format!(" {name}=\"{escaped}\""));
                     }
+                }
+                if !has_fill && let Some(value) = self.declared_css(&style, LonghandId::Color) {
+                    let mut escaped = String::new();
+                    let _ = html_escape::encode_double_quoted_attribute_to_string(&value, &mut escaped);
+                    attrs.push_str(&format!(" fill=\"{escaped}\""));
                 }
                 // pyro: and its `text-shadow`, cast by the selected text under the text's own.
                 let shadows = if self.declared_css(&style, LonghandId::TextShadow).is_some() {

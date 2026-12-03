@@ -80,6 +80,60 @@ pub fn square_font_shapings() -> u64 {
 /// intrinsic size and aspect ratio given by its width/height attributes
 /// (defaulting to 300x150); other replaced elements (video, iframe, embed)
 /// have no intrinsic dimensions and the 300x150 default object size.
+/// Natural size of a `content: cross-fade(...)` image (CSS Images 4 § 2.6).
+fn cross_fade_natural_size(
+    image: &style::values::computed::Image,
+    images: &[Option<crate::node::ImageResourceData>],
+    style: Option<&style::properties::ComputedValues>,
+) -> Option<(f32, f32)> {
+    use style::values::generics::Optional;
+    use style::values::generics::image::{GenericCrossFadeImage, GenericImage};
+    let GenericImage::CrossFade(cross_fade) = crate::util::unfiltered_image(image) else {
+        return None;
+    };
+    let elements = &cross_fade.elements;
+    let given: Vec<Option<f32>> = elements
+        .iter()
+        .map(|el| match &el.percent {
+            Optional::Some(p) => Some(p.0.clamp(0.0, 1.0)),
+            Optional::None => None,
+        })
+        .collect();
+    let sum: f32 = given.iter().flatten().sum();
+    let left_out = given.iter().filter(|w| w.is_none()).count();
+    let share = if left_out > 0 { (1.0 - sum).max(0.0) / left_out as f32 } else { 0.0 };
+    let weights: Vec<f32> = given.iter().map(|w| w.unwrap_or(share)).collect();
+    let resolution = crate::util::image_resolution(image);
+    let mut natural = (0.0f32, 0.0f32, 0.0f32);
+    for (el, weight) in elements.iter().zip(&weights) {
+        let GenericCrossFadeImage::Image(img) = &el.image else { continue };
+        let data = match crate::util::unfiltered_image(img) {
+            GenericImage::Url(style::values::computed::url::ComputedUrl::Valid(url, modifiers)) => {
+                images.iter().flatten().find(|d| {
+                    *d.url == **url && crate::net::asks_same_request(&d.options, modifiers.as_deref())
+                })
+            }
+            _ => None,
+        };
+        let size = data.and_then(|d| match &d.image {
+            crate::node::ImageData::Raster(raster) => {
+                let unoriented = style.is_some_and(crate::util::image_unoriented) && raster.orientation != 1;
+                let (w, h) = raster.shown_size(unoriented);
+                let (dx, dy) = raster.shown_density(unoriented);
+                Some((w as f32 / (resolution * dx), h as f32 / (resolution * dy)))
+            }
+            #[cfg(feature = "svg")]
+            crate::node::ImageData::Svg(svg) => svg.intrinsic_width().zip(svg.intrinsic_height()),
+            #[allow(unreachable_patterns)]
+            _ => None,
+        });
+        if let Some((w, h)) = size.filter(|(w, h)| *w > 0.0 && *h > 0.0) {
+            natural = (natural.0 + w * weight, natural.1 + h * weight, natural.2 + weight);
+        }
+    }
+    (natural.2 > 0.0).then(|| (natural.0 / natural.2, natural.1 / natural.2))
+}
+
 fn tag_intrinsic_sizes(
     element: &crate::node::ElementData,
     attr_size: taffy::Size<Option<f32>>,
@@ -2523,7 +2577,16 @@ impl LayoutPassState<'_> {
                         SpecialElementData::Canvas(_)
                         | SpecialElementData::SubDocument(_)
                         | SpecialElementData::None => {
-                            tag_intrinsic_sizes(element_data, attr_size)
+                            let stylo_guard = element_data.stylo_element_data.get();
+                            let style_ref = stylo_guard.as_ref().and_then(|d| d.styles.get_primary()).map(|s| &**s);
+                            if element_data.content_cross_fade
+                                && let Some(cf) = style_ref.and_then(crate::util::content_cross_fade)
+                                && let Some((w, h)) = cross_fade_natural_size(cf, &element_data.content_cross_fade_images, style_ref)
+                            {
+                                (IntrinsicSizes { width: Some(w), height: Some(h), ratio: Some(w / h) }, DEFAULT_OBJECT_SIZE)
+                            } else {
+                                tag_intrinsic_sizes(element_data, attr_size)
+                            }
                         }
                         #[cfg(feature = "custom-widget")]
                         SpecialElementData::CustomWidget(widget_data) => {
