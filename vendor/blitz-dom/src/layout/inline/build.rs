@@ -2026,7 +2026,7 @@ fn build_inline_layout_with(
                             builder.push_text(&text);
                             builder.pop_style_span();
                         } else {
-                            builder.push_text(&text);
+                            push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s));
                         }
                     }
                 }
@@ -2036,6 +2036,81 @@ fn build_inline_layout_with(
                 // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
             }
             NodeData::Document(_) => unreachable!(),
+        }
+    }
+}
+
+/// pyro: synthesizes `font-variant-caps: small-caps` when `font-synthesis-small-caps` is `auto`
+/// and the first available font lacks `smcp`, uppercasing lowercase/ligature characters at 0.8x size.
+fn push_text_with_small_caps(
+    builder: &mut TreeBuilder<TextBrush>,
+    text: &str,
+    style: Option<&style::properties::ComputedValues>,
+) {
+    let Some(style) = style else {
+        builder.push_text(text);
+        return;
+    };
+    let font = style.get_font();
+    if font.font_variant_caps != style::computed_values::font_variant_caps::T::SmallCaps
+        || font.font_synthesis_small_caps != style::values::computed::font::FontSynthesis::Auto
+    {
+        builder.push_text(text);
+        return;
+    }
+    let is_small_cap = |c: char| c.is_lowercase() || matches!(c, '\u{FB00}'..='\u{FB06}');
+    let is_combining = |c: char| {
+        matches!(
+            c,
+            '\u{0300}'..='\u{036F}'
+                | '\u{1AB0}'..='\u{1AFF}'
+                | '\u{1DC0}'..='\u{1DFF}'
+                | '\u{20D0}'..='\u{20FF}'
+                | '\u{FE20}'..='\u{FE2F}'
+        )
+    };
+    if !text.chars().any(is_small_cap) {
+        builder.push_text(text);
+        return;
+    }
+    if crate::font_metrics::font_has_gsub_feature(
+        builder.font_context_mut(),
+        font,
+        skrifa::Tag::new(b"smcp"),
+    ) {
+        builder.push_text(text);
+        return;
+    }
+    let small_size = font.font_size.used_size.0.px() * 0.8;
+    let mut start = 0;
+    let mut in_small = false;
+    for (idx, ch) in text.char_indices() {
+        let sc = if idx > 0 && is_combining(ch) { in_small } else { is_small_cap(ch) };
+        if idx == 0 {
+            in_small = sc;
+        } else if sc != in_small {
+            let slice = &text[start..idx];
+            if in_small {
+                let upper: String = slice.chars().flat_map(|c| c.to_uppercase()).collect();
+                builder.push_style_modification_span(&[parley::StyleProperty::FontSize(small_size)]);
+                builder.push_text(&upper);
+                builder.pop_style_span();
+            } else {
+                builder.push_text(slice);
+            }
+            start = idx;
+            in_small = sc;
+        }
+    }
+    let slice = &text[start..];
+    if !slice.is_empty() {
+        if in_small {
+            let upper: String = slice.chars().flat_map(|c| c.to_uppercase()).collect();
+            builder.push_style_modification_span(&[parley::StyleProperty::FontSize(small_size)]);
+            builder.push_text(&upper);
+            builder.pop_style_span();
+        } else {
+            builder.push_text(slice);
         }
     }
 }

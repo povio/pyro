@@ -65,6 +65,12 @@ pub struct ShapeOptions<'a> {
     /// pyro: whether a font is used at its `size-adjust` (`fontique::Synthesis::size_adjust`):
     /// not when CSS `font-size-adjust` sets the size, which fixes a metric of every font.
     pub face_size_adjust: bool,
+    /// pyro: CSS `font-size-adjust`: scales each font used in a run so that its named metric
+    /// matches `value` times `font_size`.
+    pub font_size_adjust: Option<FontSizeAdjust>,
+    /// pyro: CSS `font-variant-position`: when `subs`/`sups` is not supported for every glyph in
+    /// the run, synthesize subscript/superscript by scaling and shifting the run.
+    pub variant_position: Option<FontVariantPosition>,
     /// pyro: whether the first of `variations` is the automatic `opsz` (CSS
     /// `font-optical-sizing: auto`): it follows a face's `size-adjust`, and a face's
     /// `font-variation-settings` descriptor overrides it.
@@ -87,6 +93,99 @@ pub struct ShapeOptions<'a> {
     /// pyro: the item's `white-space` preserves segment breaks: a line or paragraph separator
     /// (U+2028, U+2029) breaks the line there, where elsewhere it is shown as a space.
     pub preserved_breaks: bool,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+/// CSS `font-variant-position`: subscript or superscript.
+pub enum FontVariantPosition {
+    /// `sub`
+    Sub,
+    /// `super`
+    Super,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Hash)]
+/// The font metric matched by CSS `font-size-adjust`.
+pub enum FontSizeAdjustMetric {
+    /// `ex-height`
+    ExHeight,
+    /// `cap-height`
+    CapHeight,
+    /// `ch-width`
+    ChWidth,
+    /// `ic-width`
+    IcWidth,
+    /// `ic-height`
+    IcHeight,
+}
+
+#[derive(Copy, Clone, Debug, PartialEq)]
+/// CSS `font-size-adjust`: target aspect ratio for a font metric.
+pub struct FontSizeAdjust {
+    /// Which metric is matched.
+    pub metric: FontSizeAdjustMetric,
+    /// Target ratio of the metric to the font size.
+    pub value: f32,
+}
+
+/// Computes the scale factor `font-size-adjust` applies to `font` at `font_size`.
+pub fn font_size_adjust_scale(
+    font: &FontInstance,
+    font_size: f32,
+    variations: &[FontVariation],
+    adjust: FontSizeAdjust,
+) -> f32 {
+    use skrifa::MetadataProvider as _;
+    if !(font_size > 0.0) || !adjust.value.is_finite() {
+        return 1.0;
+    }
+    let Ok(font_ref) = skrifa::FontRef::from_index(font.font.data.as_ref(), font.font.index) else {
+        return 1.0;
+    };
+    let location = font_ref.axes().location(
+        font.synthesis
+            .variation_settings()
+            .iter()
+            .map(|(tag, value)| (skrifa::Tag::new(&tag.to_be_bytes()), *value))
+            .chain(
+                variations
+                    .iter()
+                    .map(|v| (skrifa::Tag::new(&v.tag.to_bytes()), v.value)),
+            ),
+    );
+    let metrics = skrifa::metrics::Metrics::new(
+        &font_ref,
+        skrifa::prelude::Size::new(font_size),
+        &location,
+    );
+    let advance_of = |ch: char| -> Option<f32> {
+        let upem = metrics.units_per_em;
+        if upem == 0 {
+            return None;
+        }
+        let gid = font_ref.charmap().map(ch)?;
+        let gm = skrifa::metrics::GlyphMetrics::new(
+            &font_ref,
+            skrifa::prelude::Size::unscaled(),
+            &location,
+        );
+        let adv = gm.advance_width(gid)?;
+        Some(adv * (font_size / f32::from(upem)))
+    };
+    let metric = match adjust.metric {
+        FontSizeAdjustMetric::ExHeight => metrics.x_height.unwrap_or(font_size * 0.5),
+        FontSizeAdjustMetric::CapHeight => metrics.cap_height.unwrap_or(metrics.ascent),
+        FontSizeAdjustMetric::ChWidth => advance_of('0').unwrap_or(font_size * 0.5),
+        FontSizeAdjustMetric::IcWidth | FontSizeAdjustMetric::IcHeight => {
+            advance_of('\u{6C34}').unwrap_or(font_size)
+        }
+    };
+    let ratio = metric / font_size;
+    if ratio > 0.0 && ratio.is_finite() {
+        adjust.value / ratio
+    } else {
+        1.0
+    }
 }
 
 /// The font instance to shape an item with.
@@ -376,7 +475,13 @@ fn shape_segment(
         // the properties, over the automatic `opsz` (CSS Fonts 4 §7.2), which follows the
         // face's size.
         let face = font.synthesis.face_settings();
-        let adjust = if options.face_size_adjust { font.synthesis.size_adjust() } else { 1.0 };
+        let adjust = if let Some(fsa) = options.font_size_adjust {
+            font_size_adjust_scale(font, options.font_size, options.variations, fsa)
+        } else if options.face_size_adjust {
+            font.synthesis.size_adjust()
+        } else {
+            1.0
+        };
         let face_variations = face.as_ref().is_some_and(|face| !face.variations.is_empty());
         let auto_opsz_scaled = adjust != 1.0 && options.auto_opsz && !options.variations.is_empty();
         let variations: Vec<FontVariation>;
@@ -408,6 +513,8 @@ fn shape_segment(
                 features: options.features,
                 variations: &variations,
                 face_size_adjust: options.face_size_adjust,
+                font_size_adjust: None,
+                variant_position: options.variant_position,
                 auto_opsz: false,
                 language_override: options.language_override,
                 spacing_trim: options.spacing_trim,
@@ -503,6 +610,67 @@ fn shape_segment(
             han_kerning::RunTrim::new(options.spacing_trim, &data, run_text, before, after)
         })
         .flatten();
+        let mut synth_features_buf: alloc::vec::Vec<harfrust::Feature>;
+        let mut synth_options_buf;
+        let mut y_shift = 0.0_f32;
+        let (features, options) = if let Some(pos) = options.variant_position
+            && !run_text.chars().any(|c| ('\u{E000}'..='\u{F8FF}').contains(&c))
+        {
+            let tag = harfrust::Tag::new(match pos {
+                FontVariantPosition::Sub => b"subs",
+                FontVariantPosition::Super => b"sups",
+            });
+            let enabled = features.iter().rfind(|f| f.tag == tag).is_some_and(|f| f.value != 0);
+            if enabled {
+                let font_ref = font_ref();
+                let data = harfrust::ShaperData::new(&font_ref);
+                let harf_shaper = data.shaper(&font_ref).instance(Some(instance)).build();
+                if !supports_all_variant_positions(
+                    &harf_shaper,
+                    run_text,
+                    pre,
+                    post,
+                    direction,
+                    hb_script,
+                    language.as_ref(),
+                    features,
+                    tag,
+                    options.point_size,
+                ) {
+                    synth_features_buf = features.to_vec();
+                    synth_features_buf.push(harfrust::Feature::new(tag, 0, ..));
+                    y_shift = match pos {
+                        FontVariantPosition::Sub => options.font_size * 0.2,
+                        FontVariantPosition::Super => -options.font_size * 0.35,
+                    };
+                    synth_options_buf = ShapeOptions {
+                        font_size: options.font_size * 0.6,
+                        point_size: options.point_size * 0.6,
+                        language: options.language.clone(),
+                        features: options.features,
+                        variations: options.variations,
+                        face_size_adjust: options.face_size_adjust,
+                        font_size_adjust: None,
+                        variant_position: None,
+                        auto_opsz: false,
+                        language_override: options.language_override,
+                        spacing_trim: options.spacing_trim,
+                        isolated_before: options.isolated_before,
+                        isolated_after: options.isolated_after,
+                        vertical_upright: options.vertical_upright,
+                        preserved_breaks: options.preserved_breaks,
+                    };
+                    (&synth_features_buf[..], &synth_options_buf)
+                } else {
+                    (features, options)
+                }
+            } else {
+                (features, options)
+            }
+        } else {
+            (features, options)
+        };
+
         let mut run_features;
         let mut plan_features;
         let (run_features, plan_features) = match &trim {
@@ -566,6 +734,7 @@ fn shape_segment(
                 Some(metrics),
                 trim.as_ref(),
                 vertical.as_deref(),
+                y_shift,
             );
             Some(())
         });
@@ -666,6 +835,7 @@ fn shape_segment(
             None,
             trim.as_ref(),
             vertical.as_deref(),
+            y_shift,
         );
 
         // The glyphs stay in the cache; the next run gets a new buffer.
@@ -889,6 +1059,54 @@ fn han_font_data(
 /// vertical counterparts (`halt` `vhal`, `chws` `vchw`, `palt` `vpal`, `kern` `vkrn`), so the
 /// metrics and the features that change advances combine (CSS Text 4 `text-spacing-trim` in
 /// vertical lines).
+#[allow(clippy::too_many_arguments)]
+fn supports_all_variant_positions(
+    shaper: &harfrust::Shaper<'_>,
+    run_text: &str,
+    pre: &str,
+    post: &str,
+    direction: harfrust::Direction,
+    script: harfrust::Script,
+    language: Option<&harfrust::Language>,
+    features: &[harfrust::Feature],
+    tag: harfrust::Tag,
+    point_size: f32,
+) -> bool {
+    let mut without = features.to_vec();
+    without.push(harfrust::Feature::new(tag, 0, ..));
+    let shape = |feats: &[harfrust::Feature]| {
+        let mut buffer = harfrust::UnicodeBuffer::new();
+        buffer.reserve(run_text.len());
+        for (i, ch) in run_text.chars().enumerate() {
+            buffer.add(ch, i as u32);
+        }
+        buffer.set_pre_context(pre);
+        buffer.set_post_context(post);
+        buffer.set_direction(direction);
+        buffer.set_script(script);
+        if let Some(lang) = language {
+            buffer.set_language(lang.clone());
+        }
+        shaper.shape(
+            buffer,
+            HarfShapeOptions::new()
+                .features(feats)
+                .point_size(Some(point_size)),
+        )
+    };
+    let with_buf = shape(features);
+    let without_buf = shape(&without);
+    let with_infos = with_buf.glyph_infos();
+    let without_infos = without_buf.glyph_infos();
+    if with_infos.len() != without_infos.len() {
+        return true;
+    }
+    !with_infos
+        .iter()
+        .zip(without_infos.iter())
+        .any(|(a, b)| a.glyph_id == b.glyph_id)
+}
+
 fn vertical_positions(
     shaper: &harfrust::Shaper<'_>,
     run_text: &str,

@@ -209,7 +209,8 @@ pub(crate) fn shape_text<'a, B: Brush>(
                 if style_index != item_style_index {
                     let style = &styles[usize::from(style_index)];
                     split = !nearly_eq(style.font_size, item_style.font_size)
-                        || style.font_size_adjusted != item_style.font_size_adjusted
+                        || style.font_size_adjust != item_style.font_size_adjust
+                        || style.font_variant_position != item_style.font_variant_position
                         || style.auto_optical_size != item_style.auto_optical_size
                         || style.language_override != item_style.language_override
                         || style.locale != item_style.locale
@@ -265,7 +266,9 @@ pub(crate) fn shape_text<'a, B: Brush>(
                         &style_features[item_style_index as usize]
                     },
                     variations: rcx.variations(item_style.font_variations).unwrap_or(&[]),
-                    face_size_adjust: !item_style.font_size_adjusted,
+                    face_size_adjust: item_style.font_size_adjust.is_none(),
+                    font_size_adjust: item_style.font_size_adjust,
+                    variant_position: item_style.font_variant_position,
                     auto_opsz: item_style.auto_optical_size,
                     language_override: item_style.language_override,
                     spacing_trim: spacing_trim(item_style),

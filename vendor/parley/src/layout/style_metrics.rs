@@ -150,21 +150,24 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
                 queried.as_ref()
             }
         };
-        // pyro: a face's `size-adjust` is not applied where `font-size-adjust` sets the size.
-        let unadjusted;
-        let font = match font {
-            Some(font) if style.font_size_adjusted && font.synthesis.size_adjust() != 1.0 => {
-                unadjusted = FontInstance {
-                    font: font.font.clone(),
-                    synthesis: font.synthesis.without_size_adjust(),
-                };
-                Some(&unadjusted)
-            }
-            font => font,
-        };
+        let variations = rcx.variations(style.font_variations).unwrap_or(&[]);
         let font_metrics = font
             .and_then(|font| {
-                let variations = rcx.variations(style.font_variations).unwrap_or(&[]);
+                if let Some(fsa) = style.font_size_adjust {
+                    let scale = parley_engine::font_size_adjust_scale(
+                        font,
+                        style.font_size,
+                        variations,
+                        fsa,
+                    );
+                    let adjusted_size = style.font_size * scale;
+                    let unadjusted = FontInstance {
+                        font: font.font.clone(),
+                        synthesis: font.synthesis.without_size_adjust(),
+                    };
+                    return shaped_run_metrics(shaped_text, &unadjusted, adjusted_size, variations)
+                        .or_else(|| FontMetrics::from_font_instance(&unadjusted, adjusted_size, variations));
+                }
                 shaped_run_metrics(shaped_text, font, style.font_size, variations)
                     .or_else(|| FontMetrics::from_font_instance(font, style.font_size, variations))
             })

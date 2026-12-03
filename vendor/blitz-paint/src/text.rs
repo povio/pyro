@@ -2398,21 +2398,33 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                 _ => glyph_run.style().brush.id,
             };
             let (fake_bold, fake_slant) = synthesis_allowed(doc, synthesis_node);
-            let glyph_xform = synthesis
-                .skew()
-                .filter(|_| fake_slant)
-                .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
+            let skew_angle = synthesis.skew().filter(|_| fake_slant);
             let (transform, glyph_xform) = match vertical {
                 Some(vertical) => {
                     let (shift, upright) = vertical.run_placement(glyph_run, source);
-                    let glyph_xform = match (upright, glyph_xform) {
-                        (Some(upright), Some(skew)) => Some(upright * skew),
-                        (Some(upright), None) => Some(upright),
-                        (None, skew) => skew,
+                    let glyph_xform = match upright {
+                        Some(upright) => {
+                            let skew = skew_angle.map(|angle| {
+                                let ky = angle.to_radians().tan() as f64;
+                                let half = (font_size / 2.0) as f64;
+                                Affine::translate((half, 0.0))
+                                    * Affine::skew(0.0, ky)
+                                    * Affine::translate((-half, 0.0))
+                            });
+                            Some(match skew {
+                                Some(skew) => upright * skew,
+                                None => upright,
+                            })
+                        }
+                        None => skew_angle
+                            .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0)),
                     };
                     (transform * shift, glyph_xform)
                 }
-                None => (transform, glyph_xform),
+                None => (
+                    transform,
+                    skew_angle.map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0)),
+                ),
             };
             let transform = if relative {
                 let (dx, dy) = relative_offset(glyph_run.style().brush.id);
