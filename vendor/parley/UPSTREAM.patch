@@ -1,5 +1,5 @@
 diff --git a/src/analysis.rs b/src/analysis.rs
-index b8ba1a9..9edb3ec 100644
+index b8ba1a9..9abf1ec 100644
 --- a/src/analysis.rs
 +++ b/src/analysis.rs
 @@ -1,6 +1,8 @@
@@ -11,7 +11,15 @@ index b8ba1a9..9edb3ec 100644
  use crate::{Brush, LayoutContext, WhiteSpaceCollapse};
  
  use parley_engine::break_overrides::LineBreakOverrideFn;
-@@ -31,6 +33,9 @@ pub(crate) fn analyze_text<B: Brush>(
+@@ -13,6 +15,7 @@ pub(crate) fn analyze_text<B: Brush>(
+     lcx: &mut LayoutContext<B>,
+     text: &str,
+     base_direction: BaseDirection,
++    plaintext_fallback_rtl: bool,
+     line_break_override: Option<&LineBreakOverrideFn>,
+ ) {
+     let text = if text.is_empty() { " " } else { text };
+@@ -31,6 +34,9 @@ pub(crate) fn analyze_text<B: Brush>(
              word_break: style.word_break,
              line_break: style.line_break,
              language: style.locale,
@@ -21,7 +29,7 @@ index b8ba1a9..9edb3ec 100644
          };
          if line_break != LineBreakConfig::default() {
              match lcx.line_break.last_mut() {
-@@ -50,11 +55,22 @@ pub(crate) fn analyze_text<B: Brush>(
+@@ -50,11 +56,23 @@ pub(crate) fn analyze_text<B: Brush>(
          }
      }
  
@@ -37,6 +45,7 @@ index b8ba1a9..9edb3ec 100644
 +
      let options = AnalysisOptions {
          base_direction,
++        plaintext_fallback_rtl,
          line_break: &lcx.line_break,
          break_spaces: &lcx.break_spaces,
          line_break_override,
@@ -46,10 +55,10 @@ index b8ba1a9..9edb3ec 100644
  }
 diff --git a/src/build_cache.rs b/src/build_cache.rs
 new file mode 100644
-index 0000000..4d84328
+index 0000000..85b24ca
 --- /dev/null
 +++ b/src/build_cache.rs
-@@ -0,0 +1,308 @@
+@@ -0,0 +1,315 @@
 +// Copyright 2026 the Parley Authors
 +// SPDX-License-Identifier: Apache-2.0 OR MIT
 +
@@ -103,6 +112,7 @@ index 0000000..4d84328
 +    scale: u32,
 +    quantize: bool,
 +    base_direction: BaseDirection,
++    plaintext_fallback_rtl: bool,
 +    /// The address of the context's `'static` line-break override, 0 without one.
 +    line_break_override: usize,
 +    runs: Vec<(u16, Range<usize>)>,
@@ -120,6 +130,7 @@ index 0000000..4d84328
 +        scale: f32,
 +        quantize: bool,
 +        base_direction: BaseDirection,
++        plaintext_fallback_rtl: bool,
 +        line_break_override: usize,
 +    ) -> Self {
 +        let styles = style_table
@@ -155,6 +166,7 @@ index 0000000..4d84328
 +            scale: scale.to_bits(),
 +            quantize,
 +            base_direction,
++            plaintext_fallback_rtl,
 +            line_break_override,
 +            runs: style_runs.iter().map(|r| (r.style_index, r.range.clone())).collect(),
 +            span_edges,
@@ -228,12 +240,14 @@ index 0000000..4d84328
 +        scale: f32,
 +        quantize: bool,
 +        base_direction: BaseDirection,
++        plaintext_fallback_rtl: bool,
 +        line_break_override: usize,
 +    ) -> bool {
 +        if self.text != text
 +            || self.scale != scale.to_bits()
 +            || self.quantize != quantize
 +            || self.base_direction != base_direction
++            || self.plaintext_fallback_rtl != plaintext_fallback_rtl
 +            || self.line_break_override != line_break_override
 +            || self.runs.len() != style_runs.len()
 +            || self.span_edges.len() != inline_boxes.len()
@@ -311,6 +325,7 @@ index 0000000..4d84328
 +        scale: f32,
 +        quantize: bool,
 +        base_direction: BaseDirection,
++        plaintext_fallback_rtl: bool,
 +        line_break_override: usize,
 +    ) -> Option<&LayoutData<B>> {
 +        if self.len == 0 {
@@ -338,6 +353,7 @@ index 0000000..4d84328
 +                    scale,
 +                    quantize,
 +                    base_direction,
++                    plaintext_fallback_rtl,
 +                    line_break_override,
 +                )
 +            })
@@ -359,10 +375,22 @@ index 0000000..4d84328
 +    }
 +}
 diff --git a/src/builder.rs b/src/builder.rs
-index 4d5dcf2..23f678d 100644
+index 4d5dcf2..cc20d86 100644
 --- a/src/builder.rs
 +++ b/src/builder.rs
-@@ -35,6 +35,11 @@ impl BuilderOptions<'_> {
+@@ -23,6 +23,7 @@ pub(crate) struct BuilderOptions<'a> {
+     scale: f32,
+     quantize: bool,
+     base_direction: BaseDirection,
++    plaintext_fallback_rtl: bool,
+     line_break_override: Option<&'a LineBreakOverrideFn>,
+ }
+ 
+@@ -32,9 +33,15 @@ impl BuilderOptions<'_> {
+             scale,
+             quantize,
+             base_direction: BaseDirection::Auto,
++            plaintext_fallback_rtl: false,
              line_break_override: None,
          }
      }
@@ -374,7 +402,7 @@ index 4d5dcf2..23f678d 100644
  }
  
  /// Builder for constructing a text layout with ranged attributes.
-@@ -73,6 +78,8 @@ impl<'b, B: Brush> RangedBuilder<'b, B> {
+@@ -73,6 +80,8 @@ impl<'b, B: Brush> RangedBuilder<'b, B> {
              inline_box,
              parent_style_index: 0,
              baseline_offset: 0.,
@@ -383,7 +411,20 @@ index 4d5dcf2..23f678d 100644
          });
      }
  
-@@ -177,6 +184,8 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
+@@ -83,6 +92,12 @@ impl<'b, B: Brush> RangedBuilder<'b, B> {
+         self.options.base_direction = base_direction;
+     }
+ 
++    /// pyro: under [`BaseDirection::Auto`] (`unicode-bidi: plaintext`), whether the first
++    /// paragraph falls back to RTL when it has no strong characters.
++    pub fn set_plaintext_fallback_rtl(&mut self, rtl: bool) {
++        self.options.plaintext_fallback_rtl = rtl;
++    }
++
+     /// Set the callback which will be called as a first provider of line breaking decisions.
+     ///
+     /// See [`LineBreakOverrideFn`] for more details.
+@@ -177,6 +192,8 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
              inline_box,
              parent_style_index: 0,
              baseline_offset: 0.,
@@ -392,7 +433,20 @@ index 4d5dcf2..23f678d 100644
          });
      }
  
-@@ -234,6 +243,11 @@ pub struct TreeBuilder<'a, B: Brush> {
+@@ -187,6 +204,12 @@ impl<'b, B: Brush> StyleRunBuilder<'b, B> {
+         self.options.base_direction = base_direction;
+     }
+ 
++    /// pyro: under [`BaseDirection::Auto`] (`unicode-bidi: plaintext`), whether the first
++    /// paragraph falls back to RTL when it has no strong characters.
++    pub fn set_plaintext_fallback_rtl(&mut self, rtl: bool) {
++        self.options.plaintext_fallback_rtl = rtl;
++    }
++
+     /// Set the callback which will be called as a first provider of line breaking decisions.
+     ///
+     /// See [`LineBreakOverrideFn`] for more details.
+@@ -234,6 +257,11 @@ pub struct TreeBuilder<'a, B: Brush> {
  }
  
  impl<'b, B: Brush> TreeBuilder<'b, B> {
@@ -404,7 +458,7 @@ index 4d5dcf2..23f678d 100644
      pub fn push_style_span(&mut self, style: TextStyle<'_, '_, B>) {
          let resolved = self
              .lcx
-@@ -242,6 +256,21 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
+@@ -242,6 +270,21 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
          self.lcx.tree_style_builder.push_style_span(resolved);
      }
  
@@ -426,7 +480,7 @@ index 4d5dcf2..23f678d 100644
      pub fn push_style_modification_span<'s, 'iter>(
          &mut self,
          properties: impl IntoIterator<Item = &'iter StyleProperty<'s, B>>,
-@@ -266,6 +295,34 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
+@@ -266,6 +309,34 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
          self.lcx.tree_style_builder.push_text(text);
      }
  
@@ -461,7 +515,7 @@ index 4d5dcf2..23f678d 100644
      /// Returns the pushed text so far, after whitespace processing, but excluding any trailing
      /// collapsible whitespace.
      ///
-@@ -284,10 +341,19 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
+@@ -284,10 +355,19 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
          self.lcx.tree_style_builder.has_pending_whitespace()
      }
  
@@ -484,7 +538,7 @@ index 4d5dcf2..23f678d 100644
          }
  
          // TODO: arrange type better here to factor out the index
-@@ -297,7 +363,27 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
+@@ -297,7 +377,27 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
              inline_box,
              parent_style_index,
              baseline_offset: 0.,
@@ -512,7 +566,20 @@ index 4d5dcf2..23f678d 100644
      }
  
      /// Sets the paragraph's base direction.
-@@ -315,12 +401,9 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
+@@ -307,6 +407,12 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
+         self.options.base_direction = base_direction;
+     }
+ 
++    /// pyro: under [`BaseDirection::Auto`] (`unicode-bidi: plaintext`), whether the first
++    /// paragraph falls back to RTL when it has no strong characters.
++    pub fn set_plaintext_fallback_rtl(&mut self, rtl: bool) {
++        self.options.plaintext_fallback_rtl = rtl;
++    }
++
+     /// Set the callback which will be called as a first provider of line breaking decisions.
+     ///
+     /// See [`LineBreakOverrideFn`] for more details.
+@@ -315,12 +421,9 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
      }
  
      #[inline]
@@ -527,7 +594,7 @@ index 4d5dcf2..23f678d 100644
  
          // Call generic layout builder method
          build_into_layout(layout, &text, self.lcx, self.fcx, self.options);
-@@ -334,6 +417,22 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
+@@ -334,6 +437,22 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
          let text = self.build_into(&mut layout);
          (layout, text)
      }
@@ -550,7 +617,7 @@ index 4d5dcf2..23f678d 100644
  }
  
  fn build_into_layout<B: Brush>(
-@@ -355,6 +454,48 @@ fn build_into_layout<B: Brush>(
+@@ -355,10 +474,54 @@ fn build_into_layout<B: Brush>(
          "at least one style run is required"
      );
  
@@ -582,6 +649,7 @@ index 4d5dcf2..23f678d 100644
 +            options.scale,
 +            options.quantize,
 +            options.base_direction,
++            options.plaintext_fallback_rtl,
 +            lbo,
 +        )
 +    {
@@ -599,7 +667,12 @@ index 4d5dcf2..23f678d 100644
      crate::analysis::analyze_text(
          lcx,
          text,
-@@ -366,6 +507,7 @@ fn build_into_layout<B: Brush>(
+         options.base_direction,
++        options.plaintext_fallback_rtl,
+         options.line_break_override,
+     );
+ 
+@@ -366,6 +529,7 @@ fn build_into_layout<B: Brush>(
      layout.data.scale = options.scale;
      layout.data.quantize = options.quantize;
      layout.data.base_level = lcx.analysis.paragraph_level();
@@ -607,7 +680,7 @@ index 4d5dcf2..23f678d 100644
      layout.data.text_len = text.len();
  
      // Characters not covered by any style run (e.g. the space substituted for empty text during
-@@ -386,13 +528,40 @@ fn build_into_layout<B: Brush>(
+@@ -386,13 +550,40 @@ fn build_into_layout<B: Brush>(
          .data
          .styles
          .extend(lcx.style_table.iter().map(|s| s.as_layout_style()));
@@ -649,7 +722,7 @@ index 4d5dcf2..23f678d 100644
  
      {
          super::shape::shape_text(
-@@ -406,6 +575,7 @@ fn build_into_layout<B: Brush>(
+@@ -406,6 +597,7 @@ fn build_into_layout<B: Brush>(
              text,
              layout,
              &lcx.analysis_data_sources,
@@ -657,7 +730,7 @@ index 4d5dcf2..23f678d 100644
          );
      }
  
-@@ -415,13 +585,162 @@ fn build_into_layout<B: Brush>(
+@@ -415,13 +607,163 @@ fn build_into_layout<B: Brush>(
          fcx,
          &lcx.style_table,
          &layout.data.shaped_text,
@@ -747,6 +820,7 @@ index 4d5dcf2..23f678d 100644
 +            options.scale,
 +            options.quantize,
 +            options.base_direction,
++            options.plaintext_fallback_rtl,
 +            lbo,
 +        );
 +        lcx.build_cache.insert(key, &layout.data);
@@ -9003,7 +9077,7 @@ index 0000000..8391b3c
 +    }
 +}
 diff --git a/src/style/mod.rs b/src/style/mod.rs
-index d9977df..961857e 100644
+index d9977df..6acb944 100644
 --- a/src/style/mod.rs
 +++ b/src/style/mod.rs
 @@ -20,6 +20,7 @@ pub use font::{
@@ -9172,7 +9246,7 @@ index d9977df..961857e 100644
  /// The height that this text takes up. The default is `MetricsRelative(1.0)`, which is the given
  /// font's preferred line height.
  #[derive(Debug, Clone, Copy, PartialEq)]
-@@ -89,15 +241,32 @@ impl LineHeight {
+@@ -89,15 +241,29 @@ impl LineHeight {
  
      /// The line height in layout units for text set in a font with `metrics` at `font_size`.
      ///
@@ -9204,14 +9278,11 @@ index d9977df..961857e 100644
 -            Self::MetricsRelative(value) if quantize => {
 -                (metrics.ascent.round() + metrics.descent.round() + metrics.leading.round()) * value
 +            Self::MetricsRelative(value) if quantum > 0. => {
-+                (round_to(metrics.ascent, quantum)
-+                    + round_to(metrics.descent, quantum)
-+                    + round_to(metrics.leading, quantum))
-+                    * value
++                round_to(metrics.ascent + metrics.descent + metrics.leading, quantum) * value
              }
              Self::MetricsRelative(value) => {
                  (metrics.ascent + metrics.descent + metrics.leading) * value
-@@ -106,6 +275,11 @@ impl LineHeight {
+@@ -106,6 +272,11 @@ impl LineHeight {
      }
  }
  
@@ -9223,7 +9294,7 @@ index d9977df..961857e 100644
  /// Which reference of a span (or [`InlineBox`]) is aligned with the same reference of its
  /// *parent* span (the enclosing style span, or the root style for top-level content). Mirrors the
  /// CSS `alignment-baseline` property.
-@@ -123,6 +297,42 @@ pub enum AlignmentBaseline {
+@@ -123,6 +294,42 @@ pub enum AlignmentBaseline {
      /// Align the vertical midpoint of the box with the parent span's baseline plus half the
      /// x-height of the parent.
      Middle,
@@ -9266,7 +9337,7 @@ index d9977df..961857e 100644
  }
  
  /// A shift applied to a span (or [`InlineBox`]) after [`AlignmentBaseline`] alignment. Mirrors
-@@ -138,6 +348,10 @@ pub enum AlignmentBaseline {
+@@ -138,6 +345,10 @@ pub enum AlignmentBaseline {
  pub enum BaselineShift {
      /// Raise the box by the given distance (in layout units). Negative values lower it.
      Length(f32),
@@ -9277,7 +9348,7 @@ index d9977df..961857e 100644
      /// Lower the box to the proper position for subscripts of the parent span.
      Sub,
      /// Raise the box to the proper position for superscripts of the parent span.
-@@ -206,7 +420,8 @@ impl VerticalAlign {
+@@ -206,7 +417,8 @@ impl VerticalAlign {
      pub(crate) fn nearly_eq(self, other: Self) -> bool {
          self.alignment == other.alignment
              && match (self.shift, other.shift) {
@@ -9287,7 +9358,7 @@ index d9977df..961857e 100644
                  (a, b) => a == b,
              }
      }
-@@ -217,6 +432,10 @@ impl VerticalAlign {
+@@ -217,6 +429,10 @@ impl VerticalAlign {
                  shift: BaselineShift::Length(value * scale),
                  ..self
              },
@@ -9298,7 +9369,7 @@ index d9977df..961857e 100644
              _ => self,
          }
      }
-@@ -277,6 +496,47 @@ pub enum StyleProperty<'a, B: Brush> {
+@@ -277,6 +493,47 @@ pub enum StyleProperty<'a, B: Brush> {
      TextWrapMode(TextWrapMode),
      /// Whitespace collapsing and hanging behavior.
      WhiteSpaceCollapse(WhiteSpaceCollapse),
@@ -9346,7 +9417,7 @@ index d9977df..961857e 100644
  }
  
  /// Unresolved styles.
-@@ -334,6 +594,112 @@ pub struct TextStyle<'family, 'settings, B: Brush> {
+@@ -334,6 +591,112 @@ pub struct TextStyle<'family, 'settings, B: Brush> {
      pub text_wrap_mode: TextWrapMode,
      /// Whitespace collapsing and hanging behavior.
      pub white_space_collapse: WhiteSpaceCollapse,
@@ -9459,7 +9530,7 @@ index d9977df..961857e 100644
  }
  
  impl<B: Brush> Default for TextStyle<'static, 'static, B> {
-@@ -365,6 +731,27 @@ impl<B: Brush> Default for TextStyle<'static, 'static, B> {
+@@ -365,6 +728,27 @@ impl<B: Brush> Default for TextStyle<'static, 'static, B> {
              overflow_wrap: OverflowWrap::default(),
              text_wrap_mode: TextWrapMode::default(),
              white_space_collapse: WhiteSpaceCollapse::default(),

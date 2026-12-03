@@ -71,6 +71,10 @@ pub struct AnalysisOptions<'a> {
     /// Defaults to [`BaseDirection::Auto`], which infers the direction from the text.
     pub base_direction: BaseDirection,
 
+    /// pyro: under [`BaseDirection::Auto`] (`unicode-bidi: plaintext`), whether the first
+    /// paragraph falls back to RTL when it has no strong characters (CSS Writing Modes 3 § 2.3).
+    pub plaintext_fallback_rtl: bool,
+
     /// Line breaking configuration for ranges of the source text.
     ///
     /// Ranges must be sorted and non-overlapping, and must start and end on character boundaries of

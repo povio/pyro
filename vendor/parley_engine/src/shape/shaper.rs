@@ -673,7 +673,7 @@ fn shape_segment(
 
         let mut run_features;
         let mut plan_features;
-        let (run_features, plan_features) = match &trim {
+        let (mut run_features_slice, mut plan_features_slice) = match &trim {
             Some(trim) if trim.trimmed().next().is_some() => {
                 let halt = harfrust::Tag::new(b"halt");
                 run_features = features.to_vec();
@@ -691,6 +691,27 @@ fn shape_segment(
             }
             _ => (features, features),
         };
+        let mut vkrn_run_features;
+        let mut vkrn_plan_features;
+        if options.vertical_upright && !segment.bidi_level.is_rtl() {
+            let kern = harfrust::Tag::new(b"kern");
+            let vkrn = harfrust::Tag::new(b"vkrn");
+            let has_vkrn = run_features_slice.iter().any(|f| f.tag == vkrn);
+            let kern_val = run_features_slice.iter().rev().find(|f| f.tag == kern).map(|f| f.value);
+            vkrn_run_features = run_features_slice.to_vec();
+            vkrn_plan_features = plan_features_slice.to_vec();
+            if !has_vkrn {
+                let vkrn_feat = harfrust::Feature::new(vkrn, kern_val.unwrap_or(1), ..);
+                vkrn_run_features.push(vkrn_feat);
+                vkrn_plan_features.push(vkrn_feat);
+            }
+            let kern_off = harfrust::Feature::new(kern, 0, ..);
+            vkrn_run_features.push(kern_off);
+            vkrn_plan_features.push(kern_off);
+            run_features_slice = &vkrn_run_features[..];
+            plan_features_slice = &vkrn_plan_features[..];
+        }
+        let (run_features, plan_features) = (run_features_slice, plan_features_slice);
 
         // pyro: an upright item in a font with vertical metrics, shaped top to bottom too.
         let vertical = (options.vertical_upright && !segment.bidi_level.is_rtl())
