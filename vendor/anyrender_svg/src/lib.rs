@@ -187,8 +187,10 @@ pub fn has_blend_modes(svg: &usvg::Tree) -> bool {
             usvg::Node::Group(child) => {
                 child.blend_mode() != usvg::BlendMode::Normal
                     || render::compose_marker(child.id()).is_some()
+                    || render::backdrop_marker(child.id()).is_some()
                     || group(child)
             }
+            usvg::Node::Path(path) => render::backdrop_marker(path.id()).is_some(),
             usvg::Node::Image(image) => match image.kind() {
                 usvg::ImageKind::SVG(tree) => group(tree.root()),
                 _ => false,

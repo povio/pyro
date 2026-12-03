@@ -902,7 +902,7 @@ fn bind_inline_rasters(source: &[u8], page: &pyro_raster::PageRasters) -> Result
     let mut pos = 0;
     let mut handles = Vec::new();
     let mut output_charge = None;
-    for node in doc.descendants().filter(|node| node.is_element() && node.tag_name().namespace() == Some("http://www.w3.org/2000/svg") && matches!(node.tag_name().name(), "image" | "feImage")) {
+    for node in doc.descendants().filter(|node| node.is_element() && matches!(node.tag_name().namespace(), None | Some("http://www.w3.org/2000/svg")) && matches!(node.tag_name().name(), "image" | "feImage")) {
         for href in node.attributes().filter(|attr| attr.name() == "href" && matches!(attr.namespace(), None | Some("http://www.w3.org/1999/xlink"))) {
             let range = href.range_value();
             if range.start < pos || range.len() < prefix.len() + 20 { continue; }

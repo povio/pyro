@@ -781,6 +781,33 @@ fn in_group_container(node: &Node) -> bool {
         && matches!(&*parent.name.local, "svg" | "g" | "a" | "symbol" | "defs" | "mask" | "pattern" | "marker")
 }
 
+/// Encodes a CSS `backdrop-filter` list on an SVG element into a group id suffix for `anyrender_svg`.
+fn svg_backdrop_marker(filters: &[style::values::computed::Filter]) -> Option<String> {
+    use style::values::computed::Filter as F;
+    if filters.is_empty() {
+        return None;
+    }
+    let mut out = String::new();
+    for filter in filters {
+        if !out.is_empty() {
+            out.push('+');
+        }
+        match filter {
+            F::Blur(r) => { let _ = write!(out, "b:{}", num(f64::from(r.px()))); }
+            F::Brightness(a) => { let _ = write!(out, "br:{}", num(f64::from(a.0))); }
+            F::Contrast(a) => { let _ = write!(out, "c:{}", num(f64::from(a.0))); }
+            F::Grayscale(a) => { let _ = write!(out, "g:{}", num(f64::from(a.0))); }
+            F::HueRotate(a) => { let _ = write!(out, "h:{}", num(f64::from(a.degrees()))); }
+            F::Invert(a) => { let _ = write!(out, "i:{}", num(f64::from(a.0))); }
+            F::Opacity(a) => { let _ = write!(out, "o:{}", num(f64::from(a.0))); }
+            F::Saturate(a) => { let _ = write!(out, "sa:{}", num(f64::from(a.0))); }
+            F::Sepia(a) => { let _ = write!(out, "se:{}", num(f64::from(a.0))); }
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
 /// An element's own fill (or stroke) as usvg reads it: from author CSS (which is written for it)
 /// or else its attribute; `Some(None)` for `none`, `Some(Some(alpha))` for a paint (its colour's
 /// alpha, 1 for others), `None` when it has none of its own (it inherits).
@@ -2011,8 +2038,17 @@ impl<'a> Writer<'a> {
                     .vector_effect
                     .contains(style::values::specified::svg::VectorEffect::NON_SCALING_STROKE)
             });
+        let backdrop_filter = if is_svg && !is_root && in_group_container(node) {
+            styles.as_ref().and_then(|style| svg_backdrop_marker(&style.get_effects().backdrop_filter.0))
+        } else {
+            None
+        };
         if let Some(clip) = &marker_clip {
             let _ = write!(self.out, "<g clip-path=\"url(#{clip})\">");
+        }
+        if let Some(ops) = &backdrop_filter {
+            let id = self.new_id("backdrop");
+            let _ = write!(self.out, "<g id=\"__pyro_backdrop_{ops}_{}\">", &id["__pyro_backdrop_".len()..]);
         }
         if plus_lighter {
             let id = self.new_id("compose");
@@ -2336,6 +2372,9 @@ impl<'a> Writer<'a> {
             self.out.push_str("</g>");
         }
         if plus_lighter {
+            self.out.push_str("</g>");
+        }
+        if backdrop_filter.is_some() {
             self.out.push_str("</g>");
         }
         if marker_clip.is_some() {

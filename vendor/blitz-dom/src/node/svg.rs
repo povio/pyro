@@ -496,6 +496,8 @@ impl crate::BaseDocument {
         }
         let root = root?;
         let source = self.with_svg_sprites(root.svg_source());
+        let source = with_root_attrs(&source, &[("width", "100%".to_string()), ("height", "100%".to_string())])
+            .unwrap_or(source);
         // pyro: `content` in a group anyrender_svg knows a box's reference by (its masks of
         // opaque shapes are drawn as the shapes).
         let document = format!(

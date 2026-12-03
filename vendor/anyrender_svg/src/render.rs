@@ -130,6 +130,18 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
 
                 let local_transform = transform;
                 let transform = global_transform * local_transform;
+                let backdrop = backdrop_marker(path.id());
+                if let Some(backdrop) = backdrop {
+                    scene.push_layer(
+                        Fill::NonZero,
+                        BlendMode::default(),
+                        1.0,
+                        transform,
+                        &local_path,
+                        None,
+                        Some(std::sync::Arc::new(backdrop)),
+                    );
+                }
                 match path.paint_order() {
                     usvg::PaintOrder::FillAndStroke => {
                         fill(
@@ -173,6 +185,9 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                             ctx,
                         );
                     }
+                }
+                if backdrop_marker(path.id()).is_some() {
+                    scene.pop_layer();
                 }
             }
             usvg::Node::Image(img) => {
@@ -286,6 +301,36 @@ pub(crate) fn compose_marker(id: &str) -> Option<Compose> {
     })
 }
 
+/// Parses a CSS `backdrop-filter` marker (`__pyro_backdrop_<ops>_<num>`) written by `blitz-dom`.
+pub(crate) fn backdrop_marker(id: &str) -> Option<anyrender::filters::Filter> {
+    use anyrender::filters::color_transformation::ColorMatrix;
+    use anyrender::filters::{Filter, FilterEffect};
+    let rest = id.strip_prefix("__pyro_backdrop_")?;
+    let (ops, _) = rest.rsplit_once('_')?;
+    let mut effects = Vec::new();
+    for part in ops.split('+') {
+        let (kind, val) = part.split_once(':')?;
+        let v: f32 = val.parse().ok()?;
+        let cm = |m: [f32; 20]| FilterEffect::ColorMatrix(ColorMatrix(m));
+        let effect = match kind {
+            "b" => FilterEffect::blur(v),
+            "br" => cm([v, 0.0, 0.0, 0.0, 0.0, 0.0, v, 0.0, 0.0, 0.0, 0.0, 0.0, v, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0]),
+            "c" => {
+                let t = -0.5 * v + 0.5;
+                cm([v, 0.0, 0.0, 0.0, t, 0.0, v, 0.0, 0.0, t, 0.0, 0.0, v, 0.0, t, 0.0, 0.0, 0.0, 1.0, 0.0])
+            }
+            "i" => {
+                let s = 1.0 - 2.0 * v;
+                cm([s, 0.0, 0.0, 0.0, v, 0.0, s, 0.0, 0.0, v, 0.0, 0.0, s, 0.0, v, 0.0, 0.0, 0.0, 1.0, 0.0])
+            }
+            "o" => cm([1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, v, 0.0]),
+            _ => return None,
+        };
+        effects.push(effect);
+    }
+    (!effects.is_empty()).then(|| Filter::linear_list(effects.into_iter()))
+}
+
 /// pyro: a group with its clip path, mask, opacity and blend mode, applied in
 /// that order (as resvg does) to its rendered children: a clip path with one
 /// shape is a clip layer; any other clip path and every mask is a `DestIn`
@@ -310,6 +355,25 @@ fn render_group_node<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
         return with_non_scaling_stroke(true, || {
             render_group_node(scene, g, base, transform, global_transform, error_handler, ctx)
         });
+    }
+    if let Some(backdrop) = backdrop_marker(g.id()) {
+        if let Some(clip) = g.bounding_box().to_non_zero_rect().map(to_rect) {
+            let ts = global_transform * transform;
+            scene.push_layer(
+                Fill::NonZero,
+                BlendMode::default(),
+                1.0,
+                ts,
+                &clip,
+                None,
+                Some(std::sync::Arc::new(backdrop)),
+            );
+            render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx);
+            scene.pop_layer();
+        } else {
+            render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx);
+        }
+        return;
     }
     match compose_marker(g.id()) {
         Some(compose) if compose != Compose::SrcOver => {
@@ -1052,7 +1116,8 @@ fn fill_mask_shapes<S: PaintScene>(
                         && g.filters().is_empty()
                         && g.blend_mode() == usvg::BlendMode::Normal
                         && !g.isolate()
-                        && compose_marker(g.id()).is_none();
+                        && compose_marker(g.id()).is_none()
+                        && backdrop_marker(g.id()).is_none();
                     if !plain {
                         return false;
                     }
