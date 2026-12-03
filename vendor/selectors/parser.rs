@@ -3554,10 +3554,12 @@ where
     // Note: The spec defines ":has-allowed pseudo-element," but there's no
     // pseudo-element defined as such at the moment.
     // https://w3c.github.io/csswg-drafts/selectors-4/#has-allowed-pseudo-element
+    // pyro: its arguments are relative selectors, combinators and all, also in a compound
+    // (`:host(:has(section h1))`, WPT css-shadow host-has-002).
     let inner = SelectorList::parse_with_state(
         parser,
         input,
-        state
+        (state - SelectorParsingState::DISALLOW_COMBINATORS)
             | SelectorParsingState::SKIP_DEFAULT_NAMESPACE
             | SelectorParsingState::DISALLOW_PSEUDOS
             | SelectorParsingState::DISALLOW_RELATIVE_SELECTOR,
