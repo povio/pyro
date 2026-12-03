@@ -147,11 +147,11 @@ pub(super) fn align_and_position_item(
     // The horizontal axis is the inline axis (Taffy only supports horizontal-tb); the vertical
     // (block) axis resolves them to plain start/end.
     let resolve_flow = |alignment: AlignSelf, reversed: bool| match alignment.keyword {
-        AlignItemsKeyword::FlowStart => AlignSelf {
+        AlignItemsKeyword::FlowStart | AlignItemsKeyword::FlexStart => AlignSelf {
             keyword: if reversed { AlignItemsKeyword::End } else { AlignItemsKeyword::Start },
             safety: alignment.safety,
         },
-        AlignItemsKeyword::FlowEnd => AlignSelf {
+        AlignItemsKeyword::FlowEnd | AlignItemsKeyword::FlexEnd => AlignSelf {
             keyword: if reversed { AlignItemsKeyword::Start } else { AlignItemsKeyword::End },
             safety: alignment.safety,
         },
