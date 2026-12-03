@@ -1284,9 +1284,14 @@ impl Browser {
             }
         };
         drop(state);
-        if rendered && matches!(source, Source::None) {
+        let source = if rendered && matches!(source, Source::None) {
             object_without_url_csp(&bindings, node, &base, pyro_net::csp::RequestDest::Object);
-        }
+            // Fallback for a rendered `<object>` with no/empty `data`: fire `error` (Firefox behavior;
+            // WPT editing/crashtests/inserthorizontalrule-in-textarea-in-editor-and-undo-on-error-events.html).
+            Source::Invalid
+        } else {
+            source
+        };
         self.fetch_for_load_event(page, node, &bindings, loader, base, loaded, source, false, 0, ResourceKind::Object);
     }
 
