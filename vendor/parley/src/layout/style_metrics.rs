@@ -220,7 +220,11 @@ pub(crate) fn resolve_style_metrics<B: Brush>(
             metrics.parent = index as u16;
             metrics.baseline_offset = 0.;
             metrics.exact_baseline_offset = 0.;
-            metrics.aligned_subtree_root = 0;
+            metrics.aligned_subtree_root = if index > 0 && style.vertical_align.is_line_relative() {
+                index as u16
+            } else {
+                0
+            };
         } else {
             let parent_index = usize::from(style.parent);
             debug_assert!(

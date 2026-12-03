@@ -211,6 +211,29 @@ impl ElementCx<'_, '_> {
             use kurbo::Shape as _;
             path.extend(legend.scale_from_origin(self.scale).path_elements(0.1));
         }
+        // pyro: `overflow` on a table clips its grid box, not its captions (CSS Tables 3; WPT
+        // css-tables `overflow-hidden-table`).
+        if let blitz_dom::node::SpecialElementData::TableRoot(table) = &self.element.special_data
+            && !style.get_box().used_containment().contains(style::values::computed::Contain::PAINT)
+            && table.grid_box.borrow().is_some()
+        {
+            use kurbo::Shape as _;
+            let dom = self.context.dom.as_ref();
+            for &child_id in self.node.children.iter() {
+                if let Some(child) = dom.get_node(child_id)
+                    && child.primary_styles().is_some_and(|s| {
+                        s.clone_display().outside() == style::values::specified::box_::DisplayOutside::TableCaption
+                    })
+                {
+                    let layout = child.final_layout();
+                    let rect = kurbo::Rect::from_origin_size(
+                        (f64::from(layout.location.x), f64::from(layout.location.y)),
+                        (f64::from(layout.size.width), f64::from(layout.size.height)),
+                    );
+                    path.extend(rect.scale_from_origin(self.scale).path_elements(0.1));
+                }
+            }
+        }
         path
     }
 

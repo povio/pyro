@@ -619,6 +619,9 @@ fn apply_first_line<B: Brush>(
                 ResolvedProperty::WordSpacing(value) if style.word_spacing == root.word_spacing => {
                     copy.word_spacing = *value;
                 }
+                ResolvedProperty::VerticalAlign(value) if style.vertical_align == root.vertical_align => {
+                    copy.vertical_align = *value;
+                }
                 _ => {}
             }
         }

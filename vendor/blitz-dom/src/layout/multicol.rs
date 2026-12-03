@@ -2621,7 +2621,10 @@ impl LayoutPassState<'_> {
         }
         if let Some(width) = multicol.width {
             min = min.min(width);
-            max = max.max(width).max(min);
+            // pyro: with `column-count: auto` the container is one column of `column-width`
+            // when sized to its max-content width, whatever its content's (Chromium; WPT
+            // css-multicol `multicol-width-005` case 1); with a count, the wider of the two.
+            max = if multicol.count.is_none() { width } else { max.max(width) }.max(min);
         }
         let count = multicol.count.unwrap_or(1) as f32;
         let gaps = multicol.gap(None) * (count - 1.0);
