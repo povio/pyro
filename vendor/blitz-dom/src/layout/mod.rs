@@ -4257,7 +4257,7 @@ impl LayoutPassState<'_> {
             box_style.display.outside() == DisplayOutside::Block
                 && matches!(
                     box_style.display.inside(),
-                    DisplayInside::Flow | DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid
+                    DisplayInside::Flow | DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
                 )
                 && !box_style.position.is_absolutely_positioned()
                 && box_style.float == style::computed_values::float::T::None
@@ -4826,7 +4826,13 @@ impl taffy::LayoutGridContainer for LayoutPassState<'_> {
         let parent = node.layout_parent.get()?;
         let parent_is_grid = self.nodes[parent]
             .primary_styles()
-            .is_some_and(|style| style.clone_display().inside() == style::values::specified::box_::DisplayInside::Grid);
+            .is_some_and(|style| {
+                matches!(
+                    style.clone_display().inside(),
+                    style::values::specified::box_::DisplayInside::Grid
+                        | style::values::specified::box_::DisplayInside::GridLanes
+                )
+            });
         if !parent_is_grid {
             return None;
         }
@@ -5128,7 +5134,7 @@ impl BaseDocument {
             .is_some_and(|parent| {
                 matches!(
                     parent.get_box().display.inside(),
-                    DisplayInside::TableCell | DisplayInside::Flex | DisplayInside::Grid
+                    DisplayInside::TableCell | DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
                 )
             });
         matches!(box_style.display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot)

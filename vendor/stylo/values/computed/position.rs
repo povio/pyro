@@ -22,7 +22,7 @@ use crate::values::generics::position::{
 };
 pub use crate::values::specified::position::{
     AnchorName, BoxSizing, FrameSizing, DashedIdentAndOrTryTactic, FlexDirection, FlexWrap, GridAutoFlow,
-    GridTemplateAreas, ObjectFit, PositionAnchor, PositionArea, PositionAreaAxis,
+    GridLanesDirection, GridLanesPack, GridTemplateAreas, ObjectFit, PositionAnchor, PositionArea, PositionAreaAxis,
     PositionAreaKeyword, PositionAreaType, PositionTryFallbacks, PositionTryFallbacksTryTactic,
     PositionTryFallbacksTryTacticKeyword, PositionTryOrder, PositionVisibility, ScopedName,
 };

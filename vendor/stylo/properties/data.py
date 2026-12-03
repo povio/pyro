@@ -717,6 +717,8 @@ class Longhand(Property):
                 "FontVariantLigatures",
                 "FontVariantNumeric",
                 "GridAutoFlow",
+                "GridLanesDirection",
+                "GridLanesPack",
                 "ImageDecoding",
                 "ImageAnimation",
                 "ImageRendering",

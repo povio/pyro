@@ -101,7 +101,7 @@ pub use self::percentage::{NoCalcPercentage, NonNegativePercentage, Percentage};
 pub type TextAdjustment = super::generics::text::GenericTextAdjustment<NonNegativePercentage>;
 pub use self::position::{
     AnchorFunction, AnchorName, AnchorNameIdent, AspectRatio, BoxSizing, FrameSizing, FlexDirection, FlexWrap,
-    GridAutoFlow, GridTemplateAreas, Inset, ObjectFit, Position, PositionAnchor,
+    GridAutoFlow, GridLanesDirection, GridLanesPack, GridTemplateAreas, Inset, ObjectFit, Position, PositionAnchor,
     PositionAnchorKeyword, PositionArea, PositionAreaKeyword, PositionComponent, PositionOrAuto,
     PositionTryFallbacks, PositionTryOrder, PositionVisibility, ScopedName, ZIndex,
 };

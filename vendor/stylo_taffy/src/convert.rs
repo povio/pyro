@@ -302,9 +302,9 @@ pub fn fieldset_display(input: stylo::Display) -> stylo::Display {
     use stylo::{DisplayInside, DisplayOutside};
     match (input.outside(), input.inside()) {
         (DisplayOutside::None, _) => input,
-        (DisplayOutside::Inline, DisplayInside::Flex | DisplayInside::Grid) => input,
+        (DisplayOutside::Inline, DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes) => input,
         (DisplayOutside::Inline, _) => stylo::Display::InlineBlock,
-        (DisplayOutside::Block, DisplayInside::Flex | DisplayInside::Grid | DisplayInside::Flow | DisplayInside::FlowRoot) => input,
+        (DisplayOutside::Block, DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes | DisplayInside::Flow | DisplayInside::FlowRoot) => input,
         _ => stylo::Display::Block,
     }
 }
@@ -327,6 +327,9 @@ pub fn display(input: stylo::Display) -> taffy::Display {
         stylo::DisplayInside::Flex => taffy::Display::Flex,
         #[cfg(feature = "grid")]
         stylo::DisplayInside::Grid => taffy::Display::Grid,
+        // pyro: a grid lanes container (css-grid-3) is a grid container (`GridContainerStyle::grid_lanes`)
+        #[cfg(feature = "grid")]
+        stylo::DisplayInside::GridLanes => taffy::Display::Grid,
         #[cfg(feature = "block")]
         stylo::DisplayInside::Flow => taffy::Display::Block,
         #[cfg(feature = "block")]
@@ -582,8 +585,8 @@ pub fn content_alignment(
         stylo::AlignFlags::FLEX_END => taffy::AlignContent::FLEX_END,
         // pyro: `flow-start`/`flow-end` are `flex-start`/`flex-end` in a flex container and `start`/`end`
         // elsewhere, as Taffy's `FLEX_START`/`FLEX_END` are outside flex layout
-        stylo::AlignFlags::FLOW_START => taffy::AlignContent::FLEX_START,
-        stylo::AlignFlags::FLOW_END => taffy::AlignContent::FLEX_END,
+        stylo::AlignFlags::FLOW_START => taffy::AlignContent::FLOW_START,
+        stylo::AlignFlags::FLOW_END => taffy::AlignContent::FLOW_END,
         stylo::AlignFlags::CENTER => taffy::AlignContent::CENTER,
         stylo::AlignFlags::SPACE_BETWEEN => taffy::AlignContent::SPACE_BETWEEN,
         stylo::AlignFlags::SPACE_AROUND => taffy::AlignContent::SPACE_AROUND,
@@ -695,8 +698,8 @@ pub fn item_alignment(input: stylo::AlignFlags, is_horiz_rtl: bool) -> Option<ta
         stylo::AlignFlags::FLEX_START => taffy::AlignItems::FLEX_START,
         stylo::AlignFlags::FLEX_END => taffy::AlignItems::FLEX_END,
         // pyro: as `flex-start`/`flex-end` (see `content_alignment`)
-        stylo::AlignFlags::FLOW_START => taffy::AlignItems::FLEX_START,
-        stylo::AlignFlags::FLOW_END => taffy::AlignItems::FLEX_END,
+        stylo::AlignFlags::FLOW_START => taffy::AlignItems::FLOW_START,
+        stylo::AlignFlags::FLOW_END => taffy::AlignItems::FLOW_END,
         stylo::AlignFlags::SELF_START => taffy::AlignItems::SELF_START,
         stylo::AlignFlags::SELF_END => taffy::AlignItems::SELF_END,
         stylo::AlignFlags::START => taffy::AlignItems::START,

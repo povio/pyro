@@ -1431,6 +1431,42 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridContainerStyle for TaffyStylo
         self.inline_item_alignment((self.style.get_position().justify_items.computed.0).0)
             .unwrap_or(taffy::AlignItems::NORMAL)
     }
+
+    /// pyro: `display: grid-lanes` (css-grid-3): its orientation from `grid-lanes-direction`, else from the
+    /// templates (rows when `grid-template-columns` is `none` and `grid-template-rows` is not), its
+    /// `fit-tolerance` (`normal` is `1em`), `dense` packing and reversed directions.
+    fn grid_lanes(&self) -> Option<taffy::GridLanes> {
+        use style::values::computed::length::FitTolerance;
+        use style::values::specified::position::{GridLanesDirection, GridLanesPack};
+        if self.effective_display().inside() != stylo::DisplayInside::GridLanes {
+            return None;
+        }
+        let position = self.style.get_position();
+        let direction = position.grid_lanes_direction;
+        let rows = if direction.contains(GridLanesDirection::ROW) {
+            true
+        } else if direction.contains(GridLanesDirection::COLUMN) {
+            false
+        } else {
+            matches!(position.grid_template_columns, stylo::GenericGridTemplateComponent::None)
+                && !matches!(position.grid_template_rows, stylo::GenericGridTemplateComponent::None)
+        };
+        let tolerance = match &self.style.get_box().fit_tolerance {
+            FitTolerance::Normal => Some(taffy::LengthPercentage::length(
+                self.style.get_font().font_size.computed_size().px(),
+            )),
+            FitTolerance::LengthPercentage(value) => Some(convert::length_percentage(&value.0)),
+            FitTolerance::Infinite => None,
+        };
+        Some(taffy::GridLanes {
+            stacking_axis: if rows { taffy::AbsoluteAxis::Horizontal } else { taffy::AbsoluteAxis::Vertical },
+            tolerance,
+            dense: position.grid_lanes_pack == GridLanesPack::Dense
+                || position.grid_auto_flow.contains(stylo::GridAutoFlow::DENSE),
+            fill_reverse: direction.contains(GridLanesDirection::FILL_REVERSE),
+            track_reverse: direction.contains(GridLanesDirection::TRACK_REVERSE),
+        })
+    }
 }
 
 // GridItemStyle impl
@@ -1461,7 +1497,10 @@ impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle
     /// formatting context, css-grid-2 §7.2).
     fn is_subgrid(&self, axis: taffy::AbsoluteAxis) -> bool {
         use style::values::computed::Contain;
-        if self.effective_display().inside() != stylo::DisplayInside::Grid {
+        if !matches!(
+            self.effective_display().inside(),
+            stylo::DisplayInside::Grid | stylo::DisplayInside::GridLanes
+        ) {
             return false;
         }
         if matches!(self.style.clone_position(), stylo::Position::Absolute | stylo::Position::Fixed) {

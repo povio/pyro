@@ -1641,6 +1641,75 @@ impl ToCss for GridAutoFlow {
     }
 }
 
+/// pyro: the orientation and fill directions of a grid lanes container (css-grid-3):
+/// `normal | [ row | column ] [ fill-reverse || track-reverse ]?`
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[css(bitflags(
+    single = "normal",
+    mixed = "row,column,fill-reverse,track-reverse",
+    validate_mixed = "Self::validate_and_simplify"
+))]
+#[repr(C)]
+pub struct GridLanesDirection(u8);
+bitflags! {
+    impl GridLanesDirection: u8 {
+        /// `normal`: the orientation follows the `grid-template-*` properties
+        const NORMAL = 0;
+        /// `row`: row lanes (the block axis is the grid axis)
+        const ROW = 1 << 0;
+        /// `column`: column lanes (the inline axis is the grid axis)
+        const COLUMN = 1 << 1;
+        /// `fill-reverse`: items stack from the end edge of the stacking axis
+        const FILL_REVERSE = 1 << 2;
+        /// `track-reverse`: auto-placement starts at the last track
+        const TRACK_REVERSE = 1 << 3;
+    }
+}
+
+impl GridLanesDirection {
+    fn validate_and_simplify(&mut self) -> bool {
+        // Exactly one of `row` and `column`.
+        self.contains(Self::ROW) != self.contains(Self::COLUMN)
+    }
+}
+
+/// pyro: `grid-lanes-pack: normal | dense` (css-grid-3)
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Eq,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum GridLanesPack {
+    Normal,
+    Dense,
+}
+
 /// Whether the `balance` value of `flex-wrap` is enabled.
 #[inline]
 fn flex_wrap_balance_enabled() -> bool {

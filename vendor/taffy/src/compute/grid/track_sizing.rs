@@ -180,8 +180,10 @@ pub(super) fn compute_alignment_gutter_adjustment(
     let outer_gutter_weight = match alignment.keyword() {
         AlignContentKeyword::Start
         | AlignContentKeyword::FlexStart
+        | AlignContentKeyword::FlowStart
         | AlignContentKeyword::End
         | AlignContentKeyword::FlexEnd
+        | AlignContentKeyword::FlowEnd
         | AlignContentKeyword::Center
         | AlignContentKeyword::Baseline
         | AlignContentKeyword::LastBaseline => 1,
@@ -195,8 +197,10 @@ pub(super) fn compute_alignment_gutter_adjustment(
     let inner_gutter_weight = match alignment.keyword() {
         AlignContentKeyword::FlexStart
         | AlignContentKeyword::Start
+        | AlignContentKeyword::FlowStart
         | AlignContentKeyword::FlexEnd
         | AlignContentKeyword::End
+        | AlignContentKeyword::FlowEnd
         | AlignContentKeyword::Center
         | AlignContentKeyword::Normal
         | AlignContentKeyword::Stretch

@@ -1226,6 +1226,26 @@ animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-grid/#propdef-grid-auto-flow"
 affects = "layout"
 
+[grid-lanes-direction]
+type = "GridLanesDirection"
+engine = "servo"
+initial = "computed::GridLanesDirection::NORMAL"
+struct = "position"
+animation_type = "discrete"
+servo_pref = "layout.css.display-grid-lanes.enabled"
+spec = "https://drafts.csswg.org/css-grid-3/#grid-lanes-direction"
+affects = "layout"
+
+[grid-lanes-pack]
+type = "GridLanesPack"
+engine = "servo"
+initial = "computed::GridLanesPack::Normal"
+struct = "position"
+animation_type = "discrete"
+servo_pref = "layout.css.display-grid-lanes.enabled"
+spec = "https://drafts.csswg.org/css-grid-3/#grid-lanes-pack"
+affects = "layout"
+
 [fit-tolerance]
 aliases = ["flow-tolerance:layout.css.display-grid-lanes.enabled"]
 type = "length::FitTolerance"

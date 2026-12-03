@@ -2805,7 +2805,7 @@ pub(crate) fn uses_anonymous_content_box(node: &Node) -> bool {
 
 pub(crate) fn has_multicol_content_box(node: &Node) -> bool {
     uses_anonymous_content_box(node) && node.primary_styles().is_some_and(|style| {
-        style.get_column().is_multicol() && !matches!(style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::None | DisplayInside::Contents)
+        style.get_column().is_multicol() && !matches!(style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes | DisplayInside::None | DisplayInside::Contents)
     })
 }
 
@@ -3029,7 +3029,7 @@ impl BaseDocument {
             }
         };
         let display_inside = node.primary_styles().map(|s| s.clone_display().inside());
-        let is_flex_or_grid = matches!(display_inside, Some(DisplayInside::Flex | DisplayInside::Grid));
+        let is_flex_or_grid = matches!(display_inside, Some(DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes));
         let children_ref = node.layout_children.borrow();
         let Some(children) = children_ref.as_deref() else { return false };
         if is_flex_or_grid {
@@ -5512,7 +5512,7 @@ fn fragmentable_flex_or_grid(node: &crate::Node, style: &ComputedValues) -> bool
     if parent_vertical.is_some_and(|vertical| vertical != style.writing_mode.is_vertical()) {
         return false;
     }
-    matches!(style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid)
+    matches!(style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes)
 }
 
 /// pyro: whether monolithic `node` is held whole by a column it is taller than: a scroll

@@ -224,7 +224,7 @@ pub(crate) fn starts_a_block(doc: &BaseDocument, root: NodeId) -> bool {
 /// pyro: whether `node` lays out its children as flex or grid items.
 pub(crate) fn is_flex_or_grid_container(node: &crate::Node) -> bool {
     node.display_style().is_some_and(|display| {
-        matches!(display.inside(), style::values::specified::box_::DisplayInside::Flex | style::values::specified::box_::DisplayInside::Grid)
+        matches!(display.inside(), style::values::specified::box_::DisplayInside::Flex | style::values::specified::box_::DisplayInside::Grid | style::values::specified::box_::DisplayInside::GridLanes)
     })
 }
 
