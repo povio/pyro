@@ -1941,6 +1941,17 @@ impl BaseDocument {
                             overflow = unite_overflow(overflow, padded.union(scrollport));
                         }
                     }
+                } else if !in_columns && !in_vertical_columns {
+                    let c = self.transform_pass_layout(child_id);
+                    if c.size.width > 0.0 || c.size.height > 0.0 {
+                        let mb = self.collapsed_end_margin(child_id, c.margin.bottom, 0);
+                        if mb > 0.0 {
+                            overflow.y1 = overflow.y1.max((c.location.y + c.size.height + mb) as f64 * scale);
+                        }
+                        if c.margin.right > 0.0 {
+                            overflow.x1 = overflow.x1.max((c.location.x + c.size.width + c.margin.right) as f64 * scale);
+                        }
+                    }
                 }
             }
         }
