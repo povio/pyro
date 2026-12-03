@@ -140,6 +140,9 @@ struct Instance {
     /// pyro: the `list-item` counter of a reversed `ol` (`reversed` attribute): its list items
     /// count down (an implicit `list-item` increment of -1; HTML § 4.4.5, CSS Lists 3 § 4.5).
     reversed: bool,
+    /// pyro: an implicit `list-item` counter created by an HTML list owner (`div`, etc.) for
+    /// orphan `<li>` children; omitted from `counters()` when an explicit list is nested inside.
+    implicit_owner: bool,
 }
 
 /// pyro: the scope of counters a `::before` or `::after` makes for itself alone (an id no node
@@ -198,11 +201,11 @@ impl Walk {
                 innermost.reversed = false;
             }
             Some(_) if !legacy => {
-                stack.push(Instance { value, scope: own, sibling: false, reversed: false });
+                stack.push(Instance { value, scope: own, sibling: false, reversed: false, implicit_owner: false });
                 self.made.push((own, name.clone()));
             }
             _ => {
-                stack.push(Instance { value, scope, sibling: true, reversed: false });
+                stack.push(Instance { value, scope, sibling: true, reversed: false, implicit_owner: false });
                 self.made.push((scope, name.clone()));
             }
         }
@@ -226,7 +229,7 @@ impl Walk {
             self.reset(name, 0, scope, own, false);
         } else if outside.is_some_and(|base| len <= base) {
             // pyro: style containment: the counter is the outer one; a new one starts at 0.
-            self.counters.get_mut(name).unwrap().push(Instance { value: 0, scope, sibling: true, reversed: false });
+            self.counters.get_mut(name).unwrap().push(Instance { value: 0, scope, sibling: true, reversed: false, implicit_owner: false });
             self.made.push((scope, name.clone()));
         }
         self.counters.get_mut(name).unwrap().last_mut().unwrap()
@@ -336,8 +339,10 @@ impl Walk {
                 }
                 ContentItem::Counters(name, separator, counter_style) => {
                     self.read(&name.0, owner, pseudo_scope());
+                    let stack = &self.counters[&name.0];
+                    let has_explicit = stack.iter().any(|i| !i.implicit_owner);
                     let mut text = String::new();
-                    for (index, instance) in self.counters[&name.0].iter().enumerate() {
+                    for (index, instance) in stack.iter().filter(|i| !has_explicit || !i.implicit_owner).enumerate() {
                         if index > 0 {
                             text.push_str(separator);
                         }
@@ -593,6 +598,7 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
                 scope: node_id,
                 sibling: false,
                 reversed: false,
+                implicit_owner: true,
             });
             walk.made.push((node_id, list_item));
         }

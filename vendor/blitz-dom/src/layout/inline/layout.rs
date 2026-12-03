@@ -1183,7 +1183,9 @@ impl LayoutPassState<'_> {
                     // (`LayoutPassState::cell_percent_height`).
                     match self.cell_percent_height.filter(|(cell, _)| *cell == node_id) {
                         Some((_, height)) => Some((height - content_box_inset.vertical_axis_sum()).max(0.0)),
-                        None => available_space.height.into_option(),
+                        None => (sizing_mode == SizingMode::ContentSize)
+                            .then_some(available_space.height.into_option())
+                            .flatten(),
                     }
                 } else {
                     available_space.height.into_option()
