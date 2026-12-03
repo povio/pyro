@@ -10338,7 +10338,7 @@
   "css/css-fonts/math-script-level-and-math-style/math-script-level-auto-and-math-style-005.tentative.html": {"status":"complete","ms":90,"n":1,"fail":[],"h":"0e440bf2"},
   "css/css-fonts/math-script-level-and-math-style/math-script-level-font-size-clamping-001.tentative.html": {"status":"complete","ms":100,"n":1,"fail":[],"h":"0e440bf2"},
   "css/css-fonts/metrics-override-normal-keyword.html": {"status":"complete","ms":100,"n":1,"fail":[],"h":"0e440bf2"},
-  "css/css-fonts/metrics-override-small-lineheight.html": {"status":"complete","ms":100,"n":1,"fail":[],"h":"0e440bf2"},
+  "css/css-fonts/metrics-override-small-lineheight.html": {"status":"complete","ms":100,"n":1,"pass":[]},
   "css/css-fonts/oblique-last-resort-weight-selection.html": {"status":"complete","ms":100,"n":1,"fail":[],"h":"0e440bf2"},
   "css/css-fonts/palette-values-rule-add-2.html": {"status":"complete","ms":130,"n":1,"fail":[],"h":"0e440bf2"},
   "css/css-fonts/palette-values-rule-add.html": {"status":"complete","ms":130,"n":1,"fail":[],"h":"0e440bf2"},
