@@ -772,10 +772,19 @@ fn policies_of(page: &PageDom) -> Vec<pyro_dom::CspPolicy> {
     page.dom.borrow().trusted_types_policies(page.document()).to_vec()
 }
 
-/// The first 40 UTF-16 code units of `text`, as a violation's sample is clipped.
+/// The first 40 UTF-16 code units of `text`, as a violation's sample is clipped
+/// (keeping a trailing surrogate pair intact, length 41 if the 40th unit is a high surrogate).
 fn clipped(text: &str) -> String {
-    let units: Vec<u16> = text.encode_utf16().take(40).collect();
-    String::from_utf16_lossy(&units)
+    let mut utf16_len = 0usize;
+    let mut end = text.len();
+    for (idx, ch) in text.char_indices() {
+        utf16_len += ch.len_utf16();
+        if utf16_len >= 40 {
+            end = idx + ch.len_utf8();
+            break;
+        }
+    }
+    text[..end].to_owned()
 }
 
 /// Fires and delivers one violation of `policy` (trusted_types.js `report`: the event and the report in a task).

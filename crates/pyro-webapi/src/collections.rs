@@ -1612,23 +1612,29 @@ impl JsClass for DomStringMap {
         def.named(true, |s, m, name| {
             let Some(attr) = camel_to_data_attr(name) else { return Ok(None) };
             let dom = m.el.page.dom.borrow();
-            Ok(dom.get_attribute(m.el.id, &attr).js()?.map(|v| s.string(v)))
+            Ok(dom.get_attribute_ns(m.el.id, None, &attr).js()?.map(|v| s.string(v)))
         });
         def.named_setter(|_s, m, name, v| {
             let attr = camel_to_data_attr(name)
                 .ok_or_else(|| JsError::dom("SyntaxError", format!("'{name}' is not a valid property name.")))?;
             let arg0 = dom_string(v)?;
-            m.el.page.dom.borrow_mut().set_attribute(m.el.id, &attr, &arg0).js()?;
+            m.el.page.dom.borrow_mut().set_attribute_ns(m.el.id, None, &attr, &arg0).js()?;
             Ok(true)
         });
         def.named_deleter(|_s, m, name| {
             let Some(attr) = camel_to_data_attr(name) else { return Ok(false) };
-            m.el.page.dom.borrow_mut().remove_attribute(m.el.id, &attr).js()?;
+            m.el.page.dom.borrow_mut().remove_attribute_ns(m.el.id, None, &attr).js()?;
             Ok(true)
         });
         def.property_names(|_s, m| {
             let dom = m.el.page.dom.borrow();
-            Ok(dom.attributes(m.el.id).js()?.iter().filter_map(|a| data_attr_to_camel(&a.qualified_name())).collect())
+            Ok(dom
+                .attributes(m.el.id)
+                .js()?
+                .iter()
+                .filter(|a| a.name.ns.is_empty())
+                .filter_map(|a| data_attr_to_camel(&a.name.local))
+                .collect())
         });
     }
 }

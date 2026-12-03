@@ -104,6 +104,7 @@ pub(crate) fn string_value(dom: &Dom, n: XN) -> Cow<'_, str> {
                 Cow::Owned(out)
             }
             NodeKind::Doctype(_) => Cow::Borrowed(""),
+            NodeKind::Attr(a) => Cow::Borrowed(&a.value),
             k => Cow::Borrowed(k.char_data().unwrap_or("")),
         },
     }
@@ -842,7 +843,9 @@ impl<'d> Eval<'d> {
         };
         let mut wanted: FxHashSet<&str> =
             ids.iter().flat_map(|s| s.split(is_xml_space)).filter(|t| !t.is_empty()).collect();
-        let root = self.dom.root_idx(ctx.owner());
+        let owner = ctx.owner();
+        let doc = self.dom.n(owner).owner_doc;
+        let root = if doc != NIL { doc } else { self.dom.root_idx(owner) };
         let mut out = Vec::new();
         let mut cur = root;
         while cur != NIL && !wanted.is_empty() {
@@ -870,6 +873,7 @@ impl<'d> Eval<'d> {
             }),
             XN::N(i) => match &self.dom.n(i).kind {
                 NodeKind::Element(el) => q(el.name.prefix.as_ref(), &el.name.local),
+                NodeKind::Attr(a) => q(a.name.prefix.as_ref(), &a.name.local),
                 NodeKind::ProcessingInstruction(pi) => pi.target.to_string(),
                 _ => String::new(),
             },
