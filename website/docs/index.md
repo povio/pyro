@@ -4,7 +4,7 @@ layout: home
 hero:
   name: Pyro
   text: Headless browser for Agents, E2E & PDFs
-  tagline: A single Rust binary with no Chromium. Drive AI agents from the shell or MCP, run Playwright & E2E suites in milliseconds, and render crisp HTML & CSS to PDF.
+  tagline: A single Rust binary with no Chromium.
   image:
     src: /logo.svg
     alt: Pyro
