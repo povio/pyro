@@ -3738,6 +3738,21 @@ fn stroke_inline_text(
                         .and_then(|node| node.primary_styles().map(|style| style.clone_color().as_srgb_color()));
                 }
             }
+            let mut to_cut = None;
+            let mut to_trunc: Option<(f32, &parley::Layout<blitz_dom::node::TextBrush>, &str)> = None;
+            if clamp.is_some()
+                && let Some(to_ellipsis) = text_layout.ellipsis.as_deref()
+                && let Some(ellipsis_line) = ellipsis.lines().next()
+            {
+                let content_width = node.unrounded_layout().content_box_width() * scale as f32;
+                let ew = Some(ellipsis.full_width()).filter(|w| w.is_finite()).map_or(0.0, |w| w.max(0.0));
+                let avail = if line.is_rtl() { x + ew } else { (content_width - x).max(0.0) };
+                if let Some((cut, to_x)) = truncate_line(&ellipsis_line, to_ellipsis, avail, scale as f32, line.is_rtl(), false, 0.0) {
+                    to_cut = Some(cut);
+                    to_trunc = Some((x + to_x, to_ellipsis, text_layout.ellipsis_text.as_str()));
+                }
+            }
+            context.cut = to_cut;
             crate::text::stroke_text(
                 scene,
                 ellipsis.lines(),
@@ -3750,6 +3765,23 @@ fn stroke_inline_text(
                 None,
                 None,
             );
+            context.cut = None;
+            if let Some((to_x, to_ellipsis, to_text)) = to_trunc {
+                let to_baseline = to_ellipsis.lines().next().map_or(0.0, |l| l.metrics().baseline);
+                let to_y = if relaid { line.metrics().block_min_coord } else { line.metrics().baseline - to_baseline };
+                crate::text::stroke_text(
+                    scene,
+                    to_ellipsis.lines(),
+                    dom,
+                    transform * Affine::translate((to_x as f64, to_y as f64 + shift)),
+                    options,
+                    node.id,
+                    Some(to_text),
+                    context,
+                    None,
+                    None,
+                );
+            }
             context.line_tops = tops;
             context.run_filter = filter;
         }
@@ -3947,6 +3979,8 @@ fn truncate_line_at_soft_wrap(
     // (An empty one, `block-ellipsis: no-ellipsis`, has no lines and no width.)
     let ellipsis_width = Some(ellipsis.full_width()).filter(|w| w.is_finite()).map_or(0.0, |w| w.max(0.0));
     let hyphenated_width = Some(hyphenated.full_width()).filter(|w| w.is_finite()).map_or(ellipsis_width, |w| w.max(0.0));
+    let ellipsis_fit_width = ellipsis.lines().next().map_or(ellipsis_width, |l| (ellipsis_width - l.metrics().hanging_advance).max(0.0));
+    let hyphenated_fit_width = hyphenated.lines().next().map_or(hyphenated_width, |l| (hyphenated_width - l.metrics().hanging_advance).max(0.0));
     let width = if metrics.inline_max_coord > 0.0 { width.min(metrics.inline_max_coord) } else { width } + scrolled;
     // The line's atoms: (logical key, x0, x1, whether it is white space, the byte offset a soft
     // wrap opportunity before it breaks at). A cluster's key is its text offset; an atomic
@@ -3958,7 +3992,10 @@ fn truncate_line_at_soft_wrap(
                 let mut x = run.offset();
                 for cluster in run.run().visual_clusters() {
                     let advance = cluster.advance();
-                    let space = cluster.is_space_or_nbsp() || cluster.is_hard_line_break() || advance <= 0.0;
+                    let space = cluster.is_space_or_nbsp()
+                        || text.get(cluster.text_range()).is_some_and(|s| s == "\u{1680}")
+                        || cluster.is_hard_line_break()
+                        || advance <= 0.0;
                     // (Without soft wrapping, a `<wbr>` (U+200B) still is one, as Chromium has it;
                     // the wrapping of the cluster before the opportunity, the one the line would
                     // break after, decides: WPT css-overflow `line-clamp/block-ellipsis-027`.)
@@ -3998,7 +4035,7 @@ fn truncate_line_at_soft_wrap(
     let line_start = if rtl { metrics.inline_min_coord + metrics.offset + metrics.advance } else { metrics.inline_min_coord + metrics.offset };
     let mut far = line_start;
     let fits_with = |far: f32, w: f32| if rtl { far - w >= -epsilon } else { far + w <= width + epsilon };
-    let fits = |far: f32| fits_with(far, ellipsis_width);
+    let fits = |far: f32| fits_with(far, ellipsis_fit_width);
     // (A break at a soft hyphen shows a hyphen too.)
     let after_hyphen = |offset: usize| text.get(..offset).is_some_and(|before| before.ends_with('\u{AD}'));
     // The last break that fits: its byte offset, where the content before it ends, and whether
@@ -4009,7 +4046,7 @@ fn truncate_line_at_soft_wrap(
             && let Some(offset) = opportunity
         {
             let hyphen = after_hyphen(offset);
-            if fits_with(far, if hyphen { hyphenated_width } else { ellipsis_width }) {
+            if fits_with(far, if hyphen { hyphenated_fit_width } else { ellipsis_fit_width }) {
                 best = Some((offset, far, hyphen));
             }
         }
@@ -4045,6 +4082,7 @@ fn truncate_line(
     let metrics = line.metrics();
     // (An empty one, `block-ellipsis: no-ellipsis`, has no lines and no width.)
     let ellipsis_width = Some(ellipsis.full_width()).filter(|w| w.is_finite()).map_or(0.0, |w| w.max(0.0));
+    let ellipsis_fit_width = ellipsis.lines().next().map_or(ellipsis_width, |l| (ellipsis_width - l.metrics().hanging_advance).max(0.0));
     // pyro: the line's own edges where floats shorten it (Blink truncates at the line box's end).
     let width = if metrics.inline_max_coord > 0.0 { width.min(metrics.inline_max_coord) } else { width } + scrolled.max(0.0);
     let start = metrics.inline_min_coord.clamp(0.0, width) + scrolled.min(0.0);
@@ -4055,11 +4093,11 @@ fn truncate_line(
         // css-overflow `line-clamp-with-floats-005`).
         let line_start = metrics.inline_min_coord + metrics.offset;
         let (start, end) = (line_start, line_start + metrics.advance);
-        if !rtl && end - metrics.hanging_advance + ellipsis_width <= width + epsilon {
+        if !rtl && end - metrics.hanging_advance + ellipsis_fit_width <= width + epsilon {
             let cut = crate::text::TextCut { edge: f32::INFINITY, keep_left: true, split: None };
             return Some((cut, end - metrics.hanging_advance));
         }
-        if rtl && start + metrics.hanging_advance - ellipsis_width >= -epsilon {
+        if rtl && start + metrics.hanging_advance - ellipsis_fit_width >= -epsilon {
             let cut = crate::text::TextCut { edge: f32::NEG_INFINITY, keep_left: false, split: None };
             return Some((cut, start + metrics.hanging_advance - ellipsis_width));
         }
@@ -4075,7 +4113,39 @@ fn truncate_line(
             return None;
         }
         let cut = crate::text::TextCut { edge: width - ellipsis_width, keep_left: true, split: None };
-        let end = runs().filter_map(|run| cut.kept(&run).1).map(|(_, x1)| x1).fold(None, |a: Option<f32>, x| Some(a.map_or(x, |a| a.max(x))));
+        let mut end = runs().filter_map(|run| cut.kept(&run).1).map(|(_, x1)| x1).fold(None, |a: Option<f32>, x| Some(a.map_or(x, |a| a.max(x))));
+        let first_box = line
+            .items()
+            .filter_map(|item| match item {
+                parley::PositionedLayoutItem::InlineBox(ibox) if ibox.kind == parley::InlineBoxKind::InFlow => Some(ibox),
+                _ => None,
+            })
+            .min_by(|a, b| a.x.total_cmp(&b.x));
+        if !forced
+            && let Some(ibox) = first_box.as_ref()
+            && ibox.x + ibox.width > cut.edge + epsilon
+        {
+            let has_atom_before = runs().any(|run| {
+                let mut x = run.offset();
+                run.run().visual_clusters().any(|cluster| {
+                    let adv = cluster.advance();
+                    let before = adv > 0.0 && x < ibox.x + epsilon;
+                    x += adv;
+                    before
+                })
+            });
+            if !has_atom_before {
+                return None;
+            }
+        }
+        for item in line.items() {
+            if let parley::PositionedLayoutItem::InlineBox(ibox) = item
+                && ibox.kind == parley::InlineBoxKind::InFlow
+                && ibox.x + ibox.width <= cut.edge + epsilon
+            {
+                end = Some(end.map_or(ibox.x + ibox.width, |e| e.max(ibox.x + ibox.width)));
+            }
+        }
         // pyro: a line clamp's ellipsis follows the kept content less the spaces at its end
         // (Chromium; WPT css-overflow `line-clamp/webkit-line-clamp-024`).
         if forced && let Some(end) = end {
@@ -4099,8 +4169,24 @@ fn truncate_line(
         }
         // Nothing fits beside the ellipsis: the line keeps its first atom (Blink's
         // `LineTruncator` never hides the first child whole).
-        let first = runs().min_by(|a, b| a.offset().total_cmp(&b.offset()));
-        let Some(edge) = first.and_then(|run| crate::text::TextCut::end_atom(&run, false)).map(|(_, x1)| x1) else {
+        let first_run = runs().min_by(|a, b| a.offset().total_cmp(&b.offset()));
+        let first_box = line
+            .items()
+            .filter_map(|item| match item {
+                parley::PositionedLayoutItem::InlineBox(ibox) if ibox.kind == parley::InlineBoxKind::InFlow => Some(ibox),
+                _ => None,
+            })
+            .min_by(|a, b| a.x.total_cmp(&b.x));
+        if let Some(ibox) = first_box
+            && first_run.as_ref().is_none_or(|run| ibox.x <= run.offset())
+        {
+            if !forced {
+                return None;
+            }
+            let edge = ibox.x + ibox.width;
+            return Some((crate::text::TextCut { edge, keep_left: true, split: None }, edge));
+        }
+        let Some(edge) = first_run.and_then(|run| crate::text::TextCut::end_atom(&run, false)).map(|(_, x1)| x1) else {
             return Some((cut, metrics.offset));
         };
         Some((crate::text::TextCut { edge, keep_left: true, split: None }, edge))

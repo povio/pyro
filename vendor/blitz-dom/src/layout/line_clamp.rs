@@ -296,13 +296,11 @@ impl LayoutPassState<'_> {
                     let mut kept = (max_lines - count).min(lines);
                     if let Some(limit) = limit {
                         let end_of = |this: &Self, bottom: f32| if id == root { bottom } else { this.clamp_point_end(root, id, bottom, 0.0) };
-                        let first_over = (0..kept).find(|&index| end_of(self, bottoms[index as usize]) > limit + 0.01);
-                        kept = match first_over {
-                            // (A line that does not fit may as the clamp line laid out again.)
-                            Some(index) if relaid[index as usize].is_some_and(|b| end_of(self, b) <= limit + 0.01) => index + 1,
-                            Some(index) => index,
-                            None => kept,
-                        };
+                        let last_fit = (0..kept).rfind(|&index| {
+                            end_of(self, bottoms[index as usize]) <= limit + 0.01
+                                || relaid[index as usize].is_some_and(|b| end_of(self, b) <= limit + 0.01)
+                        });
+                        kept = last_fit.map_or(0, |index| index + 1);
                     }
                     if kept == 0 {
                         // The clamp point is before this block's first line: after the last line
@@ -558,7 +556,8 @@ impl LayoutPassState<'_> {
         else {
             return Box::default();
         };
-        let parley_style = crate::stylo_to_parley::style(id, &style);
+        let mut parley_style = crate::stylo_to_parley::style(id, &style);
+        parley_style.white_space_collapse = parley::WhiteSpaceCollapse::Preserve;
         drop(style);
         let mut font_ctx = doc.font_ctx.lock().unwrap();
         let mut builder = doc.layout_ctx.tree_builder(&mut font_ctx, scale, true, &parley_style);
@@ -590,9 +589,10 @@ impl LayoutPassState<'_> {
         } else {
             return (layout.size.height, collapse_margins(0.0, layout.margin.bottom));
         };
-        // (A box that keeps a `min-height` past the point does not let a margin through.)
+        // (A box that keeps a `min-height` past the point, or overflows its `max-height`, does not
+        // let a margin through.)
         let floored = end.max(min);
-        let margin = if floored > end { 0.0 } else { margin };
+        let margin = if floored > end || end > layout.size.height { 0.0 } else { margin };
         (floored.min(layout.size.height), collapse_margins(margin, layout.margin.bottom))
     }
 
@@ -664,10 +664,12 @@ impl LayoutPassState<'_> {
                     _ => break false,
                 }
             };
+            let split = if y == f32::NEG_INFINITY { None } else { self.clamp_split_offset(block) };
             let after = y == f32::NEG_INFINITY
                 || self.nodes[block].data.downcast_element().and_then(|el| el.inline_layout_data.as_ref()).is_some_and(|text| {
+                    let kept = text.clamp.as_ref().map_or(0, |c| c.lines as usize);
                     let start = text.text_nodes.iter().filter(|(node, _)| is_inside(*node)).map(|(_, range)| range.start).min();
-                    text.layout.lines().any(|line| {
+                    text.layout.lines().enumerate().any(|(index, line)| {
                         let top = text.line_box_top + line.metrics().block_min_coord / scale;
                         let starts_here = match start {
                             Some(start) => line.text_range().contains(&start),
@@ -675,13 +677,83 @@ impl LayoutPassState<'_> {
                                 matches!(item, parley::PositionedLayoutItem::InlineBox(ibox) if ibox.id == id.as_u64())
                             }),
                         };
-                        top >= y - 0.01 && starts_here
+                        let displaced = index + 1 == kept
+                            && split.is_some_and(|split| start.is_some_and(|s| s >= split));
+                        (top >= y - 0.01 && starts_here) || (displaced && starts_here)
                     })
                 });
             if after {
                 self.nodes[id].flags.insert(NodeFlags::HIDDEN_BY_CLAMP);
             }
         }
+    }
+
+    /// pyro: byte offset where the clamp line of `block` is cut by its ellipsis, if any content on
+    /// that line is displaced (CSS Overflow 4; WPT css-overflow `line-clamp-with-abspos-017`).
+    fn clamp_split_offset(&self, block: NodeId) -> Option<usize> {
+        let scale = self.doc.viewport.scale();
+        let text_layout = self.nodes[block].data.downcast_element().and_then(|el| el.inline_layout_data.as_deref())?;
+        let clamp = text_layout.clamp.as_ref().filter(|c| c.at_soft_wraps)?;
+        let line = text_layout.layout.get(clamp.lines.checked_sub(1)? as usize)?;
+        let ellipsis_width = Some(clamp.ellipsis.full_width()).filter(|w| w.is_finite()).map_or(0.0, |w| w.max(0.0));
+        let ellipsis_fit = clamp.ellipsis.lines().next().map_or(ellipsis_width, |l| (ellipsis_width - l.metrics().hanging_advance).max(0.0));
+        if clamp.ellipsis.lines().next().is_none() {
+            return None;
+        }
+        let metrics = line.metrics();
+        let box_width = self.nodes[block].unrounded_layout().content_box_width() * scale;
+        let width = if metrics.inline_max_coord > 0.0 {
+            if box_width > 0.0 { box_width.min(metrics.inline_max_coord) } else { metrics.inline_max_coord }
+        } else {
+            box_width
+        };
+        let rtl = line.is_rtl();
+        let epsilon = scale / 64.0;
+        let mut atoms: Vec<(f64, f32, f32, bool, Option<usize>)> = Vec::new();
+        for item in line.items() {
+            match item {
+                parley::PositionedLayoutItem::GlyphRun(run) => {
+                    let mut x = run.offset();
+                    for cluster in run.run().visual_clusters() {
+                        let advance = cluster.advance();
+                        let space = cluster.is_space_or_nbsp() || cluster.is_hard_line_break() || advance <= 0.0;
+                        let opportunity = cluster.is_soft_wrap_opportunity().then_some(cluster.text_range().start);
+                        atoms.push((cluster.text_range().start as f64, x, x + advance, space, opportunity));
+                        x += advance;
+                    }
+                }
+                parley::PositionedLayoutItem::InlineBox(ibox) if ibox.kind == parley::InlineBoxKind::InFlow => {
+                    atoms.push((f64::NAN, ibox.x, ibox.x + ibox.width, false, None));
+                }
+                parley::PositionedLayoutItem::InlineBox(_) => {}
+            }
+        }
+        atoms.sort_by(|a, b| a.1.total_cmp(&b.1));
+        if rtl {
+            atoms.reverse();
+        }
+        let mut prev = line.text_range().start as f64 - 1.0;
+        for atom in &mut atoms {
+            if atom.0.is_nan() {
+                atom.0 = prev + 0.5;
+            } else {
+                prev = atom.0;
+            }
+        }
+        atoms.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let line_start = if rtl { metrics.inline_min_coord + metrics.offset + metrics.advance } else { metrics.inline_min_coord + metrics.offset };
+        let mut far = line_start;
+        let fits = |f: f32| if rtl { f - ellipsis_fit >= -epsilon } else { f + ellipsis_fit <= width + epsilon };
+        let mut best: Option<usize> = None;
+        for (i, &(_, x0, x1, space, opp)) in atoms.iter().enumerate() {
+            if i > 0 && let Some(offset) = opp && fits(far) {
+                best = Some(offset);
+            }
+            if !space {
+                far = if rtl { far.min(x0) } else { far.max(x1) };
+            }
+        }
+        (!fits(far)).then(|| best.unwrap_or(line.text_range().start))
     }
 
     /// pyro: hides the boxes in flow (floats too) among `parent`'s children after `child`.
@@ -706,12 +778,17 @@ impl LayoutPassState<'_> {
         else {
             return;
         };
-        let parley_style = crate::stylo_to_parley::style(id, &style);
+        let mut parley_style = crate::stylo_to_parley::style(id, &style);
+        parley_style.white_space_collapse = parley::WhiteSpaceCollapse::Preserve;
         let rtl = node
             .data
             .downcast_element()
             .and_then(|el| el.inline_layout_data.as_ref())
-            .is_some_and(|text_layout| text_layout.layout.is_rtl());
+            .is_some_and(|text_layout| {
+                kept.checked_sub(1)
+                    .and_then(|i| text_layout.layout.get(i as usize))
+                    .map_or_else(|| text_layout.layout.is_rtl(), |line| line.is_rtl())
+            });
         // (`no-ellipsis`: none at all; an empty text would still shape a line.)
         let mut shape = |text: &str| -> Box<parley::layout::Layout<crate::node::TextBrush>> {
             if text.is_empty() {

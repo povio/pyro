@@ -2467,11 +2467,27 @@ pub(crate) fn line_end_ellipsis(style: &style::properties::ComputedValues, clips
         TextOverflowSide::Ellipsis => Some("\u{2026}".to_string()),
         TextOverflowSide::String(string) => {
             let is_space = |c: char| matches!(c, ' ' | '\t' | '\n' | '\u{b}' | '\u{c}' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
+            let is_seg = |c: char| matches!(c, '\n' | '\r' | '\u{85}' | '\u{2028}' | '\u{2029}');
             let mut text = String::new();
-            for c in AsRef::<str>::as_ref(string).chars() {
+            let mut chars = AsRef::<str>::as_ref(string).chars().peekable();
+            while let Some(c) = chars.next() {
                 if !is_space(c) {
                     text.push(c);
-                } else if !text.ends_with(' ') {
+                    continue;
+                }
+                let mut seg = is_seg(c);
+                while let Some(&next) = chars.peek() {
+                    if !is_space(next) {
+                        break;
+                    }
+                    seg |= is_seg(next);
+                    chars.next();
+                }
+                let remove = seg
+                    && text.chars().next_back().is_some_and(|before| {
+                        chars.peek().is_some_and(|&after| parley::removes_segment_break(before, after))
+                    });
+                if !remove && !text.ends_with(' ') {
                     text.push(' ');
                 }
             }
