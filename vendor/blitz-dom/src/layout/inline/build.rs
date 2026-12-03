@@ -267,6 +267,32 @@ struct BidiScan {
     /// pyro: when building the root element's (or its anonymous block's) inline layout, the
     /// principal writing mode propagated from `<body>` (css-writing-modes-4 §8).
     principal_wm: Option<(NodeId, style::logical_geometry::WritingMode)>,
+    /// pyro: the inline context root node ID (for `word-space-transform` forced-break lookahead).
+    root_id: Option<NodeId>,
+    /// pyro: `builder.text().len()` at the last forced break (or 0 at start).
+    last_break_len: usize,
+    /// pyro: `builder.text().len()` when the last in-flow atomic inline box was pushed.
+    last_atomic_len: Option<usize>,
+}
+
+impl BidiScan {
+    fn record_atomic(&mut self, text_len: usize) {
+        self.atomic_boxes += 1;
+        self.last_atomic_len = Some(text_len);
+    }
+
+    fn at_line_start(&self, text: &str, collapses_spaces: bool) -> bool {
+        if self.last_atomic_len.is_some_and(|len| len >= self.last_break_len) {
+            return false;
+        }
+        text.get(self.last_break_len..).is_some_and(|s| {
+            s.chars().all(|c| {
+                is_bidi_control(c)
+                    || c == '\u{200B}'
+                    || (collapses_spaces && matches!(c, ' ' | '\t' | '\n'))
+            })
+        })
+    }
 }
 
 /// pyro: after a forced line break (`<br>`), the bidi formatting characters still open before it,
@@ -518,29 +544,180 @@ fn word_space_char(style: &style::properties::ComputedValues) -> Option<char> {
     }
 }
 
+/// pyro: next node in tree order within `root_id`.
+fn next_in_inline_root(
+    nodes: &crate::NodeTree,
+    mut id: NodeId,
+    root_id: NodeId,
+    descend: bool,
+) -> Option<NodeId> {
+    if descend {
+        if let Some(&first) = nodes[id].children.first() {
+            return Some(first);
+        }
+    }
+    while id != root_id {
+        let parent = nodes[id].parent?;
+        let siblings = &nodes[parent].children;
+        if let Some(pos) = siblings.iter().position(|&c| c == id) {
+            if let Some(&next) = siblings.get(pos + 1) {
+                return Some(next);
+            }
+        }
+        id = parent;
+    }
+    None
+}
+
+/// pyro: whether `from_id` is followed (in the inline formatting context `root_id`, ignoring
+/// intervening inline box boundaries, empty inline boxes, and collapsible white space) by a
+/// forced line break (`<br>`, preserved newline, or the end of `root_id`).
+fn precedes_forced_break(nodes: &crate::NodeTree, from_id: NodeId, root_id: NodeId) -> bool {
+    let mut cur = next_in_inline_root(nodes, from_id, root_id, false);
+    while let Some(id) = cur {
+        let node = &nodes[id];
+        match &node.data {
+            NodeData::Comment { .. } => {
+                cur = next_in_inline_root(nodes, id, root_id, false);
+            }
+            NodeData::Text(data) => {
+                let style = node.parent.and_then(|p| nodes[p].primary_styles());
+                let preserves_newlines = style.as_ref().is_some_and(|s| {
+                    use style::computed_values::white_space_collapse::T as Collapse;
+                    !matches!(
+                        s.get_inherited_text().white_space_collapse,
+                        Collapse::Collapse | Collapse::PreserveSpaces
+                    )
+                });
+                let collapses_spaces = style.as_ref().is_some_and(|s| {
+                    use style::computed_values::white_space_collapse::T as Collapse;
+                    matches!(
+                        s.get_inherited_text().white_space_collapse,
+                        Collapse::Collapse | Collapse::PreserveBreaks
+                    )
+                });
+                for c in data.content.chars() {
+                    if is_bidi_control(c) || c == '\u{200B}' {
+                        continue;
+                    }
+                    if c == '\n' {
+                        if preserves_newlines {
+                            return true;
+                        }
+                        continue;
+                    }
+                    if collapses_spaces && matches!(c, ' ' | '\t') {
+                        continue;
+                    }
+                    return false;
+                }
+                cur = next_in_inline_root(nodes, id, root_id, false);
+            }
+            NodeData::Element(el) | NodeData::AnonymousBlock(el) => {
+                if node.is_line_break() {
+                    return true;
+                }
+                let display = node.display_style().unwrap_or(Display::inline());
+                if matches!(display.outside(), DisplayOutside::None)
+                    || matches!(display.inside(), DisplayInside::None)
+                {
+                    cur = next_in_inline_root(nodes, id, root_id, false);
+                    continue;
+                }
+                if el.name.local.eq_str_ignore_ascii_case("wbr")
+                    && el.name.ns == markup5ever::ns!(html)
+                {
+                    cur = next_in_inline_root(nodes, id, root_id, false);
+                    continue;
+                }
+                let position = node
+                    .primary_styles()
+                    .map(|s| s.clone_position())
+                    .unwrap_or(PositionProperty::Static);
+                let float = node
+                    .primary_styles()
+                    .map(|s| s.clone_float())
+                    .unwrap_or(Float::None);
+                if position.is_absolutely_positioned() || float.is_floating() {
+                    cur = next_in_inline_root(nodes, id, root_id, false);
+                    continue;
+                }
+                if display.outside() == DisplayOutside::Inline
+                    && display.inside() == DisplayInside::Flow
+                    && !crate::layout::replaced::is_replaced(el)
+                    && !crate::layout::replaced::is_inline_box(el)
+                {
+                    cur = next_in_inline_root(nodes, id, root_id, true);
+                    continue;
+                }
+                return false;
+            }
+            NodeData::Document(_) => return true,
+        }
+    }
+    true
+}
+
+/// pyro: pushes `piece` while updating `bidi_scan.last_break_len` on preserved newlines and
+/// reopening bidi controls when `reopen_bidi`.
+fn push_piece_with_breaks(
+    builder: &mut TreeBuilder<TextBrush>,
+    piece: &str,
+    newlines: bool,
+    reopen_bidi: bool,
+    bidi_scan: &mut BidiScan,
+) {
+    if newlines && piece.contains('\n') {
+        for sub in piece.split_inclusive('\n') {
+            builder.push_text(sub);
+            if sub.ends_with('\n') {
+                bidi_scan.last_break_len = builder.text().len();
+                if reopen_bidi {
+                    reopen_bidi_controls(builder, bidi_scan);
+                }
+            }
+        }
+    } else {
+        builder.push_text(piece);
+    }
+}
+
 /// pyro: pushes `text` with each U+200B ZERO WIDTH SPACE as `word_space` (`word-space-transform`);
 /// a space collapses with the spaces next to it (WPT css-text `word-space-transform-007`). One next
-/// to a forced line break stays (a preserved
-/// newline when `newlines`, a `<br>` after the text when `before_break`, or one before it).
-fn push_word_spaces(builder: &mut TreeBuilder<TextBrush>, text: &str, word_space: Option<char>, newlines: bool, before_break: bool) {
+/// to a forced line break stays (a preserved newline when `newlines`, a `<br>` or block end after
+/// the text when `before_break`, or one before it).
+#[allow(clippy::too_many_arguments)]
+fn push_word_spaces(
+    builder: &mut TreeBuilder<TextBrush>,
+    text: &str,
+    word_space: Option<char>,
+    newlines: bool,
+    collapses_spaces: bool,
+    before_break: bool,
+    reopen_bidi: bool,
+    bidi_scan: &mut BidiScan,
+) {
     let Some(word_space) = word_space else {
-        builder.push_text(text);
+        push_piece_with_breaks(builder, text, newlines, reopen_bidi, bidi_scan);
         return;
     };
-    // The zero width spaces that end the text (before a `<br>` when `before_break`), found once.
-    let trailing = text.trim_end_matches('\u{200B}').len();
     let mut rest = text;
     while let Some(at) = rest.find('\u{200B}') {
         let (head, tail) = rest.split_at(at);
-        let offset = text.len() - tail.len();
-        builder.push_text(head);
+        push_piece_with_breaks(builder, head, newlines, reopen_bidi, bidi_scan);
         let after = &tail['\u{200B}'.len_utf8()..];
-        let previous = builder.text().chars().rev().find(|&c| !is_bidi_control(c));
-        let next = after.chars().next();
-        let at_break = previous.is_some_and(|c| c == '\n' && (newlines || head.is_empty()))
-            || (newlines && next == Some('\n'))
-            || (before_break && offset >= trailing);
-        if at_break {
+        let at_start = bidi_scan.at_line_start(builder.text(), collapses_spaces);
+        let at_end = (newlines
+            && after
+                .trim_start_matches(|c| c == '\u{200B}' || is_bidi_control(c))
+                .starts_with('\n'))
+            || (before_break
+                && after.chars().all(|c| {
+                    c == '\u{200B}'
+                        || is_bidi_control(c)
+                        || (collapses_spaces && matches!(c, ' ' | '\t' | '\n'))
+                }));
+        if at_start || at_end {
             builder.push_text("\u{200B}");
         } else {
             let mut buf = [0u8; 4];
@@ -548,7 +725,7 @@ fn push_word_spaces(builder: &mut TreeBuilder<TextBrush>, text: &str, word_space
         }
         rest = after;
     }
-    builder.push_text(rest);
+    push_piece_with_breaks(builder, rest, newlines, reopen_bidi, bidi_scan);
 }
 
 /// pyro: whether the inline root is a list item with an outside marker (`layout::list`).
@@ -622,7 +799,7 @@ fn push_inside_marker(
         .and_then(|element| element.marker_combined_box)
         .filter(|&id| nodes.get(id).is_some());
     if let Some(box_id) = combined {
-        bidi_scan.atomic_boxes += 1;
+        bidi_scan.record_atomic(builder.text().len());
         builder.push_inline_box(InlineBox {
             id: box_id.as_u64(),
             kind: InlineBoxKind::InFlow,
@@ -850,7 +1027,11 @@ fn build_inline_layout_with(
         .unwrap_or(CaseTransform::NONE);
 
     // pyro: a root's `bidi-override` overrides the levels of its whole inline content.
-    let mut bidi_scan = BidiScan { principal_wm, ..Default::default() };
+    let mut bidi_scan = BidiScan {
+        principal_wm,
+        root_id: Some(inline_context_root_node_id),
+        ..Default::default()
+    };
     bidi_scan.line_height_quirk = nodes.line_height_quirk
         && !root_node_style
             .as_deref()
@@ -1314,8 +1495,15 @@ fn build_inline_layout_with(
         let text_transform = CaseTransform::from_style(&style);
         let parley_style = stylo_to_parley::style(node_id, &style);
         let rtl = style.clone_direction() == style::computed_values::direction::T::Rtl;
+        let trim = style.get_text().white_space_trim;
+        if !tail && trim.contains(WhiteSpaceTrim::DISCARD_BEFORE) {
+            builder.discard_pending_whitespace();
+        }
         let end = open_span(builder, node_id, node.parent, &style, !tail, tail, bidi, bidi_scan, strut);
         drop(style);
+        if !tail && trim.contains(WhiteSpaceTrim::DISCARD_INNER) {
+            builder.discard_next_whitespace();
+        }
         if !tail
             && push_inside_marker(
                 builder,
@@ -1351,7 +1539,13 @@ fn build_inline_layout_with(
                 bidi_scan,
             ));
         }
+        if tail && trim.contains(WhiteSpaceTrim::DISCARD_INNER) {
+            builder.discard_pending_whitespace();
+        }
         close_span(builder, end, bidi, bidi_scan);
+        if tail && trim.contains(WhiteSpaceTrim::DISCARD_AFTER) {
+            builder.discard_next_whitespace();
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1430,8 +1624,10 @@ fn build_inline_layout_with(
                         .is_some_and(|d| matches!(d.inside(), DisplayInside::None))
                 {
                     let wst = node.primary_styles().and_then(|style| word_space_char(&style));
-                    let before_break = node.forward(1).is_some_and(|next| next.is_line_break());
-                    push_word_spaces(builder, "\u{200B}", wst, false, before_break);
+                    let before_break = bidi_scan
+                        .root_id
+                        .is_some_and(|root_id| precedes_forced_break(nodes, node_id, root_id));
+                    push_word_spaces(builder, "\u{200B}", wst, false, true, before_break, false, bidi_scan);
                     return;
                 }
 
@@ -1459,6 +1655,7 @@ fn build_inline_layout_with(
                     }
                     bidi_scan.br_offsets.push((builder.text().len(), node_id));
                     builder.push_text("\n");
+                    bidi_scan.last_break_len = builder.text().len();
                     builder.pop_style_span();
                     if bidi {
                         reopen_bidi_controls(builder, bidi_scan);
@@ -1518,7 +1715,7 @@ fn build_inline_layout_with(
 
                         if is_inline_box(element_data) {
                             if box_kind == InlineBoxKind::InFlow {
-                                bidi_scan.atomic_boxes += 1;
+                                bidi_scan.record_atomic(builder.text().len());
                                 text_transformer.word_break(builder);
                                 if std::mem::take(strut) {
                                     builder.push_text("\u{2060}");
@@ -1862,7 +2059,7 @@ fn build_inline_layout_with(
                             builder.discard_pending_whitespace();
                         }
                         if box_kind == InlineBoxKind::InFlow {
-                            bidi_scan.atomic_boxes += 1;
+                            bidi_scan.record_atomic(builder.text().len());
                             text_transformer.word_break(builder);
                             if std::mem::take(strut) {
                                 builder.push_text("\u{2060}");
@@ -1898,7 +2095,7 @@ fn build_inline_layout_with(
                 // pyro: combined text no inline element holds is a box of its own, placed as one
                 // letter (`layout::combined_text`, `InlineBox::glue`).
                 if let Some(box_id) = data.combined_box.filter(|&id| nodes.get(id).is_some()) {
-                    bidi_scan.atomic_boxes += 1;
+                    bidi_scan.record_atomic(builder.text().len());
                     text_transformer.word_break(builder);
                     builder.push_inline_box(InlineBox {
                         id: box_id.as_u64(),
@@ -1994,20 +2191,30 @@ fn build_inline_layout_with(
                             });
                         // pyro: CSS Text 4 `word-space-transform`.
                         let wst = parent_style.as_ref().and_then(|style| word_space_char(style));
-                        if preserves_newlines && text.contains('\n') {
-                            for piece in text.split_inclusive('\n') {
-                                builder.push_text(piece);
-                                if piece.ends_with('\n') {
-                                    reopen_bidi_controls(builder, bidi_scan);
-                                }
-                            }
-                        } else if wst.is_some() && text.contains('\u{200B}') {
+                        if wst.is_some() || text.contains('\n') {
                             let newlines = parent_style.as_ref().is_some_and(|style| {
                                 use style::computed_values::white_space_collapse::T as Collapse;
                                 !matches!(style.get_inherited_text().white_space_collapse, Collapse::Collapse | Collapse::PreserveSpaces)
                             });
-                            let before_break = node.forward(1).is_some_and(|next| next.is_line_break());
-                            push_word_spaces(builder, &text, wst, newlines, before_break);
+                            let collapses_spaces = parent_style.as_ref().is_some_and(|style| {
+                                use style::computed_values::white_space_collapse::T as Collapse;
+                                matches!(style.get_inherited_text().white_space_collapse, Collapse::Collapse | Collapse::PreserveBreaks)
+                            });
+                            let before_break = wst.is_some()
+                                && text.contains('\u{200B}')
+                                && bidi_scan
+                                    .root_id
+                                    .is_some_and(|root_id| precedes_forced_break(nodes, node_id, root_id));
+                            push_word_spaces(
+                                builder,
+                                &text,
+                                wst,
+                                newlines,
+                                collapses_spaces,
+                                before_break,
+                                preserves_newlines,
+                                bidi_scan,
+                            );
                         } else if text.chars().any(|c| matches!(c, '\u{25B8}' | '\u{25C2}' | '\u{25BE}' | '\u{25B4}'))
                             && node.parent.and_then(|p| nodes.get(p)).is_some_and(|p| {
                                 p.parent.and_then(|gp| nodes.get(gp)).is_some_and(|gp| {

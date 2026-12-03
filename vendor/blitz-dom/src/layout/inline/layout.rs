@@ -1470,7 +1470,11 @@ impl LayoutPassState<'_> {
                 s.get_inherited_text().hanging_punctuation.contains(style::values::computed::HangingPunctuation::FIRST)
             })
             .filter(|_| has_first_line && initial_letter.is_none() && !text_indent.each_line && !text_indent.hanging)
-            .and_then(|_| inline_layout.layout.first_cluster_hang(&inline_layout.text, |ch| parley::hangs_at_edge(ch, true)))
+            .and_then(|_| {
+                inline_layout
+                    .layout
+                    .first_cluster_hang(&inline_layout.text, |ch| parley::hangs_at_edge(ch, true) || ch == '\u{3000}')
+            })
             .unwrap_or(0.0);
         // Percentage indents do not contribute to intrinsic widths.
         let intrinsic_indent = text_indent.length.resolve(CSSPixelLength::new(0.0)).px() * scale - hang_first;
@@ -2522,7 +2526,15 @@ impl LayoutPassState<'_> {
         // Unbreakable content (e.g. `white-space: pre` text) may overflow the max advance the
         // lines were broken at. `width` is the advance the lines were broken at, so the actual
         // extent of the line boxes must be taken from the laid-out lines for `content_size`.
-        let content_width = f32_max(width, inline_layout.layout.width()) / scale;
+        let max_line_scrollable = inline_layout
+            .layout
+            .lines()
+            .map(|line| {
+                let m = line.metrics();
+                m.offset + m.advance - m.collapsed_advance
+            })
+            .fold(0.0f32, f32::max);
+        let content_width = f32_max(width, f32_max(inline_layout.layout.width(), max_line_scrollable)) / scale;
 
         let clamped_size = inputs
             .known_dimensions

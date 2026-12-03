@@ -752,11 +752,16 @@ struct ContentWidthsMeasurer {
     /// doesn't end it, and if the layout ends there (e.g., directly after a forced break), the line
     /// box is not included in the layout.
     line_has_content: bool,
+    /// pyro: whether the current hard line has any content (not cleared by `soft_break` or
+    /// `SpanStart`, so `hard_break` at the end still flushes `running_max_width`).
+    hard_line_has_content: bool,
 
     /// The running advance of whitespace that would hang if a line ended here. Can exceed
     /// `running_min_width` when the hanging whitespace started before the last break
     /// opportunity, in which case the line consists entirely of hanging whitespace.
     running_hanging_whitespace: f32,
+    /// pyro: advance of trailing `hanging-punctuation` (`force-end` or `last`) at the current end.
+    running_end_hang: f32,
 
     /// Whether that running whitespace hangs conditionally before a forced break (following CSS
     /// Text 4 § 4.3.2, that's the case for `WhiteSpaceCollapse::Preserve`). Conditionally hanging
@@ -827,6 +832,7 @@ impl ContentWidthsMeasurer {
             running_min_width: first_line_indent,
             running_max_width: first_line_indent,
             running_hanging_whitespace: 0.,
+            running_end_hang: 0.,
             hangs_conditionally: false,
             text_wrap_mode: TextWrapMode::Wrap,
             soft_indent: indent_options.indent_following_soft_wrap_break(indent_amount),
@@ -834,6 +840,7 @@ impl ContentWidthsMeasurer {
             tabs: None,
             line_indent: first_line_indent,
             line_has_content: false,
+            hard_line_has_content: false,
             after_span_start: false,
             after_anywhere: false,
             last_letter: None,
@@ -909,13 +916,16 @@ impl ContentWidthsMeasurer {
         };
         self.min_width = self
             .min_width
-            .max(self.running_min_width - self.running_hanging_whitespace - min_trim);
+            .max(self.running_min_width - self.running_hanging_whitespace - self.running_end_hang - min_trim);
         if !self.hangs_conditionally {
             self.running_max_width -= self.running_hanging_whitespace;
         }
+        self.running_max_width -= self.running_end_hang;
         self.max_width = self.max_width.max(self.running_max_width - max_trim);
         self.running_hanging_whitespace = 0.0;
+        self.running_end_hang = 0.0;
         self.line_has_content = false;
+        self.hard_line_has_content = false;
         self.running_min_width = self.hard_indent;
         self.running_max_width = self.hard_indent;
         self.line_indent = self.hard_indent;
@@ -943,6 +953,9 @@ impl ContentWidthsMeasurer {
                             run_spacing,
                             can_hang,
                             is_rtl,
+                            &layout_data.hang_classes,
+                            layout_data.last_content_cluster,
+                            layout_data.shaped_text.runs()[item.index].shaped_clusters_range.start,
                         );
                     } else {
                         self.measure_text_run::<B, true>(
@@ -951,6 +964,9 @@ impl ContentWidthsMeasurer {
                             run_spacing,
                             can_hang,
                             is_rtl,
+                            &layout_data.hang_classes,
+                            layout_data.last_content_cluster,
+                            layout_data.shaped_text.runs()[item.index].shaped_clusters_range.start,
                         );
                     }
                 }
@@ -971,6 +987,7 @@ impl ContentWidthsMeasurer {
                             }
                             self.after_span_start = true;
                             self.running_hanging_whitespace = 0.0;
+        self.running_end_hang = 0.0;
                         } else {
                             // pyro: white space before an end edge still hangs at the line's end: the
                             // line breaker puts the edge before it (`reorder_span_ends_before_trailing_space`).
@@ -988,6 +1005,10 @@ impl ContentWidthsMeasurer {
                         }
                         self.running_min_width += inline_box.width;
                         self.running_max_width += inline_box.width;
+                        if inline_box.width != 0.0 {
+                            self.hard_line_has_content = true;
+                            self.running_end_hang = 0.0;
+                        }
                     }
                     if inline_box.kind == InlineBoxKind::InFlow {
                         let next = items.as_slice().iter().find(|next| {
@@ -1018,7 +1039,7 @@ impl ContentWidthsMeasurer {
 
         // The end of a layout is considered to be a forced line break as per CSS Text 4 § 5, so
         // whitespace can hang conditionally.
-        if self.line_has_content {
+        if self.line_has_content || self.hard_line_has_content {
             self.hard_break();
         }
 
@@ -1045,6 +1066,7 @@ impl ContentWidthsMeasurer {
     /// logically last cluster for LTR and its logically first cluster for RTL. The gap then hangs
     /// with that cluster, as in `atom_hanging_advance`. Without `SPACED`, `spacing` is ignored.
     #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
     fn measure_text_run<B: Brush, const SPACED: bool>(
         &mut self,
         styles: &[Style<B>],
@@ -1052,6 +1074,9 @@ impl ContentWidthsMeasurer {
         spacing: Spacing,
         can_hang: bool,
         is_rtl: bool,
+        hang_classes: &[u8],
+        last_content_cluster: u32,
+        run_cluster_start: u32,
     ) {
         let clusters = slice.shaped_clusters();
         // The cluster index at which nothing has been placed on the current line yet, if any.
@@ -1172,6 +1197,26 @@ impl ContentWidthsMeasurer {
                     style.white_space_collapse == WhiteSpaceCollapse::Preserve;
             } else {
                 self.running_hanging_whitespace = 0.0;
+        self.running_end_hang = 0.0;
+                if whitespace == Whitespace::None && advance > 0.0 {
+                    self.running_end_hang = 0.0;
+                    if !hang_classes.is_empty()
+                        && is_atom_start
+                        && clusters.get(i + 1).is_none_or(|next| next.is_grapheme_start())
+                    {
+                        if let Some(character) = slice.characters_in(cluster.chars_range()).first() {
+                            let bits = styles[usize::from(character.style_index)].hanging_punctuation;
+                            let class = hang_classes.get(cluster.chars_range().start as usize).copied().unwrap_or(0);
+                            let force_end = class & 4 != 0 && bits & 2 != 0;
+                            let last = class & 2 != 0
+                                && bits & 8 != 0
+                                && run_cluster_start + i as u32 >= last_content_cluster;
+                            if force_end || last {
+                                self.running_end_hang = advance;
+                            }
+                        }
+                    }
+                }
             }
             if !atom_zero_width && clusters.get(i + 1).is_none_or(|next| next.is_grapheme_start()) {
                 self.last_letter = Some((cluster.style_index, atom_letter, false, hangs, atom_cursive));
@@ -1183,6 +1228,7 @@ impl ContentWidthsMeasurer {
         // text indent is not taken (WPT `css/CSS2/text/text-indent-intrinsic-001`).
         self.line_has_content = empty_at != clusters.len()
             && (empty_at == usize::MAX || clusters[empty_at..].iter().any(|cluster| cluster.advance != 0.));
+        self.hard_line_has_content |= self.line_has_content;
     }
 
     fn measure_inline_box<B: Brush>(
@@ -1202,11 +1248,13 @@ impl ContentWidthsMeasurer {
         self.push_letter_boundary(styles, style_index, true, false, false);
         // Inline boxes don't hang.
         self.running_hanging_whitespace = 0.0;
+        self.running_end_hang = 0.0;
         self.running_min_width += inline_box.width;
         self.running_max_width += inline_box.width;
         self.last_letter = Some((style_index, 0.0, true, false, false));
         self.min_last_letter = Some((0.0, false));
         self.line_has_content = true;
+        self.hard_line_has_content = true;
         if wraps && followed_by_inline_content {
             self.soft_break(true);
             // Nothing has been placed on the new line yet.
