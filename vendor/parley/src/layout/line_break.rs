@@ -3060,6 +3060,16 @@ fn hanging_whitespace<B: Brush>(
                     .narrow(line_item.shaped_cluster_range.clone());
 
                 for atom in slice.atoms_end().rev() {
+                    let whitespace = atom.characters()[0].whitespace;
+                    // pyro: an invisible character with no advance (the U+200B of a `<wbr>`)
+                    // after the white space leaves it at the line's end (WPT css-text
+                    // `trailing-other-space-separators-002`).
+                    if whitespace == Whitespace::None
+                        && atom.advance() == 0.
+                        && effective_spacing.gaps(&atom).total() == 0.
+                    {
+                        continue;
+                    }
                     let (hanging, all_hang) = atom_hanging_advance(
                         slice,
                         &atom,
@@ -3067,7 +3077,6 @@ fn hanging_whitespace<B: Brush>(
                         effective_spacing,
                         line_item.is_rtl(),
                     );
-                    let whitespace = atom.characters()[0].whitespace;
                     if in_conditional_suffix && whitespace != Whitespace::Newline {
                         // The atom hangs from its logical end, so use the last cluster's style to
                         // decide whether it hangs conditionally.

@@ -765,6 +765,7 @@ class Longhand(Property):
                 "TextAlignLast",
                 "TextAutospace",
                 "WordSpaceTransform",
+                "TextDecorationSkipSpaces",
                 "WhiteSpaceTrim",
                 "WrapInside",
                 "HangingPunctuation",

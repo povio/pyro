@@ -63,7 +63,10 @@ impl WhiteSpaceCollapse {
 pub(crate) fn whitespace_hangs<B: Brush>(whitespace: Whitespace, style: &Style<B>) -> bool {
     match whitespace {
         Whitespace::Newline => true,
-        Whitespace::Space | Whitespace::IdeographicSpace | Whitespace::Tab => {
+        // pyro: and the other space separators (U+1680, U+2000..U+200A, U+202F, U+205F): CSS Text 3
+        // § 4.1.2 hangs any sequence of white space and other space separators at the end of a
+        // line (WPT css-text `trailing-other-space-separators-*`, `trailing-ogham-*`).
+        Whitespace::Space | Whitespace::IdeographicSpace | Whitespace::OtherSpaceSeparator | Whitespace::Tab => {
             match style.white_space_collapse {
                 WhiteSpaceCollapse::BreakSpaces => false,
                 WhiteSpaceCollapse::Preserve => style.text_wrap_mode == TextWrapMode::Wrap,
