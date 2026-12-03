@@ -2072,6 +2072,32 @@ impl BaseDocument {
             }
         }
         *self.nodes[node_id].scrollable_overflow_mut() = overflow;
+        let has_ink_overflow = {
+            let hoisted = self.nodes[node_id].hoisted_children.borrow();
+            let child_ink = layout_children
+                .as_deref()
+                .into_iter()
+                .flatten()
+                .chain(hoisted.iter())
+                .chain([self.nodes[node_id].before(), self.nodes[node_id].after()].iter().flatten())
+                .any(|&id| self.nodes.get(id).is_some_and(|n| n.flags.contains(NodeFlags::HAS_INK_OVERFLOW)));
+            drop(hoisted);
+            let border_box = Rect::new(0.0, 0.0, layout.size.width as f64 * scale, layout.size.height as f64 * scale);
+            let node = &self.nodes[node_id];
+            node.primary_styles().is_some_and(|s| {
+                use style::values::computed::Overflow;
+                use style::values::specified::box_::Contain;
+                let contain = s.get_box().used_containment();
+                let unclipped = !contain.contains(Contain::PAINT)
+                    && (self.body_overflow_goes_to_viewport(node_id)
+                        || (s.clone_overflow_x() == Overflow::Visible && s.clone_overflow_y() == Overflow::Visible));
+                if !unclipped {
+                    return false;
+                }
+                child_ink || (contain.contains(Contain::LAYOUT) && overflow.union(border_box) != border_box)
+            }) || (node.is_anonymous() && child_ink)
+        };
+        self.nodes[node_id].flags.set(NodeFlags::HAS_INK_OVERFLOW, has_ink_overflow);
         *self.nodes[node_id].layout_children.get_mut() = layout_children;
 
         let scaled_x = layout.location.x as f64 * scale;

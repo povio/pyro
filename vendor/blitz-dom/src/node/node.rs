@@ -211,6 +211,11 @@ bitflags! {
         /// pyro: the node is a live participant of an active view transition (remains grouping
         /// even if `view-transition-name` is removed during the animation).
         const IN_VIEW_TRANSITION = 1 << 44;
+        /// pyro: this box (or a descendant without clipping between them) has layout-contained
+        /// ink overflow extending beyond its border box (`Contain::LAYOUT` without `Contain::PAINT`
+        /// or clipping `overflow`, e.g. an auto-sized `::scroll-marker-group`). Hit testing
+        /// descends even outside its `scrollable_overflow`.
+        const HAS_INK_OVERFLOW = 1 << 45;
     }
 }
 
@@ -3132,7 +3137,13 @@ impl Node {
                 true
             })
         };
-        if !matches_self && !matches_content && !matches_hoisted_content && !matches_overflow && !escaping_children() {
+        if !matches_self
+            && !matches_content
+            && !matches_hoisted_content
+            && !matches_overflow
+            && !self.flags.contains(NodeFlags::HAS_INK_OVERFLOW)
+            && !escaping_children()
+        {
             return None;
         }
 
