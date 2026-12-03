@@ -1200,7 +1200,7 @@ fn is_handled_property(name: &str) -> bool {
             name,
             "transform" | "translate" | "rotate" | "scale" | "transform-origin" | "transform-box"
                 | "clip-path" | "mask" | "mask-image" | "x" | "y" | "width" | "height" | "cx" | "cy"
-                | "r" | "rx" | "ry" | "d"
+                | "r" | "rx" | "ry" | "d" | "baseline-shift"
                 // Its longhands are written instead (usvg reads no line height in it).
                 | "font"
         )
@@ -1933,6 +1933,13 @@ impl<'a> Writer<'a> {
                     rewrites.push(Rewrite { name: "transform-origin", value: None, in_style: false });
                 }
                 self.geometry_rewrites(tag, data, style, &author, &mut rewrites);
+                if matches!(tag, "tspan" | "text" | "textPath" | "a")
+                    && (author.contains(&LonghandId::BaselineShift) || data.attr(local_name!("baseline-shift")).is_some())
+                {
+                    if let Some(val) = self.baseline_shift_value(node, style) {
+                        rewrites.push(Rewrite { name: "baseline-shift", value: Some(val), in_style: true });
+                    }
+                }
                 // A shape of no geometry renders nothing, its filter included (SVG 2, as
                 // Chromium paints it); usvg keeps the group the filter makes, where a flood
                 // would show.
@@ -2810,6 +2817,68 @@ impl<'a> Writer<'a> {
             // that nothing in this document uses, which a box of the page may reference) has
             // the box of its geometry attributes, when it is a basic shape.
             Pass::Final => self.boxes.get(&node.id).copied().or_else(|| attribute_boxes(data)).unwrap_or_default(),
+        }
+    }
+
+    /// Resolves CSS/SVG `baseline-shift` (including `top`/`center`/`bottom` and `line-height`
+    /// percentages) into a value `usvg` understands.
+    fn baseline_shift_value(&self, node: &Node, style: &ComputedValues) -> Option<String> {
+        use style::values::computed::LineHeight;
+        use style::values::generics::box_::{BaselineShift, BaselineShiftKeyword};
+        let font_styles = style.get_font();
+        let fs = font_styles.font_size.used_size.0.px();
+        match style.get_box().slow_clone_baseline_shift() {
+            BaselineShift::Keyword(BaselineShiftKeyword::Sub) => Some("sub".to_string()),
+            BaselineShift::Keyword(BaselineShiftKeyword::Super) => Some("super".to_string()),
+            BaselineShift::Keyword(kw @ (BaselineShiftKeyword::Top | BaselineShiftKeyword::Center | BaselineShiftKeyword::Bottom)) => {
+                let nodes = node.tree();
+                let mut text_id = node.id;
+                while text_id != self.root.id {
+                    let cur = &nodes[text_id];
+                    if cur.element_data().is_some_and(|e| e.name.local == local_name!("text")) {
+                        break;
+                    }
+                    let Some(parent) = cur.parent else { break };
+                    text_id = parent;
+                }
+                let mut max_ascent = 0.8f32 * fs;
+                let mut max_descent = 0.2f32 * fs;
+                let mut stack = vec![text_id];
+                while let Some(id) = stack.pop() {
+                    let n = &nodes[id];
+                    if let Some(el) = n.element_data()
+                        && matches!(el.name.local.as_ref(), "text" | "tspan" | "a" | "textPath")
+                        && let Some(s) = n.primary_styles()
+                    {
+                        let s_fs = s.get_font().font_size.used_size.0.px();
+                        max_ascent = max_ascent.max(0.8 * s_fs);
+                        max_descent = max_descent.max(0.2 * s_fs);
+                    }
+                    stack.extend(n.children.iter().copied());
+                }
+                let my_ascent = 0.8 * fs;
+                let my_descent = 0.2 * fs;
+                let shift = match kw {
+                    BaselineShiftKeyword::Top => max_ascent - my_ascent,
+                    BaselineShiftKeyword::Bottom => -(max_descent - my_descent),
+                    BaselineShiftKeyword::Center => (max_ascent - max_descent) * 0.5 - (my_ascent - my_descent) * 0.5,
+                    _ => unreachable!(),
+                };
+                Some(format!("{}px", num(f64::from(shift))))
+            }
+            BaselineShift::Length(lp) => {
+                let px = if lp.has_percentage() {
+                    let line_height = match font_styles.line_height {
+                        LineHeight::Normal => fs * 1.2,
+                        LineHeight::Number(n) => fs * n.0,
+                        LineHeight::Length(l) => l.0.px(),
+                    };
+                    lp.resolve(style::values::computed::Length::new(line_height)).px()
+                } else {
+                    lp.resolve(style::values::computed::Length::new(0.0)).px()
+                };
+                Some(format!("{}px", num(f64::from(px))))
+            }
         }
     }
 

@@ -197,11 +197,20 @@ pub fn span_edge_margins(style: &style::properties::ComputedValues, basis: f32) 
 
 /// pyro: the bidi formatting characters that the start and the end of an inline box stand for,
 /// by its `unicode-bidi` and `direction` (CSS Writing Modes 3 § 2.4.2), as Blink inserts them.
-fn bidi_controls(style: &style::properties::ComputedValues) -> Option<(&'static [char], &'static [char])> {
+fn bidi_controls(style: &style::properties::ComputedValues, upright_ltr: bool) -> Option<(&'static [char], &'static [char])> {
     use style::computed_values::direction::T as Direction;
     use style::computed_values::unicode_bidi::T as UnicodeBidi;
-    let rtl = style.clone_direction() == Direction::Rtl;
-    Some(match style.clone_unicode_bidi() {
+    let rtl = !upright_ltr && style.clone_direction() == Direction::Rtl;
+    let bidi = style.clone_unicode_bidi();
+    if upright_ltr {
+        return Some(match bidi {
+            UnicodeBidi::Isolate | UnicodeBidi::IsolateOverride | UnicodeBidi::Plaintext => {
+                (&['\u{2066}', '\u{202D}'], &['\u{202C}', '\u{2069}'])
+            }
+            _ => (&['\u{202D}'], &['\u{202C}']),
+        });
+    }
+    Some(match bidi {
         UnicodeBidi::Normal => return None,
         UnicodeBidi::Embed if rtl => (&['\u{202B}'], &['\u{202C}']),
         UnicodeBidi::Embed => (&['\u{202A}'], &['\u{202C}']),
@@ -439,12 +448,13 @@ fn open_span(
                 == style::properties::longhands::text_orientation::computed_value::T::Upright;
     }
     parley_style.text_box_trim = crate::layout::text_box::span_trim(style);
+    let upright_ltr = parley_style.upright;
     builder.push_style_span(parley_style);
     // (A sticky one is painted moved too: `BaseDocument::inline_span_relative_offset`.)
     bidi_scan.relative |= matches!(style.clone_position(), PositionProperty::Relative | PositionProperty::Sticky)
         || crate::layout::inline::relative::effect_entry(style);
-    let rtl = style.clone_direction() == style::computed_values::direction::T::Rtl;
-    let controls = bidi_controls(style);
+    let rtl = !upright_ltr && style.clone_direction() == style::computed_values::direction::T::Rtl;
+    let controls = bidi_controls(style, upright_ltr);
     if let Some((start_controls, _)) = controls {
         bidi_scan.controls = true;
         bidi_scan.rtl |= rtl;
@@ -1020,7 +1030,11 @@ fn build_inline_layout_with(
     // Create a parley tree builder
     let mut builder = layout_ctx.tree_builder(font_ctx, scale, true, &parley_style);
     if let Some(style) = root_node_style.as_deref() {
-        let direction = principal_direction(nodes, inline_context_root_node_id).unwrap_or_else(|| style.clone_direction());
+        let direction = if parley_style.upright {
+            style::computed_values::direction::T::Ltr
+        } else {
+            principal_direction(nodes, inline_context_root_node_id).unwrap_or_else(|| style.clone_direction())
+        };
         builder.set_base_direction(stylo_to_parley::base_direction(
             direction,
             root_unicode_bidi(nodes, inline_context_root_node_id, style),
@@ -1046,13 +1060,19 @@ fn build_inline_layout_with(
         use style::computed_values::direction::T as Direction;
         use style::computed_values::unicode_bidi::T as UnicodeBidi;
         // (The root's anonymous text takes `<body>`'s direction, `principal_direction`.)
-        let direction = principal_direction(nodes, inline_context_root_node_id).unwrap_or_else(|| style.clone_direction());
+        let direction = if parley_style.upright {
+            Direction::Ltr
+        } else {
+            principal_direction(nodes, inline_context_root_node_id).unwrap_or_else(|| style.clone_direction())
+        };
         let rtl = direction == Direction::Rtl;
         bidi_scan.rtl = rtl;
-        if matches!(
-            root_unicode_bidi(nodes, inline_context_root_node_id, style),
-            UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride
-        ) {
+        if parley_style.upright
+            || matches!(
+                root_unicode_bidi(nodes, inline_context_root_node_id, style),
+                UnicodeBidi::BidiOverride | UnicodeBidi::IsolateOverride
+            )
+        {
             bidi_scan.controls = true;
             if bidi {
                 let control: &'static [char] = if rtl { &['\u{202E}'] } else { &['\u{202D}'] };
@@ -1862,10 +1882,11 @@ fn build_inline_layout_with(
                             bidi_scan.block_edges |= node.primary_styles().is_some_and(|style| has_block_edges(&style));
                             // pyro: the bidi formatting characters its `unicode-bidi` stands for,
                             // around its edges, as Blink places them.
+                            let upright_ltr = marker_style.upright;
                             let controls = node.primary_styles().and_then(|style| {
-                                let controls = bidi_controls(&style)?;
+                                let controls = bidi_controls(&style, upright_ltr)?;
                                 bidi_scan.controls = true;
-                                bidi_scan.rtl |= style.clone_direction() == style::computed_values::direction::T::Rtl;
+                                bidi_scan.rtl |= !upright_ltr && style.clone_direction() == style::computed_values::direction::T::Rtl;
                                 Some(controls)
                             });
                             if let (true, Some((start, _))) = (bidi, controls) {
