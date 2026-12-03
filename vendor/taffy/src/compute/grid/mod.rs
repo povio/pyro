@@ -1231,6 +1231,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 }
                 item.y_position = old.y_position;
                 item.height = old.height;
+                item.content_top = old.layout.padding.top + old.layout.border.top;
                 item.content_bottom = old.height - old.layout.padding.bottom - old.layout.border.bottom;
                 item.baseline = old.baseline;
                 item.last_baseline = old.last_baseline;
@@ -1294,6 +1295,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         let overflow_contribution = placed.contribution;
         item.y_position = placed.y_position;
         item.height = placed.height;
+        item.content_top = placed.layout.padding.top + placed.layout.border.top;
         item.content_bottom = placed.height - placed.layout.padding.bottom - placed.layout.border.bottom;
         item.baseline = placed.baseline;
         item.last_baseline = placed.last_baseline;
@@ -1565,6 +1567,35 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                 dominant = Some(shared);
             }
         }
+        let table_row_baselines = |cells: &mut dyn Iterator<Item = &GridItem>| -> (Option<f32>, Option<f32>) {
+            let mut aligned = None::<f32>;
+            let mut aligned_dom = None::<f32>;
+            let mut synth_end = None::<f32>;
+            let mut synth_center = None::<f32>;
+            let mut has_dominant = synth == 0.5;
+            for item in cells {
+                has_dominant |= item.dominant_baseline.is_some();
+                if item.table_baseline {
+                    if let Some(b) = item.baseline {
+                        let v = item.y_position + b;
+                        aligned = Some(aligned.map_or(v, |m| m.max(v)));
+                    }
+                    if let Some(b) = item.dominant_baseline {
+                        let v = item.y_position + b;
+                        aligned_dom = Some(aligned_dom.map_or(v, |m| m.max(v)));
+                    }
+                }
+                let end = item.y_position + item.content_bottom;
+                synth_end = Some(synth_end.map_or(end, |m| m.max(end)));
+                let center = item.y_position + (item.content_top + item.content_bottom) * 0.5;
+                synth_center = Some(synth_center.map_or(center, |m| m.max(center)));
+            }
+            if aligned.is_some() {
+                (aligned, aligned_dom)
+            } else {
+                (synth_end, synth_center.filter(|_| has_dominant))
+            }
+        };
         // pyro: a table's is its first row's: the lowest baseline of its baseline-aligned cells that have one,
         // else the bottom of the lowest content box of its cells (css-tables-3 § 3.10, CSS 2.1 § 17.5.3).
         if table_rows {
@@ -1576,24 +1607,13 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                     dominant = None;
                 }
             } else {
-                let row_cells = || {
-                    items.iter().filter(|item| item.row_indexes.start == first_row && item.span(AbstractAxis::Block) == 1)
-                };
-                let lowest = |values: &mut dyn Iterator<Item = f32>| values.reduce(f32::max);
-                let aligned = lowest(&mut row_cells()
-                    .filter(|item| item.table_baseline)
-                    .filter_map(|item| item.baseline.map(|baseline| item.y_position + baseline)));
-                if let Some(baseline) = aligned.or_else(|| lowest(&mut row_cells().map(|item| item.y_position + item.content_bottom))) {
+                let (b, dom) = table_row_baselines(
+                    &mut items.iter().filter(|item| item.row_indexes.start == first_row && item.span(AbstractAxis::Block) == 1),
+                );
+                if let Some(baseline) = b {
                     first = baseline;
                 }
-                let aligned_dom = lowest(&mut row_cells()
-                    .filter(|item| item.table_baseline)
-                    .filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline)));
-                if let Some(baseline) = aligned_dom
-                    .or_else(|| lowest(&mut row_cells().filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline))))
-                {
-                    dominant = Some(baseline);
-                }
+                dominant = dom;
             }
         }
 
@@ -1635,24 +1655,13 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
             // (a row whose cells all span several rows has no baseline of its own, as in Blink: the last row
             // with a single-row cell gives it)
             let baseline_row = items.iter().filter(|item| item.span(AbstractAxis::Block) == 1).map(|item| item.row_indexes.end).max();
-            let row_cells = || {
-                items.iter().filter(|item| Some(item.row_indexes.end) == baseline_row && item.span(AbstractAxis::Block) == 1)
-            };
-            let lowest = |values: &mut dyn Iterator<Item = f32>| values.reduce(f32::max);
-            let aligned = lowest(&mut row_cells()
-                .filter(|item| item.table_baseline)
-                .filter_map(|item| item.baseline.map(|baseline| item.y_position + baseline)));
-            if let Some(baseline) = aligned.or_else(|| lowest(&mut row_cells().map(|item| item.y_position + item.content_bottom))) {
+            let (b, dom) = table_row_baselines(
+                &mut items.iter().filter(|item| Some(item.row_indexes.end) == baseline_row && item.span(AbstractAxis::Block) == 1),
+            );
+            if let Some(baseline) = b {
                 last = baseline;
             }
-            let aligned_dom = lowest(&mut row_cells()
-                .filter(|item| item.table_baseline)
-                .filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline)));
-            if let Some(baseline) = aligned_dom
-                .or_else(|| lowest(&mut row_cells().filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline))))
-            {
-                dominant_last = Some(baseline);
-            }
+            dominant_last = dom;
         }
         (Some(first), Some(last), dominant, dominant_last)
     };
