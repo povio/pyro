@@ -5938,7 +5938,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          // Render debug overlay
          if self.dom.devtools().highlight_hover {
              if let Some(node_id) = self.dom.as_ref().get_hover_node_id() {
-@@ -288,1031 +586,8816 @@
+@@ -288,1031 +586,8844 @@
          }
      }
  
@@ -11028,8 +11028,36 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        let [a, b, c, d, tx, ty] = transform.as_coeffs();
 +        let translation_only = a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0;
 +        let scale = self.scale as f32;
++        // pyro: inline box fragments past the clamp line's ellipsis are not painted (e.g.
++        // hanging white space in WPT css-overflow `line-clamp/block-ellipsis-032`).
++        let clamp_truncation = text_layout.clamp.as_ref().and_then(|clamp| {
++            let line_index = clamp.lines.checked_sub(1)? as usize;
++            let line = text_layout.layout.get(line_index)?;
++            let width = self.frame.content_box.width() as f32;
++            let rtl = line.is_rtl();
++            let wraps = self.style.get_inherited_text().text_wrap_mode == style::values::computed::TextWrapMode::Wrap;
++            let scrolled = self.node.scroll_offset().x as f32 * scale;
++            line_truncation_scrolled(text_layout, &line, line_index, scale, width, wraps, scrolled)
++                .map(|trunc| (line_index, trunc.x, rtl))
++        });
 +        for index in order {
 +            let fragment = &fragments[index];
++            let (mut frag_x0, mut frag_x1) = (fragment.x0, fragment.x1);
++            if let Some((trunc_line, trunc_x, line_rtl)) = clamp_truncation
++                && fragment.line == trunc_line
++            {
++                if !line_rtl {
++                    if frag_x0 >= trunc_x - 0.01 {
++                        continue;
++                    }
++                    frag_x1 = frag_x1.min(trunc_x);
++                } else {
++                    if frag_x1 <= trunc_x + 0.01 {
++                        continue;
++                    }
++                    frag_x0 = frag_x0.max(trunc_x);
++                }
++            }
 +            let Some(node) = dom.get_node(fragment.node) else {
 +                continue;
 +            };
@@ -11181,9 +11209,9 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +            };
 +            drop(style);
 +            let rect = Rect::new(
-+                fragment.x0 as f64,
++                frag_x0 as f64,
 +                (fragment.top - (border.top + padding.top) * scale) as f64,
-+                fragment.x1 as f64,
++                frag_x1 as f64,
 +                (fragment.bottom + (border.bottom + padding.bottom) * scale) as f64,
 +            );
 +            let rect = if relative {
@@ -15716,7 +15744,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if let Some(image) = self.element.raster_image_data() {
              let width = self.frame.content_box.width() as u32;
              let height = self.frame.content_box.height() as u32;
-@@ -1329,9 +9412,24 @@
+@@ -1329,9 +9440,24 @@
                  width: width as f32,
                  height: height as f32,
              };
@@ -15744,7 +15772,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              };
              let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1345,12 +9443,32 @@
+@@ -1345,12 +9471,32 @@
              let x = x + x_offset.px() as f64;
              let y = y + y_offset.px() as f64;
  
@@ -15779,7 +15807,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
              self.with_replaced_content_clip(
                  scene,
-@@ -1358,13 +9476,68 @@
+@@ -1358,13 +9504,68 @@
                  paint_size,
                  x_offset.px(),
                  y_offset.px(),
@@ -15849,7 +15877,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      #[cfg(feature = "custom-widget")]
      fn draw_custom_widget(&self, scene: &mut impl PaintScene) {
          if let Some(widget_scene) = self.custom_widget_scene {
-@@ -1379,26 +9552,52 @@
+@@ -1379,26 +9580,52 @@
  
      fn draw_sub_document(&self, scene: &mut impl PaintScene) {
          if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
@@ -15913,7 +15941,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          }
      }
  
-@@ -1427,6 +9626,32 @@
+@@ -1427,6 +9654,32 @@
      }
  }
  
@@ -15946,7 +15974,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
      Insets {
          x0: input.left,
-@@ -1438,6 +9663,29 @@
+@@ -1438,6 +9691,29 @@
  
  /// Convert Stylo and Taffy types into Kurbo types
  fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
@@ -15976,7 +16004,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      // Resolve and rescale
      // We have to scale since document pixels are not same same as rendered pixels
      let width: f64 = layout.size.width as f64;
-@@ -1457,12 +9705,486 @@
+@@ -1457,12 +9733,486 @@
          }
      };
      let s_border = style.get_border();
@@ -16588,7 +16616,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
              origin: (*get_cyclic(&svg_styles.mask_origin.0, idx)).into(),
              // There is no `mask-attachment` property
              attachment: StyloBackgroundAttachment::Scroll,
-@@ -128,86 +165,531 @@
+@@ -128,86 +165,569 @@
  }
  
  impl ElementCx<'_, '_> {
@@ -16642,7 +16670,45 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +            return;
 +        }
 +        let style = self.style.clone();
++        if let Some(frame) = self.collapsed_cell_background_frame() {
++            let cx = ElementCx { frame, style: self.style.clone(), ..*self };
++            cx.draw_background_layers(scene, &style, &self.element.background_images, None, None, None);
++            return;
++        }
 +        self.draw_background_layers(scene, &style, &self.element.background_images, None, None, None);
++    }
++
++    /// pyro: in the collapsed borders model, a cell's background does not extend into wider
++    /// collapsed borders of other cells along the same grid lines (WPT css-tables
++    /// `collapsed-border-background-inset`).
++    fn collapsed_cell_background_frame(&self) -> Option<CssBox> {
++        let cell_index = self.node.layout_data().table_cell_index;
++        if cell_index == u32::MAX {
++            return None;
++        }
++        let table_node = self.node.layout_parent.get().and_then(|id| self.context.dom.get_node(id))?;
++        let SpecialElementData::TableRoot(table) = &table_node.element_data()?.special_data else {
++            return None;
++        };
++        if table.border_collapse != BorderCollapse::Collapse {
++            return None;
++        }
++        let [top, right, bottom, left] = table.cell_background_inset(cell_index as usize);
++        if top == 0.0 && right == 0.0 && bottom == 0.0 && left == 0.0 {
++            return None;
++        }
++        let b = self.frame.border_box;
++        let x0 = b.x0 + f64::from(left) * self.scale;
++        let y0 = b.y0 + f64::from(top) * self.scale;
++        let x1 = (b.x1 - f64::from(right) * self.scale).max(x0);
++        let y1 = (b.y1 - f64::from(bottom) * self.scale).max(y0);
++        Some(CssBox::new(
++            Rect::new(x0, y0, x1, y1),
++            self.frame.border_width,
++            self.frame.padding_width,
++            self.frame.outline_width,
++            self.frame.border_radii,
++        ))
 +    }
 +
 +    /// pyro: the canvas background (CSS Backgrounds 3 §2.11.2), drawn by the root element in place
@@ -17147,7 +17213,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
          scene.pop_layer();
      }
  
-@@ -217,6 +699,7 @@
+@@ -217,6 +737,7 @@
              BoxModelBox::BorderBox => self.frame.border_box_path(),
              BoxModelBox::PaddingBox => self.frame.padding_box_path(),
              BoxModelBox::ContentBox => self.frame.content_box_path(),
@@ -17155,7 +17221,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
          }
      }
  
-@@ -226,41 +709,272 @@
+@@ -226,41 +747,272 @@
              BoxModelBox::BorderBox => self.frame.border_box,
              BoxModelBox::PaddingBox => self.frame.padding_box,
              BoxModelBox::ContentBox => self.frame.content_box,
@@ -17442,7 +17508,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
          }
      }
  
-@@ -275,7 +989,18 @@
+@@ -275,7 +1027,18 @@
              return;
          };
  
@@ -17461,7 +17527,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
              let node = self.context.dom.get_node(node_id)?;
              let style = node.primary_styles()?;
              let current_color = style.clone_color();
-@@ -308,11 +1033,51 @@
+@@ -308,11 +1071,51 @@
                  ]
              })
              .collect();
@@ -17514,7 +17580,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
  
          let cell_rect = |cell_id: NodeId| -> Option<Rect> {
              let layout = self.context.dom.get_node(cell_id)?.final_layout();
-@@ -344,13 +1109,29 @@
+@@ -344,48 +1147,288 @@
          let after = gutter - before;
  
          for cell in &table.cells {
@@ -17543,14 +17609,21 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 -            if colors.peek().is_none() {
 +            if colors.peek().is_none() && !images {
                  continue;
-             }
-             let Some(mut rect) = cell_rect(cell.node_id) else {
-@@ -367,25 +1148,249 @@
-             }
- 
-             let shape = rect.scale_from_origin(self.scale);
--            for color in colors {
--                scene.fill(Fill::NonZero, self.transform, *color, None, &shape);
++            }
++            let Some(mut rect) = cell_rect(cell.node_id) else {
++                continue;
++            };
++            if let Some(bounds) = bounds {
++                rect = Rect::new(
++                    rect.x0 - before.width,
++                    rect.y0 - before.height,
++                    rect.x1 + after.width,
++                    rect.y1 + after.height,
++                )
++                .intersect(bounds);
++            }
++
++            let shape = rect.scale_from_origin(self.scale);
 +            // pyro: a `position: sticky` row group or row is painted where its scroll container
 +            // holds it (`Node::sticky_offset`), as its cells are.
 +            let mut sticky = Vec2::ZERO;
@@ -17561,7 +17634,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +                        sticky += Vec2::new(offset.x, offset.y);
 +                    }
 +                }
-             }
++            }
 +            let transform = self.transform
 +                * Affine::translate(Vec2::new((sticky.x * self.scale).round(), (sticky.y * self.scale).round()));
 +            // pyro: in the cell's `border-shape`, which the backgrounds of its table parts take as
@@ -17629,15 +17702,9 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +            if cell_shape.is_some() {
 +                scene.pop_layer();
 +            }
-         }
-     }
- 
--    fn draw_solid_bg(&self, scene: &mut impl PaintScene, shape: &BezPath) {
--        let current_color = self.style.clone_color();
--        let background_color = &self.style.get_background().background_color;
--        let bg_color = background_color
--            .resolve_to_absolute(&current_color)
--            .as_srgb_color();
++        }
++    }
++
 +    /// pyro: the backgrounds of the positioned row group and row of the table cell this is (see
 +    /// `BaseDocument::table_cell_positioned_parts`), group first, in the cell's border box: a
 +    /// positioned part paints with its cells, in the positioned layer, under each cell's own
@@ -17680,10 +17747,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +            }
 +        }
 +    }
- 
--        if bg_color != Color::TRANSPARENT {
--            // Fill the color
--            scene.fill(Fill::NonZero, self.transform, bg_color, None, shape);
++
 +    /// pyro: the outlines of a table's row groups and rows (they paint no box of their own: the
 +    /// cells paint their backgrounds), each around the tracks it spans, groups first. A row with
 +    /// `visibility` other than `visible` (a collapsed one) has none.
@@ -17710,11 +17774,12 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +                    None => parts.push((group, vec![at])),
 +                }
 +            }
-         }
++        }
 +        for (at, row) in table.rows.iter().enumerate() {
 +            if !row.collapsed && has_outline(row.node_id) {
 +                parts.push((row.node_id, vec![at]));
-+            }
+             }
+-            let Some(mut rect) = cell_rect(cell.node_id) else {
 +        }
 +        if parts.is_empty() {
 +            return;
@@ -17728,15 +17793,35 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +            let (Some(top), Some(bottom)) = (rects.rows.get(first), rects.rows.get(last)) else { continue };
 +            let Some(node) = dom.get_node(id) else { continue };
 +            if node.element_data().is_none() {
-+                continue;
-+            }
+                 continue;
+-            };
+-            if let Some(bounds) = bounds {
+-                rect = Rect::new(
+-                    rect.x0 - before.width,
+-                    rect.y0 - before.height,
+-                    rect.x1 + after.width,
+-                    rect.y1 + after.height,
+-                )
+-                .intersect(bounds);
+             }
+-
+-            let shape = rect.scale_from_origin(self.scale);
+-            for color in colors {
+-                scene.fill(Fill::NonZero, self.transform, *color, None, &shape);
+-            }
 +            let mut layout = taffy::Layout::new();
 +            layout.size = taffy::Size { width: (x1 - x0) as f32, height: (bottom.1 - top.0) as f32 };
 +            let transform = self.transform * Affine::translate(Vec2::new(x0, top.0) * self.scale);
 +            self.context.element_cx(node, layout, transform, None).draw_outline(scene);
-+        }
+         }
      }
  
+-    fn draw_solid_bg(&self, scene: &mut impl PaintScene, shape: &BezPath) {
+-        let current_color = self.style.clone_color();
+-        let background_color = &self.style.get_background().background_color;
+-        let bg_color = background_color
+-            .resolve_to_absolute(&current_color)
+-            .as_srgb_color();
 +    /// pyro: where a table's rows and columns are (CSS px, the table's space), for the boxes of its
 +    /// parts whose backgrounds are positioned against them.
 +    fn table_part_rects(&self, table: &blitz_dom::TableContext) -> Option<TablePartRects> {
@@ -17758,7 +17843,10 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +        });
 +        (!columns.is_empty() && !rows.is_empty()).then_some(TablePartRects { columns, rows, vertical })
 +    }
-+
+ 
+-        if bg_color != Color::TRANSPARENT {
+-            // Fill the color
+-            scene.fill(Fill::NonZero, self.transform, bg_color, None, shape);
 +    /// pyro: the background of a table part (`part`, the box its images are positioned against,
 +    /// CSS px in the table's space) painted in `clip` (device px, the table's space): one cell.
 +    fn draw_table_part_background(
@@ -17773,7 +17861,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +        let Some(node) = self.context.dom.get_node(node_id) else { return };
 +        if node.element_data().is_none() || node.primary_styles().is_none() {
 +            return;
-+        }
+         }
 +        let mut layout = taffy::Layout::new();
 +        layout.size = taffy::Size { width: part.width() as f32, height: part.height() as f32 };
 +        let transform = base * Affine::translate(Vec2::new(part.x0, part.y0) * self.scale);
@@ -17788,8 +17876,8 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +            part_cx.draw_background_layers(scene, &style, &element.background_images, Some(canvas), Some((cell, cell_transform)), None);
 +        }
 +        scene.pop_layer();
-+    }
-+
+     }
+ 
 +    /// pyro: the outer box shadow of a table part (a row) whose box is `part` (CSS px, the table's
 +    /// space).
 +    fn draw_table_part_shadow(&self, scene: &mut impl PaintScene, node_id: NodeId, part: Rect) {
@@ -17806,7 +17894,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
      /// Whether the layer is positioned against the viewport
      /// (`background-attachment: fixed`) rather than the element's origin box.
      /// `fixed` behaves as `scroll` on elements affected by a CSS transform
-@@ -410,58 +1415,85 @@
+@@ -410,58 +1453,85 @@
  
      /// Whether this element or any of its ancestors has a CSS transform
      ///
@@ -17907,7 +17995,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
              layer,
              frame_w,
              frame_h,
-@@ -476,128 +1508,369 @@
+@@ -476,128 +1546,369 @@
              return;
          }
  
@@ -18341,7 +18429,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
          let (bg_pos, bg_size) = compute_layer_position_and_size(
              layer,
              origin_rect.width() / self.scale,
-@@ -629,24 +1902,50 @@
+@@ -629,24 +1940,50 @@
              bg_size.height,
          );
  
@@ -18405,7 +18493,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
          let transform = base_transform.then_translate(Vec2 {
              x: x.translate,
              y: y.translate,
-@@ -681,35 +1980,84 @@
+@@ -681,35 +2018,84 @@
  
      let bg_size = compute_layer_size(layer, container_w as f32, container_h as f32, size_mode);
  
@@ -18510,7 +18598,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
  }
  
  #[inline]
-@@ -875,48 +2223,64 @@
+@@ -875,48 +2261,64 @@
      stride: f64,
  }
  
@@ -18604,7 +18692,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
          },
      }
  }
-@@ -958,11 +2322,24 @@
+@@ -958,11 +2360,24 @@
          }
          Space => {
              let (count, stride) = compute_space_count_and_stride(origin_len, tile_len);
@@ -18634,7 +18722,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
              }
          }
          NoRepeat => AxisTiling {
-@@ -986,6 +2363,16 @@
+@@ -986,6 +2401,16 @@
      (count, stride)
  }
  
@@ -18651,7 +18739,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
  /// Whether drawing the layer is guaranteed to paint nothing, making its clip
  /// layer unnecessary
  fn layer_paints_nothing(layer: &ImageLayerStyles) -> bool {
-@@ -1009,3 +2396,228 @@
+@@ -1009,3 +2434,228 @@
          -extend_length
      }
  }

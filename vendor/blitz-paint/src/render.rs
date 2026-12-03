@@ -4829,8 +4829,36 @@ impl ElementCx<'_, '_> {
         let [a, b, c, d, tx, ty] = transform.as_coeffs();
         let translation_only = a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0;
         let scale = self.scale as f32;
+        // pyro: inline box fragments past the clamp line's ellipsis are not painted (e.g.
+        // hanging white space in WPT css-overflow `line-clamp/block-ellipsis-032`).
+        let clamp_truncation = text_layout.clamp.as_ref().and_then(|clamp| {
+            let line_index = clamp.lines.checked_sub(1)? as usize;
+            let line = text_layout.layout.get(line_index)?;
+            let width = self.frame.content_box.width() as f32;
+            let rtl = line.is_rtl();
+            let wraps = self.style.get_inherited_text().text_wrap_mode == style::values::computed::TextWrapMode::Wrap;
+            let scrolled = self.node.scroll_offset().x as f32 * scale;
+            line_truncation_scrolled(text_layout, &line, line_index, scale, width, wraps, scrolled)
+                .map(|trunc| (line_index, trunc.x, rtl))
+        });
         for index in order {
             let fragment = &fragments[index];
+            let (mut frag_x0, mut frag_x1) = (fragment.x0, fragment.x1);
+            if let Some((trunc_line, trunc_x, line_rtl)) = clamp_truncation
+                && fragment.line == trunc_line
+            {
+                if !line_rtl {
+                    if frag_x0 >= trunc_x - 0.01 {
+                        continue;
+                    }
+                    frag_x1 = frag_x1.min(trunc_x);
+                } else {
+                    if frag_x1 <= trunc_x + 0.01 {
+                        continue;
+                    }
+                    frag_x0 = frag_x0.max(trunc_x);
+                }
+            }
             let Some(node) = dom.get_node(fragment.node) else {
                 continue;
             };
@@ -4982,9 +5010,9 @@ impl ElementCx<'_, '_> {
             };
             drop(style);
             let rect = Rect::new(
-                fragment.x0 as f64,
+                frag_x0 as f64,
                 (fragment.top - (border.top + padding.top) * scale) as f64,
-                fragment.x1 as f64,
+                frag_x1 as f64,
                 (fragment.bottom + (border.bottom + padding.bottom) * scale) as f64,
             );
             let rect = if relative {

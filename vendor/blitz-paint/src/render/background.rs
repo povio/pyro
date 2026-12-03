@@ -213,7 +213,45 @@ impl ElementCx<'_, '_> {
             return;
         }
         let style = self.style.clone();
+        if let Some(frame) = self.collapsed_cell_background_frame() {
+            let cx = ElementCx { frame, style: self.style.clone(), ..*self };
+            cx.draw_background_layers(scene, &style, &self.element.background_images, None, None, None);
+            return;
+        }
         self.draw_background_layers(scene, &style, &self.element.background_images, None, None, None);
+    }
+
+    /// pyro: in the collapsed borders model, a cell's background does not extend into wider
+    /// collapsed borders of other cells along the same grid lines (WPT css-tables
+    /// `collapsed-border-background-inset`).
+    fn collapsed_cell_background_frame(&self) -> Option<CssBox> {
+        let cell_index = self.node.layout_data().table_cell_index;
+        if cell_index == u32::MAX {
+            return None;
+        }
+        let table_node = self.node.layout_parent.get().and_then(|id| self.context.dom.get_node(id))?;
+        let SpecialElementData::TableRoot(table) = &table_node.element_data()?.special_data else {
+            return None;
+        };
+        if table.border_collapse != BorderCollapse::Collapse {
+            return None;
+        }
+        let [top, right, bottom, left] = table.cell_background_inset(cell_index as usize);
+        if top == 0.0 && right == 0.0 && bottom == 0.0 && left == 0.0 {
+            return None;
+        }
+        let b = self.frame.border_box;
+        let x0 = b.x0 + f64::from(left) * self.scale;
+        let y0 = b.y0 + f64::from(top) * self.scale;
+        let x1 = (b.x1 - f64::from(right) * self.scale).max(x0);
+        let y1 = (b.y1 - f64::from(bottom) * self.scale).max(y0);
+        Some(CssBox::new(
+            Rect::new(x0, y0, x1, y1),
+            self.frame.border_width,
+            self.frame.padding_width,
+            self.frame.outline_width,
+            self.frame.border_radii,
+        ))
     }
 
     /// pyro: the canvas background (CSS Backgrounds 3 §2.11.2), drawn by the root element in place
