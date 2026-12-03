@@ -342,7 +342,7 @@ pub(crate) fn font_variant_east_asian(
 /// Parley stably sorts the feature list by tag and HarfBuzz applies the last of any
 /// duplicate tags, so appending `font-feature-settings` after the `font-variant-*`
 /// features gives it the higher precedence required by the spec.
-pub(crate) fn font_features(font_styles: &stylo::Font) -> Vec<parley::FontFeature> {
+pub(crate) fn font_features(font_styles: &stylo::Font, disable_optional_ligatures: bool) -> Vec<parley::FontFeature> {
     let mut features = Vec::new();
 
     // pyro: `font-kerning` and `font-variant-alternates` were not applied.
@@ -354,6 +354,14 @@ pub(crate) fn font_features(font_styles: &stylo::Font) -> Vec<parley::FontFeatur
     self::font_variant_numeric(font_styles.font_variant_numeric, &mut features);
     self::font_variant_east_asian(font_styles.font_variant_east_asian, &mut features);
     self::font_variant_position(font_styles.font_variant_position, &mut features);
+
+    // pyro: CSS Fonts 3 § 7.1: `letter-spacing` disables optional ligatures after `font-variant-*`
+    // and before `font-feature-settings` (WPT css-fonts `font-feature-resolution-001/002`).
+    if disable_optional_ligatures {
+        for tag in [b"liga", b"clig", b"dlig", b"hlig"] {
+            features.push(feature(tag, 0));
+        }
+    }
 
     self::font_feature_settings(&font_styles.font_feature_settings, &mut features);
 
@@ -771,7 +779,7 @@ pub(crate) fn style(
     let font_style = self::font_style(font_styles.font_style);
     let font_width = self::font_width(font_styles.font_width);
     let font_variations = self::font_variations(font_styles, font_size);
-    let font_features = self::font_features(font_styles);
+    let font_features = self::font_features(font_styles, letter_spacing != 0.0);
 
     // Convert font family
     let mut families: Vec<_> = font_styles

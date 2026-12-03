@@ -1748,9 +1748,22 @@ fn build_inline_layout_with(
                             Some((_, false)) => return,
                             None => (node_id, node),
                         };
-                        // pyro: CSS Text 4 `white-space-trim` around an atomic inline.
-                        let trim = node.primary_styles().map_or(WhiteSpaceTrim::NONE, |s| s.get_text().white_space_trim);
-                        if box_kind == InlineBoxKind::InFlow && trim.contains(WhiteSpaceTrim::DISCARD_BEFORE) {
+                        // pyro: CSS Text 4 `white-space-trim` around an atomic inline (applies only
+                        // to block containers, not inline-flex/grid/table or replaced elements).
+                        let trim_block = (box_kind == InlineBoxKind::InFlow
+                            && !node.element_data().is_some_and(|el| {
+                                crate::layout::replaced::is_replaced(el)
+                                    || crate::layout::replaced::is_inline_box(el)
+                            })
+                            && node.display_style().is_some_and(|d| {
+                                matches!(d.inside(), DisplayInside::Flow | DisplayInside::FlowRoot)
+                            }))
+                        .then(|| {
+                            node.primary_styles()
+                                .map_or(WhiteSpaceTrim::NONE, |s| s.get_text().white_space_trim)
+                        })
+                        .unwrap_or(WhiteSpaceTrim::NONE);
+                        if trim_block.contains(WhiteSpaceTrim::DISCARD_BEFORE) {
                             builder.discard_pending_whitespace();
                         }
                         if box_kind == InlineBoxKind::InFlow {
@@ -1780,7 +1793,7 @@ fn build_inline_layout_with(
                             glue: box_kind == InlineBoxKind::InFlow
                                 && node.primary_styles().is_some_and(|style| style.flags.contains(style::computed_value_flags::ComputedValueFlags::IS_TEXT_COMBINED)),
                         });
-                        if box_kind == InlineBoxKind::InFlow && trim.contains(WhiteSpaceTrim::DISCARD_AFTER) {
+                        if trim_block.contains(WhiteSpaceTrim::DISCARD_AFTER) {
                             builder.discard_next_whitespace();
                         }
                     }
