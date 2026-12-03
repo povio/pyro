@@ -1943,8 +1943,12 @@ impl BaseDocument {
                     }
                 } else if !in_columns
                     && !in_vertical_columns
+                    && float_clip_bottom.is_none()
                     && node_id != self.root_element().id
                     && !self.body_overflow_goes_to_viewport(node_id)
+                    && self.nodes[child_id]
+                        .primary_styles()
+                        .is_none_or(|s| s.clone_float() == style::computed_values::float::T::None)
                     && self.has_ancestor_scroll_container(node_id)
                 {
                     let c = self.transform_pass_layout(child_id);
