@@ -61,23 +61,25 @@ Pyro runs the entire Web Platform Tests suite (testharness, reftests, and crasht
 
 ## How Pyro compares at a glance
 
-| | Pyro `0.0.50` | Chrome / Chromium | Lightpanda | PDFKit / React-PDF |
+| | Pyro | Chrome / Chromium | Lightpanda | PDFKit / React-PDF |
 | --- | --- | --- | --- | --- |
-| **Full HTML + CSS layout & paint** | Yes (Stylo + Blitz + Vello) | Yes (Blink + Skia) | No (DOM/JS only) | No (custom primitives / manual coords) |
-| **Screenshots & visual diffs** | Yes (CPU, in-browser diff) | Yes | No | No |
-| **HTML/CSS → PDF (`@page`, Grid, Tailwind)** | Yes (single binary) | Yes (300 MB+ browser) | No | Custom layout DSL / imperative API |
-| **Playwright & E2E speed** | **~3 ms** (`Pyro.run`) / **14.7 ms** (wright) | ~34–44 ms+ | CDP subset | — |
-| **AI agent CLI & MCP** | Native CLI (`open`/`snapshot -i`/`click @e1`) + `pyro mcp` | External wrappers | CDP only | — |
+| **Single binary (no Chromium)** | ✅ | ❌ | ✅ | ✅ |
+| **Native AI Agent CLI & MCP** | ✅ | ❌ | ❌ | ❌ |
+| **Full HTML + CSS layout & paint** | ✅ | ✅ | ❌ | ❌ |
+| **Screenshots & visual diffs** | ✅ | ✅ | ❌ | ❌ |
+| **HTML & CSS → PDF** | ✅ | ✅ | ❌ | ❌ |
+| **Drop-in Playwright E2E** | ✅ | ✅ | ❌ | ❌ |
+| **Copy-on-write fork mode** | ✅ | ❌ | ❌ | ❌ |
 
 [Full comparison: Pyro vs Chrome, Lightpanda, PDFKit and React-PDF →](/guide/comparisons)
 
 ## Measured on a real app suite
 
-| Test style | Per test | Against |
-|---|---|---|
-| Native `page.run([...])` on a pre-booted page | **~3 ms** | ~34 ms in Playwright |
-| Playwright code through `@povio/pyro/wright` | **14.7 ms** | 41–44 ms for stock Playwright on the same browser |
-| A fresh fork-mode connection with the app already booted | **~20 ms** | however long your app takes to boot |
+| Test style | Pyro | Playwright |
+| --- | --- | --- |
+| **Native `Pyro.run` (pre-booted page)** | **1×** (~3 ms) | **11.3× slower** (~34 ms) |
+| **Playwright code unchanged (`@povio/pyro/wright`)** | **1×** (14.7 ms) | **2.9× slower** (41–44 ms) |
+| **Fresh signed-in connection (`--fork`)** | **~20 ms** | Full app boot per test |
 
 Numbers come from the TOS "close a position" flow in this repository's benchmarks (median of 40 runs, fresh page per test). See [Performance](/guide/performance) for the method and for what makes your own suite faster.
 
