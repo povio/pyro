@@ -1826,6 +1826,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         self.flow_phase.set(FlowPhase::All);
                         cx.draw_paint_child(scene, child_id, cx.transform, child_clip_rect);
                     }
+                    if !hidden && cx.outline_line().is_some() {
+                        self.deferred_outlines.set(true);
+                    }
                 }
                 FlowPhase::Outline if !hidden => cx.draw_outline(scene),
                 _ => {}
@@ -1873,6 +1876,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             if phase == FlowPhase::Foreground {
                 cx.draw_marker(scene, content_position);
                 cx.draw_inline_layout(scene, content_position);
+                if cx.outline_line().is_some() {
+                    self.deferred_outlines.set(true);
+                }
             }
             cx.draw_flow_children(scene, cx.transform, child_clip_rect, phase);
             cx.transform = unscrolled;

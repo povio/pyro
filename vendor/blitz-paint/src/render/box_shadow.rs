@@ -629,10 +629,9 @@ impl ElementCx<'_, '_> {
                         hole_shape.as_ref().and_then(|shape| {
                             let unscaled = spread_radii(&inner_radii, self.frame.padding_box.size(), -spread);
                             (shape.border_radii != unscaled).then(|| {
-                                self.frame
-                                    .clone()
-                                    .with_corner_curvature(crate::kurbo_css::contoured::CornerCurvature::ROUND)
-                                    .inset_contour(inset)
+                                let mut frame = self.frame.clone();
+                                frame.corner_curvature = Some(crate::kurbo_css::contoured::CornerCurvature::ROUND);
+                                frame.inset_contour(inset)
                             }).flatten()
                         })
                     })
