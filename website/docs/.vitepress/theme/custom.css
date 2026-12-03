@@ -1,4 +1,5 @@
 :root {
+  --vp-layout-max-width: 1680px;
   --vp-c-brand-1: #c4161c;
   --vp-c-brand-2: #dc1f26;
   --vp-c-brand-3: #e8343a;
@@ -20,6 +21,38 @@
 /* Seven nav items fit at tablet widths. */
 @media (min-width: 768px) and (max-width: 1200px) {
   .VPNavBarMenuLink { padding: 0 7px !important; }
+}
+
+/* Use available horizontal space on desktop so wide comparison tables don't clip or wrap awkwardly. */
+@media (min-width: 960px) {
+  .VPDoc:not(.has-sidebar) .content { max-width: 1040px; }
+  .VPDoc.has-aside .content-container { max-width: 960px !important; }
+  .VPDoc .content { padding: 0 24px 96px !important; }
+}
+
+.vp-doc table {
+  display: table;
+  width: 100%;
+  font-size: 13.5px;
+  line-height: 1.45;
+  border-collapse: collapse;
+}
+.vp-doc th,
+.vp-doc td {
+  padding: 8px 12px;
+  vertical-align: top;
+}
+.vp-doc th {
+  white-space: nowrap;
+}
+.vp-doc td code {
+  white-space: nowrap;
+}
+@media (max-width: 767px) {
+  .vp-doc table {
+    display: block;
+    overflow-x: auto;
+  }
 }
 
 /* WPT status pages (status/*.md, WptStatus.vue): wide tables, no sidebar. */
