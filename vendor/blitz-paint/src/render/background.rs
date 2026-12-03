@@ -1510,13 +1510,25 @@ impl ElementCx<'_, '_> {
 
         // pyro: an image without a `viewBox` or a size lays its content out in the size it is
         // drawn at (`SvgImageData::for_url`); it was stretched from usvg's 100x100.
-        let sized = svg.sized(bg_size.width as f32, bg_size.height as f32);
+        // Percentage root `width`/`height` without a `viewBox` resolve against `bg_size`.
+        let (draw_w, draw_h) = if svg.intrinsic_dimensions.view_box.is_none() {
+            (
+                svg.resolved_width(Some(bg_size.width as f32)).unwrap_or(bg_size.width as f32),
+                svg.resolved_height(Some(bg_size.height as f32)).unwrap_or(bg_size.height as f32),
+            )
+        } else {
+            (bg_size.width as f32, bg_size.height as f32)
+        };
+        if draw_w <= 0.0 || draw_h <= 0.0 {
+            return;
+        }
+        let sized = svg.sized(draw_w, draw_h);
         let svg = sized.as_ref().unwrap_or(svg);
 
         let viewport = super::svg_viewport_affine(
             svg,
-            (bg_size.width * self.scale) as f32,
-            (bg_size.height * self.scale) as f32,
+            draw_w * self.scale as f32,
+            draw_h * self.scale as f32,
         );
 
         // pyro: the image repeats as a raster one does, over the painting area (it was drawn
