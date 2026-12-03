@@ -1941,7 +1941,12 @@ impl BaseDocument {
                             overflow = unite_overflow(overflow, padded.union(scrollport));
                         }
                     }
-                } else if !in_columns && !in_vertical_columns {
+                } else if !in_columns
+                    && !in_vertical_columns
+                    && node_id != self.root_element().id
+                    && !self.body_overflow_goes_to_viewport(node_id)
+                    && self.has_ancestor_scroll_container(node_id)
+                {
                     let c = self.transform_pass_layout(child_id);
                     if c.size.width > 0.0 || c.size.height > 0.0 {
                         let mb = self.collapsed_end_margin(child_id, c.margin.bottom, 0);
@@ -2744,6 +2749,29 @@ impl BaseDocument {
             }
         }
         out
+    }
+
+    /// pyro: whether `node_id` has an ancestor scroll container (`overflow: hidden | scroll | auto`,
+    /// excluding the root element and a body whose overflow propagates to the viewport).
+    fn has_ancestor_scroll_container(&self, node_id: NodeId) -> bool {
+        use style::values::computed::Overflow;
+        let root_id = self.root_element().id;
+        let mut cur = self.nodes[node_id].parent;
+        while let Some(id) = cur {
+            if id == root_id {
+                break;
+            }
+            if !self.body_overflow_goes_to_viewport(id)
+                && self.nodes[id].primary_styles().is_some_and(|s| {
+                    let scrolls = |o: Overflow| !matches!(o, Overflow::Visible | Overflow::Clip);
+                    scrolls(s.clone_overflow_x()) || scrolls(s.clone_overflow_y())
+                })
+            {
+                return true;
+            }
+            cur = self.nodes[id].parent;
+        }
+        false
     }
 
     /// pyro: whether `node_id` is a `body` whose `overflow` applies
