@@ -578,18 +578,18 @@ export class Locator extends Scope {
     await this._page._run('locator.click', checks, this._desc);
   }
   async fill(value: string, options: Timeout & NoWaitAfter & { force?: boolean } = {}): Promise<void> {
-    return this.act('fill', 'fill', options.timeout, { value: String(value) });
+    return this.act('fill', 'fill', options.timeout, { value: String(value), ...(options.noWaitAfter ? { settle: false } : {}) });
   }
   async clear(options: Timeout & NoWaitAfter & { force?: boolean } = {}): Promise<void> {
-    return this.act('clear', 'fill', options.timeout, { value: '' });
+    return this.act('clear', 'fill', options.timeout, { value: '', ...(options.noWaitAfter ? { settle: false } : {}) });
   }
   async press(key: string, options: Timeout & NoWaitAfter & { delay?: number } = {}): Promise<void> {
     // An unknown key fails at once, as in Playwright (no element wait).
     checkChord('press', key);
-    return this.act('press', 'press', options.timeout, { value: key, ...this.held() });
+    return this.act('press', 'press', options.timeout, { value: key, ...this.held(), ...(options.noWaitAfter ? { settle: false } : {}) });
   }
   async pressSequentially(text: string, options: Timeout & NoWaitAfter & { delay?: number } = {}): Promise<void> {
-    return this.act('pressSequentially', 'type', options.timeout, { value: text, ...this.held() });
+    return this.act('pressSequentially', 'type', options.timeout, { value: text, ...this.held(), ...(options.noWaitAfter ? { settle: false } : {}) });
   }
   /** The modifier keys `keyboard.down()` holds, for a key action's events. */
   private held(): { modifiers?: string[] } {
@@ -598,11 +598,11 @@ export class Locator extends Scope {
   }
   async check(options: Timeout & NoWaitAfter & { force?: boolean; trial?: boolean; position?: { x: number; y: number } } = {}): Promise<void> {
     if (options.trial) return this.trial(options.timeout);
-    return this.act('check', 'check', options.timeout);
+    return this.act('check', 'check', options.timeout, options.noWaitAfter ? { settle: false } : {});
   }
   async uncheck(options: Timeout & NoWaitAfter & { force?: boolean; trial?: boolean; position?: { x: number; y: number } } = {}): Promise<void> {
     if (options.trial) return this.trial(options.timeout);
-    return this.act('uncheck', 'uncheck', options.timeout);
+    return this.act('uncheck', 'uncheck', options.timeout, options.noWaitAfter ? { settle: false } : {});
   }
   async setChecked(checked: boolean, options: Timeout & NoWaitAfter & { force?: boolean; trial?: boolean; position?: { x: number; y: number } } = {}): Promise<void> {
     return checked ? this.check(options) : this.uncheck(options);
@@ -614,7 +614,7 @@ export class Locator extends Scope {
     return this.act('blur', 'blur', options.timeout, { settle: false });
   }
   async dragTo(target: Locator, options: Timeout & NoWaitAfter & { force?: boolean; trial?: boolean } = {}): Promise<void> {
-    return this.act('dragTo', 'drag', options.timeout, { to: target._spec });
+    return this.act('dragTo', 'drag', options.timeout, { to: target._spec, ...(options.noWaitAfter ? { settle: false } : {}) });
   }
   async setInputFiles(files: string | string[] | FilePayload | FilePayload[], options: Timeout & NoWaitAfter = {}): Promise<void> {
     const list = (Array.isArray(files) ? files : [files]) as (string | FilePayload)[];
@@ -623,7 +623,7 @@ export class Locator extends Scope {
         ? { name: basename(f), base64: readFileSync(f).toString('base64') }
         : { name: f.name, mimeType: f.mimeType, base64: Buffer.from(f.buffer).toString('base64') },
     );
-    return this.act('setInputFiles', 'upload', options.timeout, { files: wire });
+    return this.act('setInputFiles', 'upload', options.timeout, { files: wire, ...(options.noWaitAfter ? { settle: false } : {}) });
   }
   async selectOption(
     values: string | { value?: string; label?: string; index?: number } | (string | { value?: string; label?: string; index?: number })[] | null,

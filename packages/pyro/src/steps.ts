@@ -105,11 +105,12 @@ export interface StepLike {
 }
 
 /**
- * `settle: false` skips the wait for the page to go quiet after the action
- * (`focus()` and `blur()` never wait). The next step still starts after one
- * turn of the page's event loop: the tasks the action queued have run and the
- * `scroll` events it caused (a focus that had to reveal its element) are
- * delivered.
+ * By default, actions wait only for any document navigation they start plus
+ * one turn of the page's event loop (queued tasks and owed `scroll` events) —
+ * they do not wait for fetch/XHR network idle, 50 ms timers, rAF, or
+ * ResizeObserver (subsequent `check()` and action steps already auto-wait).
+ * Pass `{ settle: true }` for full page settle after the action, or
+ * `{ settle: false }` to skip even waiting for navigation.
  */
 export type ActOptions = { settle?: boolean; timeout?: number };
 /**
@@ -521,7 +522,7 @@ export const goto = (url: string, opts: 'load' | 'domcontentloaded' | GotoOption
 };
 /**
  * Same-document navigation (pushState + popstate), as a client-side router
- * sees a link. Settles on the requests it starts unless `settle: false`.
+ * sees a link. Pass `{ settle: true }` to wait for the requests it starts.
  */
 export const route = (url: string, opts: ActOptions = {}): StepLike => ({ toStep: () => ({ route: { url, ...opts } }) });
 /**
@@ -603,14 +604,15 @@ export const release = (hold: string): StepLike => ({ toStep: () => ({ release: 
 // ---- emulation ----
 
 /** Resizes the viewport mid-test; layout and `resize` listeners see the new size (engine 0.0.10). */
-export const viewport = (width: number, height: number): StepLike => ({
-  toStep: () => ({ viewport: { width, height } }),
+export const viewport = (width: number, height: number, opts: { settle?: boolean } = {}): StepLike => ({
+  toStep: () => ({ viewport: { width, height, ...opts } }),
 });
 export type MediaOptions = {
   colorScheme: 'light' | 'dark' | 'no-preference';
   reducedMotion?: 'reduce' | 'no-preference';
   /** `screen` or `print`. */
   media?: string;
+  settle?: boolean;
 };
 /** Emulates media features (`prefers-color-scheme` and friends) (engine 0.0.10). */
 export const media = (opts: MediaOptions): StepLike => ({ toStep: () => ({ media: opts }) });

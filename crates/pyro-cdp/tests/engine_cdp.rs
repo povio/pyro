@@ -5151,7 +5151,7 @@ fn driver_settles_when_the_page_goes_quiet() {
     let steps = json!([
         {"goto": {"url": format!("http://{address}/quiet")}},
         {"idle": {}},
-        {"act": {"locator": {"css": "#go"}, "action": "click"}},
+        {"act": {"locator": {"css": "#go"}, "action": "click", "settle": true}},
         {"read": {"locator": {"css": "#out"}, "read": "text", "as": "out"}},
         {"act": {"locator": {"css": "#poll"}, "action": "click", "settle": false}},
         {"idle": {"timeout": 200}},
@@ -5187,7 +5187,7 @@ fn driver_run_does_a_whole_scenario_in_one_reply() {
         {"goto": {"url": format!("http://{address}/form")}},
         {"act": {"locator": {"label": "Name"}, "action": "fill", "value": "Ada"}},
         {"act": {"locator": {"placeholder": "city"}, "action": "fill", "value": "Ljubljana"}},
-        {"act": {"locator": {"role": "button", "name": "Send"}, "action": "click"}},
+        {"act": {"locator": {"role": "button", "name": "Send"}, "action": "click", "settle": true}},
         {"read": {"locator": {"css": "#out"}, "read": "text", "as": "greeting"}},
         {"act": {"locator": {"role": "button", "name": "Edit",
                              "within": {"css": "li", "filter": {"hasText": "beta"}}}, "action": "click"}},
@@ -5241,7 +5241,7 @@ fn driver_run_routes_presses_and_checks_requests() {
     let mut h = Harness::new();
     let steps = json!([
         {"goto": {"url": format!("http://{address}/form")}},
-        {"route": {"url": "/positions"}},
+        {"route": {"url": "/positions", "settle": true}},
         {"read": {"locator": {"css": "#out"}, "read": "text", "as": "out"}},
         {"check": {"locator": {"css": "#path"}, "assert": "text", "expected": "/positions"}},
         {"request": {"method": "GET", "path": "/api", "status": 200}},
@@ -5522,9 +5522,12 @@ fn driver_run_resizes_the_viewport_and_emulates_media() {
         "resize:390x844:374,narrow:true,dark:true:true:(prefers-color-scheme: dark),motion:true,dark:false:true:(prefers-color-scheme: dark),motion:false,print:true,print:false,resize:1280x720:1264,narrow:false",
         "{r}"
     );
-    // The step settles (listeners ran) and reports the size.
+    // Listeners ran in the event-loop turn without full settle; the step reports the size.
     assert_eq!(r["result"]["results"][2]["width"], 390, "{r}");
-    assert!(r["result"]["results"][2]["settleMs"].is_number(), "{r}");
+    assert!(r["result"]["results"][2].get("settleMs").is_none(), "{r}");
+    // Explicit `settle: true` on viewport/media still runs full settle.
+    let rs = h.page("Pyro.run", json!({ "steps": [{"viewport": {"width": 800, "height": 600, "settle": true}}] }));
+    assert!(rs["result"]["results"][0]["settleMs"].is_number(), "{rs}");
     for bad in [json!({"viewport": {"width": 0, "height": 10}}), json!({"media": {"colorScheme": "sepia"}})] {
         let r = h.page("Pyro.run", json!({ "steps": [bad] }));
         assert!(r["error"]["message"].as_str().unwrap_or_default().starts_with("step 0"), "{r}");
@@ -6985,7 +6988,7 @@ fn settle_brings_paced_resize_observer_gathers_forward() {
         "Pyro.run",
         json!({"timeout": 1000, "steps": [
             {"idle": {}},
-            {"act": {"locator": {"css": "#grow"}, "action": "click"}},
+            {"act": {"locator": {"css": "#grow"}, "action": "click", "settle": true}},
             {"eval": {"expression": "seen.join()", "as": "seen"}},
         ]}),
     );
@@ -7079,7 +7082,7 @@ fn settle_does_not_wait_out_its_limit_for_a_spinner_or_a_long_animation() {
         );
         let r = h.page(
             "Pyro.run",
-            json!({"timeout": 3000, "steps": [
+            json!({"timeout": 3000, "settle": true, "steps": [
                 {"act": {"locator": {"css": "#b"}, "action": "click"}},
                 {"act": {"locator": {"css": "#b"}, "action": "click"}},
                 {"eval": {"expression": "document.title", "as": "title"}},
@@ -7126,7 +7129,7 @@ fn settle_does_not_wait_for_motion_that_resizes_nothing() {
         );
         let r = h.page(
             "Pyro.run",
-            json!({"timeout": 5000, "steps": [
+            json!({"timeout": 5000, "settle": true, "steps": [
                 {"idle": {}},
                 {"eval": {"expression": "document.getElementById('m').className = 'on'"}},
                 // Into the effect's last second.
@@ -7163,7 +7166,7 @@ fn settle_waits_for_an_animation_that_resizes_an_observed_box() {
     );
     let r = h.page(
         "Pyro.run",
-        json!({"timeout": 3000, "steps": [
+        json!({"timeout": 3000, "settle": true, "steps": [
             {"idle": {}},
             {"eval": {"expression": "document.getElementById('t').className = 'on'"}},
             {"eval": {"expression": "new Promise((resolve) => setTimeout(resolve, 100))"}},
@@ -7343,7 +7346,7 @@ fn settle_delivers_the_scroll_events_an_action_queued() {
     load_html(&mut h, SETTLE_SCROLL_PAGE);
     let r = h.page(
         "Pyro.run",
-        json!({"timeout": 1000, "steps": [
+        json!({"timeout": 1000, "settle": true, "steps": [
             {"idle": {}},
             {"act": {"locator": {"css": "#go"}, "action": "click"}},
             {"eval": {"expression": "seen.splice(0).join()", "as": "scrolled"}},
@@ -7430,7 +7433,7 @@ fn settle_waits_for_the_requests_its_action_started() {
     let mut h = Harness::new();
     let r = h.page(
         "Pyro.run",
-        json!({"steps": [
+        json!({"settle": true, "steps": [
             {"goto": {"url": format!("http://{address}/form")}},
             {"eval": {"expression": "fetch('/api?name=earlier'); 1"}},
             {"act": {"locator": {"css": "#name"}, "action": "fill", "value": "mine"}},
@@ -7446,6 +7449,84 @@ fn settle_waits_for_the_requests_its_action_started() {
     assert!(results[4].get("settled").is_none(), "{r}");
     // The click's request takes 100 ms; the earlier one ended 50 ms into it.
     assert!(results[4]["settleMs"].as_f64().unwrap() >= 80.0, "{r}");
+}
+
+/// By default, `Pyro.run` actions (`click`, `fill`, `type`, `press`,
+/// `viewport`, `media`, `route`, `mouse`, `keyboard`) do NOT run full page
+/// settle (network idle + 50 ms timers + rAF + ResizeObserver): they run one
+/// event-loop turn and let subsequent `check`/`act` steps auto-wait.
+#[test]
+fn driver_actions_skip_full_settle_by_default() {
+    let address = driver_site();
+    let mut h = Harness::new();
+    let r = h.page(
+        "Pyro.run",
+        json!({"steps": [
+            {"goto": {"url": format!("http://{address}/form")}},
+            {"eval": {"expression": "document.getElementById('name').addEventListener('input', () => { setTimeout(() => fetch('/api?name=debounced'), 30); }); null"}},
+            {"act": {"locator": {"css": "#name"}, "action": "fill", "value": "Ada"}},
+            {"act": {"locator": {"css": "#city"}, "action": "type", "value": "LJ"}},
+            {"act": {"locator": {"css": "#city"}, "action": "press", "value": "End"}},
+            {"viewport": {"width": 900, "height": 700}},
+            {"media": {"colorScheme": "dark"}},
+            {"act": {"locator": {"css": "#go"}, "action": "click"}},
+            {"read": {"locator": {"css": "#out"}, "read": "text", "as": "immediate"}},
+            {"check": {"locator": {"css": "#out"}, "assert": "text", "expected": "Hello, Ada"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    let results = r["result"]["results"].as_array().unwrap();
+    // None of the action steps entered Phase::Settle (no `settleMs` reported).
+    for i in 2..=7 {
+        assert!(results[i].get("settleMs").is_none(), "step {i} unexpectedly settled: {r}");
+    }
+    // The click did not block for the 100 ms /api fetch before `read` ran,
+    // while the following `check` auto-waited until the response updated `#out`.
+    assert_eq!(r["result"]["reads"]["immediate"], "", "{r}");
+    assert_eq!(results[9]["actual"], "Hello, Ada", "{r}");
+}
+
+/// Run-level `settle: true` enables full page settle for all action steps
+/// unless an individual step overrides it with `settle: false`.
+#[test]
+fn driver_run_level_settle_and_per_step_override() {
+    let address = driver_site();
+    let mut h = Harness::new();
+    let r = h.page(
+        "Pyro.run",
+        json!({"settle": true, "steps": [
+            {"goto": {"url": format!("http://{address}/form")}},
+            {"act": {"locator": {"css": "#name"}, "action": "fill", "value": "Ada", "settle": false}},
+            {"act": {"locator": {"css": "#go"}, "action": "click"}},
+            {"read": {"locator": {"css": "#out"}, "read": "text", "as": "out"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    let results = r["result"]["results"].as_array().unwrap();
+    assert!(results[1].get("settleMs").is_none(), "per-step settle: false should override run settle: true: {r}");
+    assert!(results[2]["settleMs"].as_f64().unwrap() >= 80.0, "click should inherit run settle: true: {r}");
+    assert_eq!(r["result"]["reads"]["out"], "Hello, Ada", "{r}");
+}
+
+/// By default (`Settle::Navigation`), an action that starts a real document
+/// navigation (like clicking a link) waits for the navigation to reach
+/// DOMContentLoaded, while `settle: false` skips even that wait.
+#[test]
+fn driver_actions_wait_for_navigation_by_default_unless_settle_false() {
+    let address = driver_site();
+    let mut h = Harness::new();
+    let r = h.page(
+        "Pyro.run",
+        json!({"steps": [
+            {"goto": {"url": format!("http://{address}/form")}},
+            {"eval": {"expression": "const a = document.createElement('a'); a.id = 'nav'; a.href = '/quiet'; a.textContent = 'Go'; document.body.appendChild(a); null"}},
+            {"act": {"locator": {"css": "#nav"}, "action": "click"}},
+            {"eval": {"expression": "location.pathname", "as": "afterNav"}},
+        ]}),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    assert_eq!(r["result"]["reads"]["afterNav"], "/quiet", "{r}");
+    assert!(r["result"]["results"][2].get("settleMs").is_none(), "navigation wait is not full settle: {r}");
 }
 
 /// The step after a `release` finds the page with the released reply
@@ -10788,7 +10869,7 @@ fn driver_trace_scenario(mode: &str) {
             {"goto":{"url":url}},
             {"eval":{"expression":"setTimeout(() => document.querySelector('#trace-private-selector').setAttribute('data-ready','yes'), 15); 'trace-private-script'"}},
             {"check":{"locator":{"css":"#trace-private-selector[data-ready]"},"assert":"count","expected":1}},
-            {"act":{"locator":{"css":"#trace-private-selector"},"action":"fill","value":"trace-private-fill-value"}},
+            {"act":{"locator":{"css":"#trace-private-selector"},"action":"fill","value":"trace-private-fill-value","settle":true}},
             {"check":{"locator":{"css":"#trace-private-selector"},"assert":"value","expected":"trace-private-fill-value"}},
             {"eval":{"expression":"new Promise(resolve => setTimeout(() => resolve('trace-private-promise-value'), 15))","as":"trace-private-read-key"}},
             {"read":{"locator":{"css":"#trace-private-selector"},"read":"value","as":"trace-private-result-key"}},

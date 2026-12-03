@@ -217,7 +217,7 @@ reuse them.
 | `check(loc).text('…')` / `.containsText('…')` / `.value('…')` / `.count(n)` / `.checked()` | `check(loc).not.visible()` negates |
 | `check(loc).css('color', 'rgb(0, 0, 0)')` / `.focused()` / `.name('…')` / `.enabled()` / `.disabled()` | computed style, focus, accessible name, disabled state |
 | `check.request('POST', '/exact/path').status(200)` | path is exact (no query); a `RegExp` tests the full URL; `.status([200, 304])` for any of several; `.count(n)` for exactly n; `.body(…)`, `.bodyKeys([…])`, `.headers({ … })`; `.state('started')` also counts requests in flight |
-| `goto(url)` / `route(path)` | full navigation / same-document route change; `route(path, { settle: false })` does not wait for its requests |
+| `goto(url)` / `route(path)` | full navigation / same-document route change; pass `{ settle: true }` to wait for its requests |
 | `reload()` / `waitForUrl('/positions/')` | reload and wait for `load` / wait until the URL contains (or matches) it |
 | `loaded()` | wait for the page's document to load (added for you on a page still booting) |
 | `idle({ timeout })` | wait until the page is quiet, as after an action; never fails |
@@ -244,17 +244,19 @@ does.
 | `{ mouse: { action: 'click' \| 'dblclick' \| 'move', x, y, button?, steps? } }` | `page.mouse.*` at viewport coordinates; `move` with `steps` sends intermediate moves |
 | `{ mouse: { action: 'down' \| 'up', button?, x?, y? } }` | at the current pointer position unless `x`/`y` are given; buttons stay held across `move` steps until `up` |
 | `{ mouse: { action: 'wheel', deltaX, deltaY, x?, y? } }` | wheel at the current pointer position (or `x`/`y`) |
-| `{ viewport: { width, height } }` | same as `viewport(w, h)`: resizes mid-run, fires `resize` and `matchMedia` `change`, settles like an action |
-| `{ media: { colorScheme?, reducedMotion?, media? } }` | same as `media({ … })`: replaces the whole emulation (an omitted field resets: `light`, `no-preference`, `screen`); `media: 'print'` makes `print` queries match; `matchMedia(…)` `change` listeners fire |
+| `{ viewport: { width, height, settle? } }` | same as `viewport(w, h)`: resizes mid-run, fires `resize` and `matchMedia` `change` |
+| `{ media: { colorScheme?, reducedMotion?, media?, settle? } }` | same as `media({ … })`: replaces the whole emulation (an omitted field resets: `light`, `no-preference`, `screen`); `media: 'print'` makes `print` queries match; `matchMedia(…)` `change` listeners fire |
 | `{ page: { target: 'tab' \| targetId \| 'main' } }` | the following steps drive another page of the context: the `as` name of an earlier `popup('tab')`, a target id, or `main` (the page the run started on); add `waitForUrl` / `loaded()` after switching to a fresh popup. Builder: `switchTo('tab')`, `switchTo('main')` |
 
-Every action and check takes `{ timeout }` (ms); `page.run(steps, { timeout })`
-sets the default for the run. Pass `{ settle: false }` to an action whose
-requests never finish (polling, streaming: a poll the page sends again while
-the action settles counts as started by it) or that you do not want to wait
-for. `focus()` and `blur()` never settle. A step that does not settle is
-followed by one turn of the page's event loop, in which the tasks it queued
-run and the `scroll` events it caused are delivered. `evaluate` gets that turn
+Every action and check takes `{ timeout }` (ms); `page.run(steps, { timeout, settle })`
+sets the defaults for the run. By default, actions do not run full page settle
+(network idle + 50 ms timer window + rAF + ResizeObserver) — they wait only for
+any document navigation they started plus one turn of the page's event loop, in
+which the tasks they queued run and the `scroll` events they caused are
+delivered. Use `check(...)` to auto-wait for the expected state, or pass
+`{ settle: true }` (per step or on `page.run`) / `idle()` when you explicitly
+need full page settle before a `read()` or `evaluate()`. Pass `{ settle: false }`
+to skip even waiting for navigation. `evaluate` gets that turn
 when its expression left the page something to run (a task, timer, request
 or DOM change); after one that only read, the next step starts directly, so
 wait for what a later step needs with a `check`, not with an `evaluate`.

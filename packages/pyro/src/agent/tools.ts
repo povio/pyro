@@ -116,6 +116,11 @@ async function act(
   }
   const result = first === 'modal' ? await outcome : first;
   if (!result.ok) throw result.error;
+  // Agent tools snapshot immediately after an action, so wait up to 1 s for
+  // page quiet (network/timers/observers) before taking the snapshot.
+  if (!tab.page.isClosed() && !tab.dialog) {
+    await tab.page.waitForLoadState('networkidle', { timeout: 1_000 }).catch(() => {});
+  }
   return report(session, tab, typeof done === 'string' ? done : done(result.value), { before, snapshot: o.snapshot });
 }
 

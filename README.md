@@ -222,19 +222,22 @@ steps advance page Date and timers, bounded to one day per step. A
 1 MiB) and `responseHeaders`. `{"regex", "flags"}` patterns have ECMAScript
 semantics (look-around, backreferences; flags `i`, `m`, `s`).
 
-After each action a step waits until the page is quiet: no queued task, no
-request the action started (one in flight before it, a long poll, does not
-count), no `setTimeout` due within 50 ms, no pending animation frame
-(animation loops excepted), no `scroll` event or ResizeObserver callback
-owed by the next rendering update (the wait runs that update instead of
-waiting for the frame clock) and no navigation short of DOMContentLoaded.
-The same wait is an `idle` step, or `Pyro.idle {timeout}` on its own; when it
-gives up, the result says what was still `pending`. A step that does not
-settle (`focus`, `blur`, `settle: false`) is followed by one turn of the
-event loop, in which the `scroll` events it caused are delivered; an `eval`
-that scheduled nothing (no task, timer, request, DOM change or observer
-work) is followed by the next step directly. `PYRO_RUN_STEP_TRACE=1` logs
-each step, its stages and what it waited on to stderr.
+By default, actions (`act`, `mouse`, `keyboard`, `route`, `viewport`, `media`)
+do not run a full page settle: they wait only for any document navigation they
+started (short of DOMContentLoaded, skipped with `settle: false`) plus one turn
+of the event loop, in which the tasks they queued run and the `scroll` events
+they caused are delivered. Subsequent `check` and `act` steps already auto-wait
+on DOM changes. Pass `settle: true` on a step (or on `Pyro.run` as the run
+default) for full page settle: wait until the page is quiet (no queued task, no
+request the action started — one in flight before it, a long poll, does not
+count — no `setTimeout` due within 50 ms, no pending animation frame with
+animation loops excepted, no `scroll` event or ResizeObserver callback owed by
+the next rendering update, and no navigation short of DOMContentLoaded). The
+same wait is an `idle` step, or `Pyro.idle {timeout}` on its own; when it gives
+up, the result says what was still `pending`. An `eval` that scheduled nothing
+(no task, timer, request, DOM change or observer work) is followed by the next
+step directly. `PYRO_RUN_STEP_TRACE=1` logs each step, its stages and what it
+waited on to stderr.
 
 Pointer actions follow Playwright: a locator `act` with `click`, `dblclick`,
 `hover` or `wheel` aims at the center of the element's visible part (clipped
@@ -262,8 +265,8 @@ Viewport, media and page steps:
 
 `viewport` resizes the page mid-run: `innerWidth`/`innerHeight` and layout
 follow at once, `resize` and the `change` of every `matchMedia` list it
-flipped fire, and the step settles like an action (its result is
-`{"width", "height", "settleMs"}`). `media` replaces the page's media
+flipped fire, and the step returns `{"width", "height"}` (plus `"settleMs"`
+when `settle: true` is passed). `media` replaces the page's media
 emulation, as `Emulation.setEmulatedMedia` does: `colorScheme` (`light`,
 `dark`, `no-preference`), `reducedMotion` (`reduce`, `no-preference`) and
 `media` (`screen`, `print`); an omitted field resets to its default, and
