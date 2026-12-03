@@ -857,7 +857,7 @@ fn place_rendered_legend(doc: &mut BaseDocument, container: NodeId, out: &mut La
 fn place_inside_marker(doc: &mut BaseDocument, item: NodeId, out: &mut LayoutChildren) {
     use crate::node::ListItemLayoutPosition;
     let node = &doc.nodes[item];
-    if node.flags.is_inline_root() || node.is_anonymous() {
+    if node.flags.is_inline_root() || node.is_anonymous() || node.is_split_inline() {
         return;
     }
     let Some(marker) = node

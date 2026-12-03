@@ -525,6 +525,160 @@ fn outside_marker(root: &crate::Node) -> bool {
         .is_some_and(|item| matches!(item.position, ListItemLayoutPosition::Outside(_)))
 }
 
+/// pyro: pushes the `ListItemLayoutPosition::Inside` marker of `node` (either the inline root or
+/// an inline list item span) into `builder`, returning whether a marker was pushed.
+#[allow(clippy::too_many_arguments)]
+fn push_inside_marker(
+    builder: &mut TreeBuilder<TextBrush>,
+    text_transformer: &mut TextTransformer,
+    nodes: &crate::NodeTree,
+    node: &crate::Node,
+    parley_style: &parley::TextStyle<'static, 'static, TextBrush>,
+    rtl: bool,
+    annotations: &mut FoundAnnotations,
+    bidi: bool,
+    bidi_scan: &mut BidiScan,
+) -> bool {
+    let Some(ListItemLayout {
+        marker,
+        style_node,
+        position: ListItemLayoutPosition::Inside,
+        tabular_nums,
+        isolate,
+        image_gap,
+        ..
+    }) = node
+        .element_data()
+        .and_then(|el| el.list_item_data.as_deref())
+    else {
+        return false;
+    };
+    // pyro: in the item's `::marker` style, when a rule styles the marker.
+    let styled = style_node
+        .and_then(|id| nodes.get(id).and_then(|node| node.primary_styles().map(|style| (id, style))))
+        .map(|(id, style)| {
+            annotations.enter(id, &style);
+            let mut parley_style = stylo_to_parley::style(id, &style);
+            // (With the room its emphasis marks take, `FoundAnnotations`.)
+            parley_style.annotation_space = space_of(&annotations.space, id);
+            parley_style
+        });
+    if let Some(style) = &styled {
+        builder.push_style_span(style.clone());
+    }
+    let root_line_height = parley_style.line_height;
+    let parley_style = styled.as_ref().unwrap_or(parley_style);
+    // pyro: a string marker is bidi-isolated in the item's direction (the UA's `::marker {
+    // unicode-bidi: isolate }`; WPT css-lists `list-style-type-string-006`).
+    // (`unicode-bidi: normal` in a `::marker` rule leaves it in the item's paragraph; WPT
+    // css-pseudo `marker-unicode-bidi-normal`.)
+    // (A symbol too: WPT css-lists `list-marker-symbol-bidi`.)
+    let isolate = *isolate && matches!(marker, Marker::String(_) | Marker::Char(_));
+    if isolate {
+        if bidi {
+            builder.push_bidi_control(if rtl { '\u{2067}' } else { '\u{2066}' });
+        } else {
+            bidi_scan.controls = true;
+            bidi_scan.rtl |= rtl;
+        }
+    }
+    // pyro: combined in a vertical line: its box (`layout::combined_text`), placed as one
+    // letter.
+    let combined = node
+        .element_data()
+        .and_then(|element| element.marker_combined_box)
+        .filter(|&id| nodes.get(id).is_some());
+    if let Some(box_id) = combined {
+        bidi_scan.atomic_boxes += 1;
+        builder.push_inline_box(InlineBox {
+            id: box_id.as_u64(),
+            kind: InlineBoxKind::InFlow,
+            index: 0,
+            width: 0.0,
+            height: 0.0,
+            baseline: None,
+            vertical_align: Default::default(),
+            rtl: false,
+            central: false,
+            glue: true,
+        });
+    }
+    let inline_item = node
+        .primary_styles()
+        .is_some_and(|s| s.get_box().display.outside() == style::values::specified::box_::DisplayOutside::Inline);
+    let space = if inline_item { '\u{a0}' } else { ' ' };
+    match marker {
+        _ if combined.is_some() => {}
+        // Bullet glyphs live in the bundled bullet font. The position-outside
+        // path already asks for it; without the same span here a marker like
+        // disclosure-closed (U+25B8) falls back to the element's own font and
+        // renders as a missing glyph.
+        Marker::Char(char) => {
+            let mut marker_style = parley_style.clone();
+            marker_style.font_family = BULLET_FONT_FAMILY.into();
+            // pyro: without a `::marker` line-height override, keep the item's own font strut
+            // in charge of line height so the bundled bullet font's ascent/descent split
+            // doesn't add 1px to the first line (WPT quirks `line-height-in-list-item.html`).
+            if marker_style.line_height == root_line_height {
+                marker_style.line_height = parley::LineHeight::Absolute(0.0);
+            }
+            // pyro: a symbol and its space are not spaced by `letter-spacing` or
+            // `word-spacing` (Blink; WPT css-pseudo `marker-word-spacing`).
+            marker_style.letter_spacing = 0.0;
+            marker_style.word_spacing = 0.0;
+            builder.push_style_span(marker_style);
+            builder.push_text(&format!("{char}{space}"));
+            builder.pop_style_span();
+        }
+        // pyro: with tabular digits (`ListItemLayout::tabular_nums`).
+        Marker::String(str) if *tabular_nums => {
+            let features = stylo_to_parley::with_tabular_nums(&parley_style.font_features);
+            builder.push_style_modification_span(&[parley::StyleProperty::FontFeatures(
+                parley::FontFeatures::List(std::borrow::Cow::Owned(features)),
+            )]);
+            if inline_item && let Some(prefix) = str.strip_suffix(' ') {
+                builder.push_text(&format!("{prefix}\u{a0}"));
+            } else {
+                builder.push_text(str);
+            }
+            builder.pop_style_span();
+        }
+        Marker::String(str) => {
+            if inline_item && let Some(prefix) = str.strip_suffix(' ') {
+                builder.push_text(&format!("{prefix}\u{a0}"));
+            } else {
+                builder.push_text(str);
+            }
+        }
+        // pyro: an image marker inside the item: room for it at the start of the first
+        // line, as a run of no size of its own that is as tall as the image above the
+        // baseline and as wide as it plus Blink's 7px after a marker (blitz-paint draws
+        // the image there, `draw_inside_marker_image`).
+        Marker::Image { width, height } => {
+            let mut marker_style = parley_style.clone();
+            marker_style.font_size = 0.0;
+            marker_style.line_height = parley::LineHeight::Absolute(*height);
+            marker_style.letter_spacing = *width + *image_gap;
+            marker_style.vertical_align = parley::VerticalAlign {
+                alignment: parley::AlignmentBaseline::Baseline,
+                shift: parley::BaselineShift::Length(*height / 2.0),
+            };
+            builder.push_style_span(marker_style);
+            builder.push_text("\u{a0}");
+            builder.pop_style_span();
+        }
+    }
+    if isolate && bidi {
+        builder.push_bidi_control('\u{2069}');
+    }
+    if styled.is_some() {
+        builder.pop_style_span();
+    }
+    // The marker is a separate box, so words in the content don't continue from it.
+    text_transformer.word_break(builder);
+    true
+}
+
 /// Builds the inline layout of `inline_context_root_node_id`. pyro: without `bidi`, returns
 /// false without building when the content needs the bidi formatting characters of its inline
 /// boxes' `unicode-bidi` (some box has one, and the paragraph has right-to-left content: a
@@ -640,131 +794,7 @@ fn build_inline_layout_with(
     }
 
     // Render position-inside list items
-    if let Some(ListItemLayout {
-        marker,
-        style_node,
-        position: ListItemLayoutPosition::Inside,
-        tabular_nums,
-        isolate,
-        image_gap,
-        ..
-    }) = root_node
-        .element_data()
-        .and_then(|el| el.list_item_data.as_deref())
-    {
-        // pyro: in the item's `::marker` style, when a rule styles the marker.
-        let styled = style_node
-            .and_then(|id| nodes.get(id).and_then(|node| node.primary_styles().map(|style| (id, style))))
-            .map(|(id, style)| {
-                let mut parley_style = stylo_to_parley::style(id, &style);
-                // (With the room its emphasis marks take, `FoundAnnotations`.)
-                parley_style.annotation_space = space_of(annotation_space, id);
-                parley_style
-            });
-        if let Some(style) = &styled {
-            builder.push_style_span(style.clone());
-        }
-        let root_line_height = parley_style.line_height;
-        let parley_style = styled.as_ref().unwrap_or(&parley_style);
-        // pyro: a string marker is bidi-isolated in the item's direction (the UA's `::marker {
-        // unicode-bidi: isolate }`; WPT css-lists `list-style-type-string-006`).
-        // (`unicode-bidi: normal` in a `::marker` rule leaves it in the item's paragraph; WPT
-        // css-pseudo `marker-unicode-bidi-normal`.)
-        // (A symbol too: WPT css-lists `list-marker-symbol-bidi`.)
-        let isolate = *isolate && matches!(marker, Marker::String(_) | Marker::Char(_));
-        if isolate {
-            let rtl = root_node_style
-                .as_deref()
-                .is_some_and(|style| style.clone_direction() == style::computed_values::direction::T::Rtl);
-            if bidi {
-                builder.push_bidi_control(if rtl { '\u{2067}' } else { '\u{2066}' });
-            } else {
-                bidi_scan.controls = true;
-                bidi_scan.rtl |= rtl;
-            }
-        }
-        // pyro: combined in a vertical line: its box (`layout::combined_text`), placed as one
-        // letter.
-        let combined = root_node
-            .element_data()
-            .and_then(|element| element.marker_combined_box)
-            .filter(|&id| nodes.get(id).is_some());
-        if let Some(box_id) = combined {
-            bidi_scan.atomic_boxes += 1;
-            builder.push_inline_box(InlineBox {
-                id: box_id.as_u64(),
-                kind: InlineBoxKind::InFlow,
-                index: 0,
-                width: 0.0,
-                height: 0.0,
-                baseline: None,
-                vertical_align: Default::default(),
-                rtl: false,
-                central: false,
-                glue: true,
-            });
-        }
-        match marker {
-            _ if combined.is_some() => {}
-            // Bullet glyphs live in the bundled bullet font. The position-outside
-            // path already asks for it; without the same span here a marker like
-            // disclosure-closed (U+25B8) falls back to the element's own font and
-            // renders as a missing glyph.
-            Marker::Char(char) => {
-                let mut marker_style = parley_style.clone();
-                marker_style.font_family = BULLET_FONT_FAMILY.into();
-                // pyro: without a `::marker` line-height override, keep the item's own font strut
-                // in charge of line height so the bundled bullet font's ascent/descent split
-                // doesn't add 1px to the first line (WPT quirks `line-height-in-list-item.html`).
-                if marker_style.line_height == root_line_height {
-                    marker_style.line_height = parley::LineHeight::Absolute(0.0);
-                }
-                // pyro: a symbol and its space are not spaced by `letter-spacing` or
-                // `word-spacing` (Blink; WPT css-pseudo `marker-word-spacing`).
-                marker_style.letter_spacing = 0.0;
-                marker_style.word_spacing = 0.0;
-                builder.push_style_span(marker_style);
-                builder.push_text(&format!("{char} "));
-                builder.pop_style_span();
-            }
-            // pyro: with tabular digits (`ListItemLayout::tabular_nums`).
-            Marker::String(str) if *tabular_nums => {
-                let features = stylo_to_parley::with_tabular_nums(&parley_style.font_features);
-                builder.push_style_modification_span(&[parley::StyleProperty::FontFeatures(
-                    parley::FontFeatures::List(std::borrow::Cow::Owned(features)),
-                )]);
-                builder.push_text(str);
-                builder.pop_style_span();
-            }
-            Marker::String(str) => builder.push_text(str),
-            // pyro: an image marker inside the item: room for it at the start of the first
-            // line, as a run of no size of its own that is as tall as the image above the
-            // baseline and as wide as it plus Blink's 7px after a marker (blitz-paint draws
-            // the image there, `draw_inside_marker_image`).
-            Marker::Image { width, height } => {
-                let mut marker_style = parley_style.clone();
-                marker_style.font_size = 0.0;
-                marker_style.line_height = parley::LineHeight::Absolute(*height);
-                marker_style.letter_spacing = *width + *image_gap;
-                marker_style.vertical_align = parley::VerticalAlign {
-                    alignment: parley::AlignmentBaseline::Baseline,
-                    shift: parley::BaselineShift::Length(*height / 2.0),
-                };
-                builder.push_style_span(marker_style);
-                builder.push_text("\u{a0}");
-                builder.pop_style_span();
-            }
-        }
-        if isolate && bidi {
-            builder.push_bidi_control('\u{2069}');
-        }
-        if styled.is_some() {
-            builder.pop_style_span();
-        }
-    };
-    // The marker is a separate box, so words in the content don't continue from it.
     let mut text_transformer = TextTransformer::default();
-    text_transformer.word_break(&builder);
     let text_nodes = &mut Vec::new();
     // pyro: ruby annotations and emphasis marks found on the way (see `TextAnnotation`).
     let annotations = &mut FoundAnnotations {
@@ -776,14 +806,19 @@ fn build_inline_layout_with(
     if let Some(style) = root_node.primary_styles() {
         annotations.enter(inline_context_root_node_id, &style);
     }
-    // pyro: an inside marker's `::marker` style has emphasis marks of its own (WPT css-pseudo
-    // `marker-text-emphasis`): its text's brush is the style's node.
-    if let Some(ListItemLayout { style_node: Some(id), position: ListItemLayoutPosition::Inside, .. }) =
-        root_node.element_data().and_then(|el| el.list_item_data.as_deref())
-        && let Some(style) = nodes.get(*id).and_then(|node| node.primary_styles())
-    {
-        annotations.enter(*id, &style);
-    }
+    push_inside_marker(
+        &mut builder,
+        &mut text_transformer,
+        nodes,
+        root_node,
+        &parley_style,
+        root_node_style
+            .as_deref()
+            .is_some_and(|style| style.clone_direction() == style::computed_values::direction::T::Rtl),
+        annotations,
+        bidi,
+        &mut bidi_scan,
+    );
     if root_node.data.is_element_with_tag_name(&local_name!("ruby")) {
         annotations.ruby_base_start = Some(builder.text().len());
         annotations.ruby_base_pending_ws = builder.has_pending_whitespace();
@@ -985,6 +1020,9 @@ fn build_inline_layout_with(
         }
         if line.word_spacing != root.word_spacing {
             changes.push(parley::StyleProperty::WordSpacing(line.word_spacing));
+        }
+        if line.vertical_align != root.vertical_align {
+            changes.push(parley::StyleProperty::VerticalAlign(line.vertical_align));
         }
         if !changes.is_empty() {
             builder.set_first_line(text_layout.first_line_end.unwrap_or(usize::MAX), &changes);
@@ -1192,8 +1230,25 @@ fn build_inline_layout_with(
             return;
         };
         let text_transform = CaseTransform::from_style(&style);
+        let parley_style = stylo_to_parley::style(node_id, &style);
+        let rtl = style.clone_direction() == style::computed_values::direction::T::Rtl;
         let end = open_span(builder, node_id, &style, !tail, tail, bidi, bidi_scan, strut);
         drop(style);
+        if !tail
+            && push_inside_marker(
+                builder,
+                text_transformer,
+                nodes,
+                node,
+                &parley_style,
+                rtl,
+                annotations,
+                bidi,
+                bidi_scan,
+            )
+        {
+            *strut = false;
+        }
         bidi_scan.split_pieces.push((node_id, !tail, tail));
         let (part, nested) = crate::layout::construct::split_inline_part(nodes, node_id, tail);
         if let (true, Some(nested)) = (tail, nested) {
@@ -1488,6 +1543,7 @@ fn build_inline_layout_with(
                             if trim.contains(WhiteSpaceTrim::DISCARD_BEFORE) {
                                 builder.discard_pending_whitespace();
                             }
+                            let marker_style = style.clone();
                             builder.push_style_span(style);
                             if trim.contains(WhiteSpaceTrim::DISCARD_INNER) {
                                 builder.discard_next_whitespace();
@@ -1593,6 +1649,19 @@ fn build_inline_layout_with(
                                 }
                             } else if (start_edge.is_some() || end_edge.is_some()) && std::mem::take(strut) {
                                 builder.push_text("\u{2060}");
+                            }
+                            if push_inside_marker(
+                                builder,
+                                text_transformer,
+                                nodes,
+                                node,
+                                &marker_style,
+                                rtl,
+                                annotations,
+                                bidi,
+                                bidi_scan,
+                            ) {
+                                *strut = false;
                             }
 
                             if let Some(before_id) = node.before() {
