@@ -37,6 +37,7 @@ fn contents_style(
 ) -> parley::TextStyle<'static, 'static, TextBrush> {
     let mut text_style = stylo_to_parley::style(id, style);
     text_style.vertical_align = Default::default();
+    text_style.line_height = parley::LineHeight::Absolute(0.0);
     text_style
 }
 

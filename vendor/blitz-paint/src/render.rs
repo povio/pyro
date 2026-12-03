@@ -480,7 +480,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             && let Some(source) = self.canvas_background
             && root_element
                 .primary_styles()
-                .is_some_and(|style| style.get_inherited_box().visibility != StyloVisibility::Visible)
+                .is_some_and(|style| style.get_box().display.is_none() || style.get_inherited_box().visibility != StyloVisibility::Visible)
             && let Some(style) = self.dom.get_node(source).and_then(|node| node.primary_styles())
         {
             let bg_color = style
@@ -1329,9 +1329,17 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 || element.and_then(|e| e.sub_doc_data()).is_some()
                 || element.and_then(|e| e.text_input_data()).is_some()
                 || contain_paint
-                // pyro: `overflow` on `body` is the viewport's, not body's.
-                || ((!matches!(box_style.overflow_x, Overflow::Visible)
-                    || !matches!(box_style.overflow_y, Overflow::Visible))
+                // pyro: `overflow` on `body` is the viewport's, not body's; on a table, `auto`
+                // and `scroll` behave as `visible` (CSS 2.1 Errata s.11.1.1b).
+                || ((if element.is_some_and(|e| {
+                    matches!(e.special_data, blitz_dom::node::SpecialElementData::TableRoot(_))
+                }) {
+                    matches!(box_style.overflow_x, Overflow::Hidden | Overflow::Clip)
+                        || matches!(box_style.overflow_y, Overflow::Hidden | Overflow::Clip)
+                } else {
+                    !matches!(box_style.overflow_x, Overflow::Visible)
+                        || !matches!(box_style.overflow_y, Overflow::Visible)
+                })
                     && !svg
                     // pyro: the UA sheet's `overflow: clip` of an `<img>`, `<video>` or
                     // `<canvas>` cuts its replaced content (`draw_image`), not its box: one
@@ -3423,9 +3431,6 @@ fn plain_rounded_corners_contain(node: &Node, x: f64, y: f64) -> Option<bool> {
 fn canvas_background_source(dom: &BaseDocument) -> Option<NodeId> {
     let root = dom.try_root_element()?;
     let root_style = root.primary_styles()?;
-    if root_style.get_box().display.is_none() {
-        return None;
-    }
     let has_background = |style: &ComputedValues| {
         let background = style.get_background();
         background
@@ -3439,6 +3444,9 @@ fn canvas_background_source(dom: &BaseDocument) -> Option<NodeId> {
                 .alpha
                 > 0.0
     };
+    if root_style.get_box().display.is_none() {
+        return has_background(&root_style).then_some(root.id);
+    }
     let contained = |style: &ComputedValues| !style.get_box().used_containment().is_empty();
     // pyro: a root its `content: url()` replaces renders no `body` (WPT css-content
     // `element-replacement-root-canvas-bg-from-body`).
