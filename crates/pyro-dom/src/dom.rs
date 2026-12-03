@@ -3234,6 +3234,10 @@ impl Dom {
     // ----- tree mutation -----------------------------------------------
 
     fn ensure_pre_insert_validity(&self, node: u32, parent: u32, child: u32) -> DomResult<()> {
+        self.ensure_pre_insert_validity_with_replaced(node, parent, child, NIL)
+    }
+
+    fn ensure_pre_insert_validity_with_replaced(&self, node: u32, parent: u32, child: u32, replaced: u32) -> DomResult<()> {
         let pk = &self.n(parent).kind;
         if !matches!(pk, NodeKind::Document(_) | NodeKind::Fragment(_) | NodeKind::Element(_)) {
             return Err(hierarchy("parent cannot have children"));
@@ -3261,7 +3265,7 @@ impl Dom {
             _ => {}
         }
         if matches!(pk, NodeKind::Document(_)) {
-            self.check_document_children(node, parent, child, NIL)?;
+            self.check_document_children(node, parent, child, replaced)?;
         }
         Ok(())
     }
@@ -3269,9 +3273,10 @@ impl Dom {
     /// Document child constraints shared by insert and replace. `replaced` is
     /// the child being replaced (ignored when counting existing children).
     fn check_document_children(&self, node: u32, parent: u32, child: u32, replaced: u32) -> DomResult<()> {
-        let has_element = self.child_idx_iter(parent).any(|c| c != replaced && self.n(c).is_element());
+        let ignore_all = replaced == parent;
+        let has_element = !ignore_all && self.child_idx_iter(parent).any(|c| c != replaced && self.n(c).is_element());
         let has_doctype =
-            self.child_idx_iter(parent).any(|c| c != replaced && matches!(self.n(c).kind, NodeKind::Doctype(_)));
+            !ignore_all && self.child_idx_iter(parent).any(|c| c != replaced && matches!(self.n(c).kind, NodeKind::Doctype(_)));
         let doctype_following = |from: u32| {
             let mut c = from;
             while c != NIL {
@@ -3545,7 +3550,7 @@ impl Dom {
         let n = match node {
             Some(n) => {
                 let n = self.check(n)?;
-                self.ensure_pre_insert_validity(n, p, NIL)?;
+                self.ensure_pre_insert_validity_with_replaced(n, p, NIL, p)?;
                 n
             }
             None => NIL,
@@ -4095,11 +4100,17 @@ impl Dom {
             NodeKind::Document(d) => {
                 let (kind, url, ct, q) = (d.kind, d.url.clone(), d.content_type.clone(), d.quirks);
                 let allow_dsd = d.allow_declarative_shadow_roots;
+                let base_url = if deep {
+                    d.base_url.clone()
+                } else {
+                    self.document_base_url(self.id_of(n)).ok().map(Box::<str>::from)
+                };
                 let nd = self.create_document(kind, &url).idx;
                 if let NodeKind::Document(dd) = &mut self.n_mut(nd).kind {
                     dd.content_type = ct;
                     dd.quirks = q;
                     dd.allow_declarative_shadow_roots = allow_dsd;
+                    dd.base_url = base_url;
                 }
                 if let registry @ RegistryAssociation::Scoped(_) = self.registry_idx(n) {
                     self.set_registry_idx(nd, registry);

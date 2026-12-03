@@ -257,7 +257,7 @@ fn context_arg(s: &Scope<'_>, v: Value<'_>, what: &str) -> JsResult<Option<(Rc<P
         let page = n.page();
         // An Attr is a Node; XPath addresses it through its element.
         if let Some((element, name)) = attr_of(&n) {
-            let Some(element) = element else { return Ok(None) };
+            let Some(element) = element else { return Ok(Some((page.clone(), XPathNode::Node(n.id)))) };
             let index = name.find(page.dom.borrow().attributes(element).js()?);
             let index = index.ok_or_else(|| JsError::dom("InvalidStateError", "The attribute was removed."))?;
             return Ok(Some((page.clone(), XPathNode::Attr { element, index })));
@@ -394,8 +394,95 @@ impl JsClass for XPathEvaluator {
     }
 }
 
+pub struct XSLTProcessorState {
+    params: std::cell::RefCell<std::collections::HashMap<(String, String), pyro_js::Persistent>>,
+}
+
+pub struct XSLTProcessor;
+impl JsClass for XSLTProcessor {
+    const NAME: &'static str = "XSLTProcessor";
+    type Data = XSLTProcessorState;
+    type Parent = NoParent;
+    fn define(def: &mut ClassDef<Self>) {
+        def.constructor(0, |s, nt, _a| {
+            s.wrap_new::<XSLTProcessor>(
+                XSLTProcessorState { params: std::cell::RefCell::new(std::collections::HashMap::new()) },
+                nt,
+                None,
+            )
+        });
+        def.method("importStylesheet", 1, |s, _p, a| {
+            if a.len() < 1 {
+                return Err(JsError::Type("Failed to execute 'importStylesheet' on 'XSLTProcessor': 1 argument required, but only 0 present.".into()));
+            }
+            if s.unwrap::<crate::node::Node>(a.get(0)).is_none() {
+                return Err(JsError::Type("Failed to execute 'importStylesheet' on 'XSLTProcessor': parameter 1 is not of type 'Node'.".into()));
+            }
+            Ok(s.undefined())
+        });
+        def.method("transformToFragment", 2, |s, _p, a| {
+            if a.len() < 2 {
+                return Err(JsError::Type("Failed to execute 'transformToFragment' on 'XSLTProcessor': 2 arguments required, but fewer present.".into()));
+            }
+            if s.unwrap::<crate::node::Node>(a.get(0)).is_none() {
+                return Err(JsError::Type("Failed to execute 'transformToFragment' on 'XSLTProcessor': parameter 1 is not of type 'Node'.".into()));
+            }
+            let Some(out_doc) = s.unwrap::<crate::node::Document>(a.get(1)) else {
+                return Err(JsError::Type("Failed to execute 'transformToFragment' on 'XSLTProcessor': parameter 2 is not of type 'Document'.".into()));
+            };
+            let frag = out_doc.page().dom.borrow_mut().create_fragment(out_doc.id).js()?;
+            Ok(crate::node::wrap_node(s, out_doc.page(), frag)?.value())
+        });
+        def.method("transformToDocument", 1, |s, _p, a| {
+            if a.len() < 1 {
+                return Err(JsError::Type("Failed to execute 'transformToDocument' on 'XSLTProcessor': 1 argument required, but only 0 present.".into()));
+            }
+            let Some(src) = s.unwrap::<crate::node::Node>(a.get(0)) else {
+                return Err(JsError::Type("Failed to execute 'transformToDocument' on 'XSLTProcessor': parameter 1 is not of type 'Node'.".into()));
+            };
+            let doc = src.page().dom.borrow_mut().create_document(pyro_dom::DocumentKind::Xml, "");
+            Ok(crate::node::wrap_node(s, src.page(), doc)?.value())
+        });
+        def.method("setParameter", 3, |s, p, a| {
+            if a.len() < 3 {
+                return Err(JsError::Type("Failed to execute 'setParameter' on 'XSLTProcessor': 3 arguments required.".into()));
+            }
+            let ns = if a.get(0).is_null() { String::new() } else { crate::util::dom_string(a.get(0))? };
+            let local = crate::util::dom_string(a.get(1))?;
+            p.params.borrow_mut().insert((ns, local), pyro_js::Persistent::new(s, a.get(2)));
+            Ok(s.undefined())
+        });
+        def.method("getParameter", 2, |s, p, a| {
+            if a.len() < 2 {
+                return Err(JsError::Type("Failed to execute 'getParameter' on 'XSLTProcessor': 2 arguments required.".into()));
+            }
+            let ns = if a.get(0).is_null() { String::new() } else { crate::util::dom_string(a.get(0))? };
+            let local = crate::util::dom_string(a.get(1))?;
+            Ok(p.params.borrow().get(&(ns, local)).map_or_else(|| s.null(), |v| v.get(s)))
+        });
+        def.method("removeParameter", 2, |s, p, a| {
+            if a.len() < 2 {
+                return Err(JsError::Type("Failed to execute 'removeParameter' on 'XSLTProcessor': 2 arguments required.".into()));
+            }
+            let ns = if a.get(0).is_null() { String::new() } else { crate::util::dom_string(a.get(0))? };
+            let local = crate::util::dom_string(a.get(1))?;
+            p.params.borrow_mut().remove(&(ns, local));
+            Ok(s.undefined())
+        });
+        def.method("clearParameters", 0, |s, p, _a| {
+            p.params.borrow_mut().clear();
+            Ok(s.undefined())
+        });
+        def.method("reset", 0, |s, p, _a| {
+            p.params.borrow_mut().clear();
+            Ok(s.undefined())
+        });
+    }
+}
+
 pub(crate) fn register(engine: &pyro_js::Engine) {
     engine.register::<XPathResult>();
     engine.register::<XPathExpression>();
     engine.register::<XPathEvaluator>();
+    engine.register::<XSLTProcessor>();
 }
