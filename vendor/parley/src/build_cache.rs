@@ -51,6 +51,7 @@ pub(crate) struct BuildKey<B: Brush> {
     scale: u32,
     quantize: bool,
     base_direction: BaseDirection,
+    plaintext_fallback_rtl: bool,
     /// The address of the context's `'static` line-break override, 0 without one.
     line_break_override: usize,
     runs: Vec<(u16, Range<usize>)>,
@@ -68,6 +69,7 @@ impl<B: Brush> BuildKey<B> {
         scale: f32,
         quantize: bool,
         base_direction: BaseDirection,
+        plaintext_fallback_rtl: bool,
         line_break_override: usize,
     ) -> Self {
         let styles = style_table
@@ -103,6 +105,7 @@ impl<B: Brush> BuildKey<B> {
             scale: scale.to_bits(),
             quantize,
             base_direction,
+            plaintext_fallback_rtl,
             line_break_override,
             runs: style_runs.iter().map(|r| (r.style_index, r.range.clone())).collect(),
             span_edges,
@@ -176,12 +179,14 @@ impl<B: Brush> BuildKey<B> {
         scale: f32,
         quantize: bool,
         base_direction: BaseDirection,
+        plaintext_fallback_rtl: bool,
         line_break_override: usize,
     ) -> bool {
         if self.text != text
             || self.scale != scale.to_bits()
             || self.quantize != quantize
             || self.base_direction != base_direction
+            || self.plaintext_fallback_rtl != plaintext_fallback_rtl
             || self.line_break_override != line_break_override
             || self.runs.len() != style_runs.len()
             || self.span_edges.len() != inline_boxes.len()
@@ -259,6 +264,7 @@ impl<B: Brush> BuildCache<B> {
         scale: f32,
         quantize: bool,
         base_direction: BaseDirection,
+        plaintext_fallback_rtl: bool,
         line_break_override: usize,
     ) -> Option<&LayoutData<B>> {
         if self.len == 0 {
@@ -286,6 +292,7 @@ impl<B: Brush> BuildCache<B> {
                     scale,
                     quantize,
                     base_direction,
+                    plaintext_fallback_rtl,
                     line_break_override,
                 )
             })
