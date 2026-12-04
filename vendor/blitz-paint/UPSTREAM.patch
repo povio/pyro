@@ -5813,7 +5813,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if self.dom.has_pending_critical_resources() {
              return;
          }
-@@ -198,53 +472,68 @@
+@@ -198,53 +472,65 @@
              return;
          };
          let root_id = root_element.id;
@@ -5858,16 +5858,13 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 -            );
 -            scene.fill(Fill::NonZero, Affine::IDENTITY, bg_color, None, &rect);
 +        // pyro: the root element paints the canvas background (`draw_canvas_background`), in
-+        // its effect group. A root that paints nothing of its own (`visibility: hidden` or
-+        // `display: none`) leaves it to be painted here, its colour alone, as before.
++        // its effect group. A root that paints nothing of its own (`visibility: hidden`) leaves
++        // it to be painted here, its colour alone, as before.
 +        if self.backgrounds
 +            && let Some(source) = self.canvas_background
 +            && root_element
 +                .primary_styles()
-+                .is_some_and(|style| {
-+                    style.get_inherited_box().visibility != StyloVisibility::Visible
-+                        || style.get_box().display.is_none()
-+                })
++                .is_some_and(|style| style.get_inherited_box().visibility != StyloVisibility::Visible)
 +            && let Some(style) = self.dom.get_node(source).and_then(|node| node.primary_styles())
 +        {
 +            let bg_color = style
@@ -5922,7 +5919,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          self.render_element(
              scene,
              root_id,
-@@ -255,6 +544,18 @@
+@@ -255,6 +541,18 @@
              viewport_clip_rect,
          );
  
@@ -5941,7 +5938,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          // Render debug overlay
          if self.dom.devtools().highlight_hover {
              if let Some(node_id) = self.dom.as_ref().get_hover_node_id() {
-@@ -288,1031 +589,8866 @@
+@@ -288,1031 +586,8844 @@
          }
      }
  
@@ -9296,30 +9293,8 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        }
 +        let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
 +        let legend = self.dom.as_ref().get_node(legend)?.final_layout();
-+        let bt = layout.border.top;
-+        let lh = legend.size.height;
-+        let mt = legend.margin.top;
-+        let mb = legend.margin.bottom;
-+        let outer = lh + mt + mb;
-+        let legend_y_rel = if lh <= bt && outer <= bt {
-+            (bt - outer) / 2.0 + mt
-+        } else if lh <= bt {
-+            if mt <= 0.0 && mb <= 0.0 {
-+                (bt - lh) / 2.0
-+            } else {
-+                mt.max(0.0).min(bt - lh)
-+            }
-+        } else {
-+            let mut y = (bt - lh) / 2.0;
-+            if mt < y {
-+                y = mt.max(bt - lh);
-+            }
-+            if y + lh + mb < bt {
-+                y = (bt - lh - mb).min(0.0);
-+            }
-+            y
-+        };
-+        Some((mt - legend_y_rel).max(0.0).round())
++        let outer = legend.size.height + legend.margin.top + legend.margin.bottom;
++        Some(((outer - layout.border.top) / 2.0).max(0.0).round())
 +    }
 +
 +    /// pyro: a fieldset's rendered legend's border box (in the fieldset's border-box space, CSS px),
@@ -15769,7 +15744,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if let Some(image) = self.element.raster_image_data() {
              let width = self.frame.content_box.width() as u32;
              let height = self.frame.content_box.height() as u32;
-@@ -1329,9 +9465,24 @@
+@@ -1329,9 +9440,24 @@
                  width: width as f32,
                  height: height as f32,
              };
@@ -15797,7 +15772,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              };
              let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1345,12 +9496,32 @@
+@@ -1345,12 +9471,32 @@
              let x = x + x_offset.px() as f64;
              let y = y + y_offset.px() as f64;
  
@@ -15832,7 +15807,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
              self.with_replaced_content_clip(
                  scene,
-@@ -1358,13 +9529,68 @@
+@@ -1358,13 +9504,68 @@
                  paint_size,
                  x_offset.px(),
                  y_offset.px(),
@@ -15902,7 +15877,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      #[cfg(feature = "custom-widget")]
      fn draw_custom_widget(&self, scene: &mut impl PaintScene) {
          if let Some(widget_scene) = self.custom_widget_scene {
-@@ -1379,26 +9605,52 @@
+@@ -1379,26 +9580,52 @@
  
      fn draw_sub_document(&self, scene: &mut impl PaintScene) {
          if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
@@ -15966,7 +15941,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          }
      }
  
-@@ -1427,6 +9679,32 @@
+@@ -1427,6 +9654,32 @@
      }
  }
  
@@ -15999,7 +15974,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
      Insets {
          x0: input.left,
-@@ -1438,6 +9716,29 @@
+@@ -1438,6 +9691,29 @@
  
  /// Convert Stylo and Taffy types into Kurbo types
  fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
@@ -16029,7 +16004,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      // Resolve and rescale
      // We have to scale since document pixels are not same same as rendered pixels
      let width: f64 = layout.size.width as f64;
-@@ -1457,12 +9758,486 @@
+@@ -1457,12 +9733,486 @@
          }
      };
      let s_border = style.get_border();

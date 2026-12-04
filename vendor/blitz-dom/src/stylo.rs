@@ -1266,41 +1266,6 @@ impl<'a> TNode for BlitzNode<'a> {
     }
 }
 
-/// pyro: the HTML heading level of `node` (HTML § 4.3.11, `headingoffset` / `headingreset`).
-fn heading_level(node: BlitzNode<'_>) -> Option<i32> {
-    let el = node.element_data()?;
-    if el.name.ns != ns!(html) {
-        return None;
-    }
-    let base = match &*el.name.local {
-        "h1" => 1,
-        "h2" => 2,
-        "h3" => 3,
-        "h4" => 4,
-        "h5" => 5,
-        "h6" => 6,
-        _ => return None,
-    };
-    let mut offset: i32 = 0;
-    let mut cur: Option<BlitzNode<'_>> = Some(node);
-    while let Some(n) = cur {
-        if let Some(el) = n.element_data() {
-            if let Some(val) = el.attrs().iter().find(|a| &*a.name.local == "headingoffset").map(|a| &*a.value) {
-                if let Ok(parsed) = val.trim_start_matches(|c: char| c.is_ascii_whitespace()).parse::<i32>() {
-                    if parsed >= 0 {
-                        offset = (offset + parsed.min(8)).min(8);
-                    }
-                }
-            }
-            if el.attrs().iter().any(|a| &*a.name.local == "headingreset") {
-                break;
-            }
-        }
-        cur = TElement::traversal_parent(&n);
-    }
-    Some((base + offset).min(9))
-}
-
 impl selectors::Element for BlitzNode<'_> {
     type Impl = SelectorImpl;
 
@@ -1589,15 +1554,7 @@ impl selectors::Element for BlitzNode<'_> {
                         wanted.iter().map(|w| &*w.0),
                     )
             }
-            NonTSPseudoClass::Heading(ref levels) => {
-                let Some(level) = heading_level(self) else {
-                    return false;
-                };
-                match levels {
-                    None => true,
-                    Some(list) => list.contains(&level),
-                }
-            }
+            NonTSPseudoClass::Heading(_) => false,
         }
     }
 

@@ -1296,7 +1296,8 @@ impl LayoutPassState<'_> {
                     .flags
                     .intersects(StyleFlags::IS_REPLACED | StyleFlags::IS_BUTTON | StyleFlags::IS_BUTTON_INPUT);
             let contain_layout = box_style.used_containment().contains(Contain::LAYOUT);
-            let exports_baseline = !contain_layout;
+            let exports_baseline = !(contain_layout
+                || (baseline_source == BaselineSource::Auto && is_block_axis_scroll_container));
             drop(style);
 
             if is_out_of_flow || is_floated {
@@ -1332,9 +1333,7 @@ impl LayoutPassState<'_> {
                         output.baselines.first.or(output.baselines.last)
                     };
                     baseline.map(|baseline| {
-                        let baseline = if baseline_source == BaselineSource::Auto && is_block_axis_scroll_container {
-                            baseline.min(output.size.height + margin.bottom)
-                        } else if is_scroll_container {
+                        let baseline = if is_scroll_container {
                             baseline.clamp(0.0, output.size.height)
                         } else {
                             baseline

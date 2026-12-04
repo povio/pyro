@@ -45,7 +45,7 @@ pub(super) fn collect_list_item_children(
             } else {
                 numbers.0.get(&child)
             };
-            pseudo.copied().unwrap_or(*index as i64 + 1)
+            pseudo.copied().unwrap_or(*index as i32 + 1)
         };
         if let Some(layout) = node_list_item_child(doc, child, number) {
             let node = &mut doc.nodes[child];
@@ -121,7 +121,7 @@ fn marker_changed(node: &mut crate::Node) {
 fn node_list_item_child(
     doc: &mut BaseDocument,
     child_id: NodeId,
-    number: i64,
+    number: i32,
 ) -> Option<ListItemLayout> {
     let node = &doc.nodes[child_id];
 
@@ -506,7 +506,7 @@ fn marker_content(
     doc: &BaseDocument,
     item: NodeId,
     style: &style::servo_arc::Arc<style::properties::ComputedValues>,
-    number: i64,
+    number: i32,
 ) -> Option<String> {
     use style::values::generics::counters::{Content, ContentItem};
     let lookup = super::counters::Lookup::new(doc, item);
@@ -591,7 +591,7 @@ fn marker_style_node(
 /// and `suffix` (CSS Counter Styles 3 § 3.1). It is text in the item's font, also for an extended
 /// `disc` (only the predefined bullets may be drawn otherwise). Overriding a predefined name
 /// (`@counter-style lower-roman { ... }`) is allowed.
-fn custom_counter_marker(doc: &BaseDocument, item: NodeId, list_style_type: &ListStyleType, number: i64) -> Option<Marker> {
+fn custom_counter_marker(doc: &BaseDocument, item: NodeId, list_style_type: &ListStyleType, number: i32) -> Option<Marker> {
     let CounterStyle::Name(name) = &list_style_type.0 else {
         return None;
     };
@@ -599,7 +599,7 @@ fn custom_counter_marker(doc: &BaseDocument, item: NodeId, list_style_type: &Lis
 }
 
 // Determine the marker to render for a given list style type
-fn marker_for_style(list_style_type: &ListStyleType, number: i64) -> Option<Marker> {
+fn marker_for_style(list_style_type: &ListStyleType, number: i32) -> Option<Marker> {
     // pyro: numbers below 1 are out of the alphabetic and roman styles' ranges (their fallback,
     // `decimal`, formats them); `index` is the 0-based position of the others.
     let index = (number - 1).max(0) as usize;

@@ -474,16 +474,13 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let root_id = root_element.id;
 
         // pyro: the root element paints the canvas background (`draw_canvas_background`), in
-        // its effect group. A root that paints nothing of its own (`visibility: hidden` or
-        // `display: none`) leaves it to be painted here, its colour alone, as before.
+        // its effect group. A root that paints nothing of its own (`visibility: hidden`) leaves
+        // it to be painted here, its colour alone, as before.
         if self.backgrounds
             && let Some(source) = self.canvas_background
             && root_element
                 .primary_styles()
-                .is_some_and(|style| {
-                    style.get_inherited_box().visibility != StyloVisibility::Visible
-                        || style.get_box().display.is_none()
-                })
+                .is_some_and(|style| style.get_inherited_box().visibility != StyloVisibility::Visible)
             && let Some(style) = self.dom.get_node(source).and_then(|node| node.primary_styles())
         {
             let bg_color = style
@@ -3097,30 +3094,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         }
         let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
         let legend = self.dom.as_ref().get_node(legend)?.final_layout();
-        let bt = layout.border.top;
-        let lh = legend.size.height;
-        let mt = legend.margin.top;
-        let mb = legend.margin.bottom;
-        let outer = lh + mt + mb;
-        let legend_y_rel = if lh <= bt && outer <= bt {
-            (bt - outer) / 2.0 + mt
-        } else if lh <= bt {
-            if mt <= 0.0 && mb <= 0.0 {
-                (bt - lh) / 2.0
-            } else {
-                mt.max(0.0).min(bt - lh)
-            }
-        } else {
-            let mut y = (bt - lh) / 2.0;
-            if mt < y {
-                y = mt.max(bt - lh);
-            }
-            if y + lh + mb < bt {
-                y = (bt - lh - mb).min(0.0);
-            }
-            y
-        };
-        Some((mt - legend_y_rel).max(0.0).round())
+        let outer = legend.size.height + legend.margin.top + legend.margin.bottom;
+        Some(((outer - layout.border.top) / 2.0).max(0.0).round())
     }
 
     /// pyro: a fieldset's rendered legend's border box (in the fieldset's border-box space, CSS px),

@@ -15311,31 +15311,6 @@ diff -ruN a/values/computed/column.rs b/values/computed/column.rs
  
  /// A computed type for `column-count` values.
  pub type ColumnCount = GenericColumnCount<PositiveInteger>;
-diff -ruN a/values/computed/counters.rs b/values/computed/counters.rs
---- a/values/computed/counters.rs	2026-11-11 19:55:57
-+++ b/values/computed/counters.rs	2026-12-04 11:11:03
-@@ -7,17 +7,18 @@
- use crate::values::computed::image::Image;
- use crate::values::generics::counters as generics;
- use crate::values::generics::counters::CounterIncrement as GenericCounterIncrement;
-+use crate::values::generics::counters::CounterInt;
- use crate::values::generics::counters::CounterReset as GenericCounterReset;
- use crate::values::generics::counters::CounterSet as GenericCounterSet;
- 
- /// A computed value for the `counter-increment` property.
--pub type CounterIncrement = GenericCounterIncrement<i32>;
-+pub type CounterIncrement = GenericCounterIncrement<CounterInt>;
- 
- /// A computed value for the `counter-reset` property.
--pub type CounterReset = GenericCounterReset<i32>;
-+pub type CounterReset = GenericCounterReset<CounterInt>;
- 
- /// A computed value for the `counter-set` property.
--pub type CounterSet = GenericCounterSet<i32>;
-+pub type CounterSet = GenericCounterSet<CounterInt>;
- 
- /// A computed value for the `content` property.
- pub type Content = generics::GenericContent<Image>;
 diff -ruN a/values/computed/effects.rs b/values/computed/effects.rs
 --- a/values/computed/effects.rs	2026-11-11 19:55:57
 +++ b/values/computed/effects.rs	2026-11-14 18:55:29
@@ -17507,97 +17482,6 @@ diff -ruN a/values/generics/column.rs b/values/generics/column.rs
  /// A generic type for `column-count` values.
  #[derive(
      Animate,
-diff -ruN a/values/generics/counters.rs b/values/generics/counters.rs
---- a/values/generics/counters.rs	2026-11-11 19:55:57
-+++ b/values/generics/counters.rs	2026-12-04 11:12:06
-@@ -6,11 +6,68 @@
- 
- use crate::counter_style::CounterStyle;
- use crate::derives::*;
--use crate::values::CustomIdent;
-+use crate::values::{CustomIdent, ToTyped, TypedValue};
- use std::fmt::{self, Write};
- use std::ops::Deref;
- use style_traits::{CssWriter, ToCss};
- 
-+/// A 64-bit counter integer (used for computed counter values).
-+#[derive(
-+    Clone,
-+    Copy,
-+    Debug,
-+    Default,
-+    Eq,
-+    Hash,
-+    MallocSizeOf,
-+    PartialEq,
-+    ToResolvedValue,
-+    ToShmem,
-+)]
-+#[repr(transparent)]
-+pub struct CounterInt(pub i64);
-+
-+impl style_traits::SpecifiedValueInfo for CounterInt {
-+    fn collect_completion_keywords(f: style_traits::KeywordsCollectFn) {
-+        i32::collect_completion_keywords(f);
-+    }
-+}
-+
-+impl crate::values::computed::ToComputedValue for CounterInt {
-+    type ComputedValue = Self;
-+
-+    #[inline]
-+    fn to_computed_value(&self, _context: &crate::values::computed::Context) -> Self {
-+        *self
-+    }
-+
-+    #[inline]
-+    fn from_computed_value(computed: &Self) -> Self {
-+        *computed
-+    }
-+}
-+
-+impl PartialEq<i64> for CounterInt {
-+    fn eq(&self, other: &i64) -> bool {
-+        self.0 == *other
-+    }
-+}
-+
-+impl ToCss for CounterInt {
-+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
-+    where
-+        W: Write,
-+    {
-+        write!(dest, "{}", self.0)
-+    }
-+}
-+
-+impl ToTyped for CounterInt {
-+    fn to_typed(&self, dest: &mut thin_vec::ThinVec<TypedValue>) -> Result<(), ()> {
-+        (self.0.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_typed(dest)
-+    }
-+}
-+
- /// A name / value pair for counters.
- #[derive(
-     Clone,
-@@ -36,7 +93,7 @@
- 
- impl<Integer> ToCss for CounterPair<Integer>
- where
--    Integer: ToCss + PartialEq<i32>,
-+    Integer: ToCss + PartialEq<i64>,
- {
-     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
-     where
-@@ -48,7 +105,7 @@
-         self.name.to_css(dest)?;
-         if self.is_reversed {
-             dest.write_char(')')?;
--            if self.value == i32::MIN {
-+            if self.value == i64::MIN {
-                 return Ok(());
-             }
-         }
 diff -ruN a/values/generics/easing.rs b/values/generics/easing.rs
 --- a/values/generics/easing.rs	2026-11-11 19:55:57
 +++ b/values/generics/easing.rs	2026-11-23 13:57:34
@@ -18518,17 +18402,6 @@ diff -ruN a/values/resolved/color.rs b/values/resolved/color.rs
 +        generics::OutlineColor(resolved)
 +    }
 +}
-diff -ruN a/values/resolved/mod.rs b/values/resolved/mod.rs
---- a/values/resolved/mod.rs	2026-11-11 19:55:57
-+++ b/values/resolved/mod.rs	2026-12-04 11:10:25
-@@ -89,6 +89,7 @@
- trivial_to_resolved_value!(i16);
- trivial_to_resolved_value!(u32);
- trivial_to_resolved_value!(i32);
-+trivial_to_resolved_value!(i64);
- trivial_to_resolved_value!(usize);
- trivial_to_resolved_value!(String);
- trivial_to_resolved_value!(Box<str>);
 diff -ruN a/values/specified/align.rs b/values/specified/align.rs
 --- a/values/specified/align.rs	2026-11-11 19:55:57
 +++ b/values/specified/align.rs	2026-12-04 11:09:11
@@ -21036,181 +20909,23 @@ diff -ruN a/values/specified/column.rs b/values/specified/column.rs
  #[derive(
 diff -ruN a/values/specified/counters.rs b/values/specified/counters.rs
 --- a/values/specified/counters.rs	2026-11-11 19:55:57
-+++ b/values/specified/counters.rs	2026-12-04 11:11:03
-@@ -5,8 +5,9 @@
- //! Specified types for counter properties.
++++ b/values/specified/counters.rs	2026-11-29 16:23:34
+@@ -96,10 +96,13 @@
  
- use crate::counter_style::CounterStyle;
-+use crate::derives::*;
- use crate::parser::{Parse, ParserContext};
--use crate::values::CustomIdent;
-+use crate::values::{CustomIdent, ToTyped, TypedValue};
- use crate::values::generics::counters as generics;
- use crate::values::generics::counters::CounterPair;
- use crate::values::specified::Integer;
-@@ -23,7 +24,7 @@
- }
- 
- impl CounterType {
--    fn default_value(&self) -> i32 {
-+    fn default_value(&self) -> i64 {
-         match *self {
-             Self::Increment => 1,
-             Self::Reset | Self::Set => 0,
-@@ -31,8 +32,98 @@
-     }
- }
- 
-+/// An integer value for counter properties, supporting 64-bit integers for extended counter
-+/// ranges (e.g. CJK counter styles up to 10^16 - 1) as well as `calc()` expressions.
-+#[derive(
-+    Clone,
-+    Debug,
-+    MallocSizeOf,
-+    PartialEq,
-+    ToShmem,
-+)]
-+pub enum CounterInteger {
-+    /// A literal 64-bit integer.
-+    Int(i64),
-+    /// A `calc()` or clamped integer expression.
-+    Calc(Integer),
-+}
-+
-+impl style_traits::SpecifiedValueInfo for CounterInteger {
-+    fn collect_completion_keywords(f: style_traits::KeywordsCollectFn) {
-+        Integer::collect_completion_keywords(f);
-+    }
-+}
-+
-+impl style_traits::ToCss for CounterInteger {
-+    fn to_css<W>(&self, dest: &mut style_traits::CssWriter<W>) -> std::fmt::Result
-+    where
-+        W: std::fmt::Write,
-+    {
-+        match self {
-+            Self::Int(v) => std::fmt::Write::write_fmt(dest, format_args!("{v}")),
-+            Self::Calc(i) => i.to_css(dest),
-+        }
-+    }
-+}
-+
-+impl PartialEq<i64> for CounterInteger {
-+    fn eq(&self, other: &i64) -> bool {
-+        match self {
-+            Self::Int(v) => v == other,
-+            Self::Calc(i) => i.get().is_some_and(|v| i64::from(v) == *other),
-+        }
-+    }
-+}
-+
-+impl crate::values::computed::ToComputedValue for CounterInteger {
-+    type ComputedValue = generics::CounterInt;
-+
-+    #[inline]
-+    fn to_computed_value(&self, context: &crate::values::computed::Context) -> generics::CounterInt {
-+        generics::CounterInt(match self {
-+            Self::Int(v) => *v,
-+            Self::Calc(i) => i64::from(i.to_computed_value(context)),
-+        })
-+    }
-+
-+    #[inline]
-+    fn from_computed_value(computed: &generics::CounterInt) -> Self {
-+        Self::Int(computed.0)
-+    }
-+}
-+
-+impl ToTyped for CounterInteger {
-+    fn to_typed(&self, dest: &mut thin_vec::ThinVec<TypedValue>) -> Result<(), ()> {
-+        match self {
-+            Self::Int(v) => ((*v).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_typed(dest),
-+            Self::Calc(i) => i.to_typed(dest),
-+        }
-+    }
-+}
-+
-+impl Parse for CounterInteger {
-+    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-+        if let Ok(v) = input.try_parse(|input| -> Result<i64, ParseError> {
-+            let start = input.position();
-+            match input.next()? {
-+                Token::Number { has_sign: _, value: _, int_value: _ } => {
-+                    let s = input.slice_from(start).trim();
-+                    if let Ok(v) = s.parse::<i64>() {
-+                        return Ok(v);
-+                    }
-+                },
-+                _ => {},
-+            }
-+            Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
-+        }) {
-+            return Ok(Self::Int(v));
-+        }
-+        Integer::parse(context, input).map(Self::Calc)
-+    }
-+}
-+
- /// A specified value for the `counter-increment` property.
--pub type CounterIncrement = generics::GenericCounterIncrement<Integer>;
-+pub type CounterIncrement = generics::GenericCounterIncrement<CounterInteger>;
- 
- impl Parse for CounterIncrement {
-     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-@@ -45,7 +136,7 @@
- }
- 
- /// A specified value for the `counter-set` property.
--pub type CounterSet = generics::GenericCounterSet<Integer>;
-+pub type CounterSet = generics::GenericCounterSet<CounterInteger>;
- 
- impl Parse for CounterSet {
-     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-@@ -54,7 +145,7 @@
- }
- 
- /// A specified value for the `counter-reset` property.
--pub type CounterReset = generics::GenericCounterReset<Integer>;
-+pub type CounterReset = generics::GenericCounterReset<CounterInteger>;
- 
- impl Parse for CounterReset {
-     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-@@ -70,7 +161,7 @@
-     context: &ParserContext,
-     input: &mut Parser,
-     counter_type: CounterType,
--) -> Result<Vec<CounterPair<Integer>>, ParseError> {
-+) -> Result<Vec<CounterPair<CounterInteger>>, ParseError> {
-     if input
-         .try_parse(|input| input.expect_ident_matching("none"))
-         .is_ok()
-@@ -94,19 +185,19 @@
-             Err(_) => break,
-         };
- 
--        let value = match input.try_parse(|input| Integer::parse(context, input)) {
-+        let value = match input.try_parse(|input| CounterInteger::parse(context, input)) {
+         let value = match input.try_parse(|input| Integer::parse(context, input)) {
              Ok(start) => {
 -                if start.get() == Some(i32::MIN) {
-+                if is_reversed && start == i64::MIN {
++                if is_reversed && start.get() == Some(i32::MIN) {
                      // The spec says that values must be clamped to the valid range,
--                    // and we reserve i32::MIN as an internal magic value.
-+                    // and we reserve i64::MIN as an internal magic value.
+                     // and we reserve i32::MIN as an internal magic value.
                      // https://drafts.csswg.org/css-lists/#auto-numbering
--                    Integer::new(i32::MIN + 1)
-+                    CounterInteger::Int(i64::MIN + 1)
++                    // pyro: only for `reversed()`, which has the magic value as its initial
++                    // value; a plain counter keeps -2147483648 (WPT css-counter-styles
++                    // `*-extended-range.optional`, which writes it in every numeral style).
+                     Integer::new(i32::MIN + 1)
                  } else {
                      start
-                 }
-             },
--            _ => Integer::new(if is_reversed {
--                i32::MIN
-+            _ => CounterInteger::Int(if is_reversed {
-+                i64::MIN
-             } else {
-                 counter_type.default_value()
-             }),
-@@ -165,7 +256,7 @@
+@@ -165,7 +168,7 @@
          let mut alt_start = None;
          loop {
              if alt_start.is_none()
@@ -21219,7 +20934,7 @@ diff -ruN a/values/specified/counters.rs b/values/specified/counters.rs
              {
                  items.push(generics::ContentItem::Image(image));
                  continue;
-@@ -178,16 +269,16 @@
+@@ -178,16 +181,16 @@
                      ));
                  },
                  Token::Function(ref name) => {

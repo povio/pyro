@@ -132,7 +132,7 @@ pub(crate) fn plain_content(doc: &BaseDocument, style: &ComputedValues, owner: N
 /// A counter instance: its value, and the element whose subtree it ends with (the parent of the
 /// element that instantiated it).
 struct Instance {
-    value: i64,
+    value: i32,
     scope: NodeId,
     /// pyro: whether the following siblings of the box that made it see it (its scope is then
     /// that box's parent; otherwise the box itself).
@@ -164,8 +164,8 @@ struct Walk {
     /// pyro: the `list-item` counter value of each list item box after its counter properties,
     /// its marker's number (`layout::list`): elements by id, `::before` (true) and `::after`
     /// boxes by their originating element.
-    items: HashMap<NodeId, i64>,
-    pseudo_items: HashMap<(NodeId, bool), i64>,
+    items: HashMap<NodeId, i32>,
+    pseudo_items: HashMap<(NodeId, bool), i32>,
     /// pyro: the text of each list item's `::marker` content that reads counters
     /// (`BaseDocument::marker_texts`).
     marker_texts: HashMap<NodeId, String>,
@@ -193,7 +193,7 @@ impl Walk {
     /// `legacy`: the `list-item` counter an HTML list (`ol`, `ul`, `menu`, `dir`) resets is scoped
     /// as CSS 2.1 had it, its following siblings inheriting it whatever the parent has (WPT
     /// `counter-list-item-2`: items after a list nested in a list continue the nested one).
-    fn reset(&mut self, name: &Atom, value: i64, scope: NodeId, own: NodeId, legacy: bool) {
+    fn reset(&mut self, name: &Atom, value: i32, scope: NodeId, own: NodeId, legacy: bool) {
         let stack = self.counters.entry(name.clone()).or_default();
         match stack.last_mut() {
             Some(innermost) if innermost.scope == scope && innermost.sibling => {
@@ -242,16 +242,16 @@ impl Walk {
         let list_item_name = Atom::from("list-item");
         for pair in counters.counter_reset.iter() {
             let legacy = list && pair.name.0 == list_item_name;
-            self.reset(&pair.name.0, pair.value.0, scope, own, legacy);
+            self.reset(&pair.name.0, pair.value, scope, own, legacy);
         }
         // pyro: an increment past the integer range leaves the counter as it was (Blink's
         // `CalculateCounterValue`).
-        let add = |value: i64, by: i64| value.checked_add(by).unwrap_or(value);
+        let add = |value: i32, by: i32| value.checked_add(by).unwrap_or(value);
         let mut increments_list_item = false;
         for pair in counters.counter_increment.iter() {
             increments_list_item |= pair.name.0 == list_item_name;
             let instance = self.innermost(&pair.name.0, scope, own);
-            instance.value = add(instance.value, pair.value.0);
+            instance.value = add(instance.value, pair.value);
         }
         if list_item && !increments_list_item {
             let instance = self.innermost(&list_item_name, scope, own);
@@ -259,12 +259,12 @@ impl Walk {
             instance.value = add(instance.value, by);
         }
         for pair in counters.counter_set.iter() {
-            self.innermost(&pair.name.0, scope, own).value = pair.value.0;
+            self.innermost(&pair.name.0, scope, own).value = pair.value;
         }
     }
 
     /// pyro: the value of the innermost `list-item` counter.
-    fn list_item(&mut self, scope: NodeId, own: NodeId) -> i64 {
+    fn list_item(&mut self, scope: NodeId, own: NodeId) -> i32 {
         self.innermost(&Atom::from("list-item"), scope, own).value
     }
 
@@ -720,15 +720,15 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
 fn list_attributes(doc: &BaseDocument, node: NodeId, style: &ComputedValues, list: bool, walk: &mut Walk) {
     for pair in style.get_counters().counter_reset.iter().filter(|pair| pair.is_reversed) {
         let siblings = reversed_scope_has_siblings(walk, &pair.name.0);
-        let value = if pair.value.0 == i64::MIN { reversed_initial(doc, node, &pair.name.0, siblings) } else { pair.value.0 };
+        let value = if pair.value == i32::MIN { reversed_initial(doc, node, &pair.name.0, siblings) } else { pair.value };
         // pyro: the element's own increment of the counter follows its reset (this runs after
         // the walk applied it to the instance it reset).
-        let own: i64 = style
+        let own: i32 = style
             .get_counters()
             .counter_increment
             .iter()
             .filter(|increment| increment.name.0 == pair.name.0)
-            .fold(0i64, |sum, increment| sum.saturating_add(increment.value.0));
+            .fold(0i32, |sum, increment| sum.saturating_add(increment.value));
         // (A list item increments `list-item` without one, by -1 in a reversed counter.)
         let explicit = style.get_counters().counter_increment.iter().any(|increment| increment.name.0 == pair.name.0);
         let own = if !explicit && &*pair.name.0 == "list-item" && style.clone_display().is_list_item() { -1 } else { own };
@@ -746,7 +746,7 @@ fn list_attributes(doc: &BaseDocument, node: NodeId, style: &ComputedValues, lis
     {
         return;
     }
-    let start: Option<i64> = element.attr(markup5ever::local_name!("start")).and_then(parse_integer).map(i64::from);
+    let start: Option<i32> = element.attr(markup5ever::local_name!("start")).and_then(parse_integer);
     let reversed = element.attr(markup5ever::local_name!("reversed")).is_some();
     if start.is_none() && !reversed {
         return;
@@ -783,8 +783,8 @@ fn reversed_scope_has_siblings(walk: &Walk, name: &Atom) -> bool {
     })
 }
 
-fn reversed_initial(doc: &BaseDocument, node: NodeId, name: &Atom, siblings: bool) -> i64 {
-    let (mut num, mut last) = (0i64, 0i64);
+fn reversed_initial(doc: &BaseDocument, node: NodeId, name: &Atom, siblings: bool) -> i32 {
+    let (mut num, mut last) = (0i32, 0i32);
     // pyro: the counter's scope (CSS Lists 3 § 4.4): the element itself, its descendants, and
     // its following siblings with theirs when the walk made the instance visible to them
     // (`siblings`: `Walk::reset` scopes a reset inside another instance to its element).
@@ -812,7 +812,7 @@ fn resets_counter(doc: &BaseDocument, node: NodeId, name: &Atom) -> bool {
 }
 
 /// `true` when a box that sets the counter ended the scan.
-fn scan_reversed_scope(doc: &BaseDocument, node: NodeId, name: &Atom, num: &mut i64, last: &mut i64) -> bool {
+fn scan_reversed_scope(doc: &BaseDocument, node: NodeId, name: &Atom, num: &mut i32, last: &mut i32) -> bool {
     doc.nodes[node]
         .children
         .iter()
@@ -825,8 +825,8 @@ fn scan_reversed_element(
     doc: &BaseDocument,
     child: NodeId,
     name: &Atom,
-    num: &mut i64,
-    last: &mut i64,
+    num: &mut i32,
+    last: &mut i32,
     own: bool,
 ) -> bool {
     let list_item = &**name == "list-item";
@@ -843,7 +843,7 @@ fn scan_reversed_element(
         if !display.is_contents() {
             let mut increments = counters.counter_increment.iter().filter(|pair| pair.name.0 == *name).peekable();
             let increment = match increments.peek() {
-                Some(_) => increments.fold(0i64, |sum, pair| sum.saturating_add(pair.value.0)),
+                Some(_) => increments.fold(0i32, |sum, pair| sum.saturating_add(pair.value)),
                 None if list_item && display.is_list_item() => -1,
                 None => 0,
             };
@@ -851,14 +851,13 @@ fn scan_reversed_element(
             if negated != 0 {
                 *last = negated;
             }
-            let mut set = counters.counter_set.iter().filter(|pair| pair.name.0 == *name).map(|pair| pair.value.0).last();
+            let mut set = counters.counter_set.iter().filter(|pair| pair.name.0 == *name).map(|pair| pair.value).last();
             if set.is_none() && list_item {
                 set = doc.nodes[child]
                     .element_data()
                     .filter(|element| element.name.local == markup5ever::local_name!("li"))
                     .and_then(|element| element.attr(markup5ever::local_name!("value")))
                     .and_then(parse_integer)
-                    .map(i64::from)
                     .filter(|_| !doc.style_declares(&style, &[style::properties::LonghandId::CounterSet]));
             }
             if let Some(set) = set {
@@ -885,7 +884,7 @@ fn scan_reversed_element(
             ],
             _ => [None, None],
         };
-    let pseudo = |style: Option<&Arc<ComputedValues>>, num: &mut i64, last: &mut i64| -> bool {
+    let pseudo = |style: Option<&Arc<ComputedValues>>, num: &mut i32, last: &mut i32| -> bool {
         let Some(style) = style.filter(|style| generates(style)) else { return false };
         let counters = style.get_counters();
         if counters.counter_reset.iter().any(|pair| pair.name.0 == *name) {
@@ -895,12 +894,12 @@ fn scan_reversed_element(
             .counter_increment
             .iter()
             .filter(|pair| pair.name.0 == *name)
-            .fold(0i64, |sum, pair| sum.saturating_add(pair.value.0));
+            .fold(0i32, |sum, pair| sum.saturating_add(pair.value));
         let negated = increment.saturating_neg();
         if negated != 0 {
             *last = negated;
         }
-        if let Some(set) = counters.counter_set.iter().filter(|pair| pair.name.0 == *name).map(|pair| pair.value.0).last() {
+        if let Some(set) = counters.counter_set.iter().filter(|pair| pair.name.0 == *name).map(|pair| pair.value).last() {
             *num = num.saturating_add(set);
             return true;
         }
@@ -919,7 +918,7 @@ fn item_value(doc: &BaseDocument, node: NodeId, style: &ComputedValues, parent: 
     if element.name.local != markup5ever::local_name!("li") {
         return;
     }
-    let Some(value) = element.attr(markup5ever::local_name!("value")).and_then(parse_integer).map(i64::from) else { return };
+    let Some(value) = element.attr(markup5ever::local_name!("value")).and_then(parse_integer) else { return };
     if doc.style_declares(style, &[style::properties::LonghandId::CounterSet]) {
         return;
     }
@@ -995,14 +994,14 @@ fn parent_language(doc: &BaseDocument, node: NodeId) -> Option<String> {
 
 /// `value` in a counter style (CSS Counter Styles 3: the predefined styles; an unknown name is
 /// `decimal`). `@counter-style` rules are not consulted: see [`format_in`].
-pub(crate) fn format(value: i64, style: &CounterStyle) -> String {
+pub(crate) fn format(value: i32, style: &CounterStyle) -> String {
     format_in(None, value, style)
 }
 
 /// pyro: `value` in a counter style as `counter()` and `counters()` print it, the `@counter-style`
 /// rules `lookup` finds taking the names before the predefined styles (CSS Counter Styles 3 § 2:
 /// the representation, without the style's prefix and suffix, which only list markers add).
-pub(crate) fn format_in(lookup: Option<&Lookup>, value: i64, style: &CounterStyle) -> String {
+pub(crate) fn format_in(lookup: Option<&Lookup>, value: i32, style: &CounterStyle) -> String {
     match style {
         CounterStyle::None => String::new(),
         CounterStyle::String(string) => string.as_ref().to_string(),
@@ -1145,7 +1144,8 @@ impl Def {
     ///
     /// `glyph`: the sign a disclosure style (`disclosure-open`, `disclosure-closed`) draws where its
     /// counter is, which depends on the writing mode and direction there (`Lookup::disclosure`).
-    fn representation(&self, value: i64, glyph: Option<&'static str>) -> Option<String> {
+    fn representation(&self, value: i32, glyph: Option<&'static str>) -> Option<String> {
+        let value = i64::from(value);
         if !self.in_range(value) {
             return None;
         }
@@ -1199,7 +1199,7 @@ fn clusters(text: &str) -> usize {
 
 /// The representation of `value` in `def`, or in its fallback style (`decimal` by default; the
 /// fallback's own fallback after that, up to 16 deep: a cycle ends in `decimal`).
-fn represent(lookup: Option<&Lookup>, def: &Def, value: i64, depth: u8) -> String {
+fn represent(lookup: Option<&Lookup>, def: &Def, value: i32, depth: u8) -> String {
     let glyph = match (&def.algo, lookup) {
         (Algo::Pre(name), Some(lookup)) if matches!(&**name, "disclosure-open" | "disclosure-closed") => {
             Some(lookup.disclosure(name))
@@ -1303,7 +1303,7 @@ impl<'a> Lookup<'a> {
 
     /// The text of the list marker of number `value` in the `@counter-style` rule `name`: its
     /// prefix, the representation and its suffix. `None` when no rule defines `name`.
-    pub(crate) fn marker(&self, name: &Atom, value: i64) -> Option<String> {
+    pub(crate) fn marker(&self, name: &Atom, value: i32) -> Option<String> {
         let def = self.rule_def(name, 0)?;
         let text = represent(Some(self), &def, value, 0);
         let prefix = def.prefix.as_deref().unwrap_or("");
@@ -1562,8 +1562,8 @@ struct Cjk {
     digits: [char; 10],
     /// 10, 100 and 1000.
     marks: [char; 3],
-    /// 10^4, 10^8 and 10^12.
-    groups: [char; 3],
+    /// 10^4 and 10^8.
+    groups: [char; 2],
     drop_ones: DropOnes,
     /// Whether the zeros between written digits are written as one zero digit (Chinese).
     zeros: bool,
@@ -1597,16 +1597,16 @@ fn cjk_style(name: &str) -> Option<Cjk> {
         }
     };
     Some(match name {
-        "simp-chinese-informal" => style("零一二三四五六七八九", "十百千", "万亿兆", LeadingTen, true, ""),
-        "simp-chinese-formal" => style("零壹贰叁肆伍陆柒捌玖", "拾佰仟", "万亿兆", Never, true, ""),
+        "simp-chinese-informal" => style("零一二三四五六七八九", "十百千", "万亿", LeadingTen, true, ""),
+        "simp-chinese-formal" => style("零壹贰叁肆伍陆柒捌玖", "拾佰仟", "万亿", Never, true, ""),
         // `cjk-ideographic` is `trad-chinese-informal`.
-        "trad-chinese-informal" | "cjk-ideographic" => style("零一二三四五六七八九", "十百千", "萬億兆", LeadingTen, true, ""),
-        "trad-chinese-formal" => style("零壹貳參肆伍陸柒捌玖", "拾佰仟", "萬億兆", Never, true, ""),
-        "japanese-informal" => style("〇一二三四五六七八九", "十百千", "万億兆", Always, false, ""),
-        "japanese-formal" => style("零壱弐参四伍六七八九", "拾百阡", "萬億兆", Never, false, ""),
-        "korean-hangul-formal" => style("영일이삼사오육칠팔구", "십백천", "만억조", Never, false, " "),
-        "korean-hanja-formal" => style("零壹貳參四五六七八九", "拾百仟", "萬億兆", Never, false, " "),
-        "korean-hanja-informal" => style("零一二三四五六七八九", "十百千", "萬億兆", AlwaysAndMan, false, " "),
+        "trad-chinese-informal" | "cjk-ideographic" => style("零一二三四五六七八九", "十百千", "萬億", LeadingTen, true, ""),
+        "trad-chinese-formal" => style("零壹貳參肆伍陸柒捌玖", "拾佰仟", "萬億", Never, true, ""),
+        "japanese-informal" => style("〇一二三四五六七八九", "十百千", "万億", Always, false, ""),
+        "japanese-formal" => style("零壱弐参四伍六七八九", "拾百阡", "萬億", Never, false, ""),
+        "korean-hangul-formal" => style("영일이삼사오육칠팔구", "십백천", "만억", Never, false, " "),
+        "korean-hanja-formal" => style("零壹貳參四五六七八九", "拾百仟", "萬億", Never, false, " "),
+        "korean-hanja-informal" => style("零一二三四五六七八九", "十百千", "萬億", AlwaysAndMan, false, " "),
         _ => return None,
     })
 }
@@ -1781,7 +1781,7 @@ fn predef_range(name: &str) -> (i64, i64) {
         "cjk-decimal" => (0, i64::MAX),
         "cjk-earthly-branch" => (1, 12),
         "cjk-heavenly-stem" => (1, 10),
-        "hebrew" => (1, 999999),
+        "hebrew" => (1, 10999),
         _ => (i64::MIN, i64::MAX),
     }
 }
@@ -1863,20 +1863,7 @@ fn predef_repr(name: &str, value: i64) -> Option<String> {
         "hiragana-iroha" => alphabetic(value, &chars_of(HIRAGANA_IROHA)),
         "katakana" => alphabetic(value, &chars_of(KATAKANA)),
         "katakana-iroha" => alphabetic(value, &chars_of(KATAKANA_IROHA)),
-        "hebrew" => {
-            if value >= 1000 {
-                let thousands = value / 1000;
-                let rest = value % 1000;
-                let mut out = additive(thousands, &HEBREW)?;
-                out.push('\u{05F3}');
-                if rest > 0 {
-                    out.push_str(&additive(rest, &HEBREW)?);
-                }
-                Some(out)
-            } else {
-                additive(value, &HEBREW)
-            }
-        }
+        "hebrew" => additive(value, &HEBREW),
         "ethiopic-numeric" => ethiopic(value),
         other => match digits_from(other) {
             Some(zero) => {
@@ -2021,7 +2008,7 @@ mod tests {
     use super::format;
     use style::{counter_style::CounterStyle, values::CustomIdent, Atom};
 
-    fn named(value: i64, name: &str) -> String {
+    fn named(value: i32, name: &str) -> String {
         format(value, &CounterStyle::Name(CustomIdent(Atom::from(name))))
     }
 
@@ -2051,7 +2038,7 @@ mod tests {
     #[test]
     fn east_asian_hebrew_ethiopic_styles() {
     /// (style, value, what the references of WPT css-counter-styles expect, without the suffix).
-    const CASES: &[(&str, i64, &str)] = &[
+    const CASES: &[(&str, i32, &str)] = &[
         ("simp-chinese-informal", -1, "负一"),
         ("simp-chinese-informal", 0, "零"),
         ("simp-chinese-informal", 1, "一"),
@@ -2180,8 +2167,7 @@ mod tests {
         // Out of the range: `decimal`, or `cjk-decimal` past the earthly branches.
         assert_eq!(named(-1, "cjk-decimal"), "-1");
         assert_eq!(named(13, "cjk-earthly-branch"), "\u{4E00}\u{4E09}");
-        assert_eq!(named(11000, "hebrew"), "יא׳");
-        assert_eq!(named(1000000, "hebrew"), "1000000");
+        assert_eq!(named(11000, "hebrew"), "11000");
         assert_eq!(named(0, "hiragana"), "0");
     }
 
@@ -2208,7 +2194,7 @@ mod output_cap_tests {
         represent, symbolic,
     };
 
-    fn text(def: &Def, value: i64) -> String {
+    fn text(def: &Def, value: i32) -> String {
         represent(None, def, value, 0)
     }
 
@@ -2256,7 +2242,7 @@ mod output_cap_tests {
         assert_eq!(text(&def, 1 << 19), (1 << 19).to_string());
         assert_eq!(text(&def, 1).len(), MAX_TEXT, "one copy of a symbol of the cap's size is still its representation");
         assert_eq!(text(&def, 2), "2");
-        assert_eq!(text(&def, i64::from(i32::MAX)), i32::MAX.to_string());
+        assert_eq!(text(&def, i32::MAX), i32::MAX.to_string());
     }
 
     #[test]
@@ -2300,9 +2286,9 @@ mod output_cap_tests {
         assert_eq!(numeric(i64::from(i32::MAX), &digits), None);
         assert_eq!(alphabetic(i64::from(i32::MAX), &digits), None);
         let def = Def::with(Algo::Numeric(digits.to_vec()));
-        assert_eq!(text(&def, i64::from(i32::MAX)), i32::MAX.to_string());
+        assert_eq!(text(&def, i32::MAX), i32::MAX.to_string());
         let def = Def::with(Algo::Alphabetic(digits.to_vec()));
-        assert_eq!(text(&def, i64::from(i32::MAX)), i32::MAX.to_string());
+        assert_eq!(text(&def, i32::MAX), i32::MAX.to_string());
         // Three digits are 60,000 bytes: under the cap.
         assert_eq!(numeric(5, &digits).map(|text| text.len()), Some(3 * 20_000));
         assert_eq!(text(&Def::with(Algo::Numeric(digits.to_vec())), 5).len(), 3 * 20_000);

@@ -7,18 +7,17 @@
 use crate::values::computed::image::Image;
 use crate::values::generics::counters as generics;
 use crate::values::generics::counters::CounterIncrement as GenericCounterIncrement;
-use crate::values::generics::counters::CounterInt;
 use crate::values::generics::counters::CounterReset as GenericCounterReset;
 use crate::values::generics::counters::CounterSet as GenericCounterSet;
 
 /// A computed value for the `counter-increment` property.
-pub type CounterIncrement = GenericCounterIncrement<CounterInt>;
+pub type CounterIncrement = GenericCounterIncrement<i32>;
 
 /// A computed value for the `counter-reset` property.
-pub type CounterReset = GenericCounterReset<CounterInt>;
+pub type CounterReset = GenericCounterReset<i32>;
 
 /// A computed value for the `counter-set` property.
-pub type CounterSet = GenericCounterSet<CounterInt>;
+pub type CounterSet = GenericCounterSet<i32>;
 
 /// A computed value for the `content` property.
 pub type Content = generics::GenericContent<Image>;
