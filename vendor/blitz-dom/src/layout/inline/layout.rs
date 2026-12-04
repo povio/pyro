@@ -2313,6 +2313,7 @@ impl LayoutPassState<'_> {
                 };
                 inline_layout.br_clears = br_clears;
                 inline_layout.last_break = (!floats_involved).then_some(break_key);
+                inline_layout.applied_line_shifts.clear();
                 inline_layout.last_break_nowrap = if !floats_involved
                     && !balance_wanted
                     && text_fit.is_none()
@@ -2407,6 +2408,20 @@ impl LayoutPassState<'_> {
             match group_left {
                 Some(left) => inline_layout.layout.align_in_group(alignment, options, left),
                 None => inline_layout.layout.align(alignment, options),
+            }
+        }
+        if self.multicol_strip_depth > 0 {
+            let wanted = self.line_shifts.get(&node_id).map(|v| v.as_slice()).unwrap_or(&[]);
+            if !wanted.is_empty() || !inline_layout.applied_line_shifts.is_empty() {
+                let n = wanted.len().max(inline_layout.applied_line_shifts.len());
+                let mut deltas = vec![0.0f32; n];
+                for i in 0..n {
+                    let w = wanted.get(i).copied().unwrap_or(0.0) * scale;
+                    let a = inline_layout.applied_line_shifts.get(i).copied().unwrap_or(0.0);
+                    deltas[i] = w - a;
+                }
+                inline_layout.layout.shift_lines(&deltas);
+                inline_layout.applied_line_shifts = wanted.iter().map(|&w| w * scale).collect();
             }
         }
 

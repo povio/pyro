@@ -272,6 +272,8 @@ pub(crate) struct LayoutPassState<'doc> {
     spanner_border_heights: std::collections::HashMap<NodeId, (f32, f32)>,
     column_space_used: std::collections::HashMap<crate::NodeId, f32>,
     column_expansion: std::collections::HashMap<crate::NodeId, f32>,
+    pub(crate) line_shifts: std::collections::HashMap<crate::NodeId, Vec<f32>>,
+    flex_line_lengths: std::collections::HashMap<crate::NodeId, Vec<usize>>,
     /// pyro: how many multi-column strips are being laid out (`block_container_is_fragmented`).
     pub(crate) multicol_strip_depth: u32,
     /// pyro: see `multicol::COLUMN_FRAGMENT_BUDGET`.
@@ -359,6 +361,8 @@ impl<'doc> LayoutPassState<'doc> {
             spanner_border_heights: std::collections::HashMap::new(),
             column_space_used: std::collections::HashMap::new(),
             column_expansion: std::collections::HashMap::new(),
+            line_shifts: std::collections::HashMap::new(),
+            flex_line_lengths: std::collections::HashMap::new(),
             multicol_strip_depth: 0,
             column_fragment_budget: multicol::COLUMN_FRAGMENT_BUDGET,
             column_measure_budget: multicol::MEASURE_FRAGMENT_BUDGET,
@@ -3758,6 +3762,26 @@ impl LayoutPartialTree for LayoutPassState<'_> {
             return None;
         }
         self.spanner_floors.get(&dom_node_id(child_node_id)).copied()
+    }
+
+    fn child_column_space_used(&self, child_node_id: NodeId) -> f32 {
+        if self.multicol_strip_depth == 0 || self.column_space_used.is_empty() {
+            return 0.0;
+        }
+        self.column_space_used.get(&dom_node_id(child_node_id)).copied().unwrap_or(0.0)
+    }
+
+    fn stored_flex_line_lengths(&self, node_id: NodeId) -> Option<Vec<usize>> {
+        if self.multicol_strip_depth == 0 {
+            return None;
+        }
+        self.flex_line_lengths.get(&dom_node_id(node_id)).cloned()
+    }
+
+    fn store_flex_line_lengths(&mut self, node_id: NodeId, lengths: Vec<usize>) {
+        if self.multicol_strip_depth > 0 {
+            self.flex_line_lengths.entry(dom_node_id(node_id)).or_insert(lengths);
+        }
     }
 
     fn get_core_container_style(&self, node_id: NodeId) -> Self::CoreContainerStyle<'_> {

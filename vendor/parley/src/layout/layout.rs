@@ -415,6 +415,26 @@ impl<B: Brush> Layout<B> {
         }
     }
 
+    /// pyro: shifts each line `i` in the block axis by `shifts[i]` (layout px) and updates
+    /// the layout height accordingly (used by multicol fragmentation of inline roots).
+    pub fn shift_lines(&mut self, shifts: &[f32]) {
+        let mut max_shift = 0.0f32;
+        for (line, &delta) in self.data.lines.iter_mut().zip(shifts.iter()) {
+            if delta == 0.0 {
+                continue;
+            }
+            max_shift = max_shift.max(delta);
+            line.metrics.block_min_coord += delta;
+            line.metrics.block_max_coord += delta;
+            line.metrics.unquantized_block_min_coord += delta;
+            line.metrics.unquantized_block_max_coord += delta;
+            line.metrics.content_block_min_coord += delta;
+            line.metrics.content_block_max_coord += delta;
+            line.metrics.baseline += delta;
+        }
+        self.data.height += max_shift;
+    }
+
     /// Returns the index and `Line` object for the line containing the
     /// given byte `index` in the source text.
     pub(crate) fn line_for_byte_index(&self, index: usize) -> Option<(usize, Line<'_, B>)> {

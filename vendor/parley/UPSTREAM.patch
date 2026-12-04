@@ -2578,7 +2578,7 @@ index e6ab383..e48b11f 100644
              self.soft_break(true);
              // Nothing has been placed on the new line yet.
 diff --git a/src/layout/layout.rs b/src/layout/layout.rs
-index 4b0cf9a..246073d 100644
+index 4b0cf9a..d6c4843 100644
 --- a/src/layout/layout.rs
 +++ b/src/layout/layout.rs
 @@ -20,7 +20,7 @@ use core::fmt;
@@ -2774,7 +2774,7 @@ index 4b0cf9a..246073d 100644
      /// Returns line breaker to compute lines for the layout.
      pub fn break_lines(&mut self) -> BreakLines<'_, B> {
          BreakLines::new(self)
-@@ -227,6 +383,38 @@ impl<B: Brush> Layout<B> {
+@@ -227,6 +383,58 @@ impl<B: Brush> Layout<B> {
          align(&mut self.data, alignment, options);
      }
  
@@ -2808,6 +2808,26 @@ index 4b0cf9a..246073d 100644
 +            line.metrics.inline_max_coord = max;
 +            line.metrics.offset += free * left;
 +        }
++    }
++
++    /// pyro: shifts each line `i` in the block axis by `shifts[i]` (layout px) and updates
++    /// the layout height accordingly (used by multicol fragmentation of inline roots).
++    pub fn shift_lines(&mut self, shifts: &[f32]) {
++        let mut max_shift = 0.0f32;
++        for (line, &delta) in self.data.lines.iter_mut().zip(shifts.iter()) {
++            if delta == 0.0 {
++                continue;
++            }
++            max_shift = max_shift.max(delta);
++            line.metrics.block_min_coord += delta;
++            line.metrics.block_max_coord += delta;
++            line.metrics.unquantized_block_min_coord += delta;
++            line.metrics.unquantized_block_max_coord += delta;
++            line.metrics.content_block_min_coord += delta;
++            line.metrics.content_block_max_coord += delta;
++            line.metrics.baseline += delta;
++        }
++        self.data.height += max_shift;
 +    }
 +
      /// Returns the index and `Line` object for the line containing the
