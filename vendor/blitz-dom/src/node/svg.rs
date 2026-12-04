@@ -332,20 +332,6 @@ impl SvgImageData {
         height.filter(|&height| !self.zero_beside_ratio(height, self.declared_width()))
     }
 
-    /// The declared percentage `width` (as a fraction in `0.0..` e.g. `0.4` for `40%`), if any.
-    pub fn percentage_width(&self) -> Option<f32> {
-        let len = self.intrinsic_dimensions.width?;
-        (len.unit == svgtypes::LengthUnit::Percent && len.number.is_finite() && len.number > 0.0)
-            .then_some((len.number / 100.0) as f32)
-    }
-
-    /// The declared percentage `height` (as a fraction in `0.0..` e.g. `0.6` for `60%`), if any.
-    pub fn percentage_height(&self) -> Option<f32> {
-        let len = self.intrinsic_dimensions.height?;
-        (len.unit == svgtypes::LengthUnit::Percent && len.number.is_finite() && len.number > 0.0)
-            .then_some((len.number / 100.0) as f32)
-    }
-
     /// pyro: a zero `height` beside a non-zero `width` is no natural height when a `viewBox` gives
     /// the ratio, as in Blink: `width="20px" height="0px" viewBox="0 0 50 100"` is 20px wide and
     /// 40px tall (WPT css-grid `grid-item-aspect-ratio-stretch-4`), but a zero `width` beside a
