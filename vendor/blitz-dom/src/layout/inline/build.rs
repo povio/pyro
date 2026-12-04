@@ -481,7 +481,8 @@ fn open_span(
     let (start_edge, end_edge, percent) = span_edge_widths_with_wm(style, 0.0, wm);
     bidi_scan.percent_edges |= percent;
     bidi_scan.block_edges |= has_block_edges(style);
-    let (start_edge, end_edge) = (start_edge.filter(|_| start), end_edge.filter(|_| end));
+    let clone = style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone;
+    let (start_edge, end_edge) = (start_edge.filter(|_| start || clone), end_edge.filter(|_| end || clone));
     let scale = builder.scale();
     let edge = |kind, width: f32| InlineBox {
         id: node_id.as_u64(),
@@ -498,14 +499,14 @@ fn open_span(
     // pyro: a right-to-left span with one edge has the other too, empty (see
     // `build_inline_layout_recursive`).
     let both = rtl && (start_edge.is_some() || end_edge.is_some());
-    if start_edge.is_some() || (both && start) {
+    if start_edge.is_some() || (both && (start || clone)) {
         builder.push_inline_box(edge(InlineBoxKind::SpanStart, start_edge.unwrap_or(0.0)));
     }
     if (start_edge.is_some() || end_edge.is_some()) && std::mem::take(strut) {
         builder.push_text("\u{2060}");
     }
     SpanEnd {
-        edge: (end_edge.is_some() || (both && end)).then(|| edge(InlineBoxKind::SpanEnd, end_edge.unwrap_or(0.0))),
+        edge: (end_edge.is_some() || (both && (end || clone))).then(|| edge(InlineBoxKind::SpanEnd, end_edge.unwrap_or(0.0))),
         controls: controls.map(|(_, end_controls)| end_controls),
     }
 }

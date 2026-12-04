@@ -1014,7 +1014,8 @@ impl LayoutPassState<'_> {
                 return;
             }
         }
-        if !output.oof_candidates.is_empty() && self.has_positioned_split_inline_child(dom_id) {
+        let has_split_inline = !output.oof_candidates.is_empty() && self.has_positioned_split_inline_child(dom_id);
+        if has_split_inline {
             for index in 0..output.oof_candidates.as_mut_slice().len() {
                 let candidate = output.oof_candidates.as_mut_slice()[index];
                 if candidate.containing_block.is_some() {
@@ -1027,6 +1028,40 @@ impl LayoutPassState<'_> {
             }
         }
         compute_oof_layout(self, node_id, output);
+        if has_split_inline {
+            let mut passes = 0;
+            while !output.oof_candidates.is_empty() && passes < 8 {
+                passes += 1;
+                let mut any = false;
+                for index in 0..output.oof_candidates.as_mut_slice().len() {
+                    let candidate = output.oof_candidates.as_mut_slice()[index];
+                    if candidate.containing_block.is_some() {
+                        continue;
+                    }
+                    let Some(span) = self.split_inline_holding(dom_id, dom_node_id(candidate.node), candidate.position) else { continue };
+                    if let Some(cb) = self.split_inline_containing_block(dom_id, span) {
+                        output.oof_candidates.as_mut_slice()[index].containing_block = Some(cb);
+                        any = true;
+                    }
+                }
+                if !any {
+                    break;
+                }
+                let Some(area) = output.oof_positioning_area else { break };
+                let direction = self.get_core_container_style(node_id).direction();
+                let candidates = output.oof_candidates.take();
+                let result = taffy::compute_oof_layout_for_area(
+                    self,
+                    node_id,
+                    candidates.as_slice(),
+                    area,
+                    direction,
+                    taffy::ContainingBlockClaims::NONE,
+                );
+                self.add_hoisted_children(node_id, &result.hoisted);
+                output.oof_candidates = result.unclaimed;
+            }
+        }
     }
 
     /// The inputs `node_id` is laid out with (see [`Self::compute_child_layout_in_current_wm`]).
