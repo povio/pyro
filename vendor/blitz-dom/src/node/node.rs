@@ -1716,7 +1716,7 @@ impl Node {
                 | WhiteSpaceCollapse::PreserveSpaces,
             ) => false,
             Some(WhiteSpaceCollapse::PreserveBreaks) => !data.content.contains('\n'),
-            Some(WhiteSpaceCollapse::Collapse) | None => true,
+            Some(WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::Discard) | None => true,
         }
     }
 

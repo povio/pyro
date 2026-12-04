@@ -762,6 +762,7 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         let new_collapse = match old_collapse {
             WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => old_collapse,
             WhiteSpaceCollapse::Collapse
+            | WhiteSpaceCollapse::Discard
             | WhiteSpaceCollapse::PreserveSpaces
             | WhiteSpaceCollapse::PreserveBreaks => WhiteSpaceCollapse::Preserve,
         };

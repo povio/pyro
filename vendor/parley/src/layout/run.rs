@@ -393,6 +393,11 @@ impl Iterator for Glyphs<'_> {
             }?;
             self.shaped_clusters = atom.shaped_clusters_range();
             self.gaps = spacing.gaps(&atom);
+            if self.is_rtl && crate::layout::spacing::is_word_separator(atom.characters()[0].whitespace) {
+                let word = spacing.word_spacing();
+                self.gaps.after -= word;
+                self.gaps.before += word;
+            }
             self.atom_glyph = 0;
             self.atom_glyph_count = atom
                 .shaped_clusters()

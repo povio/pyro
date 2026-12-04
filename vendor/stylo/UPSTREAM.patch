@@ -10178,11 +10178,13 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-12-04 11:25:11
-@@ -186,6 +186,99 @@
++++ b/style_adjuster.rs	2026-12-04 21:08:34
+@@ -184,8 +184,101 @@
+         self.style
+             .mutate_box()
              .set_adjusted_display(new_display, false);
-     }
- 
++    }
++
 +    /// pyro: `display: -webkit-box` in the servo engine, which has no legacy box layout. With
 +    /// `-webkit-box-orient: vertical` and a line clamp the box is a block container whose lines
 +    /// are clamped, as in Blink and Gecko (above); the style keeps that in
@@ -10258,8 +10260,8 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        if clamps {
 +            self.style.add_flags(ComputedValueFlags::WEBKIT_LINE_CLAMP_APPLIES);
 +        }
-+    }
-+
+     }
+ 
 +    /// pyro: a child of a legacy horizontal `-webkit-box` (laid out as flex) flexes by
 +    /// `-webkit-box-flex`, growing and shrinking alike, and its `align-self` does nothing (the
 +    /// box's `-webkit-box-align` aligns it): Blink's `LayoutDeprecatedFlexibleBox`.
@@ -10317,7 +10319,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// Whether we should skip any item-based display property blockification on
      /// this element.
      fn skip_item_display_fixup<E>(&self, element: Option<E>) -> bool
-@@ -231,8 +355,16 @@
+@@ -231,21 +355,36 @@
  
          blockify_if!(self.style.is_root_element);
          if !self.skip_item_display_fixup(element) {
@@ -10336,17 +10338,17 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
  
          let is_item_or_root = blockify;
-@@ -240,12 +372,19 @@
+ 
          blockify_if!(self.style.is_floating());
          blockify_if!(self.style.is_absolutely_positioned());
- 
++
 +        let is_top_layer = self.style.pseudo == Some(&crate::selector_parser::PseudoElement::Backdrop)
 +            || element.is_some_and(|e| {
 +                let s = e.state();
 +                s.contains(dom::ElementState::MODAL) || s.contains(dom::ElementState::FULLSCREEN)
 +            });
 +        blockify_if!(is_top_layer);
-+
+ 
          if !blockify {
              return;
          }
@@ -10367,11 +10369,10 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          {
              // TODO(emilio): Figure out if we can just set the adjusted display
              // on Gecko too and unify this code path.
-@@ -403,7 +543,52 @@
-             } else {
+@@ -404,6 +544,51 @@
                  self.style.mutate_box().set_display(Display::InlineBlock);
              }
-+        }
+         }
 +    }
 +
 +    /// pyro: `text-combine-upright: all` on an inline box in a vertical (not sideways) line: its
@@ -10400,7 +10401,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +            crate::values::computed::TextEmphasisStyle::None
 +        ) {
 +            return;
-         }
++        }
 +        let em = self.style.get_font().slow_clone_font_size().computed_size();
 +        // pyro: the box of combined text (blitz-dom: no letter spacing, width variants, one glued
 +        // letter in the line).
@@ -10469,7 +10470,15 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// Handles the relevant sections in:
      ///
      /// https://drafts.csswg.org/css-display/#unbox-html
-@@ -602,7 +817,6 @@
+@@ -547,6 +762,7 @@
+         let new_collapse = match old_collapse {
+             WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => old_collapse,
+             WhiteSpaceCollapse::Collapse
++            | WhiteSpaceCollapse::Discard
+             | WhiteSpaceCollapse::PreserveSpaces
+             | WhiteSpaceCollapse::PreserveBreaks => WhiteSpaceCollapse::Preserve,
+         };
+@@ -602,7 +818,6 @@
              .set_text_align(TextAlign::Start)
      }
  
@@ -10477,7 +10486,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      fn should_suppress_linebreak<E>(&self, element: Option<E>) -> bool
      where
          E: TElement,
-@@ -627,17 +841,19 @@
+@@ -627,17 +842,19 @@
                  return true;
              }
          }
@@ -10505,7 +10514,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              Display::RubyBaseContainer | Display::RubyTextContainer
                  if element.is_none_or(|e| e.is_html_element()) =>
              {
-@@ -655,13 +871,10 @@
+@@ -655,13 +872,10 @@
      /// * inlinify block descendants,
      /// * suppress border and padding for ruby level containers,
      /// * correct unicode-bidi.
@@ -10519,7 +10528,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          let self_display = *self.style.get_box().get_display();
          // Check whether line break should be suppressed for this element.
          if self.should_suppress_linebreak(element) {
-@@ -688,7 +901,10 @@
+@@ -688,7 +902,10 @@
  
          // Force bidi isolation on all internal ruby boxes and ruby container
          // per spec https://drafts.csswg.org/css-ruby-1/#bidi
@@ -10530,7 +10539,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              let new_value = match *self.style.get_text().get_unicode_bidi() {
                  UnicodeBidi::Normal | UnicodeBidi::Embed => Some(UnicodeBidi::Isolate),
                  UnicodeBidi::BidiOverride => Some(UnicodeBidi::IsolateOverride),
-@@ -793,7 +1009,9 @@
+@@ -793,7 +1010,9 @@
              a => a,
          };
  
@@ -10541,7 +10550,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              if *self.style.get_font().get_line_height() == LineHeight::normal() {
                  return;
              }
-@@ -821,6 +1039,253 @@
+@@ -821,6 +1040,253 @@
      /// for web-compat reasons.
      /// We intentionally don't check 'list-style-image' below since we want it to use
      /// the same font as its fallback ('list-style-type') in case it fails to load.
@@ -10795,7 +10804,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      #[cfg(feature = "gecko")]
      fn adjust_for_marker_pseudo(&mut self, author_or_user_specified_properties: &LonghandIdSet) {
          use crate::values::computed::counters::Content;
-@@ -1029,7 +1494,32 @@
+@@ -1029,7 +1495,32 @@
              pos.set_align_self(flipped);
          } else {
              pos.set_justify_self(flipped);
@@ -10828,7 +10837,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      }
  
      /// Adjusts the style to account for various fixups that don't fit naturally into the cascade.
-@@ -1064,7 +1554,20 @@
+@@ -1064,7 +1555,20 @@
          //     "Should always have an element around for non-pseudo styles"
          // );
  
@@ -10849,7 +10858,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.adjust_for_prohibited_display_contents(element);
          #[cfg(feature = "gecko")]
          {
-@@ -1072,6 +1575,15 @@
+@@ -1072,6 +1576,15 @@
              self.adjust_for_text_control_editing_root();
          }
          self.adjust_for_top_layer();
@@ -10865,7 +10874,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.blockify_if_necessary(layout_parent_style, element);
          #[cfg(feature = "gecko")]
          self.adjust_for_webkit_line_clamp();
-@@ -1082,14 +1594,25 @@
+@@ -1082,14 +1595,25 @@
              self.adjust_for_contain();
              self.adjust_for_contain_intrinsic_size();
          }
@@ -22802,7 +22811,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
              return Ok(generic::SVGStrokeDashArray::Values(values.into()));
 diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 --- a/values/specified/text.rs	2026-11-11 19:55:57
-+++ b/values/specified/text.rs	2026-12-03 10:29:47
++++ b/values/specified/text.rs	2026-12-04 21:08:34
 @@ -25,6 +25,23 @@
  use style_traits::{CssWriter, ParseError, StyleParseErrorKind, ToCss};
  use style_traits::{KeywordsCollectFn, SpecifiedValueInfo};
@@ -22827,11 +22836,10 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  /// A specified type for the `initial-letter` property.
  pub type InitialLetter = GenericInitialLetter<Number, Integer>;
  
-@@ -151,12 +168,27 @@
-             .is_ok()
+@@ -152,11 +169,26 @@
          {
              return Ok(Self::normal());
-+        }
+         }
 +        // pyro: `<number> && [ drop | raise ]?` besides `<number> <integer>?` (CSS Inline 3 § 7.2).
 +        use crate::values::generics::text::InitialLetterKeyword;
 +        let keyword = |i: &mut Parser<'_>| -> Result<InitialLetterKeyword, ParseError> {
@@ -22843,7 +22851,7 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +        if let Ok(keyword) = input.try_parse(keyword) {
 +            let size = Number::parse_at_least_one(context, input)?;
 +            return Ok(Self { size, sink: crate::Zero::zero(), keyword });
-         }
++        }
          let size = Number::parse_at_least_one(context, input)?;
 +        if let Ok(keyword) = input.try_parse(keyword) {
 +            return Ok(Self { size, sink: crate::Zero::zero(), keyword });
@@ -22856,10 +22864,12 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
      }
  }
  
-@@ -360,6 +392,30 @@
+@@ -358,6 +390,30 @@
+     Capitalize,
+     /// Automatic italicization of math variables.
      MathAuto,
- }
- 
++}
++
 +/// Maps one mathematical identifier character to its italic counterpart.
 +pub fn math_auto_char(c: char) -> char {
 +    let codepoint = match c {
@@ -22882,11 +22892,9 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +        _ => return c,
 +    };
 +    char::from_u32(codepoint).unwrap_or(c)
-+}
-+
+ }
+ 
  #[derive(
-     Clone,
-     Copy,
 @@ -500,6 +556,8 @@
      Center,
      Justify,
@@ -22922,7 +22930,7 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  }
  
  /// Values for the `text-justify` CSS property.
-@@ -1330,7 +1400,261 @@
+@@ -1330,9 +1400,263 @@
          /// Auto-spacing may replace an existing U+0020 space with custom space.
          const REPLACE = 1 << 6;
          */
@@ -23085,8 +23093,8 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +        /// Closing punctuation at the end of an element's last line hangs.
 +        const LAST = 1 << 3;
      }
-+}
-+
+ }
+ 
 +impl HangingPunctuation {
 +    fn validate_mixed_flags(&self) -> bool {
 +        !self.contains(Self::FORCE_END | Self::ALLOW_END)
@@ -23181,9 +23189,11 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +    TrimBoth,
 +    TrimAll,
 +    Auto,
- }
- 
++}
++
  /* Bug 1980111: Uncomment the following to support 'replace' value.
+ impl TextAutospace {
+     fn validate_mixed_flags(&self) -> bool {
 @@ -1643,7 +1967,8 @@
      SpaceBetween,
  }
@@ -23194,15 +23204,10 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  #[allow(missing_docs)]
  #[derive(
      Clone,
-@@ -1660,6 +1985,31 @@
-     SpecifiedValueInfo,
-     ToComputedValue,
-     ToCss,
-+    ToResolvedValue,
-+    ToShmem,
-+    ToTyped,
-+)]
-+#[repr(u8)]
+@@ -1665,11 +1990,88 @@
+     ToTyped,
+ )]
+ #[repr(u8)]
 +pub enum RubyOverhang {
 +    Auto,
 +    #[parse(aliases = "none")]
@@ -23223,10 +23228,11 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 +    PartialEq,
 +    Serialize,
 +    ToComputedValue,
-     ToResolvedValue,
-     ToShmem,
-     ToTyped,
-@@ -1668,8 +2018,60 @@
++    ToResolvedValue,
++    ToShmem,
++    ToTyped,
++)]
++#[repr(u8)]
  pub enum TextCombineUpright {
      None,
      All,
@@ -23287,6 +23293,15 @@ diff -ruN a/values/specified/text.rs b/values/specified/text.rs
  /// https://svgwg.org/svg2-draft/painting.html#TextRenderingProperty
  #[allow(missing_docs)]
  #[derive(
+@@ -1893,7 +2295,7 @@
+ #[repr(u8)]
+ pub enum WhiteSpaceCollapse {
+     Collapse,
+-    // TODO: Discard is not yet supported.
++    Discard,
+     Preserve,
+     PreserveBreaks,
+     BreakSpaces,
 diff -ruN a/values/specified/time.rs b/values/specified/time.rs
 --- a/values/specified/time.rs	2026-11-11 19:55:57
 +++ b/values/specified/time.rs	2026-11-23 06:58:46

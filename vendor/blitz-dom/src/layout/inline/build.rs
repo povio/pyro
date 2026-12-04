@@ -2333,6 +2333,15 @@ fn build_inline_layout_with(
                             text_transformer.transform(&data.content, parent_text_transform, builder);
                         let before = if hyphenates { word_before(builder.text()) } else { String::new() };
                         let text = hyphenate(&before, text);
+                        let discard = parent_style.as_ref().is_some_and(|s| {
+                            s.get_inherited_text().white_space_collapse
+                                == style::computed_values::white_space_collapse::T::Discard
+                        });
+                        let text: std::borrow::Cow<'_, str> = if discard {
+                            text.chars().filter(|&c| !matches!(c, ' ' | '\t' | '\n' | '\r')).collect::<String>().into()
+                        } else {
+                            text.into()
+                        };
                         // pyro: a preserved newline ends the bidi paragraph as a `<br>` does: the
                         // embeddings and overrides still open go on after it.
                         let suppress_lb = parent_style.as_ref().is_some_and(|s| {
@@ -2348,7 +2357,7 @@ fn build_inline_layout_with(
                             && !bidi_scan.open_controls.is_empty()
                             && parent_style.as_ref().is_some_and(|style| {
                                 use style::computed_values::white_space_collapse::T as Collapse;
-                                !matches!(style.get_inherited_text().white_space_collapse, Collapse::Collapse | Collapse::PreserveSpaces)
+                                !matches!(style.get_inherited_text().white_space_collapse, Collapse::Collapse | Collapse::PreserveSpaces | Collapse::Discard)
                             });
                         // pyro: CSS Text 4 `word-space-transform`.
                         let wst = parent_style.as_ref().and_then(|style| word_space_char(style));
@@ -2356,7 +2365,7 @@ fn build_inline_layout_with(
                             let newlines = !suppress_lb
                                 && parent_style.as_ref().is_some_and(|style| {
                                     use style::computed_values::white_space_collapse::T as Collapse;
-                                    !matches!(style.get_inherited_text().white_space_collapse, Collapse::Collapse | Collapse::PreserveSpaces)
+                                    !matches!(style.get_inherited_text().white_space_collapse, Collapse::Collapse | Collapse::PreserveSpaces | Collapse::Discard)
                                 });
                             let collapses_spaces = parent_style.as_ref().is_some_and(|style| {
                                 use style::computed_values::white_space_collapse::T as Collapse;

@@ -2295,7 +2295,7 @@ fn white_space_collapse_preserve_spaces_enabled(_: &ParserContext) -> bool {
 #[repr(u8)]
 pub enum WhiteSpaceCollapse {
     Collapse,
-    // TODO: Discard is not yet supported.
+    Discard,
     Preserve,
     PreserveBreaks,
     BreakSpaces,

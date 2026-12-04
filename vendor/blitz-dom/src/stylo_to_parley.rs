@@ -565,6 +565,8 @@ pub(crate) fn white_space_collapse(input: stylo::WhiteSpaceCollapse) -> parley::
         stylo::WhiteSpaceCollapse::BreakSpaces => parley::WhiteSpaceCollapse::BreakSpaces,
         // Parley has no mode that preserves spaces but converts segment breaks to spaces
         stylo::WhiteSpaceCollapse::PreserveSpaces => parley::WhiteSpaceCollapse::Preserve,
+        // `Discard` strips whitespace before building the Parley layout.
+        stylo::WhiteSpaceCollapse::Discard => parley::WhiteSpaceCollapse::Collapse,
     }
 }
 
@@ -948,7 +950,14 @@ pub(crate) fn style(
             .then(|| font_styles.font_language_override.0.to_be_bytes()),
         soft_hyphen: match (itext_styles.hyphens, &itext_styles.hyphenate_character) {
             (style::computed_values::hyphens::T::None, _) => parley::SoftHyphen::NoBreak,
-            (_, style::values::computed::HyphenateCharacter::Auto) => parley::SoftHyphen::Auto,
+            (_, style::values::computed::HyphenateCharacter::Auto) => {
+                let lang = font_styles._x_lang.0.split(['-', '_']).next().unwrap_or("");
+                if lang.eq_ignore_ascii_case("ug") {
+                    parley::SoftHyphen::Chars("\u{200D}\u{0640}".into())
+                } else {
+                    parley::SoftHyphen::Auto
+                }
+            }
             (_, style::values::computed::HyphenateCharacter::String(string)) => {
                 let mut chars = string.chars();
                 match (chars.next(), chars.next()) {
