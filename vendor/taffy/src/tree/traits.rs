@@ -294,6 +294,12 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
         None
     }
 
+    /// Whether `container` is the viewport / initial containing block (whose scrollbars do not
+    /// scroll `position: fixed` descendants).
+    fn oof_is_viewport(&self, _container: NodeId) -> bool {
+        false
+    }
+
     /// Clear the list of out-of-flow (absolute/fixed) boxes whose containing block is `node_id`.
     ///
     /// This is called (exactly once) for each node laid out with `RunMode::PerformLayout`, before

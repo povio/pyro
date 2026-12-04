@@ -361,12 +361,15 @@ impl SelfAlignment {
             return Ok(SelfAlignment(value));
         }
 
-        // <overflow-position>? <self-position>
+        // <overflow-position>? [ <self-position> | normal ]
         let overflow_position = input
             .try_parse(parse_overflow_position)
             .unwrap_or(AlignFlags::empty());
-        let self_position = parse_self_position(input, axis, AllowAnchorCenter::Yes)?;
-        Ok(SelfAlignment(overflow_position | self_position))
+        if let Ok(self_position) = input.try_parse(|i| parse_self_position(i, axis, AllowAnchorCenter::Yes)) {
+            return Ok(SelfAlignment(overflow_position | self_position));
+        }
+        input.expect_ident_matching("normal")?;
+        Ok(SelfAlignment(overflow_position | AlignFlags::NORMAL))
     }
 
     fn list_keywords(f: KeywordsCollectFn, axis: AxisDirection) {

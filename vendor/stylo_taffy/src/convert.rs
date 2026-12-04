@@ -695,7 +695,7 @@ pub fn justify_content_in(
 pub fn item_alignment(input: stylo::AlignFlags, is_horiz_rtl: bool) -> Option<taffy::AlignItems> {
     let mut align = match input.value() {
         stylo::AlignFlags::AUTO => return None,
-        stylo::AlignFlags::NORMAL => return Some(taffy::AlignItems::NORMAL),
+        stylo::AlignFlags::NORMAL => taffy::AlignItems::NORMAL,
         stylo::AlignFlags::STRETCH => taffy::AlignItems::STRETCH,
         stylo::AlignFlags::FLEX_START => taffy::AlignItems::FLEX_START,
         stylo::AlignFlags::FLEX_END => taffy::AlignItems::FLEX_END,

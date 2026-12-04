@@ -2999,11 +2999,22 @@ impl Renderer {
             let in_scope = vtn.scope.get_shadow_root_for_scoped(node).map(|s| s.id) == root_scope;
             if !display.is_contents() && &**name != "none" && in_scope && !is_fragmented_in_multicol(&mirror.doc, id) {
                 count += 1;
-                if count > MAX_NAMES || (&**name != "match-element" && !names.insert(name.clone())) {
+                let Some(key) = mirror.key_of(id) else { return (false, visited) };
+                let resolved_name = if &**name == "auto" {
+                    let elem_id = (node.containing_shadow().map(|s| s.id) == root_scope)
+                        .then(|| node.element_data().and_then(|e| e.id.as_deref()).filter(|s| !s.is_empty()))
+                        .flatten();
+                    match elem_id {
+                        Some(eid) => style::Atom::from(format!("-ua-vt-id-{eid}")),
+                        None => style::Atom::from(format!("-ua-vt-{key}")),
+                    }
+                } else {
+                    name.clone()
+                };
+                if count > MAX_NAMES || (&*resolved_name != "match-element" && !names.insert(resolved_name.clone())) {
                     return (false, visited);
                 }
-                let Some(key) = mirror.key_of(id) else { return (false, visited) };
-                collected.push((id, key, name.clone()));
+                collected.push((id, key, resolved_name));
             }
             // pyro: CSS View Transitions 1: a top-layer element's `::backdrop` pseudo-element
             // can also have a `view-transition-name` and participate in the transition
@@ -3017,11 +3028,16 @@ impl Renderer {
                         let b_in_scope = bvtn.scope.get_shadow_root_for_scoped(node).map(|s| s.id) == root_scope;
                         if &**bname != "none" && b_in_scope {
                             count += 1;
-                            if count > MAX_NAMES || (&**bname != "match-element" && !names.insert(bname.clone())) {
+                            let Some(key) = mirror.key_of(id) else { return (false, visited) };
+                            let resolved_bname = if &**bname == "auto" {
+                                style::Atom::from(format!("-ua-vt-{}", key | BACKDROP_KEY_BIT))
+                            } else {
+                                bname.clone()
+                            };
+                            if count > MAX_NAMES || (&*resolved_bname != "match-element" && !names.insert(resolved_bname.clone())) {
                                 return (false, visited);
                             }
-                            let Some(key) = mirror.key_of(id) else { return (false, visited) };
-                            collected.push((id, key | BACKDROP_KEY_BIT, bname.clone()));
+                            collected.push((id, key | BACKDROP_KEY_BIT, resolved_bname));
                         }
                     }
                 }

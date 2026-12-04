@@ -310,13 +310,9 @@ impl OofAxis {
                 let edge = self.alignment.physical_edge(self.reversed);
                 let margin_box_start = match self.safety {
                     AlignmentSafety::Unsafe => align_in_line(imcb, margin_box_size, edge),
-                    AlignmentSafety::Safe => {
-                        let edge = if margin_box_size > imcb_size { self.start_edge() } else { edge };
-                        align_in_line(imcb, margin_box_size, edge)
-                    }
-                    // Default overflow alignment for absolutely positioned boxes:
+                    // Default and safe overflow alignment for absolutely positioned boxes:
                     // <https://www.w3.org/TR/css-align-3/#auto-safety-position>
-                    AlignmentSafety::Default => {
+                    AlignmentSafety::Safe | AlignmentSafety::Default => {
                         if margin_box_size <= imcb_size || self.alignment == OofAlignment::Normal {
                             // 1. Fits within the IMCB: align as specified
                             align_in_line(imcb, margin_box_size, edge)
@@ -708,7 +704,7 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         child_style.align_self().unwrap_or(AlignSelf::NORMAL).resolve_self_relative(item_direction, direction, false);
     let (orig_left, orig_right, orig_top, orig_bottom) = (left, right, top, bottom);
     let area_insets = |start: Option<f32>, end: Option<f32>, alignment: AlignSelf| {
-        if anchor_area.is_some() && (alignment != AlignSelf::NORMAL || start.is_some() == end.is_some()) {
+        if anchor_area.is_some() && (alignment.keyword != AlignItemsKeyword::Normal || start.is_some() == end.is_some()) {
             (Some(start.unwrap_or(0.0)), Some(end.unwrap_or(0.0)))
         } else {
             (start, end)
@@ -729,16 +725,18 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         }
     }
     let justify_self = anchor_area
-        .filter(|_| justify_self == AlignSelf::NORMAL && orig_left.is_some() == orig_right.is_some())
-        .map_or(justify_self, |area| area.2.x);
+        .filter(|_| justify_self.keyword == AlignItemsKeyword::Normal && orig_left.is_some() == orig_right.is_some())
+        .map_or(justify_self, |area| AlignSelf { keyword: area.2.x.keyword, safety: justify_self.safety });
     let align_self = anchor_area
-        .filter(|_| align_self == AlignSelf::NORMAL && orig_top.is_some() == orig_bottom.is_some())
-        .map_or(align_self, |area| area.2.y);
+        .filter(|_| align_self.keyword == AlignItemsKeyword::Normal && orig_top.is_some() == orig_bottom.is_some())
+        .map_or(align_self, |area| AlignSelf { keyword: area.2.y.keyword, safety: align_self.safety });
     let overflow = child_style.overflow();
     let scrollbar_gutter_size = child_style.scrollbar_gutter_size();
     #[cfg(feature = "content_size")]
     let contain = child_style.contain();
 
+    let is_viewport_fixed =
+        child_style.position() == crate::Position::Fixed && anchor_container.is_some_and(|c| tree.oof_is_viewport(c));
     drop(child_style);
 
     // Static positions are relative to the containing block's border box: make them relative to
@@ -774,7 +772,7 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         safety: justify_self.safety,
         is_inline: true,
         reversed: direction.is_rtl(),
-        is_scroll_axis: container_overflow.x.is_scroll_container(),
+        is_scroll_axis: container_overflow.x.is_scroll_container() && !is_viewport_fixed,
     };
     let vertical = OofAxis {
         cb_size: area_height,
@@ -786,7 +784,7 @@ fn solve_oof_box<Tree: LayoutContainingBlock>(
         safety: align_self.safety,
         is_inline: false,
         reversed: false,
-        is_scroll_axis: container_overflow.y.is_scroll_container(),
+        is_scroll_axis: container_overflow.y.is_scroll_container() && !is_viewport_fixed,
     };
     let stretch_fit_size = Size { width: horizontal.stretch_fit_size(), height: vertical.stretch_fit_size() };
     // The space available to the box's border box is its stretch-fit size (the IMCB minus its

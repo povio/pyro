@@ -488,6 +488,8 @@ struct BlockItem {
     overflow: Point<Overflow>,
     /// The contain style of the item
     contain: Contain,
+    /// CSS Rhythm Level 1: `block-step-size` in CSS pixels (`None` for `none`).
+    block_step_size: Option<f32>,
     /// pyro: the space the item's scrollbar gutters take in each axis (`CoreStyle::scrollbar_gutter_size`)
     scrollbar_size: Size<f32>,
 
@@ -1707,6 +1709,7 @@ fn generate_item_list(
                 .map(|ratio| (ratio, box_sizing_adjustment + aspect_ratio_inset(&child_style, pb_sum))),
                 overflow,
                 contain,
+                block_step_size: child_style.block_step_size(),
                 scrollbar_size: child_style.scrollbar_gutter_size(),
                 position,
                 direction: child_style.direction(),
@@ -2803,6 +2806,26 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             item.oof_candidates = item_layout.oof_candidates.take();
             let final_size = item_layout.size;
 
+            // CSS Rhythm Level 1 § 2.1: round outer block-size up to a positive multiple of
+            // `block-step-size` by adding extra margin equally to block-start and block-end.
+            let mut block_step_adjusted = false;
+            if let Some(step) = item.block_step_size.filter(|&s| s > 0.0) {
+                let mt = item_margin.top.unwrap_or(0.0);
+                let mb = item_margin.bottom.unwrap_or(0.0);
+                let outer_height = final_size.height + mt + mb;
+                let target_outer = if outer_height <= 0.0 {
+                    step
+                } else {
+                    (outer_height / step).ceil() * step
+                };
+                let extra = (target_outer - outer_height).max(0.0);
+                if extra > 0.0 {
+                    item_margin.top = Some(mt + extra * 0.5);
+                    item_margin.bottom = Some(mb + extra * 0.5);
+                    block_step_adjusted = true;
+                }
+            }
+
             has_in_flow_box = true;
             // pyro: `margin-trim: block-start`
             if trims_item_start_margin {
@@ -2815,8 +2838,25 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                 }
             }
 
-            let top_margin_set = item_layout.top_margin.collapse_with_margin(item_margin.top.unwrap_or(0.0));
-            let bottom_margin_set = item_layout.bottom_margin.collapse_with_margin(item_margin.bottom.unwrap_or(0.0));
+            let top_margin_set = if block_step_adjusted {
+                CollapsibleMarginSet::from_margin(item_margin.top.unwrap_or(0.0))
+            } else {
+                item_layout.top_margin.collapse_with_margin(item_margin.top.unwrap_or(0.0))
+            };
+            let bottom_margin_set = if block_step_adjusted {
+                CollapsibleMarginSet::from_margin(item_margin.bottom.unwrap_or(0.0))
+            } else {
+                item_layout.bottom_margin.collapse_with_margin(item_margin.bottom.unwrap_or(0.0))
+            };
+
+            let mut float_avoiding_position = float_avoiding_position;
+            if block_step_adjusted && !item.is_in_same_bfc {
+                if !is_collapsing_with_first_margin_set || !own_margins_collapse_with_children.start {
+                    let old_y_margin_offset = y_margin_offset;
+                    y_margin_offset = active_collapsible_margin_set.collapse_with_set(top_margin_set).resolve();
+                    float_avoiding_position.y += y_margin_offset - old_y_margin_offset;
+                }
+            }
 
             // Expand auto margins to fill available space
             // Note: Vertical auto-margins for relatively positioned block items simply resolve to 0.

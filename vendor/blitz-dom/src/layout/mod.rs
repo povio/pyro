@@ -4203,6 +4203,12 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         ))
     }
 
+    fn oof_is_viewport(&self, container: NodeId) -> bool {
+        let id = dom_node_id(container);
+        let root = self.doc.root_node().id;
+        id == root || self.nodes[id].parent == Some(root)
+    }
+
     fn clear_anchor_geometry_dependencies(&mut self, node_id: NodeId) {
         self.doc.clear_anchor_transform_sources(dom_node_id(node_id));
     }

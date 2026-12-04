@@ -105,6 +105,13 @@ gecko_ffi_name = "mWebkitLineClamp"
 spec = "https://drafts.csswg.org/css-overflow-4/#propdef-line-clamp"
 affects = "layout"
 
+[block-step-size]
+type = "Perspective"
+initial = "computed::Perspective::none()"
+struct = "box"
+spec = "https://drafts.csswg.org/css-rhythm/#block-step-size"
+affects = "layout"
+
 [-x-lang]
 type = "XLang"
 initial = "computed::XLang::get_initial_value()"

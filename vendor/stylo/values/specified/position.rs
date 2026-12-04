@@ -522,6 +522,8 @@ pub enum PositionAnchorKeyword {
     None,
     /// `auto`
     Auto,
+    /// `match-parent`
+    MatchParent,
     /// `<dashed-ident>`
     Ident(DashedIdent),
 }
@@ -529,7 +531,7 @@ pub enum PositionAnchorKeyword {
 impl IsTreeScoped for PositionAnchorKeyword {
     fn is_tree_scoped(&self) -> bool {
         match *self {
-            Self::Normal | Self::None | Self::Auto => false,
+            Self::Normal | Self::None | Self::Auto | Self::MatchParent => false,
             Self::Ident(_) => true,
         }
     }

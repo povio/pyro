@@ -34,6 +34,12 @@ pub trait BlockContainerStyle: CoreStyle {
         false
     }
 
+    /// CSS Rhythm Level 1: `block-step-size` in CSS pixels (`None` for `none`).
+    #[inline(always)]
+    fn block_step_size(&self) -> Option<f32> {
+        None
+    }
+
     /// The default inline-axis alignment of this block container's children (`justify-items`).
     /// Out-of-flow children with `justify-self: auto` are aligned within their static-position
     /// rectangle according to this value.
@@ -137,6 +143,12 @@ pub trait BlockItemStyle: CoreStyle {
     #[inline(always)]
     fn establishes_independent_formatting_context(&self) -> bool {
         false
+    }
+
+    /// CSS Rhythm Level 1: `block-step-size` in CSS pixels (`None` for `none`).
+    #[inline(always)]
+    fn block_step_size(&self) -> Option<f32> {
+        None
     }
 
     /// Whether the item is a floated

@@ -778,7 +778,16 @@ impl Node {
                     offset.x += chained.x;
                     offset.y += chained.y;
                 }
-                if node.taffy_position() == taffy::Position::Fixed && node.containing_block().and_then(|cb| tree.get(cb)).is_some_and(|cb| cb.is_root_element() && !cb.root_contains_fixed()) { break; }
+                if node.taffy_position() == taffy::Position::Fixed && node.containing_block().and_then(|cb| tree.get(cb)).is_some_and(|cb| cb.is_root_element() && !cb.root_contains_fixed()) {
+                    let self_fixed_to_root = self.taffy_position() == taffy::Position::Fixed
+                        && self.containing_block().and_then(|cb| tree.get(cb)).is_some_and(|cb| cb.is_root_element() && !cb.root_contains_fixed());
+                    if !self_fixed_to_root {
+                        let viewport = scroll(None);
+                        offset.x += viewport.x;
+                        offset.y += viewport.y;
+                    }
+                    break;
+                }
                 cursor = if node.id == id && node.inline_fragment_boxes().is_some() {
                     node.inline_root_ancestor().map(|n| n.id)
                 } else {

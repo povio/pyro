@@ -3485,8 +3485,22 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
                  self.${shorthand.sub_properties[i].ident},
 diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 --- a/properties/longhands.toml	2026-11-11 19:55:57
-+++ b/properties/longhands.toml	2026-12-03 16:05:58
-@@ -129,7 +129,6 @@
++++ b/properties/longhands.toml	2026-12-04 10:59:34
+@@ -105,6 +105,13 @@
+ spec = "https://drafts.csswg.org/css-overflow-4/#propdef-line-clamp"
+ affects = "layout"
+ 
++[block-step-size]
++type = "Perspective"
++initial = "computed::Perspective::none()"
++struct = "box"
++spec = "https://drafts.csswg.org/css-rhythm/#block-step-size"
++affects = "layout"
++
+ [-x-lang]
+ type = "XLang"
+ initial = "computed::XLang::get_initial_value()"
+@@ -129,7 +136,6 @@
  type = "ColorOrAuto"
  initial = "generics::color::ColorOrAuto::Auto"
  struct = "inherited_ui"
@@ -3494,7 +3508,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-ui-4/#widget-accent"
  ignored_when_colors_disabled = true
  affects = "paint"
-@@ -183,7 +182,7 @@
+@@ -183,7 +189,7 @@
  servo_pref = "layout.css.anchor-positioning.enabled"
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-anchor-position-1/#propdef-anchor-name"
@@ -3503,7 +3517,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  
  [anchor-scope]
  type = "ScopedName"
-@@ -192,7 +191,7 @@
+@@ -192,7 +198,7 @@
  servo_pref = "layout.css.anchor-positioning.enabled"
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-anchor-position-1/#propdef-scope"
@@ -3512,7 +3526,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  
  [animation-delay]
  type = "Time"
-@@ -224,6 +223,7 @@
+@@ -224,6 +230,7 @@
  animation_type = "none"
  extra_prefixes = ["moz:layout.css.prefixes.animations", "webkit"]
  spec = "https://drafts.csswg.org/css-animations-2/#animation-duration"
@@ -3520,7 +3534,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = ""
  
  [animation-fill-mode]
-@@ -316,6 +316,18 @@
+@@ -316,6 +323,18 @@
  spec = "https://drafts.csswg.org/css-transitions/#propdef-animation-timing-function"
  affects = ""
  
@@ -3539,7 +3553,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [appearance]
  type = "Appearance"
  initial = "computed::Appearance::None"
-@@ -325,7 +337,9 @@
+@@ -325,7 +344,9 @@
  spec = "https://drafts.csswg.org/css-ui-4/#propdef-appearance"
  animation_type = "discrete"
  gecko_ffi_name = "mAppearance"
@@ -3550,7 +3564,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  
  [aspect-ratio]
  type = "AspectRatio"
-@@ -473,7 +487,6 @@
+@@ -473,7 +494,6 @@
  type = "BreakBetween"
  initial = "computed::BreakBetween::Auto"
  struct = "box"
@@ -3558,7 +3572,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-break/#propdef-break-after"
  animation_type = "discrete"
  affects = "layout"
-@@ -482,7 +495,6 @@
+@@ -482,7 +502,6 @@
  type = "BreakBetween"
  initial = "computed::BreakBetween::Auto"
  struct = "box"
@@ -3566,7 +3580,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-break/#propdef-break-before"
  animation_type = "discrete"
  affects = "layout"
-@@ -491,11 +503,28 @@
+@@ -491,11 +510,28 @@
  type = "BreakWithin"
  initial = "computed::BreakWithin::Auto"
  struct = "box"
@@ -3596,7 +3610,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [caption-side]
  type = "table::CaptionSide"
  initial = "computed::table::CaptionSide::Top"
-@@ -509,11 +538,32 @@
+@@ -509,11 +545,32 @@
  type = "color::CaretColor"
  initial = "generics::color::CaretColor::auto()"
  struct = "inherited_ui"
@@ -3629,7 +3643,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [clear]
  type = "Clear"
  initial = "computed::Clear::None"
-@@ -545,7 +595,6 @@
+@@ -545,7 +602,6 @@
  type = "FillRule"
  initial = "Default::default()"
  struct = "inherited_svg"
@@ -3637,7 +3651,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/masking.html#ClipRuleProperty"
  affects = "paint"
-@@ -569,6 +618,62 @@
+@@ -569,6 +625,62 @@
  servo_restyle_damage = "repaint"
  affects = "paint"
  
@@ -3700,7 +3714,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [column-count]
  type = "ColumnCount"
  initial = "computed::ColumnCount::Auto"
-@@ -588,32 +693,103 @@
+@@ -588,32 +700,103 @@
  affects = "layout"
  
  [column-rule-color]
@@ -3814,7 +3828,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [column-width]
  type = "length::NonNegativeLengthOrAuto"
  initial = "computed::length::NonNegativeLengthOrAuto::auto()"
-@@ -636,39 +812,39 @@
+@@ -636,39 +819,39 @@
  type = "ContainIntrinsicSize"
  initial = "computed::ContainIntrinsicSize::None"
  struct = "position"
@@ -3858,7 +3872,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  
  [container-name]
  type = "ContainerName"
-@@ -701,7 +877,7 @@
+@@ -701,7 +884,7 @@
  type = "ContentVisibility"
  initial = "computed::ContentVisibility::Visible"
  struct = "box"
@@ -3867,7 +3881,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-contain/#content-visibility"
  affects = "layout"
  
-@@ -759,6 +935,15 @@
+@@ -759,6 +942,15 @@
  servo_restyle_damage = "rebuild_box"
  affects = "layout"
  
@@ -3883,7 +3897,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [fill]
  type = "SVGPaint"
  initial = "crate::values::computed::SVGPaint::BLACK"
-@@ -844,7 +1029,6 @@
+@@ -844,7 +1036,6 @@
  type = "Color"
  initial = "computed::Color::BLACK"
  struct = "svg"
@@ -3891,7 +3905,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.fxtf.org/filter-effects-1/#FloodColorProperty"
  affects = "paint"
  
-@@ -852,7 +1036,6 @@
+@@ -852,7 +1043,6 @@
  type = "Opacity"
  initial = "1.0"
  struct = "svg"
@@ -3899,7 +3913,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.fxtf.org/filter-effects-1/#FloodOpacityProperty"
  affects = "paint"
  
-@@ -890,8 +1073,7 @@
+@@ -890,8 +1080,7 @@
  type = "FontPalette"
  initial = "computed::FontPalette::normal()"
  struct = "font"
@@ -3909,7 +3923,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-fonts/#font-palette-prop"
  affects = "layout"
  
-@@ -1044,6 +1226,26 @@
+@@ -1044,6 +1233,26 @@
  spec = "https://drafts.csswg.org/css-grid/#propdef-grid-auto-flow"
  affects = "layout"
  
@@ -3936,23 +3950,23 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [fit-tolerance]
  aliases = ["flow-tolerance:layout.css.display-grid-lanes.enabled"]
  type = "length::FitTolerance"
-@@ -1135,6 +1337,15 @@
- initial = "computed::ImageRendering::Auto"
- struct = "inherited_box"
- spec = "https://drafts.csswg.org/css-images/#propdef-image-rendering"
-+animation_type = "discrete"
-+affects = "paint"
-+
+@@ -1138,6 +1347,15 @@
+ animation_type = "discrete"
+ affects = "paint"
+ 
 +[image-animation]
 +type = "ImageAnimation"
 +initial = "computed::ImageAnimation::Normal"
 +struct = "inherited_box"
 +engine = "servo"
 +spec = "https://drafts.csswg.org/css-image-animation-1/#image-animation"
- animation_type = "discrete"
- affects = "paint"
- 
-@@ -1255,7 +1466,6 @@
++animation_type = "discrete"
++affects = "paint"
++
+ [-moz-image-decoding]
+ type = "ImageDecoding"
+ initial = "specified::ImageDecoding::Auto"
+@@ -1255,7 +1473,6 @@
  type = "Color"
  initial = "computed::Color::WHITE"
  struct = "svg"
@@ -3960,7 +3974,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.fxtf.org/filter-effects-1#LightingColorProperty"
  affects = "paint"
  
-@@ -1281,6 +1491,7 @@
+@@ -1281,6 +1498,7 @@
  [list-style-image]
  type = "Image"
  initial = "computed::Image::None"
@@ -3968,7 +3982,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "list"
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-lists/#propdef-list-style-image"
-@@ -1300,7 +1511,6 @@
+@@ -1300,7 +1518,6 @@
  type = "url::UrlOrNone"
  initial = "computed::url::UrlOrNone::none()"
  struct = "inherited_svg"
@@ -3976,7 +3990,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1309,7 +1519,6 @@
+@@ -1309,7 +1526,6 @@
  type = "url::UrlOrNone"
  initial = "computed::url::UrlOrNone::none()"
  struct = "inherited_svg"
@@ -3984,7 +3998,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1318,7 +1527,6 @@
+@@ -1318,7 +1534,6 @@
  type = "url::UrlOrNone"
  initial = "computed::url::UrlOrNone::none()"
  struct = "inherited_svg"
@@ -3992,7 +4006,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1427,11 +1635,20 @@
+@@ -1427,11 +1642,20 @@
  spec = "https://drafts.csswg.org/css-images-3/#the-object-position"
  affects = "layout"
  
@@ -4014,7 +4028,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-anchor-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1442,7 +1659,6 @@
+@@ -1442,7 +1666,6 @@
  type = "LengthPercentage"
  initial = "computed::LengthPercentage::zero()"
  struct = "box"
@@ -4022,7 +4036,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-distance-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1462,7 +1678,6 @@
+@@ -1462,7 +1685,6 @@
  type = "OffsetPosition"
  initial = "computed::OffsetPosition::normal()"
  struct = "box"
@@ -4030,7 +4044,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-position-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1473,7 +1688,6 @@
+@@ -1473,7 +1695,6 @@
  type = "OffsetRotate"
  initial = "computed::OffsetRotate::auto()"
  struct = "box"
@@ -4038,7 +4052,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-rotate-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1488,6 +1702,23 @@
+@@ -1488,6 +1709,23 @@
  servo_restyle_damage = "repaint"
  affects = "paint"
  
@@ -4062,7 +4076,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [order]
  type = "Integer"
  initial = "0"
-@@ -1498,8 +1729,9 @@
+@@ -1498,8 +1736,9 @@
  affects = "layout"
  
  [outline-color]
@@ -4074,7 +4088,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "outline"
  ignored_when_colors_disabled = true
  spec = "https://drafts.csswg.org/css-ui/#propdef-outline-color"
-@@ -1507,8 +1739,9 @@
+@@ -1507,8 +1746,9 @@
  affects = "paint"
  
  [outline-offset]
@@ -4086,7 +4100,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "outline"
  spec = "https://drafts.csswg.org/css-ui/#propdef-outline-offset"
  servo_restyle_damage = "repaint"
-@@ -1536,7 +1769,6 @@
+@@ -1536,7 +1776,6 @@
  type = "OverflowAnchor"
  initial = "computed::OverflowAnchor::Auto"
  struct = "box"
@@ -4094,7 +4108,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  gecko_pref = "layout.css.scroll-anchoring.enabled"
  spec = "https://drafts.csswg.org/css-scroll-anchoring/#exclusion-api"
  animation_type = "discrete"
-@@ -1557,6 +1789,7 @@
+@@ -1557,6 +1796,7 @@
  type = "OverflowClipMargin"
  initial = "computed::OverflowClipMargin::zero()"
  struct = "margin"
@@ -4102,7 +4116,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-overflow/#propdef-overflow-clip-margin"
  affects = "overflow"
  
-@@ -1647,7 +1880,6 @@
+@@ -1647,7 +1887,6 @@
  type = "PageName"
  initial = "computed::PageName::auto()"
  struct = "page"
@@ -4110,7 +4124,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-page-3/#using-named-pages"
  animation_type = "discrete"
  affects = "layout"
-@@ -1656,7 +1888,6 @@
+@@ -1656,7 +1895,6 @@
  type = "PageOrientation"
  initial = "computed::PageOrientation::Upright"
  struct = "page"
@@ -4118,7 +4132,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-page-3/#page-orientation-prop"
  animation_type = "none"
  rule_types_allowed = ["page"]
-@@ -1666,7 +1897,6 @@
+@@ -1666,7 +1904,6 @@
  type = "SVGPaintOrder"
  initial = "computed::SVGPaintOrder::normal()"
  struct = "inherited_svg"
@@ -4126,7 +4140,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#PaintOrder"
  affects = "paint"
-@@ -1761,7 +1991,7 @@
+@@ -1761,7 +1998,7 @@
  
  [position-visibility]
  type = "PositionVisibility"
@@ -4135,7 +4149,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "position"
  servo_pref = "layout.css.anchor-positioning.enabled"
  animation_type = "discrete"
-@@ -1791,7 +2021,6 @@
+@@ -1791,7 +2028,6 @@
  type = "Resize"
  initial = "computed::Resize::None"
  struct = "box"
@@ -4143,7 +4157,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  gecko_ffi_name = "mResize"
  spec = "https://drafts.csswg.org/css-ui/#propdef-resize"
-@@ -1843,7 +2072,6 @@
+@@ -1843,7 +2079,6 @@
  type = "ScrollSnapAlign"
  initial = "computed::ScrollSnapAlign::none()"
  struct = "box"
@@ -4151,15 +4165,15 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-align"
  animation_type = "discrete"
  affects = "paint"
-@@ -1852,16 +2080,44 @@
+@@ -1852,16 +2087,44 @@
  type = "ScrollSnapStop"
  initial = "computed::ScrollSnapStop::Normal"
  struct = "box"
 -engine = "gecko"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-stop"
- animation_type = "discrete"
- affects = "paint"
- 
++animation_type = "discrete"
++affects = "paint"
++
 +[scroll-initial-target]
 +type = "ScrollInitialTarget"
 +initial = "computed::ScrollInitialTarget::None"
@@ -4175,7 +4189,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial = "computed::ScrollMarkerGroup::NONE"
 +struct = "box"
 +engine = "servo"
-+animation_type = "discrete"
+ animation_type = "discrete"
 +servo_restyle_damage = "rebuild_box"
 +spec = "https://drafts.csswg.org/css-overflow-5/#scroll-marker-group-property"
 +affects = "layout"
@@ -4188,8 +4202,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +animation_type = "discrete"
 +servo_restyle_damage = "repaint"
 +spec = "https://drafts.csswg.org/css-overflow-5/#scroll-target-group"
-+affects = "paint"
-+
+ affects = "paint"
+ 
  [scroll-snap-type]
  type = "ScrollSnapType"
  initial = "computed::ScrollSnapType::none()"
@@ -4198,7 +4212,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-type"
  animation_type = "discrete"
  affects = "paint"
-@@ -1932,7 +2188,6 @@
+@@ -1932,7 +2195,6 @@
  type = "ScrollbarGutter"
  initial = "computed::ScrollbarGutter::AUTO"
  struct = "box"
@@ -4206,7 +4220,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-overflow-3/#scrollbar-gutter-property"
  affects = "layout"
-@@ -1941,7 +2196,6 @@
+@@ -1941,7 +2203,6 @@
  type = "Opacity"
  initial = "0.0"
  struct = "box"
@@ -4214,7 +4228,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-shapes/#shape-image-threshold-property"
  affects = "layout"
  
-@@ -1949,7 +2203,6 @@
+@@ -1949,7 +2210,6 @@
  type = "NonNegativeLengthPercentage"
  initial = "computed::NonNegativeLengthPercentage::zero()"
  struct = "box"
@@ -4222,7 +4236,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-shapes/#shape-margin-property"
  affects = "layout"
  
-@@ -1957,7 +2210,6 @@
+@@ -1957,7 +2217,6 @@
  type = "basic_shape::ShapeOutside"
  initial = "generics::basic_shape::ShapeOutside::None"
  struct = "box"
@@ -4230,7 +4244,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-shapes/#shape-outside-property"
  affects = "layout"
  
-@@ -1965,7 +2217,6 @@
+@@ -1965,7 +2224,6 @@
  type = "PageSize"
  initial = "computed::PageSize::auto()"
  struct = "page"
@@ -4238,7 +4252,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-page-3/#page-size-prop"
  animation_type = "none"
  rule_types_allowed = ["page"]
-@@ -1975,7 +2226,6 @@
+@@ -1975,7 +2233,6 @@
  type = "Color"
  initial = "computed::Color::BLACK"
  struct = "svg"
@@ -4246,7 +4260,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/pservers.html#StopColorProperties"
  affects = "paint"
  
-@@ -1983,7 +2233,6 @@
+@@ -1983,7 +2240,6 @@
  type = "Opacity"
  initial = "1.0"
  struct = "svg"
@@ -4254,7 +4268,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/pservers.html#StopOpacityProperty"
  affects = "paint"
  
-@@ -2107,7 +2356,6 @@
+@@ -2107,7 +2363,6 @@
  type = "Transform"
  initial = "generics::transform::Transform::none()"
  struct = "box"
@@ -4262,7 +4276,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.csswg.org/css-transforms/#propdef-transform"
  servo_restyle_damage = "recalculate_overflow"
-@@ -2117,7 +2365,6 @@
+@@ -2117,7 +2372,6 @@
  type = "TransformBox"
  initial = "computed::TransformBox::ViewBox"
  struct = "box"
@@ -4270,10 +4284,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-transforms/#transform-box"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2152,6 +2399,22 @@
+@@ -2150,6 +2404,22 @@
+ vector = { need_index = true }
+ animation_type = "none"
  spec = "https://drafts.csswg.org/css-transitions-2/#transition-behavior-property"
- affects = ""
- 
++affects = ""
++
 +[interest-delay-start]
 +type = "InterestDelay"
 +initial = "computed::InterestDelay::normal()"
@@ -4288,12 +4304,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +struct = "ui"
 +animation_type = "normal"
 +spec = "https://open-ui.org/components/interest-invokers.explainer/"
-+affects = ""
-+
+ affects = ""
+ 
  [transition-delay]
- type = "Time"
- initial = "computed::Time::zero()"
-@@ -2272,10 +2535,10 @@
+@@ -2272,10 +2542,10 @@
  type = "ScrollAxis"
  initial = "computed::ScrollAxis::default()"
  struct = "ui"
@@ -4305,7 +4319,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#scroll-timeline-axis"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2284,10 +2547,10 @@
+@@ -2284,10 +2554,10 @@
  type = "TimelineName"
  initial = "computed::TimelineName::none()"
  struct = "ui"
@@ -4317,7 +4331,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#scroll-timeline-name"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2296,10 +2559,10 @@
+@@ -2296,10 +2566,10 @@
  type = "ScrollAxis"
  initial = "computed::ScrollAxis::default()"
  struct = "ui"
@@ -4329,7 +4343,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-axis"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2308,10 +2571,10 @@
+@@ -2308,10 +2578,10 @@
  type = "ViewTimelineInset"
  initial = "computed::ViewTimelineInset::default()"
  struct = "ui"
@@ -4341,7 +4355,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-axis"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2320,10 +2583,10 @@
+@@ -2320,10 +2590,10 @@
  type = "TimelineName"
  initial = "computed::TimelineName::none()"
  struct = "ui"
@@ -4353,7 +4367,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-name"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2337,6 +2600,26 @@
+@@ -2337,6 +2607,26 @@
  spec = "https://drafts.csswg.org/css-view-transitions-2/#view-transition-class-prop"
  affects = ""
  
@@ -4380,7 +4394,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [view-transition-name]
  type = "ViewTransitionName"
  initial = "computed::ViewTransitionName::none()"
-@@ -2350,7 +2633,6 @@
+@@ -2350,7 +2640,6 @@
  type = "VectorEffect"
  initial = "computed::VectorEffect::none()"
  struct = "svg"
@@ -4388,7 +4402,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/coords.html#VectorEffects"
  affects = "layout"
-@@ -2521,7 +2803,6 @@
+@@ -2521,7 +2810,6 @@
  type = "Color"
  initial = "computed_value::T::currentcolor()"
  struct = "inherited_text"
@@ -4396,7 +4410,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  ignored_when_colors_disabled = true
  spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-color"
  affects = "paint"
-@@ -2530,7 +2811,6 @@
+@@ -2530,7 +2818,6 @@
  type = "LineWidth"
  initial = "app_units::Au(0)"
  struct = "inherited_text"
@@ -4404,12 +4418,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-width"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2586,8 +2866,58 @@
- struct = "inherited_text"
- spec = "https://drafts.csswg.org/css-text-3/#tab-size-property"
+@@ -2588,6 +2875,56 @@
  extra_gecko_aliases = ["-moz-tab-size"]
-+affects = "layout"
-+
+ affects = "layout"
+ 
 +[hanging-punctuation]
 +type = "HangingPunctuation"
 +initial = "computed::text::HangingPunctuation::NONE"
@@ -4418,8 +4430,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +engine = "servo"
 +spec = "https://drafts.csswg.org/css-text-3/#hanging-punctuation-property"
 +servo_restyle_damage = "rebuild_box"
- affects = "layout"
- 
++affects = "layout"
++
 +[text-group-align]
 +type = "TextGroupAlign"
 +initial = "computed::text::TextGroupAlign::None"
@@ -4463,12 +4475,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-autospace]
  type = "TextAutospace"
  initial = "computed::text::TextAutospace::NO_AUTOSPACE"
-@@ -2597,8 +2927,30 @@
- gecko_pref = "layout.css.text-autospace.enabled"
- has_effect_on_gecko_scrollbars = false
+@@ -2599,6 +2936,28 @@
  spec = "https://drafts.csswg.org/css-text-4/#text-autospace-property"
-+affects = "layout"
-+
+ affects = "layout"
+ 
 +# pyro: CSS Text 4 `text-spacing-trim` (fullwidth punctuation trimming), for Servo: blitz-dom
 +# passes it to parley's shaping and line breaking.
 +[text-spacing-trim]
@@ -4478,8 +4488,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +engine = "servo"
 +animation_type = "discrete"
 +spec = "https://drafts.csswg.org/css-text-4/#text-spacing-trim-property"
- affects = "layout"
- 
++affects = "layout"
++
 +# pyro: CSS Text 5 `text-fit` (scale a block's text to fill its lines), for Servo: blitz-dom
 +# passes it to parley's line breaking. Inherited, as in Blink.
 +[text-fit]
@@ -4494,15 +4504,15 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-autospace-size]
  type = "Number"
  initial = "0.125"
-@@ -2635,9 +2987,17 @@
+@@ -2635,11 +2994,19 @@
  type = "TextDecorationSkipInk"
  initial = "computed::TextDecorationSkipInk::Auto"
  struct = "inherited_text"
 -engine = "gecko"
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-text-decor-4/#text-decoration-skip-ink-property"
-+affects = "overflow"
-+
+ affects = "overflow"
+ 
 +[text-decoration-skip-spaces]
 +type = "TextDecorationSkipSpaces"
 +initial = "computed::TextDecorationSkipSpaces::START | computed::TextDecorationSkipSpaces::END"
@@ -4510,10 +4520,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +animation_type = "discrete"
 +engine = "servo"
 +spec = "https://drafts.csswg.org/css-text-decor-4/#text-decoration-skip-spaces-property"
- affects = "overflow"
- 
++affects = "overflow"
++
  [text-emphasis-color]
-@@ -2665,6 +3025,7 @@
+ type = "Color"
+ initial = "computed_value::T::currentcolor()"
+@@ -2665,6 +3032,7 @@
  servo_pref = "layout.css.text-emphasis.enabled"
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-emphasis-style"
@@ -4521,7 +4533,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = "overflow"
  
  [text-underline-offset]
-@@ -3171,6 +3532,14 @@
+@@ -3171,6 +3539,14 @@
  boxed = true
  logical_group = "border-radius"
  logical = true
@@ -4536,7 +4548,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = "paint"
  
  [corner-top-left-shape]
-@@ -3383,9 +3752,9 @@
+@@ -3383,9 +3759,9 @@
  type = "MarginTrim"
  initial = "computed::MarginTrim::empty()"
  struct = "margin"
@@ -4547,7 +4559,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-box-4/#propdef-margin-trim"
  affects = "layout"
  
-@@ -3393,7 +3762,6 @@
+@@ -3393,7 +3769,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4555,7 +4567,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-top"
-@@ -3403,7 +3771,6 @@
+@@ -3403,7 +3778,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4563,7 +4575,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-right"
-@@ -3413,7 +3780,6 @@
+@@ -3413,7 +3787,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4571,7 +4583,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-bottom"
-@@ -3423,7 +3789,6 @@
+@@ -3423,7 +3796,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4579,7 +4591,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-left"
-@@ -3433,7 +3798,6 @@
+@@ -3433,7 +3805,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4587,7 +4599,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.4"
-@@ -3444,7 +3808,6 @@
+@@ -3444,7 +3815,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4595,7 +4607,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.5"
-@@ -3455,7 +3818,6 @@
+@@ -3455,7 +3825,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4603,7 +4615,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.6"
-@@ -3466,7 +3828,6 @@
+@@ -3466,7 +3835,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4611,7 +4623,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.7"
-@@ -3567,7 +3928,6 @@
+@@ -3567,7 +3935,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4619,7 +4631,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-top"
-@@ -3577,7 +3937,6 @@
+@@ -3577,7 +3944,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4627,7 +4639,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-right"
-@@ -3587,7 +3946,6 @@
+@@ -3587,7 +3953,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4635,7 +4647,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-bottom"
-@@ -3597,7 +3955,6 @@
+@@ -3597,7 +3962,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4643,7 +4655,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-left"
-@@ -3607,7 +3964,6 @@
+@@ -3607,7 +3971,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4651,7 +4663,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.4"
-@@ -3618,7 +3974,6 @@
+@@ -3618,7 +3981,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4659,7 +4671,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.5"
-@@ -3629,7 +3984,6 @@
+@@ -3629,7 +3991,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4667,7 +4679,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.6"
-@@ -3640,7 +3994,6 @@
+@@ -3640,7 +4001,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4675,7 +4687,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.7"
-@@ -3694,6 +4047,7 @@
+@@ -3694,6 +4054,7 @@
  [box-decoration-break]
  struct = "border"
  spec = "https://drafts.csswg.org/css-break/#propdef-box-decoration-break"
@@ -4683,11 +4695,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  affects = "layout"
  type = "BoxDecorationBreak"
-@@ -3729,6 +4083,27 @@
- affects = "layout"
+@@ -3730,6 +4091,27 @@
  type = "TopLayer"
  initial = "computed::TopLayer::None"
-+
+ 
 +# pyro: css-position-4 `overlay`, for Servo: whether an element in the top layer is rendered there
 +# (`auto`). The UA sheet sets it on top-layer elements; a discrete transition keeps it, and the element in
 +# the top layer, past their removal (pyro-dom, blitz-paint).
@@ -4708,10 +4719,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +affects = ""
 +type = "ScrollAxisLock"
 +initial = "computed::ScrollAxisLock::Auto"
- 
++
  [scroll-behavior]
  struct = "box"
-@@ -3770,13 +4145,31 @@
+ servo_pref = "layout.css.scroll-behavior.enabled"
+@@ -3770,13 +4152,31 @@
  
  [column-fill]
  struct = "column"
@@ -4744,7 +4756,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [column-span]
  struct = "column"
  spec = "https://drafts.csswg.org/css-multicol/#propdef-column-span"
-@@ -3845,7 +4238,7 @@
+@@ -3845,7 +4245,7 @@
  
  [math-shift]
  struct = "font"
@@ -4753,7 +4765,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://w3c.github.io/mathml-core/#the-math-shift"
  animation_type = "discrete"
  affects = "layout"
-@@ -3865,6 +4258,15 @@
+@@ -3865,6 +4265,15 @@
  type = "FontSmoothing"
  initial = "computed::FontSmoothing::Auto"
  
@@ -4769,7 +4781,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [visibility]
  struct = "inherited_box"
  spec = "https://drafts.csswg.org/css-box/#propdef-visibility"
-@@ -3873,6 +4275,15 @@
+@@ -3873,6 +4282,15 @@
  type = "Visibility"
  initial = "computed::Visibility::Visible"
  
@@ -4785,7 +4797,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [direction]
  struct = "inherited_box"
  spec = "https://drafts.csswg.org/css-writing-modes/#propdef-direction"
-@@ -3901,9 +4312,9 @@
+@@ -3901,9 +4319,9 @@
  type = "TextOrientation"
  initial = "computed::TextOrientation::Mixed"
  
@@ -4796,7 +4808,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-images/#propdef-image-orientation"
  animation_type = "discrete"
  affects = "layout"
-@@ -3912,7 +4323,6 @@
+@@ -3912,7 +4330,6 @@
  
  [text-anchor]
  struct = "inherited_svg"
@@ -4804,7 +4816,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/text.html#TextAnchorProperty"
  animation_type = "discrete"
  affects = "layout"
-@@ -3921,7 +4331,6 @@
+@@ -3921,7 +4338,6 @@
  
  [color-interpolation]
  struct = "inherited_svg"
@@ -4812,7 +4824,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3930,7 +4339,6 @@
+@@ -3930,7 +4346,6 @@
  
  [color-interpolation-filters]
  struct = "inherited_svg"
@@ -4820,7 +4832,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationFiltersProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3939,7 +4347,6 @@
+@@ -3939,7 +4354,6 @@
  
  [shape-rendering]
  struct = "inherited_svg"
@@ -4828,10 +4840,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ShapeRenderingProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -4001,6 +4408,16 @@
+@@ -4000,6 +4414,16 @@
+ aliases = ["-webkit-text-size-adjust"]
  type = "TextSizeAdjust"
  initial = "computed::TextSizeAdjust::Auto"
- 
++
 +[text-size-adjust]
 +struct = "inherited_text"
 +engine = "servo"
@@ -4841,11 +4854,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +aliases = ["-webkit-text-size-adjust"]
 +type = "TextAdjustment"
 +initial = "computed::TextAdjustment::Auto"
-+
+ 
  [ruby-align]
  struct = "inherited_text"
- servo_pref = "layout.css.ruby.enabled"
-@@ -4010,6 +4427,16 @@
+@@ -4010,6 +4434,16 @@
  type = "RubyAlign"
  initial = "computed::RubyAlign::SpaceAround"
  
@@ -4862,7 +4874,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-combine-upright]
  struct = "inherited_text"
  servo_pref = "layout.css.text-combine-upright.enabled"
-@@ -4092,6 +4519,17 @@
+@@ -4092,6 +4526,17 @@
  servo_restyle_damage = "rebuild_box"
  type = "BoxSizing"
  initial = "computed::BoxSizing::ContentBox"
@@ -4880,7 +4892,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  
  [object-fit]
  struct = "position"
-@@ -4110,6 +4548,61 @@
+@@ -4110,6 +4555,61 @@
  type = "MaskType"
  initial = "computed::MaskType::Luminance"
  
@@ -4942,7 +4954,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [mask-mode]
  struct = "svg"
  servo_pref = "layout.css.masking.enabled"
-@@ -4249,7 +4742,7 @@
+@@ -4249,7 +4749,7 @@
  
  [field-sizing]
  struct = "ui"
@@ -4951,7 +4963,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-ui/#field-sizing"
  animation_type = "discrete"
  affects = "layout"
-@@ -4289,7 +4782,62 @@
+@@ -4289,7 +4789,62 @@
  aliases = ["-webkit-box-orient"]
  type = "BoxOrient"
  initial = "computed::BoxOrient::Horizontal"
@@ -5014,7 +5026,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [-moz-box-pack]
  struct = "xul"
  engine = "gecko"
-@@ -4344,8 +4892,92 @@
+@@ -4344,8 +4899,92 @@
  type = "ScopedName"
  initial = "computed::ScopedName::none()"
  struct = "ui"
@@ -18519,7 +18531,7 @@ diff -ruN a/values/resolved/mod.rs b/values/resolved/mod.rs
  trivial_to_resolved_value!(Box<str>);
 diff -ruN a/values/specified/align.rs b/values/specified/align.rs
 --- a/values/specified/align.rs	2026-11-11 19:55:57
-+++ b/values/specified/align.rs	2026-11-17 01:17:02
++++ b/values/specified/align.rs	2026-12-04 11:09:11
 @@ -67,6 +67,10 @@
          const SPACE_EVENLY = 16;
          /// `anchor-center`
@@ -18558,7 +18570,26 @@ diff -ruN a/values/specified/align.rs b/values/specified/align.rs
          f(&["left", "right"]); // inline-axis only
      }
  }
-@@ -376,6 +384,8 @@
+@@ -353,12 +361,15 @@
+             return Ok(SelfAlignment(value));
+         }
+ 
+-        // <overflow-position>? <self-position>
++        // <overflow-position>? [ <self-position> | normal ]
+         let overflow_position = input
+             .try_parse(parse_overflow_position)
+             .unwrap_or(AlignFlags::empty());
+-        let self_position = parse_self_position(input, axis, AllowAnchorCenter::Yes)?;
+-        Ok(SelfAlignment(overflow_position | self_position))
++        if let Ok(self_position) = input.try_parse(|i| parse_self_position(i, axis, AllowAnchorCenter::Yes)) {
++            return Ok(SelfAlignment(overflow_position | self_position));
++        }
++        input.expect_ident_matching("normal")?;
++        Ok(SelfAlignment(overflow_position | AlignFlags::NORMAL))
+     }
+ 
+     fn list_keywords(f: KeywordsCollectFn, axis: AxisDirection) {
+@@ -376,6 +387,8 @@
              AlignFlags::END => AlignFlags::START,
              AlignFlags::FLEX_START => AlignFlags::FLEX_END,
              AlignFlags::FLEX_END => AlignFlags::FLEX_START,
@@ -18567,7 +18598,7 @@ diff -ruN a/values/specified/align.rs b/values/specified/align.rs
              AlignFlags::LEFT => AlignFlags::RIGHT,
              AlignFlags::RIGHT => AlignFlags::LEFT,
              AlignFlags::SELF_START => AlignFlags::SELF_END,
-@@ -642,14 +652,16 @@
+@@ -642,14 +655,16 @@
          "end" => AlignFlags::END,
          "flex-start" => AlignFlags::FLEX_START,
          "flex-end" => AlignFlags::FLEX_END,
@@ -18587,7 +18618,7 @@ diff -ruN a/values/specified/align.rs b/values/specified/align.rs
          {
              AlignFlags::ANCHOR_CENTER
          },
-@@ -662,14 +674,14 @@
+@@ -662,14 +677,14 @@
          "end",
          "flex-start",
          "flex-end",
@@ -18607,7 +18638,7 @@ diff -ruN a/values/specified/align.rs b/values/specified/align.rs
          f(&["left", "right"]);
 diff -ruN a/values/specified/animation.rs b/values/specified/animation.rs
 --- a/values/specified/animation.rs	2026-11-11 19:55:57
-+++ b/values/specified/animation.rs	2026-11-28 23:01:13
++++ b/values/specified/animation.rs	2026-12-04 11:15:58
 @@ -166,6 +166,18 @@
      }
  }
@@ -18627,7 +18658,12 @@ diff -ruN a/values/specified/animation.rs b/values/specified/animation.rs
  /// https://drafts.csswg.org/css-animations/#animation-iteration-count
  #[derive(
      Clone, Debug, MallocSizeOf, PartialEq, Parse, SpecifiedValueInfo, ToCss, ToShmem, ToTyped,
-@@ -691,6 +703,11 @@
+@@ -687,10 +699,15 @@
+ )]
+ #[repr(transparent)]
+ #[typed(todo_derive_fields)]
+-#[value_info(other_values = "none, match-element")]
++#[value_info(other_values = "none, auto, match-element")]
  pub struct ViewTransitionNameKeyword(AtomIdent);
  
  impl ViewTransitionNameKeyword {
@@ -18639,7 +18675,29 @@ diff -ruN a/values/specified/animation.rs b/values/specified/animation.rs
      /// Returns the `none` value.
      pub fn none() -> Self {
          Self(AtomIdent::new(atom!("none")))
-@@ -878,6 +895,10 @@
+@@ -708,15 +725,18 @@
+         let ident = input.expect_ident()?;
+         if ident.eq_ignore_ascii_case("none") {
+             return Ok(Self::none());
++        }
++
++        if ident.eq_ignore_ascii_case("auto") {
++            return Ok(Self(AtomIdent::new(Atom::from("auto"))));
+         }
+ 
+         if ident.eq_ignore_ascii_case("match-element") {
+             return Ok(Self(AtomIdent::new(atom!("match-element"))));
+         }
+ 
+-        // We check none already, so don't need to exclude none here.
+-        // Note: "auto" is not supported yet so we exclude it.
+-        CustomIdent::from_ident(ident, &["auto"]).map(|i| Self(AtomIdent::new(i.0)))
++        // We check none and auto already, so don't need to exclude them here.
++        CustomIdent::from_ident(ident, &[]).map(|i| Self(AtomIdent::new(i.0)))
+     }
+ }
+ 
+@@ -878,6 +898,10 @@
      /// Represents the full range of the scroll container on which the view progress timeline is
      /// defined.
      Scroll,
@@ -18650,7 +18708,7 @@ diff -ruN a/values/specified/animation.rs b/values/specified/animation.rs
  }
  
  impl TimelineRangeName {
-@@ -901,7 +922,12 @@
+@@ -901,7 +925,12 @@
      context: &ParserContext,
      input: &mut Parser,
      default: LengthPercentage,
@@ -18663,7 +18721,7 @@ diff -ruN a/values/specified/animation.rs b/values/specified/animation.rs
      if input
          .try_parse(|i| i.expect_ident_matching("normal"))
          .is_ok()
-@@ -925,7 +951,7 @@
+@@ -925,7 +954,7 @@
  
  impl Parse for AnimationRangeStart {
      fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
@@ -18672,14 +18730,14 @@ diff -ruN a/values/specified/animation.rs b/values/specified/animation.rs
      }
  }
  
-@@ -934,6 +960,135 @@
+@@ -934,6 +963,135 @@
  
  impl Parse for AnimationRangeEnd {
      fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
 -        parse_animation_range(context, input, LengthPercentage::hundred_percent()).map(Self)
 +        parse_animation_range(context, input, LengthPercentage::hundred_percent(), false).map(Self)
-     }
- }
++    }
++}
 +
 +/// A specified value for `timeline-trigger-active-range-start`.
 +pub type TriggerActiveRangeStart = generics::GenericTriggerActiveRangeStart<LengthPercentage>;
@@ -18763,13 +18821,13 @@ diff -ruN a/values/specified/animation.rs b/values/specified/animation.rs
 +    /// Returns the `none` value.
 +    pub fn none() -> Self {
 +        Self::None
-+    }
+     }
 +
 +    /// Returns true if it is `none`.
 +    pub fn is_none(&self) -> bool {
 +        matches!(*self, Self::None)
 +    }
-+}
+ }
 +
 +impl Parse for AnimationTrigger {
 +    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
@@ -22553,7 +22611,7 @@ diff -ruN a/values/specified/number.rs b/values/specified/number.rs
          match self.0.unpack_mut() {
 diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 --- a/values/specified/position.rs	2026-11-11 19:55:57
-+++ b/values/specified/position.rs	2026-12-03 16:05:42
++++ b/values/specified/position.rs	2026-12-04 11:09:12
 @@ -427,6 +427,15 @@
  );
  
@@ -22570,7 +22628,25 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
      /// Return the `none` value.
      pub fn none() -> Self {
          Self(crate::ArcSlice::default())
-@@ -827,7 +836,7 @@
+@@ -513,6 +522,8 @@
+     None,
+     /// `auto`
+     Auto,
++    /// `match-parent`
++    MatchParent,
+     /// `<dashed-ident>`
+     Ident(DashedIdent),
+ }
+@@ -520,7 +531,7 @@
+ impl IsTreeScoped for PositionAnchorKeyword {
+     fn is_tree_scoped(&self) -> bool {
+         match *self {
+-            Self::Normal | Self::None | Self::Auto => false,
++            Self::Normal | Self::None | Self::Auto | Self::MatchParent => false,
+             Self::Ident(_) => true,
+         }
+     }
+@@ -827,7 +838,7 @@
      ToShmem,
      ToTyped,
  )]
@@ -22579,7 +22655,7 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
  #[repr(C)]
  /// Specified keyword values for the position-visibility property.
  pub struct PositionVisibility(u8);
-@@ -835,10 +844,10 @@
+@@ -835,10 +846,10 @@
      impl PositionVisibility: u8 {
          /// Element is displayed without regard for its anchors or its overflowing status.
          const ALWAYS = 0;
@@ -22594,7 +22670,7 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
          /// no-overflow
          const NO_OVERFLOW = 1 << 2;
      }
-@@ -1222,6 +1231,27 @@
+@@ -1222,6 +1233,27 @@
          Self::from_u8(new_track as u8 | ((new_axis as u8) << AXIS_SHIFT)).unwrap()
      }
  
@@ -22622,7 +22698,7 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
      fn flip_track(self) -> Self {
          let Some(old_track) = self.track() else {
              return self;
-@@ -1451,9 +1481,13 @@
+@@ -1451,9 +1483,13 @@
      }
  
      fn flip_logical_axis(&mut self, wm: WritingMode, axis: LogicalAxis) {
@@ -22637,7 +22713,7 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
              self.second = self.second.flip_track();
          }
      }
-@@ -1607,6 +1641,75 @@
+@@ -1607,6 +1643,75 @@
      }
  }
  
@@ -22713,12 +22789,10 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
  /// Whether the `balance` value of `flex-wrap` is enabled.
  #[inline]
  fn flex_wrap_balance_enabled() -> bool {
-@@ -2164,6 +2267,38 @@
- pub enum BoxSizing {
-     ContentBox,
+@@ -2166,6 +2271,38 @@
      BorderBox,
-+}
-+
+ }
+ 
 +/// pyro: `frame-sizing` (css-sizing-4 responsive iframes): whether an iframe takes its natural size from
 +/// its embedded document's content.
 +/// https://drafts.csswg.org/css-sizing-4/#frame-sizing
@@ -22749,9 +22823,11 @@ diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 +    ContentHeight,
 +    ContentBlockSize,
 +    ContentInlineSize,
- }
- 
++}
++
  /// https://drafts.csswg.org/css-images/#propdef-object-fit
+ #[allow(missing_docs)]
+ #[derive(
 diff -ruN a/values/specified/random.rs b/values/specified/random.rs
 --- a/values/specified/random.rs	2026-11-11 19:55:57
 +++ b/values/specified/random.rs	2026-11-23 06:58:46

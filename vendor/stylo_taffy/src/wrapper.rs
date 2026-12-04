@@ -586,6 +586,7 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockContainerStyle for TaffyStyl
         // containment, so its baseline stays); it keeps clear of floats (WPT container-queries
         // `inline-size-bfc-floats`).
         (!clamp.webkit_legacy && !clamp.max_lines.is_none())
+            || !matches!(self.style.get_box().block_step_size, style::values::computed::Perspective::None)
             || self.style.get_box().container_type.intersects(
                 style::values::specified::box_::ContainerType::SIZE
                     | style::values::specified::box_::ContainerType::INLINE_SIZE,
@@ -799,10 +800,19 @@ impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyl
         // containment, so its baseline stays); it keeps clear of floats (WPT container-queries
         // `inline-size-bfc-floats`).
         (!clamp.webkit_legacy && !clamp.max_lines.is_none())
+            || !matches!(self.style.get_box().block_step_size, style::values::computed::Perspective::None)
             || self.style.get_box().container_type.intersects(
                 style::values::specified::box_::ContainerType::SIZE
                     | style::values::specified::box_::ContainerType::INLINE_SIZE,
             )
+    }
+
+    #[inline]
+    fn block_step_size(&self) -> Option<f32> {
+        match self.style.get_box().block_step_size {
+            style::values::computed::Perspective::Length(l) => Some(l.0.px()),
+            style::values::computed::Perspective::None => None,
+        }
     }
 
     #[inline]

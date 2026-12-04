@@ -308,7 +308,11 @@ impl BaseDocument {
         let pos = style.get_position();
         let margin = style.get_margin();
         !pos.position_area.is_none()
-            || matches!(pos.position_anchor.value, style::values::specified::position::PositionAnchorKeyword::Ident(_))
+            || matches!(
+                pos.position_anchor.value,
+                style::values::specified::position::PositionAnchorKeyword::Ident(_)
+                    | style::values::specified::position::PositionAnchorKeyword::MatchParent
+            )
             || !pos.position_try_fallbacks.value.is_none()
             || [pos.justify_self.0, pos.align_self.0].iter().any(|v| v.value() == AlignFlags::ANCHOR_CENTER)
             || [&pos.left, &pos.top, &pos.right, &pos.bottom].iter().any(|v| {
@@ -369,10 +373,48 @@ impl BaseDocument {
         Some(if width { extent.width } else { extent.height })
     }
     pub(super) fn default_anchor_rect(&self, node: &Node, container: &Node, style: &style::properties::ComputedValues) -> Option<(crate::NodeId, taffy::Point<f32>, taffy::Size<f32>)> {
+        self.default_anchor_rect_depth(node, container, style, 0)
+    }
+
+    fn default_anchor_rect_depth(&self, node: &Node, container: &Node, style: &style::properties::ComputedValues, depth: u8) -> Option<(crate::NodeId, taffy::Point<f32>, taffy::Size<f32>)> {
         use style::values::specified::position::PositionAnchorKeyword;
         let pos = style.get_position();
         match &pos.position_anchor.value {
             PositionAnchorKeyword::Ident(name) => self.anchor_rect(node,container,name,pos.position_anchor.scope),
+            PositionAnchorKeyword::MatchParent => {
+                if depth >= 32 { return None; }
+                let mut parent = node.parent.and_then(|id| self.nodes.get(id))?;
+                if parent.element_data().is_none() {
+                    parent = parent.parent.and_then(|id| self.nodes.get(id))?;
+                }
+                let parent_style = parent.primary_styles()?;
+                if !parent_style.get_box().position.is_absolutely_positioned() {
+                    return None;
+                }
+                let parent_cb = parent
+                    .containing_block()
+                    .and_then(|id| self.nodes.get(id))
+                    .unwrap_or(container);
+                let (source, _, _) = self.default_anchor_rect_depth(parent, parent_cb, &parent_style, depth + 1)?;
+                // The resolved anchor must be acceptable for `node` in `container` (i.e. inside
+                // `container`'s containing block subtree).
+                let mut at = Some(source);
+                let mut acceptable = false;
+                for _ in 0..self.nodes.len() {
+                    let Some(cur) = at.and_then(|id| self.nodes.get(id)) else { break };
+                    if cur.id == container.id {
+                        acceptable = true;
+                        break;
+                    }
+                    at = if cur.is_out_of_flow() {
+                        self.unhoisted_containing_block(cur, container).or_else(|| cur.containing_block())
+                    } else {
+                        cur.layout_parent.get()
+                    };
+                }
+                if !acceptable { return None; }
+                self.anchor_geometry(node, container, source, Some(node.id))
+            }
             PositionAnchorKeyword::Auto | PositionAnchorKeyword::Normal if !pos.position_area.is_none() || matches!(pos.position_anchor.value,PositionAnchorKeyword::Auto) => {
                 // pyro: the implicit anchor of a `::before` / `::after` is its originating element
                 // (css-anchor-position-1 § 2.3 implicit anchor element), of a popover its invoker.
