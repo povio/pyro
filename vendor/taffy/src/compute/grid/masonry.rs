@@ -331,10 +331,8 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         if auto_spans == 0 {
             break;
         }
-        if !*track {
-            *track = true;
-            auto_spans -= 1;
-        }
+        *track = true;
+        auto_spans -= 1;
     }
 
     // 4. The tracks

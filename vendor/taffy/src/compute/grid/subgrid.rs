@@ -539,6 +539,7 @@ pub(super) fn collect_virtual_items<Tree: LayoutGridContainer>(
     let direction = style.direction();
     drop(style);
     let (items, names) = place_subgrid_items(tree, node, context);
+    let has_no_items = items.is_empty();
     let rtl = parent.direction.is_rtl();
     // The extra margins at the subgrid's start and end in an axis of the sizing grid
     let mbp_edges = Size {
@@ -754,13 +755,26 @@ pub(super) fn collect_virtual_items<Tree: LayoutGridContainer>(
             }
             continue;
         }
-        if edge_start != 0.0 {
-            let lines = Line { start: span.start, end: OriginZeroLine(span.start.0 + 1) };
-            out.push(spacer_over(lines, edge_start, 0.0));
-        }
-        if edge_end != 0.0 {
-            let lines = Line { start: OriginZeroLine(span.end.0 - 1), end: span.end };
-            out.push(spacer_over(lines, 0.0, edge_end));
+        let half_gap_diff =
+            (context.axis(maps.get(axis).own).map_or(0.0, |sub| sub.gap) - parent.gap.get_abs(axis)) / 2.0;
+        if has_no_items && half_gap_diff > 0.0 {
+            for k in 0..span.span() {
+                let start = if k == 0 { edge_start } else { half_gap_diff };
+                let end = if k + 1 == span.span() { edge_end } else { half_gap_diff };
+                if start != 0.0 || end != 0.0 {
+                    let lines = Line { start: OriginZeroLine(span.start.0 + k as i16), end: OriginZeroLine(span.start.0 + k as i16 + 1) };
+                    out.push(spacer_over(lines, start, end));
+                }
+            }
+        } else {
+            if edge_start != 0.0 {
+                let lines = Line { start: span.start, end: OriginZeroLine(span.start.0 + 1) };
+                out.push(spacer_over(lines, edge_start, 0.0));
+            }
+            if edge_end != 0.0 {
+                let lines = Line { start: OriginZeroLine(span.end.0 - 1), end: span.end };
+                out.push(spacer_over(lines, 0.0, edge_end));
+            }
         }
     }
 }
