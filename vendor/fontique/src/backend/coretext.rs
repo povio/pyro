@@ -77,24 +77,58 @@ impl SystemFonts {
     }
 
     pub(crate) fn fallback(&mut self, key: impl Into<FallbackKey>) -> Option<FamilyId> {
+        self.fallback_with_prefer_ui(key.into(), false)
+    }
+
+    pub(crate) fn system_ui_fallback(&mut self, key: impl Into<FallbackKey>) -> Option<FamilyId> {
+        self.fallback_with_prefer_ui(key.into(), true)
+    }
+
+    fn fallback_with_prefer_ui(&mut self, key: FallbackKey, prefer_ui_font: bool) -> Option<FamilyId> {
         const HANI: Script = Script::from_bytes(*b"Hani");
         const HANT: Script = Script::from_bytes(*b"Hant");
         const HANS: Script = Script::from_bytes(*b"Hans");
-        let key = key.into();
+        const ARAB: Script = Script::from_bytes(*b"Arab");
         let script = key.script();
-        let font = create_fallback_font_for_text(script.sample()?, key.locale_str(), false)?;
+        let locale = key.locale_str();
+        if prefer_ui_font
+            && script == ARAB
+            && locale.is_some_and(|l| l.eq_ignore_ascii_case("ur") || l.len() > 2 && l[..3].eq_ignore_ascii_case("ur-"))
+            && let Some(family) = self.name_map.get("Noto Nastaliq Urdu")
+        {
+            return Some(family.id());
+        }
+        let font = create_fallback_font_for_text(script.sample()?, locale, prefer_ui_font)?;
         let family_name = unsafe { font.family_name() };
         if let Some(family) = self.name_map.get(&family_name.to_string()) {
             return Some(family.id());
         }
         // HACK: if we don't have a usable PingFangUI due to our inability
         // to render hvgl outlines then try another font
-        let name = match script {
-            HANI | HANS => "Heiti SC",
-            HANT => "Heiti TC",
-            _ => return None,
-        };
-        self.name_map.get(name).map(|family| family.id())
+        if matches!(script, HANI | HANS | HANT) {
+            let is_ja = locale.is_some_and(|l| l.eq_ignore_ascii_case("ja") || l.len() > 2 && l[..3].eq_ignore_ascii_case("ja-"));
+            let is_ko = locale.is_some_and(|l| l.eq_ignore_ascii_case("ko") || l.len() > 2 && l[..3].eq_ignore_ascii_case("ko-"));
+            let is_hant = script == HANT
+                || locale.is_some_and(|l| {
+                    let l = l.to_ascii_lowercase();
+                    l.contains("hant") || l.ends_with("-tw") || l.ends_with("-hk") || l.ends_with("-mo")
+                });
+            let candidates: &[&str] = if is_ja {
+                &["Hiragino Sans", "Hiragino Kaku Gothic ProN", "Hiragino Sans GB"]
+            } else if is_ko {
+                &["Apple SD Gothic Neo"]
+            } else if is_hant {
+                &["Heiti TC"]
+            } else {
+                &["Heiti SC"]
+            };
+            for name in candidates {
+                if let Some(family) = self.name_map.get(name) {
+                    return Some(family.id());
+                }
+            }
+        }
+        None
     }
 }
 

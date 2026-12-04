@@ -5,8 +5,9 @@
 //! Specified types for counter properties.
 
 use crate::counter_style::CounterStyle;
+use crate::derives::*;
 use crate::parser::{Parse, ParserContext};
-use crate::values::CustomIdent;
+use crate::values::{CustomIdent, ToTyped, TypedValue};
 use crate::values::generics::counters as generics;
 use crate::values::generics::counters::CounterPair;
 use crate::values::specified::Integer;
@@ -23,7 +24,7 @@ enum CounterType {
 }
 
 impl CounterType {
-    fn default_value(&self) -> i32 {
+    fn default_value(&self) -> i64 {
         match *self {
             Self::Increment => 1,
             Self::Reset | Self::Set => 0,
@@ -31,8 +32,98 @@ impl CounterType {
     }
 }
 
+/// An integer value for counter properties, supporting 64-bit integers for extended counter
+/// ranges (e.g. CJK counter styles up to 10^16 - 1) as well as `calc()` expressions.
+#[derive(
+    Clone,
+    Debug,
+    MallocSizeOf,
+    PartialEq,
+    ToShmem,
+)]
+pub enum CounterInteger {
+    /// A literal 64-bit integer.
+    Int(i64),
+    /// A `calc()` or clamped integer expression.
+    Calc(Integer),
+}
+
+impl style_traits::SpecifiedValueInfo for CounterInteger {
+    fn collect_completion_keywords(f: style_traits::KeywordsCollectFn) {
+        Integer::collect_completion_keywords(f);
+    }
+}
+
+impl style_traits::ToCss for CounterInteger {
+    fn to_css<W>(&self, dest: &mut style_traits::CssWriter<W>) -> std::fmt::Result
+    where
+        W: std::fmt::Write,
+    {
+        match self {
+            Self::Int(v) => std::fmt::Write::write_fmt(dest, format_args!("{v}")),
+            Self::Calc(i) => i.to_css(dest),
+        }
+    }
+}
+
+impl PartialEq<i64> for CounterInteger {
+    fn eq(&self, other: &i64) -> bool {
+        match self {
+            Self::Int(v) => v == other,
+            Self::Calc(i) => i.get().is_some_and(|v| i64::from(v) == *other),
+        }
+    }
+}
+
+impl crate::values::computed::ToComputedValue for CounterInteger {
+    type ComputedValue = generics::CounterInt;
+
+    #[inline]
+    fn to_computed_value(&self, context: &crate::values::computed::Context) -> generics::CounterInt {
+        generics::CounterInt(match self {
+            Self::Int(v) => *v,
+            Self::Calc(i) => i64::from(i.to_computed_value(context)),
+        })
+    }
+
+    #[inline]
+    fn from_computed_value(computed: &generics::CounterInt) -> Self {
+        Self::Int(computed.0)
+    }
+}
+
+impl ToTyped for CounterInteger {
+    fn to_typed(&self, dest: &mut thin_vec::ThinVec<TypedValue>) -> Result<(), ()> {
+        match self {
+            Self::Int(v) => ((*v).clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_typed(dest),
+            Self::Calc(i) => i.to_typed(dest),
+        }
+    }
+}
+
+impl Parse for CounterInteger {
+    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        if let Ok(v) = input.try_parse(|input| -> Result<i64, ParseError> {
+            let start = input.position();
+            match input.next()? {
+                Token::Number { has_sign: _, value: _, int_value: _ } => {
+                    let s = input.slice_from(start).trim();
+                    if let Ok(v) = s.parse::<i64>() {
+                        return Ok(v);
+                    }
+                },
+                _ => {},
+            }
+            Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError))
+        }) {
+            return Ok(Self::Int(v));
+        }
+        Integer::parse(context, input).map(Self::Calc)
+    }
+}
+
 /// A specified value for the `counter-increment` property.
-pub type CounterIncrement = generics::GenericCounterIncrement<Integer>;
+pub type CounterIncrement = generics::GenericCounterIncrement<CounterInteger>;
 
 impl Parse for CounterIncrement {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
@@ -45,7 +136,7 @@ impl Parse for CounterIncrement {
 }
 
 /// A specified value for the `counter-set` property.
-pub type CounterSet = generics::GenericCounterSet<Integer>;
+pub type CounterSet = generics::GenericCounterSet<CounterInteger>;
 
 impl Parse for CounterSet {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
@@ -54,7 +145,7 @@ impl Parse for CounterSet {
 }
 
 /// A specified value for the `counter-reset` property.
-pub type CounterReset = generics::GenericCounterReset<Integer>;
+pub type CounterReset = generics::GenericCounterReset<CounterInteger>;
 
 impl Parse for CounterReset {
     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
@@ -70,7 +161,7 @@ fn parse_counters(
     context: &ParserContext,
     input: &mut Parser,
     counter_type: CounterType,
-) -> Result<Vec<CounterPair<Integer>>, ParseError> {
+) -> Result<Vec<CounterPair<CounterInteger>>, ParseError> {
     if input
         .try_parse(|input| input.expect_ident_matching("none"))
         .is_ok()
@@ -94,22 +185,19 @@ fn parse_counters(
             Err(_) => break,
         };
 
-        let value = match input.try_parse(|input| Integer::parse(context, input)) {
+        let value = match input.try_parse(|input| CounterInteger::parse(context, input)) {
             Ok(start) => {
-                if is_reversed && start.get() == Some(i32::MIN) {
+                if is_reversed && start == i64::MIN {
                     // The spec says that values must be clamped to the valid range,
-                    // and we reserve i32::MIN as an internal magic value.
+                    // and we reserve i64::MIN as an internal magic value.
                     // https://drafts.csswg.org/css-lists/#auto-numbering
-                    // pyro: only for `reversed()`, which has the magic value as its initial
-                    // value; a plain counter keeps -2147483648 (WPT css-counter-styles
-                    // `*-extended-range.optional`, which writes it in every numeral style).
-                    Integer::new(i32::MIN + 1)
+                    CounterInteger::Int(i64::MIN + 1)
                 } else {
                     start
                 }
             },
-            _ => Integer::new(if is_reversed {
-                i32::MIN
+            _ => CounterInteger::Int(if is_reversed {
+                i64::MIN
             } else {
                 counter_type.default_value()
             }),

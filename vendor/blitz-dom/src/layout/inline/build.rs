@@ -642,7 +642,9 @@ fn precedes_forced_break(nodes: &crate::NodeTree, from_id: NodeId, root_id: Node
             }
             NodeData::Element(el) | NodeData::AnonymousBlock(el) => {
                 if node.is_line_break() {
-                    return true;
+                    return !node.primary_styles().is_some_and(|s| {
+                        s.flags.contains(style::computed_value_flags::ComputedValueFlags::SHOULD_SUPPRESS_LINEBREAK)
+                    });
                 }
                 let display = node.display_style().unwrap_or(Display::inline());
                 if matches!(display.outside(), DisplayOutside::None)
@@ -1119,7 +1121,11 @@ fn build_inline_layout_with(
         bidi,
         &mut bidi_scan,
     );
-    if root_node.data.is_element_with_tag_name(&local_name!("ruby")) {
+    let root_is_ruby = root_node.data.is_element_with_tag_name(&local_name!("ruby"))
+        || root_node_style.as_deref().is_some_and(|s| {
+            matches!(s.clone_display(), Display::PyroRuby | Display::PyroBlockRuby)
+        });
+    if root_is_ruby {
         annotations.ruby_base_start = Some(builder.text().len());
         annotations.ruby_base_pending_ws = builder.has_pending_whitespace();
         annotations.ruby = Some(inline_context_root_node_id);
@@ -1385,7 +1391,18 @@ fn build_inline_layout_with(
                 TextAnnotationKind::Ruby { base } => annotations.first_line_style(holder, base.start),
                 _ => None,
             };
-            Some((build_annotation(nodes, layout_ctx, font_ctx, scale, node_id, kind, fl_holder.as_deref())?, holder))
+            Some((
+                build_annotation(
+                    nodes,
+                    layout_ctx,
+                    font_ctx,
+                    scale,
+                    node_id,
+                    kind,
+                    fl_holder.as_deref(),
+                )?,
+                holder,
+            ))
         })
         .collect();
     let space = annotation_room(nodes, &built, scale);
@@ -1682,6 +1699,11 @@ fn build_inline_layout_with(
                 }
 
                 if node.is_line_break() {
+                    if style.is_some_and(|s| {
+                        s.flags.contains(style::computed_value_flags::ComputedValueFlags::SHOULD_SUPPRESS_LINEBREAK)
+                    }) {
+                        return;
+                    }
                     // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                     // TODO: update span id for br spans
                     // pyro: in quirks mode a `<br>` alone on its line sets the line's height with its
@@ -1788,7 +1810,7 @@ fn build_inline_layout_with(
                                 central: false,
                                 glue: false,
                             });
-                        } else if annotations.is_ruby_annotation(tag_name) {
+                        } else if annotations.is_ruby_annotation(tag_name, style.map(|v| &***v)) {
                             // pyro: a ruby annotation of the text since its base started, drawn
                             // over that text rather than in the line (`TextAnnotation`).
                             annotations.annotate_ruby_base(node_id, builder.text(), builder.has_pending_whitespace());
@@ -1892,7 +1914,10 @@ fn build_inline_layout_with(
                             if let Some(style) = node.primary_styles() {
                                 annotations.enter(node_id, &style);
                             }
-                            let is_ruby = *tag_name == local_name!("ruby");
+                            let is_ruby = *tag_name == local_name!("ruby")
+                                || node.primary_styles().is_some_and(|s| {
+                                    matches!(s.clone_display(), Display::PyroRuby | Display::PyroBlockRuby)
+                                });
                             let outer_ruby = (annotations.ruby_base_start, annotations.ruby_base_pending_ws, annotations.ruby);
                             if is_ruby {
                                 annotations.ruby_base_start = Some(builder.text().len());
@@ -2234,7 +2259,11 @@ fn build_inline_layout_with(
                         let text = hyphenate(&before, text);
                         // pyro: a preserved newline ends the bidi paragraph as a `<br>` does: the
                         // embeddings and overrides still open go on after it.
-                        let preserves_newlines = bidi
+                        let suppress_lb = parent_style.as_ref().is_some_and(|s| {
+                            s.flags.contains(style::computed_value_flags::ComputedValueFlags::SHOULD_SUPPRESS_LINEBREAK)
+                        });
+                        let preserves_newlines = !suppress_lb
+                            && bidi
                             && !bidi_scan.open_controls.is_empty()
                             && parent_style.as_ref().is_some_and(|style| {
                                 use style::computed_values::white_space_collapse::T as Collapse;
@@ -2243,10 +2272,11 @@ fn build_inline_layout_with(
                         // pyro: CSS Text 4 `word-space-transform`.
                         let wst = parent_style.as_ref().and_then(|style| word_space_char(style));
                         if wst.is_some() || text.contains('\n') {
-                            let newlines = parent_style.as_ref().is_some_and(|style| {
-                                use style::computed_values::white_space_collapse::T as Collapse;
-                                !matches!(style.get_inherited_text().white_space_collapse, Collapse::Collapse | Collapse::PreserveSpaces)
-                            });
+                            let newlines = !suppress_lb
+                                && parent_style.as_ref().is_some_and(|style| {
+                                    use style::computed_values::white_space_collapse::T as Collapse;
+                                    !matches!(style.get_inherited_text().white_space_collapse, Collapse::Collapse | Collapse::PreserveSpaces)
+                                });
                             let collapses_spaces = parent_style.as_ref().is_some_and(|style| {
                                 use style::computed_values::white_space_collapse::T as Collapse;
                                 matches!(style.get_inherited_text().white_space_collapse, Collapse::Collapse | Collapse::PreserveBreaks)
@@ -2415,10 +2445,17 @@ impl FoundAnnotations {
         }
     }
 
-    /// Whether an element of this name is a ruby annotation here: an `<rt>` (or an `<rtc>` of
-    /// them) inside a `<ruby>`.
-    fn is_ruby_annotation(&self, tag_name: &markup5ever::LocalName) -> bool {
-        self.ruby_base_start.is_some() && (*tag_name == local_name!("rt") || *tag_name == local_name!("rtc"))
+    /// Whether an element of this name or display is a ruby annotation here: an `<rt>` (or an
+    /// `<rtc>` of them, or `display: ruby-text`) inside a `<ruby>`.
+    fn is_ruby_annotation(
+        &self,
+        tag_name: &markup5ever::LocalName,
+        style: Option<&style::properties::ComputedValues>,
+    ) -> bool {
+        self.ruby_base_start.is_some()
+            && (*tag_name == local_name!("rt")
+                || *tag_name == local_name!("rtc")
+                || style.is_some_and(|s| s.clone_display() == Display::PyroRubyText))
     }
 
     /// The annotation `node_id` of the text since the base started, up to `text.len()`; the next

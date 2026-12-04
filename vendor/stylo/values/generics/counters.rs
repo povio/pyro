@@ -6,10 +6,67 @@
 
 use crate::counter_style::CounterStyle;
 use crate::derives::*;
-use crate::values::CustomIdent;
+use crate::values::{CustomIdent, ToTyped, TypedValue};
 use std::fmt::{self, Write};
 use std::ops::Deref;
 use style_traits::{CssWriter, ToCss};
+
+/// A 64-bit counter integer (used for computed counter values).
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Default,
+    Eq,
+    Hash,
+    MallocSizeOf,
+    PartialEq,
+    ToResolvedValue,
+    ToShmem,
+)]
+#[repr(transparent)]
+pub struct CounterInt(pub i64);
+
+impl style_traits::SpecifiedValueInfo for CounterInt {
+    fn collect_completion_keywords(f: style_traits::KeywordsCollectFn) {
+        i32::collect_completion_keywords(f);
+    }
+}
+
+impl crate::values::computed::ToComputedValue for CounterInt {
+    type ComputedValue = Self;
+
+    #[inline]
+    fn to_computed_value(&self, _context: &crate::values::computed::Context) -> Self {
+        *self
+    }
+
+    #[inline]
+    fn from_computed_value(computed: &Self) -> Self {
+        *computed
+    }
+}
+
+impl PartialEq<i64> for CounterInt {
+    fn eq(&self, other: &i64) -> bool {
+        self.0 == *other
+    }
+}
+
+impl ToCss for CounterInt {
+    fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
+    where
+        W: Write,
+    {
+        write!(dest, "{}", self.0)
+    }
+}
+
+impl ToTyped for CounterInt {
+    fn to_typed(&self, dest: &mut thin_vec::ThinVec<TypedValue>) -> Result<(), ()> {
+        (self.0.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32).to_typed(dest)
+    }
+}
 
 /// A name / value pair for counters.
 #[derive(
@@ -36,7 +93,7 @@ pub use self::GenericCounterPair as CounterPair;
 
 impl<Integer> ToCss for CounterPair<Integer>
 where
-    Integer: ToCss + PartialEq<i32>,
+    Integer: ToCss + PartialEq<i64>,
 {
     fn to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
     where
@@ -48,7 +105,7 @@ where
         self.name.to_css(dest)?;
         if self.is_reversed {
             dest.write_char(')')?;
-            if self.value == i32::MIN {
+            if self.value == i64::MIN {
                 return Ok(());
             }
         }

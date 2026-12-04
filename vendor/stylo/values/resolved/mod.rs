@@ -89,6 +89,7 @@ trivial_to_resolved_value!(u16);
 trivial_to_resolved_value!(i16);
 trivial_to_resolved_value!(u32);
 trivial_to_resolved_value!(i32);
+trivial_to_resolved_value!(i64);
 trivial_to_resolved_value!(usize);
 trivial_to_resolved_value!(String);
 trivial_to_resolved_value!(Box<str>);

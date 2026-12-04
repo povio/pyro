@@ -843,7 +843,9 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         }
         let self_display = *self_box.get_display();
         #[cfg(feature = "servo")]
-        if self_display == Display::PyroRubyText {
+        if self_display == Display::PyroRubyText
+            || element.is_some_and(|e| e.is_html_element() && matches!(&**e.local_name(), "rb" | "rbc" | "rtc"))
+        {
             return true;
         }
         match self_display {

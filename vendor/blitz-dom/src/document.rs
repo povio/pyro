@@ -914,7 +914,7 @@ pub struct BaseDocument {
     /// pyro: the number of each list item's marker, its `list-item` counter value
     /// (`layout::counters`): elements, and `::before` (true) / `::after` list items by their
     /// originating element.
-    pub(crate) list_item_numbers: (HashMap<NodeId, i32>, HashMap<(NodeId, bool), i32>),
+    pub(crate) list_item_numbers: (HashMap<NodeId, i64>, HashMap<(NodeId, bool), i64>),
 
     /// pyro: the top layer (modal dialogs, showing popovers) as
     /// the embedder marks it, by rank (bottom first): elements whose
