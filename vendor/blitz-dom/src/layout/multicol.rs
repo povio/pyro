@@ -421,6 +421,9 @@ struct Breaks {
     /// earlier sibling's parallel overflow; truncated at unforced breaks by shifting the child up
     /// rather than truncating the whole strip (CSS Break 3 § 5.2).
     parallel_margins: Vec<(crate::NodeId, usize, f32, f32)>,
+    /// pyro: row-gaps in parallel column-flex lines `(remaining_item_ids, gap_start, gap_end)`
+    /// overlapped by another line's item; truncated at unforced breaks by shifting those items up.
+    parallel_lane_gaps: Vec<(Vec<crate::NodeId>, f32, f32)>,
     /// pyro: the multi-column containers in the strip's flow (no other break context between
     /// them and the container) and their tops.
     nested: Vec<(crate::NodeId, f32)>,
@@ -1690,12 +1693,12 @@ impl LayoutPassState<'_> {
         // css-break `margin-at-break-001`..`-005`).
         if !vertical
             && spanners.is_empty()
-            && !breaks.parallel_margins.is_empty()
+            && (!breaks.parallel_margins.is_empty() || !breaks.parallel_lane_gaps.is_empty())
             && let Some(height) = fragmentainer
             && height > EPSILON
         {
             for _ in 0..4 {
-                if breaks.parallel_margins.is_empty() {
+                if breaks.parallel_margins.is_empty() && breaks.parallel_lane_gaps.is_empty() {
                     break;
                 }
                 let run = breaks.fill(height, MAX_COLUMNS);
@@ -1770,6 +1773,30 @@ impl LayoutPassState<'_> {
                             break;
                         }
                         cur = anc;
+                    }
+                    shifted = true;
+                }
+                for (lane_items, gap_start, gap_end) in &breaks.parallel_lane_gaps {
+                    let break_at = run
+                        .columns
+                        .iter()
+                        .take(run.columns.len().saturating_sub(1))
+                        .map(|&(_, end)| end)
+                        .find(|&col_end| {
+                            *gap_start - EPSILON <= col_end
+                                && col_end < *gap_end - EPSILON
+                                && !breaks.forced.iter().any(|&f| (f - col_end).abs() <= EPSILON)
+                        });
+                    let Some(col_end) = break_at else {
+                        continue;
+                    };
+                    let delta = *gap_end - col_end;
+                    if delta <= EPSILON {
+                        continue;
+                    }
+                    for &nid in lane_items {
+                        self.doc.nodes[nid].update_unrounded_layout(|l| l.location.y -= delta);
+                        self.doc.nodes[nid].final_layout_mut().location.y -= delta;
                     }
                     shifted = true;
                 }
@@ -3511,6 +3538,7 @@ impl BaseDocument {
             parallel_inline_items: found.parallel_inline_items,
             forced_parallel_items: found.forced_parallel_items,
             parallel_margins: found.parallel_margins,
+            parallel_lane_gaps: found.parallel_lane_gaps,
             nested: found.nested,
             baselines: found.baselines,
             orphan_groups: found.orphan_groups,
@@ -4771,9 +4799,24 @@ impl BaseDocument {
                 found.parallel = true;
                 found.parallel_lanes = true;
                 for col in &columns {
-                    let mut prev: Option<(crate::NodeId, f32, f32, bool, bool)> = None;
-                    for &idx in col {
+                    let mut prev: Option<(crate::NodeId, f32, f32, bool, bool, f32)> = None;
+                    for (pos, &idx) in col.iter().enumerate() {
                         let it = &items[idx];
+                        if let Some((_, _, prev_bottom, _, _, prev_margin_bottom)) = prev {
+                            let gap_start = prev_bottom + prev_margin_bottom.max(0.0);
+                            let gap_end = it.top - it.margin_top.max(0.0);
+                            if gap_end > gap_start + EPSILON
+                                && items
+                                    .iter()
+                                    .any(|other| other.top < gap_end - EPSILON && other.bottom > gap_start + EPSILON)
+                            {
+                                found.parallel_lane_gaps.push((
+                                    col[pos..].iter().map(|&i| items[i].id).collect(),
+                                    gap_start,
+                                    gap_end,
+                                ));
+                            }
+                        }
                         self.collect_parallel_lane_item(
                             it.id,
                             it.top,
@@ -4781,14 +4824,14 @@ impl BaseDocument {
                             it.margin_top,
                             it.force_before,
                             it.avoid_before,
-                            prev,
+                            prev.map(|(id, t, b, fa, aa, _)| (id, t, b, fa, aa)),
                             top,
                             top - flex_layout.margin.top.max(0.0),
                             contains_layout,
                             found,
                             trims,
                         );
-                        prev = Some((it.id, it.top, it.bottom, it.force_after, it.avoid_after));
+                        prev = Some((it.id, it.top, it.bottom, it.force_after, it.avoid_after, it.margin_bottom));
                     }
                 }
                 found.parallel = prev_parallel;
@@ -4828,7 +4871,12 @@ impl BaseDocument {
                         // Only suppress the flex row-gap, never flex item margins (CSS Flexbox 1 § 12).
                         let gap_start = prev_bottom + prev_margin_bottom.max(0.0);
                         let gap_end = it.top - it.margin_top.max(0.0);
-                        if single_col && gap_end > gap_start + EPSILON {
+                        if gap_end > gap_start + EPSILON
+                            && (single_col
+                                || !items
+                                    .iter()
+                                    .any(|other| other.top < gap_end - EPSILON && other.bottom > gap_start + EPSILON))
+                        {
                             found.gaps.push((gap_start, gap_end));
                         }
                     }
@@ -5765,6 +5813,7 @@ struct Found {
     definite_boxes: Vec<(crate::NodeId, f32, f32)>,
     overflow_continuations: std::collections::HashMap<crate::NodeId, f32>,
     parallel_margins: Vec<(crate::NodeId, usize, f32, f32)>,
+    parallel_lane_gaps: Vec<(Vec<crate::NodeId>, f32, f32)>,
     /// The floats' block ranges.
     floats: Vec<(f32, f32)>,
     /// pyro: see [`Breaks::baselines`].
@@ -6261,6 +6310,7 @@ mod tests {
             parallel_inline_items: Vec::new(),
             forced_parallel_items: Vec::new(),
             parallel_margins: Vec::new(),
+            parallel_lane_gaps: Vec::new(),
             nested: Vec::new(),
             baselines: Vec::new(),
             orphan_groups: Vec::new(),

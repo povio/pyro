@@ -25844,7 +25844,7 @@ diff --git a/packages/blitz-paint/src/render/gap_decorations.rs b/packages/blitz
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-paint/src/render/gap_decorations.rs
-@@ -0,0 +1,1542 @@
+@@ -0,0 +1,1576 @@
 +//! pyro: gap decorations of flex and grid containers (css-gaps-1).
 +//!
 +//! A rule is painted in the middle of each gap between two items of a flex line, between two flex
@@ -26407,7 +26407,7 @@ new file mode 100644
 +                    (ext_a, ext_b, None)
 +                })
 +                .collect();
-+            if grid_break == RuleBreak::Intersection {
++            if grid_break == RuleBreak::Intersection || (grid_break == RuleBreak::Normal && !merged_spans.is_empty() && !use_overlap_join) {
 +                let mut gap_notches: Vec<(f64, f64, Join)> = Vec::new();
 +                for t in [g, g + 1] {
 +                    let total = lane_gaps[t].len();
@@ -26467,6 +26467,9 @@ new file mode 100644
 +                        } else {
 +                            merged.push(n);
 +                        }
++                    }
++                    if grid_break == RuleBreak::Normal {
++                        merged.retain(|&(a, b, _)| merged_spans.iter().any(|&(sa, sb)| sb > a - 0.01 && sa < b + 0.01));
 +                    }
 +                    notches = merged;
 +                }
@@ -26647,40 +26650,7 @@ new file mode 100644
 +        let visible = (screen * self.transform).inverse().transform_rect_bbox(clip_rect);
 +        let bound = |from: f64, to: f64| (if from.is_nan() { f64::NEG_INFINITY } else { from }, if to.is_nan() { f64::INFINITY } else { to });
 +        let (seen_x, seen_y) = (bound(visible.x0, visible.x1), bound(visible.y0, visible.y1));
-+        // When this container is fragmented inside an outer multi-column container, find the
-+        // current column fragment's block range `(frag_lo, frag_hi)` in this container's
-+        // border-box coordinates so rules are clipped to the fragment and suppressed at breaks.
-+        let frag_bounds: Option<(f64, f64)> = if !vertical_wm {
-+            self.context.inline_column_range.get().and_then(|(container_id, frag_start, frag_end)| {
-+                if container_id == self.node.id {
-+                    return None;
-+                }
-+                let tree = self.context.dom.as_ref().tree();
-+                let mut box_y = 0.0f64;
-+                let mut cur = self.node.id;
-+                let mut found = false;
-+                for _ in 0..64 {
-+                    let node = &tree[cur];
-+                    box_y += node.final_layout().location.y as f64;
-+                    match node.layout_parent.get() {
-+                        Some(parent) if parent == container_id => {
-+                            found = true;
-+                            break;
-+                        }
-+                        Some(parent) => cur = parent,
-+                        None => break,
-+                    }
-+                }
-+                if !found {
-+                    return None;
-+                }
-+                let lo = if frag_start.is_finite() { frag_start as f64 - box_y } else { f64::NEG_INFINITY };
-+                let hi = if frag_end.is_finite() { frag_end as f64 - box_y } else { f64::INFINITY };
-+                Some((lo, hi))
-+            })
-+        } else {
-+            None
-+        };
++        let frag_bounds = self.fragment_block_bounds();
 +        // css-gaps-1 §3.5 `rule-overlap`: the decorations of one direction are painted above the other's.
 +        let is_grid = matches!(self.style.clone_display().inside(), DisplayInside::Grid | DisplayInside::GridLanes);
 +        let rows_over = column.rule_overlap == RuleOverlap::RowOverColumn;
@@ -26817,6 +26787,42 @@ new file mode 100644
 +        }
 +    }
 +
++    /// When this container is fragmented inside an outer multi-column container, returns the
++    /// current column fragment's block range `(frag_lo, frag_hi)` in this container's
++    /// border-box coordinates.
++    fn fragment_block_bounds(&self) -> Option<(f64, f64)> {
++        if self.style.writing_mode.is_vertical() {
++            return None;
++        }
++        self.context.inline_column_range.get().and_then(|(container_id, frag_start, frag_end)| {
++            if container_id == self.node.id {
++                return None;
++            }
++            let tree = self.context.dom.as_ref().tree();
++            let mut box_y = 0.0f64;
++            let mut cur = self.node.id;
++            let mut found = false;
++            for _ in 0..64 {
++                let node = &tree[cur];
++                box_y += node.final_layout().location.y as f64;
++                match node.layout_parent.get() {
++                    Some(parent) if parent == container_id => {
++                        found = true;
++                        break;
++                    }
++                    Some(parent) => cur = parent,
++                    None => break,
++                }
++            }
++            if !found {
++                return None;
++            }
++            let lo = if frag_start.is_finite() { frag_start as f64 - box_y } else { f64::NEG_INFINITY };
++            let hi = if frag_end.is_finite() { frag_end as f64 - box_y } else { f64::INFINITY };
++            Some((lo, hi))
++        })
++    }
++
 +    /// The gaps of a flex container: between the items of each line (as tall, or wide, as the line)
 +    /// and between the lines (as wide, or tall, as the content box).
 +    fn flex_gap_rules(&self, out: &mut Vec<GapRule>) {
@@ -26858,12 +26864,15 @@ new file mode 100644
 +        // list of rules is counted along them (WPT css-gaps `flex-gap-decorations-multi-value-wrap-reverse-uneven-lines`).
 +        let lines = &info.lines;
 +        let spans: Vec<(f64, f64)> = lines.iter().map(|line| (line.cross_start as f64, (line.cross_start + line.cross_size) as f64)).collect();
++        let frag_bounds = self.fragment_block_bounds();
 +        // The gaps between the items of each line, along the main axis: the space between the margin
 +        // boxes of two neighbours, `None` where they overlap.
++        // For a fragmented row flex container, only items present in the current fragment form
++        // gaps in that fragment, while keeping their complete-line gap indices (css-gaps-1).
 +        let regions: Vec<Vec<Option<(f64, f64)>>> = lines
 +            .iter()
 +            .map(|line| {
-+                let mut items: Vec<(f64, f64)> = line
++                let mut items: Vec<(f64, f64, bool)> = line
 +                    .items
 +                    .iter()
 +                    .filter_map(|id| {
@@ -26874,16 +26883,41 @@ new file mode 100644
 +                        } else {
 +                            (laid.location.y, laid.size.height, laid.margin.top, laid.margin.bottom)
 +                        };
++                        let in_frag = match frag_bounds {
++                            Some((frag_lo, frag_hi)) if row => {
++                                let y0 = laid.location.y as f64;
++                                let y1 = (laid.location.y + laid.size.height) as f64;
++                                y1 > frag_lo + 0.5 && y0 < frag_hi - 0.5
++                            }
++                            _ => true,
++                        };
 +                        // (A negative margin does not widen the gap: WPT css-gaps `flex-gap-decorations-027`.)
-+                        Some(((start - before.max(0.0)) as f64, (start + size + after.max(0.0)) as f64))
++                        Some(((start - before.max(0.0)) as f64, (start + size + after.max(0.0)) as f64, in_frag))
 +                    })
 +                    .collect();
 +                items.sort_by(|a, b| a.0.total_cmp(&b.0));
 +                let mut gaps: Vec<Option<(f64, f64)>> = items.windows(2).map(|pair| (pair[1].0 >= pair[0].1).then_some((pair[0].1, pair[1].0))).collect();
 +                if main_reversed {
++                    items.reverse();
 +                    gaps.reverse();
 +                }
-+                gaps
++                if row && frag_bounds.is_some() && items.iter().any(|it| !it.2) {
++                    let present: Vec<usize> = items.iter().enumerate().filter_map(|(idx, it)| it.2.then_some(idx)).collect();
++                    if present.len() >= 2 {
++                        let mut filtered = vec![None; gaps.len()];
++                        for w in present.windows(2) {
++                            let idx = w[0];
++                            if idx < gaps.len() {
++                                filtered[idx] = gaps[idx];
++                            }
++                        }
++                        filtered
++                    } else {
++                        gaps
++                    }
++                } else {
++                    gaps
++                }
 +            })
 +            .collect();
 +        // Each line has its own gaps (css-gaps-1 §3.1), counted on from those of the lines before it.
