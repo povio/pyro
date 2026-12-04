@@ -529,6 +529,7 @@ impl BlitzGeometry {
             frame_animations: Vec::new(),
             transition_frames: Vec::new(),
             paint_worklets: Vec::new(),
+            layout_worklets: Vec::new(),
             content_visibility: None,
             xml_document: dom.is_xml_document(style.document()),
             quirks_mode: dom.is_quirks_mode(style.document()),
@@ -878,6 +879,7 @@ impl BlitzGeometry {
                 }
             });
         }
+        pyro_render::set_custom_layout_bridge(pyro_dom::custom_layout::has_custom_layout_host());
         let t = (rebuild && profile::on()).then(Instant::now);
         self.sync_document(dom, style, style_only);
         if let Some(t) = t {
@@ -1647,6 +1649,10 @@ impl GeometrySource for BlitzGeometry {
         RENDERER.with(|r| r.try_borrow_mut().ok()?.as_mut()?.transition_pseudo_owner_at(self.page, x, y))
     }
 
+    fn page_id(&self) -> Option<u64> {
+        Some(self.page)
+    }
+
     fn paint_worklet_requests(
         &self,
         _dom: &Dom,
@@ -1743,6 +1749,18 @@ fn font_request_key(
         ..Default::default()
     };
     pyro_dom::layout::LayoutBodyKey::new(document, url, &options, pyro_dom::layout::SubresourceKind::Font)
+}
+
+/// pyro: collects precomputed CSS Layout API snapshots from the browser-thread renderer for `page`.
+pub fn collect_layout_worklets(
+    page: u64,
+) -> Vec<(u64, pyro_render::CustomLayoutSnapshot)> {
+    RENDERER.with(|r| {
+        let mut r = r.try_borrow_mut().ok()?;
+        let r = r.as_mut()?;
+        Some(r.collect_layout_worklets(page))
+    })
+    .unwrap_or_default()
 }
 
 #[cfg(test)]

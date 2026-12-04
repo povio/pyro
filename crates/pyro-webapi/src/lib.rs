@@ -106,6 +106,7 @@ mod webauthn;
 mod sensors;
 mod idle_detection;
 mod paint_worklet;
+mod layout_worklet;
 mod audio_worklet;
 /// Hooks only tests use (feature `test-hooks`, enabled by test builds through dev-dependencies).
 #[cfg(feature = "test-hooks")]

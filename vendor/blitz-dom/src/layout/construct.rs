@@ -1354,7 +1354,7 @@ fn collect_layout_children_with_wrap(
             // parent, recursing only through nested contents nodes.
             push_hoisted_children_and_pseudos(doc, container_node_id, out, wrap);
         }
-        DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes => {
+        DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes | DisplayInside::Layout => {
             // ::before/::after pseudos must be checked too: a pseudo with
             // display:contents hoists its text content into the container.
             let container = &doc.nodes[container_node_id];
@@ -1426,7 +1426,9 @@ fn collect_layout_children_with_wrap(
             }
 
             // Flex/grid items are laid out in order-modified document order.
-            sort_layout_children_by_order(&doc.nodes, &mut out.children);
+            if container_display.inside() != DisplayInside::Layout {
+                sort_layout_children_by_order(&doc.nodes, &mut out.children);
+            }
         }
 
         DisplayInside::Table => {

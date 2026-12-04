@@ -153,6 +153,7 @@ pub enum DisplayInside {
     Flex,
     Grid,
     GridLanes,
+    Layout,
     Table,
     TableRowGroup,
     TableColumn,
@@ -198,6 +199,44 @@ impl DisplayInside {
     }
 }
 
+/// pyro: interned custom layout names for `display: layout(<ident>)` so `Display` stays `Copy`.
+fn layout_name_table() -> &'static std::sync::RwLock<(Vec<&'static str>, std::collections::HashMap<&'static str, u16>)> {
+    use std::collections::HashMap;
+    use std::sync::{OnceLock, RwLock};
+    static NAMES: OnceLock<RwLock<(Vec<&'static str>, HashMap<&'static str, u16>)>> = OnceLock::new();
+    NAMES.get_or_init(|| RwLock::new((Vec::new(), HashMap::new())))
+}
+
+fn intern_layout_name(name: &str) -> u16 {
+    let lock = layout_name_table();
+    if let Ok(guard) = lock.read() {
+        if let Some(&id) = guard.1.get(name) {
+            return id;
+        }
+    }
+    if let Ok(mut guard) = lock.write() {
+        if let Some(&id) = guard.1.get(name) {
+            return id;
+        }
+        if guard.0.len() >= u16::MAX as usize {
+            return 0;
+        }
+        let leaked: &'static str = Box::leak(name.to_owned().into_boxed_str());
+        let id = (guard.0.len() + 1) as u16;
+        guard.0.push(leaked);
+        guard.1.insert(leaked, id);
+        return id;
+    }
+    0
+}
+
+fn lookup_layout_name(id: u16) -> Option<&'static str> {
+    if id == 0 {
+        return None;
+    }
+    layout_name_table().read().ok()?.0.get((id - 1) as usize).copied()
+}
+
 #[allow(missing_docs)]
 #[derive(
     Clone,
@@ -214,157 +253,159 @@ impl DisplayInside {
     ToShmem,
 )]
 #[repr(C)]
-pub struct Display(u16);
+pub struct Display(u32);
 
 /// Gecko-only impl block for Display (shared stuff later in this file):
 #[allow(missing_docs)]
 #[allow(non_upper_case_globals)]
 impl Display {
-    // Our u16 bits are used as follows: LOOOOOOOIIIIIIII
-    pub const LIST_ITEM_MASK: u16 = 0b1000000000000000;
-    pub const OUTSIDE_MASK: u16 = 0b0000111100000000;
-    pub const INSIDE_MASK: u16 = 0b0000000001111111;
+    // Our u32 bits are used as follows: [16-bit layout name id] LOOOOOOOIIIIIIII
+    pub const LAYOUT_NAME_MASK: u32 = 0xFFFF_0000;
+    pub const LAYOUT_NAME_SHIFT: u32 = 16;
+    pub const LIST_ITEM_MASK: u32 = 0b1000000000000000;
+    pub const OUTSIDE_MASK: u32 = 0b0000111100000000;
+    pub const INSIDE_MASK: u32 = 0b0000000001111111;
     /// pyro: `display: math` / `block math` (MathML Core): `inline flow` or `block flow` with this
     /// bit on MathML elements (stripped to plain `flow` on non-MathML elements in StyleAdjuster).
-    pub const MATH_MASK: u16 = 0b0001000000000000;
+    pub const MATH_MASK: u32 = 0b0001000000000000;
     /// pyro: `display: ruby` / `block ruby` (CSS Ruby 1, as Blink parses them): `inline flow` or
     /// `block flow` with this bit. It changes only how the value parses and serializes: layout
     /// sees the inline or block box it says (blitz-dom finds `<ruby>` by tag name), and
     /// [`Self::without_ruby`] strips it where a computed value is compared with a plain one.
-    pub const RUBY_MASK: u16 = 0b0100000000000000;
+    pub const RUBY_MASK: u32 = 0b0100000000000000;
     /// pyro: `display: ruby-text` (CSS Ruby 1, as Blink): `inline flow` with this bit, like
     /// [`Self::RUBY_MASK`]. It blockifies to `block`, as in Blink.
-    pub const RUBY_TEXT_MASK: u16 = 0b0010000000000000;
+    pub const RUBY_TEXT_MASK: u32 = 0b0010000000000000;
     /// pyro: `display: run-in` (CSS 2.1 § 9.2.3), a block (`block flow`) with this bit: where it
     /// runs in, the next block box lays it out as its first inline box (blitz-dom
     /// `layout::construct`); everywhere else it is the block box it says.
-    pub const RUN_IN_MASK: u16 = 0b0000000010000000;
-    pub const OUTSIDE_SHIFT: u16 = 8;
+    pub const RUN_IN_MASK: u32 = 0b0000000010000000;
+    pub const OUTSIDE_SHIFT: u32 = 8;
 
     /// pyro: `display: run-in` (see [`Self::RUN_IN_MASK`]).
     pub const RunIn: Self = Self(
-        ((DisplayOutside::Block as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u16 | Self::RUN_IN_MASK,
+        ((DisplayOutside::Block as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32 | Self::RUN_IN_MASK,
     );
 
     /// pyro: `display: ruby` (`inline ruby`; see [`Self::RUBY_MASK`]).
     pub const PyroRuby: Self = Self(
-        ((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u16 | Self::RUBY_MASK,
+        ((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32 | Self::RUBY_MASK,
     );
     /// pyro: `display: block ruby` (see [`Self::RUBY_MASK`]).
     pub const PyroBlockRuby: Self = Self(
-        ((DisplayOutside::Block as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u16 | Self::RUBY_MASK,
+        ((DisplayOutside::Block as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32 | Self::RUBY_MASK,
     );
     /// pyro: `display: ruby-text` (see [`Self::RUBY_TEXT_MASK`]).
     pub const PyroRubyText: Self = Self(
-        ((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u16 | Self::RUBY_TEXT_MASK,
+        ((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32 | Self::RUBY_TEXT_MASK,
     );
 
     /// https://drafts.csswg.org/css-display/#the-display-properties
     /// ::new() inlined so cbindgen can use it
     pub const None: Self =
-        Self(((DisplayOutside::None as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::None as u16);
+        Self(((DisplayOutside::None as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::None as u32);
     pub const Contents: Self = Self(
-        ((DisplayOutside::None as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Contents as u16,
+        ((DisplayOutside::None as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Contents as u32,
     );
     pub const Inline: Self =
-        Self(((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u16);
+        Self(((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32);
     pub const InlineBlock: Self = Self(
-        ((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::FlowRoot as u16,
+        ((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::FlowRoot as u32,
     );
     pub const Block: Self =
-        Self(((DisplayOutside::Block as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u16);
+        Self(((DisplayOutside::Block as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32);
     pub const FlowRoot: Self = Self(
-        ((DisplayOutside::Block as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::FlowRoot as u16,
+        ((DisplayOutside::Block as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::FlowRoot as u32,
     );
     pub const Flex: Self =
-        Self(((DisplayOutside::Block as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Flex as u16);
+        Self(((DisplayOutside::Block as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flex as u32);
     pub const InlineFlex: Self =
-        Self(((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Flex as u16);
+        Self(((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flex as u32);
     pub const Grid: Self =
-        Self(((DisplayOutside::Block as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Grid as u16);
+        Self(((DisplayOutside::Block as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Grid as u32);
     pub const InlineGrid: Self =
-        Self(((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Grid as u16);
+        Self(((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Grid as u32);
     pub const GridLanes: Self = Self(
-        ((DisplayOutside::Block as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::GridLanes as u16,
+        ((DisplayOutside::Block as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::GridLanes as u32,
     );
     pub const InlineGridLanes: Self = Self(
-        ((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::GridLanes as u16,
+        ((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::GridLanes as u32,
     );
     pub const Table: Self =
-        Self(((DisplayOutside::Block as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Table as u16);
+        Self(((DisplayOutside::Block as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Table as u32);
     pub const InlineTable: Self = Self(
-        ((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Table as u16,
+        ((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Table as u32,
     );
     pub const TableCaption: Self = Self(
-        ((DisplayOutside::TableCaption as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u16,
+        ((DisplayOutside::TableCaption as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32,
     );
     #[cfg(feature = "gecko")]
     pub const Ruby: Self =
-        Self(((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::Ruby as u16);
+        Self(((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Ruby as u32);
     pub const WebkitBox: Self = Self(
-        ((DisplayOutside::Block as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::WebkitBox as u16,
+        ((DisplayOutside::Block as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::WebkitBox as u32,
     );
     pub const WebkitInlineBox: Self = Self(
-        ((DisplayOutside::Inline as u16) << Self::OUTSIDE_SHIFT) | DisplayInside::WebkitBox as u16,
+        ((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::WebkitBox as u32,
     );
 
     // Internal table boxes.
 
     pub const TableRowGroup: Self = Self(
-        ((DisplayOutside::InternalTable as u16) << Self::OUTSIDE_SHIFT)
-            | DisplayInside::TableRowGroup as u16,
+        ((DisplayOutside::InternalTable as u32) << Self::OUTSIDE_SHIFT)
+            | DisplayInside::TableRowGroup as u32,
     );
     pub const TableHeaderGroup: Self = Self(
-        ((DisplayOutside::InternalTable as u16) << Self::OUTSIDE_SHIFT)
-            | DisplayInside::TableHeaderGroup as u16,
+        ((DisplayOutside::InternalTable as u32) << Self::OUTSIDE_SHIFT)
+            | DisplayInside::TableHeaderGroup as u32,
     );
     pub const TableFooterGroup: Self = Self(
-        ((DisplayOutside::InternalTable as u16) << Self::OUTSIDE_SHIFT)
-            | DisplayInside::TableFooterGroup as u16,
+        ((DisplayOutside::InternalTable as u32) << Self::OUTSIDE_SHIFT)
+            | DisplayInside::TableFooterGroup as u32,
     );
     pub const TableColumn: Self = Self(
-        ((DisplayOutside::InternalTable as u16) << Self::OUTSIDE_SHIFT)
-            | DisplayInside::TableColumn as u16,
+        ((DisplayOutside::InternalTable as u32) << Self::OUTSIDE_SHIFT)
+            | DisplayInside::TableColumn as u32,
     );
     pub const TableColumnGroup: Self = Self(
-        ((DisplayOutside::InternalTable as u16) << Self::OUTSIDE_SHIFT)
-            | DisplayInside::TableColumnGroup as u16,
+        ((DisplayOutside::InternalTable as u32) << Self::OUTSIDE_SHIFT)
+            | DisplayInside::TableColumnGroup as u32,
     );
     pub const TableRow: Self = Self(
-        ((DisplayOutside::InternalTable as u16) << Self::OUTSIDE_SHIFT)
-            | DisplayInside::TableRow as u16,
+        ((DisplayOutside::InternalTable as u32) << Self::OUTSIDE_SHIFT)
+            | DisplayInside::TableRow as u32,
     );
     pub const TableCell: Self = Self(
-        ((DisplayOutside::InternalTable as u16) << Self::OUTSIDE_SHIFT)
-            | DisplayInside::TableCell as u16,
+        ((DisplayOutside::InternalTable as u32) << Self::OUTSIDE_SHIFT)
+            | DisplayInside::TableCell as u32,
     );
 
     /// Internal ruby boxes.
     #[cfg(feature = "gecko")]
     pub const RubyBase: Self = Self(
-        ((DisplayOutside::InternalRuby as u16) << Self::OUTSIDE_SHIFT)
-            | DisplayInside::RubyBase as u16,
+        ((DisplayOutside::InternalRuby as u32) << Self::OUTSIDE_SHIFT)
+            | DisplayInside::RubyBase as u32,
     );
     #[cfg(feature = "gecko")]
     pub const RubyBaseContainer: Self = Self(
-        ((DisplayOutside::InternalRuby as u16) << Self::OUTSIDE_SHIFT)
-            | DisplayInside::RubyBaseContainer as u16,
+        ((DisplayOutside::InternalRuby as u32) << Self::OUTSIDE_SHIFT)
+            | DisplayInside::RubyBaseContainer as u32,
     );
     #[cfg(feature = "gecko")]
     pub const RubyText: Self = Self(
-        ((DisplayOutside::InternalRuby as u16) << Self::OUTSIDE_SHIFT)
-            | DisplayInside::RubyText as u16,
+        ((DisplayOutside::InternalRuby as u32) << Self::OUTSIDE_SHIFT)
+            | DisplayInside::RubyText as u32,
     );
     #[cfg(feature = "gecko")]
     pub const RubyTextContainer: Self = Self(
-        ((DisplayOutside::InternalRuby as u16) << Self::OUTSIDE_SHIFT)
-            | DisplayInside::RubyTextContainer as u16,
+        ((DisplayOutside::InternalRuby as u32) << Self::OUTSIDE_SHIFT)
+            | DisplayInside::RubyTextContainer as u32,
     );
 
     /// Make a raw display value from <display-outside> and <display-inside> values.
     #[inline]
     const fn new(outside: DisplayOutside, inside: DisplayInside) -> Self {
-        Self((outside as u16) << Self::OUTSIDE_SHIFT | inside as u16)
+        Self((outside as u32) << Self::OUTSIDE_SHIFT | inside as u32)
     }
 
     /// Make a display enum value from <display-outside> and <display-inside> values.
@@ -377,22 +418,50 @@ impl Display {
         Self(v.0 | Self::LIST_ITEM_MASK)
     }
 
+    #[inline]
+    fn from3_preserving_layout(outside: DisplayOutside, inside: DisplayInside, list_item: bool, layout_bits: u32) -> Self {
+        let v = Self::from3(outside, inside, list_item);
+        if inside == DisplayInside::Layout {
+            Self(v.0 | layout_bits)
+        } else {
+            v
+        }
+    }
+
+    /// pyro: `display: layout(<ident>)` / `inline layout(<ident>)`.
+    #[inline]
+    pub fn layout(outside: DisplayOutside, name: &str) -> Self {
+        let id = intern_layout_name(name);
+        Self(((id as u32) << Self::LAYOUT_NAME_SHIFT) | Self::new(outside, DisplayInside::Layout).0)
+    }
+
+    /// pyro: returns the custom layout name for `display: layout(<ident>)`, if any.
+    #[inline]
+    pub fn layout_name(&self) -> Option<&'static str> {
+        if self.inside() == DisplayInside::Layout {
+            let id = ((self.0 & Self::LAYOUT_NAME_MASK) >> Self::LAYOUT_NAME_SHIFT) as u16;
+            lookup_layout_name(id)
+        } else {
+            None
+        }
+    }
+
     /// Accessor for the <display-inside> value.
     #[inline]
     pub fn inside(&self) -> DisplayInside {
-        DisplayInside::from_u16(self.0 & Self::INSIDE_MASK).unwrap()
+        DisplayInside::from_u32(self.0 & Self::INSIDE_MASK).unwrap()
     }
 
     /// Accessor for the <display-outside> value.
     #[inline]
     pub fn outside(&self) -> DisplayOutside {
-        DisplayOutside::from_u16((self.0 & Self::OUTSIDE_MASK) >> Self::OUTSIDE_SHIFT).unwrap()
+        DisplayOutside::from_u32((self.0 & Self::OUTSIDE_MASK) >> Self::OUTSIDE_SHIFT).unwrap()
     }
 
-    /// Returns the raw underlying u16 value.
+    /// Returns the raw underlying low-16-bit value.
     #[inline]
     pub const fn to_u16(&self) -> u16 {
-        self.0
+        self.0 as u16
     }
 
     /// Whether this is `display: inline` (or `inline list-item`).
@@ -485,7 +554,7 @@ impl Display {
     /// This is used to implement various style fixups.
     pub fn is_item_container(&self) -> bool {
         match self.inside() {
-            DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes => true,
+            DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes | DisplayInside::Layout => true,
             _ => false,
         }
     }
@@ -533,7 +602,7 @@ impl Display {
                     DisplayInside::FlowRoot => DisplayInside::Flow,
                     inside => inside,
                 };
-                Display::from3(DisplayOutside::Block, inside, self.is_list_item())
+                Display::from3_preserving_layout(DisplayOutside::Block, inside, self.is_list_item(), self.0 & Self::LAYOUT_NAME_MASK)
             },
             DisplayOutside::Block | DisplayOutside::None => *self,
             _ => Display::Block,
@@ -555,7 +624,7 @@ impl Display {
                     DisplayInside::Flow => DisplayInside::FlowRoot,
                     inside => inside,
                 };
-                Display::from3(DisplayOutside::Inline, inside, self.is_list_item())
+                Display::from3_preserving_layout(DisplayOutside::Inline, inside, self.is_list_item(), self.0 & Self::LAYOUT_NAME_MASK)
             },
             _ => *self,
         }
@@ -586,6 +655,8 @@ enum DisplayKeyword {
     /// MathML element; on any other element it computes to `flow`, as it is kept here (pyro lays
     /// no MathML out). Its default outside is `inline`.
     Math,
+    /// pyro: `display: layout(<ident>)`.
+    Layout(CustomIdent),
     /// pyro: the `ruby` inside keyword (see [`Display::RUBY_MASK`]). Its default outside is
     /// `inline`; it takes no `list-item` (as Blink).
     #[cfg(feature = "servo")]
@@ -595,6 +666,15 @@ enum DisplayKeyword {
 impl DisplayKeyword {
     fn parse(input: &mut Parser) -> Result<Self, ParseError> {
         use self::DisplayKeyword::*;
+        if let Ok(name) = input.try_parse(|i| {
+            i.expect_function_matching("layout")?;
+            i.parse_nested_block(|i| {
+                let ident = i.expect_ident()?;
+                CustomIdent::from_ident(ident, &[])
+            })
+        }) {
+            return Ok(Layout(name));
+        }
         Ok(try_match_ident_ignore_ascii_case! { input,
             "none" => Full(Display::None),
             "contents" => Full(Display::Contents),
@@ -672,6 +752,16 @@ impl ToCss for Display {
         if self.is_pyro_ruby_text() {
             return dest.write_str("ruby-text");
         }
+        if inside == DisplayInside::Layout {
+            if outside == DisplayOutside::Inline {
+                dest.write_str("inline ")?;
+            }
+            dest.write_str("layout(")?;
+            if let Some(name) = self.layout_name() {
+                cssparser::serialize_identifier(name, dest)?;
+            }
+            return dest.write_char(')');
+        }
         match *self {
             Display::Block | Display::Inline => outside.to_css(dest),
             Display::InlineBlock => dest.write_str("inline-block"),
@@ -716,6 +806,9 @@ impl ToTyped for Display {
 
         let outside = self.outside();
         let inside = self.inside();
+        if inside == DisplayInside::Layout {
+            return Err(());
+        }
 
         #[cfg(feature = "gecko")]
         if outside == DisplayOutside::Block && inside == DisplayInside::Ruby {
@@ -748,8 +841,13 @@ impl Parse for Display {
         let mut got_ruby = false;
         let mut inside = None;
         let mut outside = None;
+        let mut layout_name: Option<CustomIdent> = None;
         match DisplayKeyword::parse(input)? {
             DisplayKeyword::Full(d) => return Ok(d),
+            DisplayKeyword::Layout(name) => {
+                layout_name = Some(name);
+                inside = Some(DisplayInside::Layout);
+            },
             DisplayKeyword::Math => {
                 got_math = true;
                 inside = Some(DisplayInside::Flow);
@@ -781,6 +879,10 @@ impl Parse for Display {
                 DisplayKeyword::Inside(i) if inside.is_none() => {
                     inside = Some(i);
                 },
+                DisplayKeyword::Layout(name) if inside.is_none() => {
+                    layout_name = Some(name);
+                    inside = Some(DisplayInside::Layout);
+                },
                 DisplayKeyword::Math if inside.is_none() => {
                     got_math = true;
                     inside = Some(DisplayInside::Flow);
@@ -806,6 +908,10 @@ impl Parse for Display {
         }
         if got_ruby {
             return Ok(Display(Display::new(outside, inside).0 | Display::RUBY_MASK));
+        }
+
+        if let Some(name) = layout_name {
+            return Ok(Display::layout(outside, name.0.as_ref()));
         }
 
         Ok(Display::from3(outside, inside, got_list_item))

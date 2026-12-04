@@ -1299,6 +1299,10 @@ pub trait GeometrySource {
     ) -> Vec<PaintWorkletRequest> {
         Vec::new()
     }
+    /// pyro: layout renderer page id for collecting CSS Layout API snapshots.
+    fn page_id(&self) -> Option<u64> {
+        None
+    }
     /// The elements running view transitions paint as pseudo-elements instead of themselves.
     fn transition_hidden_elements(&self) -> Vec<u64> {
         Vec::new()

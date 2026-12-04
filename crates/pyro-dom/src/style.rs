@@ -2996,7 +2996,7 @@ fn display_keyword_bits(keyword: &str) -> u16 {
     use style::values::specified::box_::Display as D;
     match keyword {
         "block" => D::Block.to_u16(),
-        "list-item" => D::Block.to_u16() | D::LIST_ITEM_MASK,
+        "list-item" => D::Block.to_u16() | (D::LIST_ITEM_MASK as u16),
         "table" => D::Table.to_u16(),
         "table-header-group" => D::TableHeaderGroup.to_u16(),
         "table-row-group" => D::TableRowGroup.to_u16(),

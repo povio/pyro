@@ -3803,6 +3803,11 @@ impl Layout {
         source.paint_worklet_requests(dom, input_properties)
     }
 
+    /// pyro: synced layout page id for collecting CSS Layout API snapshots.
+    pub fn synced_page_id(&self, dom: &Dom) -> Option<u64> {
+        self.synced_geometry_source(dom).and_then(|s| s.page_id())
+    }
+
     /// pyro: the originating element of the `::scroll-button()` the engine paints on top at
     /// viewport point (`x`, `y`) ([`GeometrySource::scroll_button_owner_at`]): the button's box
     /// is no element's, so the element boxes this hit test reads cannot put it over the

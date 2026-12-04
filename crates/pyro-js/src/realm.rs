@@ -912,7 +912,7 @@ impl Realm {
     /// the engine's contexts, and it has none yet. Callers that must reach
     /// one keep its handle (a frame's world list) instead.
     pub fn by_id(id: RealmId) -> Option<Realm> {
-        let inner = crate::engine::current_inner()?.realm_by_id(id)?;
+        let inner = crate::engine::find_realm_by_id(id)?;
         (!inner.ctx.get().is_null()).then_some(Realm { inner })
     }
 
@@ -1421,16 +1421,11 @@ pub trait NamedProperties {
 /// function's or closure's own realm, a receiver's) try it first with
 /// [`realm_if_ctx`]; this is for the rest.
 pub(crate) fn realm_for_ctx(ctx: sys::JSContextRef) -> Option<Rc<RealmInner>> {
-    let engine = crate::engine::current_inner()?;
-    // Callbacks receive the global context itself; only other contexts need
-    // the (locking) lookup of their global context.
-    match engine.realm_for_global(ctx as sys::JSGlobalContextRef) {
-        Some(realm) => Some(realm),
-        None => {
-            let global = unsafe { sys::JSContextGetGlobalContext(ctx) };
-            engine.realm_for_global(global)
-        }
+    if let Some(realm) = crate::engine::find_realm_for_global(ctx as sys::JSGlobalContextRef) {
+        return Some(realm);
     }
+    let global = unsafe { sys::JSContextGetGlobalContext(ctx) };
+    crate::engine::find_realm_for_global(global)
 }
 
 thread_local! {
