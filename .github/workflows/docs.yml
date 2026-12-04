@@ -5,7 +5,7 @@ name: Docs
 # The deploy needs the project's deploy key as the ROBODEV_DEPLOY_KEY secret
 # (Robodev project → Connect → Deploy keys); without it the deploy step is skipped.
 # The WPT status pages (/status/wpt.html) are generated from the wpt-results branch (bench/wpt/status-export.mjs),
-# so the site also rebuilds after each passing WPT or WPT full run on main, whose `status` job pushes that branch.
+# so the site also rebuilds after each passing WPT run on main, whose `status` job pushes that branch.
 # (A push to wpt-results itself starts nothing: GitHub reads a push's workflows from the pushed branch, which has none.)
 
 on:
@@ -21,7 +21,7 @@ on:
       - .github/workflows/docs.yml
       - bench/wpt/status-export.mjs
   workflow_run:
-    workflows: [WPT, WPT full]
+    workflows: [WPT]
     types: [completed]
     branches: [main]
   workflow_dispatch:
