@@ -930,7 +930,15 @@ impl Geometry {
         // it: `direction: rtl`, `row-reverse`, `column-reverse`, `wrap-reverse`) scrolls over the
         // overflow on its start side, from the padding box's end edge; one at the start, over
         // the overflow on its end side.
-        let reversed = node.final_layout().scrollable_overflow_rect.is_reversed();
+        let mut reversed = node.final_layout().scrollable_overflow_rect.is_reversed();
+        if node.element_data().is_some_and(|el| el.text_input_data().is_some()) {
+            if let Some(style) = node.primary_styles() {
+                let wm = style.writing_mode;
+                if !wm.is_vertical() && !wm.is_bidi_ltr() {
+                    reversed.x = true;
+                }
+            }
+        }
         // pyro: classic scrollbars: the scrollport is the padding box less the scrollbar gutters.
         let g = node.classic_scrollbars().map(|bars| bars.gutters);
         let g = (

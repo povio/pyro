@@ -50,20 +50,29 @@ impl ElementCx<'_, '_> {
             self.accent_color().unwrap_or_else(|| self.style.clone_color().as_srgb_color())
         };
 
-        let width = self.frame.border_box.width();
-        let height = self.frame.border_box.height();
+        let unrounded = self.node.unrounded_layout().size;
+        let width = (unrounded.width.round() as f64) * self.scale;
+        let height = (unrounded.height.round() as f64) * self.scale;
         let min_dimension = width.min(height);
         let scale = (min_dimension - 4.0).max(0.0) / 16.0;
 
-        let frame = self.frame.border_box.to_rounded_rect(scale * 2.0);
+        let frame = kurbo::Rect::new(0.0, 0.0, width, height).to_rounded_rect(scale * 2.0);
+        let mut coeffs = self.transform.as_coeffs();
+        let transform = if coeffs[1] == 0.0 && coeffs[2] == 0.0 {
+            coeffs[4] = coeffs[4].round();
+            coeffs[5] = coeffs[5].round();
+            Affine::new(coeffs)
+        } else {
+            self.transform
+        };
 
         match type_attr {
             Some("checkbox") => {
-                draw_checkbox(scene, checked, frame, self.transform, accent_color, scale);
+                draw_checkbox(scene, checked, frame, transform, accent_color, scale);
             }
             Some("radio") => {
                 let center = frame.center();
-                draw_radio_button(scene, checked, center, self.transform, accent_color, scale);
+                draw_radio_button(scene, checked, center, transform, accent_color, scale);
             }
             _ => {}
         }
@@ -406,6 +415,11 @@ impl ElementCx<'_, '_> {
             {
                 let min = self.number_attr(local_name!("min")).unwrap_or(0.0);
                 let max = self.number_attr(local_name!("max")).unwrap_or(100.0).max(min);
+                let step = match self.node.attr(local_name!("step")) {
+                    Some(s) if s.eq_ignore_ascii_case("any") => None,
+                    Some(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).or(Some(1.0)),
+                    None => Some(1.0),
+                };
                 if max > min {
                     let tick_color = if dark {
                         Color::from_rgba8(0xb0, 0xb0, 0xb0, 255)
@@ -423,6 +437,14 @@ impl ElementCx<'_, '_> {
                                 .attr(local_name!("value"))
                                 .and_then(|s| s.trim().parse::<f64>().ok())
                                 .filter(|v| v.is_finite() && *v >= min && *v <= max)
+                                .filter(|&v| {
+                                    let Some(step) = step else { return true };
+                                    let d = v - min;
+                                    let q = d / step;
+                                    !q.is_finite()
+                                        || !(step * q.round()).is_finite()
+                                        || (d - step * q.round()).abs() <= step / 2f64.powi(46)
+                                })
                             {
                                 let t_share = (v - min) / (max - min);
                                 let tx = x0 + 8.0 + t_share * (x1 - x0 - 16.0).max(0.0);

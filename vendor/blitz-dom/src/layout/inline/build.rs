@@ -1187,10 +1187,23 @@ fn build_inline_layout_with(
             &mut bidi_scan,
         );
     }
-    // pyro: an `<option>` with a non-empty null-namespace `label` attribute displays that label
-    // instead of its descendant text (HTML § 4.10.10).
+    // pyro: an `<option>` inside a `<select>` with a non-empty null-namespace `label` attribute
+    // displays that label instead of its descendant text (HTML § 4.10.10).
+    let has_select_ancestor = {
+        let mut cur = root_node.parent;
+        let mut found = false;
+        while let Some(pid) = cur {
+            let p = &nodes[pid];
+            if p.element_data().is_some_and(|el| el.name.ns == markup5ever::ns!(html) && el.name.local == local_name!("select")) {
+                found = true;
+                break;
+            }
+            cur = p.parent;
+        }
+        found
+    };
     let option_label_text = root_node.element_data().and_then(|el| {
-        if el.name.ns == markup5ever::ns!(html) && el.name.local == local_name!("option") {
+        if has_select_ancestor && el.name.ns == markup5ever::ns!(html) && el.name.local == local_name!("option") {
             el.attrs()
                 .iter()
                 .find(|a| a.name.ns == markup5ever::ns!() && a.name.local == local_name!("label"))

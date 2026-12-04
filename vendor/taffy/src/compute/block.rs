@@ -1055,6 +1055,8 @@ fn compute_inner(
     // laid out, its layout set (`block_child_is_rendered_legend`).
     let mut content_box_inset = content_box_inset;
     let mut resolved_content_box_inset = resolved_content_box_inset;
+    let mut legend_protrusion: f32 = 0.0;
+    let mut legend_extra: f32 = 0.0;
     let mut rendered_legend: Option<(usize, BlockItem)> = None;
     if let Some(index) = items
         .iter()
@@ -1111,7 +1113,31 @@ fn compute_inner(
             },
         );
         let (margin_top, margin_bottom) = (margin.top.unwrap_or(0.0), margin.bottom.unwrap_or(0.0));
-        let outer_height = output.size.height + margin_top + margin_bottom;
+        let lh = output.size.height;
+        let bt = resolved_border.top;
+        let outer_height = lh + margin_top + margin_bottom;
+        let legend_y_rel = if lh <= bt && outer_height <= bt {
+            (bt - outer_height) / 2.0 + margin_top
+        } else if lh <= bt {
+            if margin_top <= 0.0 && margin_bottom <= 0.0 {
+                (bt - lh) / 2.0
+            } else {
+                margin_top.max(0.0).min(bt - lh)
+            }
+        } else {
+            let mut y = (bt - lh) / 2.0;
+            if margin_top < y {
+                y = margin_top.max(bt - lh);
+            }
+            if y + lh + margin_bottom < bt {
+                y = (bt - lh - margin_bottom).min(0.0);
+            }
+            y
+        };
+        let protrusion = (margin_top - legend_y_rel).max(0.0);
+        let extra = (legend_y_rel + lh + margin_bottom - bt).max(0.0);
+        legend_protrusion = protrusion;
+        legend_extra = extra;
         let free = (inner_width - width - margin_left - margin_right).max(0.0);
         let rtl = direction == Direction::Rtl;
         let justify = legend.justify_self.map(|justify| justify.keyword);
@@ -1134,7 +1160,7 @@ fn compute_inner(
         };
         let location = Point {
             x: resolved_border.left + resolved_padding.left + margin_left + start_offset,
-            y: ((resolved_border.top - outer_height) / 2.0).max(0.0) + margin_top,
+            y: protrusion + legend_y_rel,
         };
         legend.final_layout = Some(Layout {
             order: legend.order,
@@ -1148,9 +1174,8 @@ fn compute_inner(
             margin: Rect { left: margin_left, right: margin_right, top: margin_top, bottom: margin_bottom },
         });
         legend.oof_candidates = output.oof_candidates.take();
-        let extra = (outer_height - resolved_border.top).max(0.0);
-        content_box_inset.top += extra;
-        resolved_content_box_inset.top += extra;
+        content_box_inset.top += protrusion + extra;
+        resolved_content_box_inset.top += protrusion + extra;
         // pyro: with a definite block size, the legend's spill past the border comes out of the
         // content box (HTML § 15.3.13): percentage heights in the content resolve against what is
         // left of it, at least zero (WPT `fieldset-block-size`). Its items were resolved without it.
@@ -1214,8 +1239,16 @@ fn compute_inner(
             .max(block_ctx.floated_content_height_contribution() + resolved_content_box_inset.bottom);
     }
 
+    let adjust_fieldset_h = |h: f32| {
+        if legend_protrusion > 0.0 || legend_extra > 0.0 {
+            legend_protrusion + (h - legend_extra).max(padding_border_size.height)
+        } else {
+            h
+        }
+    };
     let container_outer_height = known_dimensions
         .height
+        .map(adjust_fieldset_h)
         .unwrap_or_else(|| match ratio_height(container_outer_width) {
             // pyro: the ratio's height, or the content's when that is taller and `min-height` is
             // `auto` (never past `max-height`).
@@ -1225,11 +1258,11 @@ fn compute_inner(
                     Some(function) => function.apply(intrinsic_outer_height, parent_size.height, |val, size, percent| tree.resolve_size_calculation(val, size, percent)),
                     None => intrinsic_outer_height,
                 };
-                height.max(content.maybe_min(max_size.height))
+                height.max(content.maybe_min(max_size.height.map(adjust_fieldset_h)))
             }
             Some(height) => height,
             None if inputs.sizing_mode == SizingMode::ContentSize => intrinsic_outer_height,
-            None => intrinsic_outer_height.maybe_clamp(min_size.height, max_size.height),
+            None => intrinsic_outer_height.maybe_clamp(min_size.height.map(adjust_fieldset_h), max_size.height.map(adjust_fieldset_h)),
         });
     let container_outer_height = if inputs.sizing_mode == SizingMode::InherentSize {
         let (min_keyword, max_keyword) = height_keywords;
@@ -1284,6 +1317,9 @@ fn compute_inner(
         inline_last_baseline = inline_last_baseline.map(|baseline| baseline + group_offset);
         dominant_baselines = dominant_baselines.map(|b| b.map(|baseline| baseline + group_offset));
         for item in items.iter_mut() {
+            if tree.block_child_is_rendered_legend(item.node_id) {
+                continue;
+            }
             if let Some(layout) = item.final_layout.as_mut() {
                 layout.location.y += group_offset;
             }
