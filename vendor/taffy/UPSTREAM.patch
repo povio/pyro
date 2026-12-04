@@ -5706,10 +5706,10 @@ index 037a2d1c..aab051a4 100644
      tracks.last_mut().unwrap().collapse();
 diff --git a/src/compute/grid/masonry.rs b/src/compute/grid/masonry.rs
 new file mode 100644
-index 00000000..aff0ec81
+index 00000000..1a897b1e
 --- /dev/null
 +++ b/src/compute/grid/masonry.rs
-@@ -0,0 +1,1752 @@
+@@ -0,0 +1,1757 @@
 +//! pyro: grid lanes layout (css-grid-3, "masonry"; <https://drafts.csswg.org/css-grid-3/>).
 +//!
 +//! A grid lanes container has tracks in one axis (the grid axis), which are sized as a grid's are, but with
@@ -7180,8 +7180,13 @@ index 00000000..aff0ec81
 +
 +    let areas =
 +        name_resolver.populate_detailed_line_resolvers(&mut detailed_row_line_names, &mut detailed_column_line_names);
-+    let detailed_items: Vec<DetailedGridItemsInfo> =
-+        lane_items.iter().map(|lane_item| DetailedGridItemsInfo::from_grid_item(&lane_item.item)).collect();
++    let detailed_items: Vec<DetailedGridItemsInfo> = lane_items
++        .iter_mut()
++        .map(|lane_item| {
++            resolve_item_track_indexes(core::slice::from_mut(&mut lane_item.item), col_counts, row_counts);
++            DetailedGridItemsInfo::from_grid_item(&lane_item.item)
++        })
++        .collect();
 +    let (columns, rows) = match gaxis {
 +        AbsoluteAxis::Horizontal => (g_tracks, s_tracks),
 +        AbsoluteAxis::Vertical => (s_tracks, g_tracks),

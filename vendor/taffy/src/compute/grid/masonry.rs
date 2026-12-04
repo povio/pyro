@@ -1468,8 +1468,13 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
 
     let areas =
         name_resolver.populate_detailed_line_resolvers(&mut detailed_row_line_names, &mut detailed_column_line_names);
-    let detailed_items: Vec<DetailedGridItemsInfo> =
-        lane_items.iter().map(|lane_item| DetailedGridItemsInfo::from_grid_item(&lane_item.item)).collect();
+    let detailed_items: Vec<DetailedGridItemsInfo> = lane_items
+        .iter_mut()
+        .map(|lane_item| {
+            resolve_item_track_indexes(core::slice::from_mut(&mut lane_item.item), col_counts, row_counts);
+            DetailedGridItemsInfo::from_grid_item(&lane_item.item)
+        })
+        .collect();
     let (columns, rows) = match gaxis {
         AbsoluteAxis::Horizontal => (g_tracks, s_tracks),
         AbsoluteAxis::Vertical => (s_tracks, g_tracks),
