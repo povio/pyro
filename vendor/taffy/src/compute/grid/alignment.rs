@@ -116,6 +116,7 @@ pub(super) fn align_and_position_item(
     // pyro: the axes in which the item is a subgrid (`GridItem::subgrid`): it fills its area there
     subgrid: Size<bool>,
     direction: Direction,
+    flow_reversed: Size<bool>,
     #[cfg(feature = "content_size")] padding_box_inset: Rect<f32>,
     #[cfg(feature = "content_size")] overflow_container: &ScrollableOverflowContainer,
     bubbled_candidates: &mut OofCandidates,
@@ -145,16 +146,33 @@ pub(super) fn align_and_position_item(
     // writing-mode-relative self-start/self-end keywords against the item's own direction.
     // The horizontal axis is the inline axis (Taffy only supports horizontal-tb); the vertical
     // (block) axis resolves them to plain start/end.
+    let resolve_flow = |alignment: AlignSelf, reversed: bool| match alignment.keyword {
+        AlignItemsKeyword::FlowStart | AlignItemsKeyword::FlexStart => AlignSelf {
+            keyword: if reversed { AlignItemsKeyword::End } else { AlignItemsKeyword::Start },
+            safety: alignment.safety,
+        },
+        AlignItemsKeyword::FlowEnd | AlignItemsKeyword::FlexEnd => AlignSelf {
+            keyword: if reversed { AlignItemsKeyword::Start } else { AlignItemsKeyword::End },
+            safety: alignment.safety,
+        },
+        _ => alignment,
+    };
     let item_direction = style.direction();
-    let justify_self = style.justify_self().unwrap_or(container_alignment_styles.horizontal).resolve_self_relative(
-        item_direction,
-        direction,
-        true,
+    let justify_self = resolve_flow(
+        style.justify_self().unwrap_or(container_alignment_styles.horizontal).resolve_self_relative(
+            item_direction,
+            direction,
+            true,
+        ),
+        flow_reversed.width,
     );
-    let align_self = style.align_self().unwrap_or(container_alignment_styles.vertical).resolve_self_relative(
-        item_direction,
-        direction,
-        false,
+    let align_self = resolve_flow(
+        style.align_self().unwrap_or(container_alignment_styles.vertical).resolve_self_relative(
+            item_direction,
+            direction,
+            false,
+        ),
+        flow_reversed.height,
     );
 
     let position = style.position();
@@ -693,6 +711,7 @@ pub(super) fn align_item_within_area(
         // fallbacks of an item that takes no part in baseline alignment.
         AlignItemsKeyword::Start
         | AlignItemsKeyword::FlexStart
+        | AlignItemsKeyword::FlowStart
         | AlignItemsKeyword::Baseline
         | AlignItemsKeyword::Stretch => {
             if direction.is_rtl() {
@@ -701,7 +720,7 @@ pub(super) fn align_item_within_area(
                 resolved_margin.start
             }
         }
-        AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd | AlignItemsKeyword::LastBaseline => {
+        AlignItemsKeyword::End | AlignItemsKeyword::FlexEnd | AlignItemsKeyword::FlowEnd | AlignItemsKeyword::LastBaseline => {
             if direction.is_rtl() {
                 resolved_margin.start
             } else {

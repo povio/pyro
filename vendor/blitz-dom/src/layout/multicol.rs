@@ -2805,7 +2805,7 @@ pub(crate) fn uses_anonymous_content_box(node: &Node) -> bool {
 
 pub(crate) fn has_multicol_content_box(node: &Node) -> bool {
     uses_anonymous_content_box(node) && node.primary_styles().is_some_and(|style| {
-        style.get_column().is_multicol() && !matches!(style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::None | DisplayInside::Contents)
+        style.get_column().is_multicol() && !matches!(style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes | DisplayInside::None | DisplayInside::Contents)
     })
 }
 
@@ -3029,7 +3029,7 @@ impl BaseDocument {
             }
         };
         let display_inside = node.primary_styles().map(|s| s.clone_display().inside());
-        let is_flex_or_grid = matches!(display_inside, Some(DisplayInside::Flex | DisplayInside::Grid));
+        let is_flex_or_grid = matches!(display_inside, Some(DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes));
         let children_ref = node.layout_children.borrow();
         let Some(children) = children_ref.as_deref() else { return false };
         if is_flex_or_grid {
@@ -3767,6 +3767,14 @@ impl BaseDocument {
         let Some(children) = children.as_deref() else {
             return;
         };
+        let (first_spanner, last_spanner) = if container_content_top.is_some() && found.container == Some(parent) {
+            (
+                children.iter().position(|&id| self.is_column_spanner_of(parent, id)),
+                children.iter().rposition(|&id| self.is_column_spanner_of(parent, id)),
+            )
+        } else {
+            (None, None)
+        };
         // The previous in-flow block's border-box bottom and bottom margin.
         let mut previous: Option<(f32, f32)> = None;
         // pyro: the previous in-flow block has `break-after: avoid`; where a break avoided after it
@@ -4071,7 +4079,11 @@ impl BaseDocument {
                     if layout.scrollable_overflow_rect.bottom() > layout.size.height + EPSILON && layout.size.height > EPSILON {
                         found.constrained_end = Some(found.constrained_end.map_or(child_bottom, |e| e.min(child_bottom)));
                     }
-                    crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, trims));
+                    let child_trims = (
+                        trims.0 && first_spanner.is_none_or(|s| child_index < s),
+                        trims.1 && last_spanner.is_none_or(|s| child_index > s),
+                    );
+                    crate::util::ensure_stack(|| self.collect_breaks(child_id, child_top, found, None, child_trims));
                     if found.parallel_break_after {
                         if parallel_ends.get(child_index).is_some_and(|&end| end > child_bottom + EPSILON) {
                             next_parallel_break = true;
@@ -5512,7 +5524,7 @@ fn fragmentable_flex_or_grid(node: &crate::Node, style: &ComputedValues) -> bool
     if parent_vertical.is_some_and(|vertical| vertical != style.writing_mode.is_vertical()) {
         return false;
     }
-    matches!(style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid)
+    matches!(style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes)
 }
 
 /// pyro: whether monolithic `node` is held whole by a column it is taller than: a scroll

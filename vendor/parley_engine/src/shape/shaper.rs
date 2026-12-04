@@ -673,7 +673,7 @@ fn shape_segment(
 
         let mut run_features;
         let mut plan_features;
-        let (run_features, plan_features) = match &trim {
+        let (mut run_features_slice, mut plan_features_slice) = match &trim {
             Some(trim) if trim.trimmed().next().is_some() => {
                 let halt = harfrust::Tag::new(b"halt");
                 run_features = features.to_vec();
@@ -691,6 +691,27 @@ fn shape_segment(
             }
             _ => (features, features),
         };
+        let mut vkrn_run_features;
+        let mut vkrn_plan_features;
+        if options.vertical_upright && !segment.bidi_level.is_rtl() {
+            let kern = harfrust::Tag::new(b"kern");
+            let vkrn = harfrust::Tag::new(b"vkrn");
+            let has_vkrn = run_features_slice.iter().any(|f| f.tag == vkrn);
+            let kern_val = run_features_slice.iter().rev().find(|f| f.tag == kern).map(|f| f.value);
+            vkrn_run_features = run_features_slice.to_vec();
+            vkrn_plan_features = plan_features_slice.to_vec();
+            if !has_vkrn {
+                let vkrn_feat = harfrust::Feature::new(vkrn, kern_val.unwrap_or(1), ..);
+                vkrn_run_features.push(vkrn_feat);
+                vkrn_plan_features.push(vkrn_feat);
+            }
+            let kern_off = harfrust::Feature::new(kern, 0, ..);
+            vkrn_run_features.push(kern_off);
+            vkrn_plan_features.push(kern_off);
+            run_features_slice = &vkrn_run_features[..];
+            plan_features_slice = &vkrn_plan_features[..];
+        }
+        let (run_features, plan_features) = (run_features_slice, plan_features_slice);
 
         // pyro: an upright item in a font with vertical metrics, shaped top to bottom too.
         let vertical = (options.vertical_upright && !segment.bidi_level.is_rtl())
@@ -798,7 +819,7 @@ fn shape_segment(
             let ch = match ch {
                 // pyro: and so are the line and paragraph separators, which CSS displays as a
                 // space (WPT css-fonts `separators`): in the space's font, not a fallback's.
-                '\t' | '\u{a0}' | '\u{2028}' | '\u{2029}' => ' ',
+                '\t' | '\r' | '\u{a0}' | '\u{2028}' | '\u{2029}' => ' ',
                 '\u{0}'..='\u{8}' | '\u{b}' | '\u{c}' | '\u{e}'..='\u{1f}' | '\u{7f}'..='\u{84}' | '\u{86}'..='\u{9f}' => '\u{FFFF}',
                 ch => ch,
             };
@@ -903,10 +924,19 @@ fn shape_segment(
             }
             continue;
         }
-        let joined = pending_joiner.take();
-        if let Some((_, held)) = &joined {
-            grapheme.byte_range.start = held.byte_range.start;
-            grapheme.char_range.start = held.char_range.start;
+        if let Some((held_font, held)) = pending_joiner.take() {
+            if text[grapheme.byte_range.clone()].chars().next().is_some_and(char::is_whitespace) {
+                match &mut run {
+                    Some((_, run_range)) => {
+                        run_range.byte_range.end = held.byte_range.end;
+                        run_range.char_range.end = held.char_range.end;
+                    }
+                    None => run = Some((held_font, held)),
+                }
+            } else {
+                grapheme.byte_range.start = held.byte_range.start;
+                grapheme.char_range.start = held.char_range.start;
+            }
         }
 
         // pyro: Blink shapes word by word (a space or no-break space alone, each word between
@@ -1137,7 +1167,7 @@ fn vertical_positions(
         #[expect(clippy::cast_possible_truncation, reason = "Deferred")]
         for (i, ch) in run_text.chars().enumerate() {
             let ch = match ch {
-                '\t' | '\u{a0}' | '\u{2028}' | '\u{2029}' => ' ',
+                '\t' | '\r' | '\u{a0}' | '\u{2028}' | '\u{2029}' => ' ',
                 ch => ch,
             };
             buffer.add(ch, i as u32);

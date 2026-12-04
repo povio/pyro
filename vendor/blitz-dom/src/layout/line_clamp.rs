@@ -99,7 +99,7 @@ impl LayoutPassState<'_> {
             .map(|block_size| block_size - padding.bottom - border.bottom);
         let content_top = padding.top + border.top;
         let root_width = output.size.width - padding.left - padding.right - border.left - border.right;
-        let found = self.find_clamp_line(root, spec.lines, limit, content_top, root_width);
+        let found = self.find_clamp_line(root, spec.lines, limit, padding.bottom, content_top, root_width);
         self.nodes[root].flags.set(NodeFlags::CLAMPS_LINES, found.is_some());
         let Some((bottom, block)) = found else { return };
         // pyro: the blocks the clamp line is in end after it (CSS Overflow 4 § 5.4: the content
@@ -169,7 +169,7 @@ impl LayoutPassState<'_> {
 
     /// Forgets the clamp a box that no longer clamps its lines left on them.
     pub(crate) fn unclamp_lines(&mut self, root: NodeId) {
-        self.find_clamp_line(root, u32::MAX, None, 0.0, 0.0);
+        self.find_clamp_line(root, u32::MAX, None, 0.0, 0.0, 0.0);
         self.nodes[root].flags.remove(NodeFlags::CLAMPS_LINES);
     }
 
@@ -184,6 +184,7 @@ impl LayoutPassState<'_> {
         root: NodeId,
         max_lines: u32,
         limit: Option<f32>,
+        padding_bottom: f32,
         content_top: f32,
         root_width: f32,
     ) -> Option<(f32, NodeId)> {
@@ -279,6 +280,11 @@ impl LayoutPassState<'_> {
                         })
                 };
                 let bottoms: Vec<f32> = (0..lines).map(|index| line_bottom(index)).collect();
+                let ann_under: Vec<f32> = (0..lines)
+                    .map(|index| {
+                        text_layout.layout.get(index as usize).map_or(0.0, |line| line.metrics().annotation_overflow[1] / scale)
+                    })
+                    .collect();
                 let _ = line_bottom;
                 drop(root_style);
                 // pyro: the bottom each line would have as the clamp line laid out again with root
@@ -297,8 +303,13 @@ impl LayoutPassState<'_> {
                     if let Some(limit) = limit {
                         let end_of = |this: &Self, bottom: f32| if id == root { bottom } else { this.clamp_point_end(root, id, bottom, 0.0) };
                         let last_fit = (0..kept).rfind(|&index| {
-                            end_of(self, bottoms[index as usize]) <= limit + 0.01
-                                || relaid[index as usize].is_some_and(|b| end_of(self, b) <= limit + 0.01)
+                            let i = index as usize;
+                            let end = end_of(self, bottoms[i]);
+                            // (Under-line annotations such as ruby `<rt>` may overflow into the
+                            // root's bottom padding: WPT css-overflow `line-clamp-auto-with-ruby-005`.)
+                            let ann = ann_under[i].min(padding_bottom);
+                            end - ann <= limit + 0.01
+                                || relaid[i].is_some_and(|b| end_of(self, b) <= limit + 0.01)
                         });
                         kept = last_fit.map_or(0, |index| index + 1);
                     }
@@ -668,7 +679,17 @@ impl LayoutPassState<'_> {
             let after = y == f32::NEG_INFINITY
                 || self.nodes[block].data.downcast_element().and_then(|el| el.inline_layout_data.as_ref()).is_some_and(|text| {
                     let kept = text.clamp.as_ref().map_or(0, |c| c.lines as usize);
-                    let start = text.text_nodes.iter().filter(|(node, _)| is_inside(*node)).map(|(_, range)| range.start).min();
+                    // (The first character of the inline's text that is not white space: the node's
+                    // range may start with the space that belongs to the text before it.)
+                    let start = text
+                        .text_nodes
+                        .iter()
+                        .filter(|(node, _)| is_inside(*node))
+                        .map(|(_, range)| {
+                            let slice = text.text.get(range.clone()).unwrap_or("");
+                            range.start + (slice.len() - slice.trim_start_matches(' ').len())
+                        })
+                        .min();
                     text.layout.lines().enumerate().any(|(index, line)| {
                         let top = text.line_box_top + line.metrics().block_min_coord / scale;
                         let starts_here = match start {

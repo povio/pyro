@@ -219,7 +219,7 @@ impl BaseDocument {
         let reorder = damage_from_children.contains(REORDER_CHILDREN)
             && matches!(
                 self.nodes[node_id].display_constructed_as().inside(),
-                DisplayInside::Flex | DisplayInside::Grid
+                DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
             );
         damage_from_children.remove(REORDER_CHILDREN);
 
@@ -1033,14 +1033,18 @@ impl BaseDocument {
         });
         let wanted_options = wanted.as_ref().map(|(_, _, options)| options.clone()).unwrap_or_default();
         let wanted = wanted.map(|(url, density, _)| (url, density));
-        // pyro: one gradient: the element shows it, as an image without a natural size.
+        // pyro: one gradient or `cross-fade()`: the element shows it.
         let gradient = node.primary_styles().is_some_and(|style| crate::util::content_gradient(&style).is_some())
             && matches!(element.special_data, SpecialElementData::None)
             && !crate::layout::replaced::is_replaced_element(&element.name.local);
-        if element.content_gradient != gradient {
+        let cross_fade = node.primary_styles().is_some_and(|style| crate::util::content_cross_fade(&style).is_some())
+            && matches!(element.special_data, SpecialElementData::None)
+            && !crate::layout::replaced::is_replaced_element(&element.name.local);
+        if element.content_gradient != gradient || element.content_cross_fade != cross_fade {
             let node = &mut self.nodes[node_id];
             let element = node.element_data_mut().unwrap();
             element.content_gradient = gradient;
+            element.content_cross_fade = cross_fade;
             node.clear_layout_cache();
             node.insert_damage(ALL_DAMAGE);
             node.mark_damaged();
@@ -1089,6 +1093,7 @@ impl BaseDocument {
             self.flush_image_layers_from_style(node_id, ImageLayerKind::ListStyle);
             self.flush_image_layers_from_style(node_id, ImageLayerKind::Shape);
             self.flush_image_layers_from_style(node_id, ImageLayerKind::Cursor);
+            self.flush_image_layers_from_style(node_id, ImageLayerKind::ContentCrossFade);
             self.flush_content_image(node_id);
             #[cfg(feature = "svg")]
             self.flush_svg_references_from_style(node_id);
@@ -1237,6 +1242,9 @@ impl BaseDocument {
 
         let border_sources = border_image_sources(&style);
         let cursor_sources = cursor_images(&style);
+        let cross_fade_sources = crate::util::content_cross_fade(&style)
+            .map(std::slice::from_ref)
+            .unwrap_or(&[]);
         let (style_images, elem_images): (&[style::values::computed::Image], _) = match kind {
             ImageLayerKind::Background => (
                 &style.get_background().background_image.0,
@@ -1251,12 +1259,15 @@ impl BaseDocument {
             ),
             ImageLayerKind::Shape => (shape_image(&style), &mut elem.shape_images),
             ImageLayerKind::Cursor => (&cursor_sources[..], &mut elem.cursor_images),
+            ImageLayerKind::ContentCrossFade => (cross_fade_sources, &mut elem.content_cross_fade_images),
         };
 
         // pyro: the layers' images, then the `url()`s of their `cross-fade()`s (`image_slots`); a
         // `filter()` image loads the image it filters.
         let slots = match kind {
-            ImageLayerKind::Background | ImageLayerKind::Mask => crate::util::image_slots(style_images),
+            ImageLayerKind::Background | ImageLayerKind::Mask | ImageLayerKind::ContentCrossFade => {
+                crate::util::image_slots(style_images)
+            }
             _ => style_images.iter().map(crate::util::unfiltered_image).collect(),
         };
         let len = slots.len();

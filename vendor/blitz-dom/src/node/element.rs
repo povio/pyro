@@ -171,6 +171,9 @@ pub struct ElementData {
     /// pyro: this box (an element or a `::before`/`::after`) shows the gradient its `content` is
     /// in place of content, as an image without a natural size (`util::content_gradient`).
     pub content_gradient: bool,
+    /// pyro: this box shows the `cross-fade()` image its `content` is in place of content.
+    pub content_cross_fade: bool,
+    pub content_cross_fade_images: ThinVec<Option<ImageResourceData>>,
     /// pyro: an ordinary MathML fraction's bar, as its last layout placed it: its top (from the
     /// border box's top) and thickness, CSS px (`layout::math`). `None` without one.
     pub math_fraction_bar: Option<[f32; 2]>,
@@ -555,6 +558,8 @@ impl Clone for ElementData {
             image_broken: self.image_broken,
             image_failed: self.image_failed,
             content_gradient: self.content_gradient,
+            content_cross_fade: self.content_cross_fade,
+            content_cross_fade_images: self.content_cross_fade_images.clone(),
             math_fraction_bar: None,
             math_radical: None,
             math_stretch: None,
@@ -711,6 +716,8 @@ impl ElementData {
             image_broken: false,
             image_failed: false,
             content_gradient: false,
+            content_cross_fade: false,
+            content_cross_fade_images: ThinVec::new(),
             math_fraction_bar: None,
             math_radical: None,
             math_stretch: None,

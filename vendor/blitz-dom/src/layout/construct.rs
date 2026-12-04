@@ -1354,7 +1354,7 @@ fn collect_layout_children_with_wrap(
             // parent, recursing only through nested contents nodes.
             push_hoisted_children_and_pseudos(doc, container_node_id, out, wrap);
         }
-        DisplayInside::Flex | DisplayInside::Grid => {
+        DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes => {
             // ::before/::after pseudos must be checked too: a pseudo with
             // display:contents hoists its text content into the container.
             let container = &doc.nodes[container_node_id];
@@ -1729,15 +1729,21 @@ fn sync_generated_children(
     pe_style: &style::servo_arc::Arc<style::properties::ComputedValues>,
     pieces: &[Piece],
 ) -> bool {
-    // pyro: a `content` that is one gradient makes the pseudo-element's box replaced by it.
+    // pyro: a `content` that is one gradient or `cross-fade()` makes the pseudo-element's box replaced by it.
     let gradient = crate::util::content_gradient(pe_style).is_some();
+    let cross_fade = crate::util::content_cross_fade(pe_style).is_some();
     let gradient_changed = doc.nodes[pe_node_id].element_data_mut().is_some_and(|element| {
-        let changed = element.content_gradient != gradient;
+        let changed = element.content_gradient != gradient || element.content_cross_fade != cross_fade;
         element.content_gradient = gradient;
+        element.content_cross_fade = cross_fade;
         changed
     });
+    if cross_fade {
+        doc.flush_image_layers_from_style(pe_node_id, crate::util::ImageLayerKind::ContentCrossFade);
+    }
     if gradient_changed {
         doc.nodes[pe_node_id].clear_layout_cache();
+        doc.nodes[pe_node_id].update_layout_styles();
     }
     let same = {
         let children = &doc.nodes[pe_node_id].children;
@@ -2655,6 +2661,24 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
             layout.break_all_lines(None);
             (Box::new(layout), text)
         });
+    let scale = doc.viewport.scale();
+    let emphasis = {
+        let mut font_ctx = doc.font_ctx.lock().unwrap();
+        super::inline::build::marker_emphasis(&doc.nodes, &mut doc.layout_ctx, &mut font_ctx, scale, input_element_id)
+    };
+    if let Some(ann) = &emphasis {
+        let height = ann.layout.lines().next().map_or(0.0, |line| {
+            let m = line.metrics();
+            (m.content_block_max_coord - m.content_block_min_coord) / scale
+        });
+        if height > 0.0 {
+            if ann.under {
+                parley_style.annotation_space.under = height;
+            } else {
+                parley_style.annotation_space.over = height;
+            }
+        }
+    }
     let node = &mut doc.nodes[input_element_id];
     let is_focussed = node.is_focussed();
     let element = &mut node.data.downcast_element_mut().unwrap();
@@ -2678,6 +2702,7 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
     // pyro: a textarea's placeholder is broken into lines at its width by layout.
     text_input_data.placeholder = placeholder;
     text_input_data.ellipsis = ellipsis;
+    text_input_data.emphasis = emphasis;
     let editor = &mut text_input_data.editor;
     editor.set_scale(doc.viewport.scale_f64() as f32);
     editor.set_width(None);
@@ -2701,6 +2726,7 @@ fn create_text_editor(doc: &mut BaseDocument, input_element_id: NodeId, is_multi
         parley_style.white_space_collapse,
     ));
     styles.insert(StyleProperty::Brush(parley_style.brush));
+    styles.insert(StyleProperty::AnnotationSpace(parley_style.annotation_space));
     editor.set_alignment(alignment);
     editor.set_base_direction(base_direction);
 

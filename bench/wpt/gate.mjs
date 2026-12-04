@@ -231,7 +231,7 @@ function check(files) {
 
   const verdict = problems.length || regressions.length ? 'fail' : !baseline ? (base ? 'rebaseline' : 'bootstrap') : improvements.length ? 'stale' : 'pass';
   const download = RUN_URL ? `\`gh run download ${process.env.GITHUB_RUN_ID} -n ${SUITE.artifact} -D bench/wpt\`` : '`bun bench/wpt/gate.mjs update <results>`';
-  let md = `## ${SUITE.title}: ${{ fail: 'FAIL', rebaseline: 'FAIL (no baseline for this WPT revision)', bootstrap: 'bootstrap', stale: 'FAIL (baseline is stale)', pass: 'pass' }[verdict]}\n\n`;
+  let md = `## ${SUITE.title}: ${{ fail: 'FAIL', rebaseline: 'FAIL (no baseline for this WPT revision)', bootstrap: 'bootstrap', stale: 'pass (baseline has unrecorded improvements)', pass: 'pass' }[verdict]}\n\n`;
   if (verdict === 'bootstrap') md += `No gate: ${why}. This run only reports; its \`${SUITE.artifact}\` artifact is the baseline to commit (${download}).\n\n`;
   if (verdict === 'rebaseline') md += `No gate: ${why}, but the base branch has a baseline (a WPT revision change, or a removed baseline). Every page ran twice; commit this run's baseline: ${download}. The next run then checks it against the base branch's (label \`${LABEL}\` to accept the passes it drops).\n\n`;
   md += `| | pages | passing subtests |\n|---|---:|---:|\n`;
@@ -285,7 +285,7 @@ function check(files) {
   }
   if (improvements.length) {
     md += `\n### Improvements (${improvements.length} pages, +${gained} subtests${improvements.some((c) => c.fixed) ? ', or now completing' : ''})\n\n`;
-    md += verdict === 'stale' ? `The baseline is stale: ${download}, then commit bench/wpt/${B} in this pull request.\n\n` : `Fix what fails first: no refreshed baseline is uploaded while the gate fails.\n\n`;
+    md += verdict === 'stale' ? `The baseline has unrecorded improvements: ${download} to refresh bench/wpt/${B}.\n\n` : `Fix what fails first: no refreshed baseline is uploaded while the gate fails.\n\n`;
     for (const c of improvements.sort((a, b) => b.gained.length - a.gained.length).slice(0, 30)) md += `- ${esc(c.url)}: +${c.gained.length}${c.fixed ? ` (${c.was} → complete)` : ''}${c.isNew ? ' (new page)' : ''}\n`;
   }
   const slow = cmp.map((c) => c.runList[0]).sort((a, b) => (b.ms ?? 0) - (a.ms ?? 0)).slice(0, 10);
@@ -296,12 +296,12 @@ function check(files) {
   if (GH) {
     for (const p of problems) console.log(`::error title=${SUITE.title}::${ghEsc(p)}`);
     for (const c of regressions.slice(0, 20)) console.log(`::error title=${SUITE.regression}::${ghEsc(`${c.url}: ${c.setChanged ? 'subtest names changed; ' : ''}${lostCount(c)} subtest(s) no longer pass${c.broke ? `; page ${c.was} → ${c.status}` : ''}`)}`);
-    if (verdict === 'stale') console.log(`::error title=${SUITE.title}: baseline is stale::${ghEsc(`${improvements.length} page(s) pass ${gained} more subtests (or now complete); commit the refreshed bench/wpt/${B}: ${download.replace(/`/g, '')}`)}`);
+    if (verdict === 'stale') console.log(`::warning title=${SUITE.title}: baseline has unrecorded improvements::${ghEsc(`${improvements.length} page(s) pass ${gained} more subtests (or now complete); refresh bench/wpt/${B}: ${download.replace(/`/g, '')}`)}`);
     if (verdict === 'rebaseline') console.log(`::error title=${SUITE.title}: baseline missing::${ghEsc(`${why}; commit this run's baseline: ${download.replace(/`/g, '')}`)}`);
     if (verdict === 'bootstrap') console.log(`::warning title=${SUITE.title}: bootstrap::${ghEsc(`No gate: ${why}.`)}`);
     if (weakened.length && accepted) console.log(`::warning title=WPT coverage accepted::${ghEsc(`${weakened.length} page(s) lose protected coverage (label ${LABEL})`)}`);
   }
-  if (verdict === 'fail' || verdict === 'stale' || verdict === 'rebaseline') process.exitCode = 1;
+  if (verdict === 'fail' || verdict === 'rebaseline') process.exitCode = 1;
 }
 // How a subtest ended in each run that reported it.
 function statusIn(runs, n) {

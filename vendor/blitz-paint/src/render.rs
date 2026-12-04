@@ -1329,9 +1329,17 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                 || element.and_then(|e| e.sub_doc_data()).is_some()
                 || element.and_then(|e| e.text_input_data()).is_some()
                 || contain_paint
-                // pyro: `overflow` on `body` is the viewport's, not body's.
-                || ((!matches!(box_style.overflow_x, Overflow::Visible)
-                    || !matches!(box_style.overflow_y, Overflow::Visible))
+                // pyro: `overflow` on `body` is the viewport's, not body's; on a table, `auto`
+                // and `scroll` behave as `visible` (CSS 2.1 Errata s.11.1.1b).
+                || ((if element.is_some_and(|e| {
+                    matches!(e.special_data, blitz_dom::node::SpecialElementData::TableRoot(_))
+                }) {
+                    matches!(box_style.overflow_x, Overflow::Hidden | Overflow::Clip)
+                        || matches!(box_style.overflow_y, Overflow::Hidden | Overflow::Clip)
+                } else {
+                    !matches!(box_style.overflow_x, Overflow::Visible)
+                        || !matches!(box_style.overflow_y, Overflow::Visible)
+                })
                     && !svg
                     // pyro: the UA sheet's `overflow: clip` of an `<img>`, `<video>` or
                     // `<canvas>` cuts its replaced content (`draw_image`), not its box: one
@@ -1818,6 +1826,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         self.flow_phase.set(FlowPhase::All);
                         cx.draw_paint_child(scene, child_id, cx.transform, child_clip_rect);
                     }
+                    if !hidden && cx.outline_line().is_some() {
+                        self.deferred_outlines.set(true);
+                    }
                 }
                 FlowPhase::Outline if !hidden => cx.draw_outline(scene),
                 _ => {}
@@ -1865,6 +1876,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             if phase == FlowPhase::Foreground {
                 cx.draw_marker(scene, content_position);
                 cx.draw_inline_layout(scene, content_position);
+                if cx.outline_line().is_some() {
+                    self.deferred_outlines.set(true);
+                }
             }
             cx.draw_flow_children(scene, cx.transform, child_clip_rect, phase);
             cx.transform = unscrolled;
@@ -2488,6 +2502,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         }
                         cx.draw_selection_tint(scene);
                         cx.draw_content_gradient(scene);
+                        cx.draw_content_cross_fade(scene);
                     }
                     cx.draw_math_fraction_bar(scene);
                     cx.draw_math_radical(scene);
@@ -3423,9 +3438,6 @@ fn plain_rounded_corners_contain(node: &Node, x: f64, y: f64) -> Option<bool> {
 fn canvas_background_source(dom: &BaseDocument) -> Option<NodeId> {
     let root = dom.try_root_element()?;
     let root_style = root.primary_styles()?;
-    if root_style.get_box().display.is_none() {
-        return None;
-    }
     let has_background = |style: &ComputedValues| {
         let background = style.get_background();
         background
@@ -3439,6 +3451,9 @@ fn canvas_background_source(dom: &BaseDocument) -> Option<NodeId> {
                 .alpha
                 > 0.0
     };
+    if root_style.get_box().display.is_none() {
+        return has_background(&root_style).then_some(root.id);
+    }
     let contained = |style: &ComputedValues| !style.get_box().used_containment().is_empty();
     // pyro: a root its `content: url()` replaces renders no `body` (WPT css-content
     // `element-replacement-root-canvas-bg-from-body`).
@@ -4814,8 +4829,36 @@ impl ElementCx<'_, '_> {
         let [a, b, c, d, tx, ty] = transform.as_coeffs();
         let translation_only = a == 1.0 && b == 0.0 && c == 0.0 && d == 1.0;
         let scale = self.scale as f32;
+        // pyro: inline box fragments past the clamp line's ellipsis are not painted (e.g.
+        // hanging white space in WPT css-overflow `line-clamp/block-ellipsis-032`).
+        let clamp_truncation = text_layout.clamp.as_ref().and_then(|clamp| {
+            let line_index = clamp.lines.checked_sub(1)? as usize;
+            let line = text_layout.layout.get(line_index)?;
+            let width = self.frame.content_box.width() as f32;
+            let rtl = line.is_rtl();
+            let wraps = self.style.get_inherited_text().text_wrap_mode == style::values::computed::TextWrapMode::Wrap;
+            let scrolled = self.node.scroll_offset().x as f32 * scale;
+            line_truncation_scrolled(text_layout, &line, line_index, scale, width, wraps, scrolled)
+                .map(|trunc| (line_index, trunc.x, rtl))
+        });
         for index in order {
             let fragment = &fragments[index];
+            let (mut frag_x0, mut frag_x1) = (fragment.x0, fragment.x1);
+            if let Some((trunc_line, trunc_x, line_rtl)) = clamp_truncation
+                && fragment.line == trunc_line
+            {
+                if !line_rtl {
+                    if frag_x0 >= trunc_x - 0.01 {
+                        continue;
+                    }
+                    frag_x1 = frag_x1.min(trunc_x);
+                } else {
+                    if frag_x1 <= trunc_x + 0.01 {
+                        continue;
+                    }
+                    frag_x0 = frag_x0.max(trunc_x);
+                }
+            }
             let Some(node) = dom.get_node(fragment.node) else {
                 continue;
             };
@@ -4967,9 +5010,9 @@ impl ElementCx<'_, '_> {
             };
             drop(style);
             let rect = Rect::new(
-                fragment.x0 as f64,
+                frag_x0 as f64,
                 (fragment.top - (border.top + padding.top) * scale) as f64,
-                fragment.x1 as f64,
+                frag_x1 as f64,
                 (fragment.bottom + (border.bottom + padding.bottom) * scale) as f64,
             );
             let rect = if relative {
@@ -6429,6 +6472,26 @@ impl ElementCx<'_, '_> {
                     None,
                 );
                 scene.pop_layer();
+            }
+            if let Some(emphasis) = &input_data.emphasis {
+                let recording = draw_text_context.runs.is_some();
+                let raw_text = input_data.editor.raw_text();
+                for line in layout.lines() {
+                    crate::text::draw_text_annotations(
+                        scene,
+                        &line,
+                        std::slice::from_ref(emphasis),
+                        raw_text,
+                        self.context.dom,
+                        transform,
+                        self.scale,
+                        recording,
+                        None,
+                        None,
+                        None,
+                        None,
+                    );
+                }
             }
             if let Some((color, rect)) = caret_text {
                 scene.push_clip_layer(Fill::NonZero, transform, &rect);
@@ -9018,6 +9081,44 @@ impl ElementCx<'_, '_> {
         );
         let transform = self.transform * Affine::translate(content.origin().to_vec2());
         scene.fill(Fill::NonZero, transform, anyrender::Paint::Gradient(&gradient), gradient_transform, &tile);
+    }
+
+    /// pyro: the `cross-fade()` image a box's `content` replaces it with (`ElementData::content_cross_fade`).
+    fn draw_content_cross_fade(&self, scene: &mut impl PaintScene) {
+        if !self.element.content_cross_fade {
+            return;
+        }
+        let Some(stylo_image) = blitz_dom::util::content_cross_fade(&self.style) else { return };
+        let content = self.frame.content_box;
+        if content.width() <= 0.0 || content.height() <= 0.0 {
+            return;
+        }
+        let zero_lp = style::values::computed::LengthPercentage::new_length(
+            style::values::computed::Length::new(0.0),
+        );
+        let no_repeat = style::values::computed::BackgroundRepeat(
+            style::values::specified::background::BackgroundRepeatKeyword::NoRepeat,
+            style::values::specified::background::BackgroundRepeatKeyword::NoRepeat,
+        );
+        let contain = style::values::computed::background::BackgroundSize::Contain;
+        let layer = crate::render::background::ImageLayerStyles {
+            stylo_image,
+            image_data: None,
+            position_x: &zero_lp,
+            position_y: &zero_lp,
+            repeat: &no_repeat,
+            size: &contain,
+            clip: crate::render::background::BoxModelBox::ContentBox,
+            text_clip: false,
+            text_border_area: false,
+            border_area: false,
+            origin: crate::render::background::BoxModelBox::ContentBox,
+            attachment: style::properties::generated::longhands::background_attachment::single_value::computed_value::T::Scroll,
+            resolution: blitz_dom::util::image_resolution(stylo_image),
+            paint_slot: blitz_dom::PaintWorkletSlot::Background(0),
+        };
+        let current_color = self.style.clone_color();
+        self.draw_image_layer_in(scene, &layer, content, &current_color);
     }
 
     /// pyro: an ordinary MathML fraction's bar (`blitz_dom::layout::math`), across its content

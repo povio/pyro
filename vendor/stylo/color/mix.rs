@@ -186,14 +186,21 @@ pub fn mix_many(
     // - modern syntax when requested (converting legacy spaces like hsl/hwb to srgb), otherwise;
     // - legacy srgb when every mixed color used legacy syntax.
     let all_legacy = items.iter().all(|item| item.color.is_legacy_syntax());
-    let finalize = |result: AbsoluteColor| -> AbsoluteColor {
+    let finalize = |mut result: AbsoluteColor| -> AbsoluteColor {
         if flags.contains(ColorMixFlags::RESULT_IN_MODERN_SYNTAX) {
             if result.is_legacy_syntax() {
-                // If the result *MUST* be in modern syntax, then make sure it is in a color space
-                // that allows the modern syntax. So hsl and hwb will be converted to srgb.
-                let mut srgb = result.to_color_space(ColorSpace::Srgb);
-                srgb.flags.remove(ColorFlags::IS_LEGACY_SRGB);
-                srgb
+                if result.flags.intersects(ColorFlags::NONE_FLAGS) {
+                    // Keep hsl/hwb when components are missing so `none` serializes in the
+                    // interpolation space instead of being zeroed by an sRGB conversion.
+                    result.flags.remove(ColorFlags::IS_LEGACY_SRGB);
+                    result
+                } else {
+                    // If the result *MUST* be in modern syntax, then make sure it is in a color space
+                    // that allows the modern syntax. So hsl and hwb will be converted to srgb.
+                    let mut srgb = result.to_color_space(ColorSpace::Srgb);
+                    srgb.flags.remove(ColorFlags::IS_LEGACY_SRGB);
+                    srgb
+                }
             } else {
                 result
             }

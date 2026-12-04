@@ -42,7 +42,7 @@ impl WhiteSpaceCollapse {
             // white space) is a control character, rendered visible (WPT `control-chars-00C`).
             Self::Collapse => matches!(c, ' ' | '\t' | '\n' | '\r'),
             Self::Preserve | Self::BreakSpaces => false,
-            Self::PreserveBreaks => matches!(c, ' ' | '\t'),
+            Self::PreserveBreaks => matches!(c, ' ' | '\t' | '\r'),
         }
     }
 }

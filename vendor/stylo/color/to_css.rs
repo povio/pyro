@@ -105,18 +105,39 @@ impl ToCss for AbsoluteColor {
                 dest.write_char(')')
             },
             ColorSpace::Hsl | ColorSpace::Hwb => {
-                if self.flags.intersects(ColorFlags::NONE_FLAGS) {
+                let all_finite = self.c0().is_none_or(f32::is_finite)
+                    && self.c1().is_none_or(f32::is_finite)
+                    && self.c2().is_none_or(f32::is_finite)
+                    && self.alpha().is_none_or(f32::is_finite);
+                let reparse_legacy = all_finite
+                    && self.flags.contains(ColorFlags::IS_LEGACY_SRGB)
+                    && crate::values::in_reparse_serialization();
+                if self.flags.intersects(ColorFlags::NONE_FLAGS) || reparse_legacy {
+                    if !self.flags.intersects(ColorFlags::NONE_FLAGS) {
+                        crate::values::mark_reparse_lossy();
+                    }
                     dest.write_str(if self.color_space == ColorSpace::Hsl {
                         "hsl("
                     } else {
                         "hwb("
                     })?;
-                    ModernComponent(&self.c0()).to_css(dest)?;
+                    if reparse_legacy {
+                        match self.c0() {
+                            Some(v) => write!(dest, "{v}")?,
+                            None => dest.write_str("none")?,
+                        }
+                    } else {
+                        ModernComponent(&self.c0()).to_css(dest)?;
+                    }
                     for component in [self.c1(), self.c2()] {
                         dest.write_char(' ')?;
                         if let Some(value) = component {
-                            value.to_css(dest)?;
-                            dest.write_char('%')?;
+                            if reparse_legacy {
+                                write!(dest, "{value}%")?;
+                            } else {
+                                value.to_css(dest)?;
+                                dest.write_char('%')?;
+                            }
                         } else {
                             dest.write_str("none")?;
                         }

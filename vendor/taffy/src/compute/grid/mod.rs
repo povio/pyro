@@ -39,6 +39,7 @@ mod alignment;
 mod baseline;
 mod explicit_grid;
 mod implicit_grid;
+mod masonry;
 mod placement;
 mod subgrid;
 mod table_baseline;
@@ -257,6 +258,24 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
     let LayoutInput { known_dimensions, run_mode, .. } = inputs;
 
     let table_rows = tree.grid_rows_are_table_rows(node);
+    // pyro: a grid lanes container (css-grid-3) has its own layout (`masonry`), as does a grid subgrid
+    // whose subgridded axis is its parent's stacking axis (§3.2).
+    if !table_rows {
+        let lanes = tree.get_grid_container_style(node).grid_lanes().or_else(|| {
+            tree.subgrid_context(node).and_then(|context| context.stacking_axis).map(|stacking_axis| {
+                crate::style::GridLanes {
+                    stacking_axis,
+                    tolerance: Some(crate::style::LengthPercentage::length(16.0)),
+                    dense: false,
+                    fill_reverse: false,
+                    track_reverse: false,
+                }
+            })
+        });
+        if let Some(lanes) = lanes {
+            return masonry::compute_grid_lanes_layout(tree, node, inputs, lanes);
+        }
+    }
     // pyro: a table's last layout, to lay out again only what changed since (`table_reuse`).
     let reuse = if table_rows && run_mode == RunMode::PerformLayout { tree.take_table_grid_state(node) } else { None };
     let style = tree.get_grid_container_style(node);
@@ -674,6 +693,16 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
 
     // pyro: the heights of the items of subgrids in their columns only, in their own rows.
     if has_subgrid_items && replay.is_none() {
+        if own_subgrid.as_ref().is_some_and(|context| context.rows.is_some()) {
+            subgrid::update_subgrid_track_sizes(
+                tree,
+                &items[..own_item_count],
+                AbsoluteAxis::Vertical,
+                &rows,
+                false,
+                &subgrid_parent,
+            );
+        }
         subgrid::resolve_standalone_heights(tree, &mut items, own_item_count, &rows);
     }
 
@@ -745,7 +774,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
 
     // pyro: the widths of the items of subgrids in their rows only, in their own columns.
     if has_subgrid_items {
-        subgrid::resolve_standalone_widths(tree, &mut items, own_item_count, &columns, &subgrid_parent);
+        subgrid::resolve_standalone_widths(tree, &mut items, own_item_count, Some(&columns), &subgrid_parent);
     }
     // (A table laid out again sizes the rows of the items that changed from their items.)
     let mut rows_sized = table_rows.then(GridTrackVec::new);
@@ -952,7 +981,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         columns.iter_mut().for_each(GridTrack::collapse_sized);
         if has_subgrid_items {
             subgrid::update_subgrid_track_sizes(tree, &items[..own_item_count], AbsoluteAxis::Horizontal, &columns, false, &subgrid_parent);
-            subgrid::resolve_standalone_widths(tree, &mut items, own_item_count, &columns, &subgrid_parent);
+            subgrid::resolve_standalone_widths(tree, &mut items, own_item_count, Some(&columns), &subgrid_parent);
         }
         if records_own_columns {
             if let Some(width) = inner_node_size.width {
@@ -1282,6 +1311,7 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                     item.width_unfloored,
                     item.subgrid,
                     direction,
+                    Size { width: false, height: false },
                     #[cfg(feature = "content_size")]
                     padding_box_inset,
                     #[cfg(feature = "content_size")]

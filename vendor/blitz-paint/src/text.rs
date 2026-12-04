@@ -170,16 +170,14 @@ impl VerticalLine {
         // pyro: by the run's first visible character: an empty inline box's strut (U+2061) or a
         // bidi control before it decides nothing.
         // pyro: by the run's own `text-orientation` (a `mixed` span in an `upright` block).
-        let run_upright = run.style().upright;
+        let first_visible = source.and_then(|text| {
+            text.get(run.run().text_range())?.chars().find(|&c| {
+                !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
+            })
+        });
+        let run_upright = run.style().upright && !first_visible.is_some_and(parley::is_vertical_only_script);
         // (In a sideways line only an upright span's glyphs stand up.)
-        let upright = run_upright
-            || !self.sideways && source
-                .and_then(|text| {
-                    text.get(run.run().text_range())?.chars().find(|&c| {
-                        !matches!(c, '\u{200B}'..='\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2060}'..='\u{206F}' | '\u{FEFF}')
-                    })
-                })
-                .is_some_and(is_upright_char);
+        let upright = run_upright || (!self.sideways && first_visible.is_some_and(is_upright_char));
         if !upright {
             return (self.fragment_shift(run), None);
         }
@@ -509,6 +507,17 @@ pub(crate) struct TextShadow {
     blur: f64,
 }
 
+/// pyro: a shadow's offset is physical: turned into a vertical line's space.
+fn turned_shadow(shadow: TextShadow, vertical: Option<VerticalLine>) -> TextShadow {
+    match vertical {
+        Some(vertical) => {
+            let (x, y) = vertical.turned_offset((shadow.x as f32, shadow.y as f32));
+            TextShadow { x: f64::from(x), y: f64::from(y), ..shadow }
+        }
+        None => shadow,
+    }
+}
+
 /// pyro: draws `shadow` of what `draw` draws (with the colour and transform it is given),
 /// moved by its offset and in its colour, from the shapes alone (Chromium's text shadow ignores
 /// the text's own alpha: transparent text casts one). A shadow with a blur radius is drawn in a
@@ -527,6 +536,7 @@ fn draw_shadow<S: PaintScene>(
         return;
     }
     let offset = Vec2::new(shadow.x * scale, shadow.y * scale);
+    let [a, b, c, d, e, f] = transform.as_coeffs();
     let moved = transform * Affine::translate(offset);
     let sigma = shadow.blur * scale / 2.0;
     if sigma > 0.0 {
@@ -534,7 +544,6 @@ fn draw_shadow<S: PaintScene>(
         let mut clip = (ink + offset).inflate(reach, reach);
         // On whole device pixels where the text is only moved (the backend then needs no
         // layer of its own for it).
-        let [a, b, c, d, e, f] = transform.as_coeffs();
         if (a, b, c, d) == (1.0, 0.0, 0.0, 1.0) {
             clip = (clip + Vec2::new(e, f)).expand() - Vec2::new(e, f);
         }
@@ -1527,7 +1536,8 @@ fn flush_line_decorations<S: PaintScene>(
                 matches!(shadow_pieces.as_slice(), [(s, e, _)] if *s == f64::NEG_INFINITY && *e == f64::INFINITY);
             for &(piece_x0, piece_x1, shadow) in &shadow_pieces {
                 let ink = Rect::new(x0.max(piece_x0) - reach, y - reach, x1.min(piece_x1) + reach, y + reach);
-                draw_shadow(scene, shadow, scale, transform, ink, |scene, color, transform| {
+                let shadow = turned_shadow(*shadow, vertical);
+                draw_shadow(scene, &shadow, scale, transform, ink, |scene, color, transform| {
                     // A piece of the line (with its pattern, its gaps and insets) where its runs
                     // are, cut on whole pixels as the lines of two boxes meet (`snapped_ends`).
                     if !whole {
@@ -2496,17 +2506,8 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                         f64::from(x1) + em,
                         baseline + f64::from(metrics.descent) + em * 0.5,
                     );
-                    // pyro: a shadow's offset is physical: turned into a vertical line's space.
-                    let turned;
-                    let shadow = match vertical {
-                        Some(vertical) => {
-                            let (x, y) = vertical.turned_offset((shadow.x as f32, shadow.y as f32));
-                            turned = TextShadow { x: f64::from(x), y: f64::from(y), ..shadow.clone() };
-                            &turned
-                        }
-                        None => shadow,
-                    };
-                    draw_shadow(scene, shadow, scale, transform, ink, draw);
+                    let shadow = turned_shadow(*shadow, vertical);
+                    draw_shadow(scene, &shadow, scale, transform, ink, draw);
                 }
                 None => {
                     // pyro: `-webkit-text-stroke`, an outline of the glyphs over their fill
@@ -3109,7 +3110,9 @@ fn space_gaps(
             }
         }
         // CSS Text Decor 4 § 2.4: `all` also trims trailing letter-spacing at line end.
-        if let Some(last_idx) = last_non_space {
+        // Parley already trims trailing letter-spacing from the last atom on the line, so only
+        // trim it here when a trailing space follows `last_idx`.
+        if let Some(last_idx) = last_non_space.filter(|&idx| idx + 1 < atoms.len()) {
             let (x0, x1, _, ls) = atoms[last_idx];
             if ls > 0.0 && x1 - ls >= x0 && x1 > extent.0 && x1 - ls < extent.1 {
                 gaps.push((x1 - ls, x1));

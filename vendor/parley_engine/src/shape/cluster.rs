@@ -132,11 +132,11 @@ impl Whitespace {
                 Self::OtherSpaceSeparator
             }
             '\t' => Self::Tab,
-            // Newline, carriage return.
-            '\n' | '\r' => Self::Newline,
-            // pyro: the line and paragraph separators are displayed as a space, without a forced
-            // break, as in Chromium (WPT css-fonts `separators`).
-            '\u{2028}' | '\u{2029}' => Self::Space,
+            // Newline.
+            '\n' => Self::Newline,
+            // pyro: carriage return, line and paragraph separators are displayed as a space,
+            // without a forced break (CSS Text 3 `control-chars-00D`, CSS Fonts `separators`).
+            '\r' | '\u{2028}' | '\u{2029}' => Self::Space,
             // Vertical tab, form feed, next line. These are `White_Space` that CSS says to render
             // as control characters.
             '\u{000b}' | '\u{000c}' | '\u{0085}' => Self::ControlWhitespace,
@@ -441,7 +441,7 @@ impl CharCluster {
             // a space: one without a space would draw its missing glyph (WPT css-text
             // `tab-size-integer-005`).
             // pyro: and the line and paragraph separators, shaped as a space (`shaper.rs`).
-            let contributes_to_shaping = (info.contributes_to_shaping() || matches!(ch, '\t' | '\u{2028}' | '\u{2029}'))
+            let contributes_to_shaping = (info.contributes_to_shaping() || matches!(ch, '\t' | '\r' | '\u{2028}' | '\u{2029}'))
                 && !is_emoji_presentation_selector;
             if contributes_to_shaping {
                 map_len = map_len.saturating_add(1);
@@ -542,7 +542,7 @@ impl<'a> Mapper<'a> {
     fn coverage(&self, covers: &impl Fn(char) -> bool) -> Coverage {
         let mut mapped: u8 = 0;
         for c in self.chars.iter() {
-            if c.contributes_to_shaping && covers(if matches!(c.ch, '\t' | '\u{2028}' | '\u{2029}') { ' ' } else { c.ch }) {
+            if c.contributes_to_shaping && covers(if matches!(c.ch, '\t' | '\r' | '\u{2028}' | '\u{2029}') { ' ' } else { c.ch }) {
                 mapped = mapped.saturating_add(1);
             }
         }

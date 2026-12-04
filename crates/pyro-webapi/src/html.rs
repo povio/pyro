@@ -1822,13 +1822,44 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
             );
         };
     }
+    macro_rules! aria_enum {
+        ($prop:literal, $attr:literal, $keywords:expr, $invalid:expr) => {
+            def.accessor(
+                $prop,
+                |s, n| {
+                    let dom = n.page().dom.borrow();
+                    let Some(raw) = dom.get_attribute(n.id, $attr).js()? else {
+                        return Ok(s.null());
+                    };
+                    for &kw in $keywords {
+                        if raw.eq_ignore_ascii_case(kw) {
+                            return Ok(s.string(kw));
+                        }
+                    }
+                    Ok(match $invalid {
+                        Some(v) => s.string(v),
+                        None => s.null(),
+                    })
+                },
+                |_s, n, v| {
+                    if v.is_null() || v.is_undefined() {
+                        n.page().dom.borrow_mut().remove_attribute(n.id, $attr).js()?;
+                        Ok(())
+                    } else {
+                        let value = dom_string(v)?;
+                        n.page().dom.borrow_mut().set_attribute(n.id, $attr, &value).js()
+                    }
+                },
+            );
+        };
+    }
     aria!("role", "role");
-    aria!("ariaAtomic", "aria-atomic");
+    aria_enum!("ariaAtomic", "aria-atomic", &["true", "false"], Some("false"));
     aria!("ariaAutoComplete", "aria-autocomplete");
     aria!("ariaBrailleLabel", "aria-braillelabel");
     aria!("ariaBrailleRoleDescription", "aria-brailleroledescription");
     aria!("ariaBusy", "aria-busy");
-    aria!("ariaChecked", "aria-checked");
+    aria_enum!("ariaChecked", "aria-checked", &["true", "false", "mixed"], None::<&str>);
     aria!("ariaColCount", "aria-colcount");
     aria!("ariaColIndex", "aria-colindex");
     aria!("ariaColIndexText", "aria-colindextext");
@@ -1836,8 +1867,8 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
     aria!("ariaCurrent", "aria-current");
     aria!("ariaDescription", "aria-description");
     aria!("ariaDisabled", "aria-disabled");
-    aria!("ariaExpanded", "aria-expanded");
-    aria!("ariaHasPopup", "aria-haspopup");
+    aria_enum!("ariaExpanded", "aria-expanded", &["true", "false"], None::<&str>);
+    aria_enum!("ariaHasPopup", "aria-haspopup", &["true", "false", "menu", "dialog", "listbox", "tree", "grid"], Some("false"));
     aria!("ariaHidden", "aria-hidden");
     aria!("ariaInvalid", "aria-invalid");
     aria!("ariaKeyShortcuts", "aria-keyshortcuts");
@@ -1847,10 +1878,10 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
     aria!("ariaModal", "aria-modal");
     aria!("ariaMultiLine", "aria-multiline");
     aria!("ariaMultiSelectable", "aria-multiselectable");
-    aria!("ariaOrientation", "aria-orientation");
+    aria_enum!("ariaOrientation", "aria-orientation", &["horizontal", "vertical"], None::<&str>);
     aria!("ariaPlaceholder", "aria-placeholder");
     aria!("ariaPosInSet", "aria-posinset");
-    aria!("ariaPressed", "aria-pressed");
+    aria_enum!("ariaPressed", "aria-pressed", &["true", "false", "mixed"], None::<&str>);
     aria!("ariaReadOnly", "aria-readonly");
     aria!("ariaRelevant", "aria-relevant");
     aria!("ariaRequired", "aria-required");
@@ -1859,7 +1890,7 @@ fn reflect_aria(def: &mut ClassDef<Element>) {
     aria!("ariaRowIndex", "aria-rowindex");
     aria!("ariaRowIndexText", "aria-rowindextext");
     aria!("ariaRowSpan", "aria-rowspan");
-    aria!("ariaSelected", "aria-selected");
+    aria_enum!("ariaSelected", "aria-selected", &["true", "false"], None::<&str>);
     aria!("ariaSetSize", "aria-setsize");
     aria!("ariaSort", "aria-sort");
     aria!("ariaValueMax", "aria-valuemax");
@@ -6459,6 +6490,10 @@ impl JsClass for DomImplementation {
             let title = if a.get(0).is_undefined() { None } else { Some(dom_string(a.get(0))?) };
             let mut dom = h.page.dom.borrow_mut();
             let doc = dom.create_document(pyro_dom::DocumentKind::Html, "about:blank");
+            let policies = dom.trusted_types_policies(h.page.document()).to_vec();
+            if !policies.is_empty() {
+                let _ = dom.inherit_csp_policies(doc, &policies);
+            }
             let dt = dom.create_doctype(doc, "html", "", "").js()?;
             dom.append_child(doc, dt).js()?;
             let html = dom.create_element(doc, "html").js()?;
@@ -6484,6 +6519,10 @@ impl JsClass for DomImplementation {
                 if a.get(2).is_nullish() { None } else { Some(crate::node::node_arg(s, a.get(2), "createDocument")?) };
             let mut dom = h.page.dom.borrow_mut();
             let doc = dom.create_document(pyro_dom::DocumentKind::Xml, "about:blank");
+            let policies = dom.trusted_types_policies(h.page.document()).to_vec();
+            if !policies.is_empty() {
+                let _ = dom.inherit_csp_policies(doc, &policies);
+            }
             let element = if q.is_empty() { None } else { Some(dom.create_element_ns(doc, ns.as_deref(), &q).js()?) };
             if let Some(dt) = doctype {
                 dom.append_child(doc, dt).js()?;

@@ -148,7 +148,7 @@ fn needs_item_order(doc: &BaseDocument, id: NodeId, children: &[NodeId]) -> bool
         n.primary_styles().is_some_and(|s| {
             matches!(
                 s.clone_display().inside(),
-                style::values::specified::box_::DisplayInside::Flex | style::values::specified::box_::DisplayInside::Grid
+                style::values::specified::box_::DisplayInside::Flex | style::values::specified::box_::DisplayInside::Grid | style::values::specified::box_::DisplayInside::GridLanes
             )
         })
     });

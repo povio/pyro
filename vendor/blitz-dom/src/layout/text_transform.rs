@@ -285,7 +285,7 @@ fn math_auto(text: &str, output: &mut OutputSink<'_>) {
 fn is_collapsible(white_space_collapse: WhiteSpaceCollapse, c: char) -> bool {
     match white_space_collapse {
         WhiteSpaceCollapse::Collapse => c.is_ascii_whitespace(),
-        WhiteSpaceCollapse::PreserveBreaks => matches!(c, ' ' | '\t'),
+        WhiteSpaceCollapse::PreserveBreaks => matches!(c, ' ' | '\t' | '\r'),
         WhiteSpaceCollapse::Preserve
         | WhiteSpaceCollapse::BreakSpaces
         | WhiteSpaceCollapse::PreserveSpaces => false,

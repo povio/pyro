@@ -805,10 +805,29 @@ fn compute_inner(
         if style.box_sizing() == BoxSizing::ContentBox { padding_border_size } else { Size::ZERO };
     // pyro: css-sizing-4 §5 ([`RatioSizes`])
     let ratio_inset = aspect_ratio_inset(&style, padding_border_size);
+    let mut raw_min_size =
+        crate::util::maybe_resolve_min_size(style.min_size(), parent_size, |val, basis| tree.calc(val, basis));
+    let mut raw_max_size = resolve_block_maximum(&style, parent_size, |val, basis| tree.calc(val, basis));
+    if inputs.sizing_mode == SizingMode::ContentSize {
+        match inputs.axis {
+            RequestedAxis::Horizontal => {
+                raw_min_size.width = None;
+                raw_max_size.width = None;
+            }
+            RequestedAxis::Vertical => {
+                raw_min_size.height = None;
+                raw_max_size.height = None;
+            }
+            RequestedAxis::Both => {
+                raw_min_size = Size::NONE;
+                raw_max_size = Size::NONE;
+            }
+        }
+    }
     let sizes = resolve_sizes_with_aspect_ratio(
         style.size().maybe_resolve(parent_size, |val, basis| tree.calc(val, basis)),
-        crate::util::maybe_resolve_min_size(style.min_size(), parent_size, |val, basis| tree.calc(val, basis)),
-        resolve_block_maximum(&style, parent_size, |val, basis| tree.calc(val, basis)),
+        raw_min_size,
+        raw_max_size,
         aspect_ratio,
         ratio_inset,
         box_sizing_adjustment,

@@ -36,7 +36,7 @@ struct PendingWhitespace {
 
 /// Whether `c` is a segment break, i.e. a character which is a forced line break when preserved.
 fn is_segment_break(c: char) -> bool {
-    matches!(c, '\n' | '\r' | '\u{2028}' | '\u{2029}')
+    matches!(c, '\n' | '\u{2028}' | '\u{2029}')
 }
 
 /// pyro: whether `c` is one of the explicit bidi formatting characters (embeddings, overrides,

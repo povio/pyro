@@ -352,7 +352,7 @@ impl TableTreeWrapper<'_, '_> {
             // there, a table with a 100% column was as wide as `f32::MAX / 4` (WPT
             // `table-with-infinite-max-intrinsic-width`, in css-flexbox and css-grid)
             if node.primary_styles().is_some_and(|s| {
-                matches!(s.clone_display().inside(), DisplayInside::TableCell | DisplayInside::Flex | DisplayInside::Grid)
+                matches!(s.clone_display().inside(), DisplayInside::TableCell | DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes)
             }) {
                 return true;
             }
@@ -1201,6 +1201,26 @@ impl CollapsedEdges {
         physical
     }
 
+    /// pyro: the physical inset `[top, right, bottom, left]` of a cell's background in `(r0..r1, c0..c1)`
+    /// so it does not extend into wider collapsed borders of other cells along the same grid lines.
+    pub fn cell_background_inset(&self, (r0, c0, r1, c1): (usize, usize, usize, usize)) -> [f32; 4] {
+        if r0 >= r1 || c0 >= c1 || r1 > self.rows || c1 > self.columns {
+            return [0.0; 4];
+        }
+        let line_max = |line: &EdgeLine| line.runs.iter().map(|r| r.2.width).fold(0.0f32, f32::max) / 2.0;
+        let cell_top = (c0..c1).map(|i| self.horizontal_at(r0, i).width).fold(0.0f32, f32::max) / 2.0;
+        let cell_right = (r0..r1).map(|i| self.vertical_at(i, c1).width).fold(0.0f32, f32::max) / 2.0;
+        let cell_bottom = (c0..c1).map(|i| self.horizontal_at(r1, i).width).fold(0.0f32, f32::max) / 2.0;
+        let cell_left = (r0..r1).map(|i| self.vertical_at(i, c0).width).fold(0.0f32, f32::max) / 2.0;
+        let grid_inset = [
+            (line_max(&self.horizontal[r0]) - cell_top).max(0.0),
+            (line_max(&self.vertical[c1]) - cell_right).max(0.0),
+            (line_max(&self.horizontal[r1]) - cell_bottom).max(0.0),
+            (line_max(&self.vertical[c0]) - cell_left).max(0.0),
+        ];
+        self.physical_sides(grid_inset)
+    }
+
     /// The same widths in Taffy's axes, as the grid and its items have their borders.
     fn taffy_rect(&self, grid: [f32; 4]) -> taffy::Rect<f32> {
         use stylo_taffy::WritingModeExt as _;
@@ -1608,6 +1628,18 @@ impl TableContext {
             let span = cell.colspan.max(1);
             (cell.column..cell.column.saturating_add(span)).all(|column| self.style.collapsed_columns.contains(&column))
         })
+    }
+
+    /// pyro: the physical inset `[top, right, bottom, left]` of `cell_index`'s background so it
+    /// does not extend into wider collapsed borders of other cells along the same grid lines.
+    pub fn cell_background_inset(&self, cell_index: usize) -> [f32; 4] {
+        let Some(edges) = &self.collapsed_edges else { return [0.0; 4] };
+        let Some(cell) = self.cells.get(cell_index) else { return [0.0; 4] };
+        let r0 = cell.row as usize;
+        let c0 = cell.column as usize;
+        let r1 = r0 + cell.rowspan.max(1) as usize;
+        let c1 = c0 + cell.colspan.max(1) as usize;
+        edges.cell_background_inset((r0, c0, r1, c1))
     }
 
     /// pyro: whether cell `node_id` spans any collapsed column or row (`visibility: collapse`):
@@ -2903,7 +2935,7 @@ fn update_rows(doc: &mut BaseDocument, table: NodeId, ctx: &mut TableContext) ->
                     None => return None,
                 }
             }
-            DisplayInside::Flow | DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid if !own => {}
+            DisplayInside::Flow | DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes if !own => {}
             _ => return None,
         }
     }

@@ -204,6 +204,13 @@ pub fn may_need_signed_zero_backing(text: &str) -> bool {
     fn easing(name: &str) -> bool {
         name.eq_ignore_ascii_case("cubic-bezier")
     }
+    // hsl()/hwb() serialize publicly as 8-bit rgb(), which loses precision, saturation at L=100%,
+    // and powerless hue information needed for relative colors and color-mix().
+    fn legacy_polar_color(name: &str) -> bool {
+        name.eq_ignore_ascii_case("hsl")
+            || name.eq_ignore_ascii_case("hsla")
+            || name.eq_ignore_ascii_case("hwb")
+    }
     // A plain number six significant digits do not give back, at this level.
     fn lossy_number(input: &mut Parser) -> bool {
         let state = input.state();
@@ -224,7 +231,7 @@ pub fn may_need_signed_zero_backing(text: &str) -> bool {
             match token {
                 Token::Number { value, .. } | Token::Dimension { value, .. }
                 | Token::Percentage { unit_value: value, .. } if value.to_bits() == (-0.0_f32).to_bits() => return true,
-                Token::Function(name) if math(name) => return true,
+                Token::Function(name) if math(name) || legacy_polar_color(name) => return true,
                 Token::Function(name) if easing(name) => {
                     if input.parse_nested_block(|p| {
                         if lossy_number(p) || candidate(p) { Err(cssparser::ParseError::<()>::custom(())) } else { Ok(()) }
@@ -248,7 +255,7 @@ pub fn may_need_signed_zero_backing(text: &str) -> bool {
         b'(' => {
             let start = bytes[..i].iter().rposition(|b| !(b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_')))
                 .map_or(0, |at| at + 1);
-            math(&text[start..i])
+            math(&text[start..i]) || legacy_polar_color(&text[start..i])
         }
         // The tokenizer decodes escaped identifiers (including their optional trailing whitespace).
         _ => true,

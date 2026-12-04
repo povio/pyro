@@ -101,7 +101,7 @@ jobs:
           if (-not ($ver -contains "pyro $version")) {
             throw "unexpected version output: $ver (expected pyro $version)"
           }
-          $evalOut = & 'archive\windows-x64\pyro.exe' eval -e 'console.log("windows-smoke-ok")'
+          $evalOut = & 'archive\windows-x64\pyro.exe' run-js -e 'console.log("windows-smoke-ok")'
           if ($evalOut.Trim() -ne 'windows-smoke-ok') {
             throw "unexpected eval output: $evalOut"
           }

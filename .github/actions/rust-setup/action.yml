@@ -52,6 +52,7 @@ runs:
     # sccache covers compiler objects, including vendored path dependencies.
     # cache-bin: false avoids deleting rustup from ~/.cargo/bin on self-hosted runners.
     - uses: Swatinem/rust-cache@v2
+      if: runner.environment != 'self-hosted'
       with:
         shared-key: ${{ inputs.cache-key }}
         cache-targets: false

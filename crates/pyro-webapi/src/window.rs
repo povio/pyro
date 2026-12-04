@@ -208,8 +208,8 @@ where
         });
     }
     // `window.event` (DOM "current event"), [Replaceable]: assignment shadows
-    // it with an own data property.
-    def.accessor(
+    // it with an own data property on the global object.
+    def.global_accessor(
         "event",
         |s, _w| crate::target::current_event(s),
         |s, w, value| replace_window_attribute(s, w.page(), "event", value),

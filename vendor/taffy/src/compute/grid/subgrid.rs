@@ -54,6 +54,9 @@ pub struct SubgridContext<S> {
     /// pyro: the subgrid's own rows (when only its columns are subgridded) as its last layout sized them: the
     /// parent sizes its columns with the subgrid's items, whose heights are the rows they span
     pub own_rows: Option<OwnTracks>,
+    /// pyro: when a subgrid subgrids its parent's stacking axis (css-grid-3 §3.2), that axis becomes a
+    /// stacking axis on the subgrid too
+    pub stacking_axis: Option<AbsoluteAxis>,
 }
 
 /// pyro: the tracks of a subgrid's own (standalone) axis as its last layout sized them ([`SubgridContext`])
@@ -89,7 +92,7 @@ impl<S> SubgridContext<S> {
     }
 
     /// The context of `axis`, to change it
-    fn axis_mut(&mut self, axis: AbsoluteAxis) -> &mut Option<SubgridAxisContext<S>> {
+    pub(super) fn axis_mut(&mut self, axis: AbsoluteAxis) -> &mut Option<SubgridAxisContext<S>> {
         match axis {
             AbsoluteAxis::Horizontal => &mut self.columns,
             AbsoluteAxis::Vertical => &mut self.rows,
@@ -137,7 +140,7 @@ pub(super) fn own_context<Tree: LayoutGridContainer>(
     if style.subgrid_line_names(AbsoluteAxis::Vertical).is_none() {
         context.rows = None;
     }
-    (context.columns.is_some() || context.rows.is_some()).then_some(context)
+    (context.columns.is_some() || context.rows.is_some() || context.stacking_axis.is_some()).then_some(context)
 }
 
 /// The explicit track count of a subgrid's axis from its context, if it is subgridded
@@ -262,10 +265,13 @@ pub(super) fn subgrid_tracks<S>(tracks: &mut GridTrackVec<GridTrack>, axis: &Sub
     tracks.clear();
     tracks.push(GridTrack::gutter(gap));
     for index in 0..axis.track_count.max(1) as usize {
-        let track = match axis.track_sizes.as_ref().and_then(|sizes| sizes.get(index)) {
+        let mut track = match axis.track_sizes.as_ref().and_then(|sizes| sizes.get(index)) {
             Some(&size) => GridTrack::new(MinTrackSizingFunction::length(size), MaxTrackSizingFunction::length(size)),
             None => GridTrack::new(MinTrackSizingFunction::AUTO, MaxTrackSizingFunction::AUTO),
         };
+        if let Some(&size) = axis.track_sizes.as_ref().and_then(|sizes| sizes.get(index)) {
+            track.base_size = size;
+        }
         tracks.push(track);
         tracks.push(GridTrack::gutter(gap));
     }
@@ -413,12 +419,12 @@ pub(super) struct SubgridParent<'a, S: CheapCloneStr> {
 /// orthogonal flow), and whether its tracks run the other way
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) struct AxisMap {
-    own: AbsoluteAxis,
-    reversed: bool,
+    pub own: AbsoluteAxis,
+    pub reversed: bool,
 }
 
 /// The maps of a subgrid's axes against those of the grid whose writing mode its `style` is read in
-fn axis_maps(style: &impl GridItemStyle) -> InBothAbsAxis<AxisMap> {
+pub(super) fn axis_maps(style: &impl GridItemStyle) -> InBothAbsAxis<AxisMap> {
     let map = |axis| AxisMap { own: style.subgrid_axis(axis), reversed: style.subgrid_reversed(axis) };
     InBothAbsAxis { horizontal: map(AbsoluteAxis::Horizontal), vertical: map(AbsoluteAxis::Vertical) }
 }
@@ -426,7 +432,7 @@ fn axis_maps(style: &impl GridItemStyle) -> InBothAbsAxis<AxisMap> {
 /// The context a grid (`parent`) gives its child `node`, a subgrid in `axes` placed at `area` (the grid's
 /// origin-zero lines): the spanned track counts and their line names, the subgrid's gaps, and the track
 /// sizes it was given before while it spans as many tracks (until the grid sizes them again)
-fn child_context<Tree: LayoutGridContainer>(
+pub(super) fn child_context<Tree: LayoutGridContainer>(
     tree: &Tree,
     node: NodeId,
     axes: Size<bool>,
@@ -513,7 +519,7 @@ pub(super) fn prepare_subgrid_items<Tree: LayoutGridContainer>(
 /// with no item at all in an axis gives an item of no size spanning its tracks with them at both edges, so
 /// that its margin, border and padding still take room (as in Blink).
 #[allow(clippy::too_many_arguments)]
-fn collect_virtual_items<Tree: LayoutGridContainer>(
+pub(super) fn collect_virtual_items<Tree: LayoutGridContainer>(
     tree: &Tree,
     node: NodeId,
     context: &SubgridContext<Tree::CustomIdent>,
@@ -883,7 +889,7 @@ pub(super) fn resolve_standalone_widths<Tree: LayoutGridContainer>(
     tree: &mut Tree,
     items: &mut [GridItem],
     own_item_count: usize,
-    columns: &[GridTrack],
+    columns: Option<&[GridTrack]>,
     parent: &SubgridParent<'_, Tree::CustomIdent>,
 ) {
     let _ = parent;
@@ -916,7 +922,7 @@ fn resolve_owner<Tree: LayoutGridContainer>(
     tree: &mut Tree,
     items: &mut [GridItem],
     own_item_count: usize,
-    columns: &[GridTrack],
+    columns: Option<&[GridTrack]>,
     owner: NodeId,
     resolved: &mut Vec<(NodeId, Option<OwnTracks>, f32)>,
     depth: usize,
@@ -933,39 +939,57 @@ fn resolve_owner<Tree: LayoutGridContainer>(
     })?;
     let record = &items[index];
     let area_width = if !record.excluded.width || index < own_item_count {
-        let range = record.track_range_excluding_lines(AbstractAxis::Inline);
-        let lines: f32 = columns[range].iter().map(|track| track.base_size).sum();
-        lines - record.extra_margin.left - record.extra_margin.right
+        columns.map(|columns| {
+            let range = record.track_range_excluding_lines(AbstractAxis::Inline);
+            let lines: f32 = columns[range].iter().map(|track| track.base_size).sum();
+            lines - record.extra_margin.left - record.extra_margin.right
+        })
     } else {
         let outer = record.subgrid_owner?;
         let lines = record.owner_lines.width;
         resolve_owner(tree, items, own_item_count, columns, outer, resolved, depth + 1)?;
         let (_, own, inner) = resolved.iter().find(|(node, _, _)| *node == outer)?;
-        match own {
+        Some(match own {
             Some(own) => own.area(lines)?,
             None => *inner,
-        }
+        })
     };
     let row_span = items[index].row.span();
     let style = tree.get_grid_child_style(owner);
     let calc = |val, basis| tree.calc(val, basis);
-    let margin = style.margin().map(|margin| margin.resolve_or_zero(Some(area_width), calc));
-    let padding = style.padding().map(|padding| padding.resolve_or_zero(Some(area_width), calc));
-    let border = style.border().map(|border| border.resolve_or_zero(Some(area_width), calc));
+    let margin = style.margin().map(|margin| margin.resolve_or_zero(area_width, calc));
+    let padding = style.padding().map(|padding| padding.resolve_or_zero(area_width, calc));
+    let border = style.border().map(|border| border.resolve_or_zero(area_width, calc));
+    let (width, inner) = match area_width {
+        Some(area_width) => {
+            let width = (area_width - margin.horizontal_axis_sum()).max(0.0);
+            let inner = (width - padding.horizontal_axis_sum() - border.horizontal_axis_sum()).max(0.0);
+            (Some(width), Some(inner))
+        }
+        None => {
+            let box_adj = if style.box_sizing() == crate::style::BoxSizing::ContentBox {
+                padding.horizontal_axis_sum() + border.horizontal_axis_sum()
+            } else {
+                0.0
+            };
+            let explicit = crate::util::MaybeResolve::maybe_resolve(style.size().width, None::<f32>, calc)
+                .map(|w: f32| w + box_adj);
+            let inner = explicit.map(|w| (w - padding.horizontal_axis_sum() - border.horizontal_axis_sum()).max(0.0));
+            (explicit, inner)
+        }
+    };
     drop(style);
-    let width = (area_width - margin.horizontal_axis_sum()).max(0.0);
-    let inner = (width - padding.horizontal_axis_sum() - border.horizontal_axis_sum()).max(0.0);
     let matches = |tree: &Tree| {
         tree.subgrid_context(owner)
             .and_then(|context| context.own_columns)
-            .filter(|own| (own.inner_size - inner).abs() < 0.01)
+            .filter(|own| inner.map_or(true, |inner| (own.inner_size - inner).abs() < 0.01))
     };
     let measure = |tree: &mut Tree| {
         tree.measure_child_size(
             owner,
-            Size { width: Some(width), height: None },
-            Size { width: Some(area_width), height: None },
-            Size { width: AvailableSpace::Definite(width), height: AvailableSpace::MaxContent },
+            Size { width, height: None },
+            Size { width: area_width, height: None },
+            Size { width: width.map_or(AvailableSpace::MaxContent, AvailableSpace::Definite), height: AvailableSpace::MaxContent },
             SizingMode::InherentSize,
             AbsoluteAxis::Vertical,
             Line::FALSE,
@@ -1000,7 +1024,9 @@ fn resolve_owner<Tree: LayoutGridContainer>(
             }
         }
     }
-    resolved.push((owner, matches(tree), inner));
+    let own = matches(tree);
+    let inner = inner.or_else(|| own.as_ref().map(|own| own.inner_size)).unwrap_or(0.0);
+    resolved.push((owner, own, inner));
     Some(inner)
 }
 

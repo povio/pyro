@@ -20,8 +20,8 @@ permissions:
 
 jobs:
   jsc:
-    # The self-hosted Apple Silicon runner (label lp-m1).
-    runs-on: lp-m1
+    # The self-hosted Apple Silicon runner (label lp-studio).
+    runs-on: lp-studio
     # A cold build at -j2 took 7 minutes; cached builds take a minute.
     timeout-minutes: 360
     env:

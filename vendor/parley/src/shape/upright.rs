@@ -31,7 +31,10 @@ pub(crate) fn apply<B: Brush>(layout: &mut Layout<B>, styles: &[ResolvedStyle<B>
                 let Some(character) = characters.get(cluster.chars_range().start as usize) else { continue };
                 // (`text-orientation: upright`, or a character `mixed` stands upright.)
                 let style = &styles[character.style_index as usize];
-                let upright = style.upright || (style.vertical && text.get(character.text_byte_start as usize..).and_then(|rest| rest.chars().next()).is_some_and(crate::upright_in_vertical));
+                let ch = text.get(character.text_byte_start as usize..).and_then(|rest| rest.chars().next());
+                let upright = (style.upright
+                    && !ch.is_some_and(|c| crate::is_vertical_only_script(c) || c.is_whitespace()))
+                    || (style.vertical && ch.is_some_and(crate::upright_in_vertical));
                 if !upright || cluster.advance == 0.0 {
                     continue;
                 }
@@ -45,7 +48,10 @@ pub(crate) fn apply<B: Brush>(layout: &mut Layout<B>, styles: &[ResolvedStyle<B>
         for index in run.shaped_clusters_range.clone() {
             let cluster = &clusters[index as usize];
             let Some(character) = characters.get(cluster.chars_range().start as usize) else { continue };
-            if !styles[character.style_index as usize].upright {
+            let ch = text.get(character.text_byte_start as usize..).and_then(|rest| rest.chars().next());
+            if !styles[character.style_index as usize].upright
+                || ch.is_some_and(|c| crate::is_vertical_only_script(c) || c.is_whitespace())
+            {
                 continue;
             }
             upright = true;

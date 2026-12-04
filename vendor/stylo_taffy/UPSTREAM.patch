@@ -214,9 +214,9 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
 +    use stylo::{DisplayInside, DisplayOutside};
 +    match (input.outside(), input.inside()) {
 +        (DisplayOutside::None, _) => input,
-+        (DisplayOutside::Inline, DisplayInside::Flex | DisplayInside::Grid) => input,
++        (DisplayOutside::Inline, DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes) => input,
 +        (DisplayOutside::Inline, _) => stylo::Display::InlineBlock,
-+        (DisplayOutside::Block, DisplayInside::Flex | DisplayInside::Grid | DisplayInside::Flow | DisplayInside::FlowRoot) => input,
++        (DisplayOutside::Block, DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes | DisplayInside::Flow | DisplayInside::FlowRoot) => input,
 +        _ => stylo::Display::Block,
 +    }
 +}
@@ -224,7 +224,17 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  #[inline]
  pub fn is_block(input: stylo::Display) -> bool {
      self::display(input) == taffy::Display::Block
-@@ -316,7 +414,7 @@
+@@ -229,6 +327,9 @@
+         stylo::DisplayInside::Flex => taffy::Display::Flex,
+         #[cfg(feature = "grid")]
+         stylo::DisplayInside::Grid => taffy::Display::Grid,
++        // pyro: a grid lanes container (css-grid-3) is a grid container (`GridContainerStyle::grid_lanes`)
++        #[cfg(feature = "grid")]
++        stylo::DisplayInside::GridLanes => taffy::Display::Grid,
+         #[cfg(feature = "block")]
+         stylo::DisplayInside::Flow => taffy::Display::Block,
+         #[cfg(feature = "block")]
+@@ -316,7 +417,7 @@
  /// <https://developer.mozilla.org/en-US/docs/Web/CSS/CSS_positioned_layout/Containing_block#identifying_the_containing_block>
  pub fn establishes_fixed_containing_block(style: &stylo::ComputedValues) -> bool {
      use style::values::computed::{Perspective, Rotate, Scale, Translate};
@@ -233,7 +243,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  
      let box_style = style.get_box();
      if !box_style.transform.0.is_empty()
-@@ -324,6 +422,10 @@
+@@ -324,6 +425,10 @@
          || !matches!(box_style.rotate, Rotate::None)
          || !matches!(box_style.scale, Scale::None)
          || !matches!(box_style.perspective, Perspective::None)
@@ -244,7 +254,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
      {
          return true;
      }
-@@ -335,18 +437,23 @@
+@@ -335,18 +440,23 @@
      ) {
          return true;
      }
@@ -275,14 +285,14 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  
      let effects = style.get_effects();
      !effects.filter.0.is_empty() || !effects.backdrop_filter.0.is_empty()
-@@ -473,14 +580,16 @@
+@@ -473,14 +583,16 @@
          stylo::AlignFlags::FLEX_START => taffy::AlignContent::FLEX_START,
          stylo::AlignFlags::STRETCH => taffy::AlignContent::STRETCH,
          stylo::AlignFlags::FLEX_END => taffy::AlignContent::FLEX_END,
 +        // pyro: `flow-start`/`flow-end` are `flex-start`/`flex-end` in a flex container and `start`/`end`
 +        // elsewhere, as Taffy's `FLEX_START`/`FLEX_END` are outside flex layout
-+        stylo::AlignFlags::FLOW_START => taffy::AlignContent::FLEX_START,
-+        stylo::AlignFlags::FLOW_END => taffy::AlignContent::FLEX_END,
++        stylo::AlignFlags::FLOW_START => taffy::AlignContent::FLOW_START,
++        stylo::AlignFlags::FLOW_END => taffy::AlignContent::FLOW_END,
          stylo::AlignFlags::CENTER => taffy::AlignContent::CENTER,
          stylo::AlignFlags::SPACE_BETWEEN => taffy::AlignContent::SPACE_BETWEEN,
          stylo::AlignFlags::SPACE_AROUND => taffy::AlignContent::SPACE_AROUND,
@@ -296,7 +306,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          // Should never be hit. But no real reason to panic here.
          _ => return taffy::AlignContent::NORMAL,
      };
-@@ -517,7 +626,10 @@
+@@ -517,7 +629,10 @@
          (_, stylo::BaselineShift::Keyword(stylo::BaselineShiftKeyword::Bottom)) => {
              taffy::AlignContent::END
          }
@@ -308,17 +318,17 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          _ => return None,
      };
      align.safety = taffy::AlignmentSafety::Safe;
-@@ -582,6 +694,9 @@
+@@ -582,6 +697,9 @@
          stylo::AlignFlags::STRETCH => taffy::AlignItems::STRETCH,
          stylo::AlignFlags::FLEX_START => taffy::AlignItems::FLEX_START,
          stylo::AlignFlags::FLEX_END => taffy::AlignItems::FLEX_END,
 +        // pyro: as `flex-start`/`flex-end` (see `content_alignment`)
-+        stylo::AlignFlags::FLOW_START => taffy::AlignItems::FLEX_START,
-+        stylo::AlignFlags::FLOW_END => taffy::AlignItems::FLEX_END,
++        stylo::AlignFlags::FLOW_START => taffy::AlignItems::FLOW_START,
++        stylo::AlignFlags::FLOW_END => taffy::AlignItems::FLOW_END,
          stylo::AlignFlags::SELF_START => taffy::AlignItems::SELF_START,
          stylo::AlignFlags::SELF_END => taffy::AlignItems::SELF_END,
          stylo::AlignFlags::START => taffy::AlignItems::START,
-@@ -591,10 +706,12 @@
+@@ -591,10 +709,12 @@
          stylo::AlignFlags::RIGHT if is_horiz_rtl => taffy::AlignItems::START,
          stylo::AlignFlags::RIGHT => taffy::AlignItems::END,
          stylo::AlignFlags::CENTER => taffy::AlignItems::CENTER,
@@ -334,7 +344,7 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          // Should never be hit. But no real reason to panic here.
          _ => return None,
      };
-@@ -967,6 +1084,8 @@
+@@ -967,6 +1087,8 @@
          display: self::display(display),
          box_sizing: self::box_sizing(style.clone_box_sizing()),
          item_is_table: display.inside() == stylo::DisplayInside::Table,
@@ -343,7 +353,16 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          item_is_replaced: false,
          item_is_compressible_replaced: false,
          position: self::position(style.clone_position()),
-@@ -995,7 +1114,21 @@
+@@ -974,7 +1096,7 @@
+             x: self::overflow(style.clone_overflow_x()),
+             y: self::overflow(style.clone_overflow_y()),
+         },
+-        direction: self::direction(style.clone_direction()),
++        direction: self::direction(if style.writing_mode.is_bidi_ltr() { stylo::Direction::Ltr } else { stylo::Direction::Rtl }),
+         scrollbar_width: 0.0,
+         contain: self::contain(style.clone_contain(), style.clone_display()),
+ 
+@@ -995,7 +1117,21 @@
              width: self::max_size(&pos.max_width),
              height: self::max_size(&pos.max_height),
          },
@@ -366,6 +385,30 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
  
          inset: self::inset_rect(style),
          margin: taffy::Rect {
+@@ -1031,7 +1167,7 @@
+         justify_content: self::justify_content(
+             pos.justify_content,
+             pos.flex_direction,
+-            style.clone_direction(),
++            if style.writing_mode.is_bidi_ltr() { stylo::Direction::Ltr } else { stylo::Direction::Rtl },
+             display,
+         ),
+         #[cfg(any(feature = "flexbox", feature = "grid"))]
+@@ -1041,12 +1177,12 @@
+         #[cfg(feature = "grid")]
+         justify_items: self::default_item_alignment(
+             (pos.justify_items.computed.0).0,
+-            style.clone_direction() == stylo::Direction::Rtl,
++            !style.writing_mode.is_bidi_ltr(),
+         ),
+         #[cfg(feature = "grid")]
+         justify_self: self::item_alignment(
+             pos.justify_self.0,
+-            style.clone_direction() == stylo::Direction::Rtl,
++            !style.writing_mode.is_bidi_ltr(),
+         ),
+         #[cfg(feature = "block")]
+         text_align: self::text_align(style.clone_text_align()),
 diff --git a/packages/stylo_taffy/src/lib.rs b/packages/stylo_taffy/src/lib.rs
 --- a/packages/stylo_taffy/src/lib.rs
 +++ b/packages/stylo_taffy/src/lib.rs
@@ -1391,7 +1434,48 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn gap(&self) -> taffy::Size<taffy::LengthPercentage> {
          let position_styles = self.style.get_position();
-@@ -922,11 +1436,64 @@
+@@ -917,16 +1431,108 @@
+         self.inline_item_alignment((self.style.get_position().justify_items.computed.0).0)
+             .unwrap_or(taffy::AlignItems::NORMAL)
+     }
++
++    /// pyro: `display: grid-lanes` (css-grid-3): its orientation from `grid-lanes-direction`, else from the
++    /// templates (rows when `grid-template-columns` is `none` and `grid-template-rows` is not), its
++    /// `fit-tolerance` (`normal` is `1em`), `dense` packing and reversed directions.
++    fn grid_lanes(&self) -> Option<taffy::GridLanes> {
++        use style::values::computed::length::FitTolerance;
++        use style::values::specified::position::{GridLanesDirection, GridLanesPack};
++        if self.effective_display().inside() != stylo::DisplayInside::GridLanes {
++            return None;
++        }
++        let position = self.style.get_position();
++        let direction = position.grid_lanes_direction;
++        let rows = if direction.contains(GridLanesDirection::ROW) {
++            true
++        } else if direction.contains(GridLanesDirection::COLUMN) {
++            false
++        } else {
++            matches!(position.grid_template_columns, stylo::GenericGridTemplateComponent::None)
++                && !matches!(position.grid_template_rows, stylo::GenericGridTemplateComponent::None)
++        };
++        let tolerance = match &self.style.get_box().fit_tolerance {
++            FitTolerance::Normal => Some(taffy::LengthPercentage::length(
++                self.style.get_font().font_size.computed_size().px(),
++            )),
++            FitTolerance::LengthPercentage(value) => Some(convert::length_percentage(&value.0)),
++            FitTolerance::Infinite => None,
++        };
++        Some(taffy::GridLanes {
++            stacking_axis: if rows { taffy::AbsoluteAxis::Horizontal } else { taffy::AbsoluteAxis::Vertical },
++            tolerance,
++            dense: position.grid_lanes_pack == GridLanesPack::Dense
++                || position.grid_auto_flow.contains(stylo::GridAutoFlow::DENSE),
++            fill_reverse: direction.contains(GridLanesDirection::FILL_REVERSE),
++            track_reverse: direction.contains(GridLanesDirection::TRACK_REVERSE),
++        })
++    }
+ }
+ 
  // GridItemStyle impl
  #[cfg(feature = "grid")]
  impl<T: Deref<Target = ComputedValues>> taffy::GridItemStyle for TaffyStyloStyle<T> {
@@ -1420,7 +1504,10 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +    /// formatting context, css-grid-2 §7.2).
 +    fn is_subgrid(&self, axis: taffy::AbsoluteAxis) -> bool {
 +        use style::values::computed::Contain;
-+        if self.effective_display().inside() != stylo::DisplayInside::Grid {
++        if !matches!(
++            self.effective_display().inside(),
++            stylo::DisplayInside::Grid | stylo::DisplayInside::GridLanes
++        ) {
 +            return false;
 +        }
 +        if matches!(self.style.clone_position(), stylo::Position::Absolute | stylo::Position::Fixed) {
@@ -1456,7 +1543,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn grid_column(&self) -> taffy::Line<taffy::GridPlacement<Atom>> {
          self.grid_column_placement()
-@@ -950,6 +1517,16 @@
+@@ -950,6 +1556,16 @@
  }
  
  impl<T: Deref<Target = ComputedValues>> taffy::OofItemStyle for TaffyStyloStyle<T> {
@@ -1473,7 +1560,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn align_self(&self) -> Option<taffy::AlignSelf> {
          self.oof_self_alignment(
-@@ -968,7 +1545,8 @@
+@@ -968,7 +1584,8 @@
  
      #[inline]
      fn is_table(&self) -> bool {

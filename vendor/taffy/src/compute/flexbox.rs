@@ -3425,7 +3425,7 @@ fn align_flex_items_along_cross_axis(
                 0.0
             }
         }
-        AlignItemsKeyword::FlexStart => {
+        AlignItemsKeyword::FlexStart | AlignItemsKeyword::FlowStart => {
             if constants.is_wrap_reverse ^ cross_axis_should_reverse {
                 free_space
             } else {
@@ -3439,7 +3439,7 @@ fn align_flex_items_along_cross_axis(
                 free_space
             }
         }
-        AlignItemsKeyword::FlexEnd => {
+        AlignItemsKeyword::FlexEnd | AlignItemsKeyword::FlowEnd => {
             if constants.is_wrap_reverse ^ cross_axis_should_reverse {
                 0.0
             } else {
@@ -3931,8 +3931,8 @@ fn collect_oof_candidates(
         let main_edge = match (main_keyword, main_axis_flex_start_reversed) {
             (AlignContentKeyword::SpaceBetween, false)
             | (AlignContentKeyword::Normal | AlignContentKeyword::Stretch, false)
-            | (AlignContentKeyword::FlexStart, false)
-            | (AlignContentKeyword::FlexEnd, true) => AxisStaticEdge::Start,
+            | (AlignContentKeyword::FlexStart | AlignContentKeyword::FlowStart, false)
+            | (AlignContentKeyword::FlexEnd | AlignContentKeyword::FlowEnd, true) => AxisStaticEdge::Start,
             (
                 AlignContentKeyword::Start
                 | AlignContentKeyword::End
@@ -3946,8 +3946,8 @@ fn collect_oof_candidates(
                     AxisStaticEdge::End
                 }
             }
-            (AlignContentKeyword::FlexEnd, false)
-            | (AlignContentKeyword::FlexStart, true)
+            (AlignContentKeyword::FlexEnd | AlignContentKeyword::FlowEnd, false)
+            | (AlignContentKeyword::FlexStart | AlignContentKeyword::FlowStart, true)
             | (AlignContentKeyword::Normal | AlignContentKeyword::Stretch, true)
             | (AlignContentKeyword::SpaceBetween, true) => AxisStaticEdge::End,
             (AlignContentKeyword::SpaceEvenly, _)
@@ -3983,10 +3983,10 @@ fn collect_oof_candidates(
                         AxisStaticEdge::End
                     }
                 }
-                (AlignItemsKeyword::Stretch | AlignItemsKeyword::FlexStart, false)
-                | (AlignItemsKeyword::FlexEnd, true) => AxisStaticEdge::Start,
-                (AlignItemsKeyword::Stretch | AlignItemsKeyword::FlexStart, true)
-                | (AlignItemsKeyword::FlexEnd, false) => AxisStaticEdge::End,
+                (AlignItemsKeyword::Stretch | AlignItemsKeyword::FlexStart | AlignItemsKeyword::FlowStart, false)
+                | (AlignItemsKeyword::FlexEnd | AlignItemsKeyword::FlowEnd, true) => AxisStaticEdge::Start,
+                (AlignItemsKeyword::Stretch | AlignItemsKeyword::FlexStart | AlignItemsKeyword::FlowStart, true)
+                | (AlignItemsKeyword::FlexEnd | AlignItemsKeyword::FlowEnd, false) => AxisStaticEdge::End,
                 (AlignItemsKeyword::Center, _) => AxisStaticEdge::Center,
                 // Normal is resolved to Stretch, and SelfStart/SelfEnd are resolved to Start/End
                 // against the item's own direction where `align_self` is read above.

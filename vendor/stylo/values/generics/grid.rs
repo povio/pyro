@@ -366,6 +366,18 @@ impl<L> TrackSize<L> {
         matches!(*self, TrackSize::Breadth(TrackBreadth::Auto)) // FIXME: can't use Self::INITIAL_VALUE here yet: https://github.com/rust-lang/rust/issues/66585
     }
 
+    /// Whether this is an `<intrinsic-or-fixed-size>`, the sizes css-grid-3 allows inside
+    /// `repeat(auto-fill | auto-fit, ...)`: anything except a flexible (`fr`) minimum.
+    ///
+    /// <https://drafts.csswg.org/css-grid-3/#masonry-intrinsic-repeat>
+    pub fn is_intrinsic_or_fixed(&self) -> bool {
+        match *self {
+            TrackSize::Breadth(ref breadth) => !matches!(*breadth, TrackBreadth::Flex(_)),
+            TrackSize::Minmax(ref min, _) => !matches!(*min, TrackBreadth::Flex(_)),
+            TrackSize::FitContent(_) => true,
+        }
+    }
+
     /// Check whether this is a `<fixed-size>`
     ///
     /// <https://drafts.csswg.org/css-grid/#typedef-fixed-size>

@@ -1554,6 +1554,7 @@ impl selectors::Element for BlitzNode<'_> {
                         wanted.iter().map(|w| &*w.0),
                     )
             }
+            NonTSPseudoClass::Heading(_) => false,
         }
     }
 
@@ -4371,8 +4372,12 @@ fn needs_style_image_flush(node: &Node, style: &ComputedValues) -> bool {
                 use style::values::computed::{Content, ContentItem};
                 let wants = matches!(&style.get_counters().content,
                     Content::Items(items) if matches!(&items.items[..], [ContentItem::Image(_)]));
-                (wants || el.content_image.is_some() || el.content_gradient) && !node.is_anonymous()
+                (wants || el.content_image.is_some() || el.content_gradient || el.content_cross_fade) && !node.is_anonymous()
             }
+            || out_of_sync(
+                &slots(crate::util::content_cross_fade(style).map(std::slice::from_ref).unwrap_or(&[])),
+                &el.content_cross_fade_images,
+            )
             // pyro: the SVG documents its `clip-path`, `filter` and `mask` reference.
             || {
                 #[cfg(feature = "svg")]

@@ -535,6 +535,8 @@ pub enum StyleProperty<'a, B: Brush> {
     TextJustify(TextJustify),
     /// pyro: which of the letter and word spacing scale with the font size.
     SpacingScales(SpacingScales),
+    /// pyro: room for ruby and emphasis marks beyond the span's content area.
+    AnnotationSpace(AnnotationSpace),
 }
 
 /// Unresolved styles.

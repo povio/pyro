@@ -126,7 +126,7 @@ jobs:
           - arch: x64
             target: x86_64-apple-darwin
             lipo: x86_64
-    runs-on: lp-m1
+    runs-on: lp-studio
     timeout-minutes: 60
     env:
       PYRO_JSC: system
@@ -208,7 +208,7 @@ jobs:
           # The Intel browser cannot run here (no Rosetta 2); the smoke job's Intel leg runs it.
           if [ "$ARCH" = arm64 ]; then
             "$binary" version | grep -Fx "pyro $VERSION"
-            "$binary" eval -e 'console.log("npm-smoke-ok")' | grep -Fx npm-smoke-ok
+            "$binary" run-js -e 'console.log("npm-smoke-ok")' | grep -Fx npm-smoke-ok
           fi
           mkdir -p "native/darwin-$ARCH"
           cp "$binary" "native/darwin-$ARCH/pyro"
@@ -221,7 +221,7 @@ jobs:
           # Every section's contents unchanged by strip and signing; the Intel copy cannot run here (no Rosetta 2).
           python3 scripts/release/same-code.py "$binary" "native/darwin-$ARCH/pyro"
           if [ "$ARCH" = arm64 ]; then
-            "native/darwin-$ARCH/pyro" eval -e 'console.log("npm-smoke-ok")' | grep -Fx npm-smoke-ok
+            "native/darwin-$ARCH/pyro" run-js -e 'console.log("npm-smoke-ok")' | grep -Fx npm-smoke-ok
           fi
           comparator="target/$RUST_TARGET/release/pyro-snapshot-compare"
           codesign --verify --strict "$comparator"
@@ -257,7 +257,7 @@ jobs:
   fork:
     needs: [release, jsc]
     # The self-hosted Apple Silicon runner (label lp-m1), as pgo.yml.
-    runs-on: lp-m1
+    runs-on: lp-studio
     timeout-minutes: 150
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -324,7 +324,7 @@ jobs:
           codesign -d --entitlements - native/darwin-arm64/pyro 2>/dev/null | grep -q com.apple.security.cs.allow-jit
           python3 scripts/release/same-code.py target/release/pyro native/darwin-arm64/pyro
           native/darwin-arm64/pyro version | grep -q 'fork: true'
-          native/darwin-arm64/pyro eval -e 'console.log("npm-smoke-ok")' | grep -Fx npm-smoke-ok
+          native/darwin-arm64/pyro run-js -e 'console.log("npm-smoke-ok")' | grep -Fx npm-smoke-ok
       - name: Write the artifact manifest
         run: scripts/release/artifact-manifest.sh write archive/fork
       - uses: actions/upload-artifact@v4
@@ -371,7 +371,7 @@ jobs:
   # The JavaScriptCore source asset and the notices the fork archive ships.
   jsc-source:
     needs: release
-    runs-on: lp-m1
+    runs-on: lp-studio
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
@@ -536,7 +536,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: lp-m1
+          - runner: lp-studio
             arch: arm64
             fork: true
           - runner: ubuntu-24.04
@@ -625,7 +625,7 @@ jobs:
       needs.jsc-source.result == 'success' &&
       needs.package.result == 'success' &&
       needs.smoke.result == 'success'
-    runs-on: lp-m1
+    runs-on: lp-studio
     timeout-minutes: 45
     permissions:
       contents: write

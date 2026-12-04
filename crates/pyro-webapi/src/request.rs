@@ -426,6 +426,12 @@ fn construct<'s>(
         }
         fields.method = if METHODS.contains(&upper.as_str()) { upper } else { method };
     }
+    if fields.mode == "no-cors" && !matches!(fields.method.as_str(), "GET" | "HEAD" | "POST") {
+        return Err(JsError::Type(format!(
+            "Failed to construct 'Request': '{}' is unsupported in no-cors mode.",
+            fields.method
+        ).into()));
+    }
     let signal_option = option(s, init, "signal")?;
     if !signal_option.is_undefined() {
         if signal_option.is_null() {

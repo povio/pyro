@@ -30,6 +30,8 @@ pub(crate) fn enable_features() {
         // pyro: `@custom-media --name <media-query-list>` (Media Queries 5; WPT `at-custom-media-basic`).
         style_config::set_pref!("layout.css.custom-media.enabled", true);
         style_config::set_pref!("layout.css.flexbox-balance.enabled", true);
+        // pyro: `display: grid-lanes` and its properties (css-grid-3).
+        style_config::set_pref!("layout.css.display-grid-lanes.enabled", true);
         style_config::set_pref!("layout.css.text-box.enabled", true);
         // pyro: `font-format()`/`font-tech()` in `@supports`, `tech()` in `@font-face` sources.
         style_config::set_pref!("layout.css.font-tech.enabled", true);
@@ -114,6 +116,9 @@ pub(crate) fn enable_features() {
         style_config::set_pref!("layout.css.line-clamp.enabled", true);
         style_config::set_pref!("layout.css.fit-content-function.enabled", true);
         style_config::set_pref!("layout.css.supports.at-rule.enabled", true);
+        style_config::set_pref!("layout.css.color-mix-multi-color.enabled", true);
+        style_config::set_pref!("layout.css.cross-fade.enabled", true);
+        style_config::set_pref!("layout.css.background-clip.border-area.enabled", true);
     });
 }
 

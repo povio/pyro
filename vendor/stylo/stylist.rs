@@ -1745,7 +1745,7 @@ impl Stylist {
     where
         E: TElement,
     {
-        debug_assert!(pseudo.is_lazy());
+        debug_assert!(pseudo.is_lazy() || matches!(pseudo, PseudoElement::Selection));
 
         let mut selector_caches = SelectorCaches::default();
         // No need to bother setting the selector flags when we're computing

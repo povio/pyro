@@ -23,11 +23,8 @@ on:
       runner:
         description: Where it runs
         type: choice
-        options: [lp-m1, macos-15]
-        default: lp-m1
-  schedule:
-    # Sundays, 03:17 UTC: off the hours pull requests queue on the self-hosted runner.
-    - cron: '17 3 * * 0'
+        options: [lp-studio, lp-max, lp-m1, macos-15]
+        default: lp-studio
   # A pull request that changes the report runs it (against main's browser).
   pull_request:
     paths:
@@ -44,7 +41,7 @@ concurrency:
 
 jobs:
   report:
-    runs-on: ${{ inputs.runner || 'lp-m1' }}
+    runs-on: ${{ inputs.runner || 'lp-studio' }}
     timeout-minutes: 45
     env:
       GH_TOKEN: ${{ github.token }}

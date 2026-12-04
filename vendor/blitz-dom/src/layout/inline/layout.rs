@@ -1183,7 +1183,9 @@ impl LayoutPassState<'_> {
                     // (`LayoutPassState::cell_percent_height`).
                     match self.cell_percent_height.filter(|(cell, _)| *cell == node_id) {
                         Some((_, height)) => Some((height - content_box_inset.vertical_axis_sum()).max(0.0)),
-                        None => available_space.height.into_option(),
+                        None => (sizing_mode == SizingMode::ContentSize)
+                            .then_some(available_space.height.into_option())
+                            .flatten(),
                     }
                 } else {
                     available_space.height.into_option()
@@ -1884,7 +1886,17 @@ impl LayoutPassState<'_> {
                     reduction: 0.0,
                     trials: 0,
                 });
+                #[cfg(feature = "floats")]
+                let mut deferred_floats: Vec<usize> = Vec::new();
+                #[cfg(feature = "floats")]
+                let overflow_snapshot = floats_involved.then(|| {
+                    (block_ctx.float_snapshot(), self.inline_placed_floats.len(), br_clear_floor)
+                });
                 let kept = loop {
+                    #[cfg(feature = "floats")]
+                    let mut line_placed_mid_float: Option<usize> = None;
+                    #[cfg(feature = "floats")]
+                    let mut retry_overflow = false;
                     let mut breaker = inline_layout.layout.break_lines();
                     let mut line_slot = block_ctx.find_content_slot(0.0, 0.0, Clear::None, None);
                     let mut has_active_floats = line_slot.segment_id.is_some();
@@ -1972,6 +1984,16 @@ impl LayoutPassState<'_> {
                                     set_line_slot(breaker.state_mut(), &line_slot, scale, slack, mirror_slots);
                                     line_start_state = has_active_floats.then(|| breaker.state().clone());
                                     continue;
+                                }
+                                #[cfg(feature = "floats")]
+                                if let Some(float_item) = line_placed_mid_float.take() {
+                                    let line_advance =
+                                        line_break_data.metrics.advance - line_break_data.metrics.hanging_advance;
+                                    if line_advance > breaker.state().line_max_advance() + 0.001 * scale {
+                                        deferred_floats.push(float_item);
+                                        retry_overflow = true;
+                                        break;
+                                    }
                                 }
                                 line_bottoms[line_count_so_far % 2] = line_break_data.line_y_end;
                                 line_count_so_far += 1;
@@ -2203,6 +2225,7 @@ impl LayoutPassState<'_> {
                                 // placed below the line (CSS 2.1 §9.5.1), as are any floats after it
                                 // (a float may not be higher than an earlier float).
                                 let fits_on_line = pending_floats.is_empty()
+                                    && !deferred_floats.contains(&item)
                                     && (box_break_data.advance <= 0.0
                                         || box_break_data.advance + float_width
                                             <= state.line_max_advance() + 0.001 * scale);
@@ -2211,6 +2234,9 @@ impl LayoutPassState<'_> {
                                 if !fits_on_line {
                                     pending_floats.push(float);
                                 } else {
+                                    if !leads_line {
+                                        line_placed_mid_float = Some(item);
+                                    }
                                     let min_y = state.line_y() as f32 / scale;
                                     placed_through = placed_through.max(Some(item));
                                     let span_offset = float_span_offset(&self.nodes, node_id);
@@ -2262,6 +2288,18 @@ impl LayoutPassState<'_> {
                         }
                     }
                     breaker.finish();
+                    #[cfg(feature = "floats")]
+                    if retry_overflow {
+                        if let Some((snapshot, placed_len, saved_floor)) = &overflow_snapshot {
+                            block_ctx.restore_floats(snapshot);
+                            self.inline_placed_floats.truncate(*placed_len);
+                            br_clear_floor = *saved_floor;
+                        }
+                        oof_candidates = OofCandidates::new();
+                        line_bottoms = [0.0; 2];
+                        line_count_so_far = 0;
+                        continue;
+                    }
                     // pyro: balancing beside floats: the next width to try, from a fresh start.
                     let Some(balance) = float_balance.as_mut() else { break kept };
                     let lines = &inline_layout.layout;

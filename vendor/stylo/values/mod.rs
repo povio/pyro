@@ -310,6 +310,18 @@ pub(crate) fn serialize_for_reparse<T>(f: impl FnOnce() -> T) -> (T, bool) {
     })
 }
 
+pub(crate) fn in_reparse_serialization() -> bool {
+    REPARSE_SIGNED_ZERO.with(|mode| mode.get().is_some())
+}
+
+pub(crate) fn mark_reparse_lossy() {
+    REPARSE_SIGNED_ZERO.with(|mode| {
+        if mode.get().is_some() {
+            mode.set(Some(true));
+        }
+    });
+}
+
 /// Serialize a specified dimension with unit, calc, and NaN/infinity handling (if enabled)
 pub fn serialize_specified_dimension<W>(
     v: f32,

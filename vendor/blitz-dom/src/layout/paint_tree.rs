@@ -634,7 +634,7 @@ impl BaseDocument {
             let mut paint_children = self.nodes[target].paint_children.borrow_mut().take().unwrap_or_default();
             let flex_or_grid = self.nodes[target]
                 .display_style()
-                .is_some_and(|display| matches!(display.inside(), DisplayInside::Flex | DisplayInside::Grid));
+                .is_some_and(|display| matches!(display.inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes));
             // The trailing run of positioned-level children (in tree order), which the moved boxes
             // join in tree order.
             let mut start = paint_children.len();
@@ -792,7 +792,7 @@ impl BaseDocument {
         let children = self.nodes[node_id].layout_children.borrow_mut().take();
         if let Some(children) = children {
             let is_flex_or_grid =
-                matches!(display.inside(), DisplayInside::Flex | DisplayInside::Grid);
+                matches!(display.inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes);
 
             // Out-of-flow boxes are laid out (and painted) relative to their
             // containing block, as recorded by Taffy's out-of-flow pass in the
@@ -1477,7 +1477,7 @@ impl Node {
         }
         !self.layout_parent.get().and_then(|id| self.tree().get(id)).is_some_and(|parent| {
             parent.primary_styles().is_some_and(|parent_style| {
-                matches!(parent_style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid)
+                matches!(parent_style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes)
             })
         })
     }
@@ -1532,7 +1532,7 @@ impl Node {
         }
         !self.layout_parent.get().and_then(|id| self.tree().get(id)).is_some_and(|parent| {
             parent.primary_styles().is_some_and(|parent_style| {
-                matches!(parent_style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid)
+                matches!(parent_style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes)
             })
         })
     }
@@ -1570,7 +1570,7 @@ impl Node {
             return false;
         };
         let display = style.clone_display();
-        if display.outside() != DisplayOutside::Block || !matches!(display.inside(), DisplayInside::Flex | DisplayInside::Grid) {
+        if display.outside() != DisplayOutside::Block || !matches!(display.inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes) {
             return false;
         }
         if style.clone_float() != Float::None
@@ -1591,7 +1591,7 @@ impl Node {
         }
         !self.layout_parent.get().and_then(|id| self.tree().get(id)).is_some_and(|parent| {
             parent.primary_styles().is_some_and(|parent_style| {
-                matches!(parent_style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid)
+                matches!(parent_style.clone_display().inside(), DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes)
             })
         })
     }

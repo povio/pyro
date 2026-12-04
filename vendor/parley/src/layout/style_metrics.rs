@@ -484,7 +484,7 @@ impl StyleMetrics {
             (Text, false) => self.descent,
             (Cap, true) => self.cap_height,
             (Ex, true) => self.x_height,
-            (Alphabetic, false) => 0.,
+            (Alphabetic, false) => -self.named[0],
             (Ideographic, true) => self.ideographic[0],
             (Ideographic, false) => self.ideographic[1],
             (IdeographicInk, true) => self.ideographic[2],
