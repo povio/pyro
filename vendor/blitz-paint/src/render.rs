@@ -2492,11 +2492,20 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                                         * Affine::translate((left, top))
                                         * Affine::scale_non_uniform(ink_w / f64::from(width), ink_h / f64::from(height));
                                     let b = cx.style.get_box();
-                                    let clip_content = !matches!(b.overflow_x, style::values::computed::Overflow::Visible)
-                                        || !matches!(b.overflow_y, style::values::computed::Overflow::Visible)
+                                    let clip_x = !matches!(b.overflow_x, style::values::computed::Overflow::Visible);
+                                    let clip_y = !matches!(b.overflow_y, style::values::computed::Overflow::Visible);
+                                    let clip_content = clip_x
+                                        || clip_y
                                         || b.used_containment().contains(style::values::specified::box_::Contain::PAINT);
                                     if clip_content {
-                                        scene.push_clip_layer(Fill::NonZero, cx.transform, &content_box);
+                                        let clip_path = if matches!(b.overflow_x, style::values::computed::Overflow::Clip)
+                                            || matches!(b.overflow_y, style::values::computed::Overflow::Clip)
+                                        {
+                                            box_shadow::margin_clip_path(&cx.frame, &cx.style, self.scale, clip_x, clip_y)
+                                        } else {
+                                            cx.frame.content_box_path()
+                                        };
+                                        scene.push_clip_layer(Fill::NonZero, cx.transform, &clip_path);
                                         scene.draw_image(brush.as_ref(), draw_transform);
                                         scene.pop_layer();
                                     } else {

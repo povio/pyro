@@ -133,6 +133,33 @@ impl BaseDocument {
         self.update_anchor_rule_users(node_id, rules);
     }
 
+    fn invalidate_match_parent_children(&mut self, node_id: NodeId) {
+        use style::values::specified::position::PositionAnchorKeyword;
+        let mut stack = vec![node_id];
+        while let Some(cur) = stack.pop() {
+            let children: Vec<NodeId> = {
+                let node = &self.nodes[cur];
+                node.children
+                    .iter()
+                    .copied()
+                    .chain([node.before(), node.after()].into_iter().flatten())
+                    .collect()
+            };
+            for cid in children {
+                let is_match_parent = self.nodes[cid].primary_styles().is_some_and(|s| {
+                    matches!(s.get_position().position_anchor.value, PositionAnchorKeyword::MatchParent)
+                });
+                if is_match_parent {
+                    self.nodes[cid].clear_layout_cache();
+                    if let Some(cb) = self.nodes[cid].containing_block() {
+                        self.anchor_transform_dirty.insert(cb);
+                    }
+                    stack.push(cid);
+                }
+            }
+        }
+    }
+
     /// Union `RestyleDamage` up the tree and clear the layout caches of every
     /// node whose subtree needs relayout.
     ///
@@ -165,6 +192,7 @@ impl BaseDocument {
                 *old = style.clone();
             }
             self.refresh_anchor_state(node_id);
+            self.invalidate_match_parent_children(node_id);
         }
         self.nodes[node_id].flags.set(NodeFlags::OWN_DAMAGE, !own_damage.is_empty());
         self.nodes[node_id].flags.set(NodeFlags::OWN_LAYOUT_DAMAGE, reaches_layout(own_damage));

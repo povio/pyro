@@ -40,7 +40,7 @@ impl ToComputedValue for SVGLengthOrNumber<NonNegativeLengthPercentage, NonNegat
         match self {
             Self::LengthPercentage(lp) => lp.to_computed_value(context),
             Self::Number(n) => {
-                let px = n.to_computed_value(context).0.max(0.0);
+                let px = context.builder.effective_zoom.zoom(n.to_computed_value(context).0.max(0.0));
                 crate::values::generics::NonNegative(
                     computed::LengthPercentage::new_length(computed::CSSPixelLength::new(px)),
                 )
@@ -71,7 +71,9 @@ impl ToComputedValue for SVGLength {
         match self {
             Self::LengthPercentage(lp) => generic::SVGLength::LengthPercentage(lp.to_computed_value(context)),
             Self::Number(n) => generic::SVGLength::LengthPercentage(
-                computed::LengthPercentage::new_length(computed::CSSPixelLength::new(n.to_computed_value(context))),
+                computed::LengthPercentage::new_length(computed::CSSPixelLength::new(
+                    context.builder.effective_zoom.zoom(n.to_computed_value(context)),
+                )),
             ),
             Self::ContextValue => generic::SVGLength::ContextValue,
         }
@@ -103,7 +105,7 @@ impl ToComputedValue for SVGWidth {
         match self {
             Self::LengthPercentage(lp) => generic::SVGLength::LengthPercentage(lp.to_computed_value(context)),
             Self::Number(n) => {
-                let px = n.to_computed_value(context).0.max(0.0);
+                let px = context.builder.effective_zoom.zoom(n.to_computed_value(context).0.max(0.0));
                 generic::SVGLength::LengthPercentage(crate::values::generics::NonNegative(
                     computed::LengthPercentage::new_length(computed::CSSPixelLength::new(px)),
                 ))
