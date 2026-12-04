@@ -2355,7 +2355,7 @@ fn build_inline_layout_with(
                             s.flags.contains(style::computed_value_flags::ComputedValueFlags::SHOULD_SUPPRESS_LINEBREAK)
                         });
                         let text = if suppress_lb && text.contains(['\n', '\r']) {
-                            text.replace(['\n', '\r'], " ")
+                            std::borrow::Cow::Owned(text.replace(['\n', '\r'], " "))
                         } else {
                             text
                         };
