@@ -48,7 +48,7 @@ jobs:
           codesign -d --entitlements - "$binary" 2>/dev/null | grep -q com.apple.security.cs.allow-jit
           "$binary" version
           "$binary" version | grep -q 'fork: true'
-          "$binary" eval -e 'console.log("pgo-smoke-ok")' | grep -Fx pgo-smoke-ok
+          "$binary" run-js -e 'console.log("pgo-smoke-ok")' | grep -Fx pgo-smoke-ok
       - name: Training logs
         if: always()
         uses: actions/upload-artifact@v4

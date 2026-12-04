@@ -208,7 +208,7 @@ jobs:
           # The Intel browser cannot run here (no Rosetta 2); the smoke job's Intel leg runs it.
           if [ "$ARCH" = arm64 ]; then
             "$binary" version | grep -Fx "pyro $VERSION"
-            "$binary" eval -e 'console.log("npm-smoke-ok")' | grep -Fx npm-smoke-ok
+            "$binary" run-js -e 'console.log("npm-smoke-ok")' | grep -Fx npm-smoke-ok
           fi
           mkdir -p "native/darwin-$ARCH"
           cp "$binary" "native/darwin-$ARCH/pyro"
@@ -221,7 +221,7 @@ jobs:
           # Every section's contents unchanged by strip and signing; the Intel copy cannot run here (no Rosetta 2).
           python3 scripts/release/same-code.py "$binary" "native/darwin-$ARCH/pyro"
           if [ "$ARCH" = arm64 ]; then
-            "native/darwin-$ARCH/pyro" eval -e 'console.log("npm-smoke-ok")' | grep -Fx npm-smoke-ok
+            "native/darwin-$ARCH/pyro" run-js -e 'console.log("npm-smoke-ok")' | grep -Fx npm-smoke-ok
           fi
           comparator="target/$RUST_TARGET/release/pyro-snapshot-compare"
           codesign --verify --strict "$comparator"
@@ -324,7 +324,7 @@ jobs:
           codesign -d --entitlements - native/darwin-arm64/pyro 2>/dev/null | grep -q com.apple.security.cs.allow-jit
           python3 scripts/release/same-code.py target/release/pyro native/darwin-arm64/pyro
           native/darwin-arm64/pyro version | grep -q 'fork: true'
-          native/darwin-arm64/pyro eval -e 'console.log("npm-smoke-ok")' | grep -Fx npm-smoke-ok
+          native/darwin-arm64/pyro run-js -e 'console.log("npm-smoke-ok")' | grep -Fx npm-smoke-ok
       - name: Write the artifact manifest
         run: scripts/release/artifact-manifest.sh write archive/fork
       - uses: actions/upload-artifact@v4

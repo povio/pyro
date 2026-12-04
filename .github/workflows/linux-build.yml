@@ -168,7 +168,7 @@ jobs:
             apt-get update >/dev/null
             apt-get install -y --no-install-recommends libatomic1 fonts-dejavu-core >/dev/null
             if dpkg -l | grep -E "^ii +(libfontconfig1|fontconfig-config)"; then exit 1; fi
-            /pyro/pyro eval -e "console.log(\"bare-smoke-ok\")" >/tmp/out 2>/tmp/err
+            /pyro/pyro run-js -e "console.log(\"bare-smoke-ok\")" >/tmp/out 2>/tmp/err
             cat /tmp/out /tmp/err
             grep -Fx bare-smoke-ok /tmp/out
             if grep -i fontconfig /tmp/err; then exit 1; fi'
@@ -177,13 +177,13 @@ jobs:
           if [[ -n "$VERSION" ]]; then
             "$stage/pyro" version | grep -Fx "pyro $VERSION"
           fi
-          "$stage/pyro" eval -e 'console.log("linux-smoke-ok")' | grep -Fx linux-smoke-ok
+          "$stage/pyro" run-js -e 'console.log("linux-smoke-ok")' | grep -Fx linux-smoke-ok
           mkdir -p "native/linux-$ARCH/lib"
           cp "$stage/pyro" "native/linux-$ARCH/"
           cp "$stage"/lib/* "native/linux-$ARCH/lib/"
           # The npm copy has no symbol table (the registry rejects a 195 MiB package); the release archive keeps it.
           strip --strip-all "native/linux-$ARCH/pyro"
-          "native/linux-$ARCH/pyro" eval -e 'console.log("linux-smoke-ok")' | grep -Fx linux-smoke-ok
+          "native/linux-$ARCH/pyro" run-js -e 'console.log("linux-smoke-ok")' | grep -Fx linux-smoke-ok
       - name: Test the client against the bundled browser
         env:
           ARCH: ${{ inputs.arch }}
