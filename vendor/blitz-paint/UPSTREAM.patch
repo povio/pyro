@@ -27331,7 +27331,7 @@ diff --git a/packages/blitz-paint/src/render/mask.rs b/packages/blitz-paint/src/
  //!
  //! Masks are applied by:
  //!
-@@ -16,16 +17,19 @@
+@@ -16,49 +17,112 @@
  //! `background-*` properties share computed value types.
  use crate::render::background::get_cyclic;
  
@@ -27357,8 +27357,27 @@ diff --git a/packages/blitz-paint/src/render/mask.rs b/packages/blitz-paint/src/
  impl ElementCx<'_, '_> {
      /// Whether the element has any CSS `mask-image` layers
      pub(super) fn has_css_mask(&self) -> bool {
-@@ -37,28 +41,79 @@
-             .any(|image| !matches!(image, GenericImage::None))
+-        self.style
+-            .get_svg()
+-            .mask_image
+-            .0
+-            .iter()
+-            .any(|image| !matches!(image, GenericImage::None))
++        self.style.get_svg().mask_image.0.iter().any(|image| match image {
++            GenericImage::None => false,
++            #[cfg(feature = "svg")]
++            GenericImage::Url(url) => {
++                use super::clip_path::svg_reference::*;
++                let dom = self.context.dom;
++                if let Some(target) = local_reference(dom, url)
++                    && is_display_none_svg_mask(dom, target)
++                {
++                    return false;
++                }
++                true
++            }
++            _ => true,
++        })
      }
  
 +    /// pyro: the mask painting area (CSS Masking's "mask painting area"), in device px from the
@@ -27441,7 +27460,7 @@ diff --git a/packages/blitz-paint/src/render/mask.rs b/packages/blitz-paint/src/
      /// Apply the CSS mask to the content drawn since the corresponding
      /// [`maybe_push_css_mask_layer`](Self::maybe_push_css_mask_layer) by drawing the
      /// mask image layers with `Compose::DestIn`, then pop the isolation layer.
-@@ -67,41 +122,68 @@
+@@ -67,38 +131,75 @@
              return;
          }
  
@@ -27519,7 +27538,7 @@ diff --git a/packages/blitz-paint/src/render/mask.rs b/packages/blitz-paint/src/
          for idx in (0..layer_count).rev() {
              let layer = ImageLayerStyles::from_svg(svg_styles, image_data, idx);
 -            let mask_clip_path = self.box_path(layer.clip);
- 
+-
 -            // TODO: support `mask-mode: luminance` (luminance masks are currently
 -            // rendered as alpha masks).
 -            #[cfg(feature = "tracing")]
@@ -27528,13 +27547,18 @@ diff --git a/packages/blitz-paint/src/render/mask.rs b/packages/blitz-paint/src/
 -                let mask_mode = &svg_styles.mask_mode.0;
 -                if matches!(get_cyclic(&mask_mode, idx), StyloMaskMode::Luminance) {
 -                    warn!("mask-mode: luminance is not supported (falling back to alpha)");
--                }
--            }
--
-             // Each mask layer is composited with the (already drawn) layers below it
-             // using the Porter-Duff operator given by its `mask-composite` value. The
-             // bottommost layer has no layers below it and is always drawn with SrcOver.
-@@ -119,18 +201,264 @@
++            #[cfg(feature = "svg")]
++            if let GenericImage::Url(url) = layer.stylo_image {
++                use super::clip_path::svg_reference::*;
++                let dom = self.context.dom;
++                if let Some(target) = local_reference(dom, url)
++                    && is_display_none_svg_mask(dom, target)
++                {
++                    continue;
+                 }
+             }
+ 
+@@ -119,18 +220,297 @@
  
              // The layer is pushed unconditionally (even for `mask-image: none` layers,
              // which draw nothing) as compositing a transparent black layer with e.g.
@@ -27582,6 +27606,39 @@ diff --git a/packages/blitz-paint/src/render/mask.rs b/packages/blitz-paint/src/
 +}
 +
 +#[cfg(feature = "svg")]
++fn is_display_none_svg_mask(dom: &blitz_dom::BaseDocument, target: blitz_dom::NodeId) -> bool {
++    use super::clip_path::svg_reference::*;
++    let Some(mask_node) = dom.get_node(target).filter(|n| is_svg_element(n, "mask")) else {
++        return false;
++    };
++    let _ = mask_node;
++    let mut cur = Some(target);
++    while let Some(id) = cur {
++        let Some(node) = dom.get_node(id) else {
++            break;
++        };
++        if let Some(data) = node.element_data() {
++            if data.name.ns == blitz_dom::ns!(svg) {
++                let tag: &str = data.name.local.as_ref();
++                if tag != "defs" && node.primary_styles().is_some_and(|s| s.get_box().display.is_none()) {
++                    return true;
++                }
++                if tag == "svg"
++                    && node
++                        .parent
++                        .and_then(|p| dom.get_node(p))
++                        .is_some_and(|p| p.element_data().is_none_or(|e| e.name.ns != blitz_dom::ns!(svg)))
++                {
++                    break;
++                }
++            }
+         }
++        cur = node.parent;
+     }
++    false
+ }
++
++#[cfg(feature = "svg")]
 +impl ElementCx<'_, '_> {
 +    /// pyro: `mask-image: url(#id)` naming a `<mask>` of this document: the mask's rendering is
 +    /// the layer's image (`mask-size`, `mask-position` and `mask-repeat` do not apply), its
@@ -27604,8 +27661,8 @@ diff --git a/packages/blitz-paint/src/render/mask.rs b/packages/blitz-paint/src/
 +                .is_some_and(|(source, id)| {
 +                    blitz_dom::node::svg_source_element(&source, &id, "id").is_some_and(|(name, _)| name == "mask")
 +                }),
-         }
-     }
++        }
++    }
 +
 +    fn draw_svg_mask(
 +        &self,
@@ -27705,7 +27762,7 @@ diff --git a/packages/blitz-paint/src/render/mask.rs b/packages/blitz-paint/src/
 +        }
 +        true
 +    }
- }
++}
 +
 +/// The luminance of an sRGB colour (unpremultiplied components), with `feColorMatrix`'s
 +/// `luminanceToAlpha` coefficients.

@@ -33,12 +33,21 @@ use style::values::generics::image::GenericImage;
 impl ElementCx<'_, '_> {
     /// Whether the element has any CSS `mask-image` layers
     pub(super) fn has_css_mask(&self) -> bool {
-        self.style
-            .get_svg()
-            .mask_image
-            .0
-            .iter()
-            .any(|image| !matches!(image, GenericImage::None))
+        self.style.get_svg().mask_image.0.iter().any(|image| match image {
+            GenericImage::None => false,
+            #[cfg(feature = "svg")]
+            GenericImage::Url(url) => {
+                use super::clip_path::svg_reference::*;
+                let dom = self.context.dom;
+                if let Some(target) = local_reference(dom, url)
+                    && is_display_none_svg_mask(dom, target)
+                {
+                    return false;
+                }
+                true
+            }
+            _ => true,
+        })
     }
 
     /// pyro: the mask painting area (CSS Masking's "mask painting area"), in device px from the
@@ -183,6 +192,16 @@ impl ElementCx<'_, '_> {
 
         for idx in (0..layer_count).rev() {
             let layer = ImageLayerStyles::from_svg(svg_styles, image_data, idx);
+            #[cfg(feature = "svg")]
+            if let GenericImage::Url(url) = layer.stylo_image {
+                use super::clip_path::svg_reference::*;
+                let dom = self.context.dom;
+                if let Some(target) = local_reference(dom, url)
+                    && is_display_none_svg_mask(dom, target)
+                {
+                    continue;
+                }
+            }
 
             // Each mask layer is composited with the (already drawn) layers below it
             // using the Porter-Duff operator given by its `mask-composite` value. The
@@ -239,6 +258,39 @@ impl ElementCx<'_, '_> {
             scene.pop_layer();
         }
     }
+}
+
+#[cfg(feature = "svg")]
+fn is_display_none_svg_mask(dom: &blitz_dom::BaseDocument, target: blitz_dom::NodeId) -> bool {
+    use super::clip_path::svg_reference::*;
+    let Some(mask_node) = dom.get_node(target).filter(|n| is_svg_element(n, "mask")) else {
+        return false;
+    };
+    let _ = mask_node;
+    let mut cur = Some(target);
+    while let Some(id) = cur {
+        let Some(node) = dom.get_node(id) else {
+            break;
+        };
+        if let Some(data) = node.element_data() {
+            if data.name.ns == blitz_dom::ns!(svg) {
+                let tag: &str = data.name.local.as_ref();
+                if tag != "defs" && node.primary_styles().is_some_and(|s| s.get_box().display.is_none()) {
+                    return true;
+                }
+                if tag == "svg"
+                    && node
+                        .parent
+                        .and_then(|p| dom.get_node(p))
+                        .is_some_and(|p| p.element_data().is_none_or(|e| e.name.ns != blitz_dom::ns!(svg)))
+                {
+                    break;
+                }
+            }
+        }
+        cur = node.parent;
+    }
+    false
 }
 
 #[cfg(feature = "svg")]

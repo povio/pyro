@@ -575,18 +575,69 @@ impl SvgImageData {
             },
             None => (self, text),
         };
-        // pyro: W3C Media Fragment spatial percent crop (`#xywh=percent:x,y,w,h`) on an SVG with
-        // explicit zero width or height yields a zero-size crop (degenerate viewBox -> renders nothing).
-        if let Some(frag) = raw_fragment
-            && frag.split('&').any(|part| {
-                part.strip_prefix("xywh=percent:")
-                    .is_some_and(|coords| coords.split(',').count() == 4)
-            })
-            && (svg.intrinsic_width() == Some(0.0) || svg.intrinsic_height() == Some(0.0))
+        // pyro: W3C Media Fragment spatial crop (`#xywh=[pixel:|percent:]x,y,w,h`).
+        // The last valid `xywh=` in the fragment wins (Media Fragments 1.0 §5.1).
+        // Never apply `xywh=` when the fragment is an `svgView(...)` (SVG2 §16.3.2).
+        if svg_view.is_none()
+            && let Some(mf) = raw_fragment.and_then(parse_spatial_media_fragment)
         {
-            svg.intrinsic_dimensions.degenerate_view_box = true;
-            svg.inline_source = None;
-            return svg;
+            if svg.intrinsic_width() == Some(0.0) || svg.intrinsic_height() == Some(0.0) {
+                svg.intrinsic_dimensions.degenerate_view_box = true;
+                svg.inline_source = None;
+                return svg;
+            }
+            let (nat_w, nat_h) = match (svg.intrinsic_width(), svg.intrinsic_height(), svg.intrinsic_dimensions.view_box) {
+                (Some(w), Some(h), _) => (w, h),
+                (Some(w), None, Some(vb)) => (w, w * vb.height() / vb.width()),
+                (None, Some(h), Some(vb)) => (h * vb.width() / vb.height(), h),
+                (None, None, Some(vb)) => (vb.width(), vb.height()),
+                _ => (300.0, 150.0),
+            };
+            let (cx, cy, cx2, cy2) = if mf.percent {
+                (
+                    (mf.x / 100.0 * nat_w).clamp(0.0, nat_w),
+                    (mf.y / 100.0 * nat_h).clamp(0.0, nat_h),
+                    ((mf.x + mf.w) / 100.0 * nat_w).clamp(0.0, nat_w),
+                    ((mf.y + mf.h) / 100.0 * nat_h).clamp(0.0, nat_h),
+                )
+            } else {
+                (
+                    mf.x.clamp(0.0, nat_w),
+                    mf.y.clamp(0.0, nat_h),
+                    (mf.x + mf.w).clamp(0.0, nat_w),
+                    (mf.y + mf.h).clamp(0.0, nat_h),
+                )
+            };
+            let (cw, ch) = (cx2 - cx, cy2 - cy);
+            if cw <= 0.0 || ch <= 0.0 {
+                svg.intrinsic_dimensions.degenerate_view_box = true;
+                svg.inline_source = None;
+                return svg;
+            }
+            let (vx, vy, vw, vh) = if let Some(vb) = svg.intrinsic_dimensions.view_box {
+                let t = view_box_transform(vb, svg.intrinsic_dimensions.preserve_aspect_ratio, nat_w, nat_h);
+                if let Some(inv) = t.invert() {
+                    let p0 = usvg::tiny_skia_path::Point::from_xy(cx, cy);
+                    let p1 = usvg::tiny_skia_path::Point::from_xy(cx2, cy2);
+                    let mut pts = [p0, p1];
+                    inv.map_points(&mut pts);
+                    (pts[0].x, pts[0].y, (pts[1].x - pts[0].x).max(0.0), (pts[1].y - pts[0].y).max(0.0))
+                } else {
+                    (cx, cy, cw, ch)
+                }
+            } else {
+                (cx, cy, cw, ch)
+            };
+            if vw <= 0.0 || vh <= 0.0 {
+                svg.intrinsic_dimensions.degenerate_view_box = true;
+                svg.inline_source = None;
+                return svg;
+            }
+            if let Some(cropped) = with_root_attrs(text, &[("viewBox", format!("{vx} {vy} {vw} {vh}"))])
+                && let Ok(parsed) = crate::util::parse_svg_resources(cropped.as_bytes(), None, &svg.tree.page)
+            {
+                return parsed;
+            }
         }
         // pyro: so does one with a zero `width` or `height` (no natural ratio), as Blink draws it:
         // the concrete object size is its viewport, unscaled (a `width="0" height="20"` circle of
@@ -599,6 +650,58 @@ impl SvgImageData {
         }
         svg
     }
+}
+
+#[derive(Clone, Copy, Debug)]
+struct MediaFragmentRect {
+    percent: bool,
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+
+/// Parses the last valid `xywh=[pixel:|percent:]x,y,w,h` spatial dimension from a URL fragment
+/// per W3C Media Fragments URI 1.0 §4.2.1 & §5.1.
+fn parse_spatial_media_fragment(fragment: &str) -> Option<MediaFragmentRect> {
+    let mut last = None;
+    for part in fragment.split('&') {
+        let Some(rest) = part.strip_prefix("xywh=") else {
+            continue;
+        };
+        let (percent, coords) = if let Some(c) = rest.strip_prefix("percent:") {
+            (true, c)
+        } else if let Some(c) = rest.strip_prefix("pixel:") {
+            (false, c)
+        } else {
+            (false, rest)
+        };
+        let mut nums = [0.0f32; 4];
+        let mut count = 0;
+        let mut valid = true;
+        for s in coords.split(',') {
+            if count >= 4 || s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) {
+                valid = false;
+                break;
+            }
+            let Ok(v) = s.parse::<u32>() else {
+                valid = false;
+                break;
+            };
+            nums[count] = v as f32;
+            count += 1;
+        }
+        if valid && count == 4 && nums[2] > 0.0 && nums[3] > 0.0 {
+            last = Some(MediaFragmentRect {
+                percent,
+                x: nums[0],
+                y: nums[1],
+                w: nums[2],
+                h: nums[3],
+            });
+        }
+    }
+    last
 }
 
 /// pyro: `source` with its style sheets' `:target` written as `#fragment`, when `fragment` is a
