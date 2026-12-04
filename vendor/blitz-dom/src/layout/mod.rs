@@ -1753,7 +1753,9 @@ impl LayoutPassState<'_> {
         let select_line = if matches!(select_label_chars, Some((false, _))) {
             let doc = &mut *self.doc;
             let styles = doc.nodes[dom_node_id(node_id)].primary_styles();
-            styles.and_then(|styles| {
+            styles
+                .filter(|styles| !styles.get_box().used_containment().contains(style::values::computed::Contain::LAYOUT))
+                .and_then(|styles| {
                 let parley_style = crate::stylo_to_parley::style(dom_node_id(node_id), &styles);
                 let mut font_ctx = doc.font_ctx.lock().unwrap();
                 let mut builder = doc.layout_ctx.tree_builder(&mut font_ctx, scale, true, &parley_style);

@@ -1097,6 +1097,7 @@ fn push_resolved_inherit(
                 emit(cue_out, p);
                 emit(box_out, p);
             }
+            box_out.push_str("text-wrap-style:auto;");
             true
         }
         "background" => {

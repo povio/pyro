@@ -1167,14 +1167,9 @@ impl LayoutPassState<'_> {
                 } else if quirks_percent_height {
                     // pyro: the percentage height quirk (`quirks_skips_for_percent_height`)
                     parent_size.height
-                } else if known_dimensions.height.is_some()
-                    && !inputs.known_dimensions_are_definite.height
-                    && self.nodes[node_id].primary_styles().is_some_and(|style| {
-                        style.get_box().display.inside() == style::values::specified::box_::DisplayInside::TableCell
-                    })
-                {
-                    // pyro: a table cell's stretched height that is no basis
-                    // (`table::TableTreeWrapper::definite_height`): its own length `height` is.
+                } else if known_dimensions.height.is_some() && !inputs.known_dimensions_are_definite.height {
+                    // pyro: a known height that is no basis (a stretched flex/grid item or table cell):
+                    // its own length `height` is (`LayoutInput::known_dimensions_are_definite`).
                     own_height
                         .or(self.cell_percent_height.filter(|(cell, _)| *cell == node_id).map(|(_, height)| height))
                         .map(|height| (height - content_box_inset.vertical_axis_sum()).max(0.0))

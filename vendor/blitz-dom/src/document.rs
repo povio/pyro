@@ -1381,6 +1381,10 @@ impl BaseDocument {
         &self.nodes
     }
 
+    pub fn is_quirks_mode(&self) -> bool {
+        self.nodes.quirks_mode
+    }
+
     pub fn id(&self) -> usize {
         self.id
     }
