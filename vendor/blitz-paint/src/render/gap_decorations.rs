@@ -45,6 +45,8 @@ struct Join {
     index: usize,
     total: usize,
     touched: bool,
+    /// Whether this rule itself continues on the other side of a gap (only split by `rule-break: intersection`).
+    continued: bool,
 }
 
 /// One rule to paint: the line of a gap, in CSS px of the container's border box.
@@ -164,7 +166,7 @@ impl ElementCx<'_, '_> {
     /// junction `join` (css-gaps-1 §3.3: a percentage is of the crossing gap's width, 0 at a
     /// geometric edge with no crossing gap; `overlap-join` goes into the crossing gap to the far
     /// edge of the crossing rule, or to the gap's center when no crossing rule is painted).
-    fn inset_px(&self, inset: &style::values::computed::length::RuleInset, join: Option<Join>) -> f64 {
+    fn inset_px(&self, inset: &style::values::computed::length::RuleInset, join: Option<Join>, self_width: f64) -> f64 {
         let gap = join.map_or(0.0, |j| j.gap);
         let crossing_width = join
             .filter(|j| j.touched && self.rule_on(j.row, j.index, j.total))
@@ -181,8 +183,10 @@ impl ElementCx<'_, '_> {
             GenericRuleInset::OverlapJoin => {
                 if self.join_active(join) {
                     -(gap / 2.0 + crossing_width / 2.0)
+                } else if join.is_some_and(|j| j.continued) {
+                    -(gap / 2.0 + self_width / 4.0)
                 } else {
-                    -gap / 2.0
+                    0.0
                 }
             }
         }
@@ -200,34 +204,40 @@ impl ElementCx<'_, '_> {
         wm.inline_start_physical_side() != taffy_left
     }
 
-    /// The gap rules of a flex or grid container, clipped to `clip_rect` (screen space) for the
+    /// The gap rules of a flex, grid, or grid-lanes container, clipped to `clip_rect` (screen space) for the
     /// marks of a dotted or dashed one.
     pub(super) fn draw_gap_rules(&self, scene: &mut impl PaintScene, clip_rect: Rect) {
         let inside = self.style.clone_display().inside();
         let flex = inside == DisplayInside::Flex;
-        if !(flex || inside == DisplayInside::Grid) || !self.node.paints_gap_rules() {
+        let grid_lanes = inside == DisplayInside::GridLanes;
+        if !(flex || inside == DisplayInside::Grid || grid_lanes) || !self.node.paints_gap_rules() {
             return;
         }
         let mut rules = Vec::new();
         if flex {
             self.flex_gap_rules(&mut rules);
+        } else if grid_lanes {
+            self.grid_lanes_gap_rules(&mut rules);
         } else {
             self.grid_gap_rules(&mut rules);
         }
         self.paint_gap_rules(scene, clip_rect, &rules, flex);
     }
 
-    /// Extends vertical gap rules of a broken flex or grid container through the empty space
+    /// Extends vertical gap rules of a broken flex, grid, or grid-lanes container through the empty space
     /// `(from_y, to_y)` at the bottom of a column fragment (e.g. left by a suppressed row gap).
     pub(super) fn draw_gap_rules_extension(&self, scene: &mut impl PaintScene, from_y: f64, to_y: f64) {
         let inside = self.style.clone_display().inside();
         let flex = inside == DisplayInside::Flex;
-        if !(flex || inside == DisplayInside::Grid) || self.style.writing_mode.is_vertical() || !self.node.paints_gap_rules() || to_y <= from_y {
+        let grid_lanes = inside == DisplayInside::GridLanes;
+        if !(flex || inside == DisplayInside::Grid || grid_lanes) || self.style.writing_mode.is_vertical() || !self.node.paints_gap_rules() || to_y <= from_y {
             return;
         }
         let mut rules = Vec::new();
         if flex {
             self.flex_gap_rules(&mut rules);
+        } else if grid_lanes {
+            self.grid_lanes_gap_rules(&mut rules);
         } else {
             self.grid_gap_rules(&mut rules);
         }
@@ -259,7 +269,7 @@ impl ElementCx<'_, '_> {
                 continue;
             }
             let cap_end = if rule.row { &column.row_rule_inset_cap_end } else { &column.column_rule_inset_cap_end };
-            let end_inset = self.inset_px(cap_end, None);
+            let end_inset = self.inset_px(cap_end, None, width);
             let to = to_y - end_inset;
             let thickness = (width * scale).round().max(1.0);
             let across = (rule.center * scale - thickness / 2.0).round();
@@ -269,6 +279,372 @@ impl ElementCx<'_, '_> {
             }
             let rect = Rect::new(across, p_from, across + thickness, p_to);
             self.draw_rule(scene, rect, false, style, color, (f64::NEG_INFINITY, f64::INFINITY));
+        }
+    }
+
+    /// The column and row gap rules of a `grid-lanes` (masonry) container (css-gaps-1 / css-grid-3).
+    fn grid_lanes_gap_rules(&self, out: &mut Vec<GapRule>) {
+        let taffy::DetailedLayoutInfo::Grid(info) = &self.element.detailed_layout_info else { return };
+        let Some(lanes) = taffy::GridContainerStyle::grid_lanes(&self.node.layout_style()) else { return };
+        let col_lanes = lanes.stacking_axis == taffy::AbsoluteAxis::Vertical;
+        let (g_live, g_pos, s_pos) = if col_lanes {
+            (live_tracks(info.columns.positions.len(), &info.columns.collapsed_tracks), &info.columns.positions, &info.rows.positions)
+        } else {
+            (live_tracks(info.rows.positions.len(), &info.rows.collapsed_tracks), &info.rows.positions, &info.columns.positions)
+        };
+        let ng = g_live.len();
+        if ng == 0 || s_pos.is_empty() {
+            return;
+        }
+        let tracks: Vec<(f64, f64)> = g_live.iter().map(|&i| (g_pos[i].start as f64, g_pos[i].end as f64)).collect();
+        let layout = self.node.final_layout();
+        let inset = (layout.padding + layout.border + self.node.gutter_insets()).map(f64::from);
+        let (content_lo, content_hi) = if col_lanes {
+            (inset.top, (layout.size.height as f64 - inset.bottom).max(inset.top))
+        } else {
+            (inset.left, (layout.size.width as f64 - inset.right).max(inset.left))
+        };
+        let (stack_lo, stack_hi) = if (s_pos[0].end - s_pos[0].start) > 0.01 {
+            if lanes.fill_reverse {
+                (content_lo.min(s_pos[0].start as f64), content_hi.max(s_pos[0].end as f64))
+            } else {
+                (s_pos[0].start as f64, s_pos[0].end as f64)
+            }
+        } else {
+            (content_lo, content_hi)
+        };
+        let stacking_size = (content_hi - content_lo).max(0.0);
+        let position = self.style.get_position();
+        let gap_style = if col_lanes { &position.row_gap } else { &position.column_gap };
+        let stacking_gap = match gap_style {
+            style::values::generics::length::GenericLengthPercentageOrNormal::Normal => 0.0,
+            style::values::generics::length::GenericLengthPercentageOrNormal::LengthPercentage(lp) => {
+                lp.0.resolve(CSSPixelLength::new(stacking_size as f32)).px() as f64
+            }
+        };
+        let tree = self.context.dom.as_ref().tree();
+        let covered = |start: u16, end: u16| {
+            let (s, e) = ((start as usize).saturating_sub(1), (end as usize).saturating_sub(1));
+            (g_live.partition_point(|&i| i < s), g_live.partition_point(|&i| i < e))
+        };
+        let mut occupied = vec![false; ng];
+        let mut track_items: Vec<Vec<(f64, f64, bool)>> = vec![Vec::new(); ng];
+        let mut spanners: Vec<Vec<(f64, f64)>> = vec![Vec::new(); ng.saturating_sub(1)];
+        for item in &info.items {
+            let (g0, g1) = if col_lanes {
+                covered(item.column_start, item.column_end)
+            } else {
+                covered(item.row_start, item.row_end)
+            };
+            if g1 <= g0 {
+                continue;
+            }
+            let Some(element) = tree[dom_node_id(item.node)].element_data() else { continue };
+            let laid = &element.layout_data().unrounded_layout;
+            let (s0, s1) = if col_lanes {
+                ((laid.location.y - laid.margin.top) as f64, (laid.location.y + laid.size.height + laid.margin.bottom.max(0.0)) as f64)
+            } else {
+                ((laid.location.x - laid.margin.left) as f64, (laid.location.x + laid.size.width + laid.margin.right.max(0.0)) as f64)
+            };
+            let is_spanner = g1 - g0 > 1;
+            occupied[g0..g1].fill(true);
+            for t in g0..g1 {
+                track_items[t].push((s0, s1, is_spanner));
+            }
+            for g in g0..g1.saturating_sub(1) {
+                spanners[g].push((s0, s1));
+            }
+        }
+        // Stacking-axis gaps per track, sorted along the stacking axis.
+        let mut lane_gaps: Vec<Vec<(f64, f64)>> = Vec::with_capacity(ng);
+        for items in &mut track_items {
+            items.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut gaps = Vec::new();
+            let mut cur_end = f64::NEG_INFINITY;
+            for &(s0, s1, is_spanner) in items.iter() {
+                if cur_end.is_finite() && s0 > cur_end + 0.01 {
+                    let gap = if stacking_gap > 0.0 && s0 - cur_end > stacking_gap + 0.01 {
+                        if is_spanner { (s0 - stacking_gap, s0) } else { (cur_end, cur_end + stacking_gap) }
+                    } else {
+                        (cur_end, s0)
+                    };
+                    gaps.push(gap);
+                }
+                cur_end = cur_end.max(s1);
+            }
+            lane_gaps.push(gaps);
+        }
+        let has_item_in = |t: usize, from: f64, to: f64| -> bool {
+            track_items[t].iter().any(|&(s0, s1, _)| s1 > from + 0.01 && s0 < to - 0.01)
+        };
+        let column = self.style.get_column();
+        let grid_row = !col_lanes;
+        let stack_row = col_lanes;
+        let grid_gaps = ng.saturating_sub(1);
+        let grid_vis = if grid_row { column.row_rule_visibility_items } else { column.column_rule_visibility_items };
+        let grid_break = if grid_row { column.row_rule_break } else { column.column_rule_break };
+        let grid_gap_idx = |g: usize| if lanes.track_reverse { grid_gaps - 1 - g } else { g };
+        let stack_reversed = lanes.fill_reverse ^ (!col_lanes && self.inline_is_reversed());
+        let stack_gap_idx = |t: usize, k: usize| {
+            let total = lane_gaps[t].len();
+            if stack_reversed { total - 1 - k } else { k }
+        };
+        let use_overlap_join = if grid_row {
+            matches!(column.row_rule_inset_junction_start, GenericRuleInset::OverlapJoin)
+                || matches!(column.row_rule_inset_junction_end, GenericRuleInset::OverlapJoin)
+        } else {
+            matches!(column.column_rule_inset_junction_start, GenericRuleInset::OverlapJoin)
+                || matches!(column.column_rule_inset_junction_end, GenericRuleInset::OverlapJoin)
+        };
+        let find_stack_join = |t_left: usize, t_right: usize, y: f64, at_end: bool, continued: bool| -> Option<Join> {
+            for t in [t_left, t_right] {
+                let total = lane_gaps[t].len();
+                for (k, &(glo, ghi)) in lane_gaps[t].iter().enumerate() {
+                    let edge = if at_end { glo } else { ghi };
+                    if (edge - y).abs() <= 0.5 {
+                        let idx = stack_gap_idx(t, k);
+                        return Some(Join {
+                            gap: (ghi - glo).max(0.0),
+                            row: stack_row,
+                            index: idx,
+                            total,
+                            touched: self.rule_on(stack_row, idx, total),
+                            continued,
+                        });
+                    }
+                }
+            }
+            None
+        };
+        // Grid-axis rules (between tracks, running along the stacking axis).
+        for g in 0..grid_gaps {
+            if !shows(grid_vis, occupied[g], occupied[g + 1]) {
+                continue;
+            }
+            let (lo, hi) = between(tracks[g], tracks[g + 1]);
+            if hi < lo {
+                continue;
+            }
+            let g_idx = grid_gap_idx(g);
+            let center = (lo + hi) / 2.0;
+            let gap_half = (hi - lo) / 2.0;
+            if grid_break == RuleBreak::None {
+                if stack_hi > stack_lo {
+                    out.push(GapRule {
+                        row: grid_row,
+                        vertical: col_lanes,
+                        index: g_idx,
+                        total: grid_gaps,
+                        center,
+                        gap_half,
+                        from: stack_lo,
+                        to: stack_hi,
+                        start: None,
+                        end: None,
+                        snap_outwards: false,
+                    });
+                }
+                continue;
+            }
+            // Merge spanner exclusions, and (for `intersection`) also break at stacking-axis gaps.
+            let mut spans = spanners[g].clone();
+            spans.sort_by(|a, b| a.0.total_cmp(&b.0));
+            let mut merged_spans: Vec<(f64, f64)> = Vec::with_capacity(spans.len());
+            for (a, b) in spans {
+                if let Some(last) = merged_spans.last_mut()
+                    && a <= last.1 + 0.01
+                {
+                    last.1 = last.1.max(b);
+                } else {
+                    merged_spans.push((a, b));
+                }
+            }
+            let mut notches: Vec<(f64, f64, Option<Join>)> = merged_spans
+                .iter()
+                .map(|&(sa, sb)| {
+                    let touches_before = [g, g + 1].iter().any(|&t| track_items[t].iter().any(|&(_, s1, _)| (s1 - sa).abs() <= 0.5));
+                    let touches_after = [g, g + 1].iter().any(|&t| track_items[t].iter().any(|&(s0, _, _)| (s0 - sb).abs() <= 0.5));
+                    let ext_a = if !touches_before && sa > stack_lo + 0.01 && stacking_gap > 0.0 {
+                        (sa - stacking_gap).max(stack_lo)
+                    } else {
+                        sa
+                    };
+                    let ext_b = if !touches_after && sb < stack_hi - 0.01 && stacking_gap > 0.0 {
+                        (sb + stacking_gap).min(stack_hi)
+                    } else {
+                        sb
+                    };
+                    (ext_a, ext_b, None)
+                })
+                .collect();
+            if grid_break == RuleBreak::Intersection {
+                let mut gap_notches: Vec<(f64, f64, Join)> = Vec::new();
+                for t in [g, g + 1] {
+                    let total = lane_gaps[t].len();
+                    for (k, &(glo, ghi)) in lane_gaps[t].iter().enumerate() {
+                        if merged_spans.iter().any(|&(sa, sb)| glo >= sa - 0.5 && ghi <= sb + 0.5) {
+                            continue;
+                        }
+                        let idx = stack_gap_idx(t, k);
+                        let join = Join {
+                            gap: (ghi - glo).max(0.0),
+                            row: stack_row,
+                            index: idx,
+                            total,
+                            touched: self.rule_on(stack_row, idx, total),
+                            continued: true,
+                        };
+                        gap_notches.push((glo, ghi, join));
+                    }
+                }
+                if use_overlap_join {
+                    gap_notches.sort_by(|x, y| ((x.0 + x.1) * 0.5).total_cmp(&((y.0 + y.1) * 0.5)));
+                    let mut deduped: Vec<(f64, f64, Join)> = Vec::with_capacity(gap_notches.len());
+                    for notch in gap_notches {
+                        let mid = (notch.0 + notch.1) * 0.5;
+                        if let Some(last) = deduped.last_mut()
+                            && (mid - (last.0 + last.1) * 0.5).abs() <= 1e-3
+                        {
+                            if notch.1 - notch.0 > last.1 - last.0 || (!last.2.touched && notch.2.touched) {
+                                *last = notch;
+                            }
+                        } else {
+                            deduped.push(notch);
+                        }
+                    }
+                    for (a, b, j) in deduped {
+                        notches.push((a, b, Some(j)));
+                    }
+                } else {
+                    for (a, b, j) in gap_notches {
+                        notches.push((a, b, Some(j)));
+                    }
+                }
+                notches.sort_by(|a, b| a.0.total_cmp(&b.0));
+                if !use_overlap_join {
+                    let mut merged: Vec<(f64, f64, Option<Join>)> = Vec::with_capacity(notches.len());
+                    for n in notches {
+                        if let Some(last) = merged.last_mut()
+                            && n.0 <= last.1 + 0.01
+                        {
+                            last.1 = last.1.max(n.1);
+                            if last.2.is_none() {
+                                last.2 = n.2;
+                            }
+                            if let Some(j) = last.2.as_mut() {
+                                j.gap = (last.1 - last.0).max(0.0);
+                            }
+                        } else {
+                            merged.push(n);
+                        }
+                    }
+                    notches = merged;
+                }
+            }
+            let region_for = |seg_from: f64, seg_to: f64| -> (f64, f64) {
+                let mid = (seg_from + seg_to) * 0.5;
+                let mut r_lo = stack_lo;
+                let mut r_hi = stack_hi;
+                for &(sa, sb) in &merged_spans {
+                    if sb <= mid {
+                        r_lo = r_lo.max(sb);
+                    }
+                    if sa >= mid {
+                        r_hi = r_hi.min(sa);
+                    }
+                }
+                (r_lo, r_hi)
+            };
+            let mut at = stack_lo;
+            let mut start_join: Option<Join> = None;
+            for (a, b, j) in notches {
+                if (!use_overlap_join && b <= at + 0.01) || b <= stack_lo || a >= stack_hi {
+                    if b > at {
+                        at = b;
+                        start_join = j;
+                    }
+                    continue;
+                }
+                let (reg_lo, reg_hi) = region_for(at, a);
+                if a > at + 0.01 && shows(grid_vis, has_item_in(g, reg_lo, reg_hi), has_item_in(g + 1, reg_lo, reg_hi)) {
+                    let end_join = j.or_else(|| find_stack_join(g, g + 1, a, true, false));
+                    let s_join = start_join.or_else(|| if at > stack_lo + 0.01 { find_stack_join(g, g + 1, at, false, false) } else { None });
+                    out.push(GapRule {
+                        row: grid_row,
+                        vertical: col_lanes,
+                        index: g_idx,
+                        total: grid_gaps,
+                        center,
+                        gap_half,
+                        from: at,
+                        to: a,
+                        start: s_join,
+                        end: end_join,
+                        snap_outwards: false,
+                    });
+                }
+                at = b.max(at);
+                start_join = j;
+            }
+            let (reg_lo, reg_hi) = region_for(at, stack_hi);
+            if stack_hi > at + 0.01 && shows(grid_vis, has_item_in(g, reg_lo, reg_hi), has_item_in(g + 1, reg_lo, reg_hi)) {
+                let s_join = start_join.or_else(|| if at > stack_lo + 0.01 { find_stack_join(g, g + 1, at, false, false) } else { None });
+                out.push(GapRule {
+                    row: grid_row,
+                    vertical: col_lanes,
+                    index: g_idx,
+                    total: grid_gaps,
+                    center,
+                    gap_half,
+                    from: at,
+                    to: stack_hi,
+                    start: s_join,
+                    end: None,
+                    snap_outwards: false,
+                });
+            }
+        }
+        // Stacking-axis rules (per lane, between consecutive items in that track).
+        for t in 0..ng {
+            let total = lane_gaps[t].len();
+            for (k, &(glo, ghi)) in lane_gaps[t].iter().enumerate() {
+                let s_idx = stack_gap_idx(t, k);
+                let center = (glo + ghi) / 2.0;
+                let gap_half = (ghi - glo) / 2.0;
+                let make_grid_join = |g: usize| -> Option<Join> {
+                    if !shows(grid_vis, occupied[g], occupied[g + 1]) {
+                        return None;
+                    }
+                    if grid_break != RuleBreak::None && spanners[g].iter().any(|&(sa, sb)| center >= sa && center <= sb) {
+                        return None;
+                    }
+                    let (jlo, jhi) = between(tracks[g], tracks[g + 1]);
+                    let g_idx = grid_gap_idx(g);
+                    Some(Join {
+                        gap: (jhi - jlo).max(0.0),
+                        row: grid_row,
+                        index: g_idx,
+                        total: grid_gaps,
+                        touched: self.rule_on(grid_row, g_idx, grid_gaps),
+                        continued: false,
+                    })
+                };
+                let start = if t > 0 { make_grid_join(t - 1) } else { None };
+                let end = if t + 1 < ng { make_grid_join(t) } else { None };
+                out.push(GapRule {
+                    row: stack_row,
+                    vertical: !col_lanes,
+                    index: s_idx,
+                    total,
+                    center,
+                    gap_half,
+                    from: tracks[t].0,
+                    to: tracks[t].1,
+                    start,
+                    end,
+                    snap_outwards: false,
+                });
+            }
         }
     }
 
@@ -334,7 +710,7 @@ impl ElementCx<'_, '_> {
             None
         };
         // css-gaps-1 §3.5 `rule-overlap`: the decorations of one direction are painted above the other's.
-        let is_grid = self.style.clone_display().inside() == DisplayInside::Grid;
+        let is_grid = matches!(self.style.clone_display().inside(), DisplayInside::Grid | DisplayInside::GridLanes);
         let rows_over = column.rule_overlap == RuleOverlap::RowOverColumn;
         for pass in 0..2 {
             let row_pass = (pass == 1) == rows_over;
@@ -391,8 +767,8 @@ impl ElementCx<'_, '_> {
                 };
                 let flip = inline_rtl && !rule.vertical;
                 let (start_join, end_join) = if flip { (rule_end, rule_start) } else { (rule_start, rule_end) };
-                let start_inset = self.inset_px(if self.join_active(start_join) { junction_start } else { cap_start }, start_join);
-                let end_inset = self.inset_px(if self.join_active(end_join) { junction_end } else { cap_end }, end_join);
+                let start_inset = self.inset_px(if self.join_active(start_join) { junction_start } else { cap_start }, start_join, width);
+                let end_inset = self.inset_px(if self.join_active(end_join) { junction_end } else { cap_end }, end_join, width);
                 let (from, to) = if flip { (rule_from + end_inset, rule_to - start_inset) } else { (rule_from + start_inset, rule_to - end_inset) };
                 if to <= from {
                     continue;
@@ -619,7 +995,7 @@ impl ElementCx<'_, '_> {
                 if (!use_overlap_join && b <= at) || b <= content.0 || a >= content.1 {
                     continue;
                 }
-                let join = Join { gap: b - a, row: !row, index: j, total: most, touched: true };
+                let join = Join { gap: b - a, row: !row, index: j, total: most, touched: true, continued: false };
                 if use_overlap_join || a > at {
                     out.push(rule(at, a, after, Some(join)));
                 }
@@ -636,8 +1012,8 @@ impl ElementCx<'_, '_> {
         // `align-content` adds around lines is no junction).
         for (k, line_regions) in regions.iter().enumerate() {
             let (from, to) = spans[k];
-            let before = if k > 0 { cross[k - 1].map(|(lo, hi)| Join { gap: hi - lo, row, index: k - 1, total: lines_total, touched: true }) } else { None };
-            let after = cross.get(k).copied().flatten().map(|(lo, hi)| Join { gap: hi - lo, row, index: k, total: lines_total, touched: true });
+            let before = if k > 0 { cross[k - 1].map(|(lo, hi)| Join { gap: hi - lo, row, index: k - 1, total: lines_total, touched: true, continued: false }) } else { None };
+            let after = cross.get(k).copied().flatten().map(|(lo, hi)| Join { gap: hi - lo, row, index: k, total: lines_total, touched: true, continued: false });
             // (The ends of the rule are the low and high ones; the neighbour in flex order is on the high side
             // unless the lines run the other way.)
             let (start, end) = if spans.len() > 1 && spans[0].0 > spans[1].0 { (after, before) } else { (before, after) };
@@ -766,13 +1142,14 @@ impl ElementCx<'_, '_> {
         let painted = |band: &Band| if mode == RuleBreak::None { band.visible } else { band.exists && band.visible };
         // A rule's end at junction `j`: present whenever a crossing gap exists on at least one side
         // (`touched` distinguishes a real junction with a painted crossing rule from a dangling cap).
-        let join = |j: usize| {
+        let join = |j: usize, continued: bool| {
             (junctions[j].left || junctions[j].right).then_some(Join {
                 gap: junctions[j].gap,
                 row: !row,
                 index: j,
                 total: junctions.len(),
                 touched: junctions[j].touched,
+                continued,
             })
         };
         // Whether a rule goes on through a junction: `none` and `normal` go on (a rule that an item
@@ -793,8 +1170,8 @@ impl ElementCx<'_, '_> {
             while i + 1 < bands.len() && painted(&bands[i + 1]) && goes_on(&junctions[i]) {
                 i += 1;
             }
-            let j_first = if first > 0 { join(first - 1) } else { None };
-            let j_last = if i + 1 < bands.len() { join(i) } else { None };
+            let j_first = if first > 0 { join(first - 1, painted(&bands[first - 1])) } else { None };
+            let j_last = if i + 1 < bands.len() { join(i, painted(&bands[i + 1])) } else { None };
             let (from, to, start, end) = if reversed {
                 (bands[i].from, bands[first].to, j_last, j_first)
             } else {
@@ -986,7 +1363,7 @@ impl ElementCx<'_, '_> {
                     let right_vis = shows_multicol(column.row_rule_visibility_items, occupied[j * nc + g + 1], occupied[(j + 1) * nc + g + 1]);
                     let touched = self.rule_on(true, rgi, total_row_gaps) && (left_vis || right_vis);
                     let gap = (col_rows[j + 1].top - col_rows[j].bottom).max(0.0);
-                    Some(Join { gap, row: true, index: rgi, total: total_row_gaps, touched })
+                    Some(Join { gap, row: true, index: rgi, total: total_row_gaps, touched, continued: false })
                 };
                 let start = if first > 0 { make_join(first - 1) } else { None };
                 let end = if i + 1 < nr { make_join(i) } else { None };

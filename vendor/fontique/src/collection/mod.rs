@@ -462,6 +462,18 @@ impl Inner {
         self.fallback_cache.families.iter().copied()
     }
 
+    pub(crate) fn system_ui_fallback(&mut self, key: FallbackKey) -> Option<FamilyId> {
+        #[cfg(all(feature = "system", target_vendor = "apple"))]
+        if let Some(system) = self.system.as_ref() {
+            let mut system = system.fonts.lock().unwrap();
+            if let Some(family) = system.system_ui_fallback(key) {
+                return Some(family);
+            }
+        }
+        let _ = key;
+        None
+    }
+
     /// Replaces the set of family identifiers associated with the fallback
     /// key.
     pub fn set_fallbacks(

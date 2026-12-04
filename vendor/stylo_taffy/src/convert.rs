@@ -302,9 +302,9 @@ pub fn fieldset_display(input: stylo::Display) -> stylo::Display {
     use stylo::{DisplayInside, DisplayOutside};
     match (input.outside(), input.inside()) {
         (DisplayOutside::None, _) => input,
-        (DisplayOutside::Inline, DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes) => input,
+        (DisplayOutside::Inline, DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes | DisplayInside::Layout) => input,
         (DisplayOutside::Inline, _) => stylo::Display::InlineBlock,
-        (DisplayOutside::Block, DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes | DisplayInside::Flow | DisplayInside::FlowRoot) => input,
+        (DisplayOutside::Block, DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes | DisplayInside::Layout | DisplayInside::Flow | DisplayInside::FlowRoot) => input,
         _ => stylo::Display::Block,
     }
 }
@@ -334,6 +334,8 @@ pub fn display(input: stylo::Display) -> taffy::Display {
         stylo::DisplayInside::Flow => taffy::Display::Block,
         #[cfg(feature = "block")]
         stylo::DisplayInside::FlowRoot => taffy::Display::FlowRoot,
+        #[cfg(feature = "block")]
+        stylo::DisplayInside::Layout => taffy::Display::FlowRoot,
         #[cfg(feature = "block")]
         stylo::DisplayInside::TableCell => taffy::Display::Block,
         // TODO: Support display:contents in Taffy
@@ -693,7 +695,7 @@ pub fn justify_content_in(
 pub fn item_alignment(input: stylo::AlignFlags, is_horiz_rtl: bool) -> Option<taffy::AlignItems> {
     let mut align = match input.value() {
         stylo::AlignFlags::AUTO => return None,
-        stylo::AlignFlags::NORMAL => return Some(taffy::AlignItems::NORMAL),
+        stylo::AlignFlags::NORMAL => taffy::AlignItems::NORMAL,
         stylo::AlignFlags::STRETCH => taffy::AlignItems::STRETCH,
         stylo::AlignFlags::FLEX_START => taffy::AlignItems::FLEX_START,
         stylo::AlignFlags::FLEX_END => taffy::AlignItems::FLEX_END,

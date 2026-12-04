@@ -699,7 +699,7 @@ impl Parse for ViewTimelineInset {
 )]
 #[repr(transparent)]
 #[typed(todo_derive_fields)]
-#[value_info(other_values = "none, match-element")]
+#[value_info(other_values = "none, auto, match-element")]
 pub struct ViewTransitionNameKeyword(AtomIdent);
 
 impl ViewTransitionNameKeyword {
@@ -727,13 +727,16 @@ impl Parse for ViewTransitionNameKeyword {
             return Ok(Self::none());
         }
 
+        if ident.eq_ignore_ascii_case("auto") {
+            return Ok(Self(AtomIdent::new(Atom::from("auto"))));
+        }
+
         if ident.eq_ignore_ascii_case("match-element") {
             return Ok(Self(AtomIdent::new(atom!("match-element"))));
         }
 
-        // We check none already, so don't need to exclude none here.
-        // Note: "auto" is not supported yet so we exclude it.
-        CustomIdent::from_ident(ident, &["auto"]).map(|i| Self(AtomIdent::new(i.0)))
+        // We check none and auto already, so don't need to exclude them here.
+        CustomIdent::from_ident(ident, &[]).map(|i| Self(AtomIdent::new(i.0)))
     }
 }
 

@@ -382,6 +382,7 @@
               size:cs.size,
               align:cs.align,
               text:cs.text,
+              language:t.language || '',
               region
             });
           }

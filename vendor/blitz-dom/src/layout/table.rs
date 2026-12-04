@@ -4095,6 +4095,7 @@ fn collect_table_cells(
         | DisplayInside::Flex
         | DisplayInside::Grid
         | DisplayInside::GridLanes
+        | DisplayInside::Layout
         // pyro: never computed (Stylo's `adjust_for_webkit_box`).
         | DisplayInside::WebkitBox => {
             node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);

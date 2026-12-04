@@ -554,12 +554,15 @@ legend[align=right i] { justify-self: right; }
    list box's and loose ones do. */
 option {
     display: block;
+    /* Chromium: not the bolder weight of an enclosing optgroup. */
+    font-weight: normal;
+}
+
+option:where(select option) {
     padding-block: 0 1px;
     padding-inline: 2px;
     white-space: nowrap;
     min-block-size: 1.2em;
-    /* Chromium: not the bolder weight of an enclosing optgroup. */
-    font-weight: normal;
 }
 
 /* pyro: the base appearance of an option (html.css, `appearance: base-select`). It follows the
@@ -623,6 +626,10 @@ select[size]:not([size="0"], [size="1"], [size=""]) optgroup option {
     padding-inline-start: 20px;
 }
 
+legend:where(select optgroup > legend) {
+    display: none;
+}
+
 /* pyro: base-appearance overrides for optgroup / legend / listbox optgroup option;
    placed after the generic rules above so they win on equal specificity. */
 @appearance-base {
@@ -634,6 +641,7 @@ select[size]:not([size="0"], [size="1"], [size=""]) optgroup option {
     }
 
     optgroup legend {
+        display: block;
         font-weight: bolder;
         padding-inline: 0.5em;
         min-block-size: 1lh;

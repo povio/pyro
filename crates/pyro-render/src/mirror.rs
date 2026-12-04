@@ -590,6 +590,22 @@ impl Mirror {
         }
     }
 
+    /// pyro: installs precomputed CSS Layout API (`display: layout(...)`) snapshots on the document.
+    pub(crate) fn set_layout_worklets(
+        &mut self,
+        items: &[(u64, blitz_dom::custom_layout::CustomLayoutSnapshot)],
+    ) {
+        if items.is_empty() && self.doc.layout_worklet_snapshots.is_empty() {
+            return;
+        }
+        self.doc.layout_worklet_snapshots.clear();
+        for (key, snap) in items {
+            let Some(node_id) = self.node_or_pseudo(*key) else { continue };
+            self.doc.layout_worklet_snapshots.insert(node_id, snap.clone());
+            blitz_dom::custom_layout::mark_relayout(&mut self.doc, node_id);
+        }
+    }
+
     /// Checks `keys` against `nodes` (debug builds).
     fn debug_check_keys(&self) {
         if cfg!(debug_assertions) {

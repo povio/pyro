@@ -28,6 +28,146 @@ mod mirror;
 mod transition_frame;
 mod vtt;
 mod net;
+
+pub use blitz_dom::custom_layout::CustomLayoutSnapshot;
+
+struct DomCustomLayoutBridge;
+
+impl DomCustomLayoutBridge {
+    fn map_prop(p: &blitz_dom::custom_layout::CustomLayoutPropValue) -> pyro_dom::custom_layout::CustomLayoutPropValue {
+        match p {
+            blitz_dom::custom_layout::CustomLayoutPropValue::Standard(s) => {
+                pyro_dom::custom_layout::CustomLayoutPropValue::Standard(s.clone())
+            }
+            blitz_dom::custom_layout::CustomLayoutPropValue::Custom(s) => {
+                pyro_dom::custom_layout::CustomLayoutPropValue::Custom(s.clone())
+            }
+            blitz_dom::custom_layout::CustomLayoutPropValue::Registered(v) => {
+                pyro_dom::custom_layout::CustomLayoutPropValue::Registered(v.clone())
+            }
+        }
+    }
+
+    fn map_constraints_in(c: &blitz_dom::custom_layout::CustomLayoutConstraintsInput) -> pyro_dom::custom_layout::CustomLayoutConstraintsInput {
+        pyro_dom::custom_layout::CustomLayoutConstraintsInput {
+            available_inline_size: c.available_inline_size,
+            available_block_size: c.available_block_size,
+            fixed_inline_size: c.fixed_inline_size,
+            fixed_block_size: c.fixed_block_size,
+            percentage_inline_size: c.percentage_inline_size,
+            percentage_block_size: c.percentage_block_size,
+            data_id: c.data_id,
+        }
+    }
+
+    fn map_constraints_out(c: pyro_dom::custom_layout::CustomLayoutConstraintsInput) -> blitz_dom::custom_layout::CustomLayoutConstraintsInput {
+        blitz_dom::custom_layout::CustomLayoutConstraintsInput {
+            available_inline_size: c.available_inline_size,
+            available_block_size: c.available_block_size,
+            fixed_inline_size: c.fixed_inline_size,
+            fixed_block_size: c.fixed_block_size,
+            percentage_inline_size: c.percentage_inline_size,
+            percentage_block_size: c.percentage_block_size,
+            data_id: c.data_id,
+        }
+    }
+
+    fn map_node_info(info: &blitz_dom::custom_layout::CustomLayoutNodeInfo) -> pyro_dom::custom_layout::CustomLayoutNodeInfo {
+        pyro_dom::custom_layout::CustomLayoutNodeInfo {
+            edges: pyro_dom::custom_layout::CustomLayoutEdges {
+                inline_start: info.edges.inline_start,
+                inline_end: info.edges.inline_end,
+                block_start: info.edges.block_start,
+                block_end: info.edges.block_end,
+            },
+            constraints: Self::map_constraints_in(&info.constraints),
+            properties: info.properties.iter().map(|(k, v)| (k.clone(), Self::map_prop(v))).collect(),
+        }
+    }
+
+    fn map_children(children: &[blitz_dom::custom_layout::CustomLayoutChildInfo]) -> Vec<pyro_dom::custom_layout::CustomLayoutChildInfo> {
+        children
+            .iter()
+            .map(|c| pyro_dom::custom_layout::CustomLayoutChildInfo {
+                properties: c.properties.iter().map(|(k, v)| (k.clone(), Self::map_prop(v))).collect(),
+            })
+            .collect()
+    }
+}
+
+impl blitz_dom::custom_layout::CustomLayoutHost for DomCustomLayoutBridge {
+    fn is_registered(&self, name: &str) -> bool {
+        pyro_dom::custom_layout::with_custom_layout_host(|h| h.is_registered(name)).unwrap_or(false)
+    }
+    fn input_properties(&self, name: &str) -> Vec<String> {
+        pyro_dom::custom_layout::with_custom_layout_host(|h| h.input_properties(name)).unwrap_or_default()
+    }
+    fn child_input_properties(&self, name: &str) -> Vec<String> {
+        pyro_dom::custom_layout::with_custom_layout_host(|h| h.child_input_properties(name)).unwrap_or_default()
+    }
+    fn layout_options(&self, name: &str) -> (bool, bool) {
+        pyro_dom::custom_layout::with_custom_layout_host(|h| h.layout_options(name)).unwrap_or((true, false))
+    }
+    fn run_intrinsic_sizes(
+        &self,
+        name: &str,
+        container: &blitz_dom::custom_layout::CustomLayoutNodeInfo,
+        children: &[blitz_dom::custom_layout::CustomLayoutChildInfo],
+        compute_child_intrinsic: &mut dyn FnMut(usize) -> (f32, f32),
+    ) -> Option<(f32, f32)> {
+        let c_info = Self::map_node_info(container);
+        let ch_info = Self::map_children(children);
+        pyro_dom::custom_layout::with_custom_layout_host(|h| {
+            h.run_intrinsic_sizes(name, &c_info, &ch_info, compute_child_intrinsic)
+        })
+        .flatten()
+    }
+    fn run_layout(
+        &self,
+        name: &str,
+        container: &blitz_dom::custom_layout::CustomLayoutNodeInfo,
+        children: &[blitz_dom::custom_layout::CustomLayoutChildInfo],
+        layout_child: &mut dyn FnMut(usize, blitz_dom::custom_layout::CustomLayoutConstraintsInput) -> blitz_dom::custom_layout::CustomChildFragmentResult,
+    ) -> Option<blitz_dom::custom_layout::CustomLayoutOutput> {
+        let c_info = Self::map_node_info(container);
+        let ch_info = Self::map_children(children);
+        let res = pyro_dom::custom_layout::with_custom_layout_host(|h| {
+            h.run_layout(name, &c_info, &ch_info, &mut |idx, cin| {
+                let r = layout_child(idx, Self::map_constraints_out(cin));
+                pyro_dom::custom_layout::CustomChildFragmentResult {
+                    inline_size: r.inline_size,
+                    block_size: r.block_size,
+                    baseline: r.baseline,
+                    data_id: r.data_id,
+                }
+            })
+        })
+        .flatten()?;
+        Some(blitz_dom::custom_layout::CustomLayoutOutput {
+            auto_block_size: res.auto_block_size,
+            baseline: res.baseline,
+            data_id: res.data_id,
+            child_fragments: res
+                .child_fragments
+                .into_iter()
+                .map(|f| blitz_dom::custom_layout::CustomChildFragmentPlacement {
+                    child_index: f.child_index,
+                    inline_offset: f.inline_offset,
+                    block_offset: f.block_offset,
+                    constraints: Self::map_constraints_out(f.constraints),
+                })
+                .collect(),
+        })
+    }
+}
+
+pub fn set_custom_layout_bridge(enabled: bool) {
+    if enabled {
+        blitz_dom::custom_layout::set_custom_layout_host(Some(std::rc::Rc::new(DomCustomLayoutBridge)));
+    } else {
+        blitz_dom::custom_layout::set_custom_layout_host(None);
+    }
+}
 mod page_box;
 pub mod pdf;
 mod svg_use;
@@ -205,6 +345,8 @@ pub struct Snapshot {
     pub raster_budget: pyro_raster::PageRasters,
     pub transition_frames: Vec<pyro_dom::geometry::TransitionFrame>,
     pub paint_worklets: Vec<pyro_dom::geometry::PaintWorkletImage>,
+    /// pyro: precomputed CSS Layout API (`display: layout(...)`) snapshots for render-thread layout.
+    pub layout_worklets: Vec<(u64, blitz_dom::custom_layout::CustomLayoutSnapshot)>,
     /// The document as HTML: current DOM, form state written into
     /// attributes, `<style>` text from the style engine (CSSOM edits
     /// included), no scripts.
@@ -1222,18 +1364,22 @@ fn canvas_filter(source: &pyro_canvas::Pixmap, filter: &pyro_canvas::CanvasFilte
     let _scope = anyrender_svg::PageRasterScope::enter(&filter.page);
     let (w, h) = (u32::from(source.width()), u32::from(source.height()));
     let _scratch = filter.page.reserve(w as usize * h as usize * 12).ok()?;
+    let t = filter.transform;
+    let is_identity = t == kurbo::Affine::IDENTITY;
+    let inv = if is_identity { kurbo::Affine::IDENTITY } else { t.inverse() };
     // Fast path: standard CSS filter functions directly on the premultiplied RGBA pixmap,
     // avoiding PNG encode -> SVG build -> usvg parse -> PNG decode.
     if filter.defs.is_empty() {
         if let Some(parsed) = parse_css_canvas_filter(&filter.value) {
             let mut scene = Scene::new();
-            let rect = kurbo::Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
+            let device_rect = kurbo::Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
+            let rect = if is_identity { device_rect } else { inv.transform_rect_bbox(device_rect) };
             anyrender::PaintScene::push_layer(
                 &mut scene,
                 peniko::Fill::NonZero,
                 peniko::Mix::Normal,
                 1.0,
-                kurbo::Affine::IDENTITY,
+                t,
                 &rect,
                 Some(Arc::new(parsed)),
                 None,
@@ -1245,7 +1391,7 @@ fn canvas_filter(source: &pyro_canvas::Pixmap, filter: &pyro_canvas::CanvasFilte
                 height: h,
                 alpha_type: peniko::ImageAlphaType::AlphaPremultiplied,
             });
-            anyrender::PaintScene::draw_image(&mut scene, brush.as_ref(), kurbo::Affine::IDENTITY);
+            anyrender::PaintScene::draw_image(&mut scene, brush.as_ref(), inv);
             anyrender::PaintScene::pop_layer(&mut scene);
             let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
             let mut rgba = Vec::new();
@@ -1263,11 +1409,23 @@ fn canvas_filter(source: &pyro_canvas::Pixmap, filter: &pyro_canvas::CanvasFilte
     let resources = blitz_dom::util::SvgResources::default();
     resources.write().ok()?.insert("pyro-canvas-source".into(), Arc::new(png));
     let attr = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+    let body = if is_identity {
+        format!(
+            "<image width=\"{w}\" height=\"{h}\" href=\"pyro-canvas-source\" filter=\"{}\"/>",
+            attr(&filter.value),
+        )
+    } else {
+        let [a, b, c, d, e, f] = t.as_coeffs();
+        let [ia, ib, ic, id, ie, if_] = inv.as_coeffs();
+        format!(
+            "<g transform=\"matrix({a} {b} {c} {d} {e} {f})\" filter=\"{}\">\
+             <image width=\"{w}\" height=\"{h}\" href=\"pyro-canvas-source\" transform=\"matrix({ia} {ib} {ic} {id} {ie} {if_})\"/></g>",
+            attr(&filter.value),
+        )
+    };
     let source = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\"><defs>{}</defs>\
-         <image width=\"{w}\" height=\"{h}\" href=\"pyro-canvas-source\" filter=\"{}\"/></svg>",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\"><defs>{}</defs>{body}</svg>",
         filter.defs,
-        attr(&filter.value),
     );
     let svg = blitz_dom::util::parse_svg_resources(source.as_bytes(), Some(&resources), &filter.page).ok()?;
     let mut scene = Scene::new();
@@ -2043,6 +2201,7 @@ impl Renderer {
                         }
                         m.set_canvases(&snap.canvases);
                         m.set_paint_worklets(&snap.paint_worklets);
+                        m.set_layout_worklets(&snap.layout_worklets);
                         // pyro: `::before` / `::after` / `::first-letter` boxes may be created
                         // anew by the settle below; install their paint worklet images again after.
                         for img in &snap.paint_worklets {
@@ -2285,12 +2444,14 @@ impl Renderer {
             let dpr = snap.device_scale_factor.clamp(0.1, 16.0) as f32;
             let font_ctx = self.font_ctx.as_ref().expect("fonts initialized").clone();
             for (node_id, json) in video_cue_nodes {
-                let (w, h, container_css) = doc
+                let (w, h, container_css, media_props) = doc
                     .get_node(node_id)
                     .map(|n| {
                         let s = n.final_layout().content_box_size();
                         let mut c_css = String::new();
+                        let mut m_props: Vec<(&'static str, String)> = Vec::new();
                         if let Some(st) = n.primary_styles() {
+                            use style::properties::LonghandId;
                             use style::values::specified::box_::ContainerType;
                             let ct = st.get_box().container_type;
                             if ct.contains(ContainerType::SIZE) {
@@ -2309,10 +2470,52 @@ impl Renderer {
                                 }
                                 c_css.push(';');
                             }
+                            const MEDIA_LONGHANDS: &[(&str, LonghandId, bool)] = &[
+                                ("color", LonghandId::Color, false),
+                                ("font-family", LonghandId::FontFamily, false),
+                                ("font-size", LonghandId::FontSize, false),
+                                ("font-style", LonghandId::FontStyle, true),
+                                ("font-variant-caps", LonghandId::FontVariantCaps, true),
+                                ("font-weight", LonghandId::FontWeight, true),
+                                ("line-height", LonghandId::LineHeight, true),
+                                ("text-shadow", LonghandId::TextShadow, true),
+                                ("visibility", LonghandId::Visibility, true),
+                                ("white-space-collapse", LonghandId::WhiteSpaceCollapse, false),
+                                ("text-wrap-mode", LonghandId::TextWrapMode, false),
+                                ("background-color", LonghandId::BackgroundColor, false),
+                                ("background-image", LonghandId::BackgroundImage, false),
+                                ("background-repeat", LonghandId::BackgroundRepeat, false),
+                                ("background-position-x", LonghandId::BackgroundPositionX, false),
+                                ("background-position-y", LonghandId::BackgroundPositionY, false),
+                                ("background-size", LonghandId::BackgroundSize, false),
+                                ("background-clip", LonghandId::BackgroundClip, false),
+                                ("background-origin", LonghandId::BackgroundOrigin, false),
+                                ("background-attachment", LonghandId::BackgroundAttachment, false),
+                                ("outline-width", LonghandId::OutlineWidth, false),
+                                ("outline-style", LonghandId::OutlineStyle, false),
+                                ("outline-color", LonghandId::OutlineColor, false),
+                                ("outline-offset", LonghandId::OutlineOffset, false),
+                                ("text-decoration-line", LonghandId::TextDecorationLine, false),
+                                ("text-decoration-color", LonghandId::TextDecorationColor, false),
+                                ("text-decoration-style", LonghandId::TextDecorationStyle, false),
+                                ("text-decoration-thickness", LonghandId::TextDecorationThickness, false),
+                            ];
+                            for &(name, id, inherit_on_body) in MEDIA_LONGHANDS {
+                                let mut val = String::new();
+                                if st.computed_or_resolved_value(id, None, &mut val).is_ok() && !val.is_empty() {
+                                    if inherit_on_body {
+                                        c_css.push_str(name);
+                                        c_css.push(':');
+                                        c_css.push_str(&val);
+                                        c_css.push(';');
+                                    }
+                                    m_props.push((name, val));
+                                }
+                            }
                         }
-                        (s.width.round().max(0.0) as u32, s.height.round().max(0.0) as u32, c_css)
+                        (s.width.round().max(0.0) as u32, s.height.round().max(0.0) as u32, c_css, m_props)
                     })
-                    .unwrap_or((300, 150, String::new()));
+                    .unwrap_or_else(|| (300, 150, String::new(), Vec::new()));
                 let overlay = vtt::build_overlay(
                     json,
                     w,
@@ -2321,6 +2524,7 @@ impl Renderer {
                     snap,
                     &doc_css,
                     &container_css,
+                    &media_props,
                     font_ctx.clone(),
                     fetcher,
                     &mut self.resources,
@@ -2795,11 +2999,22 @@ impl Renderer {
             let in_scope = vtn.scope.get_shadow_root_for_scoped(node).map(|s| s.id) == root_scope;
             if !display.is_contents() && &**name != "none" && in_scope && !is_fragmented_in_multicol(&mirror.doc, id) {
                 count += 1;
-                if count > MAX_NAMES || (&**name != "match-element" && !names.insert(name.clone())) {
+                let Some(key) = mirror.key_of(id) else { return (false, visited) };
+                let resolved_name = if &**name == "auto" {
+                    let elem_id = (node.containing_shadow().map(|s| s.id) == root_scope)
+                        .then(|| node.element_data().and_then(|e| e.id.as_deref()).filter(|s| !s.is_empty()))
+                        .flatten();
+                    match elem_id {
+                        Some(eid) => style::Atom::from(format!("-ua-vt-id-{eid}")),
+                        None => style::Atom::from(format!("-ua-vt-{key}")),
+                    }
+                } else {
+                    name.clone()
+                };
+                if count > MAX_NAMES || (&*resolved_name != "match-element" && !names.insert(resolved_name.clone())) {
                     return (false, visited);
                 }
-                let Some(key) = mirror.key_of(id) else { return (false, visited) };
-                collected.push((id, key, name.clone()));
+                collected.push((id, key, resolved_name));
             }
             // pyro: CSS View Transitions 1: a top-layer element's `::backdrop` pseudo-element
             // can also have a `view-transition-name` and participate in the transition
@@ -2813,11 +3028,16 @@ impl Renderer {
                         let b_in_scope = bvtn.scope.get_shadow_root_for_scoped(node).map(|s| s.id) == root_scope;
                         if &**bname != "none" && b_in_scope {
                             count += 1;
-                            if count > MAX_NAMES || (&**bname != "match-element" && !names.insert(bname.clone())) {
+                            let Some(key) = mirror.key_of(id) else { return (false, visited) };
+                            let resolved_bname = if &**bname == "auto" {
+                                style::Atom::from(format!("-ua-vt-{}", key | BACKDROP_KEY_BIT))
+                            } else {
+                                bname.clone()
+                            };
+                            if count > MAX_NAMES || (&*resolved_bname != "match-element" && !names.insert(resolved_bname.clone())) {
                                 return (false, visited);
                             }
-                            let Some(key) = mirror.key_of(id) else { return (false, visited) };
-                            collected.push((id, key | BACKDROP_KEY_BIT, bname.clone()));
+                            collected.push((id, key | BACKDROP_KEY_BIT, resolved_bname));
                         }
                     }
                 }
@@ -3436,6 +3656,42 @@ impl Renderer {
 
     /// pyro: collects CSS Painting API (`paint()`) invocation requests from `page`'s laid-out
     /// document, along with the computed values for each painter's `inputProperties`.
+    pub fn collect_layout_worklets(
+        &mut self,
+        page: u64,
+    ) -> Vec<(u64, blitz_dom::custom_layout::CustomLayoutSnapshot)> {
+        let Some(m) = self.mirrors.get_mut(&page) else {
+            return Vec::new();
+        };
+        let mut layout_nodes = Vec::new();
+        let mut stack = vec![m.doc.root_node().id];
+        while let Some(id) = stack.pop() {
+            if let Some(node) = m.doc.get_node(id) {
+                stack.extend(node.children.iter().copied());
+                if node.primary_styles().is_some_and(|s| {
+                    s.get_box().display.inside() == style::values::specified::box_::DisplayInside::Layout
+                }) {
+                    layout_nodes.push(id);
+                }
+            }
+        }
+        if layout_nodes.is_empty() {
+            return Vec::new();
+        }
+        for id in layout_nodes {
+            blitz_dom::custom_layout::mark_relayout(&mut m.doc, id);
+        }
+        m.doc.resolve(0.0);
+        m.doc
+            .layout_worklet_snapshots
+            .iter()
+            .filter_map(|(&node_id, snap)| {
+                let key = m.key_or_pseudo(node_id)?;
+                Some((key, snap.clone()))
+            })
+            .collect()
+    }
+
     pub fn collect_paint_worklets(
         &self,
         page: u64,

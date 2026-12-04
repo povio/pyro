@@ -664,6 +664,11 @@ pub struct PageDom {
     pub(crate) paint_worklet: RefCell<Option<Rc<pyro_js::Realm>>>,
     /// That worklet's module map (every module of its graphs: entries and imports).
     pub(crate) paint_worklet_modules: pyro_js::WorkletModuleMap,
+    /// The layout worklet's own JS Engine (isolated microtask queue) and global (`crate::layout_worklet`).
+    pub(crate) layout_worklet_engine: RefCell<Option<pyro_js::Engine>>,
+    pub(crate) layout_worklet: RefCell<Option<Rc<pyro_js::Realm>>>,
+    /// That worklet's module map (every module of its graphs: entries and imports).
+    pub(crate) layout_worklet_modules: pyro_js::WorkletModuleMap,
     /// The AudioWorkletGlobalScopes of this realm's BaseAudioContexts (`crate::audio_worklet`).
     pub(crate) audio_worklets: RefCell<Vec<Rc<crate::audio_worklet::AudioWorkletGlobal>>>,
     /// A range slider being dragged (`crate::input`): the element and its value at the press.
@@ -1584,6 +1589,9 @@ impl PageDom {
             media_audio_blocked: Cell::new(false),
             paint_worklet: RefCell::new(None),
             paint_worklet_modules: Default::default(),
+            layout_worklet_engine: RefCell::new(None),
+            layout_worklet: RefCell::new(None),
+            layout_worklet_modules: Default::default(),
             audio_worklets: RefCell::new(Vec::new()),
             range_drag: RefCell::new(None),
             resize_drag: RefCell::new(None),
@@ -2081,6 +2089,8 @@ impl PageDom {
         crate::web_locks::dispose(self);
         crate::usb::dispose(self);
         drop(self.paint_worklet.take());
+        drop(self.layout_worklet.take());
+        drop(self.layout_worklet_engine.take());
         crate::audio_worklet::dispose(self);
         crate::service_worker::client_gone(self);
         crate::indexeddb::dispose(self);
@@ -3240,6 +3250,7 @@ impl PageDom {
         self.sync_frame_margins();
         self.sync_viewport_meta();
         self.resolve_inline_styles();
+        crate::layout_worklet::install_active_host(self);
         self.layout.borrow()
     }
 
@@ -3273,6 +3284,7 @@ impl PageDom {
         self.sync_frame_viewport();
         self.sync_viewport_meta();
         self.resolve_inline_styles();
+        crate::layout_worklet::install_active_host(self);
         self.layout.try_borrow().ok()
     }
 

@@ -1309,17 +1309,18 @@ fn collect_layout_children_with_wrap(
             crate::node::ListItemLayoutPosition::Outside(_) => true,
         });
 
-    // pyro: an `<option>` with a non-empty null-namespace `label` attribute renders that label
-    // instead of its child text (HTML § 15.5.4 / § 4.10.10).
-    let option_label = doc.nodes[container_node_id]
-        .element_data()
-        .is_some_and(|el| {
-            el.name.ns == ns!(html)
-                && el.name.local == local_name!("option")
-                && el.attrs().iter().any(|a| {
-                    a.name.ns == ns!() && a.name.local == local_name!("label") && !a.value.is_empty()
-                })
-        });
+    // pyro: an `<option>` inside a `<select>` with a non-empty null-namespace `label` attribute
+    // renders that label instead of its child text (HTML § 15.5.4 / § 4.10.10).
+    let option_label = has_select_ancestor(doc, container_node_id)
+        && doc.nodes[container_node_id]
+            .element_data()
+            .is_some_and(|el| {
+                el.name.ns == ns!(html)
+                    && el.name.local == local_name!("option")
+                    && el.attrs().iter().any(|a| {
+                        a.name.ns == ns!() && a.name.local == local_name!("label") && !a.value.is_empty()
+                    })
+            });
 
     // Skip further construction if the node has no children or psuedo-children
     {
@@ -1354,7 +1355,7 @@ fn collect_layout_children_with_wrap(
             // parent, recursing only through nested contents nodes.
             push_hoisted_children_and_pseudos(doc, container_node_id, out, wrap);
         }
-        DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes => {
+        DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes | DisplayInside::Layout => {
             // ::before/::after pseudos must be checked too: a pseudo with
             // display:contents hoists its text content into the container.
             let container = &doc.nodes[container_node_id];
@@ -1426,7 +1427,9 @@ fn collect_layout_children_with_wrap(
             }
 
             // Flex/grid items are laid out in order-modified document order.
-            sort_layout_children_by_order(&doc.nodes, &mut out.children);
+            if container_display.inside() != DisplayInside::Layout {
+                sort_layout_children_by_order(&doc.nodes, &mut out.children);
+            }
         }
 
         DisplayInside::Table => {
@@ -2304,6 +2307,23 @@ fn sync_extra_pseudo(
     }
 }
 
+fn select_ancestor(doc: &BaseDocument, mut node_id: NodeId) -> Option<NodeId> {
+    while let Some(parent) = doc.nodes[node_id].parent {
+        if doc.nodes[parent]
+            .element_data()
+            .is_some_and(|el| el.name.ns == ns!(html) && el.name.local == local_name!("select"))
+        {
+            return Some(parent);
+        }
+        node_id = parent;
+    }
+    None
+}
+
+fn has_select_ancestor(doc: &BaseDocument, node_id: NodeId) -> bool {
+    select_ancestor(doc, node_id).is_some()
+}
+
 /// pyro: the style (UA `optgroup::-servo-text-control-inner-container`,
 /// a pseudo-element pages cannot select) and text (its `label`) of an
 /// optgroup's label row.
@@ -2318,23 +2338,33 @@ fn optgroup_label(
     if el.name.local != local_name!("optgroup") {
         return None;
     }
-    // pyro: in customizable select, a child `<legend>` takes precedence over the `label` attribute
-    // (WPT `select-appearance-optgroup-legend`, `select-appearance-optgroup-legend-and-label`).
-    let has_legend = node.children.iter().any(|&c| {
+    let select_id = select_ancestor(doc, node_id)?;
+    let is_base = doc.nodes[select_id]
+        .primary_styles()
+        .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::BaseSelect);
+    // pyro: in customizable select, a child `<legend>` renders as its own box and takes precedence
+    // over the `label` attribute; in a native select, the first `<legend>`'s text supplies the
+    // optgroup label row instead (HTML § 4.10.11).
+    let legend_node = node.children.iter().copied().find(|&c| {
         doc.nodes[c]
             .data
             .downcast_element()
             .is_some_and(|e| e.name.local == local_name!("legend"))
     });
-    if has_legend {
+    if is_base && legend_node.is_some() {
         return None;
     }
+    let legend_text = legend_node.map(|lid| doc.nodes[lid].text_content());
     // An empty label still has a line, as Chromium's row is a line tall
     // (its `min-height: 1.2em` is a fraction of a pixel short of it); a
     // no-break space, as it comes from the label's own font.
-    let text = match el.attr(local_name!("label")).unwrap_or("") {
-        "" => "\u{A0}".to_string(),
-        label => label.to_string(),
+    let raw = legend_text
+        .as_deref()
+        .unwrap_or_else(|| el.attr(local_name!("label")).unwrap_or(""));
+    let text = if raw.is_empty() {
+        "\u{A0}".to_string()
+    } else {
+        raw.to_string()
     };
     let parent_style = node.primary_styles()?;
     let read_guard = doc.guard.read();

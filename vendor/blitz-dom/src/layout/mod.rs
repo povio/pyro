@@ -26,6 +26,7 @@ use taffy::{
 mod anchor;
 pub(crate) mod anchor_index;
 pub(crate) mod combined_text;
+pub mod custom_layout;
 pub(crate) mod construct;
 pub(crate) mod counters;
 mod quotes_table;
@@ -244,6 +245,8 @@ pub(crate) struct LayoutPassState<'doc> {
     pub(crate) inline_placed_floats: Vec<(crate::NodeId, f32)>,
     /// pyro: the block stretch target an embellished operator is measured again with (`layout::math::operator`).
     pub(crate) math_stretch: Option<math::operator::StretchTarget>,
+    /// pyro: `LayoutConstraints.data` opaque IDs passed from parent `layout()` to child `layout()`.
+    pub(crate) custom_layout_child_data: style::FxHashMap<crate::NodeId, u64>,
     /// This rounding pass's nodes reached and subtrees skipped (see `layout::writing_mode`).
     #[cfg(feature = "writing-mode")]
     pub(crate) round_counts: (u64, u64),
@@ -341,6 +344,7 @@ impl<'doc> LayoutPassState<'doc> {
             orthogonal_percent_basis: None,
             inline_placed_floats: Vec::new(),
             math_stretch: None,
+            custom_layout_child_data: Default::default(),
             #[cfg(feature = "writing-mode")]
             round_counts: (0, 0),
             column_spanners: None,
@@ -1216,6 +1220,7 @@ impl LayoutPassState<'_> {
             }
             ChildLayout::Flex => self.flexbox_layout(node_id, inputs),
             ChildLayout::Grid => self.grid_layout(node_id, inputs),
+            ChildLayout::CustomLayout => self.custom_layout(node_id, inputs),
             ChildLayout::Table => self.compute_table_root_layout(node_id, inputs),
             ChildLayout::Multicol { inline_root } => self.compute_multicol_layout(node_id, inputs, inline_root),
             ChildLayout::MathFraction => self.compute_math_fraction_layout(node_id, inputs),
@@ -1821,6 +1826,9 @@ impl LayoutPassState<'_> {
         let empty_editing_host = empty_editing_host(&self.nodes, dom_node_id(node_id));
         // pyro: the nonce engine attributes are checked against (`crate::engine_marked`).
         let frames = self.frames.clone();
+        let is_layout_child = self.nodes[dom_node_id(node_id)]
+            .parent
+            .is_some_and(|p| self.is_custom_layout_registered(p));
         let node = &mut self.nodes[dom_node_id(node_id)];
 
         let font_styles = node.primary_styles().map(|style| {
@@ -2878,6 +2886,10 @@ impl LayoutPassState<'_> {
                     };
                 }
 
+                if node.primary_styles().is_some_and(|s| s.get_box().display.inside() == style::values::specified::box_::DisplayInside::Layout) {
+                    return ChildLayout::CustomLayout;
+                }
+
                 // The default CSS file will set
                 match node.taffy_display() {
                     // pyro: a multi-column container (`layout::multicol`).
@@ -2895,7 +2907,7 @@ impl LayoutPassState<'_> {
                     }
                     // pyro: a fieldset establishes a block formatting context (HTML rendering
                     // §15.3.13): it contains its floats (WPT `fieldset-block-formatting-context`).
-                    Display::Block if node.is_fieldset() => ChildLayout::FlowRoot,
+                    Display::Block if node.is_fieldset() || is_layout_child => ChildLayout::FlowRoot,
                     Display::Block => ChildLayout::Block,
                     Display::FlowRoot => ChildLayout::FlowRoot,
                     Display::Flex => {
@@ -3574,6 +3586,7 @@ enum ChildLayout {
     Inline,
     Flex,
     Grid,
+    CustomLayout,
     Table,
     /// pyro: a multi-column container, whose content is a block or (`inline_root`) an inline
     /// formatting context.
@@ -3625,6 +3638,13 @@ impl LayoutPartialTree for LayoutPassState<'_> {
         Self: 'a;
 
     type CustomIdent = Atom;
+
+    fn child_min_top(&self, child_node_id: NodeId) -> Option<f32> {
+        if self.spanner_floors.is_empty() {
+            return None;
+        }
+        self.spanner_floors.get(&dom_node_id(child_node_id)).copied()
+    }
 
     fn get_core_container_style(&self, node_id: NodeId) -> Self::CoreContainerStyle<'_> {
         #[cfg(feature = "writing-mode")]
@@ -4183,6 +4203,12 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
         ))
     }
 
+    fn oof_is_viewport(&self, container: NodeId) -> bool {
+        let id = dom_node_id(container);
+        let root = self.doc.root_node().id;
+        id == root || self.nodes[id].parent == Some(root)
+    }
+
     fn clear_anchor_geometry_dependencies(&mut self, node_id: NodeId) {
         self.doc.clear_anchor_transform_sources(dom_node_id(node_id));
     }
@@ -4320,7 +4346,7 @@ impl LayoutPassState<'_> {
             box_style.display.outside() == DisplayOutside::Block
                 && matches!(
                     box_style.display.inside(),
-                    DisplayInside::Flow | DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes
+                    DisplayInside::Flow | DisplayInside::FlowRoot | DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes | DisplayInside::Layout
                 )
                 && !box_style.position.is_absolutely_positioned()
                 && box_style.float == style::computed_values::float::T::None
@@ -4544,10 +4570,7 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
     }
 
     fn block_child_min_top(&self, child_node_id: NodeId) -> Option<f32> {
-        if self.spanner_floors.is_empty() {
-            return None;
-        }
-        self.spanner_floors.get(&dom_node_id(child_node_id)).copied()
+        self.child_min_top(child_node_id)
     }
 
     fn block_child_clears_floats(&self, child_node_id: NodeId) -> bool {

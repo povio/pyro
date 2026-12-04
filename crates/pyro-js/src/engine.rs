@@ -773,6 +773,7 @@ pub(crate) struct CallbackTls {
 
 thread_local! {
     static CURRENT: RefCell<Weak<EngineInner>> = const { RefCell::new(Weak::new()) };
+    static DETACHED: RefCell<Vec<Weak<EngineInner>>> = const { RefCell::new(Vec::new()) };
     static CALLBACK: CallbackTls =
         const { CallbackTls {
             depth: Cell::new(0), terminating: Cell::new(false), entry: Cell::new(std::ptr::null()),
@@ -1247,6 +1248,56 @@ pub(crate) fn current_inner() -> Option<Rc<EngineInner>> {
     CURRENT.try_with(|c| c.borrow().upgrade()).ok().flatten().filter(|e| !e.is_shut_down() && !e.owner_dropped.get())
 }
 
+pub(crate) fn find_realm_for_global(global: sys::JSGlobalContextRef) -> Option<Rc<crate::realm::RealmInner>> {
+    if let Some(e) = current_inner() {
+        if let Some(r) = e.realm_for_global(global) {
+            return Some(r);
+        }
+    }
+    DETACHED
+        .try_with(|list| {
+            let mut list = list.borrow_mut();
+            list.retain(|w| w.strong_count() > 0);
+            for w in list.iter() {
+                if let Some(e) = w.upgrade() {
+                    if !e.is_shut_down() && !e.owner_dropped.get() {
+                        if let Some(r) = e.realm_for_global(global) {
+                            return Some(r);
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .ok()
+        .flatten()
+}
+
+pub(crate) fn find_realm_by_id(id: crate::realm::RealmId) -> Option<Rc<crate::realm::RealmInner>> {
+    if let Some(e) = current_inner() {
+        if let Some(r) = e.realm_by_id(id) {
+            return Some(r);
+        }
+    }
+    DETACHED
+        .try_with(|list| {
+            let mut list = list.borrow_mut();
+            list.retain(|w| w.strong_count() > 0);
+            for w in list.iter() {
+                if let Some(e) = w.upgrade() {
+                    if !e.is_shut_down() && !e.owner_dropped.get() {
+                        if let Some(r) = e.realm_by_id(id) {
+                            return Some(r);
+                        }
+                    }
+                }
+            }
+            None
+        })
+        .ok()
+        .flatten()
+}
+
 /// The JavaScript engine of the current thread.
 ///
 /// At most one engine may be alive per thread: values, wrappers and callbacks
@@ -1269,8 +1320,18 @@ impl Drop for Engine {
 impl Engine {
     /// Creates the engine for this thread.
     pub fn new() -> Result<Engine, JsError> {
+        Self::new_with_current(true)
+    }
+
+    /// Creates an isolated engine on this thread (its own `JSContextGroup` and microtask queue)
+    /// without replacing the thread's current engine (used by `CSS.layoutWorklet`).
+    pub fn new_detached() -> Result<Engine, JsError> {
+        Self::new_with_current(false)
+    }
+
+    fn new_with_current(set_current: bool) -> Result<Engine, JsError> {
         configure_process();
-        if current_inner().is_some() {
+        if set_current && current_inner().is_some() {
             return Err(JsError::Type("a JavaScript engine already exists on this thread".into()));
         }
         // A previous engine whose owner was dropped but whose realms are still
@@ -1331,8 +1392,16 @@ impl Engine {
             // Poll the termination flag every 50 ms of continuous JS execution.
             arm_watchdog(group, &terminate);
         }
-        CURRENT.with(|c| *c.borrow_mut() = Rc::downgrade(&inner));
-        callback_tls().terminating.set(false);
+        if set_current {
+            CURRENT.with(|c| *c.borrow_mut() = Rc::downgrade(&inner));
+            callback_tls().terminating.set(false);
+        } else {
+            DETACHED.with(|list| {
+                let mut list = list.borrow_mut();
+                list.retain(|w| w.strong_count() > 0);
+                list.push(Rc::downgrade(&inner));
+            });
+        }
         Ok(Engine { inner })
     }
 

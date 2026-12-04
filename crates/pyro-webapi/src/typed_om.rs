@@ -96,7 +96,7 @@ pub(crate) fn computed_style_map<'s>(
     MODULE.helper(s, page, "computedStyleMap", &[element, computed_value])
 }
 
-fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
+pub(crate) fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
     let natives = s.object();
     // kind(property): [canonical name, 0 longhand | 1 shorthand | 2 custom], or null.
     let f = s.function("kind", |s, _this, a| {

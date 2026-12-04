@@ -22,12 +22,16 @@ use super::{
 pub(super) struct QueryState {
     families: Vec<CachedFamily>,
     fallback_families: Vec<CachedFamily>,
+    /// Range in `families` where locale-aware `system-ui` fallback families are spliced
+    /// (right after the primary `System Font` entry, before the default cascade / next family).
+    system_ui_range: Option<(usize, usize)>,
 }
 
 impl QueryState {
     fn clear(&mut self) {
         self.families.clear();
         self.fallback_families.clear();
+        self.system_ui_range = None;
     }
 }
 
@@ -40,6 +44,7 @@ pub struct Query<'a> {
     source_cache: &'a mut SourceCache,
     attributes: Attributes,
     fallbacks: Option<FallbackKey>,
+    system_ui_fallbacks: Option<FallbackKey>,
 }
 
 impl<'a> Query<'a> {
@@ -51,6 +56,7 @@ impl<'a> Query<'a> {
             source_cache,
             attributes: Attributes::default(),
             fallbacks: None,
+            system_ui_fallbacks: None,
         }
     }
 
@@ -61,6 +67,8 @@ impl<'a> Query<'a> {
         I::Item: Into<QueryFamily<'f>>,
     {
         self.state.families.clear();
+        self.state.system_ui_range = None;
+        self.system_ui_fallbacks = None;
         for family in families {
             let family = family.into();
             match family {
@@ -73,8 +81,13 @@ impl<'a> Query<'a> {
                     self.state.families.push(CachedFamily::new(id));
                 }
                 QueryFamily::Generic(generic) => {
+                    let start = self.state.families.len();
                     for id in self.collection.generic_families(generic) {
                         self.state.families.push(CachedFamily::new(id));
+                    }
+                    if generic == GenericFamily::SystemUi && self.state.system_ui_range.is_none() {
+                        let insert_at = (start + 1).min(self.state.families.len());
+                        self.state.system_ui_range = Some((insert_at, 0));
                     }
                 }
             }
@@ -122,6 +135,26 @@ impl<'a> Query<'a> {
     /// Return [`QueryStatus::Stop`] to end iterating over the matching
     /// fonts or [`QueryStatus::Continue`] to continue iterating.
     pub fn matches_with<'q>(&'q mut self, mut f: impl FnMut(&'q QueryFont) -> QueryStatus) {
+        if let Some(key) = self.fallbacks
+            && self.system_ui_fallbacks != Some(key)
+        {
+            if self.state.system_ui_range.is_none()
+                && let Some(primary) = self.collection.generic_families(GenericFamily::SystemUi).next()
+                && let Some(pos) = self.state.families.iter().position(|fam| fam.id == primary)
+            {
+                self.state.system_ui_range = Some((pos + 1, 0));
+            }
+            if let Some((pos, len)) = self.state.system_ui_range {
+                self.system_ui_fallbacks = Some(key);
+                if let Some(id) = self.collection.system_ui_fallback(key) {
+                    self.state.families.splice(pos..pos + len, core::iter::once(CachedFamily::new(id)));
+                    self.state.system_ui_range = Some((pos, 1));
+                } else if len > 0 {
+                    self.state.families.drain(pos..pos + len);
+                    self.state.system_ui_range = Some((pos, 0));
+                }
+            }
+        }
         for family in self
             .state
             .families

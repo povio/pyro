@@ -29,6 +29,7 @@ pub mod image;
 pub mod image_map;
 pub mod cssom;
 pub mod custom;
+pub mod custom_layout;
 mod internals;
 mod moving;
 mod nonce;

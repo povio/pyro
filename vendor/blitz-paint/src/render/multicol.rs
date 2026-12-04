@@ -332,6 +332,7 @@ impl ElementCx<'_, '_> {
                 if matches!(
                     display.inside(),
                     style::values::specified::box_::DisplayInside::Grid
+                        | style::values::specified::box_::DisplayInside::GridLanes
                         | style::values::specified::box_::DisplayInside::Flex
                 ) && node.paints_gap_rules()
                 {

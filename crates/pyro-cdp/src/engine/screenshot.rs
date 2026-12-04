@@ -796,12 +796,20 @@ impl EngineHost {
         dom.transition_frames(&frames.nonce, &mut transition_frames);
         dom.reserve_transition_job(&frames.nonce, &mut transition_frames);
         let paint_worklets = dom.render_paint_worklets();
+        let layout_worklets = {
+            let d = dom.dom.borrow();
+            let l = dom.layout();
+            l.synced_page_id(&d)
+                .map(pyro_layout::collect_layout_worklets)
+                .unwrap_or_default()
+        };
         let raster_budget = dom.dom.borrow().document_data(dom.document())
             .map_err(|_| CdpError::server("page has no document"))?.raster_budget.clone();
         Ok(Snapshot {
             raster_budget,
             transition_frames,
             paint_worklets,
+            layout_worklets,
             html: String::new(),
             frames,
             document_url,

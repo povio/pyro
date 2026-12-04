@@ -751,10 +751,47 @@
   // The records canvas.rs reads to paint (`paintRecord`): `version` changes
   // with every change that affects painting.
   const gradients = new WeakMap();
+  const GRADIENT_COLOR_SPACES = new Set([
+    'srgb', 'srgb-linear', 'display-p3', 'display-p3-linear', 'a98-rgb',
+    'prophoto-rgb', 'rec2020', 'lab', 'oklab', 'xyz', 'xyz-d50', 'xyz-d65',
+    'hsl', 'hwb', 'lch', 'oklch',
+  ]);
+  const HUE_INTERPOLATION_METHODS = new Set(['shorter', 'longer', 'increasing', 'decreasing']);
   class CanvasGradient {
     constructor(token, kind, args) {
       if (token !== secret) throw illegal();
-      gradients.set(this, { kind, args, stops: [], nonLegacy: false, version: 0 });
+      gradients.set(this, {
+        kind, args, stops: [], nonLegacy: false, version: 0,
+        colorInterpolationMethod: null, hueInterpolationMethod: 'shorter',
+      });
+    }
+    get colorInterpolationMethod() {
+      const g = gradients.get(this);
+      if (!g) throw new TypeErrorC('Illegal invocation');
+      return g.colorInterpolationMethod ?? 'srgb';
+    }
+    set colorInterpolationMethod(value) {
+      const g = gradients.get(this);
+      if (!g) throw new TypeErrorC('Illegal invocation');
+      const v = String(value);
+      if (GRADIENT_COLOR_SPACES.has(v)) {
+        g.colorInterpolationMethod = v;
+        g.version++;
+      }
+    }
+    get hueInterpolationMethod() {
+      const g = gradients.get(this);
+      if (!g) throw new TypeErrorC('Illegal invocation');
+      return g.hueInterpolationMethod;
+    }
+    set hueInterpolationMethod(value) {
+      const g = gradients.get(this);
+      if (!g) throw new TypeErrorC('Illegal invocation');
+      const v = String(value);
+      if (HUE_INTERPOLATION_METHODS.has(v)) {
+        g.hueInterpolationMethod = v;
+        g.version++;
+      }
     }
     addColorStop(offset, color) {
       const g = gradients.get(this);
@@ -1533,7 +1570,7 @@
   // The filter region is the canvas (the bounding box of the picture it filters): what a primitive
   // moves or spreads past the canvas could not show.
   function filterElement(primitives) {
-    return `<filter id="${FILTER_ID}" x="0" y="0" width="1" height="1" color-interpolation-filters="sRGB">${primitives || NO_EFFECT}</filter>`;
+    return `<filter id="${FILTER_ID}" x="-100%" y="-100%" width="300%" height="300%" color-interpolation-filters="sRGB">${primitives || NO_EFFECT}</filter>`;
   }
   class CanvasFilter {
     constructor(init = []) {

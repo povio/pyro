@@ -188,6 +188,14 @@ pub trait LayoutPartialTree: TraversePartialTree {
     /// styles are expressed in the axes of the node laying them out.
     fn get_core_container_style(&self, node_id: NodeId) -> Self::CoreContainerStyle<'_>;
 
+    /// pyro: the least position (its border box's top in this container's coordinates) of a child
+    /// pushed across a column break.
+    #[inline]
+    fn child_min_top(&self, child_node_id: NodeId) -> Option<f32> {
+        let _ = child_node_id;
+        None
+    }
+
     /// Resolve calc value
     #[inline(always)]
     fn resolve_calc_value(&self, val: *const (), basis: f32) -> f32 {
@@ -284,6 +292,12 @@ pub trait LayoutContainingBlock: LayoutPartialTree {
     /// Resolve the position-area rectangle and its normal alignment in the containing block.
     fn oof_anchor_area(&self, _node: NodeId, _container: NodeId, _size: Size<f32>, _offset: crate::Point<f32>, _trial: bool) -> Option<(Size<f32>, crate::Point<f32>, crate::Point<crate::AlignSelf>, crate::Point<f32>)> {
         None
+    }
+
+    /// Whether `container` is the viewport / initial containing block (whose scrollbars do not
+    /// scroll `position: fixed` descendants).
+    fn oof_is_viewport(&self, _container: NodeId) -> bool {
+        false
     }
 
     /// Clear the list of out-of-flow (absolute/fixed) boxes whose containing block is `node_id`.

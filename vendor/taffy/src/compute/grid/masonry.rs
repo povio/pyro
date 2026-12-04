@@ -331,10 +331,8 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         if auto_spans == 0 {
             break;
         }
-        if !*track {
-            *track = true;
-            auto_spans -= 1;
-        }
+        *track = true;
+        auto_spans -= 1;
     }
 
     // 4. The tracks
@@ -732,7 +730,17 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                 (real_tracks(chosen, span), Some(chosen))
             }
         };
-        let position = running[tracks.start..tracks.end].iter().copied().fold(0.0, f32::max);
+        let mut position = running[tracks.start..tracks.end].iter().copied().fold(0.0, f32::max);
+        if saxis == AbsoluteAxis::Vertical && !lanes.fill_reverse {
+            if let Some(floor) = tree.child_min_top(lane_items[index].item.node) {
+                let m_top = lane_items[index]
+                    .item
+                    .margin
+                    .top
+                    .resolve_or_zero(outer_node_size.width, |v, b| tree.resolve_calc_value(v, b));
+                position = position.max((floor - content_box_inset.top - m_top).max(0.0));
+            }
+        }
         let area = track_size(&g_tracks, tracks);
         if lane_items[index].definite.is_none() && lane_items[index].item.subgrid.get_abs(gaxis) {
             let start = OriginZeroLine((tracks.start as i32 + min_line) as i16);
@@ -1468,8 +1476,13 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
 
     let areas =
         name_resolver.populate_detailed_line_resolvers(&mut detailed_row_line_names, &mut detailed_column_line_names);
-    let detailed_items: Vec<DetailedGridItemsInfo> =
-        lane_items.iter().map(|lane_item| DetailedGridItemsInfo::from_grid_item(&lane_item.item)).collect();
+    let detailed_items: Vec<DetailedGridItemsInfo> = lane_items
+        .iter_mut()
+        .map(|lane_item| {
+            resolve_item_track_indexes(core::slice::from_mut(&mut lane_item.item), col_counts, row_counts);
+            DetailedGridItemsInfo::from_grid_item(&lane_item.item)
+        })
+        .collect();
     let (columns, rows) = match gaxis {
         AbsoluteAxis::Horizontal => (g_tracks, s_tracks),
         AbsoluteAxis::Vertical => (s_tracks, g_tracks),

@@ -59,6 +59,7 @@ mod html;
 mod iframe;
 /// Integration of taffy and the DOM.
 mod layout;
+pub use layout::custom_layout;
 pub use layout::construct::{is_open_base_select, select_is_listbox};
 pub use layout::square_font_shapings;
 pub use layout::table::{CollapsedEdge, CollapsedEdges, TableCell, TableContext};
