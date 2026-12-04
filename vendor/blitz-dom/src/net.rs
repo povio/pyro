@@ -246,6 +246,9 @@ pub enum Resource {
     /// Stylesheet loaded for an `@import` rule, to be attached to the rule on the document thread
     ImportedCss(ServoArc<Locked<ImportRule>>, ServoArc<Stylesheet>),
     Font(Bytes, FontFaceOverrides),
+    /// `@font-face` rule whose `src` begins with one or more `local()` candidates, resolved on
+    /// the document thread against the font collection before falling back to any `url()`.
+    LocalFont(Vec<FontSourceCandidate>, FontFaceOverrides),
     /// HTML fetched for an `<iframe>` element's `src`
     DocumentSrc(String),
     None,
@@ -726,7 +729,27 @@ pub(crate) struct PendingFont {
     pub(crate) node_id: Option<NodeId>,
 }
 
+#[derive(Clone, Debug)]
+pub enum FontSourceCandidate {
+    Local(String),
+    Url {
+        url: Url,
+        options: blitz_traits::net::FetchOptions,
+        format: FontFaceSourceFormatKeyword,
+    },
+}
+
 impl PendingFont {
+    pub(crate) fn new(
+        url: Url,
+        options: blitz_traits::net::FetchOptions,
+        format: FontFaceSourceFormatKeyword,
+        overrides: FontFaceOverrides,
+        node_id: Option<NodeId>,
+    ) -> Self {
+        Self { url, options, format, overrides, node_id }
+    }
+
     /// Whether one of `code_points` is in the face's `unicode-range`.
     pub(crate) fn needed_by(&self, code_points: &[u32]) -> bool {
         self.overrides.unicode_range.as_ref().is_none_or(|range| code_points.iter().any(|c| range.contains(*c)))
@@ -746,7 +769,7 @@ impl PendingFont {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn fetch_font(
+pub(crate) fn fetch_font(
     url: Url,
     options: blitz_traits::net::FetchOptions,
     format: FontFaceSourceFormatKeyword,
@@ -896,17 +919,49 @@ pub(crate) fn fetch_font_face_rules<'a>(
             _ => None,
         })
         .for_each(|(source_list, overrides)| {
-            if let Some((url, format, modifiers)) = preferred_font_source(source_list) {
-                let options = origin.options(modifiers.as_deref());
-                // pyro: a face of a `unicode-range` is fetched once text needs it, where the caller
-                // keeps the pending faces (`BaseDocument::start_pending_fonts`); else at once.
-                if overrides.unicode_range.is_some() {
-                    if let Some(pending) = pending.as_mut() {
-                        pending.push(PendingFont { url, options, format, overrides, node_id });
-                        return;
-                    }
+            let candidates = font_source_candidates(source_list, origin);
+            let Some(first) = candidates.first() else {
+                return;
+            };
+            match first {
+                FontSourceCandidate::Local(_) => {
+                    let response = ResourceLoadResponse {
+                        request_id: 0,
+                        node_id,
+                        resolved_url: None,
+                        result: Ok(Resource::LocalFont(candidates, overrides)),
+                    };
+                    let _ = tx.send(DocumentEvent::ResourceLoad(response));
+                    shell_provider.request_redraw();
                 }
-                fetch_font(url, options, format, overrides, tx.clone(), doc_id, node_id, network_provider, shell_provider, abort_signal);
+                FontSourceCandidate::Url { url, options, format } => {
+                    // pyro: a face of a `unicode-range` is fetched once text needs it, where the caller
+                    // keeps the pending faces (`BaseDocument::start_pending_fonts`); else at once.
+                    if overrides.unicode_range.is_some() {
+                        if let Some(pending) = pending.as_mut() {
+                            pending.push(PendingFont {
+                                url: url.clone(),
+                                options: options.clone(),
+                                format: *format,
+                                overrides,
+                                node_id,
+                            });
+                            return;
+                        }
+                    }
+                    fetch_font(
+                        url.clone(),
+                        options.clone(),
+                        *format,
+                        overrides,
+                        tx.clone(),
+                        doc_id,
+                        node_id,
+                        network_provider,
+                        shell_provider,
+                        abort_signal,
+                    );
+                }
             }
         })
 }
@@ -916,58 +971,61 @@ fn unicode_range(ranges: &[cssparser::UnicodeRange]) -> parley::fontique::Unicod
     parley::fontique::UnicodeRange::new(ranges.iter().map(|range| range.start..=range.end))
 }
 
-/// The first source in an `@font-face` `src` list that is in a format we
-/// support, with its resolved url and format.
-fn preferred_font_source(
-    source_list: &SourceList,
-) -> Option<(Url, FontFaceSourceFormatKeyword, Option<ServoArc<style::url::RequestUrlModifiers>>)> {
-    source_list.0.iter().find_map(|source| {
-        let url_source = match source {
-            Source::Url(url_source) => url_source,
-            // TODO: support local fonts in @font-face
-            Source::Local(_) => return None,
-        };
-
-        // A relative url with no base url to resolve against
-        // yields None; skip the source instead of panicking
-        let Some(url) = url_source.url.url() else {
-            #[cfg(feature = "tracing")]
-            tracing::warn!("Skipping @font-face source with unresolvable url");
-            return None;
-        };
-
-        // pyro: a `tech()` source needing a technology we do not render is skipped.
-        if !style::font_face::FontFaceSourceTechFlags::SERVO_SUPPORTED.contains(url_source.tech_flags) {
-            return None;
-        }
-
-        let format = match &url_source.format_hint {
-            Some(FontFaceSourceFormat::Keyword(keyword)) => *keyword,
-            Some(FontFaceSourceFormat::String(string)) => font_format_from_string(string),
-            None => font_format_from_extension(url),
-        };
-
-        let supported = match format {
-            FontFaceSourceFormatKeyword::None
-            | FontFaceSourceFormatKeyword::Collection
-            | FontFaceSourceFormatKeyword::Opentype
-            | FontFaceSourceFormatKeyword::Truetype => true,
-            FontFaceSourceFormatKeyword::Woff | FontFaceSourceFormatKeyword::Woff2 => {
-                cfg!(feature = "woff")
+/// Ordered `local()` and supported `url()` candidates from an `@font-face` `src` list, stopping at
+/// the first supported `url()` since a valid `url()` is always the last source that can be tried.
+fn font_source_candidates(source_list: &SourceList, origin: &FontOrigin) -> Vec<FontSourceCandidate> {
+    let mut out = Vec::new();
+    for source in &source_list.0 {
+        match source {
+            Source::Local(family) => {
+                out.push(FontSourceCandidate::Local(family.name.to_string()));
             }
-            FontFaceSourceFormatKeyword::EmbeddedOpentype
-            | FontFaceSourceFormatKeyword::Svg
-            | FontFaceSourceFormatKeyword::Unknown => false,
-        };
-        if !supported {
-            #[cfg(feature = "tracing")]
-            tracing::warn!("Skipping unsupported font of type {:?}", format);
-            return None;
-        }
+            Source::Url(url_source) => {
+                let Some(url) = url_source.url.url() else {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!("Skipping @font-face source with unresolvable url");
+                    continue;
+                };
 
-        // pyro: with its request URL modifiers, which name the sheet it was written in.
-        Some((url.as_ref().clone(), format, url_source.url.modifiers().cloned()))
-    })
+                // pyro: a `tech()` source needing a technology we do not render is skipped.
+                if !style::font_face::FontFaceSourceTechFlags::SERVO_SUPPORTED.contains(url_source.tech_flags) {
+                    continue;
+                }
+
+                let format = match &url_source.format_hint {
+                    Some(FontFaceSourceFormat::Keyword(keyword)) => *keyword,
+                    Some(FontFaceSourceFormat::String(string)) => font_format_from_string(string),
+                    None => font_format_from_extension(url),
+                };
+
+                let supported = match format {
+                    FontFaceSourceFormatKeyword::None
+                    | FontFaceSourceFormatKeyword::Collection
+                    | FontFaceSourceFormatKeyword::Opentype
+                    | FontFaceSourceFormatKeyword::Truetype => true,
+                    FontFaceSourceFormatKeyword::Woff | FontFaceSourceFormatKeyword::Woff2 => {
+                        cfg!(feature = "woff")
+                    }
+                    FontFaceSourceFormatKeyword::EmbeddedOpentype
+                    | FontFaceSourceFormatKeyword::Svg
+                    | FontFaceSourceFormatKeyword::Unknown => false,
+                };
+                if !supported {
+                    #[cfg(feature = "tracing")]
+                    tracing::warn!("Skipping unsupported font of type {:?}", format);
+                    continue;
+                }
+
+                out.push(FontSourceCandidate::Url {
+                    url: url.as_ref().clone(),
+                    options: origin.options(url_source.url.modifiers().map(|v| &**v)),
+                    format,
+                });
+                break;
+            }
+        }
+    }
+    out
 }
 
 /// Map a `format("...")` string hint to a format. Besides the keywords, this

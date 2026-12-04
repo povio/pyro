@@ -2687,8 +2687,10 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
                 TextAnnotationKind::Ruby { base } => {
                     for (range, _, extent) in atoms() {
                         // White space around a base (collapsed into it from between bases) is not
-                        // part of it.
-                        let blank = text.get(range.clone()).is_none_or(|t| t.chars().all(char::is_whitespace));
+                        // part of it, while `&nbsp;` (U+00A0) is an explicit non-breaking base.
+                        let blank = text
+                            .get(range.clone())
+                            .is_none_or(|t| t.chars().all(|c| c != '\u{00A0}' && c.is_whitespace()));
                         if !base.contains(&range.start) || blank {
                             continue;
                         }

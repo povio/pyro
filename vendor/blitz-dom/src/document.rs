@@ -3348,74 +3348,167 @@ impl BaseDocument {
                     crate::util::add_web_svg_font(&bytes, family);
                 }
                 let font = crate::util::intern_font_blob(bytes, overrides.family_name.as_deref());
-
-                // Build a `FontInfoOverride` from the `@font-face` descriptors
-                // captured during stylesheet parsing. Without this, parley
-                // reads the family name from the TTF's own metadata, which
-                // means CSS `font-family: 'Avenir Book'` won't match a font
-                // file that internally identifies as `Avenir 45 Book`.
-                // The face is only used for the code points of its `unicode-range`, and its
-                // precedence orders it among the faces matching a style equally.
-                let weight_override = overrides.weight.map(parley::fontique::FontWeight::new);
-                let info_override = parley::fontique::FontInfoOverride {
-                    family_name: overrides.family_name.as_deref(),
-                    weight: weight_override,
-                    width: overrides.width.map(parley::fontique::FontWidth::from_percentage),
-                    slant_range: overrides.slant_range,
-                    face_metrics: overrides.face_metrics,
-                    face_settings: overrides.face_settings,
-                    weight_range: overrides.weight_range,
-                    width_range: overrides.width_range,
-                    style: overrides.style,
-                    unicode_range: overrides.unicode_range.as_ref(),
-                    precedence: Some(overrides.precedence),
-                    ..Default::default()
-                };
-
-                // TODO: Investigate eliminating double-box
-                let mut global_font_ctx = self.font_ctx.lock().unwrap();
-                global_font_ctx
-                    .collection
-                    .register_fonts(font.clone(), Some(info_override));
-                // pyro: a family name may now mean this font: what was shaped before is forgotten.
-                self.square_fonts.clear();
-                if let Some(family) = &overrides.family_name {
-                    let families = self.font_face_families.entry(font.id()).or_default();
-                    if !families.contains(family) {
-                        families.push(family.clone());
+                self.register_font_blob(font, overrides);
+            }
+            Resource::LocalFont(candidates, overrides) => {
+                for candidate in candidates {
+                    match candidate {
+                        crate::net::FontSourceCandidate::Local(name) => {
+                            if let Some(blob) = self.resolve_local_font(&name, &overrides) {
+                                #[cfg(feature = "svg")]
+                                if let Some(family) = &overrides.family_name {
+                                    crate::util::add_web_svg_font(blob.data(), family);
+                                }
+                                self.register_font_blob(blob, overrides);
+                                return;
+                            }
+                        }
+                        crate::net::FontSourceCandidate::Url { url, options, format } => {
+                            if overrides.unicode_range.is_some() {
+                                self.pending_fonts.push(crate::net::PendingFont::new(
+                                    url,
+                                    options,
+                                    format,
+                                    overrides,
+                                    res.node_id,
+                                ));
+                                return;
+                            }
+                            crate::net::fetch_font(
+                                url,
+                                options,
+                                format,
+                                overrides,
+                                self.tx.clone(),
+                                self.id(),
+                                res.node_id,
+                                &self.net_provider,
+                                &self.shell_provider,
+                                self.abort_signal.as_ref(),
+                            );
+                            return;
+                        }
                     }
                 }
-
-                drop(global_font_ctx);
-                // pyro: drop per-thread Parley font/layout clones so parallel inline construction
-                // picks up the newly registered font without waking rayon threads here.
-                self.thread_font_contexts.clear();
-                self.thread_layout_contexts.clear();
-
-                // Reshaping updates text advances. Font-relative values in computed
-                // styles (including pseudo-elements) also need the new metrics.
-                let device = self.stylist.device();
-                if device.used_root_font_metrics() {
-                    device.update_root_font_metrics();
-                }
-                if let Some(root) = self.try_root_element()
-                    && device.style_uses_font_metrics()
-                {
-                    let id = root.id;
-                    if let Some(style) = root.primary_styles() {
-                        let height = device.calc_line_height(style.get_font(), style.writing_mode, None);
-                        device.set_root_line_height(style.effective_zoom.unzoom(height.0.px()));
-                    }
-                    self.nodes[id].set_restyle_hint(RestyleHint::recascade_subtree());
-                    self.sampled_animations.invalidate_bases();
-                }
-                self.invalidate_inline_contexts();
-                self.mark_all_damaged();
             }
             Resource::None => {
                 // Do nothing
             }
         }
+    }
+
+    /// Resolve a `@font-face src: local(<name>)` candidate against the system font collection,
+    /// including `ui-*` / `system-ui` standard family names.
+    fn resolve_local_font(
+        &self,
+        name: &str,
+        overrides: &crate::net::FontFaceOverrides,
+    ) -> Option<parley::fontique::Blob<u8>> {
+        use parley::fontique::{FontWeight, FontWidth, GenericFamily};
+        let mut global_font_ctx = self.font_ctx.lock().unwrap();
+        let font_ctx = &mut *global_font_ctx;
+        let collection = &mut font_ctx.collection;
+        let source_cache = &mut font_ctx.source_cache;
+        let family = {
+            #[cfg(target_os = "macos")]
+            let mapped = match name {
+                "BlinkMacSystemFont" | "ui-sans-serif" | "system-ui" | "-apple-system" => {
+                    let id = collection.generic_families(GenericFamily::SystemUi).next();
+                    id.and_then(|id| collection.family(id))
+                }
+                "ui-serif" => collection.family_by_name(".New York"),
+                "ui-monospace" => collection.family_by_name("Menlo"),
+                "ui-rounded" => collection.family_by_name(".SF NS Rounded"),
+                _ => None,
+            };
+            #[cfg(not(target_os = "macos"))]
+            let mapped = match name {
+                "ui-serif" => {
+                    let id = collection.generic_families(GenericFamily::Serif).next();
+                    id.and_then(|id| collection.family(id))
+                }
+                "ui-sans-serif" | "ui-rounded" | "system-ui" => {
+                    let id = collection.generic_families(GenericFamily::SystemUi).next();
+                    id.and_then(|id| collection.family(id))
+                }
+                "ui-monospace" => {
+                    let id = collection.generic_families(GenericFamily::Monospace).next();
+                    id.and_then(|id| collection.family(id))
+                }
+                _ => None,
+            };
+            mapped.or_else(|| collection.family_by_name(name))
+        }?;
+        let width = overrides.width.map(FontWidth::from_percentage).unwrap_or_default();
+        let style = overrides.style.unwrap_or_default();
+        let weight = overrides.weight.map(FontWeight::new).unwrap_or_default();
+        let font_info = family
+            .match_font(width, style, weight, false)
+            .or_else(|| family.default_font())?;
+        font_info.load(Some(source_cache))
+    }
+
+    /// Register a resolved `@font-face` font blob in the document's font collection and
+    /// invalidate cached text layouts / font-relative metrics.
+    fn register_font_blob(
+        &mut self,
+        font: parley::fontique::Blob<u8>,
+        overrides: crate::net::FontFaceOverrides,
+    ) {
+        let weight_override = overrides.weight.map(parley::fontique::FontWeight::new);
+        let info_override = parley::fontique::FontInfoOverride {
+            family_name: overrides.family_name.as_deref(),
+            weight: weight_override,
+            width: overrides.width.map(parley::fontique::FontWidth::from_percentage),
+            slant_range: overrides.slant_range,
+            face_metrics: overrides.face_metrics,
+            face_settings: overrides.face_settings,
+            weight_range: overrides.weight_range,
+            width_range: overrides.width_range,
+            style: overrides.style,
+            unicode_range: overrides.unicode_range.as_ref(),
+            precedence: Some(overrides.precedence),
+            ..Default::default()
+        };
+
+        let mut global_font_ctx = self.font_ctx.lock().unwrap();
+        global_font_ctx
+            .collection
+            .register_fonts(font.clone(), Some(info_override));
+        // pyro: a family name may now mean this font: what was shaped before is forgotten.
+        self.square_fonts.clear();
+        if let Some(family) = &overrides.family_name {
+            let families = self.font_face_families.entry(font.id()).or_default();
+            if !families.contains(family) {
+                families.push(family.clone());
+            }
+        }
+
+        drop(global_font_ctx);
+        // pyro: drop per-thread Parley font/layout clones so parallel inline construction
+        // picks up the newly registered font without waking rayon threads here.
+        self.thread_font_contexts.clear();
+        self.thread_layout_contexts.clear();
+
+        // Reshaping updates text advances. Font-relative values in computed
+        // styles (including pseudo-elements) also need the new metrics.
+        let device = self.stylist.device();
+        if device.used_root_font_metrics() {
+            device.update_root_font_metrics();
+        }
+        if let Some(root) = self.try_root_element()
+            && device.style_uses_font_metrics()
+        {
+            let id = root.id;
+            if let Some(style) = root.primary_styles() {
+                let height = device.calc_line_height(style.get_font(), style.writing_mode, None);
+                device.set_root_line_height(style.effective_zoom.unzoom(height.0.px()));
+            }
+            self.nodes[id].set_restyle_hint(RestyleHint::recascade_subtree());
+            self.sampled_animations.invalidate_bases();
+        }
+        self.invalidate_inline_contexts();
+        self.mark_all_damaged();
     }
 
     /// pyro: damages the outermost `<svg>` around SVG element `node_id`, so that its box (and the
