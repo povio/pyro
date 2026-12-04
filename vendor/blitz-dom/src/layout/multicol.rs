@@ -408,10 +408,13 @@ struct Breaks {
     overflow_breaks: Vec<FlowContinuation>,
     overlapping_starts: Vec<FlowContinuation>,
     overflow_parents: Vec<FlowContinuation>,
+    definite_boxes: Vec<(crate::NodeId, f32, f32)>,
     overflow_continuations: std::collections::HashMap<crate::NodeId, f32>,
     parallel_floats: Vec<(crate::NodeId, f32, f32, f32)>,
     /// pyro: monolithic children inside side-by-side flex/grid items `(child_id, parent_top, top, bottom)`.
     parallel_items: Vec<(crate::NodeId, f32, f32, f32)>,
+    /// pyro: inline-root auto-height items in parallel lanes `(item_id, lines)`.
+    parallel_inline_items: Vec<(crate::NodeId, Vec<(f32, f32)>)>,
     /// pyro: items in parallel flex/grid-lanes columns with a forced break before them `(id, parent_top, top)`.
     forced_parallel_items: Vec<(crate::NodeId, f32, f32)>,
     /// pyro: collapsed top margins `(parent, child_index, gap_start, child_top)` overlapped by an
@@ -1264,7 +1267,7 @@ impl LayoutPassState<'_> {
                     continue;
                 }
             }
-            if let Some(height) = fragmentainer && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.parallel_items.is_empty() || !breaks.forced_parallel_items.is_empty()) {
+            if let Some(height) = fragmentainer && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.parallel_items.is_empty() || !breaks.forced_parallel_items.is_empty() || !breaks.parallel_inline_items.is_empty()) {
                 let mut changed = false;
                 for &(id, parent_top, top) in &breaks.forced_parallel_items {
                     if top < content_top - EPSILON {
@@ -1308,12 +1311,48 @@ impl LayoutPassState<'_> {
                         }
                     }
                 }
+                for (id, lines) in &breaks.parallel_inline_items {
+                    let mut shift = 0.0f32;
+                    for &(lt, lb) in lines {
+                        let t = lt + shift;
+                        let b = lb + shift;
+                        if t < content_top - EPSILON || b - t > height + EPSILON {
+                            continue;
+                        }
+                        let col_index = ((t - content_top) / height + 1e-4).floor().max(0.0);
+                        let col_start = content_top + col_index * height;
+                        let col_end = col_start + height;
+                        if t > col_start + EPSILON && b > col_end + EPSILON {
+                            shift += col_end - t;
+                        }
+                    }
+                    let prior = self.column_expansion.get(id).copied().unwrap_or(0.0);
+                    if (prior - shift).abs() > EPSILON {
+                        if shift > EPSILON {
+                            self.column_expansion.insert(*id, shift);
+                        } else {
+                            self.column_expansion.remove(id);
+                        }
+                        use taffy::CacheTree as _;
+                        let mut at = Some(*id);
+                        while let Some(node) = at.filter(|&n| n != dom_id) {
+                            self.cache_clear(crate::taffy_node_id(node));
+                            at = self.nodes[node].layout_parent.get();
+                        }
+                        changed = true;
+                    }
+                }
                 if changed {
                     self.nested_pass_budget -= 1;
                     continue;
                 }
             }
-            if let Some(height) = fragmentainer && pass <= 5 && self.nested_pass_budget > 0 && !breaks.overflow_parents.is_empty() {
+            let space_frag = fragmentainer.or_else(|| {
+                (balancing && limit.is_some())
+                    .then(|| breaks.balance(count, limit))
+                    .filter(|&h| h >= 1.0)
+            });
+            if let Some(height) = space_frag && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.overflow_parents.is_empty() || !breaks.definite_boxes.is_empty()) {
                 let run = breaks.fill(height, MAX_COLUMNS);
                 let mut changed = false;
                 for &(id, parent_top, top, bottom) in &breaks.parallel_floats {
@@ -1336,6 +1375,9 @@ impl LayoutPassState<'_> {
                     let entry = parents.entry(token.owner).or_insert((token.origin, start));
                     entry.1 = entry.1.min(start);
                 }
+                for &(id, origin, _) in &breaks.definite_boxes {
+                    parents.entry(id).or_insert((origin, origin));
+                }
                 for (id, (origin, parallel_start)) in parents {
                     let bottom = origin + self.nodes[id].unrounded_layout().size.height;
                     let prior = self.column_space_used.get(&id).copied().unwrap_or(0.0);
@@ -1345,12 +1387,44 @@ impl LayoutPassState<'_> {
                     for &(start, end) in &short[first..] {
                         let left = bottom + prior - used - end;
                         if left <= EPSILON { break; }
-                        used += (height - (end - start)).clamp(0.0, left);
+                        let content_h = (height - breaks.clone_room(start, height)).max(0.0);
+                        used += (content_h - (end - start)).clamp(0.0, left);
                     }
                     if (prior - used).abs() > EPSILON {
                         self.column_space_used.insert(id, used);
                         use taffy::CacheTree as _;
                         let mut at = Some(id);
+                        while let Some(node) = at.filter(|&n| n != dom_id) {
+                            self.cache_clear(crate::taffy_node_id(node));
+                            at = self.nodes[node].layout_parent.get();
+                        }
+                        changed = true;
+                    }
+                }
+                for (id, lines) in &breaks.parallel_inline_items {
+                    let mut shift = 0.0f32;
+                    for &(lt, lb) in lines {
+                        let t = lt + shift;
+                        let b = lb + shift;
+                        if t < content_top - EPSILON || b - t > height + EPSILON {
+                            continue;
+                        }
+                        let col_index = ((t - content_top) / height + 1e-4).floor().max(0.0);
+                        let col_start = content_top + col_index * height;
+                        let col_end = col_start + height;
+                        if t > col_start + EPSILON && b > col_end + EPSILON {
+                            shift += col_end - t;
+                        }
+                    }
+                    let prior = self.column_expansion.get(id).copied().unwrap_or(0.0);
+                    if (prior - shift).abs() > EPSILON {
+                        if shift > EPSILON {
+                            self.column_expansion.insert(*id, shift);
+                        } else {
+                            self.column_expansion.remove(id);
+                        }
+                        use taffy::CacheTree as _;
+                        let mut at = Some(*id);
                         while let Some(node) = at.filter(|&n| n != dom_id) {
                             self.cache_clear(crate::taffy_node_id(node));
                             at = self.nodes[node].layout_parent.get();
@@ -1382,6 +1456,37 @@ impl LayoutPassState<'_> {
                             }
                             changed = true;
                         }
+                    }
+                }
+                for (id, lines) in &breaks.parallel_inline_items {
+                    let mut shift = 0.0f32;
+                    for &(lt, lb) in lines {
+                        let t = lt + shift;
+                        let b = lb + shift;
+                        if t < content_top - EPSILON || b - t > height + EPSILON {
+                            continue;
+                        }
+                        let col_index = ((t - content_top) / height + 1e-4).floor().max(0.0);
+                        let col_start = content_top + col_index * height;
+                        let col_end = col_start + height;
+                        if t > col_start + EPSILON && b > col_end + EPSILON {
+                            shift += col_end - t;
+                        }
+                    }
+                    let prior = self.column_expansion.get(id).copied().unwrap_or(0.0);
+                    if (prior - shift).abs() > EPSILON {
+                        if shift > EPSILON {
+                            self.column_expansion.insert(*id, shift);
+                        } else {
+                            self.column_expansion.remove(id);
+                        }
+                        use taffy::CacheTree as _;
+                        let mut at = Some(*id);
+                        while let Some(node) = at.filter(|&n| n != dom_id) {
+                            self.cache_clear(crate::taffy_node_id(node));
+                            at = self.nodes[node].layout_parent.get();
+                        }
+                        changed = true;
                     }
                 }
                 if changed {
@@ -3399,9 +3504,11 @@ impl BaseDocument {
             overflow_breaks: found.overflow_breaks,
             overlapping_starts: found.overlapping_starts,
             overflow_parents: found.overflow_parents,
+            definite_boxes: found.definite_boxes,
             overflow_continuations: found.overflow_continuations,
             parallel_floats: found.parallel_floats,
             parallel_items: found.parallel_items,
+            parallel_inline_items: found.parallel_inline_items,
             forced_parallel_items: found.forced_parallel_items,
             parallel_margins: found.parallel_margins,
             nested: found.nested,
@@ -4437,6 +4544,11 @@ impl BaseDocument {
                 found.strict.push((item_top, item_bottom));
             }
         } else if fragmentable(item, item_style) {
+            if !item_style.get_position().height.is_auto()
+                && !matches!(item_style.get_position().flex_basis, style::values::generics::flex::FlexBasis::Content)
+            {
+                found.definite_boxes.push((item_id, item_top, item_bottom));
+            }
             self.record_fragmentable_decorations(item_id, item_style, item_layout, item_top, item_bottom, found);
             let clips_y = item_style.get_box().overflow_y == Overflow::Clip;
             let clip_mark = clips_y.then(|| (
@@ -4448,11 +4560,21 @@ impl BaseDocument {
                 found.forced.len(),
                 found.forced_after.len(),
             ));
+            let previous_constrained = found.constrained_end;
+            if item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON && item_layout.size.height > EPSILON {
+                found.constrained_end = Some(found.constrained_end.map_or(item_bottom, |e| e.min(item_bottom)));
+            }
             crate::util::ensure_stack(|| self.collect_breaks(item_id, item_top, found, None, trims));
+            found.constrained_end = previous_constrained;
             if let Some((prev_bottom, s0, l0, w0, g0, f0, fa0)) = clip_mark {
                 Self::clamp_clipped_breaks(found, item_bottom, prev_bottom, s0, l0, w0, g0, f0, fa0);
             }
         } else if fragmentable_flex_or_grid(item, item_style) {
+            if !item_style.get_position().height.is_auto()
+                && !matches!(item_style.get_position().flex_basis, style::values::generics::flex::FlexBasis::Content)
+            {
+                found.definite_boxes.push((item_id, item_top, item_bottom));
+            }
             self.record_fragmentable_decorations(item_id, item_style, item_layout, item_top, item_bottom, found);
             let clips_y = item_style.get_box().overflow_y == Overflow::Clip;
             let clip_mark = clips_y.then(|| (
@@ -4464,11 +4586,16 @@ impl BaseDocument {
                 found.forced.len(),
                 found.forced_after.len(),
             ));
+            let previous_constrained = found.constrained_end;
+            if item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON && item_layout.size.height > EPSILON {
+                found.constrained_end = Some(found.constrained_end.map_or(item_bottom, |e| e.min(item_bottom)));
+            }
             if item_style.clone_display().inside() == DisplayInside::Flex {
                 crate::util::ensure_stack(|| self.collect_flex_breaks(item_id, item_top, item_bottom, item_style, item_layout, found, trims));
             } else {
                 crate::util::ensure_stack(|| self.collect_grid_breaks(item_id, item_top, item_bottom, item_style, item_layout, found, trims));
             }
+            found.constrained_end = previous_constrained;
             if let Some((prev_bottom, s0, l0, w0, g0, f0, fa0)) = clip_mark {
                 Self::clamp_clipped_breaks(found, item_bottom, prev_bottom, s0, l0, w0, g0, f0, fa0);
             }
@@ -4502,6 +4629,20 @@ impl BaseDocument {
         use style::values::computed::BreakBetween as B;
 
         let node = &self.nodes[flex_id];
+        if found.container != Some(flex_id)
+            && !flex_style.get_position().height.is_auto()
+            && !matches!(
+                flex_style.get_position().align_content.primary(),
+                style::values::specified::align::AlignFlags::SPACE_BETWEEN
+                    | style::values::specified::align::AlignFlags::SPACE_AROUND
+                    | style::values::specified::align::AlignFlags::SPACE_EVENLY
+                    | style::values::specified::align::AlignFlags::CENTER
+                    | style::values::specified::align::AlignFlags::END
+                    | style::values::specified::align::AlignFlags::FLEX_END
+            )
+        {
+            found.definite_boxes.push((flex_id, top, bottom));
+        }
         let children = node.layout_children.borrow();
         let Some(children) = children.as_deref() else { return };
 
@@ -4828,6 +4969,10 @@ impl BaseDocument {
     ) {
         use style::values::computed::BreakBetween as B;
 
+        if found.container != Some(grid_id) && !grid_style.get_position().height.is_auto() {
+            found.definite_boxes.push((grid_id, top, bottom));
+        }
+
         let forces = |b: B| matches!(b, B::Column | B::Always);
         let avoids = |b: B| matches!(b, B::Avoid | B::AvoidColumn);
         let contains_layout = grid_style
@@ -4950,6 +5095,13 @@ impl BaseDocument {
 
         if items.is_empty() {
             return;
+        }
+        if found.container != Some(grid_id) && !grid_style.get_position().height.is_auto() {
+            for it in &items {
+                if it.bottom >= bottom - EPSILON {
+                    found.definite_boxes.push((it.id, it.top, it.bottom));
+                }
+            }
         }
 
         // pyro: column grid-lanes stack items independently in each vertical lane.
@@ -5167,6 +5319,25 @@ impl BaseDocument {
     fn collect_parallel_item_monolithics(&self, item_id: crate::NodeId, item_top: f32, found: &mut Found) {
         let item = &self.nodes[item_id];
         if item.flags.is_inline_root() {
+            if item.primary_styles().is_some_and(|s| s.get_position().height.is_auto())
+                && let Some(text) = item.element_data().and_then(|e| e.inline_layout_data.as_deref())
+            {
+                let layout = item.unrounded_layout();
+                let origin = item_top + layout.padding.top + layout.border.top + text.block_offset;
+                let scale = text.layout.scale();
+                let lines: Vec<(f32, f32)> = text
+                    .layout
+                    .lines()
+                    .filter(|line| !line.text_range().is_empty() || line.items().next().is_some())
+                    .map(|line| {
+                        let m = line.metrics();
+                        (origin + m.block_min_coord / scale, origin + m.block_max_coord / scale)
+                    })
+                    .collect();
+                if lines.len() > 1 {
+                    found.parallel_inline_items.push((item_id, lines));
+                }
+            }
             return;
         }
         let children = item.layout_children.borrow();
@@ -5563,6 +5734,7 @@ struct Found {
     parallel_lanes: bool,
     parallel_floats: Vec<(crate::NodeId, f32, f32, f32)>,
     parallel_items: Vec<(crate::NodeId, f32, f32, f32)>,
+    parallel_inline_items: Vec<(crate::NodeId, Vec<(f32, f32)>)>,
     forced_parallel_items: Vec<(crate::NodeId, f32, f32)>,
     strict: Vec<(f32, f32)>,
     /// pyro: see [`Breaks::whole`].
@@ -5589,6 +5761,7 @@ struct Found {
     overlapping_starts: Vec<FlowContinuation>,
     overflow_breaks: Vec<FlowContinuation>,
     overflow_parents: Vec<FlowContinuation>,
+    definite_boxes: Vec<(crate::NodeId, f32, f32)>,
     overflow_continuations: std::collections::HashMap<crate::NodeId, f32>,
     parallel_margins: Vec<(crate::NodeId, usize, f32, f32)>,
     /// The floats' block ranges.
@@ -6080,9 +6253,11 @@ mod tests {
             overflow_breaks: Vec::new(),
             overlapping_starts: Vec::new(),
             overflow_parents: Vec::new(),
+    definite_boxes: Vec::new(),
             overflow_continuations: Default::default(),
             parallel_floats: Vec::new(),
             parallel_items: Vec::new(),
+            parallel_inline_items: Vec::new(),
             forced_parallel_items: Vec::new(),
             parallel_margins: Vec::new(),
             nested: Vec::new(),

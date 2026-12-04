@@ -38,9 +38,10 @@ impl ElementCx<'_, '_> {
         // pyro: when any paint child has a relative offset or transform (`subtree_has_post_frag_offset`),
         // its post-fragmentation offset can move it into `clip_rect` from a column whose pre-offset
         // `shown` rect lies outside `clip_rect` (WPT css-break `out-of-flow-in-multicolumn-058`, `-062`, `-090`).
+        let vertical_rtl = vertical.map(|(_, rtl)| rtl);
         let has_post_frag = self.node.paint_children.borrow().as_deref().is_some_and(|children| {
             let tree = self.context.dom.as_ref().tree();
-            children.iter().any(|&c| super::subtree_has_post_frag_offset(tree, c, true))
+            children.iter().any(|&c| super::subtree_has_post_frag_offset(tree, c, true, vertical_rtl))
         });
         // pyro: and after them the table header and footer groups repeated in some of them
         // (`ColumnFragments::repeated`): each a piece of the strip painted as a column of its own.
@@ -247,6 +248,7 @@ impl ElementCx<'_, '_> {
                 style.clone_display().inside(),
                 style::values::specified::box_::DisplayInside::Flex
                     | style::values::specified::box_::DisplayInside::Grid
+                    | style::values::specified::box_::DisplayInside::GridLanes
                     | style::values::specified::box_::DisplayInside::Table
             )
         });
@@ -266,6 +268,7 @@ impl ElementCx<'_, '_> {
                     | style::values::specified::box_::DisplayInside::FlowRoot
                     | style::values::specified::box_::DisplayInside::Flex
                     | style::values::specified::box_::DisplayInside::Grid
+                    | style::values::specified::box_::DisplayInside::GridLanes
                     | style::values::specified::box_::DisplayInside::Table
                     | style::values::specified::box_::DisplayInside::TableCell
             ) && (display.outside() == style::values::specified::box_::DisplayOutside::Block
@@ -299,7 +302,11 @@ impl ElementCx<'_, '_> {
                 // pyro: an auto-height grid breaking cleanly between rows (no in-flow item
                 // straddling `at`) does not extend its border/background over the unused space
                 // below the last row in the fragmentainer (WPT css-grid `grid-item-mixed-baseline-004`).
-                let skip_grid_box = display.inside() == style::values::specified::box_::DisplayInside::Grid
+                let skip_grid_box = matches!(
+                    display.inside(),
+                    style::values::specified::box_::DisplayInside::Grid
+                        | style::values::specified::box_::DisplayInside::GridLanes
+                )
                     && style.get_position().height.is_auto()
                     && {
                         let kids = node.layout_children.borrow();
@@ -365,6 +372,7 @@ impl ElementCx<'_, '_> {
                 style.clone_display().inside(),
                 style::values::specified::box_::DisplayInside::Flex
                     | style::values::specified::box_::DisplayInside::Grid
+                    | style::values::specified::box_::DisplayInside::GridLanes
                     | style::values::specified::box_::DisplayInside::Table
             )
         });
@@ -384,6 +392,7 @@ impl ElementCx<'_, '_> {
                     | style::values::specified::box_::DisplayInside::FlowRoot
                     | style::values::specified::box_::DisplayInside::Flex
                     | style::values::specified::box_::DisplayInside::Grid
+                    | style::values::specified::box_::DisplayInside::GridLanes
                     | style::values::specified::box_::DisplayInside::Table
                     | style::values::specified::box_::DisplayInside::TableCell
             ) && (display.outside() == style::values::specified::box_::DisplayOutside::Block

@@ -271,6 +271,7 @@ pub(crate) struct LayoutPassState<'doc> {
     pub(crate) spanner_floors: std::collections::HashMap<crate::NodeId, f32>,
     spanner_border_heights: std::collections::HashMap<NodeId, (f32, f32)>,
     column_space_used: std::collections::HashMap<crate::NodeId, f32>,
+    column_expansion: std::collections::HashMap<crate::NodeId, f32>,
     /// pyro: how many multi-column strips are being laid out (`block_container_is_fragmented`).
     pub(crate) multicol_strip_depth: u32,
     /// pyro: see `multicol::COLUMN_FRAGMENT_BUDGET`.
@@ -357,6 +358,7 @@ impl<'doc> LayoutPassState<'doc> {
             spanner_floors: std::collections::HashMap::new(),
             spanner_border_heights: std::collections::HashMap::new(),
             column_space_used: std::collections::HashMap::new(),
+            column_expansion: std::collections::HashMap::new(),
             multicol_strip_depth: 0,
             column_fragment_budget: multicol::COLUMN_FRAGMENT_BUDGET,
             column_measure_budget: multicol::MEASURE_FRAGMENT_BUDGET,
@@ -498,6 +500,12 @@ impl LayoutPassState<'_> {
         }
         if self.multicol_strip_depth > 0 && let Some(used) = self.column_space_used.get(&dom_node_id(node_id)) {
             output.size.height = (output.size.height - used).max(0.0);
+        }
+        if self.multicol_strip_depth > 0
+            && inputs.known_dimensions.height.is_none()
+            && let Some(exp) = self.column_expansion.get(&dom_node_id(node_id))
+        {
+            output.size.height += exp;
         }
         match line_clamp {
             Some(max_lines) => self.clamp_lines(dom_node_id(node_id), max_lines, inputs, &mut output),

@@ -1728,7 +1728,12 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             // of view; WPT css-position `position-sticky-escape-scroller-002`).
             && !has_clip_escapes(self.dom.as_ref().tree(), node)
             && !((node.column_fragments().is_some() || node.vertical_column_fragments().is_some())
-                && subtree_has_post_frag_offset(self.dom.as_ref().tree(), node_id, false))
+                && subtree_has_post_frag_offset(
+                    self.dom.as_ref().tree(),
+                    node_id,
+                    false,
+                    node.vertical_column_fragments().map(|(_, rtl)| rtl),
+                ))
             && self.post_frag_clip.get().is_none()
         {
             return;
@@ -7436,24 +7441,49 @@ impl ElementCx<'_, '_> {
         // (A nested multi-column container may show content in any later column: its spanners'
         // overflow is not in its overflow rectangle.)
         let mut bottom = if child.column_fragments().is_some() { f32::INFINITY } else { top + size.height.max(overflow) };
-        // pyro: an out-of-flow descendant whose containing block is `child_id` and whose
-        // negative block-start offset places it in earlier columns (`abspos-in-opacity-003`)
-        // must be painted (and clipped to `[start, end]`) in every column it reaches.
+        // pyro: an out-of-flow descendant whose containing block is `child_id` (or a descendant of
+        // `child_id`) and whose negative block-start offset places it in earlier columns
+        // (`abspos-in-opacity-003`, `transform-009`) must be painted (and clipped to `[start, end]`)
+        // in every column it reaches.
         let mut oof_min_top = top;
-        if let Some(children) = child.paint_children.borrow().as_deref() {
-            for &gc_id in children {
-                let gc = &tree[gc_id];
-                if gc.is_out_of_flow() && gc.containing_block() == Some(child_id) {
-                    let gc_l = layout(gc_id);
-                    let gc_top = top + gc_l.location.y;
-                    let gc_bottom = gc_top + gc_l.size.height.max(gc_l.scrollable_overflow_rect.bottom().abs());
-                    if gc_top < oof_min_top {
-                        oof_min_top = gc_top;
+        let mut stack: Vec<NodeId> = child.paint_children.borrow().as_deref().unwrap_or(&[]).to_vec();
+        let mut visited = 0usize;
+        while let Some(gc_id) = stack.pop() {
+            visited += 1;
+            if visited > 512 {
+                break;
+            }
+            let gc = &tree[gc_id];
+            if gc.is_out_of_flow()
+                && let Some(cb) = gc.containing_block()
+                && {
+                    let mut cur = Some(cb);
+                    let mut in_subtree = false;
+                    while let Some(n) = cur {
+                        if n == child_id {
+                            in_subtree = true;
+                            break;
+                        }
+                        if n == container {
+                            break;
+                        }
+                        cur = tree[n].parent;
                     }
-                    if gc_bottom > bottom {
-                        bottom = gc_bottom;
-                    }
+                    in_subtree
                 }
+                && let Some(gc_top) = static_top_in_container(tree, container, gc_id, vertical)
+            {
+                let gc_l = layout(gc_id);
+                let gc_bottom = gc_top + gc_l.size.height.max(gc_l.scrollable_overflow_rect.bottom().abs());
+                if gc_top < oof_min_top {
+                    oof_min_top = gc_top;
+                }
+                if gc_bottom > bottom {
+                    bottom = gc_bottom;
+                }
+            }
+            if let Some(kids) = gc.paint_children.borrow().as_deref() {
+                stack.extend_from_slice(kids);
             }
         }
         const EPS: f32 = 0.01;
@@ -7697,8 +7727,11 @@ impl ElementCx<'_, '_> {
                     // fragment's background and borders, all four, here (under its content).
                     let cloned_mark = self.context.cloned_box_painted.borrow().len();
                     self.draw_clone_fragment(scene, container, child_id, start, end, transform, false);
-                    let vertical = self.context.dom.as_ref().tree()[container].vertical_column_fragments().is_some();
-                    if subtree_has_post_frag_offset(self.context.dom.as_ref().tree(), child_id, true) {
+                    let vertical_rtl = self.context.dom.as_ref().tree()[container]
+                        .vertical_column_fragments()
+                        .map(|(_, rtl)| rtl);
+                    let vertical = vertical_rtl.is_some();
+                    if subtree_has_post_frag_offset(self.context.dom.as_ref().tree(), child_id, true, vertical_rtl) {
                         let outer_post = self.context.post_frag_clip.replace(Some((
                             container,
                             start,
@@ -7819,7 +7852,8 @@ impl ElementCx<'_, '_> {
             && self.context.column_range.get().is_none()
         {
             let tree = self.context.dom.as_ref().tree();
-            if !subtree_has_post_frag_offset(tree, child_id, false) {
+            let vertical_rtl = tree[container].vertical_column_fragments().map(|(_, rtl)| rtl);
+            if !subtree_has_post_frag_offset(tree, child_id, false, vertical_rtl) {
                 if let Some(local_clip) = self.context.post_frag_local_clip(container, child_id, start, end, unclipped_top) {
                     let child_transform = self.context.node_transform(&tree[child_id], parent_style_transform);
                     let pushed = self.context.layer_manager.maybe_push_layer(
@@ -10107,36 +10141,52 @@ fn has_visible_outline(style: &ComputedValues) -> bool {
 }
 
 /// pyro: vertical relative positioning offset of `id` in CSS px (CSS 2.1 § 9.4.3).
-fn relative_offset_y(tree: &blitz_dom::NodeTree, id: NodeId) -> f32 {
+fn relative_offset_block(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: Option<bool>) -> f32 {
     let node = &tree[id];
     let Some(style) = node.primary_styles() else { return 0.0 };
     if style.get_box().position != style::computed_values::position::T::Relative {
         return 0.0;
     }
-    let cb_h = node
-        .layout_parent
-        .get()
-        .map_or(0.0, |p| tree[p].final_layout().size.height);
     let pos = style.get_position();
-    let resolve = |inset: &style::values::computed::Inset| match inset {
-        style::values::computed::Inset::LengthPercentage(v) => Some(v.resolve(CSSPixelLength::new(cb_h)).px()),
+    let resolve = |inset: &style::values::computed::Inset, basis: f32| match inset {
+        style::values::computed::Inset::LengthPercentage(v) => Some(v.resolve(CSSPixelLength::new(basis)).px()),
         _ => None,
     };
-    resolve(&pos.top).or_else(|| resolve(&pos.bottom).map(|b| -b)).unwrap_or(0.0)
+    match vertical_rtl {
+        None => {
+            let cb_h = node.layout_parent.get().map_or(0.0, |p| tree[p].final_layout().size.height);
+            resolve(&pos.top, cb_h).or_else(|| resolve(&pos.bottom, cb_h).map(|b| -b)).unwrap_or(0.0)
+        }
+        Some(rtl) => {
+            let cb_w = node.layout_parent.get().map_or(0.0, |p| tree[p].final_layout().size.width);
+            let left = resolve(&pos.left, cb_w);
+            let right = resolve(&pos.right, cb_w);
+            if rtl {
+                right.or_else(|| left.map(|l| -l)).unwrap_or(0.0)
+            } else {
+                left.or_else(|| right.map(|r| -r)).unwrap_or(0.0)
+            }
+        }
+    }
 }
 
 /// pyro: whether `id` has a post-fragmentation offset (`position: relative` or CSS `transform`).
-fn node_has_post_frag_offset(tree: &blitz_dom::NodeTree, id: NodeId) -> bool {
+fn node_has_post_frag_offset(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: Option<bool>) -> bool {
     let node = &tree[id];
     if node.transform().is_some() {
         return true;
     }
-    relative_offset_y(tree, id).abs() > 0.01
+    relative_offset_block(tree, id, vertical_rtl).abs() > 0.01
 }
 
 /// pyro: whether `root` (if `include_root`) or any paint descendant has a post-fragmentation offset.
-pub(super) fn subtree_has_post_frag_offset(tree: &blitz_dom::NodeTree, root: NodeId, include_root: bool) -> bool {
-    if include_root && node_has_post_frag_offset(tree, root) {
+pub(super) fn subtree_has_post_frag_offset(
+    tree: &blitz_dom::NodeTree,
+    root: NodeId,
+    include_root: bool,
+    vertical_rtl: Option<bool>,
+) -> bool {
+    if include_root && node_has_post_frag_offset(tree, root, vertical_rtl) {
         return true;
     }
     let mut stack = Vec::new();
@@ -10149,7 +10199,7 @@ pub(super) fn subtree_has_post_frag_offset(tree: &blitz_dom::NodeTree, root: Nod
         if visited > 256 {
             break;
         }
-        if node_has_post_frag_offset(tree, id) {
+        if node_has_post_frag_offset(tree, id, vertical_rtl) {
             return true;
         }
         if let Some(children) = tree[id].paint_children.borrow().as_ref() {
@@ -10161,8 +10211,9 @@ pub(super) fn subtree_has_post_frag_offset(tree: &blitz_dom::NodeTree, root: Nod
 
 /// pyro: static (pre-relative-offset) block position of `id` relative to `container`.
 fn static_top_in_container(tree: &blitz_dom::NodeTree, container: NodeId, id: NodeId, vertical: bool) -> Option<f32> {
+    let vertical_rtl = vertical.then(|| tree[container].vertical_column_fragments().is_some_and(|(_, rtl)| rtl));
     let layout = |nid: NodeId| if vertical { tree[nid].unrounded_layout() } else { tree[nid].final_layout() };
-    let mut top = layout(id).location.y - if vertical { 0.0 } else { relative_offset_y(tree, id) };
+    let mut top = layout(id).location.y - relative_offset_block(tree, id, vertical_rtl);
     let mut at = tree[id].layout_parent.get();
     let mut steps = 0;
     while let Some(parent) = at.filter(|&p| p != container) {
@@ -10170,7 +10221,7 @@ fn static_top_in_container(tree: &blitz_dom::NodeTree, container: NodeId, id: No
         if steps > 64 {
             return None;
         }
-        top += layout(parent).location.y - if vertical { 0.0 } else { relative_offset_y(tree, parent) };
+        top += layout(parent).location.y - relative_offset_block(tree, parent, vertical_rtl);
         at = tree[parent].layout_parent.get();
     }
     at.map(|_| top)

@@ -32335,7 +32335,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  pub(crate) fn resolve_calc_value(calc_ptr: *const (), parent_size: f32) -> f32 {
      let calc = unsafe { &*(calc_ptr as *const CalcLengthPercentage) };
      let result = calc.resolve(CSSPixelLength::new(parent_size));
-@@ -101,9 +240,74 @@
+@@ -101,9 +240,75 @@
      /// size, against which its percentage padding resolves (see `layout::writing_mode`).
      #[cfg(feature = "writing-mode")]
      pub(crate) orthogonal_percent_basis: Option<(crate::NodeId, f32)>,
@@ -32370,6 +32370,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +    pub(crate) spanner_floors: std::collections::HashMap<crate::NodeId, f32>,
 +    spanner_border_heights: std::collections::HashMap<NodeId, (f32, f32)>,
 +    column_space_used: std::collections::HashMap<crate::NodeId, f32>,
++    column_expansion: std::collections::HashMap<crate::NodeId, f32>,
 +    /// pyro: how many multi-column strips are being laid out (`block_container_is_fragmented`).
 +    pub(crate) multicol_strip_depth: u32,
 +    /// pyro: see `multicol::COLUMN_FRAGMENT_BUDGET`.
@@ -32410,7 +32411,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      /// The containing block's inline size when `dom_id` is the box currently laid out in an orthogonal
      /// flow: its percentage padding resolves against it (see `layout::writing_mode`).
      #[inline]
-@@ -138,6 +342,28 @@
+@@ -138,6 +343,29 @@
              current_align_axis_is_inline: false,
              #[cfg(feature = "writing-mode")]
              orthogonal_percent_basis: None,
@@ -32429,6 +32430,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +            spanner_floors: std::collections::HashMap::new(),
 +            spanner_border_heights: std::collections::HashMap::new(),
 +            column_space_used: std::collections::HashMap::new(),
++            column_expansion: std::collections::HashMap::new(),
 +            multicol_strip_depth: 0,
 +            column_fragment_budget: multicol::COLUMN_FRAGMENT_BUDGET,
 +            column_measure_budget: multicol::MEASURE_FRAGMENT_BUDGET,
@@ -32439,7 +32441,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          }
      }
  }
-@@ -174,14 +400,25 @@
+@@ -174,14 +402,25 @@
          inputs: taffy::tree::LayoutInput,
          block_ctx: Option<&mut BlockContext<'_>>,
      ) -> taffy::tree::LayoutOutput {
@@ -32473,7 +32475,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      /// Lay out `node_id` in the writing mode of the currently running algorithm (its parent's)
-@@ -191,39 +428,1407 @@
+@@ -191,39 +430,1413 @@
          inputs: taffy::tree::LayoutInput,
          block_ctx: Option<&mut BlockContext<'_>>,
      ) -> taffy::tree::LayoutOutput {
@@ -32548,6 +32550,12 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +        }
 +        if self.multicol_strip_depth > 0 && let Some(used) = self.column_space_used.get(&dom_node_id(node_id)) {
 +            output.size.height = (output.size.height - used).max(0.0);
++        }
++        if self.multicol_strip_depth > 0
++            && inputs.known_dimensions.height.is_none()
++            && let Some(exp) = self.column_expansion.get(&dom_node_id(node_id))
++        {
++            output.size.height += exp;
 +        }
 +        match line_clamp {
 +            Some(max_lines) => self.clamp_lines(dom_node_id(node_id), max_lines, inputs, &mut output),
@@ -33888,7 +33896,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          let node = &mut self.nodes[dom_node_id(node_id)];
  
          let font_styles = node.primary_styles().map(|style| {
-@@ -239,8 +1844,67 @@
+@@ -239,8 +1852,67 @@
              (font_size, line_height)
          });
          let font_size = font_styles.map(|s| s.0);
@@ -33956,7 +33964,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          match &mut node.data {
              NodeData::Text(data) => {
                  // With the new "inline context" architecture all text nodes should be wrapped in an "inline layout context"
-@@ -255,7 +1919,7 @@
+@@ -255,7 +1927,7 @@
                  #[cfg(not(feature = "tracing"))]
                  let _ = data;
  
@@ -33965,7 +33973,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                  // unreachable!();
  
                  // compute_leaf_layout(inputs, &node.style, |known_dimensions, available_space| {
-@@ -278,24 +1942,100 @@
+@@ -278,24 +1950,100 @@
              NodeData::Element(element_data) | NodeData::AnonymousBlock(element_data) => {
                  // TODO: deduplicate with single-line text input
                  if *element_data.name.local == *"textarea" {
@@ -34077,7 +34085,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                          },
                      );
                      if inputs.run_mode == RunMode::PerformLayout {
-@@ -308,94 +2048,443 @@
+@@ -308,94 +2056,443 @@
                                      .border()
                                      .resolve_or_zero(inputs.parent_size.width, resolve_calc_value)
                          };
@@ -34171,8 +34179,9 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                                    taffy::ScrollableOverflow::new(rect, overflow.is_reversed());
 +                                return ChildLayout::Done(output);
 +                            }
-+                        }
-+                    }
+                         }
+                     }
+-                    return output;
 +                    return ChildLayout::Done(output);
 +                }
 +
@@ -34259,9 +34268,8 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
 +                                ..inputs
 +                            };
 +                            output = compute_leaf_layout(wider, &style, resolve_calc_value, |_known_size, _available_space| content);
-                         }
-                     }
--                    return output;
++                        }
++                    }
 +                    // pyro: layout containment leaves it no baseline (css-contain-2 § 3.2; WPT
 +                    // css-contain `contain-layout-suppress-baseline-002`).
 +                    if let Some(line) = select_line.filter(|_| !style.contain().suppresses_baseline()) {
@@ -34565,7 +34573,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                                  (
                                      IntrinsicSizes {
                                          width: Some(width),
-@@ -407,39 +2496,110 @@
+@@ -407,39 +2504,110 @@
                              }
                              #[cfg(feature = "svg")]
                              ImageData::Svg(svg) => {
@@ -34699,7 +34707,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                              // A canvas's content attributes determine its intrinsic size,
                              // overriding the widget-reported one; the widget-reported size
                              // in turn overrides the tag's fallback.
-@@ -472,6 +2632,141 @@
+@@ -472,6 +2640,141 @@
                          _ => unreachable!(),
                      };
  
@@ -34841,7 +34849,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
                      #[cfg(feature = "writing-mode")]
                      let (intrinsic_sizes, default_object_size) =
                          if node.writing_mode().is_vertical() {
-@@ -488,126 +2783,820 @@
+@@ -488,126 +2791,820 @@
                              (intrinsic_sizes, default_object_size)
                          };
  
@@ -35746,7 +35754,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  impl TraversePartialTree for LayoutPassState<'_> {
      type ChildIter<'a>
          = RefCellChildIter<'a>
-@@ -650,24 +3639,49 @@
+@@ -650,24 +3647,49 @@
  
      type CustomIdent = Atom;
  
@@ -35801,7 +35809,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn resolve_calc_value(&self, calc_ptr: *const (), parent_size: f32) -> f32 {
-@@ -675,11 +3689,32 @@
+@@ -675,11 +3697,32 @@
      }
  
      #[inline(always)]
@@ -35834,7 +35842,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          compute_cached_layout(self, node_id, inputs, |tree, node_id, inputs| {
              tree.compute_child_layout_internal(node_id, inputs, None)
          })
-@@ -692,23 +3727,552 @@
+@@ -692,23 +3735,552 @@
      where
          Self: 'a;
  
@@ -36391,7 +36399,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn add_hoisted_children(&mut self, node_id: NodeId, hoisted: &[NodeId]) {
-@@ -718,9 +4282,24 @@
+@@ -718,9 +4290,24 @@
              .borrow_mut()
              .extend(hoisted.iter().copied().map(dom_node_id));
          for &hoisted_id in hoisted {
@@ -36416,7 +36424,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
          }
      }
  
-@@ -732,6 +4311,160 @@
+@@ -732,6 +4319,160 @@
      }
  }
  
@@ -36577,7 +36585,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  impl taffy::CacheTree for LayoutPassState<'_> {
      #[inline]
      fn cache_get(
-@@ -739,10 +4472,12 @@
+@@ -739,10 +4480,12 @@
          node_id: NodeId,
          inputs: &taffy::LayoutInput,
      ) -> Option<taffy::LayoutOutput> {
@@ -36594,7 +36602,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      #[inline]
-@@ -752,9 +4487,11 @@
+@@ -752,9 +4495,11 @@
          inputs: &taffy::LayoutInput,
          layout_output: taffy::LayoutOutput,
      ) {
@@ -36609,7 +36617,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      #[inline]
-@@ -782,16 +4519,317 @@
+@@ -782,16 +4527,317 @@
          self.child_layout_style(self.node_from_id(child_node_id))
      }
  
@@ -36931,7 +36939,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  }
  
-@@ -806,6 +4844,28 @@
+@@ -806,6 +4852,28 @@
      where
          Self: 'a;
  
@@ -36960,7 +36968,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      fn get_flexbox_container_style(&self, node_id: NodeId) -> Self::FlexboxContainerStyle<'_> {
          self.get_core_container_style(node_id)
      }
-@@ -844,6 +4904,108 @@
+@@ -844,6 +4912,108 @@
              element.detailed_layout_info = DetailedLayoutInfo::Grid(Box::new(detailed_grid_info));
          }
      }
@@ -37069,7 +37077,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  impl RoundTree for LayoutPassState<'_> {
-@@ -852,7 +5014,19 @@
+@@ -852,7 +5022,19 @@
      }
  
      fn set_final_layout(&mut self, node_id: NodeId, layout: &Layout) {
@@ -37090,7 +37098,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
      }
  
      fn is_out_of_flow(&self, node_id: NodeId) -> bool {
-@@ -868,6 +5042,30 @@
+@@ -868,6 +5050,30 @@
      fn get_hoisted_child_id(&self, node_id: NodeId, index: usize) -> NodeId {
          taffy_node_id(self.node_from_id(node_id).hoisted_children.borrow()[index])
      }
@@ -37121,7 +37129,7 @@ diff --git a/packages/blitz-dom/src/layout/mod.rs b/packages/blitz-dom/src/layou
  }
  
  pub(crate) struct TaffyDebugTree<'doc>(pub(crate) &'doc BaseDocument);
-@@ -972,3 +5170,247 @@
+@@ -972,3 +5178,247 @@
          })
      }
  }
@@ -37373,7 +37381,7 @@ diff --git a/packages/blitz-dom/src/layout/multicol.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/multicol.rs
-@@ -0,0 +1,6305 @@
+@@ -0,0 +1,6480 @@
 +//! pyro: CSS Multi-column Layout (<https://drafts.csswg.org/css-multicol/>).
 +//!
 +//! A multi-column container lays its content out once, in a strip one column wide (its flow
@@ -37784,10 +37792,13 @@ new file mode 100644
 +    overflow_breaks: Vec<FlowContinuation>,
 +    overlapping_starts: Vec<FlowContinuation>,
 +    overflow_parents: Vec<FlowContinuation>,
++    definite_boxes: Vec<(crate::NodeId, f32, f32)>,
 +    overflow_continuations: std::collections::HashMap<crate::NodeId, f32>,
 +    parallel_floats: Vec<(crate::NodeId, f32, f32, f32)>,
 +    /// pyro: monolithic children inside side-by-side flex/grid items `(child_id, parent_top, top, bottom)`.
 +    parallel_items: Vec<(crate::NodeId, f32, f32, f32)>,
++    /// pyro: inline-root auto-height items in parallel lanes `(item_id, lines)`.
++    parallel_inline_items: Vec<(crate::NodeId, Vec<(f32, f32)>)>,
 +    /// pyro: items in parallel flex/grid-lanes columns with a forced break before them `(id, parent_top, top)`.
 +    forced_parallel_items: Vec<(crate::NodeId, f32, f32)>,
 +    /// pyro: collapsed top margins `(parent, child_index, gap_start, child_top)` overlapped by an
@@ -38640,7 +38651,7 @@ new file mode 100644
 +                    continue;
 +                }
 +            }
-+            if let Some(height) = fragmentainer && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.parallel_items.is_empty() || !breaks.forced_parallel_items.is_empty()) {
++            if let Some(height) = fragmentainer && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.parallel_items.is_empty() || !breaks.forced_parallel_items.is_empty() || !breaks.parallel_inline_items.is_empty()) {
 +                let mut changed = false;
 +                for &(id, parent_top, top) in &breaks.forced_parallel_items {
 +                    if top < content_top - EPSILON {
@@ -38684,12 +38695,48 @@ new file mode 100644
 +                        }
 +                    }
 +                }
++                for (id, lines) in &breaks.parallel_inline_items {
++                    let mut shift = 0.0f32;
++                    for &(lt, lb) in lines {
++                        let t = lt + shift;
++                        let b = lb + shift;
++                        if t < content_top - EPSILON || b - t > height + EPSILON {
++                            continue;
++                        }
++                        let col_index = ((t - content_top) / height + 1e-4).floor().max(0.0);
++                        let col_start = content_top + col_index * height;
++                        let col_end = col_start + height;
++                        if t > col_start + EPSILON && b > col_end + EPSILON {
++                            shift += col_end - t;
++                        }
++                    }
++                    let prior = self.column_expansion.get(id).copied().unwrap_or(0.0);
++                    if (prior - shift).abs() > EPSILON {
++                        if shift > EPSILON {
++                            self.column_expansion.insert(*id, shift);
++                        } else {
++                            self.column_expansion.remove(id);
++                        }
++                        use taffy::CacheTree as _;
++                        let mut at = Some(*id);
++                        while let Some(node) = at.filter(|&n| n != dom_id) {
++                            self.cache_clear(crate::taffy_node_id(node));
++                            at = self.nodes[node].layout_parent.get();
++                        }
++                        changed = true;
++                    }
++                }
 +                if changed {
 +                    self.nested_pass_budget -= 1;
 +                    continue;
 +                }
 +            }
-+            if let Some(height) = fragmentainer && pass <= 5 && self.nested_pass_budget > 0 && !breaks.overflow_parents.is_empty() {
++            let space_frag = fragmentainer.or_else(|| {
++                (balancing && limit.is_some())
++                    .then(|| breaks.balance(count, limit))
++                    .filter(|&h| h >= 1.0)
++            });
++            if let Some(height) = space_frag && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.overflow_parents.is_empty() || !breaks.definite_boxes.is_empty()) {
 +                let run = breaks.fill(height, MAX_COLUMNS);
 +                let mut changed = false;
 +                for &(id, parent_top, top, bottom) in &breaks.parallel_floats {
@@ -38712,6 +38759,9 @@ new file mode 100644
 +                    let entry = parents.entry(token.owner).or_insert((token.origin, start));
 +                    entry.1 = entry.1.min(start);
 +                }
++                for &(id, origin, _) in &breaks.definite_boxes {
++                    parents.entry(id).or_insert((origin, origin));
++                }
 +                for (id, (origin, parallel_start)) in parents {
 +                    let bottom = origin + self.nodes[id].unrounded_layout().size.height;
 +                    let prior = self.column_space_used.get(&id).copied().unwrap_or(0.0);
@@ -38721,12 +38771,44 @@ new file mode 100644
 +                    for &(start, end) in &short[first..] {
 +                        let left = bottom + prior - used - end;
 +                        if left <= EPSILON { break; }
-+                        used += (height - (end - start)).clamp(0.0, left);
++                        let content_h = (height - breaks.clone_room(start, height)).max(0.0);
++                        used += (content_h - (end - start)).clamp(0.0, left);
 +                    }
 +                    if (prior - used).abs() > EPSILON {
 +                        self.column_space_used.insert(id, used);
 +                        use taffy::CacheTree as _;
 +                        let mut at = Some(id);
++                        while let Some(node) = at.filter(|&n| n != dom_id) {
++                            self.cache_clear(crate::taffy_node_id(node));
++                            at = self.nodes[node].layout_parent.get();
++                        }
++                        changed = true;
++                    }
++                }
++                for (id, lines) in &breaks.parallel_inline_items {
++                    let mut shift = 0.0f32;
++                    for &(lt, lb) in lines {
++                        let t = lt + shift;
++                        let b = lb + shift;
++                        if t < content_top - EPSILON || b - t > height + EPSILON {
++                            continue;
++                        }
++                        let col_index = ((t - content_top) / height + 1e-4).floor().max(0.0);
++                        let col_start = content_top + col_index * height;
++                        let col_end = col_start + height;
++                        if t > col_start + EPSILON && b > col_end + EPSILON {
++                            shift += col_end - t;
++                        }
++                    }
++                    let prior = self.column_expansion.get(id).copied().unwrap_or(0.0);
++                    if (prior - shift).abs() > EPSILON {
++                        if shift > EPSILON {
++                            self.column_expansion.insert(*id, shift);
++                        } else {
++                            self.column_expansion.remove(id);
++                        }
++                        use taffy::CacheTree as _;
++                        let mut at = Some(*id);
 +                        while let Some(node) = at.filter(|&n| n != dom_id) {
 +                            self.cache_clear(crate::taffy_node_id(node));
 +                            at = self.nodes[node].layout_parent.get();
@@ -38758,6 +38840,37 @@ new file mode 100644
 +                            }
 +                            changed = true;
 +                        }
++                    }
++                }
++                for (id, lines) in &breaks.parallel_inline_items {
++                    let mut shift = 0.0f32;
++                    for &(lt, lb) in lines {
++                        let t = lt + shift;
++                        let b = lb + shift;
++                        if t < content_top - EPSILON || b - t > height + EPSILON {
++                            continue;
++                        }
++                        let col_index = ((t - content_top) / height + 1e-4).floor().max(0.0);
++                        let col_start = content_top + col_index * height;
++                        let col_end = col_start + height;
++                        if t > col_start + EPSILON && b > col_end + EPSILON {
++                            shift += col_end - t;
++                        }
++                    }
++                    let prior = self.column_expansion.get(id).copied().unwrap_or(0.0);
++                    if (prior - shift).abs() > EPSILON {
++                        if shift > EPSILON {
++                            self.column_expansion.insert(*id, shift);
++                        } else {
++                            self.column_expansion.remove(id);
++                        }
++                        use taffy::CacheTree as _;
++                        let mut at = Some(*id);
++                        while let Some(node) = at.filter(|&n| n != dom_id) {
++                            self.cache_clear(crate::taffy_node_id(node));
++                            at = self.nodes[node].layout_parent.get();
++                        }
++                        changed = true;
 +                    }
 +                }
 +                if changed {
@@ -40775,9 +40888,11 @@ new file mode 100644
 +            overflow_breaks: found.overflow_breaks,
 +            overlapping_starts: found.overlapping_starts,
 +            overflow_parents: found.overflow_parents,
++            definite_boxes: found.definite_boxes,
 +            overflow_continuations: found.overflow_continuations,
 +            parallel_floats: found.parallel_floats,
 +            parallel_items: found.parallel_items,
++            parallel_inline_items: found.parallel_inline_items,
 +            forced_parallel_items: found.forced_parallel_items,
 +            parallel_margins: found.parallel_margins,
 +            nested: found.nested,
@@ -41813,6 +41928,11 @@ new file mode 100644
 +                found.strict.push((item_top, item_bottom));
 +            }
 +        } else if fragmentable(item, item_style) {
++            if !item_style.get_position().height.is_auto()
++                && !matches!(item_style.get_position().flex_basis, style::values::generics::flex::FlexBasis::Content)
++            {
++                found.definite_boxes.push((item_id, item_top, item_bottom));
++            }
 +            self.record_fragmentable_decorations(item_id, item_style, item_layout, item_top, item_bottom, found);
 +            let clips_y = item_style.get_box().overflow_y == Overflow::Clip;
 +            let clip_mark = clips_y.then(|| (
@@ -41824,11 +41944,21 @@ new file mode 100644
 +                found.forced.len(),
 +                found.forced_after.len(),
 +            ));
++            let previous_constrained = found.constrained_end;
++            if item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON && item_layout.size.height > EPSILON {
++                found.constrained_end = Some(found.constrained_end.map_or(item_bottom, |e| e.min(item_bottom)));
++            }
 +            crate::util::ensure_stack(|| self.collect_breaks(item_id, item_top, found, None, trims));
++            found.constrained_end = previous_constrained;
 +            if let Some((prev_bottom, s0, l0, w0, g0, f0, fa0)) = clip_mark {
 +                Self::clamp_clipped_breaks(found, item_bottom, prev_bottom, s0, l0, w0, g0, f0, fa0);
 +            }
 +        } else if fragmentable_flex_or_grid(item, item_style) {
++            if !item_style.get_position().height.is_auto()
++                && !matches!(item_style.get_position().flex_basis, style::values::generics::flex::FlexBasis::Content)
++            {
++                found.definite_boxes.push((item_id, item_top, item_bottom));
++            }
 +            self.record_fragmentable_decorations(item_id, item_style, item_layout, item_top, item_bottom, found);
 +            let clips_y = item_style.get_box().overflow_y == Overflow::Clip;
 +            let clip_mark = clips_y.then(|| (
@@ -41840,11 +41970,16 @@ new file mode 100644
 +                found.forced.len(),
 +                found.forced_after.len(),
 +            ));
++            let previous_constrained = found.constrained_end;
++            if item_layout.scrollable_overflow_rect.bottom() > item_layout.size.height + EPSILON && item_layout.size.height > EPSILON {
++                found.constrained_end = Some(found.constrained_end.map_or(item_bottom, |e| e.min(item_bottom)));
++            }
 +            if item_style.clone_display().inside() == DisplayInside::Flex {
 +                crate::util::ensure_stack(|| self.collect_flex_breaks(item_id, item_top, item_bottom, item_style, item_layout, found, trims));
 +            } else {
 +                crate::util::ensure_stack(|| self.collect_grid_breaks(item_id, item_top, item_bottom, item_style, item_layout, found, trims));
 +            }
++            found.constrained_end = previous_constrained;
 +            if let Some((prev_bottom, s0, l0, w0, g0, f0, fa0)) = clip_mark {
 +                Self::clamp_clipped_breaks(found, item_bottom, prev_bottom, s0, l0, w0, g0, f0, fa0);
 +            }
@@ -41878,6 +42013,20 @@ new file mode 100644
 +        use style::values::computed::BreakBetween as B;
 +
 +        let node = &self.nodes[flex_id];
++        if found.container != Some(flex_id)
++            && !flex_style.get_position().height.is_auto()
++            && !matches!(
++                flex_style.get_position().align_content.primary(),
++                style::values::specified::align::AlignFlags::SPACE_BETWEEN
++                    | style::values::specified::align::AlignFlags::SPACE_AROUND
++                    | style::values::specified::align::AlignFlags::SPACE_EVENLY
++                    | style::values::specified::align::AlignFlags::CENTER
++                    | style::values::specified::align::AlignFlags::END
++                    | style::values::specified::align::AlignFlags::FLEX_END
++            )
++        {
++            found.definite_boxes.push((flex_id, top, bottom));
++        }
 +        let children = node.layout_children.borrow();
 +        let Some(children) = children.as_deref() else { return };
 +
@@ -42204,6 +42353,10 @@ new file mode 100644
 +    ) {
 +        use style::values::computed::BreakBetween as B;
 +
++        if found.container != Some(grid_id) && !grid_style.get_position().height.is_auto() {
++            found.definite_boxes.push((grid_id, top, bottom));
++        }
++
 +        let forces = |b: B| matches!(b, B::Column | B::Always);
 +        let avoids = |b: B| matches!(b, B::Avoid | B::AvoidColumn);
 +        let contains_layout = grid_style
@@ -42326,6 +42479,13 @@ new file mode 100644
 +
 +        if items.is_empty() {
 +            return;
++        }
++        if found.container != Some(grid_id) && !grid_style.get_position().height.is_auto() {
++            for it in &items {
++                if it.bottom >= bottom - EPSILON {
++                    found.definite_boxes.push((it.id, it.top, it.bottom));
++                }
++            }
 +        }
 +
 +        // pyro: column grid-lanes stack items independently in each vertical lane.
@@ -42543,6 +42703,25 @@ new file mode 100644
 +    fn collect_parallel_item_monolithics(&self, item_id: crate::NodeId, item_top: f32, found: &mut Found) {
 +        let item = &self.nodes[item_id];
 +        if item.flags.is_inline_root() {
++            if item.primary_styles().is_some_and(|s| s.get_position().height.is_auto())
++                && let Some(text) = item.element_data().and_then(|e| e.inline_layout_data.as_deref())
++            {
++                let layout = item.unrounded_layout();
++                let origin = item_top + layout.padding.top + layout.border.top + text.block_offset;
++                let scale = text.layout.scale();
++                let lines: Vec<(f32, f32)> = text
++                    .layout
++                    .lines()
++                    .filter(|line| !line.text_range().is_empty() || line.items().next().is_some())
++                    .map(|line| {
++                        let m = line.metrics();
++                        (origin + m.block_min_coord / scale, origin + m.block_max_coord / scale)
++                    })
++                    .collect();
++                if lines.len() > 1 {
++                    found.parallel_inline_items.push((item_id, lines));
++                }
++            }
 +            return;
 +        }
 +        let children = item.layout_children.borrow();
@@ -42939,6 +43118,7 @@ new file mode 100644
 +    parallel_lanes: bool,
 +    parallel_floats: Vec<(crate::NodeId, f32, f32, f32)>,
 +    parallel_items: Vec<(crate::NodeId, f32, f32, f32)>,
++    parallel_inline_items: Vec<(crate::NodeId, Vec<(f32, f32)>)>,
 +    forced_parallel_items: Vec<(crate::NodeId, f32, f32)>,
 +    strict: Vec<(f32, f32)>,
 +    /// pyro: see [`Breaks::whole`].
@@ -42965,6 +43145,7 @@ new file mode 100644
 +    overlapping_starts: Vec<FlowContinuation>,
 +    overflow_breaks: Vec<FlowContinuation>,
 +    overflow_parents: Vec<FlowContinuation>,
++    definite_boxes: Vec<(crate::NodeId, f32, f32)>,
 +    overflow_continuations: std::collections::HashMap<crate::NodeId, f32>,
 +    parallel_margins: Vec<(crate::NodeId, usize, f32, f32)>,
 +    /// The floats' block ranges.
@@ -43456,9 +43637,11 @@ new file mode 100644
 +            overflow_breaks: Vec::new(),
 +            overlapping_starts: Vec::new(),
 +            overflow_parents: Vec::new(),
++    definite_boxes: Vec::new(),
 +            overflow_continuations: Default::default(),
 +            parallel_floats: Vec::new(),
 +            parallel_items: Vec::new(),
++            parallel_inline_items: Vec::new(),
 +            forced_parallel_items: Vec::new(),
 +            parallel_margins: Vec::new(),
 +            nested: Vec::new(),
