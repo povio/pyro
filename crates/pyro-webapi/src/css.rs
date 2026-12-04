@@ -3592,89 +3592,32 @@ pub(crate) fn drain_cleared_adopted_sheets(s: &Scope<'_>, page: &Rc<PageDom>) {
     }
 }
 
-/// A stylesheet adopted via `adoptedStyleSheets`: either a constructed
-/// `CSSStyleSheet` or a `<style>`/`<link>` node's sheet.
-#[derive(Clone)]
-pub(crate) enum AdoptedSheet {
-    Constructed(Rc<Constructed>),
-    Node(NodeId),
-}
-
-impl AdoptedSheet {
-    fn style_entry(&self, page: &PageDom) -> (u64, Rc<str>) {
-        match self {
-            AdoptedSheet::Constructed(c) => (c.id, c.applied_text()),
-            AdoptedSheet::Node(id) => {
-                let (raw, doc_base, sheet_base) = {
-                    let dom = page.dom.borrow();
-                    let doc_base = dom.document_base_url(page.document()).unwrap_or("about:blank").to_owned();
-                    let layout = page.layout();
-                    let style = layout.style();
-                    let raw = style.sheet_text(&dom, *id).map(str::to_owned);
-                    let sheet_base = style.sheet_base_url(&dom, *id, &doc_base);
-                    (raw, doc_base, sheet_base)
-                };
-                let raw = raw.unwrap_or_else(|| sheet_source(page, *id));
-                let text: Rc<str> = match sheet_base {
-                    Some(base) if base != doc_base => resolve_css_urls(&raw, &base).into(),
-                    _ => raw.into(),
-                };
-                ((id.index() as u64) | (1u64 << 63), text)
-            }
-        }
-    }
-}
-
-pub(crate) fn refresh_adopted_node_sheets(page: &PageDom, node: NodeId) {
-    let scopes: Vec<(NodeId, Vec<AdoptedSheet>)> = page
-        .adopted_sheets
-        .borrow()
-        .iter()
-        .filter(|(_, sheets)| sheets.iter().any(|s| matches!(s, AdoptedSheet::Node(id) if *id == node)))
-        .map(|(scope, sheets)| (*scope, sheets.clone()))
-        .collect();
-    for (scope, sheets) in scopes {
-        let texts = sheets.iter().map(|s| s.style_entry(page)).collect();
-        page.set_adopted_sheets(scope, texts);
-    }
-}
-
-/// The sheet `v` is, if `scope` (a document or shadow root) may adopt it.
-fn adoptable(s: &Scope<'_>, page: &PageDom, scope: NodeId, v: Value<'_>) -> JsResult<AdoptedSheet> {
+/// The constructed sheet `v` is, if `scope` (a document or shadow root) may
+/// adopt it.
+fn adoptable(s: &Scope<'_>, page: &PageDom, scope: NodeId, v: Value<'_>) -> JsResult<Rc<Constructed>> {
     let Some(sheet) = s.unwrap::<CssStyleSheet>(v) else {
         return Err(JsError::Type(
             "Failed to set the 'adoptedStyleSheets' property: Failed to convert value to 'CSSStyleSheet'.".into(),
         ));
     };
+    // pyro: an `@import`ed sheet (`CSSImportRule.styleSheet`) is not a constructed one either.
+    let c = match &sheet.owner {
+        SheetOwner::Constructed(c) if c.import.is_none() => c,
+        _ => return Err(JsError::dom("NotAllowedError", "Can't adopt non-constructed stylesheets.")),
+    };
     let document = page.dom.borrow().node_document(scope).js()?;
-    // pyro: an `@import`ed sheet (`CSSImportRule.styleSheet`) is not adoptable.
-    match &sheet.owner {
-        SheetOwner::Constructed(c) if c.import.is_none() => {
-            if c.document != document {
-                return Err(JsError::dom(
-                    "NotAllowedError",
-                    "Sharing constructed stylesheets in multiple documents is not allowed",
-                ));
-            }
-            Ok(AdoptedSheet::Constructed(c.clone()))
-        }
-        SheetOwner::Node(h, _) => {
-            let node_doc = page.dom.borrow().node_document(h.id).js()?;
-            if node_doc != document {
-                return Err(JsError::dom(
-                    "NotAllowedError",
-                    "Sharing stylesheets in multiple documents is not allowed",
-                ));
-            }
-            Ok(AdoptedSheet::Node(h.id))
-        }
-        _ => Err(JsError::dom("NotAllowedError", "Can't adopt non-constructed stylesheets.")),
+    if c.document != document {
+        return Err(JsError::dom(
+            "NotAllowedError",
+            "Sharing constructed stylesheets in multiple documents is not allowed",
+        ));
     }
+    Ok(c.clone())
 }
 
 /// `scope` adopts `sheets`, in order.
-fn adopt(page: &PageDom, scope: NodeId, sheets: Vec<AdoptedSheet>) {
-    let texts = sheets.iter().map(|s| s.style_entry(page)).collect();
+fn adopt(page: &PageDom, scope: NodeId, sheets: Vec<Rc<Constructed>>) {
+    let texts = sheets.iter().map(|c| (c.id, c.applied_text())).collect();
     if sheets.is_empty() {
         page.adopted_sheets.borrow_mut().remove(&scope);
     } else {
@@ -3684,7 +3627,7 @@ fn adopt(page: &PageDom, scope: NodeId, sheets: Vec<AdoptedSheet>) {
 }
 
 /// The sheets of an array-like `list`, each checked.
-fn adoptable_list(s: &Scope<'_>, page: &PageDom, scope: NodeId, list: Object<'_>) -> JsResult<Vec<AdoptedSheet>> {
+fn adoptable_list(s: &Scope<'_>, page: &PageDom, scope: NodeId, list: Object<'_>) -> JsResult<Vec<Rc<Constructed>>> {
     let len = to_u32(list.get("length")?)?;
     (0..len).map(|i| adoptable(s, page, scope, list.get_index(i)?)).collect()
 }
@@ -3699,12 +3642,8 @@ pub(crate) fn adopted_style_sheets<'s>(s: &Scope<'s>, n: &NodeData) -> JsResult<
     }
     let target = s.array(&[])?;
     let sheets = n.page().adopted_sheets.borrow().get(&n.id).cloned().unwrap_or_default();
-    for (i, sh) in sheets.iter().enumerate() {
-        let obj = match sh {
-            AdoptedSheet::Constructed(c) => constructed_wrapper(s, c)?,
-            AdoptedSheet::Node(id) => sheet_wrapper(s, n.page(), *id)?,
-        };
-        define_adopted_index(s, n.page(), target, i as u32, obj.value())?;
+    for (i, c) in sheets.iter().enumerate() {
+        define_adopted_index(s, n.page(), target, i as u32, constructed_wrapper(s, c)?.value())?;
     }
     let navigator = crate::window::navigator(s, n.page())?
         .as_object()

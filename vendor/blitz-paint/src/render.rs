@@ -480,7 +480,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             && let Some(source) = self.canvas_background
             && root_element
                 .primary_styles()
-                .is_some_and(|style| style.get_box().display.is_none() || style.get_inherited_box().visibility != StyloVisibility::Visible)
+                .is_some_and(|style| style.get_inherited_box().visibility != StyloVisibility::Visible)
             && let Some(style) = self.dom.get_node(source).and_then(|node| node.primary_styles())
         {
             let bg_color = style

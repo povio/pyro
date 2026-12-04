@@ -37,7 +37,6 @@ fn contents_style(
 ) -> parley::TextStyle<'static, 'static, TextBrush> {
     let mut text_style = stylo_to_parley::style(id, style);
     text_style.vertical_align = Default::default();
-    text_style.line_height = parley::LineHeight::Absolute(0.0);
     text_style
 }
 
@@ -1034,11 +1033,10 @@ fn build_inline_layout_with(
         } else {
             principal_direction(nodes, inline_context_root_node_id).unwrap_or_else(|| style.clone_direction())
         };
-        let unicode_bidi = root_unicode_bidi(nodes, inline_context_root_node_id, style);
-        builder.set_base_direction(stylo_to_parley::base_direction(direction, unicode_bidi));
-        if unicode_bidi == style::computed_values::unicode_bidi::T::Plaintext {
-            builder.set_plaintext_fallback_rtl(direction == style::computed_values::direction::T::Rtl);
-        }
+        builder.set_base_direction(stylo_to_parley::base_direction(
+            direction,
+            root_unicode_bidi(nodes, inline_context_root_node_id, style),
+        ));
     }
 
     let text_transform = root_node_style
