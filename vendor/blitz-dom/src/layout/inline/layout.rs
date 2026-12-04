@@ -1239,13 +1239,10 @@ impl LayoutPassState<'_> {
                 height: inputs.parent_size.height,
             };
             let margin = style.margin().resolve_or_zero(margin_basis, resolve_calc_value);
-            // pyro: a button (or select) with no baseline (empty, or layout-contained) has one synthesized at
+            // pyro: a button with no baseline (empty, or layout-contained) has one synthesized at
             // its block-end content edge (HTML § 15.5.2 "the button element"; Chromium), not at
-            // its bottom margin edge (WPT css-contain `contain-layout-button-001`, `contain-layout-select-001`).
-            let is_select = self.nodes[NodeId::from_u64(ibox.id)]
-                .data
-                .is_element_with_tag_name(&markup5ever::local_name!("select"));
-            let button_content_end = (style.flags.intersects(StyleFlags::IS_BUTTON | StyleFlags::IS_BUTTON_INPUT) || is_select).then(|| {
+            // its bottom margin edge (WPT css-contain `contain-layout-button-001`).
+            let button_content_end = style.flags.intersects(StyleFlags::IS_BUTTON | StyleFlags::IS_BUTTON_INPUT).then(|| {
                 style.border().resolve_or_zero(margin_basis.width, resolve_calc_value).bottom
                     + style.padding().resolve_or_zero(margin_basis.width, resolve_calc_value).bottom
             });

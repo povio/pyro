@@ -7463,7 +7463,7 @@ index 00000000..aff0ec81
 +    Some((count as u16, one(non_repeating + count * repeat_len)))
 +}
 diff --git a/src/compute/grid/mod.rs b/src/compute/grid/mod.rs
-index f0109c6e..479556a3 100644
+index f0109c6e..eafc0409 100644
 --- a/src/compute/grid/mod.rs
 +++ b/src/compute/grid/mod.rs
 @@ -36,15 +36,23 @@ pub(crate) use types::{GridCoordinate, GridLine, OriginZeroLine, MAX_GRID_TRACKS
@@ -7825,39 +7825,7 @@ index f0109c6e..479556a3 100644
 +        if let Some(context) = &own_subgrid {
 +            subgrid::clamp_placements(&mut placements, context);
 +        }
- 
--    // 5. Grid Item Placement
--    // Match items (children) to a definite grid position (row start/end and column start/end position)
--    let mut cell_occupancy_matrix = CellOccupancyMatrix::with_track_counts(est_col_counts, est_row_counts);
--    // `items` is in document order from here on (placement only fills in each item's grid area). The track
--    // sizing and baseline passes sort references to the items rather than the items themselves.
--    place_grid_items(&mut cell_occupancy_matrix, &mut items, &placements, style.grid_auto_flow());
--
--    // Extract track counts from previous step (auto-placement can expand the number of tracks)
--    let final_col_counts = *cell_occupancy_matrix.track_counts(AbsoluteAxis::Horizontal);
--    let final_row_counts = *cell_occupancy_matrix.track_counts(AbsoluteAxis::Vertical);
--
--    // 5. Initialize Tracks
--    // Initialize (explicit and implicit) grid tracks (and gutters)
--    // This resolves the min and max track sizing functions for all tracks and gutters
--    let mut columns = GridTrackVec::new();
--    let mut rows = GridTrackVec::new();
--    initialize_grid_tracks(
--        &mut columns,
--        final_col_counts,
--        &style,
--        AbsoluteAxis::Horizontal,
--        col_auto_repetition_count,
--        |column_index| cell_occupancy_matrix.column_is_occupied(column_index),
--    );
--    initialize_grid_tracks(
--        &mut rows,
--        final_row_counts,
--        &style,
--        AbsoluteAxis::Vertical,
--        row_auto_repetition_count,
--        |row_index| cell_occupancy_matrix.row_is_occupied(row_index),
--    );
++
 +        // 4. Implicit Grid: Estimate Track Counts
 +        // 5. Grid Item Placement
 +        // Match items (children) to a definite grid position (row start/end and column start/end position).
@@ -7921,7 +7889,7 @@ index f0109c6e..479556a3 100644
 +                (area.start.0 as isize) <= index as isize && (index as isize) < area.end.0 as isize
 +            }),
 +        };
- 
++
 +        // 5. Initialize Tracks
 +        // Initialize (explicit and implicit) grid tracks (and gutters)
 +        // This resolves the min and max track sizing functions for all tracks and gutters
@@ -7952,8 +7920,40 @@ index f0109c6e..479556a3 100644
 +                subgrid::subgrid_tracks(&mut rows, axis);
 +            }
 +        }
-+
-+
+ 
+-    // 5. Grid Item Placement
+-    // Match items (children) to a definite grid position (row start/end and column start/end position)
+-    let mut cell_occupancy_matrix = CellOccupancyMatrix::with_track_counts(est_col_counts, est_row_counts);
+-    // `items` is in document order from here on (placement only fills in each item's grid area). The track
+-    // sizing and baseline passes sort references to the items rather than the items themselves.
+-    place_grid_items(&mut cell_occupancy_matrix, &mut items, &placements, style.grid_auto_flow());
+-
+-    // Extract track counts from previous step (auto-placement can expand the number of tracks)
+-    let final_col_counts = *cell_occupancy_matrix.track_counts(AbsoluteAxis::Horizontal);
+-    let final_row_counts = *cell_occupancy_matrix.track_counts(AbsoluteAxis::Vertical);
+-
+-    // 5. Initialize Tracks
+-    // Initialize (explicit and implicit) grid tracks (and gutters)
+-    // This resolves the min and max track sizing functions for all tracks and gutters
+-    let mut columns = GridTrackVec::new();
+-    let mut rows = GridTrackVec::new();
+-    initialize_grid_tracks(
+-        &mut columns,
+-        final_col_counts,
+-        &style,
+-        AbsoluteAxis::Horizontal,
+-        col_auto_repetition_count,
+-        |column_index| cell_occupancy_matrix.column_is_occupied(column_index),
+-    );
+-    initialize_grid_tracks(
+-        &mut rows,
+-        final_row_counts,
+-        &style,
+-        AbsoluteAxis::Vertical,
+-        row_auto_repetition_count,
+-        |row_index| cell_occupancy_matrix.row_is_occupied(row_index),
+-    );
+ 
 +        // 6. Track Sizing
 +
 +        // Convert grid placements in origin-zero coordinates to indexes into the GridTrack (rows and columns) vectors
@@ -8444,7 +8444,7 @@ index f0109c6e..479556a3 100644
      for (index, item) in items.iter_mut().enumerate() {
          // Tracks are stored in logical order. In RTL the physical offsets are assigned
          // right-to-left, so an item's physical left edge is derived from its logical end
-@@ -739,25 +1231,111 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -739,25 +1231,109 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
                  columns[item.column_indexes.end as usize].offset
              },
          };
@@ -8477,7 +8477,6 @@ index f0109c6e..479556a3 100644
 +                }
 +                item.y_position = old.y_position;
 +                item.height = old.height;
-+                item.content_top = old.layout.padding.top + old.layout.border.top;
 +                item.content_bottom = old.height - old.layout.padding.bottom - old.layout.border.bottom;
 +                item.baseline = old.baseline;
 +                item.last_baseline = old.last_baseline;
@@ -8560,7 +8559,6 @@ index f0109c6e..479556a3 100644
 +        let overflow_contribution = placed.contribution;
 +        item.y_position = placed.y_position;
 +        item.height = placed.height;
-+        item.content_top = placed.layout.padding.top + placed.layout.border.top;
 +        item.content_bottom = placed.height - placed.layout.padding.bottom - placed.layout.border.bottom;
 +        item.baseline = placed.baseline;
 +        item.last_baseline = placed.last_baseline;
@@ -8574,7 +8572,7 @@ index f0109c6e..479556a3 100644
  
          #[cfg(feature = "content_size")]
          {
-@@ -765,6 +1343,24 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -765,6 +1341,24 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
          }
      }
  
@@ -8599,7 +8597,7 @@ index f0109c6e..479556a3 100644
      // Position hidden and absolutely positioned children, merging in the candidates bubbled out
      // of in-flow children's subtrees (`items` is sorted by `source_order`, i.e. child index)
      let mut order = items.len() as u32;
-@@ -815,7 +1411,8 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -815,7 +1409,8 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
              // coinciding with the grid's content edges (grid placement does not apply when the
              // grid is not the containing block).
              // https://www.w3.org/TR/css-grid-1/#static-position
@@ -8609,7 +8607,7 @@ index f0109c6e..479556a3 100644
                  resolve_static_position_grid_area(
                      &child_style,
                      &name_resolver,
-@@ -841,22 +1438,32 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -841,22 +1436,32 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
              };
              drop(child_style);
  
@@ -8655,7 +8653,7 @@ index f0109c6e..479556a3 100644
              });
  
              order += 1;
-@@ -865,23 +1472,36 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -865,23 +1470,36 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
  
      let absolute_position_area = container_border_box - padding_box_inset.sum_axes();
      let absolute_position_offset = Point { x: padding_box_inset.left, y: padding_box_inset.top };
@@ -8702,7 +8700,7 @@ index f0109c6e..479556a3 100644
              items: items.iter().map(DetailedGridItemsInfo::from_grid_item).collect(),
              areas,
          },
-@@ -897,12 +1517,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -897,12 +1515,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
              let client_width =
                  (container_border_box.width - border.horizontal_axis_sum() - scrollbar_gutter.x).max(0.0);
              let overflow_rect = if is_scroll_container {
@@ -8723,7 +8721,7 @@ index f0109c6e..479556a3 100644
              } else {
                  item_overflow_rect
                      .union(Rect { right: if direction.is_rtl() { client_width } else { 0.0 }, ..Rect::ZERO })
-@@ -921,30 +1543,157 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -921,30 +1541,150 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
          };
          #[cfg(not(feature = "content_size"))]
          let mut output = LayoutOutput::from_outer_size(container_border_box);
@@ -8786,35 +8784,6 @@ index f0109c6e..479556a3 100644
 +                dominant = Some(shared);
 +            }
 +        }
-+        let table_row_baselines = |cells: &mut dyn Iterator<Item = &GridItem>| -> (Option<f32>, Option<f32>) {
-+            let mut aligned = None::<f32>;
-+            let mut aligned_dom = None::<f32>;
-+            let mut synth_end = None::<f32>;
-+            let mut synth_center = None::<f32>;
-+            let mut has_dominant = synth == 0.5;
-+            for item in cells {
-+                has_dominant |= item.dominant_baseline.is_some();
-+                if item.table_baseline {
-+                    if let Some(b) = item.baseline {
-+                        let v = item.y_position + b;
-+                        aligned = Some(aligned.map_or(v, |m| m.max(v)));
-+                    }
-+                    if let Some(b) = item.dominant_baseline {
-+                        let v = item.y_position + b;
-+                        aligned_dom = Some(aligned_dom.map_or(v, |m| m.max(v)));
-+                    }
-+                }
-+                let end = item.y_position + item.content_bottom;
-+                synth_end = Some(synth_end.map_or(end, |m| m.max(end)));
-+                let center = item.y_position + (item.content_top + item.content_bottom) * 0.5;
-+                synth_center = Some(synth_center.map_or(center, |m| m.max(center)));
-+            }
-+            if aligned.is_some() {
-+                (aligned, aligned_dom)
-+            } else {
-+                (synth_end, synth_center.filter(|_| has_dominant))
-+            }
-+        };
 +        // pyro: a table's is its first row's: the lowest baseline of its baseline-aligned cells that have one,
 +        // else the bottom of the lowest content box of its cells (css-tables-3 § 3.10, CSS 2.1 § 17.5.3).
 +        if table_rows {
@@ -8826,13 +8795,24 @@ index f0109c6e..479556a3 100644
 +                    dominant = None;
 +                }
 +            } else {
-+                let (b, dom) = table_row_baselines(
-+                    &mut items.iter().filter(|item| item.row_indexes.start == first_row && item.span(AbstractAxis::Block) == 1),
-+                );
-+                if let Some(baseline) = b {
++                let row_cells = || {
++                    items.iter().filter(|item| item.row_indexes.start == first_row && item.span(AbstractAxis::Block) == 1)
++                };
++                let lowest = |values: &mut dyn Iterator<Item = f32>| values.reduce(f32::max);
++                let aligned = lowest(&mut row_cells()
++                    .filter(|item| item.table_baseline)
++                    .filter_map(|item| item.baseline.map(|baseline| item.y_position + baseline)));
++                if let Some(baseline) = aligned.or_else(|| lowest(&mut row_cells().map(|item| item.y_position + item.content_bottom))) {
 +                    first = baseline;
 +                }
-+                dominant = dom;
++                let aligned_dom = lowest(&mut row_cells()
++                    .filter(|item| item.table_baseline)
++                    .filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline)));
++                if let Some(baseline) = aligned_dom
++                    .or_else(|| lowest(&mut row_cells().filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline))))
++                {
++                    dominant = Some(baseline);
++                }
 +            }
 +        }
  
@@ -8875,19 +8855,30 @@ index f0109c6e..479556a3 100644
 +            // (a row whose cells all span several rows has no baseline of its own, as in Blink: the last row
 +            // with a single-row cell gives it)
 +            let baseline_row = items.iter().filter(|item| item.span(AbstractAxis::Block) == 1).map(|item| item.row_indexes.end).max();
-+            let (b, dom) = table_row_baselines(
-+                &mut items.iter().filter(|item| Some(item.row_indexes.end) == baseline_row && item.span(AbstractAxis::Block) == 1),
-+            );
-+            if let Some(baseline) = b {
++            let row_cells = || {
++                items.iter().filter(|item| Some(item.row_indexes.end) == baseline_row && item.span(AbstractAxis::Block) == 1)
++            };
++            let lowest = |values: &mut dyn Iterator<Item = f32>| values.reduce(f32::max);
++            let aligned = lowest(&mut row_cells()
++                .filter(|item| item.table_baseline)
++                .filter_map(|item| item.baseline.map(|baseline| item.y_position + baseline)));
++            if let Some(baseline) = aligned.or_else(|| lowest(&mut row_cells().map(|item| item.y_position + item.content_bottom))) {
 +                last = baseline;
 +            }
-+            dominant_last = dom;
++            let aligned_dom = lowest(&mut row_cells()
++                .filter(|item| item.table_baseline)
++                .filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline)));
++            if let Some(baseline) = aligned_dom
++                .or_else(|| lowest(&mut row_cells().filter_map(|item| item.dominant_baseline.map(|baseline| item.y_position + baseline))))
++            {
++                dominant_last = Some(baseline);
++            }
 +        }
 +        (Some(first), Some(last), dominant, dominant_last)
      };
  
      // A scroll container's own padding at the end of the content is part of its scrollable
-@@ -954,12 +1703,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -954,12 +1694,14 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
      let scrollable_overflow_rect = {
          let client_width = (container_border_box.width - border.horizontal_axis_sum() - scrollbar_gutter.x).max(0.0);
          let overflow_rect = if is_scroll_container {
@@ -8908,7 +8899,7 @@ index f0109c6e..479556a3 100644
          } else {
              item_overflow_rect.union(Rect { right: if direction.is_rtl() { client_width } else { 0.0 }, ..Rect::ZERO })
          };
-@@ -976,13 +1727,86 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
+@@ -976,13 +1718,86 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
      let mut output = LayoutOutput::from_sizes_and_baselines(
          container_border_box,
          scrollable_overflow_rect,
@@ -8996,7 +8987,7 @@ index f0109c6e..479556a3 100644
  /// Resolve the static-position rectangle (the grid area determined by the grid-placement
  /// properties) for an out-of-flow child of a positioned grid container.
  ///
-@@ -1298,6 +2122,10 @@ pub struct DetailedGridTracksInfo<S: CheapCloneStr = DefaultCheapStr> {
+@@ -1298,6 +2113,10 @@ pub struct DetailedGridTracksInfo<S: CheapCloneStr = DefaultCheapStr> {
      /// [`DetailedGridTracksInfo::iter_line_names`] for indices relative to the full grid
      /// (including implicit tracks). Empty if the grid has no named lines.
      pub line_names: GridLineNames<S>,
@@ -9007,7 +8998,7 @@ index f0109c6e..479556a3 100644
  }
  
  impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
-@@ -1337,6 +2165,7 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
+@@ -1337,6 +2156,7 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
              collapsed_tracks,
              empty_axis_line,
              line_names,
@@ -9015,7 +9006,7 @@ index f0109c6e..479556a3 100644
          }
      }
  
-@@ -1380,6 +2209,16 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
+@@ -1380,6 +2200,16 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
              out.write_char(']')
          }
  
@@ -9032,7 +9023,7 @@ index f0109c6e..479556a3 100644
          if self.positions.is_empty() {
              return out.write_str("none");
          }
-@@ -1425,6 +2264,8 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
+@@ -1425,6 +2255,8 @@ impl<S: CheapCloneStr> DetailedGridTracksInfo<S> {
  /// This matches the Chrome and Firefox's format as of 2nd Jan 2024.
  #[derive(Debug, Clone, PartialEq)]
  pub struct DetailedGridItemsInfo {
@@ -9041,7 +9032,7 @@ index f0109c6e..479556a3 100644
      /// row-start with 1-indexed grid line numbers
      pub row_start: u16,
      /// row-end with 1-indexed grid line numbers
-@@ -1447,6 +2288,7 @@ impl DetailedGridItemsInfo {
+@@ -1447,6 +2279,7 @@ impl DetailedGridItemsInfo {
          }
  
          DetailedGridItemsInfo {
@@ -9049,7 +9040,7 @@ index f0109c6e..479556a3 100644
              row_start: to_one_indexed_grid_line(grid_item.row_indexes.start),
              row_end: to_one_indexed_grid_line(grid_item.row_indexes.end),
              column_start: to_one_indexed_grid_line(grid_item.column_indexes.start),
-@@ -1454,3 +2296,187 @@ impl DetailedGridItemsInfo {
+@@ -1454,3 +2287,187 @@ impl DetailedGridItemsInfo {
          }
      }
  }
@@ -11590,7 +11581,7 @@ index 18063621..51e89acd 100644
      }
  }
 diff --git a/src/compute/grid/types/grid_item.rs b/src/compute/grid/types/grid_item.rs
-index 6ad11edc..1af73b5f 100644
+index 6ad11edc..5a5643b9 100644
 --- a/src/compute/grid/types/grid_item.rs
 +++ b/src/compute/grid/types/grid_item.rs
 @@ -4,7 +4,7 @@ use crate::compute::common::sizing_keyword::{resolve_sizing_keyword, SizingKeywo
@@ -11664,7 +11655,7 @@ index 6ad11edc..1af73b5f 100644
  
      /// The item's definite row-start and row-end (same as `row` field, except in a different coordinate system)
      /// (as indexes into the Vec<GridTrack> stored in a grid's AbstractAxisTracks)
-@@ -98,16 +130,47 @@ pub(in super::super) struct GridItem {
+@@ -98,16 +130,46 @@ pub(in super::super) struct GridItem {
      pub minimum_contribution_cache: Size<Option<f32>>,
      /// Cache for the max-content size
      pub max_content_contribution_cache: Size<Option<f32>>,
@@ -11680,9 +11671,8 @@ index 6ad11edc..1af73b5f 100644
      pub y_position: f32,
      /// Final height. Used to compute baseline alignment for the container.
      pub height: f32,
-+    /// pyro: the final top and bottom of its content box from the top of its border box (a table's synthesized row
++    /// pyro: the final bottom of its content box from the top of its border box (a table's synthesized row
 +    /// baseline, css-tables-3 § 3.10).
-+    pub content_top: f32,
 +    pub content_bottom: f32,
  
      /// Out-of-flow candidates bubbled out of this item's subtree (anchors relative to the
@@ -11712,7 +11702,7 @@ index 6ad11edc..1af73b5f 100644
  }
  
  impl GridItem {
-@@ -131,6 +194,7 @@ impl GridItem {
+@@ -131,6 +193,7 @@ impl GridItem {
              box_sizing: style.box_sizing(),
              size: style.size(),
              min_size: style.min_size(),
@@ -11720,7 +11710,7 @@ index 6ad11edc..1af73b5f 100644
              max_size: style.max_size(),
              aspect_ratio: style.aspect_ratio(),
              padding: style.padding(),
-@@ -138,8 +202,24 @@ impl GridItem {
+@@ -138,8 +201,24 @@ impl GridItem {
              margin: style.margin(),
              align_self: style.align_self().unwrap_or(parent_align_items),
              justify_self: style.justify_self().unwrap_or(parent_justify_items),
@@ -11745,14 +11735,13 @@ index 6ad11edc..1af73b5f 100644
              row_indexes: Line { start: 0, end: 0 }, // Properly initialised later
              column_indexes: Line { start: 0, end: 0 }, // Properly initialised later
              crosses_flexible_row: false,            // Properly initialised later
-@@ -151,9 +231,19 @@ impl GridItem {
+@@ -151,9 +230,18 @@ impl GridItem {
              max_content_contribution_cache: Size::NONE,
              known_dimensions_cache: None,
              minimum_contribution_cache: Size::NONE,
 +            inline_contribution_consumed: false,
              y_position: 0.0,
              height: 0.0,
-+            content_top: 0.0,
 +            content_bottom: 0.0,
              oof_candidates: OofCandidates::NONE,
 +            subgrid: Size { width: false, height: false },
@@ -11765,7 +11754,7 @@ index 6ad11edc..1af73b5f 100644
          }
      }
  
-@@ -172,14 +262,91 @@ impl GridItem {
+@@ -172,14 +260,91 @@ impl GridItem {
          self.size.height.0.uses_percentage() && (self.crosses_intrinsic_row || self.crosses_flexible_row)
      }
  
@@ -11861,7 +11850,7 @@ index 6ad11edc..1af73b5f 100644
      }
  
      /// This item's placement in the specified axis in OriginZero coordinates
-@@ -297,7 +464,7 @@ impl GridItem {
+@@ -297,7 +462,7 @@ impl GridItem {
      /// Retrieve the known_dimensions for the given grid area size from the cache or compute them.
      /// The min-content and max-content contributions of an item are both computed from the same known_dimensions.
      #[inline(always)]
@@ -11870,7 +11859,7 @@ index 6ad11edc..1af73b5f 100644
          &mut self,
          tree: &mut impl LayoutPartialTree,
          grid_area_size: Size<Option<f32>>,
-@@ -312,6 +479,17 @@ impl GridItem {
+@@ -312,6 +477,17 @@ impl GridItem {
          known_dimensions
      }
  
@@ -11888,7 +11877,7 @@ index 6ad11edc..1af73b5f 100644
      /// Whether the given self-alignment stretches the item: `stretch`, or `normal` unless the item is replaced
      #[inline(always)]
      fn is_stretch_aligned(&self, alignment: AlignSelf) -> bool {
-@@ -339,7 +517,8 @@ impl GridItem {
+@@ -339,7 +515,8 @@ impl GridItem {
          // Spec:
          // https://www.w3.org/TR/css-grid-1/#item-margins
          // https://www.w3.org/TR/CSS22/box.html#padding-properties
@@ -11898,7 +11887,7 @@ index 6ad11edc..1af73b5f 100644
          let border = self.border.resolve_or_zero(grid_area_size.width, |val, basis| tree.calc(val, basis));
          let padding_border_size = (padding + border).sum_axes();
          let box_sizing_adjustment =
-@@ -349,7 +528,7 @@ impl GridItem {
+@@ -349,7 +526,7 @@ impl GridItem {
              .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
              .maybe_apply_aspect_ratio(aspect_ratio)
              .maybe_add(box_sizing_adjustment);
@@ -11907,7 +11896,7 @@ index 6ad11edc..1af73b5f 100644
              .min_size
              .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
              .maybe_apply_aspect_ratio(aspect_ratio)
-@@ -357,6 +536,13 @@ impl GridItem {
+@@ -357,6 +534,13 @@ impl GridItem {
              // The size of the item is floored by its padding and border
              .or(padding_border_size.map(Some))
              .maybe_max(padding_border_size);
@@ -11921,7 +11910,7 @@ index 6ad11edc..1af73b5f 100644
          let max_size = self
              .max_size
              .maybe_resolve(grid_area_size, |val, basis| tree.calc(val, basis))
-@@ -479,6 +665,12 @@ impl GridItem {
+@@ -479,6 +663,12 @@ impl GridItem {
                  .sum::<Option<f32>>(),
          );
  
@@ -11934,7 +11923,7 @@ index 6ad11edc..1af73b5f 100644
          size.set(
              axis.other(),
              other_axis_tracks[self.track_range_excluding_lines(axis.other())]
-@@ -526,11 +718,18 @@ impl GridItem {
+@@ -526,11 +716,18 @@ impl GridItem {
          tree: &impl LayoutPartialTree,
      ) -> Size<f32> {
          Rect {
@@ -11957,7 +11946,7 @@ index 6ad11edc..1af73b5f 100644
          }
          .sum_axes()
      }
-@@ -554,7 +753,7 @@ impl GridItem {
+@@ -554,7 +751,7 @@ impl GridItem {
          // Spec:
          // https://www.w3.org/TR/css-grid-1/#grid-item-sizing
          // https://www.w3.org/TR/css-grid-1/#algo-overview
@@ -11966,7 +11955,7 @@ index 6ad11edc..1af73b5f 100644
              self.node,
              known_dimensions,
              grid_area_size,
-@@ -569,7 +768,9 @@ impl GridItem {
+@@ -569,7 +766,9 @@ impl GridItem {
              SizingMode::InherentSize,
              axis.as_abs_naive(),
              Line::FALSE,
@@ -11977,7 +11966,7 @@ index 6ad11edc..1af73b5f 100644
      }
  
      /// Retrieve the item's min content contribution from the cache or compute it using the provided parameters
-@@ -584,6 +785,7 @@ impl GridItem {
+@@ -584,6 +783,7 @@ impl GridItem {
          self.min_content_contribution_cache.get(axis).unwrap_or_else(|| {
              let size = self.min_content_contribution(axis, tree, grid_area_size, available_space);
              self.min_content_contribution_cache.set(axis, Some(size));
@@ -11985,7 +11974,7 @@ index 6ad11edc..1af73b5f 100644
              size
          })
      }
-@@ -605,7 +807,7 @@ impl GridItem {
+@@ -605,7 +805,7 @@ impl GridItem {
          // See the min-content path above. Max-content measurement uses the same containing-block
          // basis so percentage-dependent item geometry is measured from the grid area rather than
          // from the container.
@@ -11994,7 +11983,7 @@ index 6ad11edc..1af73b5f 100644
              self.node,
              known_dimensions,
              grid_area_size,
-@@ -620,7 +822,27 @@ impl GridItem {
+@@ -620,7 +820,27 @@ impl GridItem {
              SizingMode::InherentSize,
              axis.as_abs_naive(),
              Line::FALSE,
@@ -12023,7 +12012,7 @@ index 6ad11edc..1af73b5f 100644
      }
  
      /// Subtract the item's margins (and baseline shim) from the definite axes of the space available
-@@ -637,19 +859,22 @@ impl GridItem {
+@@ -637,19 +857,22 @@ impl GridItem {
          if available_space.width.is_none() && available_space.height.is_none() {
              return available_space;
          }
@@ -12052,7 +12041,7 @@ index 6ad11edc..1af73b5f 100644
          &self,
          grid_area_size: Size<Option<f32>>,
          available_space: Size<AvailableSpace>,
-@@ -689,6 +914,7 @@ impl GridItem {
+@@ -689,6 +912,7 @@ impl GridItem {
          self.max_content_contribution_cache.get(axis).unwrap_or_else(|| {
              let size = self.max_content_contribution(axis, tree, grid_area_size, available_space);
              self.max_content_contribution_cache.set(axis, Some(size));
@@ -12060,7 +12049,7 @@ index 6ad11edc..1af73b5f 100644
              size
          })
      }
-@@ -709,14 +935,20 @@ impl GridItem {
+@@ -709,14 +933,20 @@ impl GridItem {
          grid_area_size: Size<Option<f32>>,
          inner_node_size: Size<Option<f32>>,
      ) -> f32 {
@@ -12085,7 +12074,7 @@ index 6ad11edc..1af73b5f 100644
              .maybe_add(box_sizing_adjustment)
              .get(axis)
              .map(|size| {
-@@ -743,12 +975,21 @@ impl GridItem {
+@@ -743,12 +973,21 @@ impl GridItem {
                  (size.is_sizing_keyword() && !size.is_stretch())
                      .then(|| self.min_content_contribution_cached(axis, tree, grid_area_size, grid_area_size))
              })
@@ -12107,7 +12096,7 @@ index 6ad11edc..1af73b5f 100644
              })
              .or_else(|| self.overflow.get(axis).maybe_into_automatic_min_size())
              .unwrap_or_else(|| {
-@@ -805,6 +1046,22 @@ impl GridItem {
+@@ -805,6 +1044,22 @@ impl GridItem {
              })
      }
  
@@ -12130,7 +12119,7 @@ index 6ad11edc..1af73b5f 100644
      /// Retrieve the item's minimum contribution from the cache or compute it using the provided parameters
      #[inline(always)]
      pub fn minimum_contribution_cached(
-@@ -818,7 +1075,37 @@ impl GridItem {
+@@ -818,7 +1073,37 @@ impl GridItem {
          self.minimum_contribution_cache.get(axis).unwrap_or_else(|| {
              let size = self.minimum_contribution(tree, axis, axis_tracks, grid_area_size, inner_node_size);
              self.minimum_contribution_cache.set(axis, Some(size));

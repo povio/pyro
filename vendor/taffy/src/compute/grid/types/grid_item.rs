@@ -142,9 +142,8 @@ pub(in super::super) struct GridItem {
     pub y_position: f32,
     /// Final height. Used to compute baseline alignment for the container.
     pub height: f32,
-    /// pyro: the final top and bottom of its content box from the top of its border box (a table's synthesized row
+    /// pyro: the final bottom of its content box from the top of its border box (a table's synthesized row
     /// baseline, css-tables-3 § 3.10).
-    pub content_top: f32,
     pub content_bottom: f32,
 
     /// Out-of-flow candidates bubbled out of this item's subtree (anchors relative to the
@@ -234,7 +233,6 @@ impl GridItem {
             inline_contribution_consumed: false,
             y_position: 0.0,
             height: 0.0,
-            content_top: 0.0,
             content_bottom: 0.0,
             oof_candidates: OofCandidates::NONE,
             subgrid: Size { width: false, height: false },

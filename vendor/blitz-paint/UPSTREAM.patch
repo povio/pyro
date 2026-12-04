@@ -31052,7 +31052,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
      stack.clear();
      path_scratch.clear();
      deco_boxes.clear();
-@@ -608,152 +1910,1035 @@
+@@ -608,152 +1910,1036 @@
      // for each run, only resolve styles for the nodes newly descended into (popping
      // as we ascend). `path_scratch` is a reusable buffer for the run's node path.
      for line in lines {
@@ -31539,7 +31539,8 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +                let own_style = highlight.owner == Some(acc.node_id);
 +                let recolour = acc.deco.current_color
 +                    || acc.deco.line == TextDecorationLine::LINE_THROUGH
-+                    || !highlight.decorations.is_empty();
++                    || !highlight.decorations.is_empty()
++                    || own_style;
 +                // (A style of its own without a colour of its own, or `currentcolor`: the
 +                // element's text colour.)
 +                let color = highlight.color.or_else(|| own_style.then(|| text_fill_color(doc, acc.node_id)));
@@ -32199,7 +32200,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
      selection_start: usize,
      selection_end: usize,
  ) {
-@@ -761,12 +2946,54 @@
+@@ -761,12 +2947,54 @@
      let focus = Cursor::from_byte_index(layout, selection_end, Affinity::Downstream);
      let selection = Selection::new(anchor, focus);
  
@@ -32256,11 +32257,10 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  /// Approximates macOS font smoothing (stem dilation). CoreGraphics dilates each side by an amount
  /// in device pixels that grows with the device ppem up to 0.3px (fitted to Safari's ink at 9-72px
  /// and 1x-3x scale), and keeps dilating at large sizes, so there is no ppem cutoff. glifo applies
-@@ -803,4 +3030,385 @@
-         prev = *point;
+@@ -804,3 +3032,384 @@
      }
      prev.1
-+}
+ }
 +
 +/// pyro: where `text-decoration-skip-ink` leaves gaps in a decoration line spanning `extent`
 +/// (layout x), as Blink's `TextPainter::ClipDecorationLine` cuts them: around the ink of every
@@ -32276,7 +32276,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +        ' ' | '\t' | '\n' | '\r' | '\u{000C}' | '\u{00A0}' | '\u{1680}'
 +            | '\u{2000}'..='\u{200A}' | '\u{202F}' | '\u{205F}' | '\u{3000}'
 +    )
- }
++}
 +
 +/// pyro: the spans along the line (layout x) skipped by `text-decoration-skip-spaces`: all spaces
 +/// (and trailing letter-spacing at line end) for `all`, or leading/trailing spaces at the line's
