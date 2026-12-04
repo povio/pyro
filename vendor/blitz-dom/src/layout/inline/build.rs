@@ -31,12 +31,25 @@ use crate::{
 /// `display-contents-td-001`; `line-height` applies to its parent box, not to a `display: contents`
 /// element, WPT css-display `display-contents-text-line-height`).
 fn contents_style(
-    _nodes: &crate::NodeTree,
+    nodes: &crate::NodeTree,
     id: NodeId,
     style: &style::properties::ComputedValues,
 ) -> parley::TextStyle<'static, 'static, TextBrush> {
     let mut text_style = stylo_to_parley::style(id, style);
     text_style.vertical_align = Default::default();
+    let mut parent = nodes[id].parent;
+    while let Some(pid) = parent {
+        if let Some(pstyle) = nodes[pid].primary_styles()
+            && !pstyle.clone_display().is_contents()
+        {
+            text_style.line_height = match pstyle.get_font().line_height {
+                style::values::computed::font::LineHeight::Normal => parley::LineHeight::NORMAL,
+                _ => parley::LineHeight::Absolute(0.0),
+            };
+            break;
+        }
+        parent = nodes[pid].parent;
+    }
     text_style
 }
 

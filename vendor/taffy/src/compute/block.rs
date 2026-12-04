@@ -3029,7 +3029,8 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
             let child_inline_last = if item.is_table || orthogonal || is_legend {
                 None
             } else if item.overflow.y.is_scroll_container() && item.is_block_container {
-                Some(item_layout.size.height + resolved_margin.bottom)
+                let bottom_margin = item_layout.size.height + resolved_margin.bottom;
+                Some(item_layout.baselines.inline_last.map_or(bottom_margin, |b| b.min(bottom_margin)))
             } else if item.is_block_container {
                 item_layout.baselines.inline_last
             } else {
