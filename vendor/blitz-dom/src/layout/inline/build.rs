@@ -1661,6 +1661,12 @@ fn build_inline_layout_with(
                 }
             }
         }
+        if let Some(ib) = nodes[node_id].interest_button() {
+            build_inline_layout_node(
+                builder, text_transformer, nodes, ib, parent_text_transform, text_nodes, strut, first_letter,
+                annotations, bidi, bidi_scan,
+            );
+        }
     }
 
     #[allow(clippy::too_many_arguments)]

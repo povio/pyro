@@ -185,6 +185,20 @@ impl HighlightCache {
     }
 }
 
+/// If `node` is laid out inside a `<select>`'s `::picker(select)`, return the picker
+/// pseudo-element before `<select>`.
+fn parent_or_picker(doc: &BaseDocument, id: NodeId, node: &blitz_dom::Node) -> Option<NodeId> {
+    if let Some(parent_id) = node.parent
+        && let Some(parent_node) = doc.get_node(parent_id)
+        && let Some(picker_id) = parent_node.picker()
+        && id != picker_id
+        && node.layout_parent.get() == Some(picker_id)
+    {
+        return Some(picker_id);
+    }
+    node.parent
+}
+
 /// The colour of the text of `node_id` (its element's).
 fn own_color(doc: &BaseDocument, node_id: NodeId) -> Color {
     let mut current = Some(node_id);
@@ -193,7 +207,7 @@ fn own_color(doc: &BaseDocument, node_id: NodeId) -> Color {
         if let Some(style) = node.primary_styles() {
             return style.clone_color().as_srgb_color();
         }
-        current = node.parent;
+        current = parent_or_picker(doc, id, node);
     }
     Color::BLACK
 }
@@ -221,6 +235,7 @@ fn resolve_layer(
     style_of: impl Fn(NodeId) -> Option<Style>,
     defaults: Option<(Color, Color)>,
 ) -> LayerStyle {
+    use style::dom::TElement;
     use style::properties::LonghandId;
     let mut nearest: Option<(NodeId, Style)> = None;
     let mut color: Option<Style> = None;
@@ -228,7 +243,7 @@ fn resolve_layer(
     let mut current = Some(node_id);
     while let Some(id) = current {
         let Some(node) = doc.get_node(id) else { break };
-        if node.is_element()
+        if (node.is_element() || node.implemented_pseudo_element().is_some())
             && let Some(style) = style_of(id)
         {
             if color.is_none()
@@ -245,7 +260,7 @@ fn resolve_layer(
         if color.is_some() && background.is_some() {
             break;
         }
-        current = node.parent;
+        current = parent_or_picker(doc, id, node);
     }
     let decoration = nearest.as_ref().and_then(|(_, style)| own_decoration(style));
     let owner = nearest.as_ref().map(|(id, _)| *id);
@@ -320,7 +335,7 @@ fn selection_style(doc: &BaseDocument, node_id: NodeId) -> Option<LayerStyle> {
         if node.element_data().is_some_and(|el| el.attr(local_name!("inert")).is_some()) {
             return None;
         }
-        current = node.parent;
+        current = parent_or_picker(doc, id, node);
     }
     if !in_modal {
         return None;
@@ -334,7 +349,7 @@ fn selection_style(doc: &BaseDocument, node_id: NodeId) -> Option<LayerStyle> {
             Some(UserSelect::Auto) | None => {}
             Some(_) => break,
         }
-        current = node.parent;
+        current = parent_or_picker(doc, id, node);
     }
     // pyro: for a canvas a page can read back (`UnvisitedPaint`) every link is unvisited, and the
     // eager style is read through its unvisited view (`UnvisitedPaint::view`): a link's visited

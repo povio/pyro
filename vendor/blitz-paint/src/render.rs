@@ -3112,7 +3112,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     }
 
     /// pyro: how far below a fieldset's border box top its block-start border is drawn: centred on
-    /// its rendered legend's margin box when that is taller than the border.
+    /// its rendered legend's border box, clamped to `[0, extra]` where `extra` is how far the
+    /// legend's margin box extends past the border (HTML § 15.3.13).
     fn fieldset_border_shift(&self, fieldset: NodeId, layout: &Layout) -> Option<f32> {
         if self.suppress_fieldset_legend.get() {
             return None;
@@ -3120,7 +3121,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
         let legend = self.dom.as_ref().get_node(legend)?.final_layout();
         let outer = legend.size.height + legend.margin.top + legend.margin.bottom;
-        Some(((outer - layout.border.top) / 2.0).max(0.0).round())
+        let extra = (outer - layout.border.top).max(0.0);
+        let ideal = legend.location.y + (legend.size.height - layout.border.top) / 2.0;
+        Some(ideal.clamp(0.0, extra).round())
     }
 
     /// pyro: a fieldset's rendered legend's border box (in the fieldset's border-box space, CSS px),
@@ -3267,7 +3270,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             _ => match self.fieldset_border_shift(node.id, &layout) {
                 Some(shift) if shift > 0.0 => {
                     let mut shifted = layout;
-                    shifted.size.height = (layout.size.height - shift).max(0.0);
+                    let min_h = layout.border.top + layout.border.bottom + layout.padding.top + layout.padding.bottom;
+                    shifted.size.height = (layout.size.height - shift).max(min_h);
                     let frame = create_css_rect(&style, &shifted, scale);
                     CssBox::new(
                         frame.border_box + Vec2::new(0.0, shift as f64 * scale),

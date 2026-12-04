@@ -412,6 +412,7 @@ select {
     }
 
     select::picker(select) {
+        overlay: auto;
         position: fixed;
         width: fit-content;
         height: fit-content;
@@ -1886,7 +1887,8 @@ install::before { content: "Install" !important; }
 usermedia::before { content: "Use microphone and camera" !important; }
 camera::before { content: "Use camera" !important; }
 microphone::before { content: "Use microphone" !important; }
-geolocation::after, install::after, usermedia::after, camera::after, microphone::after { content: none !important; }
+geolocation::after, install::after, usermedia::after, camera::after, microphone::after,
+geolocation::marker, install::marker, usermedia::marker, camera::marker, microphone::marker { content: none !important; }
 /* The one translation a test needs (WPT usermedia/lang-attribute-update changes the language and
    expects the width to change); Chrome 158 draws exactly this string for `lang=de`. */
 usermedia:lang(de)::before { content: "Mikrofon und Kamera verwenden" !important; }
@@ -1895,6 +1897,86 @@ usermedia:lang(de)::before { content: "Mikrofon und Kamera verwenden" !important
    interestfor-user-select). */
 button[interestfor] {
     user-select: none;
+}
+
+[interestfor]::interest-button {
+    display: none;
+    vertical-align: middle;
+    color: inherit;
+    background-color: transparent;
+    box-sizing: border-box;
+    min-inline-size: 24px;
+    min-block-size: max(24px, 1lh);
+    align-content: center;
+    text-align: center;
+    user-select: none;
+    cursor: help;
+}
+
+/* HTML menu elements (<menubar>, <menulist>, <menuitem>, <submenu>) */
+menubar {
+    display: inline-flex;
+    flex-direction: row;
+    gap: 0.5em;
+    width: max-content;
+    background-color: transparent;
+    border: 1px solid currentColor;
+    border-radius: 0.25em;
+    padding: 0.25em;
+}
+
+menulist {
+    display: block;
+    position: fixed;
+    position-anchor: auto;
+    margin: 0;
+    inset: auto;
+    width: max-content;
+    max-block-size: stretch;
+    overflow: auto;
+    color: CanvasText;
+    background-color: Canvas;
+    border: 1px solid currentColor;
+    padding: 0.25em;
+    position-area: block-end span-inline-end;
+}
+
+menulist > submenu > menulist {
+    position-area: inline-end span-block-end;
+}
+
+menulist:not(:popover-open) {
+    display: none;
+}
+
+menulist > hr {
+    color: inherit;
+    margin-inline: 0;
+    border: none;
+    border-block-start: 1px solid currentColor;
+}
+
+menubar > menuitem,
+menubar > submenu > menuitem {
+    display: inline-flex;
+}
+
+menulist menuitem {
+    display: flex;
+}
+
+menubar menuitem,
+menulist menuitem {
+    align-items: center;
+    padding-inline: 0.5em;
+    padding-block: 0;
+    gap: 0.5em;
+    min-inline-size: 24px;
+    min-block-size: max(24px, 1lh);
+}
+
+menuitem a {
+    display: none;
 }
 
 /* pyro: MathML Core's user agent rules for fractions (MathML Core Appendix A; Chromium's

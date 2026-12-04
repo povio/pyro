@@ -1765,6 +1765,72 @@ impl LayoutPassState<'_> {
                     }
                     c.text_content().trim().chars().count()
                 };
+                // pyro: HTML § 15.5.12: a first-child `<button>` in an `appearance: auto` drop-down
+                // `<select>` supplies its label (with `<selectedcontent>` substituted by the option).
+                if !listbox
+                    && let Some(button_id) = construct::base_select_invoker_button_node(n)
+                {
+                    let mut static_len = 0usize;
+                    let mut prev_space = true;
+                    let mut has_selectedcontent = false;
+                    let mut space_before_sc = false;
+                    let mut stack = vec![button_id];
+                    while let Some(id) = stack.pop() {
+                        let node = &self.nodes[id];
+                        if let Some(el) = node.element_data() {
+                            if el.name.ns == markup5ever::ns!(html) {
+                                if el.name.local == local_name!("script")
+                                    || el.name.local == local_name!("style")
+                                {
+                                    continue;
+                                }
+                                if &*el.name.local == "selectedcontent" {
+                                    has_selectedcontent = true;
+                                    space_before_sc = prev_space;
+                                    prev_space = false;
+                                    continue;
+                                }
+                            }
+                            for &c in node.children.iter().rev() {
+                                stack.push(c);
+                            }
+                        } else if let NodeData::Text(t) = &node.data {
+                            for ch in t.content.chars() {
+                                if ch.is_ascii_whitespace() {
+                                    if !prev_space {
+                                        static_len += 1;
+                                        prev_space = true;
+                                    }
+                                } else {
+                                    static_len += 1;
+                                    prev_space = false;
+                                }
+                            }
+                        }
+                    }
+                    if !has_selectedcontent {
+                        if prev_space && static_len > 0 {
+                            static_len -= 1;
+                        }
+                        return (listbox, static_len);
+                    }
+                    let opt_len = if n.primary_styles().is_some_and(|styles| {
+                        styles.get_ui().field_sizing == style::values::computed::FieldSizing::Content
+                    }) {
+                        let mut options = options.peekable();
+                        let first = options.peek().map(|c| option_label_len(c));
+                        let selected = options
+                            .find(|c| c.data.downcast_element().is_some_and(|e| e.element_state.contains(style_dom::ElementState::CHECKED)))
+                            .map(|c| option_label_len(c));
+                        selected.or(first).unwrap_or(0)
+                    } else {
+                        options.map(option_label_len).max().unwrap_or(0)
+                    };
+                    if opt_len == 0 && (prev_space || space_before_sc) && static_len > 0 {
+                        static_len -= 1;
+                    }
+                    return (listbox, static_len + opt_len);
+                }
                 // pyro: `field-sizing: content` sizes a drop-down by the label it shows, the
                 // selected option's (the first when none is), not by its longest (CSS UI 4 § 6.2).
                 if !listbox
@@ -2287,6 +2353,7 @@ impl LayoutPassState<'_> {
                 }
 
                 if *element_data.name.local == *"input" {
+                    let is_switch_attr = element_data.attrs().iter().any(|a| &*a.name.local == "switch");
                     match construct::input_type_keyword(element_data.attr(local_name!("type"))) {
                         // if the input type is hidden, hide it
                         Some("hidden") => {
@@ -2316,9 +2383,11 @@ impl LayoutPassState<'_> {
                             {
                                 return ChildLayout::Block;
                             }
+                            let is_switch = kind == Some("checkbox") && is_switch_attr;
                             let (w, h): (f32, f32) = match kind {
                                 Some("range") => (129.0, 16.0),
                                 _ if none => (0.0, 0.0),
+                                _ if is_switch => (26.0, 14.0),
                                 _ => (13.0, 13.0),
                             };
                             // pyro: scaled by CSS `zoom` (the theme size is in the element's own px; WPT

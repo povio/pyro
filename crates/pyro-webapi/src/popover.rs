@@ -98,7 +98,11 @@ fn is_html(dom: &Dom, el: NodeId, local: &str) -> bool {
 /// The `popover` attribute's state: missing is none, empty or `auto` is
 /// auto, an invalid value is manual.
 fn popover_type(dom: &Dom, el: NodeId) -> Option<PopoverType> {
-    dom.get_attribute(el, "popover").ok().flatten().map(PopoverType::from_value)
+    dom.get_attribute(el, "popover")
+        .ok()
+        .flatten()
+        .map(PopoverType::from_value)
+        .or_else(|| is_html(dom, el, "menulist").then_some(PopoverType::Auto))
 }
 
 fn stack_of(ty: Option<PopoverType>) -> Option<PopoverStack> {

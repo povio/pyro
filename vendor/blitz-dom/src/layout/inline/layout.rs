@@ -2614,8 +2614,23 @@ impl LayoutPassState<'_> {
         // the block axis. Floats are positioned relative to the formatting context and are not
         // moved. The offset is stored on the text layout for painting and hit-testing.
         let align_content = BlockContainerStyle::align_content(&self.nodes[node_id].layout_style());
+        let is_button = self.nodes[node_id].element_data().is_some_and(|el| {
+            el.name.local == crate::local_name!("button")
+                || (el.name.local == crate::local_name!("input")
+                    && el.attr(crate::local_name!("type")).is_some_and(|t| {
+                        t.eq_ignore_ascii_case("button")
+                            || t.eq_ignore_ascii_case("submit")
+                            || t.eq_ignore_ascii_case("reset")
+                    }))
+        });
         let block_offset = if align_content.keyword() == taffy::AlignContentKeyword::Normal {
-            0.0
+            if is_button {
+                let free_space =
+                    final_size.height - content_box_inset.vertical_axis_sum() - measured_size.height;
+                (free_space / 2.0).max(0.0)
+            } else {
+                0.0
+            }
         } else {
             let free_space =
                 final_size.height - content_box_inset.vertical_axis_sum() - measured_size.height;

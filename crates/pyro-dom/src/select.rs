@@ -490,6 +490,7 @@ const KNOWN_PSEUDO_ELEMENTS: &[&str] = &[
     "cue",
     "checkmark",
     "picker-icon",
+    "interest-button",
     "permission-icon",
     "scroll-marker",
     "scroll-marker-group",

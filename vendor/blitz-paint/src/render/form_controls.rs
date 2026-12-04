@@ -66,7 +66,13 @@ impl ElementCx<'_, '_> {
             self.transform
         };
 
+        let is_switch = self.element.attrs().iter().any(|a| &*a.name.local == "switch");
         match type_attr {
+            Some("checkbox") if is_switch => {
+                let rtl = !self.style.writing_mode.is_bidi_ltr();
+                let track = kurbo::Rect::new(0.0, 0.0, width, height).to_rounded_rect(height / 2.0);
+                draw_switch(scene, checked, rtl, track, transform, accent_color, self.scale);
+            }
             Some("checkbox") => {
                 draw_checkbox(scene, checked, frame, transform, accent_color, scale);
             }
@@ -112,6 +118,27 @@ fn draw_checkbox(
         scene.fill(Fill::NonZero, transform, Color::WHITE, None, &frame);
         scene.stroke(&Stroke::default(), transform, accent_color, None, &frame);
     }
+}
+
+fn draw_switch(
+    scene: &mut impl PaintScene,
+    checked: bool,
+    rtl: bool,
+    track: RoundedRect,
+    transform: Affine,
+    accent_color: Color,
+    scale: f64,
+) {
+    let rect = track.rect();
+    let track_color = if checked { accent_color } else { Color::from_rgba8(142, 142, 147, 255) };
+    scene.fill(Fill::NonZero, transform, track_color, None, &track);
+    let pad = 2.0 * scale;
+    let r = (rect.height() / 2.0 - pad).max(1.0);
+    let thumb_on_right = checked != rtl;
+    let cx = if thumb_on_right { rect.x1 - pad - r } else { rect.x0 + pad + r };
+    let cy = rect.y0 + rect.height() / 2.0;
+    let thumb = Circle::new((cx, cy), r);
+    scene.fill(Fill::NonZero, transform, Color::WHITE, None, &thumb);
 }
 
 fn draw_radio_button(

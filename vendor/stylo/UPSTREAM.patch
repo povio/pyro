@@ -9083,7 +9083,7 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
          !self.transform.0.is_empty()
 diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 --- a/servo/selector_parser.rs	2026-11-11 19:55:57
-+++ b/servo/selector_parser.rs	2026-12-03 21:14:52
++++ b/servo/selector_parser.rs	2026-12-04 21:10:25
 @@ -24,7 +24,6 @@
  use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
  use selectors::parser::SelectorParseErrorKind;
@@ -9101,7 +9101,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  )]
  #[allow(missing_docs)]
  #[repr(u8)]
-@@ -45,11 +44,67 @@
+@@ -45,11 +44,68 @@
      // APPLIES_TO_PLACEHOLDER properties expect!
      FirstLetter,
      FirstLine,
@@ -9148,6 +9148,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +    // `::-webkit-slider-thumb`: parsed (so `@supports selector()` knows them) but styled by nothing.
 +    PickerSelect,
 +    PickerIcon,
++    InterestButton,
 +    // pyro: a permission element's icon (WICG PEPC, tentative): `getComputedStyle(el, "::permission-icon")`
 +    // reads the style it would have (its `fill` is the element's text color unless set).
 +    PermissionIcon,
@@ -9169,7 +9170,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  
      // Implemented pseudos. These pseudo elements are representing the
      // elements within an UA shadow DOM, and matching the elements with
-@@ -76,8 +131,74 @@
+@@ -76,8 +132,74 @@
  }
  
  /// The count of all pseudo-elements.
@@ -9245,7 +9246,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  impl ToCss for PseudoElement {
      fn to_css<W>(&self, dest: &mut W) -> fmt::Result
      where
-@@ -93,6 +214,65 @@
+@@ -93,6 +215,66 @@
              Backdrop => "::backdrop",
              DetailsContent => "::details-content",
              Marker => "::marker",
@@ -9294,6 +9295,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +            },
 +            PickerSelect => "::picker(select)",
 +            PickerIcon => "::picker-icon",
++            InterestButton => "::interest-button",
 +            PermissionIcon => "::permission-icon",
 +            WebkitSliderThumb => "::-webkit-slider-thumb",
 +            WebkitScrollbar | WebkitScrollbarVertical | WebkitScrollbarHorizontal => "::-webkit-scrollbar",
@@ -9311,7 +9313,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              ColorSwatch => "::color-swatch",
              FileSelectorButton => "::file-selector-button",
              Placeholder => "::placeholder",
-@@ -113,31 +293,129 @@
+@@ -113,31 +295,130 @@
  }
  
  impl ::selectors::parser::PseudoElement for PseudoElement {
@@ -9321,18 +9323,15 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +    }
      fn parses_as_element_backed(&self) -> bool {
          matches!(self, Self::DetailsContent)
-     }
--}
- 
--/// The number of eager pseudo-elements. Keep this in sync with cascade_type.
--pub const EAGER_PSEUDO_COUNT: usize = 5;
++    }
++
 +    // pyro: `::picker(select)` is followed by the pseudo-elements of its own boxes and by another
 +    // `::picker(select)` (`::picker(select)::before`, WPT css-forms parsing/picker-select-pseudo-element)
 +    // but is not styled as an element-backed pseudo-element (`is_element_backed`).
 +    fn allows_pseudo_element_after(&self) -> bool {
 +        matches!(self, Self::PickerSelect)
-+    }
- 
+     }
++
 +    // pyro: `::search-text:current` (the match find-in-page is on, CSS Pseudo-Elements 4 § 3.6) is
 +    // the one state pseudo-class a highlight pseudo-element takes; it never matches here.
 +    fn accepts_highlight_state(&self) -> bool {
@@ -9360,7 +9359,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +            || self.is_scroll_marker()
 +            || *self == Self::ScrollMarkerGroup
 +            || self.is_scroll_button()
-+            || matches!(self, Self::DetailsContent | Self::UnknownWebkit(_) | Self::FileSelectorButton | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
++            || matches!(self, Self::InterestButton | Self::DetailsContent | Self::UnknownWebkit(_) | Self::FileSelectorButton | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
 +    }
 +
 +    // pyro: `::slotted()` can be followed by a tree-abiding pseudo-element (CSS Scoping 1 § 3.2.2),
@@ -9386,15 +9385,17 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +                    | Self::Checkmark
 +                    | Self::PickerIcon
 +                    | Self::PickerSelect
++                    | Self::InterestButton
 +                    | Self::ScrollMarkerGroup
 +                    | Self::ScrollMarker
 +            )
 +    }
-+}
-+
-+/// The number of eager pseudo-elements. Keep this in sync with cascade_type.
+ }
+ 
+ /// The number of eager pseudo-elements. Keep this in sync with cascade_type.
+-pub const EAGER_PSEUDO_COUNT: usize = 5;
 +pub const EAGER_PSEUDO_COUNT: usize = 8;
-+
+ 
  impl PseudoElement {
 +    /// Builds the name and classes owned by a generated view-transition box.
 +    pub fn transition_box_argument(name: &str, classes: &[Atom]) -> Option<crate::ArcSlice<Atom>> {
@@ -9447,7 +9448,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Creates a pseudo-element from an eager index.
-@@ -145,8 +423,18 @@
+@@ -145,8 +426,18 @@
      pub fn from_eager_index(i: usize) -> Self {
          const _: () = assert!(EAGER_PSEUDO_COUNT <= (u8::MAX as usize));
          assert!(i < EAGER_PSEUDO_COUNT);
@@ -9467,7 +9468,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          result
      }
  
-@@ -159,7 +447,7 @@
+@@ -159,7 +450,7 @@
      /// Whether this is an unknown ::-webkit- pseudo-element.
      #[inline]
      pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
@@ -9476,7 +9477,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Whether this pseudo-element is the ::marker pseudo.
-@@ -168,6 +456,63 @@
+@@ -168,6 +459,63 @@
          *self == PseudoElement::Marker
      }
  
@@ -9540,7 +9541,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      /// Whether this pseudo-element is the ::selection pseudo.
      #[inline]
      pub fn is_selection(&self) -> bool {
-@@ -249,6 +594,9 @@
+@@ -249,6 +597,9 @@
              | PseudoElement::Before
              | PseudoElement::FirstLetter
              | PseudoElement::FirstLine
@@ -9550,7 +9551,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              | PseudoElement::Selection => PseudoElementCascadeType::Eager,
              PseudoElement::Backdrop
              | PseudoElement::ColorSwatch
-@@ -261,7 +609,36 @@
+@@ -261,7 +612,37 @@
              | PseudoElement::SliderTrack
              | PseudoElement::MozProgressBar
              | PseudoElement::ServoTextControlInnerContainer
@@ -9574,6 +9575,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +            | PseudoElement::ViewTransition | PseudoElement::ViewTransitionGroup(_) | PseudoElement::ViewTransitionGroupChildren(_) | PseudoElement::ViewTransitionPair(_) | PseudoElement::ViewTransitionOld(_) | PseudoElement::ViewTransitionNew(_)
 +            | PseudoElement::PickerSelect
 +            | PseudoElement::PickerIcon
++            | PseudoElement::InterestButton
 +            | PseudoElement::PermissionIcon
 +            | PseudoElement::WebkitSliderThumb
 +            | PseudoElement::WebkitScrollbarThumb
@@ -9588,7 +9590,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              PseudoElement::ServoAnonymousBox
              | PseudoElement::ServoAnonymousTable
              | PseudoElement::ServoAnonymousTableCell
-@@ -292,7 +669,10 @@
+@@ -292,7 +673,10 @@
                  PropertyFlags::APPLIES_TO_MARKER
              },
              PseudoElement::Placeholder => PropertyFlags::APPLIES_TO_PLACEHOLDER,
@@ -9600,7 +9602,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              _ => PropertyFlags::empty(),
          }
      }
-@@ -313,19 +693,22 @@
+@@ -313,19 +697,22 @@
  
      /// Whether this pseudo-element is the ::highlight pseudo.
      pub fn is_highlight(&self) -> bool {
@@ -9626,7 +9628,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Whether this is a highlight pseudo-element that is styled lazily during
-@@ -341,7 +724,10 @@
+@@ -341,7 +728,10 @@
      #[inline]
      pub fn is_element_backed(&self) -> bool {
          use selectors::parser::PseudoElement;
@@ -9637,7 +9639,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              || matches!(
                  self,
                  Self::Placeholder
-@@ -357,6 +743,36 @@
+@@ -357,6 +747,36 @@
      }
  }
  
@@ -9674,7 +9676,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  /// The type used for storing `:lang` arguments.
  pub type Lang = Box<str>;
  
-@@ -364,6 +780,25 @@
+@@ -364,6 +784,25 @@
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToCss, ToShmem)]
  pub struct CustomState(pub AtomIdent);
  
@@ -9700,7 +9702,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  /// A non tree-structural pseudo-class.
  /// See https://drafts.csswg.org/selectors-4/#structural-pseudos
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
-@@ -373,9 +808,16 @@
+@@ -373,9 +812,16 @@
      AnyLink,
      Autofill,
      Checked,
@@ -9717,7 +9719,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      Defined,
      Disabled,
      Enabled,
-@@ -395,9 +837,27 @@
+@@ -395,9 +841,27 @@
      MozMeterSubOptimum,
      MozMeterSubSubOptimum,
      MozTopmostModal,
@@ -9745,7 +9747,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      PlaceholderShown,
      PopoverOpen,
      ReadOnly,
-@@ -405,6 +865,19 @@
+@@ -405,6 +869,19 @@
      Required,
      ServoNonZeroBorder,
      Target,
@@ -9765,7 +9767,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      UserInvalid,
      UserValid,
      Valid,
-@@ -417,14 +890,33 @@
+@@ -417,14 +894,33 @@
          matches!(*self, NonTSPseudoClass::Active | NonTSPseudoClass::Hover)
      }
  
@@ -9800,7 +9802,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      fn visit<V>(&self, _: &mut V) -> bool {
          true
      }
-@@ -438,15 +930,59 @@
+@@ -438,15 +934,59 @@
          use self::NonTSPseudoClass::*;
          if let Lang(ref lang) = *self {
              dest.write_str(":lang(")?;
@@ -9861,7 +9863,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::CustomState(ref state) => {
                  dest.write_str(":state(")?;
                  state.0.to_css(dest)?;
-@@ -471,21 +1007,33 @@
+@@ -471,21 +1011,33 @@
              Self::MozMeterSubOptimum => ":-moz-meter-sub-optimum",
              Self::MozMeterSubSubOptimum => ":-moz-meter-sub-sub-optimum",
              Self::MozTopmostModal => ":-moz-topmost-modal",
@@ -9896,7 +9898,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          })
      }
  }
-@@ -518,20 +1066,38 @@
+@@ -518,20 +1070,38 @@
              Self::MozMeterSubOptimum => ElementState::SUB_OPTIMUM,
              Self::MozMeterSubSubOptimum => ElementState::SUB_SUB_OPTIMUM,
              Self::MozTopmostModal => ElementState::TOPMOST_MODAL,
@@ -9936,7 +9938,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
                  ElementState::empty()
              },
          }
-@@ -567,6 +1133,11 @@
+@@ -567,6 +1137,11 @@
      /// The style of the originating element in order to evaluate @container
      /// size queries affecting pseudo-elements.
      pub originating_element_style: Option<&'a ComputedValues>,
@@ -9948,7 +9950,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  }
  
  impl ::selectors::SelectorImpl for SelectorImpl {
-@@ -620,9 +1191,13 @@
+@@ -620,9 +1195,13 @@
      fn parse_non_ts_pseudo_class(&self, name: &str) -> Result<NonTSPseudoClass, ParseError> {
          let pseudo_class = match_ignore_ascii_case! { &name,
              "active" => NonTSPseudoClass::Active,
@@ -9963,7 +9965,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "default" => NonTSPseudoClass::Default,
              "defined" => NonTSPseudoClass::Defined,
              "disabled" => NonTSPseudoClass::Disabled,
-@@ -640,12 +1215,24 @@
+@@ -640,12 +1219,24 @@
              "open" => NonTSPseudoClass::Open,
              "optional" => NonTSPseudoClass::Optional,
              "out-of-range" => NonTSPseudoClass::OutOfRange,
@@ -9988,7 +9990,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "user-invalid" => NonTSPseudoClass::UserInvalid,
              "user-valid" => NonTSPseudoClass::UserValid,
              "valid" => NonTSPseudoClass::Valid,
-@@ -669,6 +1256,14 @@
+@@ -669,6 +1260,14 @@
                  }
                  NonTSPseudoClass::MozTopmostModal
              },
@@ -10003,7 +10005,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-nonzero-border" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -687,16 +1282,59 @@
+@@ -687,16 +1286,59 @@
          &self,
          name: &str,
          parser: &mut CssParser<'i>,
@@ -10066,7 +10068,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
          };
  
-@@ -714,9 +1352,29 @@
+@@ -714,9 +1356,30 @@
              "first-letter" => FirstLetter,
              "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
              "marker" => Marker,
@@ -10084,6 +10086,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "color-swatch" => ColorSwatch,
 -            "placeholder" => Placeholder,
 +            "picker-icon" => PickerIcon,
++            "interest-button" => InterestButton,
 +            "permission-icon" => PermissionIcon,
 +            "-webkit-slider-thumb" => WebkitSliderThumb,
 +            "-webkit-scrollbar" => WebkitScrollbar,
@@ -10097,7 +10100,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-text-control-inner-container" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-@@ -769,13 +1427,61 @@
+@@ -769,11 +1432,59 @@
                  }
                  ServoTableWrapper
              },
@@ -10118,8 +10121,8 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          };
  
          Ok(pseudo_element)
-     }
- 
++    }
++
 +    // pyro: `::scroll-button(<direction> | *)` (CSS Overflow 5 § 3.2).
 +    fn parse_functional_pseudo_element(
 +        &self,
@@ -10155,11 +10158,9 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +            "right" => ScrollButtonRight,
 +            _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
 +        })
-+    }
-+
-     fn default_namespace(&self) -> Option<Namespace> {
-         self.namespaces.default.as_ref().map(|ns| ns.clone())
      }
+ 
+     fn default_namespace(&self) -> Option<Namespace> {
 diff -ruN a/sharing/checks.rs b/sharing/checks.rs
 --- a/sharing/checks.rs	2026-11-11 19:55:57
 +++ b/sharing/checks.rs	2026-11-23 06:58:46

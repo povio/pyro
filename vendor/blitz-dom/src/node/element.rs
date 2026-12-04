@@ -250,6 +250,7 @@ pub struct ElementData {
     pub after: Option<NodeId>,
     /// pyro: `select::picker-icon` pseudo-element box for `appearance: base-select`.
     pub picker_icon: Option<NodeId>,
+    pub interest_button: Option<NodeId>,
     /// pyro: `select::picker(select)` popover pseudo-element box for open `appearance: base-select`.
     pub picker: Option<NodeId>,
     /// pyro: anonymous label box for a default-button `appearance: base-select`.
@@ -592,6 +593,7 @@ impl Clone for ElementData {
             before: None,
             after: None,
             picker_icon: None,
+            interest_button: None,
             picker: None,
             select_label: None,
             checkmark: None,
@@ -746,6 +748,7 @@ impl ElementData {
             before: None,
             after: None,
             picker_icon: None,
+            interest_button: None,
             picker: None,
             select_label: None,
             checkmark: None,
