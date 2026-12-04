@@ -231,7 +231,7 @@ index f18e40e..3062c6c 100644
          },
  
 diff --git a/src/tree_builder/mod.rs b/src/tree_builder/mod.rs
-index 803a398..04422d1 100644
+index 803a398..7bb52a5 100644
 --- a/src/tree_builder/mod.rs
 +++ b/src/tree_builder/mod.rs
 @@ -88,6 +88,13 @@ pub struct TreeBuilder<Handle, Sink> {
@@ -457,6 +457,18 @@ index 803a398..04422d1 100644
              self.insert_element(
                  PushFlag::NoPush,
                  current_ns,
+@@ -1874,7 +1947,10 @@ where
+     fn unexpected_start_tag_in_foreign_content(&self, tag: Tag) -> ProcessResult<Handle> {
+         self.unexpected(&tag);
+         while !self.current_node_in(|n| {
+-            *n.ns == ns!(html) || mathml_text_integration_point(n) || svg_html_integration_point(n)
++            *n.ns == ns!(html)
++                || mathml_text_integration_point(n)
++                || svg_html_integration_point(n)
++                || self.sink.is_mathml_annotation_xml_integration_point(&self.adjusted_current_node())
+         }) {
+             self.pop();
+         }
 diff --git a/src/tree_builder/rules.rs b/src/tree_builder/rules.rs
 index ed5291c..b91fed4 100644
 --- a/src/tree_builder/rules.rs
@@ -592,3 +604,15 @@ index ed5291c..b91fed4 100644
                          return ProcessResult::Done;
                      }
  
+diff --git a/src/tree_builder/tag_sets.rs b/src/tree_builder/tag_sets.rs
+index 47fece1..a1f244b 100644
+--- a/src/tree_builder/tag_sets.rs
++++ b/src/tree_builder/tag_sets.rs
+@@ -57,6 +57,7 @@ pub(crate) fn default_scope(name: ExpandedName) -> bool {
+     html_default_scope(name)
+         || mathml_text_integration_point(name)
+         || svg_html_integration_point(name)
++        || name == expanded_name!(mathml "annotation-xml")
+ }
+ 
+ declare_tag_set!(pub list_item_scope = [default_scope] + "ol" "ul");

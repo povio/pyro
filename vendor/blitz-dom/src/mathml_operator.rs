@@ -694,6 +694,7 @@ static DICTIONARY: &[(&str, Form, u8, u8, u8)] = &[
     ("\u{223C}", Form::Prefix, 0, 0, 0),
     ("\u{223D}", Form::Infix, 5, 5, 0),
     ("\u{223E}", Form::Infix, 5, 5, 0),
+    ("\u{223F}", Form::Infix, 3, 3, 0),
     ("\u{2240}", Form::Infix, 3, 3, 0),
     ("\u{2241}", Form::Infix, 5, 5, 0),
     ("\u{2242}", Form::Infix, 5, 5, 0),

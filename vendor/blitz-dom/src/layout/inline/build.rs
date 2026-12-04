@@ -2271,8 +2271,19 @@ fn build_inline_layout_with(
                         { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
                     }
                     None => {
+                        let is_mo_minus = node.parent.is_some_and(|p| {
+                            let parent = &nodes[p];
+                            parent.element_data().is_some_and(|e| {
+                                e.name.ns == markup5ever::ns!(mathml) && &*e.name.local == "mo"
+                            }) && parent.text_content().trim() == "-"
+                        });
+                        let content = if is_mo_minus && data.content.trim() == "-" {
+                            "\u{2212}"
+                        } else {
+                            &data.content
+                        };
                         let text =
-                            text_transformer.transform(&data.content, parent_text_transform, builder);
+                            text_transformer.transform(content, parent_text_transform, builder);
                         let before = if hyphenates { word_before(builder.text()) } else { String::new() };
                         let text = hyphenate(&before, text);
                         // pyro: a preserved newline ends the bidi paragraph as a `<br>` does: the

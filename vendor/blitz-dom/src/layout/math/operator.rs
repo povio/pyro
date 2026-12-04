@@ -481,18 +481,26 @@ pub(crate) fn stretch_children(state: &mut LayoutPassState<'_>, metrics: &mut [C
     }
     let mut ascent = 0.0f32;
     let mut descent = 0.0f32;
+    let mut has_non_stretchy = false;
     for (index, child) in metrics.iter().enumerate() {
         if !stretchy.iter().any(|&(i, _)| i == index) {
+            has_non_stretchy = true;
             ascent = ascent.max(child.ascent);
             descent = descent.max(child.descent);
         }
     }
     for &(index, core) in &stretchy {
+        let outer = state.math_stretch.filter(|t| t.core == core && t.inline.is_none());
+        if outer.is_none() && (!has_non_stretchy || (ascent == 0.0 && descent == 0.0)) {
+            continue;
+        }
+        let target_ascent = outer.map_or(ascent, |t| t.ascent.max(ascent));
+        let target_descent = outer.map_or(descent, |t| t.descent.max(descent));
         let id = metrics[index].id;
         if core != id {
             forget_layouts(state, id, core);
         }
-        let previous = state.math_stretch.replace(StretchTarget { core, ascent, descent, inline: None });
+        let previous = state.math_stretch.replace(StretchTarget { core, ascent: target_ascent, descent: target_descent, inline: None });
         metrics[index] = state.measure_math_child(id, Size::NONE);
         state.math_stretch = previous;
     }

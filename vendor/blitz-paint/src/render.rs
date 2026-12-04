@@ -4741,9 +4741,15 @@ impl ElementCx<'_, '_> {
                         _ => continue,
                     },
                 };
+                let is_math_inflow = matches!(
+                    &item,
+                    PositionedLayoutItem::InlineBox(ibox)
+                        if ibox.kind == InlineBoxKind::InFlow
+                            && dom.get_node(NodeId::from_u64(ibox.id)).is_some_and(|n| n.is_mathml_element())
+                );
                 item_index += 1;
                 chain_of(&mut chain, style_index);
-                let on_first_line = first_line.filter(|_| line.text_range().start == 0);
+                let on_first_line = first_line.filter(|_| !is_math_inflow && line.text_range().start == 0);
                 if let Some(first_line) = on_first_line {
                     chain.push((first_line, line.root_style()));
                 }
