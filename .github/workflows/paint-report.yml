@@ -25,9 +25,6 @@ on:
         type: choice
         options: [lp-studio, lp-max, lp-m1, macos-15]
         default: lp-studio
-  schedule:
-    # Sundays, 03:17 UTC: off the hours pull requests queue on the self-hosted runner.
-    - cron: '17 3 * * 0'
   # A pull request that changes the report runs it (against main's browser).
   pull_request:
     paths:

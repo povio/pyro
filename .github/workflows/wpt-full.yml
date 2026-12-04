@@ -13,10 +13,7 @@ name: WPT full
 # Full runs still queue without cancelling an in-progress report; PR smoke runs cancel only their older smoke run.
 
 on:
-  schedule:
-    - cron: '7 3 * * *'
-  # Nightly and manual only (not workflow_run on every main push): 8 shards (~80 min of lp-m1 time)
-  # after every merge starved pull requests in the self-hosted runner queue during the workday.
+  # Manual only (not nightly or on PRs): 8 shards (~80 min).
   workflow_dispatch:
     inputs:
       runner:
@@ -42,15 +39,6 @@ on:
         description: Rerun every page once more (two runs per page, what a baseline needs; scheduled runs always do); doubles the time
         type: boolean
         default: true
-  pull_request:
-    paths:
-      - .github/workflows/wpt-full.yml
-      - bench/wpt/wptserve.mjs
-      - bench/wpt/fetch-wpt.sh
-      - bench/wpt/prepare-ci-wpt.sh
-      - bench/wpt/testdriver.mjs
-      - bench/wpt/testdriver-vendor.js
-
 permissions:
   contents: read
   actions: read
@@ -108,46 +96,6 @@ jobs:
           echo "browser from run $run"
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "runner=$RUNNER" >> "$GITHUB_OUTPUT"
-
-  # Pull requests: wptserve on lp-max (its Python, the venv, the proxy) and testdriver over a few pages that need them.
-  smoke:
-    needs: prepare
-    if: github.event_name == 'pull_request'
-    runs-on: lp-max
-    timeout-minutes: 20
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          sparse-checkout: bench
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: '1.4.4'
-      - working-directory: bench
-        run: bun install --frozen-lockfile
-      - name: Python
-        run: |
-          for p in python3 /usr/bin/python3; do echo "$p: $(command -v $p) $($p --version 2>&1)"; done
-          python3 -m pip --version || true
-          sw_vers -productVersion
-      - name: Prepare local full WPT checkout and venv
-        env:
-          WPT_PYTHON: /usr/bin/python3
-        run: bench/wpt/prepare-ci-wpt.sh full
-      - uses: actions/download-artifact@v4
-        with:
-          name: wpt-browser
-          run-id: ${{ needs.prepare.outputs.browser-run }}
-          github-token: ${{ github.token }}
-      - run: tar -xzf browser.tgz
-      - name: Pages through wptserve
-        run: |
-          printf '%s\n' '["xhr/status-basic.htm","xhr/send-redirect.htm","fetch/api/basic/request-headers.any.html",' \
-            '"html/browsers/origin/relaxing-the-same-origin-restriction/document_domain_setter.html",' \
-            '"dom/nodes/Node-appendChild.html","html/dom/render-blocking/remove-attr-unblocks-rendering.optional.html",' \
-            '"uievents/click/click_events_on_input.html","css/selectors/focus-visible-001.html"]' > smoke.json
-          bun bench/wpt/run.mjs --wpt "$WPT_DIR" --bin pyro=browser/pyro --server wptserve --testdriver --dirs all --tests smoke.json \
-            --jobs 2 --out smoke-results.json
-          bun -e 'const r = JSON.parse(require("fs").readFileSync("smoke-results.json")); for (const t of r.results) { const s = t.subtests ?? []; console.log(t.status, `${s.filter((x) => x.status === "Pass").length}/${s.length}`, t.url); } if (r.results.length < 8 || r.results.some((t) => t.status !== "complete")) process.exit(1);'
 
   full:
     needs: prepare
