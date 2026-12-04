@@ -176,7 +176,7 @@ jobs:
           runner="${RUNNER:-default}"
           if [ "$runner" = default ]; then runner=lp-m1; fi
           if [ "$SUITES" = testharness ] || [ "$SUITES" = crashtest ]; then shards='[]'
-          else shards='[0, 1]'; fi
+          else shards='[0]'; fi
           { echo "runner=$runner"; echo "shards=$shards"; } | tee -a "$GITHUB_OUTPUT"
 
   # The patched JavaScriptCore, built (about 7 minutes) only when neither it nor the browser is cached.
@@ -190,34 +190,51 @@ jobs:
     if: ${{ !cancelled() && !failure() && needs.prepare.outputs.browser-cached != 'true' }}
     # The self-hosted Apple Silicon runner (label lp-m1), as the jsc job.
     runs-on: lp-m1
-    timeout-minutes: 45
+    timeout-minutes: 15
     env:
       JSC_DIR: ${{ needs.prepare.outputs.jsc-dir }}
       # That Mac's newest SDK is one its linker cannot read; see jsc.yml.
       SDKROOT: /Library/Developer/CommandLineTools/SDKs/MacOSX26.5.sdk
     steps:
       - uses: actions/checkout@v6
-      # The patched JavaScriptCore: the jsc job's artifact when it ran, otherwise the Actions cache.
+      # The patched JavaScriptCore: the jsc job's artifact when it ran, otherwise local disk cache or Actions cache.
       - uses: actions/download-artifact@v4
         if: needs.jsc.result == 'success'
         with:
           name: patched-jsc
           path: patched-jsc
+      - name: Restore patched-jsc from local cache
+        id: local-jsc
+        if: runner.environment == 'self-hosted' && needs.jsc.result != 'success'
+        run: |
+          if bench/wpt/local-cache.sh restore jsc "$JSC_DIR" "jsc/$JSC_DIR"; then
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/cache/restore@v4
         env:
           PATH: /usr/bin:/bin:/usr/sbin:/sbin
-        if: needs.jsc.result != 'success'
+        if: needs.jsc.result != 'success' && steps.local-jsc.outputs.hit != 'true'
         with:
           path: jsc/${{ needs.prepare.outputs.jsc-dir }}
           key: patched-jsc-static-macos-arm64-v2-${{ needs.prepare.outputs.jsc-dir }}
           fail-on-cache-miss: true
+      - name: Save patched-jsc to local cache
+        if: runner.environment == 'self-hosted' && steps.local-jsc.outputs.hit != 'true'
+        run: |
+          if [ -d patched-jsc ]; then
+            bench/wpt/local-cache.sh save jsc "$JSC_DIR" patched-jsc
+          elif [ -d "jsc/$JSC_DIR" ]; then
+            bench/wpt/local-cache.sh save jsc "$JSC_DIR" "jsc/$JSC_DIR"
+          fi
       - uses: ./.github/actions/rust-setup
         id: rust
         with:
           cache-key: wpt-registry-macos-arm64
           save-cache: ${{ github.ref == 'refs/heads/main' || startsWith(github.head_ref, 'integration/') }}
       - name: Build the browser against the patched JavaScriptCore
-        timeout-minutes: 35
+        timeout-minutes: 12
         env:
           RUSTC_WRAPPER: sccache
         run: |
@@ -238,6 +255,9 @@ jobs:
           browser/pyro version | grep -q 'fork: true'
           browser/pyro run-js -e 'console.log("ok")' | grep -Fx ok
           tar -czf browser.tgz browser
+          if [ "${RUNNER_ENVIRONMENT:-}" = self-hosted ]; then
+            bench/wpt/local-cache.sh save browser "${{ needs.prepare.outputs.browser-key }}" browser.tgz
+          fi
       # For later runs with the same inputs (pull requests restore their own entries and main's).
       - uses: actions/cache/save@v4
         env:
@@ -325,7 +345,7 @@ jobs:
     needs: [prepare, build]
     if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && inputs.suites != 'reftest' && inputs.suites != 'crashtest' }}
     runs-on: lp-m1
-    timeout-minutes: 25
+    timeout-minutes: 10
     defaults:
       run:
         working-directory: packages/pyro
@@ -334,19 +354,33 @@ jobs:
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.4'
+      - name: Restore browser from local cache
+        id: local-browser
+        if: runner.environment == 'self-hosted'
+        working-directory: ${{ github.workspace }}
+        run: |
+          if bench/wpt/local-cache.sh restore browser "${{ needs.prepare.outputs.browser-key }}" browser.tgz; then
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@v4
-        if: needs.build.result == 'success'
+        if: needs.build.result == 'success' && steps.local-browser.outputs.hit != 'true'
         with:
           name: wpt-browser
           path: ${{ github.workspace }}
       - uses: actions/cache/restore@v4
         env:
           PATH: /usr/bin:/bin:/usr/sbin:/sbin
-        if: needs.build.result != 'success'
+        if: needs.build.result != 'success' && steps.local-browser.outputs.hit != 'true'
         with:
           path: browser.tgz
           key: ${{ needs.prepare.outputs.browser-key }}
           fail-on-cache-miss: true
+      - name: Save browser to local cache
+        if: runner.environment == 'self-hosted' && steps.local-browser.outputs.hit != 'true'
+        working-directory: ${{ github.workspace }}
+        run: bench/wpt/local-cache.sh save browser "${{ needs.prepare.outputs.browser-key }}" browser.tgz
       - name: Unpack the browser
         working-directory: ${{ github.workspace }}
         run: tar -xzf browser.tgz && browser/pyro version
@@ -879,7 +913,7 @@ jobs:
     needs: [prepare, build]
     if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && needs.prepare.outputs.reftest-shards != '[]' }}
     runs-on: ${{ needs.prepare.outputs.reftest-runner }}
-    timeout-minutes: 30
+    timeout-minutes: 12
     strategy:
       fail-fast: false
       matrix:
@@ -912,18 +946,30 @@ jobs:
       - name: Fetch WPT and wptserve's venv
         if: runner.environment == 'github-hosted'
         run: bench/wpt/fetch-wpt.sh --venv wpt
+      - name: Restore browser from local cache
+        id: local-browser
+        if: runner.environment == 'self-hosted'
+        run: |
+          if bench/wpt/local-cache.sh restore browser "${{ needs.prepare.outputs.browser-key }}" browser.tgz; then
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@v4
-        if: needs.build.result == 'success'
+        if: needs.build.result == 'success' && steps.local-browser.outputs.hit != 'true'
         with:
           name: wpt-browser
       - uses: actions/cache/restore@v4
-        if: needs.build.result != 'success'
+        if: needs.build.result != 'success' && steps.local-browser.outputs.hit != 'true'
         env:
           PATH: /usr/bin:/bin:/usr/sbin:/sbin
         with:
           path: browser.tgz
           key: ${{ needs.prepare.outputs.browser-key }}
           fail-on-cache-miss: true
+      - name: Save browser to local cache
+        if: runner.environment == 'self-hosted' && steps.local-browser.outputs.hit != 'true'
+        run: bench/wpt/local-cache.sh save browser "${{ needs.prepare.outputs.browser-key }}" browser.tgz
       - run: tar -xzf browser.tgz
       # Power mode, thermal state, memory pressure, swap and load before, during (every 5 s) and after the shard.
       - name: Machine diagnostics (before)
@@ -1045,7 +1091,7 @@ jobs:
     needs: [prepare, build]
     if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && inputs.suites != 'testharness' && inputs.suites != 'reftest' }}
     runs-on: lp-m1
-    timeout-minutes: 30
+    timeout-minutes: 10
     permissions:
       contents: read
       pull-requests: read # the wpt-accept-loss label
@@ -1063,18 +1109,30 @@ jobs:
         run: bun install --frozen-lockfile
       - name: Prepare local WPT checkout
         run: bench/wpt/prepare-ci-wpt.sh subset
+      - name: Restore browser from local cache
+        id: local-browser
+        if: runner.environment == 'self-hosted'
+        run: |
+          if bench/wpt/local-cache.sh restore browser "${{ needs.prepare.outputs.browser-key }}" browser.tgz; then
+            echo "hit=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "hit=false" >> "$GITHUB_OUTPUT"
+          fi
       - uses: actions/download-artifact@v4
-        if: needs.build.result == 'success'
+        if: needs.build.result == 'success' && steps.local-browser.outputs.hit != 'true'
         with:
           name: wpt-browser
       - uses: actions/cache/restore@v4
-        if: needs.build.result != 'success'
+        if: needs.build.result != 'success' && steps.local-browser.outputs.hit != 'true'
         env:
           PATH: /usr/bin:/bin:/usr/sbin:/sbin
         with:
           path: browser.tgz
           key: ${{ needs.prepare.outputs.browser-key }}
           fail-on-cache-miss: true
+      - name: Save browser to local cache
+        if: runner.environment == 'self-hosted' && steps.local-browser.outputs.hit != 'true'
+        run: bench/wpt/local-cache.sh save browser "${{ needs.prepare.outputs.browser-key }}" browser.tgz
       - run: tar -xzf browser.tgz
       # Discovery, and the runner's guarantees against a broken server (wptserve.test.mjs: pages served as HTTP errors
       # are errors, a run whose wptserve dies fails, a port another server holds is not taken), with this run's
