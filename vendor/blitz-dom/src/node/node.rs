@@ -743,6 +743,20 @@ impl Node {
         let (anchor_x, anchor_y) = self.anchor_scroll_axes.get();
         if anchor_x.is_none() && anchor_y.is_none() { return crate::Point::ZERO; }
         let tree = self.tree();
+        let fixed_to_viewport = |mut cur: Option<NodeId>| -> bool {
+            for _ in 0..tree.len() {
+                let Some(n) = cur.and_then(|id| tree.get(id)) else { break };
+                if n.taffy_position() == taffy::Position::Fixed
+                    && n.containing_block()
+                        .and_then(|cb| tree.get(cb))
+                        .is_some_and(|cb| cb.is_root_element() && !cb.root_contains_fixed())
+                {
+                    return true;
+                }
+                cur = n.containing_block();
+            }
+            false
+        };
         let mut sum = |id: NodeId| {
             let mut offset = crate::Point::ZERO;
             let mut cursor = Some(id);
@@ -778,7 +792,14 @@ impl Node {
                     offset.x += chained.x;
                     offset.y += chained.y;
                 }
-                if node.taffy_position() == taffy::Position::Fixed && node.containing_block().and_then(|cb| tree.get(cb)).is_some_and(|cb| cb.is_root_element() && !cb.root_contains_fixed()) { break; }
+                if node.taffy_position() == taffy::Position::Fixed && node.containing_block().and_then(|cb| tree.get(cb)).is_some_and(|cb| cb.is_root_element() && !cb.root_contains_fixed()) {
+                    if !fixed_to_viewport(Some(self.id)) {
+                        let viewport = scroll(None);
+                        offset.x += viewport.x;
+                        offset.y += viewport.y;
+                    }
+                    break;
+                }
                 cursor = if node.id == id && node.inline_fragment_boxes().is_some() {
                     node.inline_root_ancestor().map(|n| n.id)
                 } else {

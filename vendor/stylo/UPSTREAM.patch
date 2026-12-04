@@ -22629,7 +22629,7 @@ diff -ruN a/values/specified/random.rs b/values/specified/random.rs
  }
 diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
 --- a/values/specified/svg.rs	2026-11-11 19:55:57
-+++ b/values/specified/svg.rs	2026-12-02 14:39:05
++++ b/values/specified/svg.rs	2026-12-04 18:55:07
 @@ -13,7 +13,8 @@
  use crate::values::specified::SVGPathData;
  use crate::values::specified::color::Color;
@@ -22640,7 +22640,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
  use cssparser::{Parser, Token};
  use std::fmt::{self, Write};
  use style_traits::{CommaWithSpace, CssWriter, ParseError, Separator};
-@@ -22,14 +23,106 @@
+@@ -22,14 +23,108 @@
  /// Specified SVG Paint value
  pub type SVGPaint = generic::GenericSVGPaint<Color, SpecifiedUrl>;
  
@@ -22661,7 +22661,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
 +        match self {
 +            Self::LengthPercentage(lp) => lp.to_computed_value(context),
 +            Self::Number(n) => {
-+                let px = n.to_computed_value(context).0.max(0.0);
++                let px = context.builder.effective_zoom.zoom(n.to_computed_value(context).0.max(0.0));
 +                crate::values::generics::NonNegative(
 +                    computed::LengthPercentage::new_length(computed::CSSPixelLength::new(px)),
 +                )
@@ -22693,7 +22693,9 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
 +        match self {
 +            Self::LengthPercentage(lp) => generic::SVGLength::LengthPercentage(lp.to_computed_value(context)),
 +            Self::Number(n) => generic::SVGLength::LengthPercentage(
-+                computed::LengthPercentage::new_length(computed::CSSPixelLength::new(n.to_computed_value(context))),
++                computed::LengthPercentage::new_length(computed::CSSPixelLength::new(
++                    context.builder.effective_zoom.zoom(n.to_computed_value(context)),
++                )),
 +            ),
 +            Self::ContextValue => generic::SVGLength::ContextValue,
 +        }
@@ -22718,7 +22720,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
 +    /// `context-value`
 +    ContextValue,
 +}
- 
++
 +impl ToComputedValue for SVGWidth {
 +    type ComputedValue = computed::SVGWidth;
 +
@@ -22726,7 +22728,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
 +        match self {
 +            Self::LengthPercentage(lp) => generic::SVGLength::LengthPercentage(lp.to_computed_value(context)),
 +            Self::Number(n) => {
-+                let px = n.to_computed_value(context).0.max(0.0);
++                let px = context.builder.effective_zoom.zoom(n.to_computed_value(context).0.max(0.0));
 +                generic::SVGLength::LengthPercentage(crate::values::generics::NonNegative(
 +                    computed::LengthPercentage::new_length(computed::CSSPixelLength::new(px)),
 +                ))
@@ -22742,7 +22744,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
 +        }
 +    }
 +}
-+
+ 
  /// [ <length> | <percentage> | <number> ]# | context-value
 -pub type SVGStrokeDashArray = generic::GenericSVGStrokeDashArray<NonNegativeLengthPercentage>;
 +pub type SVGStrokeDashArray =
@@ -22750,7 +22752,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
  
  /// Whether the `context-value` value is enabled.
  pub fn is_context_value_enabled() -> bool {
-@@ -37,18 +130,21 @@
+@@ -37,18 +132,21 @@
  }
  
  macro_rules! parse_svg_length {
@@ -22776,7 +22778,7 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
                      },
                  }
              }
-@@ -56,14 +152,18 @@
+@@ -56,14 +154,18 @@
      };
  }
  

@@ -211,6 +211,8 @@ struct Writer<'a> {
     in_use_shadow: usize,
     /// `<use>` `width`/`height` overrides passed down to a direct `<symbol>` or `<svg>` shadow child.
     use_size_override: Option<(Option<String>, Option<String>)>,
+    /// CSS declarations from `<text>::first-letter` to wrap the first letter in `<tspan>`.
+    pending_first_letter: Option<String>,
 }
 
 /// The side, in pixels, of the stand-in image a `<foreignObject>` is drawn as (see
@@ -494,6 +496,7 @@ fn svg_source_at(root: &Node, nesting: usize) -> String {
         typed_masks: Vec::new(),
         in_use_shadow: 0,
         use_size_override: None,
+        pending_first_letter: None,
     };
     writer.write_node(root, nesting);
     if !writer.needs_boxes {
@@ -689,7 +692,7 @@ fn local_urls(value: &str) -> String {
             out.push_str(&rest[start..]);
             return out;
         };
-        let inner = after[..end].trim().trim_matches(|c| c == '"' || c == '\'');
+        let inner = after[..end].trim().trim_matches(|c| c == '"' || c == '\'').trim();
         match inner.rfind('#') {
             Some(hash) => {
                 out.push_str("url(#");
@@ -967,10 +970,35 @@ fn url_fragment(value: &str) -> Option<String> {
     (!fragment.is_empty()).then(|| fragment.to_string())
 }
 
+/// Whether a `<mask>` element (or an SVG ancestor of it, excluding `<defs>`) has `display: none`.
+fn is_display_none_svg_mask(mask: &Node) -> bool {
+    let tree = mask.tree();
+    let mut cur = Some(mask.id);
+    while let Some(id) = cur {
+        let n = &tree[id];
+        if let Some(data) = n.element_data() {
+            if data.name.ns == ns!(svg) {
+                let tag: &str = data.name.local.as_ref();
+                if tag != "defs" && n.primary_styles().is_some_and(|s| s.clone_display().is_none()) {
+                    return true;
+                }
+                if tag == "svg"
+                    && n.parent
+                        .is_some_and(|p| tree[p].element_data().is_none_or(|e| e.name.ns != ns!(svg)))
+                {
+                    break;
+                }
+            }
+        }
+        cur = n.parent;
+    }
+    false
+}
+
 /// pyro: whether the first element with the id `id` (in tree order, as `getElementById` finds it)
 /// of the node tree `node` is in (the document's, or a shadow tree: ids are scoped to their tree)
-/// is an SVG `<mask>`.
-fn is_document_svg_mask(node: &Node, id: &str) -> bool {
+/// is an SVG `<mask>` (returning `Some(display_none)` if found, `None` otherwise).
+fn document_svg_mask_state(node: &Node, id: &str) -> Option<bool> {
     let tree = node.tree();
     let scope = node.containing_shadow_host_id();
     let mut top = node;
@@ -981,12 +1009,13 @@ fn is_document_svg_mask(node: &Node, id: &str) -> bool {
     while let Some(node) = stack.pop() {
         if let Some(data) = node.element_data() {
             if data.attr(local_name!("id")) == Some(id) && node.containing_shadow_host_id() == scope {
-                return data.name.ns == ns!(svg) && &*data.name.local == "mask";
+                return (data.name.ns == ns!(svg) && &*data.name.local == "mask")
+                    .then(|| is_display_none_svg_mask(node));
             }
         }
         stack.extend(node.children.iter().rev().map(|&child| &tree[child]));
     }
-    false
+    None
 }
 
 /// Whether `value` is a transform list as SVG's grammar has it (and Chromium's parser): what
@@ -1031,6 +1060,24 @@ fn parse_path_prefix(d: &str) -> kurbo::BezPath {
         }
     }
     path
+}
+
+/// Reverses both subpath order and each subpath's direction (SVG 2 `<textPath side="right">`).
+fn reverse_bez_path(path: &kurbo::BezPath) -> kurbo::BezPath {
+    let mut subpaths: Vec<kurbo::BezPath> = Vec::new();
+    for el in path.elements() {
+        if matches!(el, kurbo::PathEl::MoveTo(_)) || subpaths.is_empty() {
+            subpaths.push(kurbo::BezPath::new());
+        }
+        if let Some(last) = subpaths.last_mut() {
+            last.push(*el);
+        }
+    }
+    let mut out = kurbo::BezPath::new();
+    for sub in subpaths.into_iter().rev() {
+        out.extend(sub.reverse_subpaths().elements().iter().copied());
+    }
+    out
 }
 
 /// The length of an ellipse as usvg draws it: four quarter arcs, each as cubic curves.
@@ -1103,7 +1150,22 @@ fn shape_length(data: &ElementData) -> Option<f64> {
 /// ("a scaling factor of infinity"). `None` without a valid (not negative) one, or when the
 /// shape's length is not known.
 fn path_length_scale(data: &ElementData) -> Option<f64> {
-    let declared: f64 = data.attr(markup5ever::LocalName::from("pathLength"))?.trim().parse().ok()?;
+    let declared: f64 = data
+        .attr(markup5ever::LocalName::from("pathLength"))
+        .and_then(|s| s.trim().parse().ok())
+        .or_else(|| {
+            data.attr(local_name!("style")).and_then(|style| {
+                style.split(';').rev().find_map(|decl| {
+                    let (name, val) = decl.split_once(':')?;
+                    if name.trim().eq_ignore_ascii_case("path-length") {
+                        let v = val.trim();
+                        v.strip_suffix("px").unwrap_or(v).trim().parse::<f64>().ok()
+                    } else {
+                        None
+                    }
+                })
+            })
+        })?;
     if !declared.is_finite() || declared < 0.0 {
         return None;
     }
@@ -1332,18 +1394,33 @@ impl<'a> Writer<'a> {
         out
     }
 
-    /// A `<path>` of the data of a `<textPath path="...">` in `defs` (SVG 2 text.html
-    /// #TextPathElementPathAttribute: the data is the path the text follows, whatever its
-    /// `href` names; usvg reads `href` only), as the id `textPath` takes for its `href`. Path
-    /// data is used up to its first error (paths.html#PathDataErrorHandling); data with no valid
-    /// segment (empty, blank, `Invalid path`) is no path: `None`, and the `href` is used.
-    fn text_path_definition(&mut self, path: &str) -> Option<String> {
-        let path = parse_path_prefix(path);
+    /// A `<path>` of the data of a `<textPath path="...">` (or reversed `<textPath side="right">`)
+    /// in `defs` (SVG 2 text.html#TextPathElementPathAttribute / #TextPathElementSideAttribute:
+    /// usvg reads `href` only). Path data is used up to its first error (paths.html#PathDataErrorHandling);
+    /// data with no valid segment (empty, blank, `Invalid path`) is no path: `None`, and the `href` is used.
+    fn text_path_definition(&mut self, path: &str, reverse: bool, extra_attrs: Option<(&str, Option<&str>)>) -> Option<String> {
+        let mut path = parse_path_prefix(path);
         if path.elements().is_empty() {
             return None;
         }
+        if reverse {
+            path = reverse_bez_path(&path);
+        }
         let id = self.new_id("textpath");
-        let _ = write!(self.defs, "<path id=\"{id}\" d=\"{}\"/>", path.to_svg());
+        let _ = write!(self.defs, "<path id=\"{id}\" d=\"{}\"", path.to_svg());
+        if let Some((transform, path_length)) = extra_attrs {
+            if !transform.is_empty() {
+                self.defs.push_str(" transform=\"");
+                encode_quoted_attribute_to_string(transform, &mut self.defs);
+                self.defs.push('"');
+            }
+            if let Some(pl) = path_length {
+                self.defs.push_str(" pathLength=\"");
+                encode_quoted_attribute_to_string(pl, &mut self.defs);
+                self.defs.push('"');
+            }
+        }
+        self.defs.push_str("/>");
         Some(id)
     }
 
@@ -1410,7 +1487,23 @@ impl<'a> Writer<'a> {
                         let _ = encode_text_to_string(&content[to.max(from)..], &mut self.out);
                     }
                     None => {
-                        let _ = encode_text_to_string(transformed.as_ref(), &mut self.out);
+                        let content = transformed.as_ref();
+                        if in_text(node)
+                            && self.pending_first_letter.is_some()
+                            && let Some((idx, ch)) = content.char_indices().find(|(_, c)| !c.is_whitespace())
+                            && let Some(fl_style) = self.pending_first_letter.take()
+                        {
+                            let end = idx + ch.len_utf8();
+                            let _ = encode_text_to_string(&content[..idx], &mut self.out);
+                            self.out.push_str("<tspan style=\"");
+                            encode_quoted_attribute_to_string(&fl_style, &mut self.out);
+                            self.out.push_str("\">");
+                            let _ = encode_text_to_string(&content[idx..end], &mut self.out);
+                            self.out.push_str("</tspan>");
+                            let _ = encode_text_to_string(&content[end..], &mut self.out);
+                        } else {
+                            let _ = encode_text_to_string(content, &mut self.out);
+                        }
                     }
                 }
             }
@@ -1544,12 +1637,16 @@ impl<'a> Writer<'a> {
         // Also inherit the `<symbol>`'s `width`/`height` attributes when `<use>` omits them,
         // since usvg otherwise sizes `<use>` to 100% of the viewport instead of the symbol's box.
         let mut use_symbol_size: (Option<String>, Option<String>) = (None, None);
+        let mut use_target_color: Option<String> = None;
         if is_svg && !is_root && tag == "use" {
             let href = data.attr(local_name!("href")).or_else(|| {
                 data.attrs().iter().find(|a| &*a.name.local == "href").map(|a| a.value.as_str())
             });
             if let Some(fragment) = href.and_then(|h| h.trim().strip_prefix('#')) {
                 if let Some(target) = self.element_node(fragment) {
+                    if !expand_use_shadow {
+                        use_target_color = target.primary_styles().map(|s| s.clone_color().to_css_string());
+                    }
                     if let Some(sym) = target.element_data().filter(|e| e.name.ns == ns!(svg) && &*e.name.local == "symbol") {
                         if target.primary_styles().is_some_and(|s| s.clone_display().is_none()) {
                             return;
@@ -1766,9 +1863,11 @@ impl<'a> Writer<'a> {
             if !is_root && tag == "svg" {
                 use style::values::computed::Overflow;
                 let bx = style.get_box();
-                let clips = matches!(bx.overflow_x, Overflow::Clip | Overflow::Hidden | Overflow::Scroll)
-                    || matches!(bx.overflow_y, Overflow::Clip | Overflow::Hidden | Overflow::Scroll);
-                if matches!(bx.overflow_x, Overflow::Clip) || matches!(bx.overflow_y, Overflow::Clip) {
+                let clips = matches!(bx.overflow_x, Overflow::Clip | Overflow::Hidden | Overflow::Scroll | Overflow::Auto)
+                    || matches!(bx.overflow_y, Overflow::Clip | Overflow::Hidden | Overflow::Scroll | Overflow::Auto);
+                if matches!(bx.overflow_x, Overflow::Clip | Overflow::Auto)
+                    || matches!(bx.overflow_y, Overflow::Clip | Overflow::Auto)
+                {
                     rewrites.push(Rewrite { name: "overflow", value: Some("hidden".into()), in_style: true });
                 }
                 if clips {
@@ -2085,17 +2184,23 @@ impl<'a> Writer<'a> {
             && data.attr(markup5ever::LocalName::from("viewBox")).is_some_and(is_degenerate_view_box);
         let disabled = disabled || invalid_server;
         let mut style_attr = None;
+        let side_right = is_svg
+            && tag == "textPath"
+            && data
+                .attr(markup5ever::LocalName::from("side"))
+                .is_some_and(|v| v.trim().eq_ignore_ascii_case("right"));
         // `<textPath path>` is written as the `href` of a path of its data.
-        let text_path = match data.attr(markup5ever::LocalName::from("path")) {
-            Some(path) if is_svg && tag == "textPath" => self.text_path_definition(path),
+        let mut text_path = match data.attr(markup5ever::LocalName::from("path")) {
+            Some(path) if is_svg && tag == "textPath" => self.text_path_definition(path, side_right, None),
             _ => None,
         };
+        let inline_text_path = text_path.is_some();
         // A `startOffset` that is a distance is in the units `pathLength` gives the path the text
         // follows (SVG 2 text.html#TextPathElementStartOffsetAttribute), which usvg does not
         // scale; one along inline `path` data is not (that data has no `pathLength`).
         if is_svg
             && tag == "textPath"
-            && text_path.is_none()
+            && !inline_text_path
             && let Some(offset) = data
                 .attr(markup5ever::LocalName::from("startOffset"))
                 .map(str::trim)
@@ -2117,6 +2222,24 @@ impl<'a> Writer<'a> {
             };
             rewrites.push(Rewrite { name: "startOffset", value: Some(num(scaled)), in_style: false });
         }
+        if is_svg
+            && tag == "textPath"
+            && side_right
+            && text_path.is_none()
+            && let Some(href) = data
+                .attr(local_name!("href"))
+                .or_else(|| data.attrs().iter().find(|a| &*a.name.local == "href").map(|a| a.value.as_str()))
+            && let Some(id) = href.trim().strip_prefix('#')
+            && let Some(target) = self.element_node(id)
+            && let Some(target_data) = target.element_data()
+            && target_data.name.ns == ns!(svg)
+            && &*target_data.name.local == "path"
+            && let Some(d) = target_data.attr(local_name!("d"))
+        {
+            let transform = target_data.attr(local_name!("transform")).unwrap_or("");
+            let path_length = target_data.attr(markup5ever::LocalName::from("pathLength"));
+            text_path = self.text_path_definition(d, true, Some((transform, path_length)));
+        }
         if foreign_object {
             // pyro: `<foreignObject visibility="hidden">` still paints `visibility: visible` HTML
             // descendants (SVG 2 / CSS Display); keep the stand-in `<image>` visible to usvg so
@@ -2134,8 +2257,8 @@ impl<'a> Writer<'a> {
                 self.write_attr(&attr.name, &safe, None);
                 continue;
             }
-            if is_svg && local == "href" && attr.value.starts_with('#') && (attr.value.contains('%') || attr.value.bytes().any(|b| b.is_ascii_whitespace())) {
-                let decoded = percent_decode_fragment(&attr.value[1..]);
+            if is_svg && local == "href" && attr.value.trim().starts_with('#') && (attr.value.contains('%') || attr.value.bytes().any(|b| b.is_ascii_whitespace())) {
+                let decoded = percent_decode_fragment(attr.value.trim().strip_prefix('#').unwrap_or(""));
                 let safe = format!("#{}", usvg_safe_id(&decoded));
                 self.write_attr(&attr.name, &safe, None);
                 continue;
@@ -2221,6 +2344,14 @@ impl<'a> Writer<'a> {
             // (canonicalizing case for usvg) instead of baking the container's own `color` so
             // descendants with their own `color` resolve the inherited fallback properly.
             let attr_cc = if is_svg
+                && attr.name.ns == ns!()
+                && matches!(local, "fill" | "stroke")
+                && orig_tag == "use"
+                && !expand_use_shadow
+                && use_target_color.is_some()
+            {
+                use_target_color.as_deref()
+            } else if is_svg
                 && attr.name.ns == ns!()
                 && matches!(local, "fill" | "stroke")
                 && matches!(tag, "g" | "svg" | "use" | "a" | "symbol" | "switch" | "defs" | "marker" | "pattern" | "mask" | "clipPath" | "text" | "tspan")
@@ -2362,8 +2493,70 @@ impl<'a> Writer<'a> {
                 }
                 self.in_use_shadow -= 1;
             } else {
-                for &child_id in &node.children {
-                    self.write_node(&node.tree()[child_id], nesting + 1);
+                let prev_fl = if is_svg && tag == "text" {
+                    let fl = self.guard.as_ref().and_then(|guard| {
+                        let stylo_data = node.try_stylo_element_data()?.get()?;
+                        let fl_style = stylo_data
+                            .styles
+                            .pseudos
+                            .get(&style::selector_parser::PseudoElement::FirstLetter)?;
+                        let fl_author = author_longhands(fl_style, guard);
+                        let mut fl_decls = String::new();
+                        for &(id, name) in STYLE_PROPERTIES {
+                            if fl_author.contains(&id) {
+                                let val = computed_value(fl_style, id);
+                                let _ = write!(fl_decls, "{name}:{val};");
+                            }
+                        }
+                        (!fl_decls.is_empty()).then_some(fl_decls)
+                    });
+                    Some(std::mem::replace(&mut self.pending_first_letter, fl))
+                } else {
+                    None
+                };
+                if is_svg
+                    && tag == "text"
+                    && let Some(ref style) = styles
+                    && style.get_inherited_text().white_space_collapse != style::computed_values::white_space_collapse::T::Collapse
+                    && node.children.len() == 1
+                    && let Some(NodeData::Text(text_data)) = Some(&node.tree()[node.children[0]].data)
+                    && text_data.content.contains('\n')
+                {
+                    let zoom = f64::from(style.effective_zoom.value());
+                    let font_size = f64::from(style.get_font().font_size.used_size().px()) / zoom;
+                    let line_step = font_size * 1.25;
+                    let parse_num = |name: &str| -> f64 {
+                        data.attr(markup5ever::LocalName::from(name))
+                            .and_then(|v| v.split(|c: char| c == ',' || c.is_ascii_whitespace()).next())
+                            .and_then(|v| v.trim().strip_suffix("px").unwrap_or(v.trim()).parse::<f64>().ok())
+                            .unwrap_or(0.0)
+                    };
+                    let base_x = parse_num("x");
+                    let base_y = parse_num("y");
+                    let vertical = style.get_inherited_box().writing_mode != style::computed_values::writing_mode::T::HorizontalTb;
+                    let collapse_spaces = matches!(
+                        style.get_inherited_text().white_space_collapse,
+                        style::computed_values::white_space_collapse::T::PreserveBreaks
+                    );
+                    for (i, raw_line) in text_data.content.split('\n').enumerate() {
+                        let line = if collapse_spaces {
+                            raw_line.split_ascii_whitespace().collect::<Vec<_>>().join(" ")
+                        } else {
+                            raw_line.to_string()
+                        };
+                        let lx = if vertical { base_x - (i as f64) * line_step } else { base_x };
+                        let ly = if vertical { base_y } else { base_y + (i as f64) * line_step };
+                        let _ = write!(self.out, "<tspan x=\"{}\" y=\"{}\">", num(lx), num(ly));
+                        let _ = encode_text_to_string(&line, &mut self.out);
+                        self.out.push_str("</tspan>");
+                    }
+                } else {
+                    for &child_id in &node.children {
+                        self.write_node(&node.tree()[child_id], nesting + 1);
+                    }
+                }
+                if let Some(prev) = prev_fl {
+                    self.pending_first_letter = prev;
                 }
             }
             if use_translate.is_some() {
@@ -3670,18 +3863,22 @@ impl<'a> Writer<'a> {
             return false;
         }
         let mode = |i: usize| *cyclic(&svg.mask_mode.0, i);
-        // A reference to one `<mask>` of this `<svg>`: usvg's `mask`.
-        let local_mask = |this: &mut Self, image: &GenericImage<_, _, _, _, _, _>| -> Option<String> {
+        // A reference to one `<mask>` of this `<svg>`: usvg's `mask`, returning `Some((id, display_none))`.
+        let local_mask = |this: &mut Self, image: &GenericImage<_, _, _, _, _, _>| -> Option<(String, bool)> {
             let GenericImage::Url(_) = image else {
                 return None;
             };
             let fragment = url_fragment(&local_urls(&image.to_css_string()))?;
-            (this.element_named(&fragment) == Some("mask")).then_some(fragment)
+            let target = this.element_node(&fragment)?;
+            let is_mask = target
+                .element_data()
+                .is_some_and(|e| e.name.ns == ns!(svg) && &*e.name.local == "mask");
+            is_mask.then(|| (fragment, is_display_none_svg_mask(target)))
         };
         // One such reference is usvg's own `mask`, whose region keeps a stroke past the fill box
         // (a `mask-mode` other than `match-source` is not applied to a `<mask>` either way).
         if let [image] = &images[..] {
-            if local_mask(self, image).is_some() {
+            if local_mask(self, image).is_some_and(|(_, display_none)| !display_none) {
                 return false;
             }
         }
@@ -3712,9 +3909,22 @@ impl<'a> Writer<'a> {
                         || !self.root.tree().base_url.is_empty()
                             && crate::document::without_fragment(url) == self.root.tree().base_url;
                     url_fragment(&css)
-                        .filter(|fragment| !loaded && this_document && is_document_svg_mask(self.root, fragment))
+                        .filter(|_| !loaded && this_document)
+                        .and_then(|fragment| document_svg_mask_state(self.root, &fragment).map(|dn| (fragment, dn)))
                 }) {
-                    Some(fragment) => LayerSource::Mask(fragment),
+                    Some((_, true)) => {
+                        // A `display: none` `<mask>` is disabled (not applied).
+                        if images.len() == 1 {
+                            rewrites.push(Rewrite {
+                                name: "mask",
+                                value: None,
+                                in_style: false,
+                            });
+                            return true;
+                        }
+                        continue;
+                    }
+                    Some((fragment, false)) => LayerSource::Mask(fragment),
                     None => match data.mask_images.get(i).and_then(Option::as_ref) {
                         Some(resource) if resource.status == Status::Ok => match &resource.image {
                             ImageData::Svg(loaded) => match &loaded.source {
@@ -3744,6 +3954,16 @@ impl<'a> Writer<'a> {
                             ImageData::None => LayerSource::None,
                             ImageData::Raster(_) => return false,
                         },
+                        // A local fragment `#id` that does not exist in this document is equivalent
+                        // to transparent black (nothing displayed), per CSS Masking 1 § 7.2.
+                        _ if {
+                            let css = image.to_css_string();
+                            let url = css.trim().strip_prefix("url(").and_then(|u| u.strip_suffix(')')).unwrap_or("");
+                            let url = url.trim().trim_matches(|c| c == '"' || c == '\'');
+                            url.starts_with('#')
+                                || (!self.root.tree().base_url.is_empty()
+                                    && crate::document::without_fragment(url) == self.root.tree().base_url)
+                        } => LayerSource::None,
                         // An image that failed to load (or has not loaded) is a transparent layer;
                         // as the only layer, it leaves the element unmasked, as in Chromium (WPT
                         // `bad-mask-image-svg-2` with one, `bad-mask-image-svg` with two).

@@ -79,12 +79,21 @@ pub fn resolve_transform(
 /// matrix's numbers are not lengths, so they stay as written (`getComputedStyle` and
 /// interpolation read them so) and are scaled here, where the matrix is resolved. Borrowed
 /// unless there is a matrix to scale.
-fn zoomed_transform_list(box_styles: &BoxStyleStruct, zoom: f32) -> std::borrow::Cow<'_, style::values::computed::Transform> {
+fn zoom_transform_inner(
+    list: &style::values::computed::Transform,
+    zoom: f32,
+) -> Option<style::values::computed::Transform> {
     use style::values::generics::transform::{GenericTransform, GenericTransformOperation as Op};
-    let list = &box_styles.transform;
-    if zoom == 1.0 || !list.0.iter().any(|op| matches!(op, Op::Matrix(_) | Op::Matrix3D(_))) {
-        return std::borrow::Cow::Borrowed(list);
+    let has_matrix = |op: &Op<_, _, _, _, _>| {
+        matches!(
+            op,
+            Op::Matrix(_) | Op::Matrix3D(_) | Op::InterpolateMatrix { .. } | Op::AccumulateMatrix { .. }
+        )
+    };
+    if !list.0.iter().any(has_matrix) {
+        return None;
     }
+    let mut changed = false;
     let ops: Vec<_> = list
         .0
         .iter()
@@ -93,18 +102,63 @@ fn zoomed_transform_list(box_styles: &BoxStyleStruct, zoom: f32) -> std::borrow:
             Op::Matrix(mut m) => {
                 m.e *= zoom;
                 m.f *= zoom;
+                changed = true;
                 Op::Matrix(m)
             }
             Op::Matrix3D(mut m) => {
                 m.m41 *= zoom;
                 m.m42 *= zoom;
                 m.m43 *= zoom;
+                changed = true;
                 Op::Matrix3D(m)
+            }
+            Op::InterpolateMatrix {
+                from_list,
+                to_list,
+                progress,
+            } => {
+                let from = zoom_transform_inner(&from_list, zoom);
+                let to = zoom_transform_inner(&to_list, zoom);
+                if from.is_some() || to.is_some() {
+                    changed = true;
+                }
+                Op::InterpolateMatrix {
+                    from_list: from.unwrap_or(from_list),
+                    to_list: to.unwrap_or(to_list),
+                    progress,
+                }
+            }
+            Op::AccumulateMatrix {
+                from_list,
+                to_list,
+                count,
+            } => {
+                let from = zoom_transform_inner(&from_list, zoom);
+                let to = zoom_transform_inner(&to_list, zoom);
+                if from.is_some() || to.is_some() {
+                    changed = true;
+                }
+                Op::AccumulateMatrix {
+                    from_list: from.unwrap_or(from_list),
+                    to_list: to.unwrap_or(to_list),
+                    count,
+                }
             }
             other => other,
         })
         .collect();
-    std::borrow::Cow::Owned(GenericTransform(ops.into()))
+    changed.then(|| GenericTransform(ops.into()))
+}
+
+fn zoomed_transform_list(box_styles: &BoxStyleStruct, zoom: f32) -> std::borrow::Cow<'_, style::values::computed::Transform> {
+    let list = &box_styles.transform;
+    if zoom == 1.0 {
+        return std::borrow::Cow::Borrowed(list);
+    }
+    match zoom_transform_inner(list, zoom) {
+        Some(zoomed) => std::borrow::Cow::Owned(zoomed),
+        None => std::borrow::Cow::Borrowed(list),
+    }
 }
 
 /// pyro: [`resolve_transform`] for an element whose effective `zoom` is `zoom`.

@@ -6796,10 +6796,35 @@ impl Layout {
         if !self.is_visible(dom, el) {
             return Vec::new();
         }
+        // pyro: a `position: fixed` element whose containing block is the viewport (or a
+        // descendant of one) does not move with ancestor scroll containers, and only moves with
+        // viewport scroll on axes where it is anchor-scrolled to a viewport-scrolling anchor
+        // (WPT css-anchor-position `scroll-to-anchored-fixed-*`).
+        let fixed_to_viewport = {
+            let mut found = None;
+            let mut cur = Some(el);
+            while let Some(n) = cur {
+                if self.is_root_container(dom, n) {
+                    break;
+                }
+                if self.position_of(dom, n) == Position::Fixed
+                    && dom.check(n).ok().is_some_and(|idx| !self.has_fixed_containing_block(dom, idx))
+                {
+                    found = Some(n);
+                    break;
+                }
+                cur = dom.parent_element(n).ok().flatten();
+            }
+            found
+        };
         let mut moved = Vec::new();
-        let mut parent = dom.parent_element(el).ok().flatten();
+        let mut parent = if fixed_to_viewport == Some(el) {
+            None
+        } else {
+            dom.parent_element(el).ok().flatten()
+        };
         while let Some(node) = parent {
-            if self.is_root_container(dom, node) {
+            if self.is_root_container(dom, node) || fixed_to_viewport == Some(node) {
                 break;
             }
             // pyro: an `overflow: hidden` axis too (Chromium's focus scrolls it; WPT css-contain
@@ -6859,15 +6884,33 @@ impl Layout {
             }
             parent = dom.parent_element(node).ok().flatten();
         }
-        let target = self.scroll_margin_rect(dom, el);
-        let root = dom.document_element(self.document()).ok().flatten();
-        let alignment = RevealAlignment::Logical { block: ScrollAlign::Nearest, inline: ScrollAlign::Nearest };
-        let [pad_left, pad_top, pad_right, pad_bottom] =
-            self.reveal_scroll_padding(dom, alignment, root, self.inner_width() as f64, self.inner_height() as f64);
-        let left = focus_scroll_offset(target.left(), target.width, self.inner_width() as f64, self.window_scroll.0 as i64, pad_left, pad_right);
-        let top = focus_scroll_offset(target.top(), target.height, self.inner_height() as f64, self.window_scroll.1 as i64, pad_top, pad_bottom);
-        if self.window_scroll_to(dom, left, top) {
-            moved.push(ScrollTarget::Viewport);
+        let (scroll_vp_x, scroll_vp_y) = if let Some(fixed) = fixed_to_viewport {
+            self.external.as_ref().map_or((false, false), |source| {
+                let (dx, dy) = source.anchor_scroll_shift(
+                    crate::snapshot::render_key(fixed),
+                    &|key| if key.is_none() { (1.0, 1.0) } else { (0.0, 0.0) },
+                    &|_| (0.0, 0.0),
+                );
+                (dx != 0.0, dy != 0.0)
+            })
+        } else {
+            (true, true)
+        };
+        if scroll_vp_x || scroll_vp_y {
+            let target = self.scroll_margin_rect(dom, el);
+            let root = dom.document_element(self.document()).ok().flatten();
+            let alignment = RevealAlignment::Logical { block: ScrollAlign::Nearest, inline: ScrollAlign::Nearest };
+            let [pad_left, pad_top, pad_right, pad_bottom] =
+                self.reveal_scroll_padding(dom, alignment, root, self.inner_width() as f64, self.inner_height() as f64);
+            let left = scroll_vp_x
+                .then(|| focus_scroll_offset(target.left(), target.width, self.inner_width() as f64, self.window_scroll.0 as i64, pad_left, pad_right))
+                .flatten();
+            let top = scroll_vp_y
+                .then(|| focus_scroll_offset(target.top(), target.height, self.inner_height() as f64, self.window_scroll.1 as i64, pad_top, pad_bottom))
+                .flatten();
+            if self.window_scroll_to(dom, left, top) {
+                moved.push(ScrollTarget::Viewport);
+            }
         }
         moved
     }

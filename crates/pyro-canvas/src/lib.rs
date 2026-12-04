@@ -555,7 +555,7 @@ impl Surface {
         let [a, b, cc, d, _, _] = state.transform.as_coeffs();
         let linear_ctm = Affine::new([a, b, cc, d, 0.0, 0.0]);
         let mut ctx_filter = state.filter.cloned();
-        let mut draw_alpha = state.alpha;
+        let draw_alpha = state.alpha;
         if let Some(render) = FILTER_RENDERER.get() {
             if let Some(lf) = layer_filter {
                 let mut lf = lf.clone();
@@ -1588,6 +1588,60 @@ fn emit(
     }
 }
 
+/// Sample one non-sRGB gradient segment `[o0, o0 + span]` into sRGB stops with bounded
+/// adaptive subdivision so degenerate or NaN-error hue transitions always terminate.
+fn sample_gradient_segment(
+    c0: Color,
+    c1: Color,
+    cs: peniko::color::ColorSpaceTag,
+    hue_direction: peniko::color::HueDirection,
+    o0: f32,
+    span: f32,
+) -> Vec<(f32, Color)> {
+    use peniko::color::{AlphaColor, DynamicColor};
+    let clamp_srgb = |c: AlphaColor<Srgb>| -> AlphaColor<Srgb> {
+        let fix = |v: f32| if v.is_finite() { v.clamp(0.0, 1.0) } else { 0.0 };
+        let [r, g, b, a] = c.components;
+        AlphaColor::new([fix(r), fix(g), fix(b), fix(a)])
+    };
+    let interp = DynamicColor::from(c0).interpolate_unpremultiplied(c1.into(), cs, hue_direction);
+    let start = clamp_srgb(interp.eval(0.0).to_alpha_color::<Srgb>());
+    let end = clamp_srgb(interp.eval(1.0).to_alpha_color::<Srgb>());
+    let mut out = vec![(o0, start)];
+    fn subdivide(
+        interp: &peniko::color::UnpremultipliedInterpolator,
+        clamp_srgb: &impl Fn(AlphaColor<Srgb>) -> AlphaColor<Srgb>,
+        t0: f32,
+        c0: AlphaColor<Srgb>,
+        t1: f32,
+        c1: AlphaColor<Srgb>,
+        depth: u8,
+        o0: f32,
+        span: f32,
+        out: &mut Vec<(f32, Color)>,
+    ) {
+        if depth < 10 {
+            let tm = 0.5 * (t0 + t1);
+            let cm = clamp_srgb(interp.eval(tm).to_alpha_color::<Srgb>());
+            let approx = c0.lerp_rect(c1, 0.5);
+            let err = cm
+                .components
+                .iter()
+                .zip(approx.components.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0_f32, f32::max);
+            if err > 0.0005 || (!err.is_finite() && depth < 6) {
+                subdivide(interp, clamp_srgb, t0, c0, tm, cm, depth + 1, o0, span, out);
+                subdivide(interp, clamp_srgb, tm, cm, t1, c1, depth + 1, o0, span, out);
+                return;
+            }
+        }
+        out.push((o0 + span * t1, c1));
+    }
+    subdivide(&interp, &clamp_srgb, 0.0, start, 1.0, end, 0, o0, span, &mut out);
+    out
+}
+
 /// The vello gradient of a canvas gradient with `alpha` applied, `None`
 /// when it paints nothing (no stops, or a degenerate geometry).
 fn gradient_paint(g: &Gradient, alpha: f32) -> Option<peniko::Gradient> {
@@ -1627,31 +1681,22 @@ fn gradient_paint(g: &Gradient, alpha: f32) -> Option<peniko::Gradient> {
             let (o0, c0) = pair[0];
             let (o1, c1) = pair[1];
             let span = o1 - o0;
-            let mut seg: Vec<(f32, Color)> = peniko::color::gradient_unpremultiplied::<Srgb>(
-                c0.into(),
-                c1.into(),
-                cs,
-                g.hue_direction,
-                0.00005,
-            )
-            .map(|(t, c)| (o0 + span * t, c))
-            .collect();
+            if span <= 0.0 {
+                continue;
+            }
+            let mut seg = sample_gradient_segment(c0, c1, cs, g.hue_direction, o0, span);
             let fine = 1.0_f32 / 4096.0;
             if span > 2.0 * fine && seg.len() >= 2 {
+                let interp = peniko::color::DynamicColor::from(c0)
+                    .interpolate_unpremultiplied(c1.into(), cs, g.hue_direction);
                 let start_t = fine / span;
                 if seg[1].0 > o0 + span * start_t {
-                    let c_start = peniko::color::DynamicColor::from(c0)
-                        .interpolate(c1.into(), cs, g.hue_direction)
-                        .eval(start_t)
-                        .to_alpha_color::<Srgb>();
+                    let c_start = interp.eval(start_t).to_alpha_color::<Srgb>();
                     seg.insert(1, (o0 + span * start_t, c_start));
                 }
                 let end_t = 1.0 - fine / span;
                 if seg[seg.len() - 2].0 < o0 + span * end_t {
-                    let c_end = peniko::color::DynamicColor::from(c0)
-                        .interpolate(c1.into(), cs, g.hue_direction)
-                        .eval(end_t)
-                        .to_alpha_color::<Srgb>();
+                    let c_end = interp.eval(end_t).to_alpha_color::<Srgb>();
                     let last = seg.pop().unwrap();
                     seg.push((o0 + span * end_t, c_end));
                     seg.push(last);

@@ -360,6 +360,19 @@ impl<'m, 'doc> TreeSink for DocumentHtmlParser<'m, 'doc> {
         self.mutr()
             .reparent_children(*old_parent_id, *new_parent_id);
     }
+
+    fn is_mathml_annotation_xml_integration_point(&self, handle: &Self::Handle) -> bool {
+        let dm = self.document_mutator.borrow();
+        let Some(el) = dm.doc.get_node(*handle).and_then(|n| n.element_data()) else {
+            return false;
+        };
+        if el.name.ns != html5ever::ns!(mathml) || &*el.name.local != "annotation-xml" {
+            return false;
+        }
+        el.attr(html5ever::local_name!("encoding")).is_some_and(|v| {
+            v.eq_ignore_ascii_case("text/html") || v.eq_ignore_ascii_case("application/xhtml+xml")
+        })
+    }
 }
 
 #[test]

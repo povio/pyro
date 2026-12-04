@@ -76,14 +76,16 @@ bdi:dir(rtl) {
 }
 
 /* https://html.spec.whatwg.org/#phrasing-content-3: only links are styled */
-a[href] {
+a[href],
+m|a[href] {
     color: LinkText;
     text-decoration: underline;
     /* pyro: Chromium's `a:-webkit-any-link { cursor: pointer }`. */
     cursor: pointer;
 }
 
-a:visited {
+a:visited,
+m|a:visited {
     color: VisitedText;
 }
 

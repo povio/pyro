@@ -222,7 +222,7 @@ pub(crate) fn kind_by_name(local: &LocalName) -> Option<MathKind> {
         "mtr" => MathKind::Table(TableKind::Row),
         "mlabeledtr" => MathKind::Table(TableKind::LabeledRow),
         "mtd" => MathKind::Table(TableKind::Cell),
-        "annotation" | "annotation-xml" | "mglyph" | "malignmark" | "maligngroup" => return None,
+        "mglyph" | "malignmark" | "maligngroup" => return None,
         _ => MathKind::Row,
     })
 }
@@ -711,7 +711,8 @@ mod tests {
         assert_eq!(kind("mfrac"), Some(MathKind::Fraction));
         assert_eq!(kind("mtd"), Some(MathKind::Table(TableKind::Cell)));
         assert_eq!(kind("mi"), Some(MathKind::Token));
-        assert_eq!(kind("annotation"), None);
+        assert_eq!(kind("annotation"), Some(MathKind::Row));
+        assert_eq!(kind("mglyph"), None);
         assert_eq!(required_children(MathKind::SubSup), Some(3..=3));
         assert_eq!(required_children(MathKind::Row), None);
     }

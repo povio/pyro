@@ -589,7 +589,14 @@ fn classify_flow_children(
             }
 
             classification.all_out_of_flow = false;
-            match display.outside() {
+            let effective_outside = if matches!(display.outside(), DisplayOutside::InternalTable)
+                && child.element_data().is_some_and(super::replaced::is_replaced)
+            {
+                DisplayOutside::Inline
+            } else {
+                display.outside()
+            };
+            match effective_outside {
                 DisplayOutside::None => {}
                 DisplayOutside::Block
                 | DisplayOutside::TableCaption
@@ -2527,6 +2534,10 @@ fn place_complex_child(
         let display_inside = child_display.inside();
         let display_outside = if contains_block {
             DisplayOutside::Block
+        } else if matches!(child_display.outside(), DisplayOutside::InternalTable)
+            && doc.nodes[child_id].element_data().is_some_and(super::replaced::is_replaced)
+        {
+            DisplayOutside::Inline
         } else {
             child_display.outside()
         };
