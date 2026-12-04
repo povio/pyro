@@ -299,9 +299,9 @@ enum Found {
 }
 
 /// The text node and bytes of the first letter in the inline content of `root`, walked in the
-/// order `inline::build` pushes it, together with any preceding punctuation-only text nodes.
-fn find_letter(doc: &BaseDocument, root: NodeId) -> Option<(Vec<(NodeId, std::ops::Range<usize>)>, NodeId, std::ops::Range<usize>)> {
-    fn walk(doc: &BaseDocument, node_id: NodeId, leading: &mut Vec<(NodeId, std::ops::Range<usize>)>) -> Option<Found> {
+/// order `inline::build` pushes it.
+fn find_letter(doc: &BaseDocument, root: NodeId) -> Option<(NodeId, std::ops::Range<usize>)> {
+    fn walk(doc: &BaseDocument, node_id: NodeId) -> Option<Found> {
         let node = &doc.nodes[node_id];
         match &node.data {
             // pyro: a preserved line break before any letter ends the first line without one
@@ -328,37 +328,20 @@ fn find_letter(doc: &BaseDocument, root: NodeId) -> Option<(Vec<(NodeId, std::op
                 // pyro: preserved white space before the letter is part of it (Blink's
                 // `FirstLetterLength`: "leading white-space is always included"; WPT css-inline
                 // `initial-letter-with-tab`).
-                TextScan::Letter(range) => {
-                    let preserve_ws = node.parent.and_then(|parent| doc.nodes[parent].primary_styles()).is_some_and(|style| {
+                TextScan::Letter(range)
+                    if node.parent.and_then(|parent| doc.nodes[parent].primary_styles()).is_some_and(|style| {
                         use style::computed_values::white_space_collapse::T as Collapse;
                         matches!(
                             style.get_inherited_text().white_space_collapse,
                             Collapse::Preserve | Collapse::BreakSpaces
                         )
-                    });
-                    if !leading.is_empty() && !preserve_ws && data.content.starts_with(|c: char| c.is_ascii_whitespace()) {
-                        return Some(Found::Stop);
-                    }
-                    let effective = if preserve_ws { 0..range.end } else { range };
-                    let punct_only = data.content[effective.clone()]
-                        .chars()
-                        .all(|c| is_punctuation(c) || extends_letter(c) || is_typographic_space(c));
-                    if punct_only {
-                        leading.push((node_id, effective));
-                        None
-                    } else {
-                        Some(Found::Letter(node_id, effective))
-                    }
+                    }) =>
+                {
+                    Some(Found::Letter(node_id, 0..range.end))
                 }
+                TextScan::Letter(range) => Some(Found::Letter(node_id, range)),
                 TextScan::Stop => Some(Found::Stop),
-                TextScan::Empty => {
-                    if !leading.is_empty() && !data.content.is_empty() {
-                        Some(Found::Stop)
-                    } else {
-                        None
-                    }
-                }
-                TextScan::Skip => None,
+                TextScan::Empty | TextScan::Skip => None,
             },
             NodeData::Element(element) | NodeData::AnonymousBlock(element) => {
                 if element.name.local == local_name!("input") && element.attr(local_name!("type")) == Some("hidden") {
@@ -371,14 +354,14 @@ fn find_letter(doc: &BaseDocument, root: NodeId) -> Option<(Vec<(NodeId, std::op
                 match (display.outside(), display.inside()) {
                     (DisplayOutside::None, DisplayInside::None) => None,
                     (DisplayOutside::None, DisplayInside::Contents) => {
-                        node.children.iter().find_map(|&child| crate::util::ensure_stack(|| walk(doc, child, leading)))
+                        node.children.iter().find_map(|&child| crate::util::ensure_stack(|| walk(doc, child)))
                     }
                     (DisplayOutside::Inline, DisplayInside::Flow) if !is_inline_box(element) => {
                         node.before()
                             .into_iter()
                             .chain(node.children.iter().copied())
                             .chain(node.after())
-                            .find_map(|child| crate::util::ensure_stack(|| walk(doc, child, leading)))
+                            .find_map(|child| crate::util::ensure_stack(|| walk(doc, child)))
                     }
                     // Floats and positioned boxes are not on the line; any other box is an
                     // atomic inline, before which there is no first letter.
@@ -392,19 +375,15 @@ fn find_letter(doc: &BaseDocument, root: NodeId) -> Option<(Vec<(NodeId, std::op
         }
     }
     let root_node = &doc.nodes[root];
-    let mut leading = Vec::new();
     let found = root_node
         .before()
         .into_iter()
         .chain(root_node.children.iter().copied())
         .chain(root_node.after())
-        .find_map(|child| walk(doc, child, &mut leading));
+        .find_map(|child| walk(doc, child))?;
     match found {
-        Some(Found::Letter(text, range)) => Some((leading, text, range)),
-        Some(Found::Stop) | None => {
-            let (text, range) = leading.pop()?;
-            Some((leading, text, range))
-        }
+        Found::Letter(text, range) => Some((text, range)),
+        Found::Stop => None,
     }
 }
 
@@ -412,7 +391,7 @@ fn find_letter(doc: &BaseDocument, root: NodeId) -> Option<(Vec<(NodeId, std::op
 /// updating the node with its style. `None` when its first line has no `::first-letter`.
 pub(crate) fn split(doc: &mut BaseDocument, root: NodeId, first_line: Option<NodeId>) -> Option<FirstLetterSplit> {
     let (origin_id, eager) = origin(doc, root, &PseudoElement::FirstLetter)?;
-    let (leading, text, range) = find_letter(doc, root)?;
+    let (text, range) = find_letter(doc, root)?;
     let text_parent = doc.nodes[text].parent?;
     // pyro: on a line that `::first-line` styles, the letter inherits from the first-line box
     // (CSS Pseudo 4 § 2.4; WPT css-inline `initial-letter-with-first-line`).
@@ -442,19 +421,10 @@ pub(crate) fn split(doc: &mut BaseDocument, root: NodeId, first_line: Option<Nod
             Some(&doc.nodes[origin_id]),
         )
     };
-    let mut letter_text = String::new();
-    for (lead_id, lead_range) in &leading {
-        if let NodeData::Text(data) = &doc.nodes[*lead_id].data {
-            if let Some(s) = data.content.get(lead_range.clone()) {
-                letter_text.push_str(s);
-            }
-        }
-    }
-    if let NodeData::Text(data) = &doc.nodes[text].data {
-        if let Some(s) = data.content.get(range.clone()) {
-            letter_text.push_str(s);
-        }
-    }
+    let letter_text = match &doc.nodes[text].data {
+        NodeData::Text(data) => data.content.get(range.clone()).unwrap_or_default().to_string(),
+        _ => String::new(),
+    };
     let initial = initial_letter(doc, root, &style).filter(|_| !letter_text.is_empty());
     let floated = initial.is_none() && !letter_text.is_empty() && CopyStyleGetters::clone_float(&*style) != Float::None;
     let style_node = match initial {
@@ -487,7 +457,7 @@ pub(crate) fn split(doc: &mut BaseDocument, root: NodeId, first_line: Option<Nod
             style_node
         }
     };
-    Some(FirstLetterSplit { text, range, leading, style_node, initial: initial.map(|(initial, _, _)| initial), floated })
+    Some(FirstLetterSplit { text, range, style_node, initial: initial.map(|(initial, _, _)| initial), floated })
 }
 
 /// pyro: whether the `::first-letter` style `letter` of the inline root `root` makes an initial

@@ -96,11 +96,7 @@ pub(crate) fn layout(state: &mut LayoutPassState<'_>, node_id: NodeId, kind: Mat
     let gap = constant(if ctx.display_style { MathConstant::RadicalDisplayStyleVerticalGap } else { MathConstant::RadicalVerticalGap });
 
     // The radicand, a row.
-    let base = if kind == MathKind::Sqrt {
-        row::layout_row(ctx, radicand)
-    } else {
-        row::layout_row_with_spacing(state, ctx, radicand)
-    };
+    let base = row::layout_row_with_spacing(state, ctx, radicand);
     let base_height = base.ascent + base.descent;
     let sign = MathFace::of(state, node_id).map(|face| shape_sign(&face, rule + gap + base_height)).unwrap_or_default();
 
