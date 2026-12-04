@@ -92,6 +92,7 @@ impl CssUrl {
                 cross_origin: None,
                 integrity: None,
                 referrer_policy: None,
+                params: Vec::new(),
                 referrer: Some(context.url_data.0.clone()),
             })
         });
@@ -212,15 +213,34 @@ impl ToComputedValue for SpecifiedUrl {
     // If we can't resolve the URL from the specified one, we fall back to the original
     // but still return it as a ComputedUrl::Invalid
     fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
+        let computed_modifiers = self.modifiers.as_ref().map(|mods| {
+            if mods.params.iter().any(|p| p.syntax.is_some()) {
+                let mut cloned = (**mods).clone();
+                for param in &mut cloned.params {
+                    if let Some(ref syntax) = param.syntax
+                        && let Some(css) = crate::values::specified::param::compute_typed_param_value(
+                            syntax,
+                            &param.value,
+                            context,
+                        )
+                    {
+                        param.value = css;
+                    }
+                }
+                Arc::new(cloned)
+            } else {
+                mods.clone()
+            }
+        });
         if self.is_fragment()
             && let Some(document) = context.device().document_url()
             && let Some(original) = &self.original
             && let Ok(url) = document.join(original)
         {
-            return ComputedUrl::Valid(Arc::new(url), self.modifiers.clone());
+            return ComputedUrl::Valid(Arc::new(url), computed_modifiers);
         }
         match self.resolved {
-            Some(ref url) => ComputedUrl::Valid(url.clone(), self.modifiers.clone()),
+            Some(ref url) => ComputedUrl::Valid(url.clone(), computed_modifiers),
             None => match self.original {
                 Some(ref url) => ComputedUrl::Invalid(url.clone()),
                 None => {

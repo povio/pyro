@@ -423,6 +423,7 @@ impl BaseDocument {
                         host.before() == Some(node.id)
                             || host.after() == Some(node.id)
                             || host.picker() == Some(node.id)
+                            || host.interest_button() == Some(node.id)
                     })
                 });
                 let source = self.popover_anchors.get(&node.id).copied().or(originating)?;

@@ -203,7 +203,10 @@ fn eager_style(node: &Node) -> Option<Arc<ComputedValues>> {
 
 /// The style of an eagerly cascaded pseudo-element (`pseudo`) an element's cascade kept, if any.
 fn eager_pseudo(node: &Node, pseudo: &PseudoElement) -> Option<Arc<ComputedValues>> {
-    if !matches!(node.data, NodeData::Element(_)) {
+    use style::dom::TElement;
+    if !matches!(node.data, NodeData::Element(_))
+        && node.implemented_pseudo_element() != Some(PseudoElement::PickerSelect)
+    {
         return None;
     }
     let data = node.try_stylo_element_data()?.get()?;

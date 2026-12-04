@@ -1491,9 +1491,6 @@ struct = "ui"
 animation_type = "discrete"
 spec = "https://drafts.csswg.org/css-link-params-1/#propdef-link-parameters"
 affects = "paint"
-engine = "gecko"
-gecko_pref = "layout.css.link-parameters.enabled"
-enabled_in = "chrome"
 
 [list-style-image]
 type = "Image"
@@ -2710,6 +2707,13 @@ extra_prefixes = ["webkit"]
 spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-size"
 vector = { animation_type = "repeatable_list" }
 affects = "paint"
+
+[path-length]
+type = "SVGPathLength"
+initial = "computed::SVGPathLength::None"
+struct = "svg"
+spec = "https://svgwg.org/svg2-draft/paths.html#PathLengthAttribute"
+affects = "layout"
 
 [r]
 type = "NonNegativeLengthPercentage"

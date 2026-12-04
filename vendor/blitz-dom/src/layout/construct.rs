@@ -272,7 +272,10 @@ fn push_children_and_pseudos(layout_children: &mut ThinVec<NodeId>, node: &Node)
             let child_node = node.with(*child_id);
             child_node.data.kind() != NodeKind::Comment && !child_node.flags.contains(NodeFlags::RUNS_IN)
         });
-        layout_children.extend(scroll_markers::with_box_siblings(node.tree(), node.id, children));
+        layout_children.extend(with_interest_buttons(
+            node.tree(),
+            scroll_markers::with_box_siblings(node.tree(), node.id, children),
+        ));
     }
     if let Some(after) = node.after() {
         layout_children.push(after);
@@ -425,7 +428,10 @@ fn push_non_whitespace_children_and_pseudos(layout_children: &mut ThinVec<NodeId
                 && child_node.data.kind() != NodeKind::Comment
                 && !child_node.flags.contains(NodeFlags::RUNS_IN)
         });
-        layout_children.extend(scroll_markers::with_box_siblings(node.tree(), node.id, children));
+        layout_children.extend(with_interest_buttons(
+            node.tree(),
+            scroll_markers::with_box_siblings(node.tree(), node.id, children),
+        ));
     }
     if let Some(after) = node.after() {
         layout_children.push(after);
@@ -994,6 +1000,7 @@ fn collect_layout_children_with_wrap(
         .and_then(|element_data| element_data.take_inline_layout());
 
     flush_pseudo_elements(doc, container_node_id);
+    flush_child_interest_buttons(doc, container_node_id);
 
     // pyro: `content-visibility: hidden` skips the element's contents: no boxes are built for them,
     // so they are neither laid out nor painted (CSS Contain 2 § 4.1; Stylo adds the size
@@ -1988,6 +1995,78 @@ pub(crate) fn flush_pseudo_elements(doc: &mut BaseDocument, node_id: NodeId) {
         }
     }
     sync_base_select_pseudos(doc, node_id);
+    sync_interest_button(doc, node_id);
+}
+
+/// pyro: appends each child's `::interest-button` pseudo-element box right after it in layout order.
+fn with_interest_buttons<'a>(
+    tree: &'a crate::NodeTree,
+    children: impl Iterator<Item = NodeId> + 'a,
+) -> impl Iterator<Item = NodeId> + 'a {
+    children.flat_map(move |id| {
+        let ib = tree.get(id).and_then(|n| n.interest_button());
+        std::iter::once(id).chain(ib)
+    })
+}
+
+/// pyro: syncs `::interest-button` on direct children with `interestfor` so block/flex/grid
+/// containers see their `interest_button()` boxes during layout-child collection.
+fn flush_child_interest_buttons(doc: &mut BaseDocument, container_node_id: NodeId) {
+    let children: Vec<NodeId> = doc.nodes[container_node_id]
+        .children
+        .iter()
+        .copied()
+        .filter(|&cid| {
+            let n = &doc.nodes[cid];
+            n.interest_button().is_some()
+                || n.element_data()
+                    .is_some_and(|el| el.attrs().iter().any(|a| &*a.name.local == "interestfor"))
+        })
+        .collect();
+    for cid in children {
+        sync_interest_button(doc, cid);
+    }
+}
+
+/// pyro: syncs `[interestfor]::interest-button` pseudo-element box.
+fn sync_interest_button(doc: &mut BaseDocument, node_id: NodeId) {
+    use style::selector_parser::PseudoElement;
+    use style::stylist::RuleInclusion;
+    use style::values::generics::counters::Content;
+
+    let has_interestfor = doc.nodes[node_id]
+        .element_data()
+        .is_some_and(|el| el.attrs().iter().any(|a| &*a.name.local == "interestfor"));
+    let existing = doc.nodes[node_id].interest_button();
+    if !has_interestfor && existing.is_none() {
+        return;
+    }
+    let spec = if has_interestfor {
+        let node = &doc.nodes[node_id];
+        node.primary_styles().and_then(|ps| {
+            let read_guard = doc.guard.read();
+            let guards = StylesheetGuards::same(&read_guard);
+            let style = doc.stylist.lazily_compute_pseudo_element_style::<&Node>(
+                &guards,
+                node,
+                &PseudoElement::InterestButton,
+                RuleInclusion::All,
+                &ps,
+                false,
+                None,
+            )?;
+            if matches!(style.get_counters().content, Content::Normal | Content::None)
+                || style.get_box().display.is_none()
+            {
+                return None;
+            }
+            let pieces = super::counters::plain_content(doc, &style, node_id).unwrap_or_default();
+            Some((style, pieces))
+        })
+    } else {
+        None
+    };
+    sync_extra_pseudo(doc, node_id, existing, spec, |el, v| el.interest_button = v);
 }
 
 /// pyro: syncs `::picker-icon`, `select_label`, and `option::checkmark` for `appearance: base-select`.
@@ -2158,10 +2237,11 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
             doc.note_tracked_style(new_id, &pe_style);
             doc.nodes[new_id].record_out_of_flow(&pe_style);
             let mut element_data = StyloElementData::default();
-            element_data.styles.primary = Some(pe_style);
+            element_data.styles.primary = Some(pe_style.clone());
             element_data.set_restyled();
             element_data.damage = ALL_DAMAGE;
             *doc.nodes[new_id].stylo_element_data_mut().ensure_init_mut() = element_data;
+            sync_picker_eager_pseudos(doc, new_id, &pe_style);
             doc.nodes[new_id].update_layout_styles();
             doc.nodes[new_id].mark_damaged();
             doc.refresh_anchor_state(new_id);
@@ -2191,11 +2271,12 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
                 let primary = &mut node_styles.styles.primary;
                 let replaced = !std::ptr::eq(&**primary.as_ref().unwrap(), &*pe_style);
                 if replaced {
-                    *primary = Some(pe_style);
+                    *primary = Some(pe_style.clone());
                     node_styles.set_restyled();
                 }
                 replaced
             };
+            sync_picker_eager_pseudos(doc, pe_id, &pe_style);
             doc.nodes[pe_id].mark_damaged();
             if replaced {
                 doc.nodes[pe_id].update_layout_styles();
@@ -2204,6 +2285,47 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
         }
         (None, None) => {}
     }
+}
+
+/// pyro: cascades eager pseudo-elements (`::before`, `::after`, `::first-letter`, `::first-line`,
+/// `::selection`) for `::picker(select)` and syncs its `::before` / `::after` boxes.
+fn sync_picker_eager_pseudos(
+    doc: &mut BaseDocument,
+    picker_id: NodeId,
+    pe_style: &style::servo_arc::Arc<style::properties::ComputedValues>,
+) {
+    use style::data::EagerPseudoStyles;
+    use style::selector_parser::PseudoElement;
+    use style::stylist::RuleInclusion;
+    let mut pseudos = EagerPseudoStyles::default();
+    {
+        let read_guard = doc.guard.read();
+        let guards = StylesheetGuards::same(&read_guard);
+        let node = &doc.nodes[picker_id];
+        for pseudo in [
+            PseudoElement::Before,
+            PseudoElement::After,
+            PseudoElement::FirstLetter,
+            PseudoElement::FirstLine,
+            PseudoElement::Selection,
+        ] {
+            if let Some(s) = doc.stylist.lazily_compute_pseudo_element_style::<&Node>(
+                &guards,
+                node,
+                &pseudo,
+                RuleInclusion::All,
+                pe_style,
+                true,
+                None,
+            ) {
+                pseudos.set(&pseudo, s);
+            }
+        }
+    }
+    if let Some(mut data) = doc.nodes[picker_id].try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
+        data.styles.pseudos = pseudos;
+    }
+    flush_pseudo_elements(doc, picker_id);
 }
 
 fn base_select_selected_label(doc: &BaseDocument, select_id: NodeId) -> Option<String> {
@@ -2948,6 +3070,9 @@ pub(crate) fn find_inline_layout_embedded_boxes(
                     find_inline_layout_embedded_boxes_of(nodes, parent_id, id, layout_children);
                 }
             }
+        }
+        if let Some(ib) = nodes[node_id].interest_button() {
+            find_inline_layout_embedded_boxes_of(nodes, parent_id, ib, layout_children);
         }
     }
 

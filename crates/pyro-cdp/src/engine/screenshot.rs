@@ -344,6 +344,7 @@ impl PageFetcher {
     ) {
         let page = self.page;
         let source = options.clone();
+        let dest = source.destination;
         let kind = kind_of(options);
         let cors = options.cors.is_some();
         let mut options = subresource_options(options);
@@ -360,6 +361,7 @@ impl PageFetcher {
             page,
             url,
             kind,
+            dest,
             cors,
             options,
             client: key.document().to_owned(),
@@ -376,6 +378,7 @@ struct CaptureRequest {
     page: PageId,
     url: String,
     kind: ResourceKind,
+    dest: pyro_render::Destination,
     cors: bool,
     options: pyro_browser::SubresourceOptions,
     client: String,
@@ -391,7 +394,7 @@ struct CaptureRequest {
 /// is in flight the capture waits for it (it never sends the same request again beside it); only
 /// a request the document never made goes out.
 fn serve_capture(b: &mut Browser, request: CaptureRequest, done: Box<dyn FnOnce(Result<pyro_render::Fetched, String>) + Send>) {
-    let CaptureRequest { page, url, kind, cors, options, client, key, until, waited } = request;
+    let CaptureRequest { page, url, kind, dest, cors, options, client, key, until, waited } = request;
     // pyro: a document that is no longer its frame's has nothing served and nothing sent.
     if !b.is_live_client(page, &client) {
         done(Err("the document is no longer its frame's".into()));
@@ -402,7 +405,7 @@ fn serve_capture(b: &mut Browser, request: CaptureRequest, done: Box<dyn FnOnce(
     // bounded), then serve that.
     if bodies.as_ref().is_some_and(|bodies| bodies.pending(&key)) && Instant::now() < until {
         let retry = std::rc::Rc::new(std::cell::RefCell::new(Some((
-            CaptureRequest { page, url, kind, cors, options, client, key, until, waited: true },
+            CaptureRequest { page, url, kind, dest, cors, options, client, key, until, waited: true },
             done,
         ))));
         b.scheduler().set_timer(std::time::Duration::from_millis(5), false, true, move |b| {
@@ -450,7 +453,9 @@ fn serve_capture(b: &mut Browser, request: CaptureRequest, done: Box<dyn FnOnce(
                 if (200..300).contains(&r.status) {
                     // HTML/Fetch CORB/ORB: an HTTP(S) `<img>` response with markup body (`<...`)
                     // must only be decoded as SVG when served with `image/svg+xml`.
+                    // External `<use>` resource documents (`Destination::Document`) may be HTML/XML.
                     if kind == ResourceKind::Image
+                        && dest != pyro_render::Destination::Document
                         && (r.url.starts_with("http://") || r.url.starts_with("https://"))
                         && r.mime != "image/svg+xml"
                         && r.body.trim_ascii_start().starts_with(b"<")
@@ -493,6 +498,7 @@ fn kind_of(options: &pyro_render::FetchOptions) -> ResourceKind {
     match options.destination {
         pyro_render::Destination::Font => ResourceKind::Font,
         pyro_render::Destination::Style => ResourceKind::Stylesheet,
+        pyro_render::Destination::Document => ResourceKind::Fetch,
         _ => ResourceKind::Image,
     }
 }

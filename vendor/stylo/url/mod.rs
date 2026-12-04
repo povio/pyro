@@ -158,6 +158,17 @@ impl ReferrerPolicyModifier {
     }
 }
 
+/// A `param()` modifier inside a `url()` function (CSS Linked Parameters § 3.2).
+#[derive(Clone, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
+pub struct UrlParamModifier {
+    /// Parameter name (a `<dashed-ident>`, including leading `--`).
+    pub name: String,
+    /// Optional `<syntax>` string for typed parameters.
+    pub syntax: Option<String>,
+    /// Parameter value string.
+    pub value: String,
+}
+
 /// pyro: the request URL modifiers of a `url()` (CSS Values 5 § 4.5.4), each at most once, and
 /// the URL of the style sheet the `url()` was written in, the referrer of its request whatever
 /// its mode, as Blink sends it (`CSSImageValue::PrepareFetch`: the sheet for an external sheet,
@@ -176,6 +187,9 @@ pub struct RequestUrlModifiers {
     pub integrity: Option<String>,
     /// `referrer-policy()`
     pub referrer_policy: Option<ReferrerPolicyModifier>,
+    /// `param()` link parameter modifiers.
+    #[serde(default)]
+    pub params: Vec<UrlParamModifier>,
     /// The URL of the style sheet (for a `<style>` sheet or a `style` attribute, the document's
     /// base URL) the `url()` was written in.
     #[ignore_malloc_size_of = "Arc"]
@@ -198,6 +212,7 @@ impl RequestUrlModifiers {
             cross_origin: None,
             integrity: None,
             referrer_policy: None,
+            params: Vec::new(),
             referrer: None,
         };
         let mut any = false;
@@ -238,6 +253,16 @@ impl RequestUrlModifiers {
                         None => Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
                     }
                 })?);
+            } else if name.eq_ignore_ascii_case("param") {
+                if let Some(param) = input.parse_nested_block(|input| {
+                    crate::values::specified::param::parse_param_inner(context, input)
+                })? {
+                    modifiers.params.push(UrlParamModifier {
+                        name: param.name.0.to_string(),
+                        syntax: param.syntax.as_ref().map(|s| s.to_string()),
+                        value: param.value.0.to_string(),
+                    });
+                }
             } else {
                 return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
             }
@@ -272,6 +297,19 @@ impl ToCss for RequestUrlModifiers {
         if let Some(policy) = self.referrer_policy {
             dest.write_str(" referrer-policy(")?;
             dest.write_str(policy.as_str())?;
+            dest.write_char(')')?;
+        }
+        for param in &self.params {
+            dest.write_str(" param(")?;
+            dest.write_str(&param.name)?;
+            if let Some(ref syntax) = param.syntax {
+                dest.write_char(' ')?;
+                dest.write_str(syntax)?;
+            }
+            dest.write_str(": ")?;
+            if !param.value.is_empty() {
+                dest.write_str(&param.value)?;
+            }
             dest.write_char(')')?;
         }
         Ok(())

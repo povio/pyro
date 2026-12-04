@@ -1496,6 +1496,23 @@ impl ElementCx<'_, '_> {
         let ImageData::Svg(svg) = &bg_image.image else {
             return;
         };
+        // pyro: `link-parameters` CSS property, URL fragment `#:~:param(...)`, and `url()` `param()` modifier.
+        let url_params = match layer.stylo_image {
+            ComputedImage::Url(url) => url.modifiers().map(|m| m.params.as_slice()),
+            _ => None,
+        };
+        let parameterized;
+        let svg = match svg.for_link_parameters(
+            &self.style.get_ui().link_parameters,
+            url_params,
+            Some(&self.style.clone_color()),
+        ) {
+            Some(p) => {
+                parameterized = p;
+                &parameterized
+            }
+            None => svg,
+        };
         // pyro: in this element's used colour scheme (`SvgImageData::for_color_scheme`).
         let schemed;
         let svg = match svg.for_color_scheme(self.dark_color_scheme()) {

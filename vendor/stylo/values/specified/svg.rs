@@ -183,6 +183,10 @@ impl Parse for SVGStrokeDashArray {
 /// <opacity-value> | context-fill-opacity | context-stroke-opacity
 pub type SVGOpacity = generic::SVGOpacity<Opacity>;
 
+/// `none | <length [0,∞]> | <number [0,∞]>`
+pub type SVGPathLength =
+    generic::GenericSVGPathLength<crate::values::specified::NonNegativeLengthOrNumber>;
+
 /// The specified value for a single CSS paint-order property.
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, ToCss)]

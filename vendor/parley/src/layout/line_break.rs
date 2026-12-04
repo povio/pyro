@@ -2253,7 +2253,9 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                 };
                             if !wraps_before_ideographic_spaces
                                 && !past_first_line
-                                && (all_hang || next_x - hanging - trailing_letter <= fit_advance + FIT_TOLERANCE)
+                                && (all_hang
+                                    || (advance == 0.0 && atom.characters()[0].whitespace == Whitespace::None)
+                                    || next_x - hanging - trailing_letter <= fit_advance + FIT_TOLERANCE)
                             {
                                 if max_height_exceeded {
                                     return self.max_height_break_data(line_height);

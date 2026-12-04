@@ -272,6 +272,8 @@ pub(crate) struct LayoutPassState<'doc> {
     spanner_border_heights: std::collections::HashMap<NodeId, (f32, f32)>,
     column_space_used: std::collections::HashMap<crate::NodeId, f32>,
     column_expansion: std::collections::HashMap<crate::NodeId, f32>,
+    pub(crate) line_shifts: std::collections::HashMap<crate::NodeId, Vec<f32>>,
+    flex_line_lengths: std::collections::HashMap<crate::NodeId, Vec<usize>>,
     /// pyro: how many multi-column strips are being laid out (`block_container_is_fragmented`).
     pub(crate) multicol_strip_depth: u32,
     /// pyro: see `multicol::COLUMN_FRAGMENT_BUDGET`.
@@ -359,6 +361,8 @@ impl<'doc> LayoutPassState<'doc> {
             spanner_border_heights: std::collections::HashMap::new(),
             column_space_used: std::collections::HashMap::new(),
             column_expansion: std::collections::HashMap::new(),
+            line_shifts: std::collections::HashMap::new(),
+            flex_line_lengths: std::collections::HashMap::new(),
             multicol_strip_depth: 0,
             column_fragment_budget: multicol::COLUMN_FRAGMENT_BUDGET,
             column_measure_budget: multicol::MEASURE_FRAGMENT_BUDGET,
@@ -1014,7 +1018,8 @@ impl LayoutPassState<'_> {
                 return;
             }
         }
-        if !output.oof_candidates.is_empty() && self.has_positioned_split_inline_child(dom_id) {
+        let has_split_inline = !output.oof_candidates.is_empty() && self.has_positioned_split_inline_child(dom_id);
+        if has_split_inline {
             for index in 0..output.oof_candidates.as_mut_slice().len() {
                 let candidate = output.oof_candidates.as_mut_slice()[index];
                 if candidate.containing_block.is_some() {
@@ -1027,6 +1032,40 @@ impl LayoutPassState<'_> {
             }
         }
         compute_oof_layout(self, node_id, output);
+        if has_split_inline {
+            let mut passes = 0;
+            while !output.oof_candidates.is_empty() && passes < 8 {
+                passes += 1;
+                let mut any = false;
+                for index in 0..output.oof_candidates.as_mut_slice().len() {
+                    let candidate = output.oof_candidates.as_mut_slice()[index];
+                    if candidate.containing_block.is_some() {
+                        continue;
+                    }
+                    let Some(span) = self.split_inline_holding(dom_id, dom_node_id(candidate.node), candidate.position) else { continue };
+                    if let Some(cb) = self.split_inline_containing_block(dom_id, span) {
+                        output.oof_candidates.as_mut_slice()[index].containing_block = Some(cb);
+                        any = true;
+                    }
+                }
+                if !any {
+                    break;
+                }
+                let Some(area) = output.oof_positioning_area else { break };
+                let direction = self.get_core_container_style(node_id).direction();
+                let candidates = output.oof_candidates.take();
+                let result = taffy::compute_oof_layout_for_area(
+                    self,
+                    node_id,
+                    candidates.as_slice(),
+                    area,
+                    direction,
+                    taffy::ContainingBlockClaims::NONE,
+                );
+                self.add_hoisted_children(node_id, &result.hoisted);
+                output.oof_candidates = result.unclaimed;
+            }
+        }
     }
 
     /// The inputs `node_id` is laid out with (see [`Self::compute_child_layout_in_current_wm`]).
@@ -1730,6 +1769,72 @@ impl LayoutPassState<'_> {
                     }
                     c.text_content().trim().chars().count()
                 };
+                // pyro: HTML § 15.5.12: a first-child `<button>` in an `appearance: auto` drop-down
+                // `<select>` supplies its label (with `<selectedcontent>` substituted by the option).
+                if !listbox
+                    && let Some(button_id) = construct::base_select_invoker_button_node(n)
+                {
+                    let mut static_len = 0usize;
+                    let mut prev_space = true;
+                    let mut has_selectedcontent = false;
+                    let mut space_before_sc = false;
+                    let mut stack = vec![button_id];
+                    while let Some(id) = stack.pop() {
+                        let node = &self.nodes[id];
+                        if let Some(el) = node.element_data() {
+                            if el.name.ns == markup5ever::ns!(html) {
+                                if el.name.local == local_name!("script")
+                                    || el.name.local == local_name!("style")
+                                {
+                                    continue;
+                                }
+                                if &*el.name.local == "selectedcontent" {
+                                    has_selectedcontent = true;
+                                    space_before_sc = prev_space;
+                                    prev_space = false;
+                                    continue;
+                                }
+                            }
+                            for &c in node.children.iter().rev() {
+                                stack.push(c);
+                            }
+                        } else if let NodeData::Text(t) = &node.data {
+                            for ch in t.content.chars() {
+                                if ch.is_ascii_whitespace() {
+                                    if !prev_space {
+                                        static_len += 1;
+                                        prev_space = true;
+                                    }
+                                } else {
+                                    static_len += 1;
+                                    prev_space = false;
+                                }
+                            }
+                        }
+                    }
+                    if !has_selectedcontent {
+                        if prev_space && static_len > 0 {
+                            static_len -= 1;
+                        }
+                        return (listbox, static_len);
+                    }
+                    let opt_len = if n.primary_styles().is_some_and(|styles| {
+                        styles.get_ui().field_sizing == style::values::computed::FieldSizing::Content
+                    }) {
+                        let mut options = options.peekable();
+                        let first = options.peek().map(|c| option_label_len(c));
+                        let selected = options
+                            .find(|c| c.data.downcast_element().is_some_and(|e| e.element_state.contains(style_dom::ElementState::CHECKED)))
+                            .map(|c| option_label_len(c));
+                        selected.or(first).unwrap_or(0)
+                    } else {
+                        options.map(option_label_len).max().unwrap_or(0)
+                    };
+                    if opt_len == 0 && (prev_space || space_before_sc) && static_len > 0 {
+                        static_len -= 1;
+                    }
+                    return (listbox, static_len + opt_len);
+                }
                 // pyro: `field-sizing: content` sizes a drop-down by the label it shows, the
                 // selected option's (the first when none is), not by its longest (CSS UI 4 § 6.2).
                 if !listbox
@@ -1753,7 +1858,9 @@ impl LayoutPassState<'_> {
         let select_line = if matches!(select_label_chars, Some((false, _))) {
             let doc = &mut *self.doc;
             let styles = doc.nodes[dom_node_id(node_id)].primary_styles();
-            styles.and_then(|styles| {
+            styles
+                .filter(|styles| !styles.get_box().used_containment().contains(style::values::computed::Contain::LAYOUT))
+                .and_then(|styles| {
                 let parley_style = crate::stylo_to_parley::style(dom_node_id(node_id), &styles);
                 let mut font_ctx = doc.font_ctx.lock().unwrap();
                 let mut builder = doc.layout_ctx.tree_builder(&mut font_ctx, scale, true, &parley_style);
@@ -2250,6 +2357,7 @@ impl LayoutPassState<'_> {
                 }
 
                 if *element_data.name.local == *"input" {
+                    let is_switch_attr = element_data.attrs().iter().any(|a| &*a.name.local == "switch");
                     match construct::input_type_keyword(element_data.attr(local_name!("type"))) {
                         // if the input type is hidden, hide it
                         Some("hidden") => {
@@ -2279,9 +2387,11 @@ impl LayoutPassState<'_> {
                             {
                                 return ChildLayout::Block;
                             }
+                            let is_switch = kind == Some("checkbox") && is_switch_attr;
                             let (w, h): (f32, f32) = match kind {
                                 Some("range") => (129.0, 16.0),
                                 _ if none => (0.0, 0.0),
+                                _ if is_switch => (26.0, 14.0),
                                 _ => (13.0, 13.0),
                             };
                             // pyro: scaled by CSS `zoom` (the theme size is in the element's own px; WPT
@@ -3652,6 +3762,26 @@ impl LayoutPartialTree for LayoutPassState<'_> {
             return None;
         }
         self.spanner_floors.get(&dom_node_id(child_node_id)).copied()
+    }
+
+    fn child_column_space_used(&self, child_node_id: NodeId) -> f32 {
+        if self.multicol_strip_depth == 0 || self.column_space_used.is_empty() {
+            return 0.0;
+        }
+        self.column_space_used.get(&dom_node_id(child_node_id)).copied().unwrap_or(0.0)
+    }
+
+    fn stored_flex_line_lengths(&self, node_id: NodeId) -> Option<Vec<usize>> {
+        if self.multicol_strip_depth == 0 {
+            return None;
+        }
+        self.flex_line_lengths.get(&dom_node_id(node_id)).cloned()
+    }
+
+    fn store_flex_line_lengths(&mut self, node_id: NodeId, lengths: Vec<usize>) {
+        if self.multicol_strip_depth > 0 {
+            self.flex_line_lengths.entry(dom_node_id(node_id)).or_insert(lengths);
+        }
     }
 
     fn get_core_container_style(&self, node_id: NodeId) -> Self::CoreContainerStyle<'_> {

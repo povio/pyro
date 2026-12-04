@@ -611,7 +611,7 @@ impl crate::document::BaseDocument {
         caches: &mut UndisplayedCaches,
     ) -> Option<Arc<ComputedValues>> {
         let node = self.nodes.get(node_id)?;
-        if !node.is_element() || !node.flags.is_in_document() {
+        if (!node.is_element() && node.implemented_pseudo_element().is_none()) || !node.flags.is_in_document() {
             return None;
         }
         if let Some(style) = caches.styles.get(&selectors::OpaqueElement::new(node)) {
@@ -657,7 +657,7 @@ impl crate::document::BaseDocument {
         pseudo: &style::selector_parser::PseudoElement,
     ) -> Option<Arc<ComputedValues>> {
         let node = self.nodes.get(node_id)?;
-        if !node.is_element() || !node.flags.is_in_document() {
+        if (!node.is_element() && node.implemented_pseudo_element().is_none()) || !node.flags.is_in_document() {
             return None;
         }
         let primary = node.primary_styles()?;
@@ -712,7 +712,7 @@ impl crate::document::BaseDocument {
         only_child: bool,
     ) -> Option<Arc<ComputedValues>> {
         let node = self.nodes.get(node_id)?;
-        if !node.is_element() || !node.flags.is_in_document() {
+        if (!node.is_element() && node.implemented_pseudo_element().is_none()) || !node.flags.is_in_document() {
             return None;
         }
         let stored = node.try_stylo_element_data().and_then(|d| d.get()).and_then(|d| {
@@ -903,7 +903,7 @@ impl crate::document::BaseDocument {
     /// WPT css-pseudo `highlight-currentcolor-root-implicit-default-001`).
     fn inherited_highlight_entry(&self, node_id: NodeId, pseudo: &style::selector_parser::PseudoElement) -> (Option<Arc<ComputedValues>>, bool) {
         let Some(node) = self.nodes.get(node_id) else { return (None, false) };
-        if !node.is_element() || !node.flags.is_in_document() {
+        if (!node.is_element() && node.implemented_pseudo_element().is_none()) || !node.flags.is_in_document() {
             return (None, false);
         }
         // No rule for the pseudo-element in any sheet that applies here and no shadow sheet in the
@@ -1069,7 +1069,7 @@ impl crate::document::BaseDocument {
         caches: Option<&mut UndisplayedCaches>,
     ) -> Option<style::data::ElementStyles> {
         let node = self.nodes.get(node_id)?;
-        if !node.is_element() || !node.flags.is_in_document() {
+        if (!node.is_element() && node.implemented_pseudo_element().is_none()) || !node.flags.is_in_document() {
             return None;
         }
 
@@ -1734,6 +1734,10 @@ impl<'a> TElement for BlitzNode<'a> {
             Some(PseudoElement::Before)
         } else if parent.after() == Some(self.id) {
             Some(PseudoElement::After)
+        } else if parent.picker() == Some(self.id) {
+            Some(PseudoElement::PickerSelect)
+        } else if parent.interest_button() == Some(self.id) {
+            Some(PseudoElement::InterestButton)
         } else {
             None
         }

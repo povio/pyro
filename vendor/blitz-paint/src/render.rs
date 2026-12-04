@@ -3021,9 +3021,20 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             pop_column(scene, pushed);
             if line_filter != Some(false) && !owned.is_empty() {
                 let everything = Rect::new(f64::NEG_INFINITY, f64::NEG_INFINITY, f64::INFINITY, f64::INFINITY);
+                let (rel_dx, rel_dy) = self.dom.inline_span_relative_offset(span_id, root_id);
+                let pushed = column.map(|range| {
+                    let shifted = Rect::new(
+                        range.x0 + rel_dx as f64 * self.scale,
+                        range.y0 + rel_dy as f64 * self.scale,
+                        range.x1 + rel_dx as f64 * self.scale,
+                        range.y1 + rel_dy as f64 * self.scale,
+                    );
+                    self.layer_manager.maybe_push_layer(scene, true, peniko::BlendMode::default(), 1.0, transform, &shifted, None, None)
+                });
                 cx.with_inline_clip_path(scene, span_id, |scene| {
                     cx.draw_hoisted_children(scene, owned.iter(), transform, everything);
                 });
+                pop_column(scene, pushed);
                 scene.pop_layer();
             }
             if line_filter != Some(false) {
@@ -3101,7 +3112,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     }
 
     /// pyro: how far below a fieldset's border box top its block-start border is drawn: centred on
-    /// its rendered legend's margin box when that is taller than the border.
+    /// its rendered legend's border box, clamped to `[0, extra]` where `extra` is how far the
+    /// legend's margin box extends past the border (HTML § 15.3.13).
     fn fieldset_border_shift(&self, fieldset: NodeId, layout: &Layout) -> Option<f32> {
         if self.suppress_fieldset_legend.get() {
             return None;
@@ -3109,7 +3121,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
         let legend = self.dom.as_ref().get_node(legend)?.final_layout();
         let outer = legend.size.height + legend.margin.top + legend.margin.bottom;
-        Some(((outer - layout.border.top) / 2.0).max(0.0).round())
+        let extra = (outer - layout.border.top).max(0.0);
+        let ideal = legend.location.y + (legend.size.height - layout.border.top) / 2.0;
+        Some(ideal.clamp(0.0, extra).round())
     }
 
     /// pyro: a fieldset's rendered legend's border box (in the fieldset's border-box space, CSS px),
@@ -3256,7 +3270,8 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             _ => match self.fieldset_border_shift(node.id, &layout) {
                 Some(shift) if shift > 0.0 => {
                     let mut shifted = layout;
-                    shifted.size.height = (layout.size.height - shift).max(0.0);
+                    let min_h = layout.border.top + layout.border.bottom + layout.padding.top + layout.padding.bottom;
+                    shifted.size.height = (layout.size.height - shift).max(min_h);
                     let frame = create_css_rect(&style, &shifted, scale);
                     CssBox::new(
                         frame.border_box + Vec2::new(0.0, shift as f64 * scale),
@@ -4888,8 +4903,11 @@ impl ElementCx<'_, '_> {
             let (sides, total) = ends[&fragment.node];
             let (first, last) = (sides[0], sides[3]);
             let (has_start, has_end) = piece(fragment.node);
+            let clone = style.get_border().box_decoration_break == style::values::computed::BoxDecorationBreak::Clone;
             let rtl = style.clone_direction() == Direction::Rtl;
-            let (left, right) = if rtl {
+            let (left, right) = if clone {
+                (true, true)
+            } else if rtl {
                 (has_end && sides[2] == index, has_start && sides[1] == index)
             } else {
                 (has_start && sides[0] == index, has_end && sides[3] == index)
@@ -7613,45 +7631,6 @@ impl ElementCx<'_, '_> {
         parent_style_transform: Affine,
         clip_rect: Rect,
     ) {
-        // pyro: an inline (not atomic, not listed for its own content) that keeps out-of-flow boxes
-        // in its stacking context stands for them here (blitz-dom
-        // `restore_out_of_flow_stacking_owners`): they paint at this positioned level, placed as this
-        // element's hoisted children are, in a group with its opacity and filter that is their
-        // backdrop root (its own fragments paint with its inline root's content).
-        if let Some(child) = self.context.dom.get_node(child_id)
-            && !child.flags.contains(blitz_dom::node::NodeFlags::INLINE_PASS_ENTRY)
-            && child.primary_styles().is_some_and(|style| style.clone_display().is_inline_flow())
-            && clip_path::owns_hoisted(self.context.dom.as_ref(), child_id)
-        {
-            let owned = clip_path::owned_hoisted(self.context.dom.as_ref(), child_id);
-            let style = child.primary_styles().unwrap();
-            let opacity = style.get_effects().opacity;
-            let filters = crate::filters::applicable_filters(self.context.dom, child_id, &style.get_effects().filter.0);
-            let filter = convert_filters(filters, self.scale, &style.clone_color(), self.context.dom).map(Arc::new);
-            drop(style);
-            let viewport = Rect::new(0.0, 0.0, self.context.width as f64, self.context.height as f64);
-            let grouped = opacity < 1.0 || filter.is_some();
-            if grouped {
-                scene.push_layer(Fill::NonZero, BlendMode::default(), opacity, Affine::IDENTITY, &viewport, filter, None);
-            }
-            scene.push_layer(
-                Fill::NonZero,
-                BlendMode::default(),
-                1.0,
-                Affine::IDENTITY,
-                &viewport,
-                Some(crate::layers::backdrop_root_marker()),
-                None,
-            );
-            self.with_inline_clip_path(scene, child_id, |scene| {
-                self.draw_hoisted_children(scene, owned.iter(), parent_style_transform, clip_rect);
-            });
-            scene.pop_layer();
-            if grouped {
-                scene.pop_layer();
-            }
-            return;
-        }
         // Fixed-position children of the root element are positioned against
         // the viewport and do not scroll with it, so cancel out the viewport
         // scroll (applied in `paint_scene`). A fixed box contained by a
@@ -7734,7 +7713,16 @@ impl ElementCx<'_, '_> {
             }
             let range = outer_range;
             let Some(effective_start) = columns.child_start(child_id, start) else { return };
-            let share = if unranged { ColumnShare::Cut } else { self.column_share(container, child_id, effective_start, end) };
+            let owns_inline_hoisted = !inline_entry
+                && self.context.dom.get_node(child_id).is_some_and(|child| {
+                    child.primary_styles().is_some_and(|style| style.clone_display().is_inline_flow())
+                        && clip_path::owns_hoisted(self.context.dom.as_ref(), child_id)
+                });
+            let share = if unranged || owns_inline_hoisted {
+                ColumnShare::Cut
+            } else {
+                self.column_share(container, child_id, effective_start, end)
+            };
             match share {
                 ColumnShare::Outside => return,
                 ColumnShare::Inside | ColumnShare::Cut => {
@@ -7862,6 +7850,45 @@ impl ElementCx<'_, '_> {
                     return;
                 }
             }
+        }
+        // pyro: an inline (not atomic, not listed for its own content) that keeps out-of-flow boxes
+        // in its stacking context stands for them here (blitz-dom
+        // `restore_out_of_flow_stacking_owners`): they paint at this positioned level, placed as this
+        // element's hoisted children are, in a group with its opacity and filter that is their
+        // backdrop root (its own fragments paint with its inline root's content).
+        if let Some(child) = self.context.dom.get_node(child_id)
+            && !child.flags.contains(blitz_dom::node::NodeFlags::INLINE_PASS_ENTRY)
+            && child.primary_styles().is_some_and(|style| style.clone_display().is_inline_flow())
+            && clip_path::owns_hoisted(self.context.dom.as_ref(), child_id)
+        {
+            let owned = clip_path::owned_hoisted(self.context.dom.as_ref(), child_id);
+            let style = child.primary_styles().unwrap();
+            let opacity = style.get_effects().opacity;
+            let filters = crate::filters::applicable_filters(self.context.dom, child_id, &style.get_effects().filter.0);
+            let filter = convert_filters(filters, self.scale, &style.clone_color(), self.context.dom).map(Arc::new);
+            drop(style);
+            let viewport = Rect::new(0.0, 0.0, self.context.width as f64, self.context.height as f64);
+            let grouped = opacity < 1.0 || filter.is_some();
+            if grouped {
+                scene.push_layer(Fill::NonZero, BlendMode::default(), opacity, Affine::IDENTITY, &viewport, filter, None);
+            }
+            scene.push_layer(
+                Fill::NonZero,
+                BlendMode::default(),
+                1.0,
+                Affine::IDENTITY,
+                &viewport,
+                Some(crate::layers::backdrop_root_marker()),
+                None,
+            );
+            self.with_inline_clip_path(scene, child_id, |scene| {
+                self.draw_hoisted_children(scene, owned.iter(), parent_style_transform, clip_rect);
+            });
+            scene.pop_layer();
+            if grouped {
+                scene.pop_layer();
+            }
+            return;
         }
         if let Some((container, start, end, unclipped_top)) = self.context.post_frag_clip.get()
             && self.context.column_range.get().is_none()
@@ -8673,6 +8700,19 @@ impl ElementCx<'_, '_> {
         if self.context.privacy.is_some() && blitz_dom::net::is_opaque_image(blitz_dom::net::svg_image_key(svg)) {
             return;
         }
+        // pyro: `link-parameters` CSS property and URL fragment `#:~:param(...)` parameters.
+        let parameterized;
+        let svg = match svg.for_link_parameters(
+            &self.style.get_ui().link_parameters,
+            None,
+            Some(&self.style.clone_color()),
+        ) {
+            Some(p) => {
+                parameterized = p;
+                &parameterized
+            }
+            None => svg,
+        };
         // pyro: its `prefers-color-scheme` blocks and `light-dark()` colours follow this element's
         // used colour scheme (blitz-dom `SvgImageData::for_color_scheme`).
         let schemed;

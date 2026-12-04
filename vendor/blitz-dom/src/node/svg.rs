@@ -122,6 +122,8 @@ pub struct SvgImageData {
     pub viewport_dependent: bool,
     /// pyro: `Content-DPR` density for an SVG image response (default `1.0`).
     pub density: f32,
+    /// pyro: link parameters from the URL fragment directive (`#:~:param(...)`).
+    pub fragment_params: Vec<(String, String)>,
 }
 
 /// pyro: an SVG image's source with its root `<svg>`'s CSS background colour (the last `background`
@@ -274,7 +276,75 @@ impl SvgImageData {
             foreign_source: None,
             viewport_dependent: false,
             density: 1.0,
+            fragment_params: Vec::new(),
         })
+    }
+
+    /// pyro: re-parses this SVG image with `link-parameters` (and any `url()` modifier `param()`
+    /// and URL fragment `#:~:param(...)` parameters) substituted into `env()` expressions.
+    /// Precedence (lowest to highest): `element_params` < `self.fragment_params` < `url_params`.
+    pub fn for_link_parameters(
+        &self,
+        element_params: &style::values::computed::LinkParameters,
+        url_params: Option<&[style::url::UrlParamModifier]>,
+        current_color: Option<&style::color::AbsoluteColor>,
+    ) -> Option<SvgImageData> {
+        if element_params.0.is_empty() && url_params.is_none_or(|p| p.is_empty()) {
+            return None;
+        }
+        let source = self.source.as_deref()?;
+        let mut owned_vals: Vec<String> = Vec::new();
+        let mut entries: Vec<(String, String)> = Vec::new();
+        let resolve_val = |syntax: Option<&str>, val: &str| -> String {
+            if syntax.is_some()
+                && val.eq_ignore_ascii_case("currentcolor")
+                && let Some(cc) = current_color
+            {
+                use style_traits::ToCss;
+                return cc.to_css_string();
+            }
+            val.to_string()
+        };
+        for p in element_params.0.iter() {
+            entries.push((
+                p.name.0.to_string(),
+                resolve_val(p.syntax.as_deref(), &p.value.0),
+            ));
+        }
+        for (k, v) in &self.fragment_params {
+            entries.push((k.clone(), v.clone()));
+        }
+        if let Some(up) = url_params {
+            for p in up {
+                entries.push((
+                    p.name.clone(),
+                    resolve_val(p.syntax.as_deref(), &p.value),
+                ));
+            }
+        }
+        let _ = &mut owned_vals;
+        let merged: Vec<(&str, &str)> = entries
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
+        let mut svg = crate::util::parse_svg_resources_with_params(
+            source,
+            self.resources.as_ref().and_then(|map| map.upgrade()).as_ref(),
+            &self.tree.page,
+            &merged,
+        )
+        .ok()?;
+        svg.source = self.source.clone();
+        svg.fragment_params = self.fragment_params.clone();
+        svg.density = self.density;
+        if let Some(ref inline_src) = self.inline_source {
+            if let Some(resolved) = crate::util::resolve_svg_env_vars(inline_src, &merged) {
+                svg.inline_source = crate::util::SvgSource::copy(&resolved, &self.tree.page);
+            } else {
+                svg.inline_source = Some(inline_src.clone());
+            }
+        }
+        Some(svg)
     }
 
     /// pyro: the image drawn for an element whose used colour scheme is dark (`dark`), when the
@@ -556,10 +626,13 @@ impl SvgImageData {
             return self;
         };
         let raw_fragment = url.split_once('#').map(|(_, fragment)| fragment).filter(|fragment| !fragment.is_empty());
+        let (element_fragment, fragment_params) = raw_fragment
+            .map(crate::util::parse_fragment_directive_params)
+            .unwrap_or((None, Vec::new()));
         // pyro: an `svgView(...)` fragment is the root's own `viewBox`, `preserveAspectRatio` and
         // `transform` (SVG 2 §5.8.3), not an element id; an invalid one is no fragment at all.
-        let svg_view = raw_fragment.filter(|fragment| is_svg_view_fragment(fragment));
-        let fragment = raw_fragment.filter(|fragment| !is_svg_view_fragment(fragment));
+        let svg_view = element_fragment.filter(|fragment| is_svg_view_fragment(fragment));
+        let fragment = element_fragment.filter(|fragment| !is_svg_view_fragment(fragment));
         // pyro: the element the fragment names is the document's `:target` (WPT css-masking
         // `mask-image-url-image-hash`): usvg's style sheets know no `:target`, so it is written
         // as that id selector.
@@ -568,18 +641,33 @@ impl SvgImageData {
         let viewed = fragment
             .and_then(|fragment| with_view(text, fragment))
             .or_else(|| svg_view.and_then(|fragment| with_svg_view(text, fragment)));
+        let param_refs: Vec<(&str, &str)> = fragment_params
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect();
         let (mut svg, text) = match viewed.as_deref().or(targeted.as_deref()) {
-            Some(viewed) => match crate::util::parse_svg_resources(viewed.as_bytes(), None, &self.tree.page) {
+            Some(viewed) => match crate::util::parse_svg_resources_with_params(viewed.as_bytes(), None, &self.tree.page, &param_refs) {
                 Ok(svg) => (svg, viewed),
+                Err(_) => (self, text),
+            },
+            None if !param_refs.is_empty() => match crate::util::parse_svg_resources_with_params(text.as_bytes(), None, &self.tree.page, &param_refs) {
+                Ok(svg) => (svg, text),
                 Err(_) => (self, text),
             },
             None => (self, text),
         };
+        svg.fragment_params = fragment_params;
+        if targeted.is_some() || viewed.is_some() {
+            const MAX_KEPT_SOURCE: usize = 256 << 10;
+            if text.len() <= MAX_KEPT_SOURCE {
+                svg.source = crate::util::SvgSource::copy(text.as_bytes(), &svg.tree.page);
+            }
+        }
         // pyro: W3C Media Fragment spatial crop (`#xywh=[pixel:|percent:]x,y,w,h`).
         // The last valid `xywh=` in the fragment wins (Media Fragments 1.0 §5.1).
         // Never apply `xywh=` when the fragment is an `svgView(...)` (SVG2 §16.3.2).
         if svg_view.is_none()
-            && let Some(mf) = raw_fragment.and_then(parse_spatial_media_fragment)
+            && let Some(mf) = element_fragment.and_then(parse_spatial_media_fragment)
         {
             if svg.intrinsic_width() == Some(0.0) || svg.intrinsic_height() == Some(0.0) {
                 svg.intrinsic_dimensions.degenerate_view_box = true;

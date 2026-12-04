@@ -581,6 +581,7 @@ pub fn parse_pseudo_arg(text: &str) -> PseudoArg {
         "column" if double => PseudoElement::Column,
         "details-content" if double => PseudoElement::DetailsContent,
         "picker-icon" if double => PseudoElement::PickerIcon,
+        "interest-button" if double => PseudoElement::InterestButton,
         "permission-icon" if double => PseudoElement::PermissionIcon,
         "color-swatch" if double => PseudoElement::ColorSwatch,
         "placeholder" | "-webkit-input-placeholder" if double => PseudoElement::Placeholder,

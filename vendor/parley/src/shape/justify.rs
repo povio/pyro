@@ -20,14 +20,20 @@ fn is_cjk(ch: char) -> bool {
         | 0xFF00..=0xFFEF | 0x20000..=0x3FFFF)
 }
 
+/// Whether `ch` is a non-whitespace word separator (CSS Text 3 § 7.1).
+fn is_other_word_separator(ch: char) -> bool {
+    matches!(ch, '\u{1361}' | '\u{10100}' | '\u{10101}' | '\u{1039F}' | '\u{1091F}')
+}
+
 pub(crate) fn apply<B: Brush>(
     layout: &mut Layout<B>,
     text: &str,
     styles: &[ResolvedStyle<B>],
     inline_boxes: &[crate::inline_box::LayoutInlineBox],
 ) {
-    if styles.iter().all(|style| style.text_justify == TextJustify::InterWord)
-        || styles.iter().all(|style| style.text_justify == TextJustify::Auto) && !text.chars().any(is_cjk)
+    if (styles.iter().all(|style| style.text_justify == TextJustify::InterWord)
+        || styles.iter().all(|style| style.text_justify == TextJustify::Auto) && !text.chars().any(is_cjk))
+        && !text.chars().any(is_other_word_separator)
     {
         return;
     }
@@ -57,18 +63,19 @@ pub(crate) fn apply<B: Brush>(
         if character.whitespace == Whitespace::None && is_format(ch) {
             continue;
         }
-        let separator = matches!(character.whitespace, Whitespace::Space | Whitespace::NoBreakSpace);
+        let other_separator = is_other_word_separator(ch);
+        let separator = matches!(character.whitespace, Whitespace::Space | Whitespace::NoBreakSpace) || other_separator;
         let (none, before, after) = match style.text_justify {
             TextJustify::None => (true, false, false),
-            TextJustify::InterWord => (false, false, false),
+            TextJustify::InterWord => (false, false, other_separator),
             TextJustify::Auto if !separator && is_cjk(ch) => (false, !after_expansion, true),
-            TextJustify::Auto => (false, false, false),
+            TextJustify::Auto => (false, false, other_separator),
             TextJustify::InterCharacter
                 if !separator && character.whitespace == Whitespace::None && !is_cursive(ch) =>
             {
                 (false, !after_expansion, true)
             }
-            TextJustify::InterCharacter => (false, false, false),
+            TextJustify::InterCharacter => (false, false, other_separator),
         };
         if none || before || after {
             shaped_text.set_character_justification(index, none, before, after);

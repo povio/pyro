@@ -1504,6 +1504,9 @@ impl Node {
     pub fn picker_icon(&self) -> Option<NodeId> {
         self.element_data().and_then(|el| el.picker_icon)
     }
+    pub fn interest_button(&self) -> Option<NodeId> {
+        self.element_data().and_then(|el| el.interest_button)
+    }
 
     pub fn picker(&self) -> Option<NodeId> {
         self.element_data().and_then(|el| el.picker)
@@ -1716,7 +1719,7 @@ impl Node {
                 | WhiteSpaceCollapse::PreserveSpaces,
             ) => false,
             Some(WhiteSpaceCollapse::PreserveBreaks) => !data.content.contains('\n'),
-            Some(WhiteSpaceCollapse::Collapse) | None => true,
+            Some(WhiteSpaceCollapse::Collapse | WhiteSpaceCollapse::Discard) | None => true,
         }
     }
 
@@ -2119,24 +2122,29 @@ impl Node {
     }
 
     pub fn text_input_v_centering_offset(&self, scale: f64) -> f64 {
-        // For single-line inputs, add an offset to vertically center the text input layout
-        // within the content box of it's node.
         if let Some(input_data) = self
             .data
             .downcast_element()
             .and_then(|el| el.text_input_data())
         {
-            if !input_data.is_multiline {
-                // pyro: in the unrounded box, as Chromium centres in layout units: a 33.5px
-                // input's line is 8.25px down (painted from 8px), not 8.5px (9px).
-                let content_box_height = self.unrounded_layout().content_box_height();
-                let input_height = input_data.editor.try_layout().unwrap().height() / scale as f32;
-                // pyro: a line taller than the content box is centred too, overflowing both
-                // edges (Blink; WPT css-overflow `input-scrollable-region-001`)
-                let y_offset = (content_box_height - input_height) / 2.0;
-
-                return y_offset as f64;
-            }
+            let content_box_height = self.unrounded_layout().content_box_height();
+            let input_height = input_data.editor.try_layout().map_or(0.0, |l| l.height() / scale as f32);
+            let free = content_box_height - input_height;
+            let align = self.primary_styles().map(|s| s.get_position().align_content.primary());
+            use style::values::specified::align::AlignFlags;
+            let offset = match align {
+                Some(AlignFlags::START | AlignFlags::FLEX_START | AlignFlags::SELF_START) => 0.0,
+                Some(AlignFlags::END | AlignFlags::FLEX_END | AlignFlags::SELF_END) => {
+                    if input_data.is_multiline { free.max(0.0) } else { free }
+                }
+                Some(AlignFlags::CENTER) => {
+                    if input_data.is_multiline { (free / 2.0).max(0.0) } else { free / 2.0 }
+                }
+                _ => {
+                    if input_data.is_multiline { 0.0 } else { free / 2.0 }
+                }
+            };
+            return offset as f64;
         }
 
         0.0

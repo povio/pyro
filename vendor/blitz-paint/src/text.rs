@@ -1760,7 +1760,9 @@ fn propagated_decorations(
         let Some(node) = doc.get_node(id) else {
             break Rc::from([]);
         };
-        let stops = node.primary_styles().is_some_and(|styles| stops_propagation(&styles));
+        let stops = node.primary_styles().is_some_and(|styles| stops_propagation(&styles))
+            || (doc.is_quirks_mode()
+                && node.element_data().is_some_and(|el| el.name.local == blitz_dom::local_name!("table")));
         // The DOM parent: a table part's box can be left out of the layout tree (a row group).
         let parent = node.parent.or_else(|| node.layout_parent.get());
         match parent {
@@ -2240,12 +2242,20 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                 false => SmallVec::new(),
             };
             // pyro: the decorations of blocks the root is in come first (outermost).
+            // In quirks mode, text-decoration does not propagate into HTML <table> elements.
+            let quirks_table_pos = doc.is_quirks_mode().then(|| {
+                stack.iter().rposition(|entry| {
+                    doc.get_node(entry.node_id)
+                        .and_then(|n| n.element_data())
+                        .is_some_and(|el| el.name.local == blitz_dom::local_name!("table"))
+                })
+            }).flatten();
             let boxes = outer
                 .iter()
-                .filter(|_| highlight_decorations_only.is_none())
+                .filter(|_| quirks_table_pos.is_none() && highlight_decorations_only.is_none())
                 .map(|(node_id, deco)| (*node_id, deco, true, None))
                 .chain(
-                    stack
+                    stack[quirks_table_pos.unwrap_or(0)..]
                         .iter()
                         .filter(|_| highlight_decorations_only.is_none())
                         .filter_map(|entry| Some((entry.node_id, entry.decoration.as_ref()?, false, None))),
@@ -2687,8 +2697,10 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
                 TextAnnotationKind::Ruby { base } => {
                     for (range, _, extent) in atoms() {
                         // White space around a base (collapsed into it from between bases) is not
-                        // part of it.
-                        let blank = text.get(range.clone()).is_none_or(|t| t.chars().all(char::is_whitespace));
+                        // part of it, while `&nbsp;` (U+00A0) is an explicit non-breaking base.
+                        let blank = text
+                            .get(range.clone())
+                            .is_none_or(|t| t.chars().all(|c| c != '\u{00A0}' && c.is_whitespace()));
                         if !base.contains(&range.start) || blank {
                             continue;
                         }

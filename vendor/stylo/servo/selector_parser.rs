@@ -87,6 +87,7 @@ pub enum PseudoElement {
     // `::-webkit-slider-thumb`: parsed (so `@supports selector()` knows them) but styled by nothing.
     PickerSelect,
     PickerIcon,
+    InterestButton,
     // pyro: a permission element's icon (WICG PEPC, tentative): `getComputedStyle(el, "::permission-icon")`
     // reads the style it would have (its `fill` is the element's text color unless set).
     PermissionIcon,
@@ -259,6 +260,7 @@ impl ToCss for PseudoElement {
             },
             PickerSelect => "::picker(select)",
             PickerIcon => "::picker-icon",
+            InterestButton => "::interest-button",
             PermissionIcon => "::permission-icon",
             WebkitSliderThumb => "::-webkit-slider-thumb",
             WebkitScrollbar | WebkitScrollbarVertical | WebkitScrollbarHorizontal => "::-webkit-scrollbar",
@@ -335,7 +337,7 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
             || self.is_scroll_marker()
             || *self == Self::ScrollMarkerGroup
             || self.is_scroll_button()
-            || matches!(self, Self::DetailsContent | Self::UnknownWebkit(_) | Self::FileSelectorButton | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
+            || matches!(self, Self::InterestButton | Self::DetailsContent | Self::UnknownWebkit(_) | Self::FileSelectorButton | Self::WebkitScrollbar | Self::WebkitScrollbarThumb | Self::WebkitScrollbarTrack | Self::WebkitScrollbarTrackPiece | Self::WebkitScrollbarButton | Self::WebkitScrollbarCorner | Self::WebkitResizer)
     }
 
     // pyro: `::slotted()` can be followed by a tree-abiding pseudo-element (CSS Scoping 1 § 3.2.2),
@@ -361,6 +363,7 @@ impl ::selectors::parser::PseudoElement for PseudoElement {
                     | Self::Checkmark
                     | Self::PickerIcon
                     | Self::PickerSelect
+                    | Self::InterestButton
                     | Self::ScrollMarkerGroup
                     | Self::ScrollMarker
             )
@@ -628,6 +631,7 @@ impl PseudoElement {
             | PseudoElement::ViewTransition | PseudoElement::ViewTransitionGroup(_) | PseudoElement::ViewTransitionGroupChildren(_) | PseudoElement::ViewTransitionPair(_) | PseudoElement::ViewTransitionOld(_) | PseudoElement::ViewTransitionNew(_)
             | PseudoElement::PickerSelect
             | PseudoElement::PickerIcon
+            | PseudoElement::InterestButton
             | PseudoElement::PermissionIcon
             | PseudoElement::WebkitSliderThumb
             | PseudoElement::WebkitScrollbarThumb
@@ -1365,6 +1369,7 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
             "details-content" => DetailsContent,
             "color-swatch" => ColorSwatch,
             "picker-icon" => PickerIcon,
+            "interest-button" => InterestButton,
             "permission-icon" => PermissionIcon,
             "-webkit-slider-thumb" => WebkitSliderThumb,
             "-webkit-scrollbar" => WebkitScrollbar,

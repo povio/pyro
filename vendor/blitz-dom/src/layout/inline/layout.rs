@@ -1167,14 +1167,9 @@ impl LayoutPassState<'_> {
                 } else if quirks_percent_height {
                     // pyro: the percentage height quirk (`quirks_skips_for_percent_height`)
                     parent_size.height
-                } else if known_dimensions.height.is_some()
-                    && !inputs.known_dimensions_are_definite.height
-                    && self.nodes[node_id].primary_styles().is_some_and(|style| {
-                        style.get_box().display.inside() == style::values::specified::box_::DisplayInside::TableCell
-                    })
-                {
-                    // pyro: a table cell's stretched height that is no basis
-                    // (`table::TableTreeWrapper::definite_height`): its own length `height` is.
+                } else if known_dimensions.height.is_some() && !inputs.known_dimensions_are_definite.height {
+                    // pyro: a known height that is no basis (a stretched flex/grid item or table cell):
+                    // its own length `height` is (`LayoutInput::known_dimensions_are_definite`).
                     own_height
                         .or(self.cell_percent_height.filter(|(cell, _)| *cell == node_id).map(|(_, height)| height))
                         .map(|height| (height - content_box_inset.vertical_axis_sum()).max(0.0))
@@ -2317,6 +2312,7 @@ impl LayoutPassState<'_> {
                 };
                 inline_layout.br_clears = br_clears;
                 inline_layout.last_break = (!floats_involved).then_some(break_key);
+                inline_layout.applied_line_shifts.clear();
                 inline_layout.last_break_nowrap = if !floats_involved
                     && !balance_wanted
                     && text_fit.is_none()
@@ -2411,6 +2407,20 @@ impl LayoutPassState<'_> {
             match group_left {
                 Some(left) => inline_layout.layout.align_in_group(alignment, options, left),
                 None => inline_layout.layout.align(alignment, options),
+            }
+        }
+        if self.multicol_strip_depth > 0 {
+            let wanted = self.line_shifts.get(&node_id).map(|v| v.as_slice()).unwrap_or(&[]);
+            if !wanted.is_empty() || !inline_layout.applied_line_shifts.is_empty() {
+                let n = wanted.len().max(inline_layout.applied_line_shifts.len());
+                let mut deltas = vec![0.0f32; n];
+                for i in 0..n {
+                    let w = wanted.get(i).copied().unwrap_or(0.0) * scale;
+                    let a = inline_layout.applied_line_shifts.get(i).copied().unwrap_or(0.0);
+                    deltas[i] = w - a;
+                }
+                inline_layout.layout.shift_lines(&deltas);
+                inline_layout.applied_line_shifts = wanted.iter().map(|&w| w * scale).collect();
             }
         }
 
@@ -2618,8 +2628,23 @@ impl LayoutPassState<'_> {
         // the block axis. Floats are positioned relative to the formatting context and are not
         // moved. The offset is stored on the text layout for painting and hit-testing.
         let align_content = BlockContainerStyle::align_content(&self.nodes[node_id].layout_style());
+        let is_button = self.nodes[node_id].element_data().is_some_and(|el| {
+            el.name.local == crate::local_name!("button")
+                || (el.name.local == crate::local_name!("input")
+                    && el.attr(crate::local_name!("type")).is_some_and(|t| {
+                        t.eq_ignore_ascii_case("button")
+                            || t.eq_ignore_ascii_case("submit")
+                            || t.eq_ignore_ascii_case("reset")
+                    }))
+        });
         let block_offset = if align_content.keyword() == taffy::AlignContentKeyword::Normal {
-            0.0
+            if is_button {
+                let free_space =
+                    final_size.height - content_box_inset.vertical_axis_sum() - measured_size.height;
+                (free_space / 2.0).max(0.0)
+            } else {
+                0.0
+            }
         } else {
             let free_space =
                 final_size.height - content_box_inset.vertical_axis_sum() - measured_size.height;

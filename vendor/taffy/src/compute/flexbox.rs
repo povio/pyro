@@ -577,14 +577,34 @@ fn compute_preliminary(tree: &mut impl LayoutFlexboxContainer, node: NodeId, inp
 
     // 5. Collect flex items into flex lines.
     debug_log!("collect_flex_lines");
-    #[cfg(feature = "flexbox_balance")]
-    let mut flex_lines = if constants.is_balance {
-        collect_balanced_flex_lines(&constants, available_space, &mut flex_items)
+    let stored_lines = (run_mode == RunMode::PerformLayout && !constants.is_row && constants.is_wrap)
+        .then(|| tree.stored_flex_line_lengths(node))
+        .flatten()
+        .filter(|lengths| lengths.iter().sum::<usize>() == flex_items.len());
+    let mut flex_lines = if let Some(lengths) = stored_lines {
+        let mut lines = new_vec_with_capacity(lengths.len());
+        let mut rest = flex_items.as_mut_slice();
+        for len in lengths {
+            let (line_items, tail) = rest.split_at_mut(len);
+            lines.push(FlexLine { items: line_items, cross_size: 0.0, offset_cross: 0.0 });
+            rest = tail;
+        }
+        lines
     } else {
-        collect_flex_lines(&constants, available_space, &mut flex_items)
+        #[cfg(feature = "flexbox_balance")]
+        let lines = if constants.is_balance {
+            collect_balanced_flex_lines(&constants, available_space, &mut flex_items)
+        } else {
+            collect_flex_lines(&constants, available_space, &mut flex_items)
+        };
+        #[cfg(not(feature = "flexbox_balance"))]
+        let lines = collect_flex_lines(&constants, available_space, &mut flex_items);
+        if run_mode == RunMode::PerformLayout && !constants.is_row && constants.is_wrap {
+            let lengths: Vec<usize> = lines.iter().map(|l| l.items.len()).collect();
+            tree.store_flex_line_lengths(node, lengths);
+        }
+        lines
     };
-    #[cfg(not(feature = "flexbox_balance"))]
-    let mut flex_lines = collect_flex_lines(&constants, available_space, &mut flex_items);
 
     // pyro: collapsed items leave their lines, each line keeping the largest of their struts
     let line_struts = if collapsed_items.is_empty() { Vec::new() } else { exclude_collapsed_items(&mut flex_lines) };
@@ -2814,7 +2834,14 @@ fn determine_hypothetical_cross_size(
                 .flatten()
             })
             .maybe_clamp(transferred_min_cross, transferred_max_cross)
-            .maybe_max(padding_border_sum);
+            .maybe_max(padding_border_sum)
+            .map(|h| {
+                if constants.is_row {
+                    (h - tree.child_column_space_used(child.node)).max(0.0)
+                } else {
+                    h
+                }
+            });
 
         let child_available_cross = available_space
             .cross(constants.dir)
@@ -3562,13 +3589,18 @@ fn calculate_flex_item(
     let direction = constants.dir;
     let layout_direction = constants.layout_direction;
     let item_known_dimension_definiteness = item_known_dimension_definiteness(constants, item);
+    let used_space = if direction.is_row() { tree.child_column_space_used(item.node) } else { 0.0 };
+    let mut known_dims = item.target_size;
+    if used_space > 0.0 {
+        known_dims.height += used_space;
+    }
     let mut layout_output = tree.compute_child_layout(
         item.node,
         LayoutInput {
             run_mode: RunMode::PerformLayout,
             sizing_mode: SizingMode::ContentSize,
             axis: RequestedAxis::Both,
-            known_dimensions: item.target_size.map(|s| s.into()),
+            known_dimensions: known_dims.map(|s| s.into()),
             known_dimensions_are_definite: item_known_dimension_definiteness,
             parent_size: node_inner_size,
             // The available space passed to the child excludes the child's margins

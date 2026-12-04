@@ -196,6 +196,27 @@ pub trait LayoutPartialTree: TraversePartialTree {
         None
     }
 
+    /// pyro: block-axis space consumed in earlier columns by a definite-height child.
+    #[inline]
+    fn child_column_space_used(&self, child_node_id: NodeId) -> f32 {
+        let _ = child_node_id;
+        0.0
+    }
+
+    /// pyro: flex line item counts from the pre-fragmentation pass of a wrapping column flex
+    /// container so fragmentation expansion does not re-wrap items into new flex lines.
+    #[inline]
+    fn stored_flex_line_lengths(&self, node_id: NodeId) -> Option<Vec<usize>> {
+        let _ = node_id;
+        None
+    }
+
+    /// pyro: records flex line item counts from the first pass of a wrapping column flex container.
+    #[inline]
+    fn store_flex_line_lengths(&mut self, node_id: NodeId, lengths: Vec<usize>) {
+        let _ = (node_id, lengths);
+    }
+
     /// Resolve calc value
     #[inline(always)]
     fn resolve_calc_value(&self, val: *const (), basis: f32) -> f32 {

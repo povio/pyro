@@ -255,6 +255,11 @@ impl EffectiveSpacing {
         self.spacing.is_zero() && self.justification.amount_per_opportunity == 0.
     }
 
+    #[inline(always)]
+    pub(crate) const fn word_spacing(self) -> f32 {
+        self.spacing.word
+    }
+
     /// The letter-spacing portion of `gaps(atom).after`.
     #[inline(always)]
     pub(crate) fn trailing_letter(self, atom: &Atom<'_>) -> f32 {
