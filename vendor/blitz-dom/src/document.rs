@@ -3449,7 +3449,7 @@ impl BaseDocument {
                 }
                 _ => None,
             };
-            mapped.or_else(|| collection.family_by_name(name))
+            mapped.or_else(|| (!name.starts_with('.')).then(|| collection.family_by_name(name)).flatten())
         }?;
         let width = overrides.width.map(FontWidth::from_percentage).unwrap_or_default();
         let style = overrides.style.unwrap_or_default();

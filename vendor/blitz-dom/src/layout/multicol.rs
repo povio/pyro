@@ -1276,7 +1276,7 @@ impl LayoutPassState<'_> {
                     .then(|| breaks.balance(count, limit))
                     .filter(|&h| h >= 1.0)
             });
-            if let Some(height) = space_frag && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.parallel_items.is_empty() || !breaks.forced_parallel_items.is_empty() || !breaks.parallel_inline_items.is_empty()) {
+            if let Some(height) = fragmentainer && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.parallel_items.is_empty() || !breaks.forced_parallel_items.is_empty() || !breaks.parallel_inline_items.is_empty()) {
                 let mut changed = false;
                 for &(id, parent_top, top) in &breaks.forced_parallel_items {
                     if top < content_top - EPSILON {
@@ -5399,7 +5399,8 @@ impl BaseDocument {
     fn collect_parallel_item_monolithics(&self, item_id: crate::NodeId, item_top: f32, found: &mut Found) {
         let item = &self.nodes[item_id];
         if item.flags.is_inline_root() {
-            if item.primary_styles().is_some_and(|s| s.get_position().height.is_auto())
+            if found.parallel_lanes
+                && item.primary_styles().is_some_and(|s| s.get_position().height.is_auto())
                 && let Some(text) = item.element_data().and_then(|e| e.inline_layout_data.as_deref())
             {
                 let layout = item.unrounded_layout();

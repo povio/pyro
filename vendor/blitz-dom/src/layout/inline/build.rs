@@ -2643,12 +2643,6 @@ impl FoundAnnotations {
             };
             if let Some(range) = self.ruby_state.bases.get(idx) {
                 range.clone()
-            } else if self.ruby_state.bases.is_empty() {
-                let start = builder.text().len();
-                builder.push_text("\u{200B}");
-                let end = builder.text().len();
-                self.ruby_state.bases.push(start..end);
-                start..end
             } else {
                 let end = self.ruby_state.bases.last().map_or(builder.text().len(), |r| r.end);
                 end..end

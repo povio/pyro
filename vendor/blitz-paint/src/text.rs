@@ -2344,7 +2344,8 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                 let own_style = highlight.owner == Some(acc.node_id);
                 let recolour = acc.deco.current_color
                     || acc.deco.line == TextDecorationLine::LINE_THROUGH
-                    || !highlight.decorations.is_empty();
+                    || !highlight.decorations.is_empty()
+                    || own_style;
                 // (A style of its own without a colour of its own, or `currentcolor`: the
                 // element's text colour.)
                 let color = highlight.color.or_else(|| own_style.then(|| text_fill_color(doc, acc.node_id)));
