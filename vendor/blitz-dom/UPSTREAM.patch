@@ -37437,7 +37437,7 @@ diff --git a/packages/blitz-dom/src/layout/multicol.rs b/packages/blitz-dom/src/
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-dom/src/layout/multicol.rs
-@@ -0,0 +1,6480 @@
+@@ -0,0 +1,6481 @@
 +//! pyro: CSS Multi-column Layout (<https://drafts.csswg.org/css-multicol/>).
 +//!
 +//! A multi-column container lays its content out once, in a strip one column wide (its flow
@@ -42759,7 +42759,8 @@ new file mode 100644
 +    fn collect_parallel_item_monolithics(&self, item_id: crate::NodeId, item_top: f32, found: &mut Found) {
 +        let item = &self.nodes[item_id];
 +        if item.flags.is_inline_root() {
-+            if item.primary_styles().is_some_and(|s| s.get_position().height.is_auto())
++            if found.parallel_lanes
++                && item.primary_styles().is_some_and(|s| s.get_position().height.is_auto())
 +                && let Some(text) = item.element_data().and_then(|e| e.inline_layout_data.as_deref())
 +            {
 +                let layout = item.unrounded_layout();
@@ -66426,7 +66427,7 @@ diff --git a/packages/blitz-dom/src/node/svg.rs b/packages/blitz-dom/src/node/sv
          let text = std::str::from_utf8(data).map_err(|_| usvg::Error::NotAnUtf8Str)?;
          let xml_options = roxmltree::ParsingOptions {
              allow_dtd: true,
-@@ -106,32 +210,175 @@
+@@ -106,32 +210,161 @@
          };
          let doc = roxmltree::Document::parse_with_options(text, xml_options)
              .map_err(usvg::Error::ParsingFailed)?;
@@ -66555,20 +66556,6 @@ diff --git a/packages/blitz-dom/src/node/svg.rs b/packages/blitz-dom/src/node/sv
 +        height.filter(|&height| !self.zero_beside_ratio(height, self.declared_width()))
 +    }
 +
-+    /// The declared percentage `width` (as a fraction in `0.0..` e.g. `0.4` for `40%`), if any.
-+    pub fn percentage_width(&self) -> Option<f32> {
-+        let len = self.intrinsic_dimensions.width?;
-+        (len.unit == svgtypes::LengthUnit::Percent && len.number.is_finite() && len.number > 0.0)
-+            .then_some((len.number / 100.0) as f32)
-+    }
-+
-+    /// The declared percentage `height` (as a fraction in `0.0..` e.g. `0.6` for `60%`), if any.
-+    pub fn percentage_height(&self) -> Option<f32> {
-+        let len = self.intrinsic_dimensions.height?;
-+        (len.unit == svgtypes::LengthUnit::Percent && len.number.is_finite() && len.number > 0.0)
-+            .then_some((len.number / 100.0) as f32)
-+    }
-+
 +    /// pyro: a zero `height` beside a non-zero `width` is no natural height when a `viewBox` gives
 +    /// the ratio, as in Blink: `width="20px" height="0px" viewBox="0 0 50 100"` is 20px wide and
 +    /// 40px tall (WPT css-grid `grid-item-aspect-ratio-stretch-4`), but a zero `width` beside a
@@ -66608,7 +66595,7 @@ diff --git a/packages/blitz-dom/src/node/svg.rs b/packages/blitz-dom/src/node/sv
          declared.then(|| self.tree.size().height())
      }
  
-@@ -230,6 +477,51 @@
+@@ -230,6 +463,51 @@
      }
  }
  
@@ -66660,7 +66647,7 @@ diff --git a/packages/blitz-dom/src/node/svg.rs b/packages/blitz-dom/src/node/sv
  /// Map a `viewBox` onto a viewport of the given size per `preserveAspectRatio`.
  fn view_box_transform(
      view_box: usvg::NonZeroRect,
-@@ -263,3 +555,581 @@
+@@ -263,3 +541,581 @@
      let ty = (height - view_box.height() * sy) * align_y - view_box.y() * sy;
      usvg::Transform::from_row(sx, 0.0, 0.0, sy, tx, ty)
  }

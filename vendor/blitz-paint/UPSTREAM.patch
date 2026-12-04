@@ -17964,7 +17964,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
      /// Whether the layer is positioned against the viewport
      /// (`background-attachment: fixed`) rather than the element's origin box.
      /// `fixed` behaves as `scroll` on elements affected by a CSS transform
-@@ -410,58 +1453,93 @@
+@@ -410,58 +1453,85 @@
  
      /// Whether this element or any of its ancestors has a CSS transform
      ///
@@ -18052,16 +18052,8 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 -        let intrinsic_height = svg.intrinsic_height().filter(|h| h.is_finite() && *h > 0.0);
 +        let zoom = self.style.effective_zoom.value();
 +        let dpr = if svg.density > 0.0 { svg.density } else { 1.0 };
-+        let intrinsic_width = svg
-+            .intrinsic_width()
-+            .filter(|w| w.is_finite() && *w > 0.0)
-+            .map(|w| w * zoom / dpr)
-+            .or_else(|| svg.percentage_width().map(|p| frame_w as f32 * p));
-+        let intrinsic_height = svg
-+            .intrinsic_height()
-+            .filter(|h| h.is_finite() && *h > 0.0)
-+            .map(|h| h * zoom / dpr)
-+            .or_else(|| svg.percentage_height().map(|p| frame_h as f32 * p));
++        let intrinsic_width = svg.intrinsic_width().filter(|w| w.is_finite() && *w > 0.0).map(|w| w * zoom / dpr);
++        let intrinsic_height = svg.intrinsic_height().filter(|h| h.is_finite() && *h > 0.0).map(|h| h * zoom / dpr);
          let aspect_ratio = match (intrinsic_width, intrinsic_height) {
              (Some(w), Some(h)) => Some(w / h),
              _ => svg.viewbox_aspect_ratio(),
@@ -18073,7 +18065,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
              layer,
              frame_w,
              frame_h,
-@@ -476,128 +1554,357 @@
+@@ -476,128 +1546,357 @@
              return;
          }
  
@@ -18493,7 +18485,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
          let (bg_pos, bg_size) = compute_layer_position_and_size(
              layer,
              origin_rect.width() / self.scale,
-@@ -629,24 +1936,50 @@
+@@ -629,24 +1928,50 @@
              bg_size.height,
          );
  
@@ -18557,7 +18549,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
          let transform = base_transform.then_translate(Vec2 {
              x: x.translate,
              y: y.translate,
-@@ -681,35 +2014,84 @@
+@@ -681,35 +2006,84 @@
  
      let bg_size = compute_layer_size(layer, container_w as f32, container_h as f32, size_mode);
  
@@ -18662,7 +18654,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
  }
  
  #[inline]
-@@ -875,48 +2257,64 @@
+@@ -875,48 +2249,64 @@
      stride: f64,
  }
  
@@ -18756,7 +18748,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
          },
      }
  }
-@@ -958,11 +2356,24 @@
+@@ -958,11 +2348,24 @@
          }
          Space => {
              let (count, stride) = compute_space_count_and_stride(origin_len, tile_len);
@@ -18786,7 +18778,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
              }
          }
          NoRepeat => AxisTiling {
-@@ -986,6 +2397,16 @@
+@@ -986,6 +2389,16 @@
      (count, stride)
  }
  
@@ -18803,7 +18795,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
  /// Whether drawing the layer is guaranteed to paint nothing, making its clip
  /// layer unnecessary
  fn layer_paints_nothing(layer: &ImageLayerStyles) -> bool {
-@@ -1009,3 +2430,228 @@
+@@ -1009,3 +2422,228 @@
          -extend_length
      }
  }
