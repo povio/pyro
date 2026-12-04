@@ -304,8 +304,14 @@ impl ElementCx<'_, '_> {
         } else {
             (inset.left, (layout.size.width as f64 - inset.right).max(inset.left))
         };
+        let stack_align = if col_lanes {
+            taffy::GridContainerStyle::align_content(&self.node.layout_style()).keyword()
+        } else {
+            taffy::GridContainerStyle::justify_content(&self.node.layout_style()).keyword()
+        };
+        let align_normal = matches!(stack_align, taffy::AlignContentKeyword::Normal | taffy::AlignContentKeyword::Stretch);
         let (stack_lo, stack_hi) = if (s_pos[0].end - s_pos[0].start) > 0.01 {
-            if lanes.fill_reverse {
+            if lanes.fill_reverse || align_normal {
                 (content_lo.min(s_pos[0].start as f64), content_hi.max(s_pos[0].end as f64))
             } else {
                 (s_pos[0].start as f64, s_pos[0].end as f64)
@@ -328,7 +334,7 @@ impl ElementCx<'_, '_> {
             (g_live.partition_point(|&i| i < s), g_live.partition_point(|&i| i < e))
         };
         let mut occupied = vec![false; ng];
-        let mut track_items: Vec<Vec<(f64, f64, bool)>> = vec![Vec::new(); ng];
+        let mut track_items: Vec<Vec<(f64, f64, bool, bool)>> = vec![Vec::new(); ng];
         let mut spanners: Vec<Vec<(f64, f64)>> = vec![Vec::new(); ng.saturating_sub(1)];
         for item in &info.items {
             let (g0, g1) = if col_lanes {
@@ -339,17 +345,27 @@ impl ElementCx<'_, '_> {
             if g1 <= g0 {
                 continue;
             }
-            let Some(element) = tree[dom_node_id(item.node)].element_data() else { continue };
+            let node = &tree[dom_node_id(item.node)];
+            let Some(element) = node.element_data() else { continue };
             let laid = &element.layout_data().unrounded_layout;
             let (s0, s1) = if col_lanes {
                 ((laid.location.y - laid.margin.top) as f64, (laid.location.y + laid.size.height + laid.margin.bottom.max(0.0)) as f64)
             } else {
                 ((laid.location.x - laid.margin.left) as f64, (laid.location.x + laid.size.width + laid.margin.right.max(0.0)) as f64)
             };
+            let self_align = if col_lanes {
+                taffy::GridItemStyle::align_self(&node.layout_style())
+            } else {
+                taffy::GridItemStyle::justify_self(&node.layout_style())
+            };
+            let self_shifted = matches!(
+                self_align.map(|a| a.keyword),
+                Some(taffy::AlignItemsKeyword::Center | taffy::AlignItemsKeyword::End | taffy::AlignItemsKeyword::FlexEnd)
+            );
             let is_spanner = g1 - g0 > 1;
             occupied[g0..g1].fill(true);
             for t in g0..g1 {
-                track_items[t].push((s0, s1, is_spanner));
+                track_items[t].push((s0, s1, is_spanner, self_shifted));
             }
             for g in g0..g1.saturating_sub(1) {
                 spanners[g].push((s0, s1));
@@ -361,21 +377,32 @@ impl ElementCx<'_, '_> {
             items.sort_by(|a, b| a.0.total_cmp(&b.0));
             let mut gaps = Vec::new();
             let mut cur_end = f64::NEG_INFINITY;
-            for &(s0, s1, is_spanner) in items.iter() {
+            let mut prev_spanner = false;
+            for &(s0, s1, is_spanner, self_shifted) in items.iter() {
                 if cur_end.is_finite() && s0 > cur_end + 0.01 {
                     let gap = if stacking_gap > 0.0 && s0 - cur_end > stacking_gap + 0.01 {
-                        if is_spanner { (s0 - stacking_gap, s0) } else { (cur_end, cur_end + stacking_gap) }
+                        let at_end = if lanes.fill_reverse { !self_shifted && !prev_spanner } else { is_spanner && !self_shifted };
+                        if at_end { (s0 - stacking_gap, s0) } else { (cur_end, cur_end + stacking_gap) }
                     } else {
                         (cur_end, s0)
                     };
                     gaps.push(gap);
                 }
-                cur_end = cur_end.max(s1);
+                if s1 > cur_end {
+                    cur_end = s1;
+                    prev_spanner = is_spanner;
+                }
             }
             lane_gaps.push(gaps);
         }
         let has_item_in = |t: usize, from: f64, to: f64| -> bool {
-            track_items[t].iter().any(|&(s0, s1, _)| s1 > from + 0.01 && s0 < to - 0.01)
+            track_items[t].iter().any(|&(s0, s1, _, _)| {
+                if (s1 - s0).abs() <= 0.01 {
+                    s0 >= from - 0.01 && s0 <= to + 0.01
+                } else {
+                    s1 > from + 0.01 && s0 < to - 0.01
+                }
+            })
         };
         let column = self.style.get_column();
         let grid_row = !col_lanes;
@@ -428,8 +455,14 @@ impl ElementCx<'_, '_> {
             let g_idx = grid_gap_idx(g);
             let center = (lo + hi) / 2.0;
             let gap_half = (hi - lo) / 2.0;
-            if grid_break == RuleBreak::None {
-                if stack_hi > stack_lo {
+            let emit_between_spanner_only = |out: &mut Vec<GapRule>, seg_from: f64, seg_to: f64, reg_lo: f64, reg_hi: f64, s_join: Option<Join>, end_join: Option<Join>| {
+                if seg_to <= seg_from + 0.01 {
+                    return;
+                }
+                let only_spanners_in = |t: usize, lo: f64, hi: f64| -> bool {
+                    !track_items[t].iter().any(|&(s0, s1, is_spanner, _)| !is_spanner && s1 > lo + 0.01 && s0 < hi - 0.01)
+                };
+                if grid_vis != RuleVisibilityItems::Between || (!only_spanners_in(g, reg_lo, reg_hi) && !only_spanners_in(g + 1, reg_lo, reg_hi)) {
                     out.push(GapRule {
                         row: grid_row,
                         vertical: col_lanes,
@@ -437,13 +470,63 @@ impl ElementCx<'_, '_> {
                         total: grid_gaps,
                         center,
                         gap_half,
-                        from: stack_lo,
-                        to: stack_hi,
-                        start: None,
-                        end: None,
+                        from: seg_from,
+                        to: seg_to,
+                        start: s_join,
+                        end: end_join,
+                        snap_outwards: false,
+                    });
+                    return;
+                }
+                let mut pts = vec![seg_from, seg_to];
+                for t in [g, g + 1] {
+                    for &(s0, s1, _, _) in &track_items[t] {
+                        if s0 > seg_from + 0.01 && s0 < seg_to - 0.01 {
+                            pts.push(s0);
+                        }
+                        if s1 > seg_from + 0.01 && s1 < seg_to - 0.01 {
+                            pts.push(s1);
+                        }
+                    }
+                }
+                pts.sort_by(|a, b| a.total_cmp(b));
+                pts.dedup_by(|a, b| (*a - *b).abs() <= 0.01);
+                let mut merged: Vec<(f64, f64)> = Vec::new();
+                for w in pts.windows(2) {
+                    let (a, b) = (w[0], w[1]);
+                    if b <= a + 0.01 {
+                        continue;
+                    }
+                    if has_item_in(g, a, b) && has_item_in(g + 1, a, b) {
+                        if let Some(last) = merged.last_mut()
+                            && (a - last.1).abs() <= 0.01
+                        {
+                            last.1 = b;
+                        } else {
+                            merged.push((a, b));
+                        }
+                    }
+                }
+                for (a, b) in merged {
+                    let st = if (a - seg_from).abs() <= 0.01 { s_join } else { None };
+                    let en = if (b - seg_to).abs() <= 0.01 { end_join } else { None };
+                    out.push(GapRule {
+                        row: grid_row,
+                        vertical: col_lanes,
+                        index: g_idx,
+                        total: grid_gaps,
+                        center,
+                        gap_half,
+                        from: a,
+                        to: b,
+                        start: st,
+                        end: en,
                         snap_outwards: false,
                     });
                 }
+            };
+            if grid_break == RuleBreak::None {
+                emit_between_spanner_only(out, stack_lo, stack_hi, stack_lo, stack_hi, None, None);
                 continue;
             }
             // Merge spanner exclusions, and (for `intersection`) also break at stacking-axis gaps.
@@ -462,8 +545,8 @@ impl ElementCx<'_, '_> {
             let mut notches: Vec<(f64, f64, Option<Join>)> = merged_spans
                 .iter()
                 .map(|&(sa, sb)| {
-                    let touches_before = [g, g + 1].iter().any(|&t| track_items[t].iter().any(|&(_, s1, _)| (s1 - sa).abs() <= 0.5));
-                    let touches_after = [g, g + 1].iter().any(|&t| track_items[t].iter().any(|&(s0, _, _)| (s0 - sb).abs() <= 0.5));
+                    let touches_before = [g, g + 1].iter().any(|&t| track_items[t].iter().any(|&(_, s1, _, _)| (s1 - sa).abs() <= 0.5));
+                    let touches_after = [g, g + 1].iter().any(|&t| track_items[t].iter().any(|&(s0, _, _, _)| (s0 - sb).abs() <= 0.5));
                     let ext_a = if !touches_before && sa > stack_lo + 0.01 && stacking_gap > 0.0 {
                         (sa - stacking_gap).max(stack_lo)
                     } else {
@@ -555,6 +638,72 @@ impl ElementCx<'_, '_> {
                 }
                 (r_lo, r_hi)
             };
+            let is_interior_empty = |seg_from: f64, seg_to: f64| -> bool {
+                if spanners[g].is_empty() {
+                    return false;
+                }
+                let mid = (seg_from + seg_to) * 0.5;
+                let mut r_lo = stack_lo;
+                let mut r_hi = stack_hi;
+                for t in [g, g + 1] {
+                    for &(sa, sb, is_spanner, _) in &track_items[t] {
+                        if !is_spanner {
+                            continue;
+                        }
+                        if sb <= mid {
+                            r_lo = r_lo.max(sb);
+                        }
+                        if sa >= mid {
+                            r_hi = r_hi.min(sa);
+                        }
+                    }
+                }
+                !has_item_in(g, r_lo, r_hi)
+                    && !has_item_in(g + 1, r_lo, r_hi)
+                    && (r_lo > stack_lo + 0.01 || lanes.fill_reverse)
+                    && r_hi < stack_hi - 0.01
+            };
+            let emit_seg = |out: &mut Vec<GapRule>, seg_from: f64, seg_to: f64, reg_lo: f64, reg_hi: f64, s_join: Option<Join>, end_join: Option<Join>| {
+                if spanners[g].is_empty() {
+                    emit_between_spanner_only(out, seg_from, seg_to, reg_lo, reg_hi, s_join, end_join);
+                    return;
+                }
+                let mut pts = vec![seg_from, seg_to];
+                for t in [g, g + 1] {
+                    for &(sa, sb, is_spanner, _) in &track_items[t] {
+                        if !is_spanner {
+                            continue;
+                        }
+                        if sa > seg_from + 0.01 && sa < seg_to - 0.01 {
+                            pts.push(sa);
+                        }
+                        if sb > seg_from + 0.01 && sb < seg_to - 0.01 {
+                            pts.push(sb);
+                        }
+                    }
+                }
+                pts.sort_by(|a, b| a.total_cmp(b));
+                pts.dedup_by(|a, b| (*a - *b).abs() <= 0.01);
+                let mut merged: Vec<(f64, f64)> = Vec::new();
+                for w in pts.windows(2) {
+                    let (a, b) = (w[0], w[1]);
+                    if b <= a + 0.01 || is_interior_empty(a, b) {
+                        continue;
+                    }
+                    if let Some(last) = merged.last_mut()
+                        && (a - last.1).abs() <= 0.01
+                    {
+                        last.1 = b;
+                    } else {
+                        merged.push((a, b));
+                    }
+                }
+                for (a, b) in merged {
+                    let st = if (a - seg_from).abs() <= 0.01 { s_join } else { None };
+                    let en = if (b - seg_to).abs() <= 0.01 { end_join } else { None };
+                    emit_between_spanner_only(out, a, b, reg_lo, reg_hi, st, en);
+                }
+            };
             let mut at = stack_lo;
             let mut start_join: Option<Join> = None;
             for (a, b, j) in notches {
@@ -569,19 +718,7 @@ impl ElementCx<'_, '_> {
                 if a > at + 0.01 && shows(grid_vis, has_item_in(g, reg_lo, reg_hi), has_item_in(g + 1, reg_lo, reg_hi)) {
                     let end_join = j.or_else(|| find_stack_join(g, g + 1, a, true, false));
                     let s_join = start_join.or_else(|| if at > stack_lo + 0.01 { find_stack_join(g, g + 1, at, false, false) } else { None });
-                    out.push(GapRule {
-                        row: grid_row,
-                        vertical: col_lanes,
-                        index: g_idx,
-                        total: grid_gaps,
-                        center,
-                        gap_half,
-                        from: at,
-                        to: a,
-                        start: s_join,
-                        end: end_join,
-                        snap_outwards: false,
-                    });
+                    emit_seg(out, at, a, reg_lo, reg_hi, s_join, end_join);
                 }
                 at = b.max(at);
                 start_join = j;
@@ -589,19 +726,7 @@ impl ElementCx<'_, '_> {
             let (reg_lo, reg_hi) = region_for(at, stack_hi);
             if stack_hi > at + 0.01 && shows(grid_vis, has_item_in(g, reg_lo, reg_hi), has_item_in(g + 1, reg_lo, reg_hi)) {
                 let s_join = start_join.or_else(|| if at > stack_lo + 0.01 { find_stack_join(g, g + 1, at, false, false) } else { None });
-                out.push(GapRule {
-                    row: grid_row,
-                    vertical: col_lanes,
-                    index: g_idx,
-                    total: grid_gaps,
-                    center,
-                    gap_half,
-                    from: at,
-                    to: stack_hi,
-                    start: s_join,
-                    end: None,
-                    snap_outwards: false,
-                });
+                emit_seg(out, at, stack_hi, reg_lo, reg_hi, s_join, None);
             }
         }
         // Stacking-axis rules (per lane, between consecutive items in that track).
