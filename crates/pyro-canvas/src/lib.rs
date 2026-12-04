@@ -156,9 +156,10 @@ pub struct Gradient {
     /// In the order `addColorStop` added them (a stable sort by offset is
     /// applied when painting).
     pub stops: Vec<(f32, Color)>,
-    /// Interpolate in Oklab instead of sRGB: Chrome does so when a stop's color is not a legacy
-    /// sRGB syntax (`color-mix()`, relative colors, `color()`, `lab()`, ...), WPT 2d.gradient.colormix.
-    pub oklab: bool,
+    /// Color space to interpolate in (`None` uses sRGB, or Oklab when a stop uses non-legacy CSS color syntax).
+    pub interpolation_cs: Option<peniko::color::ColorSpaceTag>,
+    /// Hue interpolation direction for cylindrical color spaces (`hsl`, `hwb`, `lch`, `oklch`).
+    pub hue_direction: peniko::color::HueDirection,
 }
 
 #[derive(Clone, Debug)]
@@ -217,6 +218,8 @@ pub struct CanvasFilter {
     pub page: pyro_raster::PageRasters,
     pub value: String,
     pub defs: String,
+    /// Linear CTM transform applied to the filter coordinate space (for `beginLayer` parent CTM).
+    pub transform: Affine,
 }
 
 /// Applies a canvas filter to a draw's output (premultiplied, the canvas's size), or `None`
@@ -252,6 +255,65 @@ struct Batch {
     ops: u32,
 }
 
+#[derive(Clone)]
+struct OwnedDrawState {
+    transform: Affine,
+    alpha: f32,
+    composite: Composite,
+    clip: Vec<ClipPath>,
+    shadow: Option<Shadow>,
+    smoothing: bool,
+    filter: Option<CanvasFilter>,
+}
+
+impl OwnedDrawState {
+    fn from_ref(s: &DrawState<'_>) -> Self {
+        Self {
+            transform: s.transform,
+            alpha: s.alpha,
+            composite: s.composite,
+            clip: s.clip.to_vec(),
+            shadow: s.shadow,
+            smoothing: s.smoothing,
+            filter: s.filter.cloned(),
+        }
+    }
+
+    fn shifted<'a>(&'a self, offset: Vec2, clip_buf: &'a mut Vec<ClipPath>) -> DrawState<'a> {
+        let tr = Affine::translate(offset);
+        clip_buf.clear();
+        clip_buf.extend(self.clip.iter().map(|c| {
+            let mut path = c.path.clone();
+            path.apply_affine(tr);
+            ClipPath { path, evenodd: c.evenodd }
+        }));
+        DrawState {
+            transform: tr * self.transform,
+            alpha: self.alpha,
+            composite: self.composite,
+            clip: clip_buf.as_slice(),
+            shadow: self.shadow,
+            smoothing: self.smoothing,
+            filter: self.filter.as_ref(),
+        }
+    }
+}
+
+#[derive(Clone)]
+enum LayerOp {
+    Fill { path: BezPath, evenodd: bool, paint: Paint, state: OwnedDrawState },
+    Stroke { path: BezPath, stroke: Stroke, paint: Paint, state: OwnedDrawState },
+    DrawImage { image: Bitmap, src: Rect, dst: Rect, state: OwnedDrawState },
+    DrawTransparent { width: u32, height: u32, src: Rect, dst: Rect, state: OwnedDrawState },
+    ClearRect { rect: Rect, transform: Affine, clip: Vec<ClipPath> },
+}
+
+struct LayerFrame {
+    pixmap: Option<Bitmap>,
+    batch: Option<Box<Batch>>,
+    ops: Option<Vec<LayerOp>>,
+}
+
 /// One canvas's bitmap.
 pub struct Surface {
     width: u32,
@@ -266,10 +328,10 @@ pub struct Surface {
     /// The straight-alpha RGBA of [`Surface::straight_rgba`], for the
     /// generation it was made at.
     straight: Option<(u64, Arc<Vec<u8>>)>,
-    /// pyro: the surfaces `beginLayer` set aside: the bitmap and batch of each enclosing level,
-    /// outermost first. The fields above are the innermost layer's (transparent black when
-    /// it starts), so every draw goes to the open layer without the callers knowing.
-    layers: Vec<(Option<Bitmap>, Option<Box<Batch>>)>,
+    /// pyro: the surfaces `beginLayer` set aside: the bitmap, batch, and recorded ops of each
+    /// enclosing level, outermost first. The fields above are the innermost layer's (transparent
+    /// black when it starts), so every draw goes to the open layer without the callers knowing.
+    layers: Vec<LayerFrame>,
     /// pyro: `getContext('2d', {alpha: false})` (HTML "opaque" canvas): the bitmap starts as opaque
     /// black, `clearRect` and `reset()` leave opaque black, and no draw makes a pixel transparent
     /// ([`Surface::force_opaque`]). A layer `beginLayer` opens is transparent as always.
@@ -444,7 +506,25 @@ impl Surface {
         self.opaque
             || self.pixmap.is_some()
             || self.batch.as_ref().is_some_and(|b| b.ops > 0)
-            || self.layers.iter().any(|(pixmap, _)| pixmap.is_some())
+            || self.layers.iter().any(|l| l.pixmap.is_some())
+    }
+
+    fn record_layer_op(&mut self, make: impl FnOnce() -> LayerOp) {
+        if let Some(frame) = self.layers.last_mut() {
+            if let Some(ops) = frame.ops.as_mut() {
+                if ops.len() < 4096 {
+                    ops.push(make());
+                } else {
+                    frame.ops = None;
+                }
+            }
+        }
+    }
+
+    fn invalidate_layer_ops(&mut self) {
+        if let Some(frame) = self.layers.last_mut() {
+            frame.ops = None;
+        }
     }
 
     /// HTML `beginLayer()`: later draws go to a new transparent layer, which `end_layer`
@@ -452,23 +532,62 @@ impl Surface {
     pub fn begin_layer(&mut self) {
         self.materialize_opaque();
         self.flush();
-        let parent = (self.pixmap.take(), self.batch.take());
+        let parent = LayerFrame {
+            pixmap: self.pixmap.take(),
+            batch: self.batch.take(),
+            ops: Some(Vec::new()),
+        };
         self.layers.push(parent);
         self.straight = None;
     }
 
     /// HTML `endLayer()`: the innermost layer is drawn onto its parent, whole and in device
     /// space, with `state`'s alpha, composite operator, shadow, clip and filter (the layer's
-    /// own transform is already in its pixels, so `state.transform` is not used).
-    pub fn end_layer(&mut self, state: &DrawState<'_>) {
-        let Some((parent_pixmap, parent_batch)) = self.layers.pop() else { return };
+    /// own transform is already in its pixels, so `state.transform` is only used for the
+    /// filter's coordinate space).
+    pub fn end_layer(&mut self, state: &DrawState<'_>, layer_filter: Option<&CanvasFilter>) {
+        let Some(frame) = self.layers.pop() else { return };
         self.flush();
-        let layer = std::mem::replace(&mut self.pixmap, parent_pixmap);
-        self.batch = parent_batch;
+        let mut layer = std::mem::replace(&mut self.pixmap, frame.pixmap);
+        self.batch = frame.batch;
         self.changed();
+        let Some((w, h)) = self.drawable() else { return };
+        let [a, b, cc, d, _, _] = state.transform.as_coeffs();
+        let linear_ctm = Affine::new([a, b, cc, d, 0.0, 0.0]);
+        let mut ctx_filter = state.filter.cloned();
+        let mut draw_alpha = state.alpha;
+        if let Some(render) = FILTER_RENDERER.get() {
+            if let Some(lf) = layer_filter {
+                let mut lf = lf.clone();
+                lf.transform = linear_ctm;
+                if let Some(expanded) = frame.ops.as_deref().filter(|o| !o.is_empty()).and_then(|ops| {
+                    render_filtered_layer_ops(w, h, ops, &lf, linear_ctm, 1.0, *render)
+                }) {
+                    layer = Some(expanded);
+                } else {
+                    let src = layer.as_ref().map(|b| (*b.pixmap()).clone()).unwrap_or_else(|| Arc::new(Pixmap::new(w, h)));
+                    if let Some(filtered) = render(&src, &lf).filter(|p| p.width() == w && p.height() == h) {
+                        layer = Bitmap::new(filtered);
+                    }
+                }
+            } else if let Some(cf) = ctx_filter.as_ref().filter(|_| (state.alpha - 1.0).abs() < 1e-6) {
+                if let Some(expanded) = frame.ops.as_deref().filter(|o| !o.is_empty()).and_then(|ops| {
+                    render_filtered_layer_ops(w, h, ops, cf, Affine::IDENTITY, 1.0, *render)
+                }) {
+                    layer = Some(expanded);
+                    ctx_filter = None;
+                }
+            }
+        }
         let whole = Rect::new(0.0, 0.0, f64::from(self.width), f64::from(self.height));
         // One layer pixel lands on one canvas pixel: nothing to smooth.
-        let state = DrawState { transform: Affine::IDENTITY, smoothing: false, ..state.clone() };
+        let state = DrawState {
+            transform: Affine::IDENTITY,
+            alpha: draw_alpha,
+            smoothing: false,
+            filter: ctx_filter.as_ref(),
+            ..state.clone()
+        };
         match layer {
             Some(layer) => self.draw_image(&layer, whole, whole, &state),
             // Nothing was drawn in it: a transparent layer, which a filter (feFlood, a
@@ -480,9 +599,9 @@ impl Surface {
     /// HTML `endLayer()` when the layer was opened with a non-invertible CTM:
     /// discards the layer and restores the parent without compositing anything.
     pub fn discard_layer(&mut self) {
-        let Some((parent_pixmap, parent_batch)) = self.layers.pop() else { return };
-        self.pixmap = parent_pixmap;
-        self.batch = parent_batch;
+        let Some(frame) = self.layers.pop() else { return };
+        self.pixmap = frame.pixmap;
+        self.batch = frame.batch;
         self.straight = None;
     }
 
@@ -572,7 +691,7 @@ impl Surface {
         // pyro: with layers open the canvas shows what was drawn before the first one (a layer
         // is part of the drawing only once `endLayer` composites it).
         match self.layers.first() {
-            Some((base, _)) => base.clone(),
+            Some(frame) => frame.pixmap.clone(),
             None => self.pixmap.clone(),
         }
     }
@@ -582,10 +701,10 @@ impl Surface {
     pub fn straight_rgba(&mut self) -> Option<Arc<Vec<u8>>> {
         self.flush();
         self.materialize_opaque();
-        if let Some((base, _)) = self.layers.first() {
+        if let Some(frame) = self.layers.first() {
             // Open layers: the base as snapshot() gives it, not cached (the pixels it counts do
             // not change until the layers close).
-            let mut data = base.as_ref()?.data_as_u8_slice().to_vec();
+            let mut data = frame.pixmap.as_ref()?.data_as_u8_slice().to_vec();
             unpremultiply(&mut data);
             return Some(Arc::new(data));
         }
@@ -608,8 +727,8 @@ impl Surface {
     pub fn premultiplied_rgba(&mut self) -> Option<Arc<Vec<u8>>> {
         self.flush();
         self.materialize_opaque();
-        if let Some((base, _)) = self.layers.first() {
-            return Some(Arc::new(base.as_ref()?.data_as_u8_slice().to_vec()));
+        if let Some(frame) = self.layers.first() {
+            return Some(Arc::new(frame.pixmap.as_ref()?.data_as_u8_slice().to_vec()));
         }
         let pixmap = self.pixmap.as_ref()?;
         Some(Arc::new(pixmap.data_as_u8_slice().to_vec()))
@@ -618,6 +737,12 @@ impl Surface {
     /// Fills `path` (device coordinates).
     pub fn fill(&mut self, path: &BezPath, evenodd: bool, paint: &Paint, state: &DrawState<'_>) {
         let path = fine_flatten(guard_path(path, self.width, self.height), self.width, self.height);
+        self.record_layer_op(|| LayerOp::Fill {
+            path: path.clone(),
+            evenodd,
+            paint: paint.clone(),
+            state: OwnedDrawState::from_ref(state),
+        });
         let rule = if evenodd { Fill::EvenOdd } else { Fill::NonZero };
         self.draw(paint, state, Affine::IDENTITY, &mut |ctx, _| {
             ctx.set_fill_rule(rule);
@@ -633,7 +758,14 @@ impl Surface {
         if !invertible(t) {
             return;
         }
-        let user = t.inverse() * guard_path(path, self.width, self.height);
+        let guarded = guard_path(path, self.width, self.height);
+        self.record_layer_op(|| LayerOp::Stroke {
+            path: guarded.clone(),
+            stroke: stroke.clone(),
+            paint: paint.clone(),
+            state: OwnedDrawState::from_ref(state),
+        });
+        let user = t.inverse() * guarded;
         let mut stroke = stroke.clone();
         // A pen wider than the canvas many times over covers what the
         // canvas shows; the stroker's work grows with the width. pyro: the
@@ -709,6 +841,12 @@ impl Surface {
     /// `drawImage`: the `src` rectangle of `image` into the `dst` rectangle
     /// (user space). `src` is clipped to the image, `dst` with it.
     pub fn draw_image(&mut self, image: &Bitmap, src: Rect, dst: Rect, state: &DrawState<'_>) {
+        self.record_layer_op(|| LayerOp::DrawImage {
+            image: image.clone(),
+            src,
+            dst,
+            state: OwnedDrawState::from_ref(state),
+        });
         let size = (f64::from(image.width()), f64::from(image.height()));
         let Some((dst, mut to_dst)) = image_placement(size, src, dst) else { return };
         if !state.smoothing {
@@ -732,6 +870,13 @@ impl Surface {
     /// which change the bitmap only under operators that a transparent source
     /// does not leave alone (`copy`, `source-in`, ...).
     pub fn draw_transparent_image(&mut self, width: u32, height: u32, src: Rect, dst: Rect, state: &DrawState<'_>) {
+        self.record_layer_op(|| LayerOp::DrawTransparent {
+            width,
+            height,
+            src,
+            dst,
+            state: OwnedDrawState::from_ref(state),
+        });
         if composite::bounded(state.composite) && state.filter.is_none() {
             return;
         }
@@ -756,6 +901,7 @@ impl Surface {
         paint: &Paint,
         state: &DrawState<'_>,
     ) {
+        self.invalidate_layer_ops();
         let t = state.transform;
         if !invertible(t) || layout.runs.is_empty() {
             return;
@@ -788,6 +934,7 @@ impl Surface {
     /// `clearRect`: the rectangle (user space), within the clipping region,
     /// becomes transparent black.
     pub fn clear_rect(&mut self, rect: Rect, transform: Affine, clip: &[ClipPath]) {
+        self.record_layer_op(|| LayerOp::ClearRect { rect, transform, clip: clip.to_vec() });
         let Some((w, h)) = self.drawable() else { return };
         if self.pixmap.is_none() && !self.is_allocated() {
             return;
@@ -1472,11 +1619,57 @@ fn gradient_paint(g: &Gradient, alpha: f32) -> Option<peniko::Gradient> {
             peniko::Gradient::new_sweep(center, a, a + std::f32::consts::TAU).with_extend(Extend::Repeat)
         }
     };
+    if let Some(cs) = g.interpolation_cs.filter(|&cs| cs != peniko::color::ColorSpaceTag::Srgb) {
+        // Sample non-sRGB gradients finely into sRGB stops and add a sample 1/4096 before
+        // each segment's end so vello_common sizes its u8_lut to 4096 entries (matching blitz-paint).
+        let mut sampled: Vec<(f32, Color)> = Vec::new();
+        for pair in stops.windows(2) {
+            let (o0, c0) = pair[0];
+            let (o1, c1) = pair[1];
+            let span = o1 - o0;
+            let mut seg: Vec<(f32, Color)> = peniko::color::gradient_unpremultiplied::<Srgb>(
+                c0.into(),
+                c1.into(),
+                cs,
+                g.hue_direction,
+                0.00005,
+            )
+            .map(|(t, c)| (o0 + span * t, c))
+            .collect();
+            let fine = 1.0_f32 / 4096.0;
+            if span > 2.0 * fine && seg.len() >= 2 {
+                let start_t = fine / span;
+                if seg[1].0 > o0 + span * start_t {
+                    let c_start = peniko::color::DynamicColor::from(c0)
+                        .interpolate(c1.into(), cs, g.hue_direction)
+                        .eval(start_t)
+                        .to_alpha_color::<Srgb>();
+                    seg.insert(1, (o0 + span * start_t, c_start));
+                }
+                let end_t = 1.0 - fine / span;
+                if seg[seg.len() - 2].0 < o0 + span * end_t {
+                    let c_end = peniko::color::DynamicColor::from(c0)
+                        .interpolate(c1.into(), cs, g.hue_direction)
+                        .eval(end_t)
+                        .to_alpha_color::<Srgb>();
+                    let last = seg.pop().unwrap();
+                    seg.push((o0 + span * end_t, c_end));
+                    seg.push(last);
+                }
+            }
+            for (offset, c) in seg {
+                if sampled.last().is_some_and(|(prev, _)| (offset - *prev).abs() < 1e-6) {
+                    continue;
+                }
+                sampled.push((offset, c));
+            }
+        }
+        if !sampled.is_empty() {
+            stops = sampled;
+        }
+    }
     let mut gradient = gradient.with_stops(&stops[..]);
     gradient.interpolation_alpha_space = peniko::InterpolationAlphaSpace::Unpremultiplied;
-    if g.oklab {
-        gradient.interpolation_cs = peniko::color::ColorSpaceTag::Oklab;
-    }
     Some(gradient)
 }
 
@@ -1534,6 +1727,251 @@ pub fn pixmap_from_straight(mut data: Vec<u8>, width: u32, height: u32) -> Optio
         height as u16,
         vello_cpu::PixelMetadata::new(peniko::ImageAlphaType::AlphaPremultiplied, true),
     ))
+}
+
+fn replay_layer_ops(w: u32, h: u32, ops: &[LayerOp], offset: Vec2) -> Option<Bitmap> {
+    if !valid_size(w, h) {
+        return None;
+    }
+    let mut s = Surface::new(w, h);
+    let tr = Affine::translate(offset);
+    let mut clip_buf = Vec::new();
+    for op in ops {
+        match op {
+            LayerOp::Fill { path, evenodd, paint, state } => {
+                let mut p = path.clone();
+                p.apply_affine(tr);
+                let ds = state.shifted(offset, &mut clip_buf);
+                s.fill(&p, *evenodd, paint, &ds);
+            }
+            LayerOp::Stroke { path, stroke, paint, state } => {
+                let mut p = path.clone();
+                p.apply_affine(tr);
+                let ds = state.shifted(offset, &mut clip_buf);
+                s.stroke(&p, stroke, paint, &ds);
+            }
+            LayerOp::DrawImage { image, src, dst, state } => {
+                let ds = state.shifted(offset, &mut clip_buf);
+                s.draw_image(image, *src, *dst, &ds);
+            }
+            LayerOp::DrawTransparent { width, height, src, dst, state } => {
+                let ds = state.shifted(offset, &mut clip_buf);
+                s.draw_transparent_image(*width, *height, *src, *dst, &ds);
+            }
+            LayerOp::ClearRect { rect, transform, clip } => {
+                clip_buf.clear();
+                clip_buf.extend(clip.iter().map(|c| {
+                    let mut p = c.path.clone();
+                    p.apply_affine(tr);
+                    ClipPath { path: p, evenodd: c.evenodd }
+                }));
+                s.clear_rect(*rect, tr * *transform, clip_buf.as_slice());
+            }
+        }
+    }
+    s.snapshot()
+}
+
+fn crop_pixmap(src: &Pixmap, x0: u32, y0: u32, w: u16, h: u16) -> Option<Pixmap> {
+    let sw = usize::from(src.width());
+    let (uw, uh) = (usize::from(w), usize::from(h));
+    let mut out = vec![0u8; uw * uh * 4];
+    let data = src.data_as_u8_slice();
+    for row in 0..uh {
+        let src_off = ((y0 as usize + row) * sw + x0 as usize) * 4;
+        let dst_off = row * uw * 4;
+        out[dst_off..dst_off + uw * 4].copy_from_slice(&data[src_off..src_off + uw * 4]);
+    }
+    pixmap_from_premultiplied(out, u32::from(w), u32::from(h))
+}
+
+enum LayerFilterReach {
+    Blur { rx: f64, ry: f64 },
+    DropShadow { dx: f64, dy: f64, rx: f64, ry: f64, color: String, opacity: String },
+}
+
+fn attr_value<'a>(s: &'a str, name: &str) -> Option<&'a str> {
+    let key = format!("{name}=\"");
+    let start = s.find(&key)? + key.len();
+    let end = s[start..].find('"')?;
+    Some(&s[start..start + end])
+}
+
+fn parse_px_val(s: &str) -> Option<f64> {
+    let t = s.trim();
+    let num = t.strip_suffix("px").unwrap_or(t).trim();
+    num.parse::<f64>().ok().filter(|v| v.is_finite())
+}
+
+fn parse_layer_filter_reach(filter: &CanvasFilter) -> Option<LayerFilterReach> {
+    let trimmed = filter.value.trim();
+    if filter.defs.is_empty() {
+        if let Some(inner) = trimmed.strip_prefix("blur(").and_then(|s| s.strip_suffix(')')) {
+            let r = parse_px_val(inner)?.max(0.0);
+            return Some(LayerFilterReach::Blur { rx: r, ry: r });
+        }
+        if let Some(inner) = trimmed.strip_prefix("drop-shadow(").and_then(|s| s.strip_suffix(')')) {
+            // Split top-level whitespace (ignoring spaces inside rgb(...) etc.).
+            let mut parts = Vec::new();
+            let mut depth = 0usize;
+            let mut start = None;
+            for (i, ch) in inner.char_indices() {
+                match ch {
+                    '(' => depth += 1,
+                    ')' => depth = depth.saturating_sub(1),
+                    c if c.is_ascii_whitespace() && depth == 0 => {
+                        if let Some(s) = start.take() {
+                            parts.push(&inner[s..i]);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                if start.is_none() {
+                    start = Some(i);
+                }
+            }
+            if let Some(s) = start {
+                parts.push(&inner[s..]);
+            }
+            let mut lengths = Vec::new();
+            let mut color_parts = Vec::new();
+            for p in parts {
+                if color_parts.is_empty() && (p.ends_with("px") || p == "0" || p == "0.0") {
+                    if let Some(v) = parse_px_val(p) {
+                        lengths.push(v);
+                        continue;
+                    }
+                }
+                if !lengths.is_empty() && p.ends_with("px") && color_parts.is_empty() {
+                    if let Some(v) = parse_px_val(p) {
+                        lengths.push(v);
+                        continue;
+                    }
+                }
+                color_parts.push(p);
+            }
+            if lengths.len() >= 2 {
+                let dx = lengths[0];
+                let dy = lengths[1];
+                let r = lengths.get(2).copied().unwrap_or(0.0).max(0.0);
+                let color = if color_parts.is_empty() { "black".to_string() } else { color_parts.join(" ") };
+                return Some(LayerFilterReach::DropShadow {
+                    dx,
+                    dy,
+                    rx: r,
+                    ry: r,
+                    color,
+                    opacity: "1".to_string(),
+                });
+            }
+        }
+        return None;
+    }
+    if let Some(pos) = filter.defs.find("<feDropShadow ") {
+        let tag = &filter.defs[pos..];
+        let end = tag.find("/>").unwrap_or(tag.len());
+        let tag = &tag[..end];
+        if !filter.defs[pos + end..].contains("<fe") {
+            let dx = attr_value(tag, "dx").and_then(|v| v.parse::<f64>().ok()).unwrap_or(2.0);
+            let dy = attr_value(tag, "dy").and_then(|v| v.parse::<f64>().ok()).unwrap_or(2.0);
+            let std = attr_value(tag, "stdDeviation").unwrap_or("2 2");
+            let mut nums = std.split_whitespace().filter_map(|v| v.parse::<f64>().ok());
+            let rx = nums.next().unwrap_or(2.0).max(0.0);
+            let ry = nums.next().unwrap_or(rx).max(0.0);
+            let color = attr_value(tag, "flood-color").unwrap_or("black").to_string();
+            let opacity = attr_value(tag, "flood-opacity").unwrap_or("1").to_string();
+            return Some(LayerFilterReach::DropShadow { dx, dy, rx, ry, color, opacity });
+        }
+    }
+    None
+}
+
+fn scale_bitmap_alpha(bmp: Bitmap, alpha: f32) -> Option<Bitmap> {
+    let a = alpha.clamp(0.0, 1.0);
+    if (a - 1.0).abs() < 1e-6 {
+        return Some(bmp);
+    }
+    let (w, h) = (u32::from(bmp.width()), u32::from(bmp.height()));
+    let mut out = Pixmap::new(w as u16, h as u16);
+    composite::apply(out.data_as_u8_slice_mut(), bmp.pixmap().data_as_u8_slice(), a, Composite::SourceOver, None);
+    Bitmap::new(out)
+}
+
+fn render_filtered_layer_ops(
+    w: u16,
+    h: u16,
+    ops: &[LayerOp],
+    filter: &CanvasFilter,
+    linear_ctm: Affine,
+    pre_alpha: f32,
+    render: FilterRenderer,
+) -> Option<Bitmap> {
+    let reach = parse_layer_filter_reach(filter)?;
+    let [a, b, cc, d, _, _] = linear_ctm.as_coeffs();
+    let sx = a.hypot(b).max(1e-6);
+    let sy = cc.hypot(d).max(1e-6);
+    match reach {
+        LayerFilterReach::Blur { rx, ry } => {
+            let pad_x = (3.0 * rx * sx).ceil() as u32 + 2;
+            let pad_y = (3.0 * ry * sy).ceil() as u32 + 2;
+            let (pw, ph) = (u32::from(w) + 2 * pad_x, u32::from(h) + 2 * pad_y);
+            if !valid_size(pw, ph) {
+                return None;
+            }
+            let src = replay_layer_ops(pw, ph, ops, Vec2::new(f64::from(pad_x), f64::from(pad_y)))?;
+            let src = scale_bitmap_alpha(src, pre_alpha)?;
+            let filtered = render(src.pixmap(), filter)?;
+            crop_pixmap(&filtered, pad_x, pad_y, w, h).and_then(Bitmap::new)
+        }
+        LayerFilterReach::DropShadow { dx, dy, rx, ry, color, opacity } => {
+            let tdx = a * dx + cc * dy;
+            let tdy = b * dx + d * dy;
+            let bx = (3.0 * rx * sx).ceil() as u32 + 2;
+            let by = (3.0 * ry * sy).ceil() as u32 + 2;
+            if tdx.abs() <= 512.0 && tdy.abs() <= 512.0 {
+                let pad_x = tdx.abs().ceil() as u32 + bx;
+                let pad_y = tdy.abs().ceil() as u32 + by;
+                let (pw, ph) = (u32::from(w) + 2 * pad_x, u32::from(h) + 2 * pad_y);
+                if valid_size(pw, ph) {
+                    let src = replay_layer_ops(pw, ph, ops, Vec2::new(f64::from(pad_x), f64::from(pad_y)))?;
+                    let src = scale_bitmap_alpha(src, pre_alpha)?;
+                    let filtered = render(src.pixmap(), filter)?;
+                    return crop_pixmap(&filtered, pad_x, pad_y, w, h).and_then(Bitmap::new);
+                }
+            }
+            // Long-distance drop shadow: render shadow source shifted by (tdx, tdy) into a
+            // small padded buffer, extract shadow-only via feFlood+feComposite+feGaussianBlur,
+            // then composite the unshifted foreground over it.
+            let (pw, ph) = (u32::from(w) + 2 * bx, u32::from(h) + 2 * by);
+            if !valid_size(pw, ph) {
+                return None;
+            }
+            let sh_src = replay_layer_ops(pw, ph, ops, Vec2::new(tdx + f64::from(bx), tdy + f64::from(by)))?;
+            let sh_src = scale_bitmap_alpha(sh_src, pre_alpha)?;
+            let attr = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+            let defs = format!(
+                "<filter id=\"pyro-canvas-filter\" x=\"-100%\" y=\"-100%\" width=\"300%\" height=\"300%\" color-interpolation-filters=\"sRGB\">\
+                 <feFlood flood-color=\"{}\" flood-opacity=\"{}\"/>\
+                 <feComposite in2=\"SourceAlpha\" operator=\"in\"/>\
+                 <feGaussianBlur stdDeviation=\"{rx} {ry}\"/></filter>",
+                attr(&color),
+                attr(&opacity),
+            );
+            let sh_filter = CanvasFilter {
+                page: filter.page.clone(),
+                value: "url(#pyro-canvas-filter)".to_string(),
+                defs,
+                transform: linear_ctm,
+            };
+            let sh_filtered = render(sh_src.pixmap(), &sh_filter)?;
+            let mut out = crop_pixmap(&sh_filtered, bx, by, w, h)?;
+            if let Some(fg) = replay_layer_ops(u32::from(w), u32::from(h), ops, Vec2::ZERO) {
+                composite::apply(out.data_as_u8_slice_mut(), fg.pixmap().data_as_u8_slice(), pre_alpha.clamp(0.0, 1.0), Composite::SourceOver, None);
+            }
+            Bitmap::new(out)
+        }
+    }
 }
 
 #[cfg(test)]

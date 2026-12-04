@@ -748,10 +748,16 @@ fn canvas_filter(page: &PageDom, value: &str) -> (Option<pyro_canvas::CanvasFilt
     let dom = page.dom.borrow();
     let doc = page.document();
     let mut defs = String::new();
+    let mut normalized = String::with_capacity(trimmed.len());
     let mut rest = trimmed;
     while let Some(at) = rest.find("url(") {
+        normalized.push_str(&rest[..at]);
         let after = &rest[at + 4..];
-        let Some(end) = after.find(')') else { break };
+        let Some(end) = after.find(')') else {
+            normalized.push_str(&rest[at..]);
+            rest = "";
+            break;
+        };
         let reference = after[..end].trim().trim_matches(|c| c == '"' || c == '\'');
         if let Some(id) = reference.strip_prefix('#') {
             if let Some(el) = dom.get_element_by_id(doc, id).ok().flatten() {
@@ -761,12 +767,23 @@ fn canvas_filter(page: &PageDom, value: &str) -> (Option<pyro_canvas::CanvasFilt
                     defs.push_str(&markup);
                 }
             }
+            normalized.push_str("url(#");
+            normalized.push_str(id);
+            normalized.push(')');
+        } else {
+            normalized.push_str(&rest[at..at + 4 + end + 1]);
         }
         rest = &after[end + 1..];
     }
+    normalized.push_str(rest);
     let Some(data) = dom.document_data(doc).ok() else { return (None, taints) };
-    let resolved = resolve_filter_system_colors(trimmed);
-    let spec = pyro_canvas::CanvasFilter { page: data.raster_budget.clone(), value: resolved, defs };
+    let resolved = resolve_filter_system_colors(&normalized);
+    let spec = pyro_canvas::CanvasFilter {
+        page: data.raster_budget.clone(),
+        value: resolved,
+        defs,
+        transform: Affine::IDENTITY,
+    };
     (Some(spec), taints)
 }
 
@@ -954,6 +971,7 @@ fn object_filter(page: &PageDom, markup: &str) -> Option<pyro_canvas::CanvasFilt
         page: data.raster_budget.clone(),
         value: "url(#pyro-canvas-filter)".to_string(),
         defs: markup.to_string(),
+        transform: Affine::IDENTITY,
     })
 }
 
@@ -2039,6 +2057,44 @@ fn gradient_paint(record: Object<'_>, space: Space) -> JsResult<Option<pyro_canv
     // A stop written in a non-legacy color syntax (`color()`, `lab()`, `color-mix()`, `rgb(from ...)`)
     // makes the gradient interpolate in Oklab, as Chrome does; the parser said so when it was added.
     let oklab = record.get_atom("nonLegacy")?.to_bool();
+    let cs_val = record.get_atom("colorInterpolationMethod")?;
+    let interpolation_cs = if cs_val.is_string() {
+        use pyro_canvas::peniko::color::ColorSpaceTag;
+        match cs_val.to_string()?.as_str() {
+            "srgb" => Some(ColorSpaceTag::Srgb),
+            // LinearSrgb and DisplayP3Linear share D65 white point and linear gamma, so linear interpolation is identical.
+            "srgb-linear" | "display-p3-linear" => Some(ColorSpaceTag::LinearSrgb),
+            "display-p3" => Some(ColorSpaceTag::DisplayP3),
+            "a98-rgb" => Some(ColorSpaceTag::A98Rgb),
+            "prophoto-rgb" => Some(ColorSpaceTag::ProphotoRgb),
+            "rec2020" => Some(ColorSpaceTag::Rec2020),
+            "lab" => Some(ColorSpaceTag::Lab),
+            "oklab" => Some(ColorSpaceTag::Oklab),
+            "xyz" | "xyz-d65" => Some(ColorSpaceTag::XyzD65),
+            "xyz-d50" => Some(ColorSpaceTag::XyzD50),
+            "hsl" => Some(ColorSpaceTag::Hsl),
+            "hwb" => Some(ColorSpaceTag::Hwb),
+            "lch" => Some(ColorSpaceTag::Lch),
+            "oklch" => Some(ColorSpaceTag::Oklch),
+            _ => None,
+        }
+    } else if oklab {
+        Some(pyro_canvas::peniko::color::ColorSpaceTag::Oklab)
+    } else {
+        None
+    };
+    let hue_val = record.get_atom("hueInterpolationMethod")?;
+    let hue_direction = if hue_val.is_string() {
+        use pyro_canvas::peniko::color::HueDirection;
+        match hue_val.to_string()?.as_str() {
+            "longer" => HueDirection::Longer,
+            "increasing" => HueDirection::Increasing,
+            "decreasing" => HueDirection::Decreasing,
+            _ => HueDirection::Shorter,
+        }
+    } else {
+        pyro_canvas::peniko::color::HueDirection::Shorter
+    };
     for i in (0..len).step_by(2) {
         let offset = stops.get_index(i)?.to_number()? as f32;
         // Stops keep their serialization (currentcolor is black); painted
@@ -2060,7 +2116,7 @@ fn gradient_paint(record: Object<'_>, space: Space) -> JsResult<Option<pyro_canv
         ("conic", 3) => pyro_canvas::GradientKind::Conic { center: p(1), angle: v[0] },
         _ => return Ok(None),
     };
-    Ok(Some(pyro_canvas::Gradient { kind, stops: list, oklab }))
+    Ok(Some(pyro_canvas::Gradient { kind, stops: list, interpolation_cs, hue_direction }))
 }
 
 fn pattern_paint(record: Object<'_>) -> JsResult<Option<(Paint, bool)>> {
@@ -3367,8 +3423,8 @@ impl ContextData {
             };
             c.sync_size();
             let saved = c.state.borrow().clone();
-            // The layer is drawn with `filter` of the options, else with the context's.
-            let (filter, taints) = option.unwrap_or_else(|| (saved.filter_spec.clone(), saved.filter_taints));
+            // The layer's own filter is from options; `ctx.filter` (in `saved`) applies on top at endLayer.
+            let (filter, taints) = option.unwrap_or((None, false));
             let non_invertible = {
                 let det = saved.transform.determinant();
                 !(det != 0.0 && det.is_finite() && saved.transform.as_coeffs().iter().all(|v| v.is_finite()))
@@ -3417,10 +3473,8 @@ impl ContextData {
                 c.clean.set(false);
             }
             let state = c.state.borrow();
-            // The layer is composited with what the state had when it opened: its alpha,
-            // operator, shadow, outer clip, and the layer's filter.
-            let draw = DrawState { filter: layer.filter.as_ref(), ..state.draw_state() };
-            c.surface.borrow_mut().end_layer(&draw);
+            let draw = state.draw_state();
+            c.surface.borrow_mut().end_layer(&draw, layer.filter.as_ref());
             Ok(s.undefined())
         });
 

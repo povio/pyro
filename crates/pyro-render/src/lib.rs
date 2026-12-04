@@ -1222,18 +1222,22 @@ fn canvas_filter(source: &pyro_canvas::Pixmap, filter: &pyro_canvas::CanvasFilte
     let _scope = anyrender_svg::PageRasterScope::enter(&filter.page);
     let (w, h) = (u32::from(source.width()), u32::from(source.height()));
     let _scratch = filter.page.reserve(w as usize * h as usize * 12).ok()?;
+    let t = filter.transform;
+    let is_identity = t == kurbo::Affine::IDENTITY;
+    let inv = if is_identity { kurbo::Affine::IDENTITY } else { t.inverse() };
     // Fast path: standard CSS filter functions directly on the premultiplied RGBA pixmap,
     // avoiding PNG encode -> SVG build -> usvg parse -> PNG decode.
     if filter.defs.is_empty() {
         if let Some(parsed) = parse_css_canvas_filter(&filter.value) {
             let mut scene = Scene::new();
-            let rect = kurbo::Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
+            let device_rect = kurbo::Rect::new(0.0, 0.0, f64::from(w), f64::from(h));
+            let rect = if is_identity { device_rect } else { inv.transform_rect_bbox(device_rect) };
             anyrender::PaintScene::push_layer(
                 &mut scene,
                 peniko::Fill::NonZero,
                 peniko::Mix::Normal,
                 1.0,
-                kurbo::Affine::IDENTITY,
+                t,
                 &rect,
                 Some(Arc::new(parsed)),
                 None,
@@ -1245,7 +1249,7 @@ fn canvas_filter(source: &pyro_canvas::Pixmap, filter: &pyro_canvas::CanvasFilte
                 height: h,
                 alpha_type: peniko::ImageAlphaType::AlphaPremultiplied,
             });
-            anyrender::PaintScene::draw_image(&mut scene, brush.as_ref(), kurbo::Affine::IDENTITY);
+            anyrender::PaintScene::draw_image(&mut scene, brush.as_ref(), inv);
             anyrender::PaintScene::pop_layer(&mut scene);
             let mut renderer = VelloCpuImageRenderer::with_threads(w, h, 0);
             let mut rgba = Vec::new();
@@ -1263,11 +1267,23 @@ fn canvas_filter(source: &pyro_canvas::Pixmap, filter: &pyro_canvas::CanvasFilte
     let resources = blitz_dom::util::SvgResources::default();
     resources.write().ok()?.insert("pyro-canvas-source".into(), Arc::new(png));
     let attr = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+    let body = if is_identity {
+        format!(
+            "<image width=\"{w}\" height=\"{h}\" href=\"pyro-canvas-source\" filter=\"{}\"/>",
+            attr(&filter.value),
+        )
+    } else {
+        let [a, b, c, d, e, f] = t.as_coeffs();
+        let [ia, ib, ic, id, ie, if_] = inv.as_coeffs();
+        format!(
+            "<g transform=\"matrix({a} {b} {c} {d} {e} {f})\" filter=\"{}\">\
+             <image width=\"{w}\" height=\"{h}\" href=\"pyro-canvas-source\" transform=\"matrix({ia} {ib} {ic} {id} {ie} {if_})\"/></g>",
+            attr(&filter.value),
+        )
+    };
     let source = format!(
-        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\"><defs>{}</defs>\
-         <image width=\"{w}\" height=\"{h}\" href=\"pyro-canvas-source\" filter=\"{}\"/></svg>",
+        "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{w}\" height=\"{h}\"><defs>{}</defs>{body}</svg>",
         filter.defs,
-        attr(&filter.value),
     );
     let svg = blitz_dom::util::parse_svg_resources(source.as_bytes(), Some(&resources), &filter.page).ok()?;
     let mut scene = Scene::new();

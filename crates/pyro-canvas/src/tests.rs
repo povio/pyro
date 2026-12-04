@@ -73,7 +73,8 @@ fn gradients_and_patterns() {
     let g = Gradient {
         kind: GradientKind::Linear { start: Point::new(0.0, 0.0), end: Point::new(100.0, 0.0) },
         stops: vec![(0.0, Color::from_rgba8(255, 0, 0, 255)), (1.0, Color::from_rgba8(0, 0, 255, 255))],
-        oklab: false,
+        interpolation_cs: None,
+        hue_direction: peniko::color::HueDirection::Shorter,
     };
     s.fill(&rect(0.0, 0.0, 100.0, 10.0), false, &Paint::Gradient(Arc::new(g)), &state(&[]));
     let left = px(&mut s, 0, 5);
@@ -466,19 +467,19 @@ fn layers_draw_apart_and_composite_on_end() {
     // A nested layer is composited onto the layer, not the canvas.
     s.begin_layer();
     s.fill(&rect(5.0, 0.0, 5.0, 10.0), false, &rgb(0, 255, 0), &state(&[]));
-    s.end_layer(&state(&[]));
+    s.end_layer(&state(&[]), None);
     assert!(near(shown(&mut s, 7, 2), [255, 0, 0, 255]));
-    s.end_layer(&state(&[]));
+    s.end_layer(&state(&[]), None);
     assert!(near(shown(&mut s, 2, 2), [0, 0, 255, 255]));
     assert!(near(shown(&mut s, 7, 2), [0, 255, 0, 255]));
     // Closing with no layer open does nothing; the layer's alpha applies to it as a whole.
-    s.end_layer(&state(&[]));
+    s.end_layer(&state(&[]), None);
     s.begin_layer();
     s.fill(&rect(0.0, 0.0, 10.0, 10.0), false, &rgb(255, 255, 255), &state(&[]));
     s.fill(&rect(0.0, 0.0, 10.0, 10.0), false, &rgb(255, 255, 255), &state(&[]));
     let mut half = state(&[]);
     half.alpha = 0.5;
-    s.end_layer(&half);
+    s.end_layer(&half, None);
     let [r, g, b, a] = shown(&mut s, 2, 2);
     assert!(a >= 253 && (126..=130).contains(&r) && (126..=130).contains(&g) && b >= 253, "{r},{g},{b},{a}");
 }
@@ -491,7 +492,7 @@ fn resizing_closes_layers() {
     s.resize(10, 10);
     s.fill(&rect(0.0, 0.0, 10.0, 10.0), false, &rgb(0, 255, 0), &state(&[]));
     assert!(near(shown(&mut s, 1, 1), [0, 255, 0, 255]), "draws after the reset go to the canvas");
-    s.end_layer(&state(&[]));
+    s.end_layer(&state(&[]), None);
     assert!(near(shown(&mut s, 1, 1), [0, 255, 0, 255]));
 }
 
