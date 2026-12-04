@@ -16622,7 +16622,7 @@
   "css/css-text-decor/text-decoration-inset-auto.html": {"status":"complete","ms":20,"n":1,"fail":[],"h":"0e440bf2"},
   "css/css-text-decor/text-decoration-inset-bidi-seam.html": {"status":"complete","ms":20,"n":1,"fail":[],"h":"0e440bf2"},
   "css/css-text-decor/text-decoration-inset-line-through.html": {"status":"complete","ms":20,"n":1,"fail":[],"h":"0e440bf2"},
-  "css/css-text-decor/text-decoration-inset-marked-text-gap.html": {"status":"complete","ms":20,"n":1,"fail":[],"h":"0e440bf2"},
+  "css/css-text-decor/text-decoration-inset-marked-text-gap.html": {"status":"complete","ms":20,"n":1,"pass":[]},
   "css/css-text-decor/text-decoration-inset-negative.html": {"status":"complete","ms":30,"n":1,"fail":[],"h":"0e440bf2"},
   "css/css-text-decor/text-decoration-inset-not-inherited.html": {"status":"complete","ms":20,"n":1,"fail":[],"h":"0e440bf2"},
   "css/css-text-decor/text-decoration-inset-one-value.html": {"status":"complete","ms":20,"n":1,"fail":[],"h":"0e440bf2"},

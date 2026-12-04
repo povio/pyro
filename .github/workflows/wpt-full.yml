@@ -20,10 +20,10 @@ on:
   workflow_dispatch:
     inputs:
       runner:
-        description: Where the shards run (lp-m1 is free and idle at night; macos-15 is GitHub's hosted runner, billed)
+        description: Where the shards run (lp-studio is free and idle at night; macos-15 is GitHub's hosted runner, billed)
         type: choice
-        options: [lp-m1, macos-15]
-        default: lp-m1
+        options: [lp-studio, lp-max, lp-m1, macos-15]
+        default: lp-studio
       parallel:
         description: Maximum simultaneous shards (respect physical-machine CPU and memory budgets)
         type: choice
@@ -78,7 +78,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           EVENT: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
-          RUNNER: ${{ inputs.runner || 'lp-m1' }}
+          RUNNER: ${{ inputs.runner || 'lp-studio' }}
           KINDS: ${{ inputs.kinds || 'all' }}
           PARALLEL: ${{ inputs.parallel || vars.WPT_FULL_PARALLEL || '4' }}
         run: |
@@ -109,11 +109,11 @@ jobs:
           echo "run=$run" >> "$GITHUB_OUTPUT"
           echo "runner=$RUNNER" >> "$GITHUB_OUTPUT"
 
-  # Pull requests: wptserve on lp-m1 (its Python, the venv, the proxy) and testdriver over a few pages that need them.
+  # Pull requests: wptserve on lp-max (its Python, the venv, the proxy) and testdriver over a few pages that need them.
   smoke:
     needs: prepare
     if: github.event_name == 'pull_request'
-    runs-on: lp-m1
+    runs-on: lp-max
     timeout-minutes: 20
     steps:
       - uses: actions/checkout@v6

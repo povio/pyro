@@ -33,8 +33,8 @@ concurrency:
 
 jobs:
   pgo:
-    # The self-hosted Apple Silicon runner (label lp-m1), as the jsc job.
-    runs-on: lp-m1
+    # The self-hosted Apple Silicon runner (label lp-studio), as the jsc job.
+    runs-on: lp-studio
     timeout-minutes: 150
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'

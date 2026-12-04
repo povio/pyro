@@ -126,7 +126,7 @@ jobs:
           - arch: x64
             target: x86_64-apple-darwin
             lipo: x86_64
-    runs-on: lp-m1
+    runs-on: lp-studio
     timeout-minutes: 60
     env:
       PYRO_JSC: system
@@ -257,7 +257,7 @@ jobs:
   fork:
     needs: [release, jsc]
     # The self-hosted Apple Silicon runner (label lp-m1), as pgo.yml.
-    runs-on: lp-m1
+    runs-on: lp-studio
     timeout-minutes: 150
     env:
       MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -371,7 +371,7 @@ jobs:
   # The JavaScriptCore source asset and the notices the fork archive ships.
   jsc-source:
     needs: release
-    runs-on: lp-m1
+    runs-on: lp-studio
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
@@ -536,7 +536,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: lp-m1
+          - runner: lp-studio
             arch: arm64
             fork: true
           - runner: ubuntu-24.04
@@ -625,7 +625,7 @@ jobs:
       needs.jsc-source.result == 'success' &&
       needs.package.result == 'success' &&
       needs.smoke.result == 'success'
-    runs-on: lp-m1
+    runs-on: lp-studio
     timeout-minutes: 45
     permissions:
       contents: write

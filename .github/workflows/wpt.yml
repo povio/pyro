@@ -49,9 +49,9 @@ on:
         options: [all, testharness, reftest, crashtest]
         default: all
       reftest-runner:
-        description: Where the reftest shards run (default lp-m1; macos-15 is GitHub's hosted runner, billed as macOS minutes)
+        description: Where the reftest shards run (default lp-studio; macos-15 is GitHub's hosted runner, billed as macOS minutes)
         type: choice
-        options: [default, lp-m1, macos-15]
+        options: [default, lp-studio, lp-max, lp-m1, macos-15]
         default: default
       reftest-args:
         description: Extra gate.mjs run arguments for every reftest shard (e.g. --dirs css/CSS2 to measure a directory, --jobs 2)
@@ -174,7 +174,7 @@ jobs:
           SUITES: ${{ inputs.suites }}
         run: |
           runner="${RUNNER:-default}"
-          if [ "$runner" = default ]; then runner=lp-m1; fi
+          if [ "$runner" = default ]; then runner=lp-studio; fi
           if [ "$SUITES" = testharness ] || [ "$SUITES" = crashtest ]; then shards='[]'
           else shards='[0]'; fi
           { echo "runner=$runner"; echo "shards=$shards"; } | tee -a "$GITHUB_OUTPUT"
@@ -188,8 +188,8 @@ jobs:
   build:
     needs: [prepare, jsc]
     if: ${{ !cancelled() && !failure() && needs.prepare.outputs.browser-cached != 'true' }}
-    # The self-hosted Apple Silicon runner (label lp-m1), as the jsc job.
-    runs-on: lp-m1
+    # The self-hosted Apple Silicon runner (label lp-studio), as the jsc job.
+    runs-on: lp-studio
     timeout-minutes: 15
     env:
       JSC_DIR: ${{ needs.prepare.outputs.jsc-dir }}
@@ -276,7 +276,7 @@ jobs:
   wpt:
     needs: [prepare, build]
     if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && needs.prepare.outputs.linux-baseline != 'true' && inputs.suites != 'reftest' && inputs.suites != 'crashtest' }}
-    runs-on: lp-m1
+    runs-on: lp-studio
     timeout-minutes: 30
     strategy:
       fail-fast: false
@@ -341,76 +341,12 @@ jobs:
 
   # The client against this run's browser: its type check, its own tests and the Playwright-compatible suite
   # (`pyro run`), which no other pull request job runs. ffmpeg (Playwright's build) lets the video tests run.
-  client:
-    needs: [prepare, build]
-    if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && inputs.suites != 'reftest' && inputs.suites != 'crashtest' }}
-    runs-on: lp-m1
-    timeout-minutes: 10
-    defaults:
-      run:
-        working-directory: packages/pyro
-    steps:
-      - uses: actions/checkout@v6
-      - uses: oven-sh/setup-bun@v2
-        with:
-          bun-version: '1.4.4'
-      - name: Restore browser from local cache
-        id: local-browser
-        if: runner.environment == 'self-hosted'
-        working-directory: ${{ github.workspace }}
-        run: |
-          if bench/wpt/local-cache.sh restore browser "${{ needs.prepare.outputs.browser-key }}" browser.tgz; then
-            echo "hit=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "hit=false" >> "$GITHUB_OUTPUT"
-          fi
-      - uses: actions/download-artifact@v4
-        if: needs.build.result == 'success' && steps.local-browser.outputs.hit != 'true'
-        with:
-          name: wpt-browser
-          path: ${{ github.workspace }}
-      - uses: actions/cache/restore@v4
-        env:
-          PATH: /usr/bin:/bin:/usr/sbin:/sbin
-        if: needs.build.result != 'success' && steps.local-browser.outputs.hit != 'true'
-        with:
-          path: browser.tgz
-          key: ${{ needs.prepare.outputs.browser-key }}
-          fail-on-cache-miss: true
-      - name: Save browser to local cache
-        if: runner.environment == 'self-hosted' && steps.local-browser.outputs.hit != 'true'
-        working-directory: ${{ github.workspace }}
-        run: bench/wpt/local-cache.sh save browser "${{ needs.prepare.outputs.browser-key }}" browser.tgz
-      - name: Unpack the browser
-        working-directory: ${{ github.workspace }}
-        run: tar -xzf browser.tgz && browser/pyro version
-      - name: Install and build the client
-        run: bun install --frozen-lockfile && bun run build
-      - name: ffmpeg for the video tests
-        continue-on-error: true
-        run: bun x playwright install ffmpeg
-      - name: Type check
-        run: bun run test:types
-      - name: Client tests
-        run: PYRO_BIN="$GITHUB_WORKSPACE/browser/pyro" bun test ./test
-      - name: Playwright-compatible suite (pyro run)
-        run: PYRO_BIN="$GITHUB_WORKSPACE/browser/pyro" bun run test:playwright
-
-  # ---------- The system JavaScriptCore (PYRO_JSC=system) ----------
-  # The macOS standard archives and the npm package's Intel browser link the system JavaScriptCore.framework, without
-  # the patches in crates/pyro-jsc-sys/webkit/patches; every other job here runs the patched one. Code that needs a
-  # patch has a fallback for the system framework (build.rs cfg gates, the shims' *_available()), and round 7 broke
-  # some of those fallbacks with no job noticing (2026-11-23); several pages of the set below still fail on it. This
-  # job builds the browser against the system framework and gates the pages where the two differ most: script
-  # elements and modules, event handlers and iframes (about 620 pages, about 2 minutes at --jobs 4), against
-  # bench/wpt/baseline-system-jsc.json, which does not exist yet: until it does the job only reports (see the step
-  # "Report that there is no baseline yet").
   wpt-system-jsc:
     needs: prepare
     # Report-only until bench/wpt/baseline-system-jsc.json exists: skip on ordinary PRs to avoid
-    # monopolizing lp-m1, while still running on main pushes, manual runs, JSC/Linux changes, or once gated.
+    # monopolizing lp-studio, while still running on main pushes, manual runs, JSC/Linux changes, or once gated.
     if: ${{ !cancelled() && !failure() && inputs.suites != 'reftest' && inputs.suites != 'crashtest' && (needs.prepare.outputs.system-jsc-baseline == 'true' || github.event_name == 'push' || github.event_name == 'workflow_dispatch' || needs.prepare.outputs.linux-check == 'true') }}
-    runs-on: lp-m1
+    runs-on: lp-studio
     timeout-minutes: 60
     permissions:
       contents: read
@@ -1089,25 +1025,26 @@ jobs:
   # takes a second, and lp-m1 has git, bun and gh for the base branch's files and the label.
   crashtest:
     needs: [prepare, build]
-    if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && inputs.suites != 'testharness' && inputs.suites != 'reftest' }}
-    runs-on: lp-m1
-    timeout-minutes: 10
+    if: ${{ !cancelled() && !failure() && !contains(needs.*.result, 'cancelled') && inputs.suites != 'reftest' }}
+    runs-on: lp-max
+    timeout-minutes: 12
     permissions:
       contents: read
       pull-requests: read # the wpt-accept-loss label
     steps:
       - uses: actions/checkout@v6
         with:
-          sparse-checkout: bench
           # A pull request's merge commit and its first parent, the base branch (its baseline and flaky list).
           fetch-depth: 2
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: '1.4.4'
       - name: Install the runner's dependencies
+        if: inputs.suites != 'testharness' && inputs.suites != 'reftest'
         working-directory: bench
         run: bun install --frozen-lockfile
       - name: Prepare local WPT checkout
+        if: inputs.suites != 'testharness' && inputs.suites != 'reftest'
         run: bench/wpt/prepare-ci-wpt.sh subset
       - name: Restore browser from local cache
         id: local-browser
@@ -1133,17 +1070,20 @@ jobs:
       - name: Save browser to local cache
         if: runner.environment == 'self-hosted' && steps.local-browser.outputs.hit != 'true'
         run: bench/wpt/local-cache.sh save browser "${{ needs.prepare.outputs.browser-key }}" browser.tgz
-      - run: tar -xzf browser.tgz
+      - run: tar -xzf browser.tgz && browser/pyro version
       # Discovery, and the runner's guarantees against a broken server (wptserve.test.mjs: pages served as HTTP errors
       # are errors, a run whose wptserve dies fails, a port another server holds is not taken), with this run's
       # checkout, venv and browser.
       - name: Discovery and runner tests
+        if: inputs.suites != 'testharness' && inputs.suites != 'reftest'
         env:
           PYRO_BIN: ${{ github.workspace }}/browser/pyro
         run: bun test bench/wpt/crashtest.test.mjs bench/wpt/server.test.mjs bench/wpt/wptserve.test.mjs
       - name: Machine diagnostics (before)
+        if: inputs.suites != 'testharness' && inputs.suites != 'reftest'
         run: bench/wpt/ci-diag.sh start
       - name: Run the crashtests
+        if: inputs.suites != 'testharness' && inputs.suites != 'reftest'
         env:
           RUNNER_ARGS: ${{ inputs.crashtest-args }}
           OUT: wpt-crashtest-shard-0.json
@@ -1161,10 +1101,10 @@ jobs:
           bun -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1])); const n = require("os").cpus().length;
             console.log(`utilization: ${(100 * (r.browserCpuS + r.runnerCpuS) / (r.wallMs / 1000 * n)).toFixed(0)}% of ${n} CPUs over ${(r.wallMs / 1000).toFixed(0)} s at --jobs ${r.jobs} (browser ${r.browserCpuS.toFixed(0)} s, runner ${r.runnerCpuS.toFixed(0)} s); event loop lag ${JSON.stringify(r.loopLagMs ?? {})}`)' "$OUT"
       - name: Machine diagnostics (after)
-        if: ${{ always() }}
+        if: ${{ always() && inputs.suites != 'testharness' && inputs.suites != 'reftest' }}
         run: bench/wpt/ci-diag.sh stop
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && inputs.suites != 'testharness' && inputs.suites != 'reftest' }}
         with:
           name: wpt-crashtest-shard-0
           path: wpt-crashtest-shard-0.json
@@ -1173,6 +1113,7 @@ jobs:
           overwrite: true
       - name: Check the crashtests against bench/wpt/crashtest-baseline.json
         id: check
+        if: inputs.suites != 'testharness' && inputs.suites != 'reftest'
         env:
           EVENT: ${{ github.event_name }}
           PR: ${{ github.event.pull_request.number }}
@@ -1197,7 +1138,7 @@ jobs:
       # run (no baseline anywhere) is the bootstrap: every page ran twice and this artifact is the baseline to commit.
       - name: Refresh the baseline
         id: refresh
-        if: ${{ !cancelled() && contains(fromJSON('["pass", "stale", "bootstrap", "rebaseline"]'), steps.check.outputs.verdict) }}
+        if: ${{ !cancelled() && inputs.suites != 'testharness' && inputs.suites != 'reftest' && contains(fromJSON('["pass", "stale", "bootstrap", "rebaseline"]'), steps.check.outputs.verdict) }}
         env:
           DURATIONS: ${{ inputs.durations }}
         run: |
@@ -1213,12 +1154,33 @@ jobs:
               >> "$GITHUB_STEP_SUMMARY"
           fi
       - uses: actions/upload-artifact@v4
-        if: ${{ !cancelled() && steps.refresh.outputs.changed == 'true' }}
+        if: ${{ !cancelled() && inputs.suites != 'testharness' && inputs.suites != 'reftest' && steps.refresh.outputs.changed == 'true' }}
         with:
           name: wpt-crashtest-baseline
           path: crashtest-baseline.json
           retention-days: 30
           overwrite: true
+      - name: Install and build the client
+        if: inputs.suites != 'reftest' && inputs.suites != 'crashtest'
+        working-directory: packages/pyro
+        run: bun install --frozen-lockfile && bun run build
+      - name: ffmpeg for the video tests
+        if: inputs.suites != 'reftest' && inputs.suites != 'crashtest'
+        working-directory: packages/pyro
+        continue-on-error: true
+        run: bun x playwright install ffmpeg
+      - name: Type check
+        if: inputs.suites != 'reftest' && inputs.suites != 'crashtest'
+        working-directory: packages/pyro
+        run: bun run test:types
+      - name: Client tests
+        if: inputs.suites != 'reftest' && inputs.suites != 'crashtest'
+        working-directory: packages/pyro
+        run: PYRO_BIN="$GITHUB_WORKSPACE/browser/pyro" bun test ./test
+      - name: Playwright-compatible suite (pyro run)
+        if: inputs.suites != 'reftest' && inputs.suites != 'crashtest'
+        working-directory: packages/pyro
+        run: PYRO_BIN="$GITHUB_WORKSPACE/browser/pyro" bun run test:playwright
 
   # The docs site's WPT status pages (bench/wpt/status-export.mjs, /status/wpt.html): after a push to main whose three
   # gates passed, the build's results (its committed baselines, which those gates checked) go to the `wpt-results`
