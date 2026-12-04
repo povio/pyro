@@ -866,7 +866,13 @@ fn push_inside_marker(
             marker_style.letter_spacing = 0.0;
             marker_style.word_spacing = 0.0;
             builder.push_style_span(marker_style);
-            builder.push_text(&format!("{char}{space}"));
+            builder.push_text(&char.to_string());
+            builder.pop_style_span();
+            let mut space_style = parley_style.clone();
+            space_style.letter_spacing = 0.0;
+            space_style.word_spacing = 0.0;
+            builder.push_style_span(space_style);
+            builder.push_text(&space.to_string());
             builder.pop_style_span();
         }
         // pyro: with tabular digits (`ListItemLayout::tabular_nums`).
@@ -2209,46 +2215,58 @@ fn build_inline_layout_with(
                     _ => text.to_owned(),
                 };
                 // pyro: the first letter in a span of the `::first-letter` style.
-                let letter = first_letter
-                    .filter(|split| split.text == node_id && data.content.get(split.range.clone()).is_some())
-                    .and_then(|split| Some((split, nodes.get(split.style_node)?.primary_styles()?.clone())));
+                let letter_range = first_letter.and_then(|split| {
+                    if split.text == node_id && data.content.get(split.range.clone()).is_some() {
+                        Some((split, split.range.clone(), false))
+                    } else {
+                        split
+                            .leading
+                            .iter()
+                            .find(|(id, r)| *id == node_id && data.content.get(r.clone()).is_some())
+                            .map(|(_, r)| (split, r.clone(), true))
+                    }
+                });
+                let letter = letter_range
+                    .and_then(|(split, r, is_leading)| Some((split, r, is_leading, nodes.get(split.style_node)?.primary_styles()?.clone())));
                 match letter {
                     // pyro: an initial letter is a box of its own (`layout::first_letter`): the
                     // root's text leaves the letter out and holds the box in its place.
-                    Some((split, _)) if split.initial.is_some() || split.floated => {
+                    Some((split, range, is_leading, _)) if split.initial.is_some() || split.floated => {
                         let content = &data.content;
-                        let head = &content[..split.range.start];
+                        let head = &content[..range.start];
                         let text = text_transformer.transform(head, parent_text_transform, builder);
                         { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
-                        builder.push_inline_box(InlineBox {
-                            id: split.style_node.as_u64(),
-                            kind: InlineBoxKind::CustomOutOfFlow,
-                            // Overridden by push_inline_box method
-                            index: 0,
-                            // Placed by the first line
-                            width: 0.0,
-                            height: 0.0,
-                            baseline: None,
-                            vertical_align: Default::default(),
-                            rtl: false,
-                            central: false,
-                            glue: false,
-                        });
-                        let tail = &content[split.range.end..];
+                        if !is_leading {
+                            builder.push_inline_box(InlineBox {
+                                id: split.style_node.as_u64(),
+                                kind: InlineBoxKind::CustomOutOfFlow,
+                                // Overridden by push_inline_box method
+                                index: 0,
+                                // Placed by the first line
+                                width: 0.0,
+                                height: 0.0,
+                                baseline: None,
+                                vertical_align: Default::default(),
+                                rtl: false,
+                                central: false,
+                                glue: false,
+                            });
+                        }
+                        let tail = &content[range.end..];
                         let text = text_transformer.transform(tail, parent_text_transform, builder);
                         { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
                     }
-                    Some((split, letter_style)) => {
+                    Some((split, range, _, letter_style)) => {
                         let content = &data.content;
-                        let head = &content[..split.range.start];
+                        let head = &content[..range.start];
                         let text = text_transformer.transform(head, parent_text_transform, builder);
                         { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
                         builder.push_style_span(stylo_to_parley::style(split.style_node, &letter_style));
-                        let letter = &content[split.range.clone()];
+                        let letter = &content[range.clone()];
                         let text = text_transformer.transform(letter, &CaseTransform::from_style(&letter_style), builder);
                         builder.push_text(text);
                         builder.pop_style_span();
-                        let tail = &content[split.range.end..];
+                        let tail = &content[range.end..];
                         let text = text_transformer.transform(tail, parent_text_transform, builder);
                         { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
                     }

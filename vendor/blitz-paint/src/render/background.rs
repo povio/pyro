@@ -1523,8 +1523,16 @@ impl ElementCx<'_, '_> {
         // source coordinate space of the rendered tree).
         let zoom = self.style.effective_zoom.value();
         let dpr = if svg.density > 0.0 { svg.density } else { 1.0 };
-        let intrinsic_width = svg.intrinsic_width().filter(|w| w.is_finite() && *w > 0.0).map(|w| w * zoom / dpr);
-        let intrinsic_height = svg.intrinsic_height().filter(|h| h.is_finite() && *h > 0.0).map(|h| h * zoom / dpr);
+        let intrinsic_width = svg
+            .intrinsic_width()
+            .filter(|w| w.is_finite() && *w > 0.0)
+            .map(|w| w * zoom / dpr)
+            .or_else(|| svg.percentage_width().map(|p| frame_w as f32 * p));
+        let intrinsic_height = svg
+            .intrinsic_height()
+            .filter(|h| h.is_finite() && *h > 0.0)
+            .map(|h| h * zoom / dpr)
+            .or_else(|| svg.percentage_height().map(|p| frame_h as f32 * p));
         let aspect_ratio = match (intrinsic_width, intrinsic_height) {
             (Some(w), Some(h)) => Some(w / h),
             _ => svg.viewbox_aspect_ratio(),

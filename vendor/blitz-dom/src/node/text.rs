@@ -184,6 +184,8 @@ impl FxMix {
 pub struct FirstLetterSplit {
     pub text: NodeId,
     pub range: std::ops::Range<usize>,
+    /// pyro: punctuation-only text nodes preceding `text` that belong to the same `::first-letter`.
+    pub leading: Vec<(NodeId, std::ops::Range<usize>)>,
     pub style_node: NodeId,
     /// pyro: the `::first-letter` has an `initial-letter` (CSS Inline 3 § 7): the style node is
     /// the initial letter box, a float-like box of the letter (its child text), laid out by the
