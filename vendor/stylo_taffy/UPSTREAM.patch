@@ -325,7 +325,12 @@ diff --git a/packages/stylo_taffy/src/convert.rs b/packages/stylo_taffy/src/conv
          _ => return None,
      };
      align.safety = taffy::AlignmentSafety::Safe;
-@@ -582,6 +699,9 @@
+@@ -578,10 +695,13 @@
+ pub fn item_alignment(input: stylo::AlignFlags, is_horiz_rtl: bool) -> Option<taffy::AlignItems> {
+     let mut align = match input.value() {
+         stylo::AlignFlags::AUTO => return None,
+-        stylo::AlignFlags::NORMAL => return Some(taffy::AlignItems::NORMAL),
++        stylo::AlignFlags::NORMAL => taffy::AlignItems::NORMAL,
          stylo::AlignFlags::STRETCH => taffy::AlignItems::STRETCH,
          stylo::AlignFlags::FLEX_START => taffy::AlignItems::FLEX_START,
          stylo::AlignFlags::FLEX_END => taffy::AlignItems::FLEX_END,
@@ -1063,7 +1068,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
          let border_styles = self.style.get_border();
          self.rect(taffy::Rect {
              left: convert::border(
-@@ -343,12 +576,63 @@
+@@ -343,12 +576,64 @@
  // BlockContainerStyle impl
  #[cfg(feature = "block")]
  impl<T: Deref<Target = ComputedValues>> taffy::BlockContainerStyle for TaffyStyloStyle<T> {
@@ -1077,6 +1082,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +        // containment, so its baseline stays); it keeps clear of floats (WPT container-queries
 +        // `inline-size-bfc-floats`).
 +        (!clamp.webkit_legacy && !clamp.max_lines.is_none())
++            || !matches!(self.style.get_box().block_step_size, style::values::computed::Perspective::None)
 +            || self.style.get_box().container_type.intersects(
 +                style::values::specified::box_::ContainerType::SIZE
 +                    | style::values::specified::box_::ContainerType::INLINE_SIZE,
@@ -1127,7 +1133,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn align_content(&self) -> taffy::AlignContent {
          let display = self.effective_display();
-@@ -375,12 +659,27 @@
+@@ -375,12 +660,27 @@
  
      #[inline]
      fn justify_items(&self) -> taffy::AlignItems {
@@ -1155,7 +1161,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      /// Item alignment in the layout writing mode's inline axis; `left`/`right` resolve against it.
      #[inline]
      fn inline_item_alignment(&self, input: stylo::AlignFlags) -> Option<taffy::AlignItems> {
-@@ -479,9 +778,71 @@
+@@ -479,9 +779,80 @@
  // BlockItemStyle impl
  #[cfg(feature = "block")]
  impl<T: Deref<Target = ComputedValues>> taffy::BlockItemStyle for TaffyStyloStyle<T> {
@@ -1180,10 +1186,19 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
 +        // containment, so its baseline stays); it keeps clear of floats (WPT container-queries
 +        // `inline-size-bfc-floats`).
 +        (!clamp.webkit_legacy && !clamp.max_lines.is_none())
++            || !matches!(self.style.get_box().block_step_size, style::values::computed::Perspective::None)
 +            || self.style.get_box().container_type.intersects(
 +                style::values::specified::box_::ContainerType::SIZE
 +                    | style::values::specified::box_::ContainerType::INLINE_SIZE,
 +            )
++    }
++
++    #[inline]
++    fn block_step_size(&self) -> Option<f32> {
++        match self.style.get_box().block_step_size {
++            style::values::computed::Perspective::Length(l) => Some(l.0.px()),
++            style::values::computed::Perspective::None => None,
++        }
 +    }
 +
      #[inline]
@@ -1228,7 +1243,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      }
  
      #[inline]
-@@ -494,10 +855,11 @@
+@@ -494,10 +865,11 @@
  
      #[inline]
      fn justify_self(&self) -> Option<taffy::AlignSelf> {
@@ -1244,7 +1259,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      }
  
      #[inline]
-@@ -508,14 +870,28 @@
+@@ -508,14 +880,28 @@
      #[cfg(feature = "floats")]
      #[inline]
      fn float(&self) -> taffy::Float {
@@ -1275,7 +1290,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
          self.layout_wm().logical_clear(clear)
      }
  }
-@@ -523,6 +899,38 @@
+@@ -523,6 +909,38 @@
  // FlexboxContainerStyle impl
  #[cfg(feature = "flexbox")]
  impl<T: Deref<Target = ComputedValues>> taffy::FlexboxContainerStyle for TaffyStyloStyle<T> {
@@ -1314,7 +1329,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn flex_direction(&self) -> taffy::FlexDirection {
          convert::flex_direction(self.style.get_position().flex_direction)
-@@ -585,6 +993,27 @@
+@@ -585,6 +1003,27 @@
          convert::flex_basis(&self.style.get_position().flex_basis)
      }
  
@@ -1342,7 +1357,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn flex_grow(&self) -> f32 {
          self.style.get_position().flex_grow.0
-@@ -595,6 +1024,27 @@
+@@ -595,6 +1034,27 @@
          self.style.get_position().flex_shrink.0
      }
  
@@ -1370,7 +1385,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn align_self(&self) -> Option<taffy::AlignSelf> {
          self.self_alignment(
-@@ -874,6 +1324,70 @@
+@@ -874,6 +1334,70 @@
          convert::grid_auto_flow(self.style.get_position().grid_auto_flow)
      }
  
@@ -1441,7 +1456,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn gap(&self) -> taffy::Size<taffy::LengthPercentage> {
          let position_styles = self.style.get_position();
-@@ -917,16 +1431,108 @@
+@@ -917,16 +1441,108 @@
          self.inline_item_alignment((self.style.get_position().justify_items.computed.0).0)
              .unwrap_or(taffy::AlignItems::NORMAL)
      }
@@ -1550,7 +1565,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn grid_column(&self) -> taffy::Line<taffy::GridPlacement<Atom>> {
          self.grid_column_placement()
-@@ -950,6 +1556,16 @@
+@@ -950,6 +1566,16 @@
  }
  
  impl<T: Deref<Target = ComputedValues>> taffy::OofItemStyle for TaffyStyloStyle<T> {
@@ -1567,7 +1582,7 @@ diff --git a/packages/stylo_taffy/src/wrapper.rs b/packages/stylo_taffy/src/wrap
      #[inline]
      fn align_self(&self) -> Option<taffy::AlignSelf> {
          self.oof_self_alignment(
-@@ -968,7 +1584,8 @@
+@@ -968,7 +1594,8 @@
  
      #[inline]
      fn is_table(&self) -> bool {

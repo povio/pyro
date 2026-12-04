@@ -5941,7 +5941,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          // Render debug overlay
          if self.dom.devtools().highlight_hover {
              if let Some(node_id) = self.dom.as_ref().get_hover_node_id() {
-@@ -288,1031 +589,8844 @@
+@@ -288,1031 +589,8866 @@
          }
      }
  
@@ -9296,8 +9296,30 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        }
 +        let legend = self.dom.as_ref().fieldset_rendered_legend(fieldset)?;
 +        let legend = self.dom.as_ref().get_node(legend)?.final_layout();
-+        let outer = legend.size.height + legend.margin.top + legend.margin.bottom;
-+        Some(((outer - layout.border.top) / 2.0).max(0.0).round())
++        let bt = layout.border.top;
++        let lh = legend.size.height;
++        let mt = legend.margin.top;
++        let mb = legend.margin.bottom;
++        let outer = lh + mt + mb;
++        let legend_y_rel = if lh <= bt && outer <= bt {
++            (bt - outer) / 2.0 + mt
++        } else if lh <= bt {
++            if mt <= 0.0 && mb <= 0.0 {
++                (bt - lh) / 2.0
++            } else {
++                mt.max(0.0).min(bt - lh)
++            }
++        } else {
++            let mut y = (bt - lh) / 2.0;
++            if mt < y {
++                y = mt.max(bt - lh);
++            }
++            if y + lh + mb < bt {
++                y = (bt - lh - mb).min(0.0);
++            }
++            y
++        };
++        Some((mt - legend_y_rel).max(0.0).round())
 +    }
 +
 +    /// pyro: a fieldset's rendered legend's border box (in the fieldset's border-box space, CSS px),
@@ -15747,7 +15769,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if let Some(image) = self.element.raster_image_data() {
              let width = self.frame.content_box.width() as u32;
              let height = self.frame.content_box.height() as u32;
-@@ -1329,9 +9443,24 @@
+@@ -1329,9 +9465,24 @@
                  width: width as f32,
                  height: height as f32,
              };
@@ -15775,7 +15797,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              };
              let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1345,12 +9474,32 @@
+@@ -1345,12 +9496,32 @@
              let x = x + x_offset.px() as f64;
              let y = y + y_offset.px() as f64;
  
@@ -15810,7 +15832,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
              self.with_replaced_content_clip(
                  scene,
-@@ -1358,13 +9507,68 @@
+@@ -1358,13 +9529,68 @@
                  paint_size,
                  x_offset.px(),
                  y_offset.px(),
@@ -15880,7 +15902,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      #[cfg(feature = "custom-widget")]
      fn draw_custom_widget(&self, scene: &mut impl PaintScene) {
          if let Some(widget_scene) = self.custom_widget_scene {
-@@ -1379,26 +9583,52 @@
+@@ -1379,26 +9605,52 @@
  
      fn draw_sub_document(&self, scene: &mut impl PaintScene) {
          if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
@@ -15944,7 +15966,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          }
      }
  
-@@ -1427,6 +9657,32 @@
+@@ -1427,6 +9679,32 @@
      }
  }
  
@@ -15977,7 +15999,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
      Insets {
          x0: input.left,
-@@ -1438,6 +9694,29 @@
+@@ -1438,6 +9716,29 @@
  
  /// Convert Stylo and Taffy types into Kurbo types
  fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
@@ -16007,7 +16029,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      // Resolve and rescale
      // We have to scale since document pixels are not same same as rendered pixels
      let width: f64 = layout.size.width as f64;
-@@ -1457,12 +9736,486 @@
+@@ -1457,12 +9758,486 @@
          }
      };
      let s_border = style.get_border();
@@ -25331,7 +25353,7 @@ diff --git a/packages/blitz-paint/src/render/clip_path.rs b/packages/blitz-paint
 diff --git a/packages/blitz-paint/src/render/form_controls.rs b/packages/blitz-paint/src/render/form_controls.rs
 --- a/packages/blitz-paint/src/render/form_controls.rs
 +++ b/packages/blitz-paint/src/render/form_controls.rs
-@@ -9,21 +9,45 @@
+@@ -9,37 +9,70 @@
  
  impl ElementCx<'_, '_> {
      pub(super) fn draw_input(&self, scene: &mut impl PaintScene) {
@@ -25378,8 +25400,38 @@ diff --git a/packages/blitz-paint/src/render/form_controls.rs b/packages/blitz-p
 +            self.accent_color().unwrap_or_else(|| self.style.clone_color().as_srgb_color())
          };
  
-         let width = self.frame.border_box.width();
-@@ -100,5 +124,353 @@
+-        let width = self.frame.border_box.width();
+-        let height = self.frame.border_box.height();
++        let unrounded = self.node.unrounded_layout().size;
++        let width = (unrounded.width.round() as f64) * self.scale;
++        let height = (unrounded.height.round() as f64) * self.scale;
+         let min_dimension = width.min(height);
+         let scale = (min_dimension - 4.0).max(0.0) / 16.0;
+ 
+-        let frame = self.frame.border_box.to_rounded_rect(scale * 2.0);
++        let frame = kurbo::Rect::new(0.0, 0.0, width, height).to_rounded_rect(scale * 2.0);
++        let mut coeffs = self.transform.as_coeffs();
++        let transform = if coeffs[1] == 0.0 && coeffs[2] == 0.0 {
++            coeffs[4] = coeffs[4].round();
++            coeffs[5] = coeffs[5].round();
++            Affine::new(coeffs)
++        } else {
++            self.transform
++        };
+ 
+         match type_attr {
+             Some("checkbox") => {
+-                draw_checkbox(scene, checked, frame, self.transform, accent_color, scale);
++                draw_checkbox(scene, checked, frame, transform, accent_color, scale);
+             }
+             Some("radio") => {
+                 let center = frame.center();
+-                draw_radio_button(scene, checked, center, self.transform, accent_color, scale);
++                draw_radio_button(scene, checked, center, transform, accent_color, scale);
+             }
+             _ => {}
+         }
+@@ -100,5 +133,366 @@
          const GRAY: Color = color::palette::css::GRAY;
          scene.fill(Fill::NonZero, transform, GRAY, None, &outer_ring);
          scene.fill(Fill::NonZero, transform, Color::WHITE, None, &gap);
@@ -25665,6 +25717,11 @@ diff --git a/packages/blitz-paint/src/render/form_controls.rs b/packages/blitz-p
 +            {
 +                let min = self.number_attr(local_name!("min")).unwrap_or(0.0);
 +                let max = self.number_attr(local_name!("max")).unwrap_or(100.0).max(min);
++                let step = match self.node.attr(local_name!("step")) {
++                    Some(s) if s.eq_ignore_ascii_case("any") => None,
++                    Some(s) => s.trim().parse::<f64>().ok().filter(|v| v.is_finite() && *v > 0.0).or(Some(1.0)),
++                    None => Some(1.0),
++                };
 +                if max > min {
 +                    let tick_color = if dark {
 +                        Color::from_rgba8(0xb0, 0xb0, 0xb0, 255)
@@ -25682,6 +25739,14 @@ diff --git a/packages/blitz-paint/src/render/form_controls.rs b/packages/blitz-p
 +                                .attr(local_name!("value"))
 +                                .and_then(|s| s.trim().parse::<f64>().ok())
 +                                .filter(|v| v.is_finite() && *v >= min && *v <= max)
++                                .filter(|&v| {
++                                    let Some(step) = step else { return true };
++                                    let d = v - min;
++                                    let q = d / step;
++                                    !q.is_finite()
++                                        || !(step * q.round()).is_finite()
++                                        || (d - step * q.round()).abs() <= step / 2f64.powi(46)
++                                })
 +                            {
 +                                let t_share = (v - min) / (max - min);
 +                                let tx = x0 + 8.0 + t_share * (x1 - x0 - 16.0).max(0.0);
