@@ -29,8 +29,9 @@ pub(crate) fn resolve(
 /// The text at `address`, through `fetcher` (waits up to `timeout`).
 pub(crate) fn fetch_text(fetcher: &Arc<dyn Fetcher>, address: &str, timeout: Duration) -> Result<String, String> {
     let (tx, rx) = mpsc::channel();
-    fetcher.fetch(
+    fetcher.fetch_with(
         address.to_owned(),
+        &crate::FetchOptions::default().for_destination(blitz_traits::net::Destination::Document),
         Box::new(move |result| {
             let _ = tx.send(result);
         }),
@@ -43,7 +44,11 @@ pub(crate) fn fetch_text(fetcher: &Arc<dyn Fetcher>, address: &str, timeout: Dur
 /// `fragment` is `None`, per SVG 2 § 5.6), as source, its id replaced by `local_id` (or
 /// split after the root opening tag name when the root has no `id` attribute).
 fn definition(source: &str, fragment: Option<&str>) -> Result<(std::ops::Range<usize>, std::ops::Range<usize>), String> {
-    let parsed = roxmltree::Document::parse(source).map_err(|error| error.to_string())?;
+    let parsed = roxmltree::Document::parse_with_options(
+        source,
+        roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
+    )
+    .map_err(|error| error.to_string())?;
     let symbol = match fragment {
         Some(frag) => parsed
             .descendants()
@@ -130,7 +135,10 @@ fn resolve_sprite(doc: &mut BaseDocument, href: String, base: &url::Url, scope: 
 
     // Resolve nested external `<use>` / `<image>` references and `:target` styles inside the sprite.
     let mut rewritten_source: Option<(Arc<SvgResource>, std::ops::Range<usize>, std::ops::Range<usize>)> = None;
-    if let Ok(parsed) = roxmltree::Document::parse(text) {
+    if let Ok(parsed) = roxmltree::Document::parse_with_options(
+        text,
+        roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
+    ) {
         let mut target_styles = String::new();
         if fragment.is_some() {
             for node in parsed.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style") {

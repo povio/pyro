@@ -328,6 +328,92 @@ fn svg_lang_cjk_fallback(lang: &str) -> Option<&'static str> {
     }
 }
 
+/// Whether `c` is a Unicode combining mark (Mn, Mc, Me) that attaches to the preceding
+/// base character rather than forming its own addressable SVG character.
+fn is_svg_combining_mark(c: char) -> bool {
+    let u = c as u32;
+    matches!(
+        u,
+        0x0300..=0x036F
+            | 0x0483..=0x0489
+            | 0x0591..=0x05BD
+            | 0x05BF
+            | 0x05C1..=0x05C2
+            | 0x05C4..=0x05C5
+            | 0x05C7
+            | 0x0610..=0x061A
+            | 0x064B..=0x065F
+            | 0x0670
+            | 0x06D6..=0x06DC
+            | 0x06DF..=0x06E4
+            | 0x06E7..=0x06E8
+            | 0x06EA..=0x06ED
+            | 0x0900..=0x0903
+            | 0x093A..=0x094F
+            | 0x0951..=0x0957
+            | 0x0962..=0x0963
+            | 0x1AB0..=0x1AFF
+            | 0x1DC0..=0x1DFF
+            | 0x20D0..=0x20FF
+            | 0xFE00..=0xFE0F
+            | 0xFE20..=0xFE2F
+    )
+}
+
+/// Splits an SVG `<text>`/`<tspan>` with a single text child and a multi-value `x` or `y` list
+/// into `<tspan>` clusters when the text contains combining marks, so `usvg` does not detach
+/// combining marks from their base characters.
+fn split_text_combining_clusters(
+    text: &str,
+    x_attr: Option<&str>,
+    y_attr: Option<&str>,
+) -> Option<Vec<(Option<String>, Option<String>, String)>> {
+    if !text.chars().any(is_svg_combining_mark) {
+        return None;
+    }
+    let parse_list = |attr: Option<&str>| -> Vec<String> {
+        attr.map(|s| {
+            s.split(|c: char| c == ',' || c.is_ascii_whitespace())
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default()
+    };
+    let xs = parse_list(x_attr);
+    let ys = parse_list(y_attr);
+    if xs.len() <= 1 && ys.len() <= 1 {
+        return None;
+    }
+    let mut clusters: Vec<(usize, String)> = Vec::new();
+    for (idx, ch) in text.chars().enumerate() {
+        if is_svg_combining_mark(ch) && let Some(last) = clusters.last_mut() {
+            last.1.push(ch);
+        } else {
+            clusters.push((idx, ch.to_string()));
+        }
+    }
+    let mut out = Vec::with_capacity(clusters.len());
+    for (i, (cp_idx, cluster)) in clusters.into_iter().enumerate() {
+        let x = if xs.len() > 1 {
+            xs.get(cp_idx).cloned()
+        } else if i == 0 {
+            xs.first().cloned()
+        } else {
+            None
+        };
+        let y = if ys.len() > 1 {
+            ys.get(cp_idx).cloned()
+        } else if i == 0 {
+            ys.first().cloned()
+        } else {
+            None
+        };
+        out.push((x, y, cluster));
+    }
+    Some(out)
+}
+
 /// Expands consecutive `Z`/`z` commands in an SVG path `d` attribute into explicit
 /// zero-length subpaths (`M x y L x y Z`) so `usvg` places `marker-mid` at each
 /// implicit subpath vertex (SVG 2 § 9.3.3). Returns `None` if no consecutive `Z`/`z` exist.
@@ -1043,9 +1129,264 @@ fn is_transform_list(value: &str) -> bool {
     previous != Some(',')
 }
 
+/// Rewrites SVG 2 bearing commands (`B`/`b`) in a path `d` string into standard
+/// absolute commands (`M`, `L`, `C`, `S`, `Q`, `T`, `A`, `Z`) so `usvg` can parse them.
+/// Returns `None` if `d` contains no `B` or `b` command.
+fn rewrite_bearing_commands(d: &str) -> Option<String> {
+    if !d.as_bytes().iter().any(|&b| b == b'B' || b == b'b') {
+        return None;
+    }
+    let bytes = d.as_bytes();
+    let len = bytes.len();
+    let mut i = 0;
+
+    let skip_wsp_comma = |i: &mut usize| {
+        while *i < len && (bytes[*i].is_ascii_whitespace() || bytes[*i] == b',') {
+            *i += 1;
+        }
+    };
+    let parse_num = |i: &mut usize| -> Option<f64> {
+        skip_wsp_comma(i);
+        let start = *i;
+        if *i < len && (bytes[*i] == b'+' || bytes[*i] == b'-') {
+            *i += 1;
+        }
+        let mut has_digits = false;
+        while *i < len && bytes[*i].is_ascii_digit() {
+            has_digits = true;
+            *i += 1;
+        }
+        if *i < len && bytes[*i] == b'.' {
+            *i += 1;
+            while *i < len && bytes[*i].is_ascii_digit() {
+                has_digits = true;
+                *i += 1;
+            }
+        }
+        if !has_digits {
+            *i = start;
+            return None;
+        }
+        if *i < len && (bytes[*i] == b'e' || bytes[*i] == b'E') {
+            let exp_start = *i;
+            *i += 1;
+            if *i < len && (bytes[*i] == b'+' || bytes[*i] == b'-') {
+                *i += 1;
+            }
+            let mut exp_digits = false;
+            while *i < len && bytes[*i].is_ascii_digit() {
+                exp_digits = true;
+                *i += 1;
+            }
+            if !exp_digits {
+                *i = exp_start;
+            }
+        }
+        d[start..*i].parse::<f64>().ok().filter(|v| v.is_finite())
+    };
+    let parse_flag = |i: &mut usize| -> Option<u8> {
+        skip_wsp_comma(i);
+        if *i < len && (bytes[*i] == b'0' || bytes[*i] == b'1') {
+            let f = bytes[*i] - b'0';
+            *i += 1;
+            Some(f)
+        } else {
+            None
+        }
+    };
+
+    let mut out = String::with_capacity(d.len() + 16);
+    let mut cx = 0.0f64;
+    let mut cy = 0.0f64;
+    let mut sx = 0.0f64;
+    let mut sy = 0.0f64;
+    let mut bearing_deg = 0.0f64;
+    let mut cmd: Option<u8> = None;
+
+    let rot = |dx: f64, dy: f64, deg: f64| -> (f64, f64) {
+        if deg == 0.0 {
+            (dx, dy)
+        } else {
+            let rad = deg.to_radians();
+            let (s, c) = rad.sin_cos();
+            (dx * c - dy * s, dx * s + dy * c)
+        }
+    };
+
+    loop {
+        skip_wsp_comma(&mut i);
+        if i >= len {
+            break;
+        }
+        let b = bytes[i];
+        if b.is_ascii_alphabetic() {
+            cmd = Some(b);
+            i += 1;
+            if b == b'Z' || b == b'z' {
+                cx = sx;
+                cy = sy;
+                out.push('Z');
+                cmd = None;
+                continue;
+            }
+        }
+        let Some(c) = cmd else {
+            break;
+        };
+        match c {
+            b'B' => {
+                let Some(a) = parse_num(&mut i) else { break; };
+                bearing_deg = a;
+            }
+            b'b' => {
+                let Some(a) = parse_num(&mut i) else { break; };
+                bearing_deg += a;
+            }
+            b'M' | b'm' => {
+                let Some(x) = parse_num(&mut i) else { break; };
+                let Some(y) = parse_num(&mut i) else { break; };
+                if c == b'M' {
+                    cx = x;
+                    cy = y;
+                    cmd = Some(b'L');
+                } else {
+                    let (rx, ry) = rot(x, y, bearing_deg);
+                    cx += rx;
+                    cy += ry;
+                    cmd = Some(b'l');
+                }
+                sx = cx;
+                sy = cy;
+                let _ = write!(out, "M{} {} ", num(cx), num(cy));
+            }
+            b'L' | b'l' => {
+                let Some(x) = parse_num(&mut i) else { break; };
+                let Some(y) = parse_num(&mut i) else { break; };
+                if c == b'L' {
+                    cx = x;
+                    cy = y;
+                } else {
+                    let (rx, ry) = rot(x, y, bearing_deg);
+                    cx += rx;
+                    cy += ry;
+                }
+                let _ = write!(out, "L{} {} ", num(cx), num(cy));
+            }
+            b'H' | b'h' => {
+                let Some(x) = parse_num(&mut i) else { break; };
+                if c == b'H' {
+                    cx = x;
+                } else {
+                    let (rx, ry) = rot(x, 0.0, bearing_deg);
+                    cx += rx;
+                    cy += ry;
+                }
+                let _ = write!(out, "L{} {} ", num(cx), num(cy));
+            }
+            b'V' | b'v' => {
+                let Some(y) = parse_num(&mut i) else { break; };
+                if c == b'V' {
+                    cy = y;
+                } else {
+                    let (rx, ry) = rot(0.0, y, bearing_deg);
+                    cx += rx;
+                    cy += ry;
+                }
+                let _ = write!(out, "L{} {} ", num(cx), num(cy));
+            }
+            b'C' | b'c' => {
+                let Some(x1) = parse_num(&mut i) else { break; };
+                let Some(y1) = parse_num(&mut i) else { break; };
+                let Some(x2) = parse_num(&mut i) else { break; };
+                let Some(y2) = parse_num(&mut i) else { break; };
+                let Some(x) = parse_num(&mut i) else { break; };
+                let Some(y) = parse_num(&mut i) else { break; };
+                let (ax1, ay1, ax2, ay2, ax, ay) = if c == b'C' {
+                    (x1, y1, x2, y2, x, y)
+                } else {
+                    let (rx1, ry1) = rot(x1, y1, bearing_deg);
+                    let (rx2, ry2) = rot(x2, y2, bearing_deg);
+                    let (rx, ry) = rot(x, y, bearing_deg);
+                    (cx + rx1, cy + ry1, cx + rx2, cy + ry2, cx + rx, cy + ry)
+                };
+                cx = ax;
+                cy = ay;
+                let _ = write!(out, "C{} {} {} {} {} {} ", num(ax1), num(ay1), num(ax2), num(ay2), num(ax), num(ay));
+            }
+            b'S' | b's' => {
+                let Some(x2) = parse_num(&mut i) else { break; };
+                let Some(y2) = parse_num(&mut i) else { break; };
+                let Some(x) = parse_num(&mut i) else { break; };
+                let Some(y) = parse_num(&mut i) else { break; };
+                let (ax2, ay2, ax, ay) = if c == b'S' {
+                    (x2, y2, x, y)
+                } else {
+                    let (rx2, ry2) = rot(x2, y2, bearing_deg);
+                    let (rx, ry) = rot(x, y, bearing_deg);
+                    (cx + rx2, cy + ry2, cx + rx, cy + ry)
+                };
+                cx = ax;
+                cy = ay;
+                let _ = write!(out, "S{} {} {} {} ", num(ax2), num(ay2), num(ax), num(ay));
+            }
+            b'Q' | b'q' => {
+                let Some(x1) = parse_num(&mut i) else { break; };
+                let Some(y1) = parse_num(&mut i) else { break; };
+                let Some(x) = parse_num(&mut i) else { break; };
+                let Some(y) = parse_num(&mut i) else { break; };
+                let (ax1, ay1, ax, ay) = if c == b'Q' {
+                    (x1, y1, x, y)
+                } else {
+                    let (rx1, ry1) = rot(x1, y1, bearing_deg);
+                    let (rx, ry) = rot(x, y, bearing_deg);
+                    (cx + rx1, cy + ry1, cx + rx, cy + ry)
+                };
+                cx = ax;
+                cy = ay;
+                let _ = write!(out, "Q{} {} {} {} ", num(ax1), num(ay1), num(ax), num(ay));
+            }
+            b'T' | b't' => {
+                let Some(x) = parse_num(&mut i) else { break; };
+                let Some(y) = parse_num(&mut i) else { break; };
+                if c == b'T' {
+                    cx = x;
+                    cy = y;
+                } else {
+                    let (rx, ry) = rot(x, y, bearing_deg);
+                    cx += rx;
+                    cy += ry;
+                }
+                let _ = write!(out, "T{} {} ", num(cx), num(cy));
+            }
+            b'A' | b'a' => {
+                let Some(rx) = parse_num(&mut i) else { break; };
+                let Some(ry) = parse_num(&mut i) else { break; };
+                let Some(x_rot) = parse_num(&mut i) else { break; };
+                let Some(large) = parse_flag(&mut i) else { break; };
+                let Some(sweep) = parse_flag(&mut i) else { break; };
+                let Some(x) = parse_num(&mut i) else { break; };
+                let Some(y) = parse_num(&mut i) else { break; };
+                let (ax, ay, rot_deg) = if c == b'A' {
+                    (x, y, x_rot)
+                } else {
+                    let (dx, dy) = rot(x, y, bearing_deg);
+                    (cx + dx, cy + dy, x_rot + bearing_deg)
+                };
+                cx = ax;
+                cy = ay;
+                let _ = write!(out, "A{} {} {} {} {} {} {} ", num(rx), num(ry), num(rot_deg), large, sweep, num(ax), num(ay));
+            }
+            _ => break,
+        }
+    }
+    Some(out)
+}
+
 /// The path data `d` up to its first error (SVG 2 paths.html#PathDataErrorHandling).
 fn parse_path_prefix(d: &str) -> kurbo::BezPath {
     use svgtypes::SimplePathSegment::*;
+    let rewritten = rewrite_bearing_commands(d);
+    let d = rewritten.as_deref().unwrap_or(d);
     let mut path = kurbo::BezPath::new();
     for segment in svgtypes::SimplifyingPathParser::from(d) {
         let Ok(segment) = segment else {
@@ -1149,10 +1490,19 @@ fn shape_length(data: &ElementData) -> Option<f64> {
 /// the factor the shape's own length is over `pathLength`, infinity for a `pathLength` of zero
 /// ("a scaling factor of infinity"). `None` without a valid (not negative) one, or when the
 /// shape's length is not known.
-fn path_length_scale(data: &ElementData) -> Option<f64> {
-    let declared: f64 = data
-        .attr(markup5ever::LocalName::from("pathLength"))
-        .and_then(|s| s.trim().parse().ok())
+fn path_length_scale(data: &ElementData, style: Option<&ComputedValues>) -> Option<f64> {
+    use style::values::generics::length::GenericLengthOrNumber;
+    use style::values::generics::svg::GenericSVGPathLength;
+
+    let css_declared = style.and_then(|s| match s.get_svg().path_length {
+        GenericSVGPathLength::None => None,
+        GenericSVGPathLength::Value(GenericLengthOrNumber::Length(l)) => {
+            let zoom = f64::from(s.effective_zoom.value());
+            Some(f64::from(l.0.px()) / zoom)
+        }
+        GenericSVGPathLength::Value(GenericLengthOrNumber::Number(n)) => Some(f64::from(n.0)),
+    });
+    let declared: f64 = css_declared
         .or_else(|| {
             data.attr(local_name!("style")).and_then(|style| {
                 style.split(';').rev().find_map(|decl| {
@@ -1165,6 +1515,10 @@ fn path_length_scale(data: &ElementData) -> Option<f64> {
                     }
                 })
             })
+        })
+        .or_else(|| {
+            data.attr(markup5ever::LocalName::from("pathLength"))
+                .and_then(|s| s.trim().parse().ok())
         })?;
     if !declared.is_finite() || declared < 0.0 {
         return None;
@@ -1781,7 +2135,7 @@ impl<'a> Writer<'a> {
             }
             let dash_scale = (!is_root
                 && matches!(tag, "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"))
-            .then(|| path_length_scale(data))
+            .then(|| path_length_scale(data, Some(style)))
             .flatten();
             for &(id, name) in STYLE_PROPERTIES {
                 // The root's box effects (`opacity`, `display`, `filter`, ...) are
@@ -1860,6 +2214,16 @@ impl<'a> Writer<'a> {
             // and skips clipping nested `<svg>` elements that omit `width`/`height` attributes.
             // Rewrite `overflow: clip` to `overflow: hidden` and supply the default `100%`
             // parent-viewport dimensions when clipping is active so usvg clips natively.
+            // pyro: usvg treats `overflow="auto"` / `"clip"` on `<marker>` as `visible` instead
+            // of clipping to the marker's viewBox/viewport.
+            if !is_root
+                && tag == "marker"
+                && data
+                    .attr(markup5ever::LocalName::from("overflow"))
+                    .is_some_and(|v| matches!(v.trim(), "auto" | "clip"))
+            {
+                rewrites.push(Rewrite { name: "overflow", value: Some("hidden".into()), in_style: false });
+            }
             if !is_root && tag == "svg" {
                 use style::values::computed::Overflow;
                 let bx = style.get_box();
@@ -1912,16 +2276,19 @@ impl<'a> Writer<'a> {
             }
             // pyro: usvg drops consecutive `Z`/`z` commands (implicit zero-length subpaths),
             // omitting `marker-mid` markers at those vertices (SVG 2 § 9.3.3). Expand
-            // consecutive `Z`/`z` into explicit zero-length subpaths when markers are active.
-            if !is_root
-                && tag == "path"
-                && (data.attr(markup5ever::LocalName::from("marker-mid")).is_some()
+            // pyro: rewrite SVG 2 bearing commands (`B`/`b`) and expand consecutive `Z`/`z` into
+            // explicit zero-length subpaths when markers are active.
+            if !is_root && tag == "path" && let Some(d) = data.attr(local_name!("d")) {
+                let bearing_rewritten = rewrite_bearing_commands(d);
+                let effective_d = bearing_rewritten.as_deref().unwrap_or(d);
+                let marker_active = data.attr(markup5ever::LocalName::from("marker-mid")).is_some()
                     || data.attr(markup5ever::LocalName::from("marker")).is_some()
-                    || author.contains(&LonghandId::MarkerMid))
-                && let Some(d) = data.attr(local_name!("d"))
-                && let Some(expanded) = expand_consecutive_closepath_for_markers(d)
-            {
-                rewrites.push(Rewrite { name: "d", value: Some(expanded), in_style: false });
+                    || author.contains(&LonghandId::MarkerMid);
+                if marker_active && let Some(expanded) = expand_consecutive_closepath_for_markers(effective_d) {
+                    rewrites.push(Rewrite { name: "d", value: Some(expanded), in_style: false });
+                } else if let Some(rewritten) = bearing_rewritten {
+                    rewrites.push(Rewrite { name: "d", value: Some(rewritten), in_style: false });
+                }
             }
             // pyro: usvg ignores `opacity` on `<tspan>`, `<textPath>`, and `<a>` inside `<text>`.
             // Fold their effective `opacity` into `fill-opacity` and `stroke-opacity`.
@@ -2125,6 +2492,23 @@ impl<'a> Writer<'a> {
                 }
             }
         }
+        let combining_clusters = if is_svg
+            && matches!(tag, "text" | "tspan")
+            && node.children.len() == 1
+            && let Some(NodeData::Text(text_data)) = Some(&node.tree()[node.children[0]].data)
+        {
+            split_text_combining_clusters(
+                &text_data.content,
+                data.attr(local_name!("x")),
+                data.attr(local_name!("y")),
+            )
+        } else {
+            None
+        };
+        if combining_clusters.is_some() {
+            rewrites.push(Rewrite { name: "x", value: None, in_style: false });
+            rewrites.push(Rewrite { name: "y", value: None, in_style: false });
+        }
 
         // `mix-blend-mode: plus-lighter`, which usvg does not know: a group anyrender_svg
         // composites with the operator its id names.
@@ -2205,13 +2589,13 @@ impl<'a> Writer<'a> {
                 .attr(markup5ever::LocalName::from("startOffset"))
                 .map(str::trim)
                 .and_then(|v| v.strip_suffix("px").unwrap_or(v).trim().parse::<f64>().ok())
-            && let Some(target) = data
+            && let Some(target_node) = data
                 .attr(local_name!("href"))
                 .and_then(|href| href.trim().strip_prefix('#'))
                 .and_then(|id| self.element_node(id))
-            && let Some(target) = target.element_data()
+            && let Some(target) = target_node.element_data()
             && target.name.ns == ns!(svg)
-            && let Some(factor) = path_length_scale(target)
+            && let Some(factor) = path_length_scale(target, target_node.primary_styles().as_deref().map(|s| &**s))
         {
             // An infinite factor (`pathLength="0"`) puts any offset but zero out of the path
             // (the text of it is not drawn, as Chrome, Firefox and Safari have it).
@@ -2508,11 +2892,15 @@ impl<'a> Writer<'a> {
                 self.out.push_str("<feOffset result=\"__pyro_obb\"/>");
             }
             // pyro: the root's pan and zoom by script (`currentTranslate`, `currentScale`; pyro-dom
-            // `SVG_PAN_ATTR`), applied to its content outside its own viewBox transform.
-            let pan = is_root
-                .then(|| data.attrs.state("svg-pan"))
-                .flatten()
-                .map(str::to_owned);
+            // `SVG_PAN_ATTR`), applied to its content outside its own viewBox transform, only
+            // when this `<svg>` is the document's root element (not embedded in HTML).
+            let pan = (is_root
+                && node
+                    .parent
+                    .is_some_and(|pid| matches!(node.tree()[pid].data, NodeData::Document(_))))
+            .then(|| data.attrs.state("svg-pan"))
+            .flatten()
+            .map(str::to_owned);
             if let Some(pan) = &pan {
                 let parts: Vec<f64> = pan.split_ascii_whitespace().filter_map(|v| v.parse().ok()).collect();
                 if let [tx, ty, scale] = parts[..] {
@@ -2558,7 +2946,20 @@ impl<'a> Writer<'a> {
                 } else {
                     None
                 };
-                if is_svg
+                if let Some(clusters) = combining_clusters {
+                    for (cx, cy, cluster) in clusters {
+                        self.out.push_str("<tspan");
+                        if let Some(x) = cx {
+                            let _ = write!(self.out, " x=\"{x}\"");
+                        }
+                        if let Some(y) = cy {
+                            let _ = write!(self.out, " y=\"{y}\"");
+                        }
+                        self.out.push('>');
+                        let _ = encode_text_to_string(&cluster, &mut self.out);
+                        self.out.push_str("</tspan>");
+                    }
+                } else if is_svg
                     && tag == "text"
                     && let Some(ref style) = styles
                     && style.get_inherited_text().white_space_collapse != style::computed_values::white_space_collapse::T::Collapse

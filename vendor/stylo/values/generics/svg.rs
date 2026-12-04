@@ -224,3 +224,32 @@ pub enum GenericSVGOpacity<OpacityType> {
 }
 
 pub use self::GenericSVGOpacity as SVGOpacity;
+
+/// `<length [0,∞]> | <number [0,∞]> | none` for SVG `path-length`.
+#[derive(
+    Animate,
+    Clone,
+    ComputeSquaredDistance,
+    Copy,
+    Debug,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToAnimatedValue,
+    ToAnimatedZero,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(C, u8)]
+pub enum GenericSVGPathLength<L> {
+    /// `none`
+    None,
+    /// `<length [0,∞]> | <number [0,∞]>`
+    Value(L),
+}
+
+pub use self::GenericSVGPathLength as SVGPathLength;

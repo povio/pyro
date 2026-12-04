@@ -113,7 +113,7 @@ pub use self::svg::{
     ColorInterpolation, DProperty, MaskComposite, MaskMode, MaskType, MozContextProperties,
     ShapeRendering, StrokeLinecap, StrokeLinejoin, TextAnchor,
 };
-pub use self::svg::{SVGLength, SVGOpacity, SVGPaint};
+pub use self::svg::{SVGLength, SVGOpacity, SVGPaint, SVGPathLength};
 pub use self::svg::{SVGPaintOrder, SVGStrokeDashArray, SVGWidth, VectorEffect};
 pub use self::svg_path::SVGPathData;
 pub use self::table::{BorderCollapse, EmptyCells, TableLayout};

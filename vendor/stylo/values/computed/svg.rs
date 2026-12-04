@@ -68,3 +68,7 @@ impl Default for SVGOpacity {
         generic::SVGOpacity::Opacity(1.)
     }
 }
+
+/// `none | <length [0,∞]> | <number [0,∞]>`
+pub type SVGPathLength =
+    generic::GenericSVGPathLength<crate::values::computed::NonNegativeLengthOrNumber>;

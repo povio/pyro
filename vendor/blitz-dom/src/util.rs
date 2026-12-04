@@ -200,6 +200,117 @@ pub(crate) static FONT_DB: LazyLock<Arc<fontdb::Database>> = LazyLock::new(|| {
 static WEB_FONT_DB: std::sync::RwLock<Option<(Arc<fontdb::Database>, u64)>> = std::sync::RwLock::new(None);
 
 /// pyro: the font database SVG text is drawn with now, and its generation (0: the system's).
+/// pyro: loads `@font-face` rules with `data:` URLs from `<style>` elements inside an SVG
+/// into a cloned `fontdb::Database` so `usvg` can render embedded web fonts (e.g. `<img>` SVGs).
+#[cfg(feature = "svg")]
+fn load_svg_style_fonts(source: &[u8], base_db: &fontdb::Database) -> Option<Arc<fontdb::Database>> {
+    if !source.windows(10).any(|w| w.eq_ignore_ascii_case(b"@font-face")) {
+        return None;
+    }
+    let text = std::str::from_utf8(source).ok()?;
+    let doc = usvg::roxmltree::Document::parse_with_options(
+        text,
+        usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
+    )
+    .ok()?;
+    let mut db: Option<fontdb::Database> = None;
+    for style_node in doc.descendants().filter(|n| n.is_element() && n.tag_name().name() == "style") {
+        let Some(css) = style_node.text() else { continue };
+        let mut rest = css;
+        while let Some(idx) = rest.to_ascii_lowercase().find("@font-face") {
+            rest = &rest[idx + 10..];
+            let Some(open) = rest.find('{') else { break };
+            rest = &rest[open + 1..];
+            let Some(close) = rest.find('}') else { break };
+            let block = &rest[..close];
+            rest = &rest[close + 1..];
+
+            // Strip /* ... */ comments before splitting declarations.
+            let mut stripped = String::with_capacity(block.len());
+            let mut b_rest = block;
+            while let Some(c_start) = b_rest.find("/*") {
+                stripped.push_str(&b_rest[..c_start]);
+                if let Some(c_end) = b_rest[c_start + 2..].find("*/") {
+                    b_rest = &b_rest[c_start + 2 + c_end + 2..];
+                } else {
+                    b_rest = "";
+                    break;
+                }
+            }
+            stripped.push_str(b_rest);
+
+            let mut family: Option<String> = None;
+            let mut font_bytes: Option<Vec<u8>> = None;
+            // Parse declarations separated by ';' (respecting parentheses/quotes for data: URLs).
+            let mut decls = stripped.as_str();
+            while !decls.is_empty() {
+                let mut end = decls.len();
+                let mut in_sq = false;
+                let mut in_dq = false;
+                let mut paren = 0usize;
+                for (i, ch) in decls.char_indices() {
+                    match ch {
+                        '\'' if !in_dq => in_sq = !in_sq,
+                        '"' if !in_sq => in_dq = !in_dq,
+                        '(' if !in_sq && !in_dq => paren += 1,
+                        ')' if !in_sq && !in_dq => paren = paren.saturating_sub(1),
+                        ';' if !in_sq && !in_dq && paren == 0 => {
+                            end = i;
+                            break;
+                        }
+                        _ => {}
+                    }
+                }
+                let decl = &decls[..end];
+                decls = if end < decls.len() { &decls[end + 1..] } else { "" };
+                let Some((name, val)) = decl.split_once(':') else { continue };
+                let name = name.trim();
+                let val = val.trim();
+                if name.eq_ignore_ascii_case("font-family") {
+                    let f = val.trim_matches(|c| c == '\'' || c == '"').trim();
+                    if !f.is_empty() {
+                        family = Some(f.to_string());
+                    }
+                } else if name.eq_ignore_ascii_case("src") {
+                    let lower = val.to_ascii_lowercase();
+                    let mut search_from = 0;
+                    while let Some(u) = lower[search_from..].find("url(") {
+                        let start = search_from + u + 4;
+                        let after = val[start..].trim_start();
+                        let quote = after.chars().next().filter(|&c| c == '\'' || c == '"');
+                        let url_str = if let Some(q) = quote {
+                            let inner = &after[1..];
+                            inner.split_once(q).map(|(s, _)| s)
+                        } else {
+                            after.split_once(')').map(|(s, _)| s.trim())
+                        };
+                        if let Some(u_str) = url_str
+                            && u_str.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("data:"))
+                            && let Ok(parsed) = data_url::DataUrl::process(u_str)
+                            && let Ok((bytes, _)) = parsed.decode_to_vec()
+                        {
+                            font_bytes = Some(bytes);
+                            break;
+                        }
+                        search_from = start;
+                    }
+                }
+            }
+            if let (Some(family), Some(bytes)) = (family, font_bytes) {
+                let target = db.get_or_insert_with(|| base_db.clone());
+                let source = fontdb::Source::Binary(Arc::new(bytes));
+                for id in target.load_font_source(source) {
+                    let Some(mut info) = target.face(id).cloned() else { continue };
+                    target.remove_face(id);
+                    info.families = vec![(family.clone(), fontdb::Language::English_UnitedStates)];
+                    target.push_face_info(info);
+                }
+            }
+        }
+    }
+    db.map(Arc::new)
+}
+
 #[cfg(feature = "svg")]
 fn svg_font_db() -> (Arc<fontdb::Database>, u64) {
     match &*WEB_FONT_DB.read().unwrap_or_else(|e| e.into_inner()) {
@@ -728,6 +839,46 @@ fn inject_svg_viewport_size(svg: &str, vw: f32, vh: f32) -> Option<String> {
     Some(out)
 }
 
+/// pyro: per SVG 2, `<image>` ignores the referenced SVG root's `preserveAspectRatio` (treating
+/// it as `none`) unless the `<image>`'s `preserveAspectRatio` begins with `defer`.
+#[cfg(feature = "svg")]
+fn set_svg_preserve_aspect_ratio_none(svg: &str) -> Option<String> {
+    let doc = usvg::roxmltree::Document::parse_with_options(
+        svg,
+        usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
+    )
+    .ok()?;
+    let root = doc.root_element();
+    if root.tag_name().name() != "svg" || root.attribute("viewBox").is_none() {
+        return None;
+    }
+    if let Some(attr) = root.attributes().find(|a| a.name() == "preserveAspectRatio") {
+        if attr.value().trim() == "none" {
+            return None;
+        }
+        let range = attr.range_value();
+        let mut out = String::with_capacity(svg.len() + 8);
+        out.push_str(&svg[..range.start]);
+        out.push_str("none");
+        out.push_str(&svg[range.end..]);
+        return Some(out);
+    }
+    let start = root.range().start;
+    let rest = &svg[start..];
+    if !rest.starts_with("<svg") {
+        return None;
+    }
+    let next = rest.as_bytes().get(4).copied()?;
+    if !(next.is_ascii_whitespace() || next == b'>' || next == b'/') {
+        return None;
+    }
+    let mut out = String::with_capacity(svg.len() + 28);
+    out.push_str(&svg[..start + 4]);
+    out.push_str(" preserveAspectRatio=\"none\"");
+    out.push_str(&svg[start + 4..]);
+    Some(out)
+}
+
 /// pyro: wraps SVG shapes with `vector-effect: non-scaling-stroke` (attribute or inline `style`)
 /// in `<g id="__pyro_nss_N">...</g>` for nested/standalone SVGs parsed directly by `usvg` (outside
 /// `svg_css.rs`), so `anyrender_svg` strokes their screen-space path directly.
@@ -828,6 +979,14 @@ fn bind_inline_svg_images(source: &[u8], fallback: usvg::Size) -> Option<(String
                 }
                 if let Some(sized_svg) = inject_svg_viewport_size(&current, size.width(), size.height()) {
                     current = std::borrow::Cow::Owned(sized_svg);
+                }
+                if node.tag_name().name() == "image"
+                    && !node
+                        .attribute("preserveAspectRatio")
+                        .is_some_and(|v| v.trim_start().starts_with("defer"))
+                    && let Some(rewritten) = set_svg_preserve_aspect_ratio_none(&current)
+                {
+                    current = std::borrow::Cow::Owned(rewritten);
                 }
                 if let Some(wrapped) = wrap_non_scaling_stroke_elements(&current) {
                     current = std::borrow::Cow::Owned(wrapped);
@@ -1320,9 +1479,11 @@ pub fn parse_svg_resources_with_params(source: &[u8], resources: Option<&SvgReso
     }
     const MAX_ENTRIES: usize = 256;
     // pyro: parsed with the fonts loaded so far (a web font loaded since changes the text).
-    let (fontdb, generation) = svg_font_db();
+    let (base_fontdb, generation) = svg_font_db();
+    let local_fontdb = load_svg_style_fonts(source, &base_fontdb);
+    let fontdb = local_fontdb.clone().unwrap_or(base_fontdb);
     let resources = resources.filter(|map| !map.read().unwrap().is_empty());
-    let cacheable = params.is_empty() && resources.is_none() && source.len() <= 65536 && !source.windows(5).any(|text| text.eq_ignore_ascii_case(b"data:")) && !source.starts_with(&[0x1f, 0x8b]);
+    let cacheable = params.is_empty() && local_fontdb.is_none() && resources.is_none() && source.len() <= 65536 && !source.windows(5).any(|text| text.eq_ignore_ascii_case(b"data:")) && !source.starts_with(&[0x1f, 0x8b]);
     use sha2::Digest;
     let cache_key = cacheable.then(|| <[u8; 32]>::from(sha2::Sha256::digest(source)));
     if let Some(key) = &cache_key && let Some((tree, intrinsic_dimensions)) = PARSED.with(|parsed| {

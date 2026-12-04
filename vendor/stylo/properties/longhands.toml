@@ -2708,6 +2708,13 @@ spec = "https://drafts.fxtf.org/css-masking-1/#propdef-mask-size"
 vector = { animation_type = "repeatable_list" }
 affects = "paint"
 
+[path-length]
+type = "SVGPathLength"
+initial = "computed::SVGPathLength::None"
+struct = "svg"
+spec = "https://svgwg.org/svg2-draft/paths.html#PathLengthAttribute"
+affects = "layout"
+
 [r]
 type = "NonNegativeLengthPercentage"
 initial = "computed::NonNegativeLengthPercentage::zero()"
