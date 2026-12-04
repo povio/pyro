@@ -151,7 +151,7 @@ pub(crate) fn build_overlay(
             region_id_attr.push('"');
         }
         body.push_str(&format!(
-            "<div{region_id_attr} class=\"vtt-region\" style=\"left:{left:.4}%;top:{top_px:.4}px;width:{:.4}%;height:{region_height_px:.4}px;\">",
+            "<div{region_id_attr} class=\"vtt-region\" data-vtt-region=\"{idx}\" style=\"left:{left:.4}%;top:{top_px:.4}px;width:{:.4}%;height:{region_height_px:.4}px;\">",
             r.width
         ));
         for cue in cues {
@@ -317,6 +317,9 @@ pub(crate) fn build_overlay(
     };
     let mut doc = blitz_html::HtmlDocument::from_html(&html, config).into_inner();
     let _ = bridge.settle(&mut doc, std::time::Instant::now() + fetch_timeout, std::time::Duration::ZERO, false);
+    if !region_groups.is_empty() {
+        adjust_regions(&mut doc, &region_defs, video_height as f32, font_size_px as f32);
+    }
     if !free_cues.is_empty() {
         adjust_cues(&mut doc, &free_cues, &cue_base_styles, video_height as f32, font_size_px as f32);
     }
@@ -337,6 +340,64 @@ fn cue_root_attrs(cue: &Cue) -> String {
         attrs.push('"');
     }
     attrs
+}
+
+/// Adjusts WebVTT region heights and vertical positions post-layout when `::cue-region`
+/// overrides `line-height` or `font-size`.
+fn adjust_regions(
+    doc: &mut BaseDocument,
+    region_defs: &[&Region],
+    video_height: f32,
+    fallback_line_h: f32,
+) {
+    let mut updates: Vec<(blitz_dom::NodeId, String)> = Vec::new();
+    for node_id in doc.query_selector_all(".vtt-region").unwrap_or_default() {
+        let Some(node) = doc.get_node(node_id) else { continue };
+        let Some(idx) = node
+            .element_data()
+            .and_then(|e| e.attr(blitz_dom::LocalName::from("data-vtt-region")))
+            .and_then(|v| v.parse::<usize>().ok())
+        else {
+            continue;
+        };
+        let Some(r) = region_defs.get(idx) else { continue };
+        let line_h = node
+            .children
+            .iter()
+            .filter_map(|&cid| doc.get_node(cid))
+            .find_map(|child| {
+                child
+                    .element_data()
+                    .and_then(|e| e.inline_layout_data.as_ref())
+                    .and_then(|il| il.layout.lines().next())
+                    .map(|line| line.metrics().line_height)
+                    .filter(|&lh| lh > 0.0)
+            })
+            .unwrap_or(fallback_line_h);
+        if (line_h - fallback_line_h).abs() > 0.5 {
+            let left = r.viewport_anchor_x - (r.region_anchor_x * r.width / 100.0);
+            let region_height_px = (r.lines as f32) * line_h;
+            let top_px = ((r.viewport_anchor_y as f32) / 100.0) * video_height
+                - ((r.region_anchor_y as f32) / 100.0) * region_height_px;
+            updates.push((
+                node_id,
+                format!(
+                    "left:{left:.4}%;top:{top_px:.4}px;width:{:.4}%;height:{region_height_px:.4}px;",
+                    r.width
+                ),
+            ));
+        }
+    }
+    if !updates.is_empty() {
+        let style_attr = blitz_dom::QualName::new(None, blitz_dom::ns!(), blitz_dom::local_name!("style"));
+        {
+            let mut mutator = doc.mutate();
+            for (node_id, style) in updates {
+                mutator.set_attribute(node_id, style_attr.clone(), &style);
+            }
+        }
+        doc.resolve(0.0);
+    }
 }
 
 /// WebVTT § 6.1 step 10.12: post-layout line stepping, overlap avoidance, viewport clamping, and
@@ -922,7 +983,11 @@ fn rewrite_cue_selector(sel: &str, embedded: bool) -> Option<CueSelectorTarget> 
     if idx > 0 && sel.as_bytes()[idx - 1] == b':' {
         return None;
     }
-    let prefix = sel[..idx].trim();
+    let raw_prefix = &sel[..idx];
+    if raw_prefix.chars().last().is_some_and(char::is_whitespace) {
+        return None;
+    }
+    let prefix = raw_prefix.trim();
     if !prefix_matches_cue_origin(prefix, embedded) {
         return None;
     }
@@ -1196,7 +1261,9 @@ fn filter_vtt_declarations(
         if prop == "white-space" {
             let ws_val = val.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
             if ws_val == "pre" {
-                box_out.push_str("overflow:hidden;");
+                box_out.push_str("overflow:hidden;text-wrap:wrap;");
+            } else if ws_val == "pre-wrap" {
+                box_out.push_str("text-wrap:wrap;");
             }
         }
     }
