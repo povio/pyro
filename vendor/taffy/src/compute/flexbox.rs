@@ -3586,6 +3586,14 @@ fn calculate_flex_item(
 
     let is_rtl_row = direction.is_row() && layout_direction.is_rtl();
     let is_rtl_column = direction.is_column() && layout_direction.is_rtl();
+    if direction == FlexDirection::Column {
+        if let Some(floor) = tree.child_min_top(item.node) {
+            let min_total = floor - item.offset_main - item.margin.top;
+            if min_total > *total_offset_main {
+                *total_offset_main = min_total;
+            }
+        }
+    }
     let main_relative_inset = item.relative_inset.main(direction);
     let cross_relative_inset = item.relative_inset.cross(direction);
     let effective_line_offset_cross = if is_rtl_column { 0.0 } else { line_offset_cross };

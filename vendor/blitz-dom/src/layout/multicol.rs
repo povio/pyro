@@ -43,7 +43,7 @@ use style::values::specified::BreakWithin;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
 use stylo_taffy::CopyStyleGetters as _;
 use taffy::{
-    AvailableSpace, CollapsibleMarginSet, CoreStyle as _, LayoutInput, LayoutOutput, Line, MaybeMath as _,
+    AvailableSpace, CollapsibleMarginSet, CoreStyle as _, GridContainerStyle as _, LayoutInput, LayoutOutput, Line, MaybeMath as _,
     MaybeResolve as _, NodeId, OofPositioningArea, Point, Rect, RequestedAxis, ResolveOrZero as _, RunMode,
     ScrollableOverflow, Size, SizingMode, compute_block_layout,
 };
@@ -412,6 +412,8 @@ struct Breaks {
     parallel_floats: Vec<(crate::NodeId, f32, f32, f32)>,
     /// pyro: monolithic children inside side-by-side flex/grid items `(child_id, parent_top, top, bottom)`.
     parallel_items: Vec<(crate::NodeId, f32, f32, f32)>,
+    /// pyro: items in parallel flex/grid-lanes columns with a forced break before them `(id, parent_top, top)`.
+    forced_parallel_items: Vec<(crate::NodeId, f32, f32)>,
     /// pyro: collapsed top margins `(parent, child_index, gap_start, child_top)` overlapped by an
     /// earlier sibling's parallel overflow; truncated at unforced breaks by shifting the child up
     /// rather than truncating the whole strip (CSS Break 3 § 5.2).
@@ -1262,8 +1264,29 @@ impl LayoutPassState<'_> {
                     continue;
                 }
             }
-            if let Some(height) = fragmentainer && pass <= 5 && self.nested_pass_budget > 0 && !breaks.parallel_items.is_empty() {
+            if let Some(height) = fragmentainer && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.parallel_items.is_empty() || !breaks.forced_parallel_items.is_empty()) {
                 let mut changed = false;
+                for &(id, parent_top, top) in &breaks.forced_parallel_items {
+                    if top < content_top - EPSILON {
+                        continue;
+                    }
+                    let col_index = ((top - content_top) / height + 1e-4).floor().max(0.0);
+                    let col_start = content_top + col_index * height;
+                    let col_end = col_start + height;
+                    if top > col_start + EPSILON {
+                        let floor = col_end - parent_top;
+                        if floor > self.nodes[id].unrounded_layout().location.y + EPSILON {
+                            self.spanner_floors.insert(id, floor);
+                            use taffy::CacheTree as _;
+                            let mut at = Some(id);
+                            while let Some(node) = at.filter(|&n| n != dom_id) {
+                                self.cache_clear(crate::taffy_node_id(node));
+                                at = self.nodes[node].layout_parent.get();
+                            }
+                            changed = true;
+                        }
+                    }
+                }
                 for &(id, parent_top, top, bottom) in &breaks.parallel_items {
                     if top < content_top - EPSILON || bottom - top > height + EPSILON {
                         continue;
@@ -3379,6 +3402,7 @@ impl BaseDocument {
             overflow_continuations: found.overflow_continuations,
             parallel_floats: found.parallel_floats,
             parallel_items: found.parallel_items,
+            forced_parallel_items: found.forced_parallel_items,
             parallel_margins: found.parallel_margins,
             nested: found.nested,
             baselines: found.baselines,
@@ -3727,10 +3751,12 @@ impl BaseDocument {
                     ));
                 }
             }
-            found.loose.extend_from_slice(&lines);
-            found.strict.extend_from_slice(&lines);
-            // pyro: a line taller than a column overflows it whole, as in Chromium.
-            found.whole.extend_from_slice(&lines);
+            if !found.parallel_lanes {
+                found.loose.extend_from_slice(&lines);
+                found.strict.extend_from_slice(&lines);
+                // pyro: a line taller than a column overflows it whole, as in Chromium.
+                found.whole.extend_from_slice(&lines);
+            }
             if found.parallel { return; }
             let (orphans, widows) = node.primary_styles().map_or((2, 2), |s| {
                 let text = s.get_inherited_text();
@@ -3878,7 +3904,9 @@ impl BaseDocument {
                         && self.first_descendant_forces_break(child_id))
                 {
                     let boundary = child_top - layout.margin.top.max(0.0);
-                    if found.container != Some(parent) && previous.is_some()
+                    if found.parallel && previous.is_some() {
+                        found.forced_parallel_items.push((child_id, top, boundary));
+                    } else if found.container != Some(parent) && previous.is_some()
                         && boundary >= parent_bottom - EPSILON
                         && (found.fixed_columns || boundary < found.parallel_end)
                     {
@@ -4596,6 +4624,36 @@ impl BaseDocument {
                 }
             }
             let single_col = columns.len() == 1;
+            if !single_col {
+                let prev_parallel = found.parallel;
+                let prev_parallel_lanes = found.parallel_lanes;
+                found.parallel = true;
+                found.parallel_lanes = true;
+                for col in &columns {
+                    let mut prev: Option<(crate::NodeId, f32, f32, bool, bool)> = None;
+                    for &idx in col {
+                        let it = &items[idx];
+                        self.collect_parallel_lane_item(
+                            it.id,
+                            it.top,
+                            it.bottom,
+                            it.margin_top,
+                            it.force_before,
+                            it.avoid_before,
+                            prev,
+                            top,
+                            top - flex_layout.margin.top.max(0.0),
+                            contains_layout,
+                            found,
+                            trims,
+                        );
+                        prev = Some((it.id, it.top, it.bottom, it.force_after, it.avoid_after));
+                    }
+                }
+                found.parallel = prev_parallel;
+                found.parallel_lanes = prev_parallel_lanes;
+                return;
+            }
             for col in &columns {
                 let mut prev: Option<(f32, f32, f32, bool)> = None; // (bottom, margin_bottom, unit_top, avoid_after)
                 for (pos, &idx) in col.iter().enumerate() {
@@ -4781,6 +4839,8 @@ impl BaseDocument {
             id: crate::NodeId,
             top: f32,
             bottom: f32,
+            left: f32,
+            right: f32,
             margin_top: f32,
             margin_bottom: f32,
             force_before: bool,
@@ -4851,6 +4911,8 @@ impl BaseDocument {
                     id: child_id,
                     top: item_top,
                     bottom: item_bottom,
+                    left: layout.location.x,
+                    right: layout.location.x + layout.size.width,
                     margin_top: layout.margin.top,
                     margin_bottom: layout.margin.bottom,
                     force_before,
@@ -4888,6 +4950,55 @@ impl BaseDocument {
 
         if items.is_empty() {
             return;
+        }
+
+        // pyro: column grid-lanes stack items independently in each vertical lane.
+        if grid_style.clone_display().inside() == DisplayInside::GridLanes
+            && stylo_taffy::TaffyStyloStyle::from(grid_style)
+                .grid_lanes()
+                .is_some_and(|gl| gl.stacking_axis == taffy::AbsoluteAxis::Vertical)
+        {
+            let has_parallel = items.iter().enumerate().any(|(i, a)| {
+                items[i + 1..].iter().any(|b| {
+                    a.top < b.bottom - EPSILON
+                        && b.top < a.bottom - EPSILON
+                        && (a.right <= b.left + EPSILON || b.right <= a.left + EPSILON)
+                })
+            });
+            if has_parallel {
+                let mut order: Vec<usize> = (0..items.len()).collect();
+                order.sort_by(|&a, &b| items[a].top.total_cmp(&items[b].top).then_with(|| items[a].left.total_cmp(&items[b].left)));
+                let prev_parallel = found.parallel;
+                let prev_parallel_lanes = found.parallel_lanes;
+                found.parallel = true;
+                found.parallel_lanes = true;
+                for (pos, &idx) in order.iter().enumerate() {
+                    let it = &items[idx];
+                    let prev = order[..pos]
+                        .iter()
+                        .rev()
+                        .map(|&p| &items[p])
+                        .find(|p| p.left < it.right - EPSILON && it.left < p.right - EPSILON && p.bottom <= it.top + EPSILON)
+                        .map(|p| (p.id, p.top, p.bottom, p.force_after, p.avoid_after));
+                    self.collect_parallel_lane_item(
+                        it.id,
+                        it.top,
+                        it.bottom,
+                        it.margin_top,
+                        it.force_before,
+                        it.avoid_before,
+                        prev,
+                        top,
+                        top - grid_layout.margin.top.max(0.0),
+                        contains_layout,
+                        found,
+                        trims,
+                    );
+                }
+                found.parallel = prev_parallel;
+                found.parallel_lanes = prev_parallel_lanes;
+                return;
+            }
         }
 
         // Group items into row bands by grid row track (when available) or overlapping block ranges.
@@ -5004,6 +5115,50 @@ impl BaseDocument {
                     self.collect_item_breaks(it.id, it.top, it.bottom, &style, layout, found, trims);
                 }
             }
+        }
+    }
+
+    /// pyro: collects breaks for one item in a parallel vertical flex column or grid-lanes lane.
+    #[allow(clippy::too_many_arguments)]
+    fn collect_parallel_lane_item(
+        &self,
+        id: crate::NodeId,
+        item_top: f32,
+        item_bottom: f32,
+        margin_top: f32,
+        force_before: bool,
+        avoid_before: bool,
+        prev: Option<(crate::NodeId, f32, f32, bool, bool)>,
+        parent_top: f32,
+        first_forced_boundary: f32,
+        contains_layout: bool,
+        found: &mut Found,
+        trims: (bool, bool),
+    ) {
+        if force_before || prev.is_some_and(|p| p.3) {
+            if prev.is_some() {
+                found.forced_parallel_items.push((id, parent_top, item_top - margin_top.max(0.0)));
+            } else if !contains_layout {
+                found.forced.push(first_forced_boundary);
+            }
+        }
+        if let Some((prev_id, prev_top, _, _, prev_avoid_after)) = prev
+            && (avoid_before || prev_avoid_after)
+        {
+            found.parallel_items.push((prev_id, parent_top, prev_top, item_bottom));
+        }
+        let child = &self.nodes[id];
+        if let Some(style) = child.primary_styles() {
+            let layout = child.unrounded_layout();
+            if (!fragmentable(child, &style)
+                && !fragmentable_flex_or_grid(child, &style)
+                && !(child.flags.is_table_root() && !avoids_column_break_inside(&style)))
+                || avoids_column_break_inside(&style)
+            {
+                found.parallel_items.push((id, parent_top, item_top, item_bottom));
+            }
+            self.collect_parallel_item_monolithics(id, item_top, found);
+            self.collect_item_breaks(id, item_top, item_bottom, &style, layout, found, trims);
         }
     }
 
@@ -5405,8 +5560,10 @@ struct Found {
     parallel_end: f32,
     fixed_columns: bool,
     parallel: bool,
+    parallel_lanes: bool,
     parallel_floats: Vec<(crate::NodeId, f32, f32, f32)>,
     parallel_items: Vec<(crate::NodeId, f32, f32, f32)>,
+    forced_parallel_items: Vec<(crate::NodeId, f32, f32)>,
     strict: Vec<(f32, f32)>,
     /// pyro: see [`Breaks::whole`].
     whole: Vec<(f32, f32)>,
@@ -5926,6 +6083,7 @@ mod tests {
             overflow_continuations: Default::default(),
             parallel_floats: Vec::new(),
             parallel_items: Vec::new(),
+            forced_parallel_items: Vec::new(),
             parallel_margins: Vec::new(),
             nested: Vec::new(),
             baselines: Vec::new(),

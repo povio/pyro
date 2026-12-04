@@ -3639,6 +3639,13 @@ impl LayoutPartialTree for LayoutPassState<'_> {
 
     type CustomIdent = Atom;
 
+    fn child_min_top(&self, child_node_id: NodeId) -> Option<f32> {
+        if self.spanner_floors.is_empty() {
+            return None;
+        }
+        self.spanner_floors.get(&dom_node_id(child_node_id)).copied()
+    }
+
     fn get_core_container_style(&self, node_id: NodeId) -> Self::CoreContainerStyle<'_> {
         #[cfg(feature = "writing-mode")]
         let mut style = {
@@ -4557,10 +4564,7 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
     }
 
     fn block_child_min_top(&self, child_node_id: NodeId) -> Option<f32> {
-        if self.spanner_floors.is_empty() {
-            return None;
-        }
-        self.spanner_floors.get(&dom_node_id(child_node_id)).copied()
+        self.child_min_top(child_node_id)
     }
 
     fn block_child_clears_floats(&self, child_node_id: NodeId) -> bool {

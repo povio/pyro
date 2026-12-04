@@ -730,7 +730,17 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                 (real_tracks(chosen, span), Some(chosen))
             }
         };
-        let position = running[tracks.start..tracks.end].iter().copied().fold(0.0, f32::max);
+        let mut position = running[tracks.start..tracks.end].iter().copied().fold(0.0, f32::max);
+        if saxis == AbsoluteAxis::Vertical && !lanes.fill_reverse {
+            if let Some(floor) = tree.child_min_top(lane_items[index].item.node) {
+                let m_top = lane_items[index]
+                    .item
+                    .margin
+                    .top
+                    .resolve_or_zero(outer_node_size.width, |v, b| tree.resolve_calc_value(v, b));
+                position = position.max((floor - content_box_inset.top - m_top).max(0.0));
+            }
+        }
         let area = track_size(&g_tracks, tracks);
         if lane_items[index].definite.is_none() && lane_items[index].item.subgrid.get_abs(gaxis) {
             let start = OriginZeroLine((tracks.start as i32 + min_line) as i16);
