@@ -899,6 +899,21 @@ fn svg_data_kind(mime: &str, bytes: Arc<Vec<u8>>, options: &usvg::Options, page:
         }, ..Default::default()
     };
     let text = inline_svgs.as_ref().map_or(after_rasters, |entry| entry.0.as_bytes());
+    let env_resolved;
+    let text = if text.windows(4).any(|w| w.eq_ignore_ascii_case(b"env(")) {
+        if let Ok(s) = std::str::from_utf8(text) {
+            if let Some(replaced) = resolve_svg_env_vars(s, &[]) {
+                env_resolved = replaced.into_bytes();
+                env_resolved.as_slice()
+            } else {
+                text
+            }
+        } else {
+            text
+        }
+    } else {
+        text
+    };
     let checked = crate::svg_refs::break_reference_cycles(text);
     let checked_str = std::str::from_utf8(&checked).ok()?;
     let wrapped = wrap_non_scaling_stroke_elements(checked_str);
@@ -1002,9 +1017,104 @@ pub fn prepare_sprite(source: SvgResource, page: &pyro_raster::PageRasters) -> O
 }
 
 #[cfg(feature = "svg")]
-/// pyro: resolves CSS `env(--name, fallback)` expressions in standalone SVG images to their
-/// fallback value when no `link-parameters` are passed (usvg does not understand `env()`).
-fn resolve_svg_env_fallbacks(input: &str) -> Option<String> {
+/// pyro: encodes link parameters into an XML attribute-safe string (`percent(name)=percent(val)&...`).
+pub fn encode_pyro_link_params(params: &style::values::computed::LinkParameters) -> String {
+    use percent_encoding::{NON_ALPHANUMERIC, utf8_percent_encode};
+    params
+        .0
+        .iter()
+        .map(|p| {
+            format!(
+                "{}={}",
+                utf8_percent_encode(&p.name.0.to_string(), NON_ALPHANUMERIC),
+                utf8_percent_encode(&p.value.0, NON_ALPHANUMERIC),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("&")
+}
+
+#[cfg(feature = "svg")]
+fn decode_pyro_link_params(encoded: &str) -> Vec<(String, String)> {
+    encoded
+        .split('&')
+        .filter_map(|pair| {
+            let (k, v) = pair.split_once('=')?;
+            let name = percent_encoding::percent_decode_str(k).decode_utf8().ok()?.into_owned();
+            let val = percent_encoding::percent_decode_str(v).decode_utf8().ok()?.into_owned();
+            name.starts_with("--").then_some((name, val))
+        })
+        .collect()
+}
+
+#[cfg(feature = "svg")]
+/// pyro: splits a URL fragment at `:~:`, returning `(element_fragment, directive_params)`.
+pub fn parse_fragment_directive_params(fragment: &str) -> (Option<&str>, Vec<(String, String)>) {
+    let Some((before, directive)) = fragment.split_once(":~:") else {
+        return (Some(fragment), Vec::new());
+    };
+    let element_fragment = (!before.is_empty()).then_some(before);
+    let mut params = Vec::new();
+    for part in directive.split('&') {
+        let decoded = percent_encoding::percent_decode_str(part).decode_utf8_lossy();
+        let trimmed = decoded.trim();
+        let Some(inner) = trimmed
+            .strip_prefix("param(")
+            .and_then(|s| s.strip_suffix(')'))
+        else {
+            continue;
+        };
+        if let Some((name, val)) = parse_fragment_param_inner(inner) {
+            params.push((name, val));
+        }
+    }
+    (element_fragment, params)
+}
+
+#[cfg(feature = "svg")]
+fn parse_fragment_param_inner(inner: &str) -> Option<(String, String)> {
+    let trimmed = inner.trim();
+    if !trimmed.starts_with("--") {
+        return None;
+    }
+    // Find first top-level ':' or ',' outside parentheses/quotes.
+    let mut depth = 0usize;
+    let mut quote: Option<u8> = None;
+    let mut sep_idx = None;
+    let bytes = trimmed.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if let Some(q) = quote {
+            if b == q && (i == 0 || bytes[i - 1] != b'\\') {
+                quote = None;
+            }
+            continue;
+        }
+        match b {
+            b'"' | b'\'' => quote = Some(b),
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth = depth.saturating_sub(1),
+            b':' | b',' if depth == 0 => {
+                sep_idx = Some(i);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let sep = sep_idx?;
+    let head = trimmed[..sep].trim();
+    let val = trimmed[sep + 1..].trim();
+    // head may be `--name` or `--name <type>`
+    let name = head.split_whitespace().next()?;
+    if !name.starts_with("--") {
+        return None;
+    }
+    Some((name.to_string(), val.to_string()))
+}
+
+#[cfg(feature = "svg")]
+/// pyro: resolves CSS `env(--name[, fallback])` expressions in SVG source using `params`
+/// (last matching entry wins), falling back to `fallback` when present.
+pub(crate) fn resolve_svg_env_vars(input: &str, params: &[(&str, &str)]) -> Option<String> {
     let bytes = input.as_bytes();
     let mut out = String::with_capacity(input.len());
     let mut i = 0;
@@ -1030,10 +1140,28 @@ fn resolve_svg_env_fallbacks(input: &str) -> Option<String> {
                 }
             }
             if depth == 0 {
-                if let Some(c) = comma {
-                    let ident = input[start..c].trim();
-                    if ident.starts_with("--") {
-                        out.push_str(input[c + 1..j].trim());
+                let ident_end = comma.unwrap_or(j);
+                let ident = input[start..ident_end].trim();
+                if ident.starts_with("--") {
+                    if let Some((_, val)) = params.iter().rev().find(|(k, _)| *k == ident) {
+                        if val.eq_ignore_ascii_case("currentcolor") {
+                            // usvg matches `currentColor` case-sensitively.
+                            out.push_str("currentColor");
+                        } else {
+                            out.push_str(val);
+                        }
+                        i = j + 1;
+                        changed = true;
+                        continue;
+                    } else if let Some(c) = comma {
+                        let fallback = input[c + 1..j].trim();
+                        if let Some(resolved_fb) = resolve_svg_env_vars(fallback, params) {
+                            out.push_str(&resolved_fb);
+                        } else if fallback.eq_ignore_ascii_case("currentcolor") {
+                            out.push_str("currentColor");
+                        } else {
+                            out.push_str(fallback);
+                        }
                         i = j + 1;
                         changed = true;
                         continue;
@@ -1048,7 +1176,135 @@ fn resolve_svg_env_fallbacks(input: &str) -> Option<String> {
     changed.then_some(out)
 }
 
+#[cfg(feature = "svg")]
+/// pyro: resolves `<image>` / `<feImage>` elements that carry `pyro-link-params` or `:~:param(...)`
+/// into synthetic `pyro-param-*` SVG resources with `env()` substituted.
+fn bind_param_svg_images(
+    source: &[u8],
+    resources: Option<&SvgResources>,
+    inline_handles: Option<&[(Arc<SvgResource>, Option<RasterConstructor>)]>,
+    inline_prefix: Option<&str>,
+    page: &pyro_raster::PageRasters,
+) -> Result<Option<(String, String, Vec<Arc<SvgResource>>)>, usvg::Error> {
+    if !source.windows(16).any(|w| w == b"pyro-link-params")
+        && !source.windows(9).any(|w| w == b":~:param(")
+    {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(source).map_err(|_| usvg::Error::NotAnUtf8Str)?;
+    let doc = usvg::roxmltree::Document::parse_with_options(
+        text,
+        usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
+    )?;
+    let mut prefix_bytes = [0; 16];
+    getrandom::fill(&mut prefix_bytes).map_err(|_| usvg::Error::ElementsLimitReached)?;
+    let prefix = format!("pyro-param-{:032x}:", u128::from_ne_bytes(prefix_bytes));
+    let mut output = String::new();
+    let mut pos = 0;
+    let mut handles = Vec::new();
+    let mut any = false;
+    for node in doc.descendants().filter(|n| {
+        n.is_element()
+            && matches!(n.tag_name().namespace(), None | Some("http://www.w3.org/2000/svg"))
+            && matches!(n.tag_name().name(), "image" | "feImage")
+    }) {
+        let Some(href_attr) = node.attributes().find(|a| {
+            a.name() == "href" && matches!(a.namespace(), None | Some("http://www.w3.org/1999/xlink"))
+        }) else {
+            continue;
+        };
+        let elem_params = node
+            .attribute("pyro-link-params")
+            .map(decode_pyro_link_params)
+            .unwrap_or_default();
+        let raw_href = href_attr.value();
+        let (base_url, frag_params) = match raw_href.split_once('#') {
+            Some((b, f)) => {
+                let (ef, fp) = parse_fragment_directive_params(f);
+                let _ = ef;
+                (b, fp)
+            }
+            None => (raw_href, Vec::new()),
+        };
+        if elem_params.is_empty() && frag_params.is_empty() {
+            continue;
+        }
+        let range = href_attr.range_value();
+        if range.start < pos {
+            continue;
+        }
+        // Obtain raw bytes for the referenced SVG.
+        let bytes: Option<Vec<u8>> = if let (Some(ip), Some(ih)) = (inline_prefix, inline_handles)
+            && let Some(key) = raw_href.strip_prefix(ip)
+            && let Ok(idx) = key.parse::<usize>()
+        {
+            ih.get(idx).map(|(r, _)| r.bytes.to_vec())
+        } else if let Ok(data_url) = data_url::DataUrl::process(base_url) {
+            let mime = data_url.mime_type();
+            if mime.type_ == "image" && mime.subtype == "svg+xml" {
+                let mut buf = Vec::new();
+                if data_url.decode(|chunk| { buf.extend_from_slice(chunk); Ok::<_, ()>(()) }).is_ok() {
+                    Some(buf)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            let lookup = raw_href.strip_prefix("pyro-unoriented:").unwrap_or(raw_href);
+            resources
+                .and_then(|map| map.read().ok())
+                .and_then(|map| map.get(lookup).or_else(|| map.get(base_url)).cloned())
+                .map(|r| r.bytes.to_vec())
+        };
+        let Some(bytes) = bytes else {
+            continue;
+        };
+        let Ok(svg_text) = std::str::from_utf8(&bytes) else {
+            continue;
+        };
+        let mut merged: Vec<(&str, &str)> = Vec::with_capacity(elem_params.len() + frag_params.len());
+        for (k, v) in &elem_params {
+            merged.push((k.as_str(), v.as_str()));
+        }
+        for (k, v) in &frag_params {
+            merged.push((k.as_str(), v.as_str()));
+        }
+        let resolved = resolve_svg_env_vars(svg_text, &merged);
+        let base_svg = resolved.as_deref().unwrap_or(svg_text);
+        let final_bytes = if node.tag_name().name() == "feImage" {
+            crate::node::svg::with_root_attrs(base_svg, &[("preserveAspectRatio", "none".to_string())])
+                .map(String::into_bytes)
+                .unwrap_or_else(|| base_svg.as_bytes().to_vec())
+        } else {
+            base_svg.as_bytes().to_vec()
+        };
+        let Some(resource) = SvgResource::new(final_bytes, false, page) else {
+            continue;
+        };
+        if !any {
+            output.reserve(text.len());
+            any = true;
+        }
+        output.push_str(&text[pos..range.start]);
+        pos = range.end;
+        use std::fmt::Write;
+        write!(output, "{prefix}{}", handles.len()).unwrap();
+        handles.push(Arc::new(resource));
+    }
+    if !any {
+        return Ok(None);
+    }
+    output.push_str(&text[pos..]);
+    Ok(Some((output, prefix, handles)))
+}
+
 pub fn parse_svg_resources(source: &[u8], resources: Option<&SvgResources>, page: &pyro_raster::PageRasters) -> Result<crate::node::SvgImageData, usvg::Error> {
+    parse_svg_resources_with_params(source, resources, page, &[])
+}
+
+pub fn parse_svg_resources_with_params(source: &[u8], resources: Option<&SvgResources>, page: &pyro_raster::PageRasters, params: &[(&str, &str)]) -> Result<crate::node::SvgImageData, usvg::Error> {
     let expanded;
     let source = if source.starts_with(&[0x1f, 0x8b]) {
         expanded = bounded_svgz(source, page)?;
@@ -1066,7 +1322,7 @@ pub fn parse_svg_resources(source: &[u8], resources: Option<&SvgResources>, page
     // pyro: parsed with the fonts loaded so far (a web font loaded since changes the text).
     let (fontdb, generation) = svg_font_db();
     let resources = resources.filter(|map| !map.read().unwrap().is_empty());
-    let cacheable = resources.is_none() && source.len() <= 65536 && !source.windows(5).any(|text| text.eq_ignore_ascii_case(b"data:")) && !source.starts_with(&[0x1f, 0x8b]);
+    let cacheable = params.is_empty() && resources.is_none() && source.len() <= 65536 && !source.windows(5).any(|text| text.eq_ignore_ascii_case(b"data:")) && !source.starts_with(&[0x1f, 0x8b]);
     use sha2::Digest;
     let cache_key = cacheable.then(|| <[u8; 32]>::from(sha2::Sha256::digest(source)));
     if let Some(key) = &cache_key && let Some((tree, intrinsic_dimensions)) = PARSED.with(|parsed| {
@@ -1075,7 +1331,7 @@ pub fn parse_svg_resources(source: &[u8], resources: Option<&SvgResources>, page
         let tree = tree.upgrade()?;
         (*at == generation && tree.page.same_page(page)).then_some((tree, *dimensions))
     }) {
-        return Ok(crate::node::SvgImageData { tree, intrinsic_dimensions, resources: None, inline_source: None, source: None, foreign_source: None, viewport_dependent: false, density: 1.0 });
+        return Ok(crate::node::SvgImageData { tree, intrinsic_dimensions, resources: None, inline_source: None, source: None, foreign_source: None, fragment_params: Vec::new(), viewport_dependent: false, density: 1.0 });
     }
     let external_images = std::sync::Mutex::new(Vec::new());
     let embedded = std::sync::Mutex::new(Vec::new());
@@ -1083,7 +1339,7 @@ pub fn parse_svg_resources(source: &[u8], resources: Option<&SvgResources>, page
     let env_resolved;
     let source = if source.windows(4).any(|w| w.eq_ignore_ascii_case(b"env(")) {
         if let Ok(text) = std::str::from_utf8(source) {
-            if let Some(replaced) = resolve_svg_env_fallbacks(text) {
+            if let Some(replaced) = resolve_svg_env_vars(text, params) {
                 env_resolved = replaced.into_bytes();
                 env_resolved.as_slice()
             } else {
@@ -1098,7 +1354,15 @@ pub fn parse_svg_resources(source: &[u8], resources: Option<&SvgResources>, page
     let inline = bind_inline_rasters(source, page)?;
     let default_size = svg_root_viewport_size(source).unwrap_or(usvg::Options::default().default_size);
     let after_rasters = inline.as_ref().map_or(source, |entry| entry.0.as_bytes());
-    let inline_svgs = bind_inline_svg_images(after_rasters, default_size);
+    let param_svgs = bind_param_svg_images(
+        after_rasters,
+        resources,
+        inline.as_ref().map(|entry| entry.2.as_slice()),
+        inline.as_ref().map(|entry| entry.1.as_str()),
+        page,
+    )?;
+    let after_params = param_svgs.as_ref().map_or(after_rasters, |entry| entry.0.as_bytes());
+    let inline_svgs = bind_inline_svg_images(after_params, default_size);
     let options = usvg::Options {
         fontdb,
         default_size,
@@ -1112,6 +1376,12 @@ pub fn parse_svg_resources(source: &[u8], resources: Option<&SvgResources>, page
                 Some(kind)
             }),
             resolve_string: Box::new(|href, options| {
+                if let Some((_, prefix, handles)) = &param_svgs
+                    && let Some(key) = href.strip_prefix(prefix.as_str())
+                    && let Some(resource) = key.parse::<usize>().ok().and_then(|idx| handles.get(idx))
+                {
+                    return svg_data_kind("image/svg+xml", resource.bytes.clone(), options, page, &external_images, 0);
+                }
                 if let Some((_, prefix, entries)) = &inline_svgs
                     && let Some(key) = href.strip_prefix(prefix.as_str())
                     && let Some((bytes, size)) = entries.get(key.parse::<usize>().ok()?)
@@ -1156,7 +1426,7 @@ pub fn parse_svg_resources(source: &[u8], resources: Option<&SvgResources>, page
         ..Default::default()
     };
     // pyro: a reference cycle usvg would follow without end (`crate::svg_refs`).
-    let checked = crate::svg_refs::break_reference_cycles(inline_svgs.as_ref().map_or(after_rasters, |entry| entry.0.as_bytes()));
+    let checked = crate::svg_refs::break_reference_cycles(inline_svgs.as_ref().map_or(after_params, |entry| entry.0.as_bytes()));
     // pyro: `feConvolveMatrix divisor="0"` is its default, as in Chromium (`crate::svg_refs`).
     let defaulted = crate::svg_refs::default_zero_divisors(&checked);
     let defaulted = defaulted.as_deref().unwrap_or(&checked);

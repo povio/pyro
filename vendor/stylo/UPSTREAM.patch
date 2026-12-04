@@ -3485,7 +3485,7 @@ diff -ruN a/properties/helpers.mako.rs b/properties/helpers.mako.rs
                  self.${shorthand.sub_properties[i].ident},
 diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 --- a/properties/longhands.toml	2026-11-11 19:55:57
-+++ b/properties/longhands.toml	2026-12-04 10:59:34
++++ b/properties/longhands.toml	2026-12-04 20:57:15
 @@ -105,6 +105,13 @@
  spec = "https://drafts.csswg.org/css-overflow-4/#propdef-line-clamp"
  affects = "layout"
@@ -3651,10 +3651,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/masking.html#ClipRuleProperty"
  affects = "paint"
-@@ -569,6 +625,62 @@
+@@ -567,8 +623,64 @@
+ animation_type = "discrete"
+ ignored_when_colors_disabled = true
  servo_restyle_damage = "repaint"
- affects = "paint"
- 
++affects = "paint"
++
 +[column-rule-inset-cap-start]
 +type = "length::RuleInset"
 +initial = "computed::length::RuleInset::LengthPercentage(computed::LengthPercentage::zero())"
@@ -3695,8 +3697,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial = "computed::length::RuleInset::LengthPercentage(computed::LengthPercentage::zero())"
 +struct = "column"
 +spec = "https://drafts.csswg.org/css-gaps-1/#inset"
-+affects = "paint"
-+
+ affects = "paint"
+ 
 +[row-rule-inset-junction-start]
 +type = "length::RuleInset"
 +initial = "computed::length::RuleInset::LengthPercentage(computed::LengthPercentage::zero())"
@@ -3751,7 +3753,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +initial_specified_value = "specified::BorderSideWidth::medium().into()"
  spec = "https://drafts.csswg.org/css-multicol/#propdef-column-rule-width"
  affects = "layout"
- 
++
 +[column-rule-break]
 +type = "column::RuleBreak"
 +initial = "computed::column::RuleBreak::Normal"
@@ -3815,7 +3817,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +spec = "https://drafts.csswg.org/css-gaps-1/#column-row-rule-style"
 +servo_restyle_damage = "rebuild_box" # pyro: a flex container keeps its lines for its rules (`Node::paints_gap_rules`)
 +affects = "paint"
-+
+ 
 +[row-rule-width]
 +type = "column::RuleWidth"
 +initial = "computed::BorderSideWidth::medium().into()"
@@ -3974,7 +3976,14 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.fxtf.org/filter-effects-1#LightingColorProperty"
  affects = "paint"
  
-@@ -1281,6 +1498,7 @@
+@@ -1274,13 +1491,11 @@
+ animation_type = "discrete"
+ spec = "https://drafts.csswg.org/css-link-params-1/#propdef-link-parameters"
+ affects = "paint"
+-engine = "gecko"
+-gecko_pref = "layout.css.link-parameters.enabled"
+-enabled_in = "chrome"
+ 
  [list-style-image]
  type = "Image"
  initial = "computed::Image::None"
@@ -3982,7 +3991,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "list"
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-lists/#propdef-list-style-image"
-@@ -1300,7 +1518,6 @@
+@@ -1300,7 +1515,6 @@
  type = "url::UrlOrNone"
  initial = "computed::url::UrlOrNone::none()"
  struct = "inherited_svg"
@@ -3990,7 +3999,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1309,7 +1526,6 @@
+@@ -1309,7 +1523,6 @@
  type = "url::UrlOrNone"
  initial = "computed::url::UrlOrNone::none()"
  struct = "inherited_svg"
@@ -3998,7 +4007,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1318,7 +1534,6 @@
+@@ -1318,7 +1531,6 @@
  type = "url::UrlOrNone"
  initial = "computed::url::UrlOrNone::none()"
  struct = "inherited_svg"
@@ -4006,7 +4015,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#VertexMarkerProperties"
  affects = "layout"
-@@ -1427,11 +1642,20 @@
+@@ -1427,11 +1639,20 @@
  spec = "https://drafts.csswg.org/css-images-3/#the-object-position"
  affects = "layout"
  
@@ -4028,7 +4037,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-anchor-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1442,7 +1666,6 @@
+@@ -1442,7 +1663,6 @@
  type = "LengthPercentage"
  initial = "computed::LengthPercentage::zero()"
  struct = "box"
@@ -4036,7 +4045,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-distance-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1462,7 +1685,6 @@
+@@ -1462,7 +1682,6 @@
  type = "OffsetPosition"
  initial = "computed::OffsetPosition::normal()"
  struct = "box"
@@ -4044,7 +4053,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-position-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1473,7 +1695,6 @@
+@@ -1473,7 +1692,6 @@
  type = "OffsetRotate"
  initial = "computed::OffsetRotate::auto()"
  struct = "box"
@@ -4052,7 +4061,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.fxtf.org/motion-1/#offset-rotate-property"
  servo_restyle_damage = "rebuild_box"
-@@ -1488,6 +1709,23 @@
+@@ -1488,6 +1706,23 @@
  servo_restyle_damage = "repaint"
  affects = "paint"
  
@@ -4076,7 +4085,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [order]
  type = "Integer"
  initial = "0"
-@@ -1498,8 +1736,9 @@
+@@ -1498,8 +1733,9 @@
  affects = "layout"
  
  [outline-color]
@@ -4088,7 +4097,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "outline"
  ignored_when_colors_disabled = true
  spec = "https://drafts.csswg.org/css-ui/#propdef-outline-color"
-@@ -1507,8 +1746,9 @@
+@@ -1507,8 +1743,9 @@
  affects = "paint"
  
  [outline-offset]
@@ -4100,7 +4109,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "outline"
  spec = "https://drafts.csswg.org/css-ui/#propdef-outline-offset"
  servo_restyle_damage = "repaint"
-@@ -1536,7 +1776,6 @@
+@@ -1536,7 +1773,6 @@
  type = "OverflowAnchor"
  initial = "computed::OverflowAnchor::Auto"
  struct = "box"
@@ -4108,7 +4117,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  gecko_pref = "layout.css.scroll-anchoring.enabled"
  spec = "https://drafts.csswg.org/css-scroll-anchoring/#exclusion-api"
  animation_type = "discrete"
-@@ -1557,6 +1796,7 @@
+@@ -1557,6 +1793,7 @@
  type = "OverflowClipMargin"
  initial = "computed::OverflowClipMargin::zero()"
  struct = "margin"
@@ -4116,7 +4125,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-overflow/#propdef-overflow-clip-margin"
  affects = "overflow"
  
-@@ -1647,7 +1887,6 @@
+@@ -1647,7 +1884,6 @@
  type = "PageName"
  initial = "computed::PageName::auto()"
  struct = "page"
@@ -4124,7 +4133,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-page-3/#using-named-pages"
  animation_type = "discrete"
  affects = "layout"
-@@ -1656,7 +1895,6 @@
+@@ -1656,7 +1892,6 @@
  type = "PageOrientation"
  initial = "computed::PageOrientation::Upright"
  struct = "page"
@@ -4132,7 +4141,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-page-3/#page-orientation-prop"
  animation_type = "none"
  rule_types_allowed = ["page"]
-@@ -1666,7 +1904,6 @@
+@@ -1666,7 +1901,6 @@
  type = "SVGPaintOrder"
  initial = "computed::SVGPaintOrder::normal()"
  struct = "inherited_svg"
@@ -4140,7 +4149,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/painting.html#PaintOrder"
  affects = "paint"
-@@ -1761,7 +1998,7 @@
+@@ -1761,7 +1995,7 @@
  
  [position-visibility]
  type = "PositionVisibility"
@@ -4149,7 +4158,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  struct = "position"
  servo_pref = "layout.css.anchor-positioning.enabled"
  animation_type = "discrete"
-@@ -1791,7 +2028,6 @@
+@@ -1791,7 +2025,6 @@
  type = "Resize"
  initial = "computed::Resize::None"
  struct = "box"
@@ -4157,7 +4166,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  gecko_ffi_name = "mResize"
  spec = "https://drafts.csswg.org/css-ui/#propdef-resize"
-@@ -1843,7 +2079,6 @@
+@@ -1843,7 +2076,6 @@
  type = "ScrollSnapAlign"
  initial = "computed::ScrollSnapAlign::none()"
  struct = "box"
@@ -4165,7 +4174,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-align"
  animation_type = "discrete"
  affects = "paint"
-@@ -1852,16 +2087,44 @@
+@@ -1852,16 +2084,44 @@
  type = "ScrollSnapStop"
  initial = "computed::ScrollSnapStop::Normal"
  struct = "box"
@@ -4212,7 +4221,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#scroll-snap-type"
  animation_type = "discrete"
  affects = "paint"
-@@ -1932,7 +2195,6 @@
+@@ -1932,7 +2192,6 @@
  type = "ScrollbarGutter"
  initial = "computed::ScrollbarGutter::AUTO"
  struct = "box"
@@ -4220,7 +4229,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-overflow-3/#scrollbar-gutter-property"
  affects = "layout"
-@@ -1941,7 +2203,6 @@
+@@ -1941,7 +2200,6 @@
  type = "Opacity"
  initial = "0.0"
  struct = "box"
@@ -4228,7 +4237,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-shapes/#shape-image-threshold-property"
  affects = "layout"
  
-@@ -1949,7 +2210,6 @@
+@@ -1949,7 +2207,6 @@
  type = "NonNegativeLengthPercentage"
  initial = "computed::NonNegativeLengthPercentage::zero()"
  struct = "box"
@@ -4236,7 +4245,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-shapes/#shape-margin-property"
  affects = "layout"
  
-@@ -1957,7 +2217,6 @@
+@@ -1957,7 +2214,6 @@
  type = "basic_shape::ShapeOutside"
  initial = "generics::basic_shape::ShapeOutside::None"
  struct = "box"
@@ -4244,7 +4253,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-shapes/#shape-outside-property"
  affects = "layout"
  
-@@ -1965,7 +2224,6 @@
+@@ -1965,7 +2221,6 @@
  type = "PageSize"
  initial = "computed::PageSize::auto()"
  struct = "page"
@@ -4252,7 +4261,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-page-3/#page-size-prop"
  animation_type = "none"
  rule_types_allowed = ["page"]
-@@ -1975,7 +2233,6 @@
+@@ -1975,7 +2230,6 @@
  type = "Color"
  initial = "computed::Color::BLACK"
  struct = "svg"
@@ -4260,7 +4269,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/pservers.html#StopColorProperties"
  affects = "paint"
  
-@@ -1983,7 +2240,6 @@
+@@ -1983,7 +2237,6 @@
  type = "Opacity"
  initial = "1.0"
  struct = "svg"
@@ -4268,7 +4277,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/pservers.html#StopOpacityProperty"
  affects = "paint"
  
-@@ -2107,7 +2363,6 @@
+@@ -2107,7 +2360,6 @@
  type = "Transform"
  initial = "generics::transform::Transform::none()"
  struct = "box"
@@ -4276,7 +4285,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  flags = "CAN_ANIMATE_ON_COMPOSITOR SCROLL_LINKED_EFFECTIVE"
  spec = "https://drafts.csswg.org/css-transforms/#propdef-transform"
  servo_restyle_damage = "recalculate_overflow"
-@@ -2117,7 +2372,6 @@
+@@ -2117,7 +2369,6 @@
  type = "TransformBox"
  initial = "computed::TransformBox::ViewBox"
  struct = "box"
@@ -4284,7 +4293,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-transforms/#transform-box"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2150,6 +2404,22 @@
+@@ -2150,8 +2401,24 @@
  vector = { need_index = true }
  animation_type = "none"
  spec = "https://drafts.csswg.org/css-transitions-2/#transition-behavior-property"
@@ -4296,18 +4305,20 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +struct = "ui"
 +animation_type = "normal"
 +spec = "https://open-ui.org/components/interest-invokers.explainer/"
-+affects = ""
-+
+ affects = ""
+ 
 +[interest-delay-end]
 +type = "InterestDelay"
 +initial = "computed::InterestDelay::normal()"
 +struct = "ui"
 +animation_type = "normal"
 +spec = "https://open-ui.org/components/interest-invokers.explainer/"
- affects = ""
- 
++affects = ""
++
  [transition-delay]
-@@ -2272,10 +2542,10 @@
+ type = "Time"
+ initial = "computed::Time::zero()"
+@@ -2272,10 +2539,10 @@
  type = "ScrollAxis"
  initial = "computed::ScrollAxis::default()"
  struct = "ui"
@@ -4319,7 +4330,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#scroll-timeline-axis"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2284,10 +2554,10 @@
+@@ -2284,10 +2551,10 @@
  type = "TimelineName"
  initial = "computed::TimelineName::none()"
  struct = "ui"
@@ -4331,7 +4342,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#scroll-timeline-name"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2296,10 +2566,10 @@
+@@ -2296,10 +2563,10 @@
  type = "ScrollAxis"
  initial = "computed::ScrollAxis::default()"
  struct = "ui"
@@ -4343,7 +4354,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-axis"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2308,10 +2578,10 @@
+@@ -2308,10 +2575,10 @@
  type = "ViewTimelineInset"
  initial = "computed::ViewTimelineInset::default()"
  struct = "ui"
@@ -4355,7 +4366,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-axis"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2320,10 +2590,10 @@
+@@ -2320,10 +2587,10 @@
  type = "TimelineName"
  initial = "computed::TimelineName::none()"
  struct = "ui"
@@ -4367,10 +4378,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/scroll-animations-1/#view-timeline-name"
  rule_types_allowed = ["style"]
  affects = ""
-@@ -2337,6 +2607,26 @@
+@@ -2335,6 +2602,26 @@
+ servo_pref = "layout.css.view-transitions.enabled"
+ animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-view-transitions-2/#view-transition-class-prop"
- affects = ""
- 
++affects = ""
++
 +[view-transition-scope]
 +type = "ViewTransitionScope"
 +initial = "computed::ViewTransitionScope::None"
@@ -4389,12 +4402,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +servo_pref = "layout.css.view-transitions.enabled"
 +animation_type = "discrete"
 +spec = "https://drafts.csswg.org/css-view-transitions-2/#view-transition-group-prop"
-+affects = ""
-+
+ affects = ""
+ 
  [view-transition-name]
- type = "ViewTransitionName"
- initial = "computed::ViewTransitionName::none()"
-@@ -2350,7 +2640,6 @@
+@@ -2350,7 +2637,6 @@
  type = "VectorEffect"
  initial = "computed::VectorEffect::none()"
  struct = "svg"
@@ -4402,7 +4413,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  spec = "https://svgwg.org/svg2-draft/coords.html#VectorEffects"
  affects = "layout"
-@@ -2521,7 +2810,6 @@
+@@ -2521,7 +2807,6 @@
  type = "Color"
  initial = "computed_value::T::currentcolor()"
  struct = "inherited_text"
@@ -4410,7 +4421,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  ignored_when_colors_disabled = true
  spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-color"
  affects = "paint"
-@@ -2530,7 +2818,6 @@
+@@ -2530,7 +2815,6 @@
  type = "LineWidth"
  initial = "app_units::Au(0)"
  struct = "inherited_text"
@@ -4418,10 +4429,12 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://compat.spec.whatwg.org/#the-webkit-text-stroke-width"
  animation_type = "discrete"
  affects = "overflow"
-@@ -2588,6 +2875,56 @@
+@@ -2586,8 +2870,58 @@
+ struct = "inherited_text"
+ spec = "https://drafts.csswg.org/css-text-3/#tab-size-property"
  extra_gecko_aliases = ["-moz-tab-size"]
- affects = "layout"
- 
++affects = "layout"
++
 +[hanging-punctuation]
 +type = "HangingPunctuation"
 +initial = "computed::text::HangingPunctuation::NONE"
@@ -4440,8 +4453,8 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +engine = "servo"
 +spec = "https://drafts.csswg.org/css-text-4/#text-group-align-property"
 +servo_restyle_damage = "rebuild_box"
-+affects = "layout"
-+
+ affects = "layout"
+ 
 +[wrap-inside]
 +type = "WrapInside"
 +initial = "computed::text::WrapInside::Auto"
@@ -4475,7 +4488,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-autospace]
  type = "TextAutospace"
  initial = "computed::text::TextAutospace::NO_AUTOSPACE"
-@@ -2599,6 +2936,28 @@
+@@ -2599,6 +2933,28 @@
  spec = "https://drafts.csswg.org/css-text-4/#text-autospace-property"
  affects = "layout"
  
@@ -4504,7 +4517,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-autospace-size]
  type = "Number"
  initial = "0.125"
-@@ -2635,11 +2994,19 @@
+@@ -2635,11 +2991,19 @@
  type = "TextDecorationSkipInk"
  initial = "computed::TextDecorationSkipInk::Auto"
  struct = "inherited_text"
@@ -4525,7 +4538,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-emphasis-color]
  type = "Color"
  initial = "computed_value::T::currentcolor()"
-@@ -2665,6 +3032,7 @@
+@@ -2665,6 +3029,7 @@
  servo_pref = "layout.css.text-emphasis.enabled"
  animation_type = "discrete"
  spec = "https://drafts.csswg.org/css-text-decor/#propdef-text-emphasis-style"
@@ -4533,7 +4546,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = "overflow"
  
  [text-underline-offset]
-@@ -3171,6 +3539,14 @@
+@@ -3171,6 +3536,14 @@
  boxed = true
  logical_group = "border-radius"
  logical = true
@@ -4548,7 +4561,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = "paint"
  
  [corner-top-left-shape]
-@@ -3383,9 +3759,9 @@
+@@ -3383,9 +3756,9 @@
  type = "MarginTrim"
  initial = "computed::MarginTrim::empty()"
  struct = "margin"
@@ -4559,7 +4572,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-box-4/#propdef-margin-trim"
  affects = "layout"
  
-@@ -3393,7 +3769,6 @@
+@@ -3393,7 +3766,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4567,7 +4580,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-top"
-@@ -3403,7 +3778,6 @@
+@@ -3403,7 +3775,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4575,7 +4588,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-right"
-@@ -3413,7 +3787,6 @@
+@@ -3413,7 +3784,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4583,7 +4596,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-bottom"
-@@ -3423,7 +3796,6 @@
+@@ -3423,7 +3793,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4591,7 +4604,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-margin-left"
-@@ -3433,7 +3805,6 @@
+@@ -3433,7 +3802,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4599,7 +4612,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.4"
-@@ -3444,7 +3815,6 @@
+@@ -3444,7 +3812,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4607,7 +4620,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.5"
-@@ -3455,7 +3825,6 @@
+@@ -3455,7 +3822,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4615,7 +4628,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.6"
-@@ -3466,7 +3835,6 @@
+@@ -3466,7 +3832,6 @@
  type = "Length"
  initial = "computed::Length::zero()"
  struct = "margin"
@@ -4623,7 +4636,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-margin"
  gecko_ffi_name = "mScrollMargin.7"
-@@ -3567,7 +3935,6 @@
+@@ -3567,7 +3932,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4631,7 +4644,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.0"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-top"
-@@ -3577,7 +3944,6 @@
+@@ -3577,7 +3941,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4639,7 +4652,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.1"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-right"
-@@ -3587,7 +3953,6 @@
+@@ -3587,7 +3950,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4647,7 +4660,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.2"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-bottom"
-@@ -3597,7 +3962,6 @@
+@@ -3597,7 +3959,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4655,7 +4668,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.3"
  spec = "https://drafts.csswg.org/css-scroll-snap-1/#propdef-scroll-padding-left"
-@@ -3607,7 +3971,6 @@
+@@ -3607,7 +3968,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4663,7 +4676,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.4"
-@@ -3618,7 +3981,6 @@
+@@ -3618,7 +3978,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4671,7 +4684,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.5"
-@@ -3629,7 +3991,6 @@
+@@ -3629,7 +3988,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4679,7 +4692,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.6"
-@@ -3640,7 +4001,6 @@
+@@ -3640,7 +3998,6 @@
  type = "NonNegativeLengthPercentageOrAuto"
  initial = "computed::NonNegativeLengthPercentageOrAuto::auto()"
  struct = "padding"
@@ -4687,7 +4700,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  logical = true
  logical_group = "scroll-padding"
  gecko_ffi_name = "mScrollPadding.7"
-@@ -3694,6 +4054,7 @@
+@@ -3694,6 +4051,7 @@
  [box-decoration-break]
  struct = "border"
  spec = "https://drafts.csswg.org/css-break/#propdef-box-decoration-break"
@@ -4695,7 +4708,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  animation_type = "discrete"
  affects = "layout"
  type = "BoxDecorationBreak"
-@@ -3730,6 +4091,27 @@
+@@ -3730,6 +4088,27 @@
  type = "TopLayer"
  initial = "computed::TopLayer::None"
  
@@ -4723,7 +4736,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [scroll-behavior]
  struct = "box"
  servo_pref = "layout.css.scroll-behavior.enabled"
-@@ -3770,13 +4152,31 @@
+@@ -3770,12 +4149,30 @@
  
  [column-fill]
  struct = "column"
@@ -4733,7 +4746,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  affects = "layout"
  type = "ColumnFill"
  initial = "computed::ColumnFill::Balance"
- 
++
 +# pyro: css-multicol-2 `column-height` and `column-wrap` (blitz-dom lays them out: multicol.rs).
 +[column-height]
 +type = "length::NonNegativeLengthOrAuto"
@@ -4752,11 +4765,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +servo_pref = "layout.css.columns.enabled"
 +type = "ColumnWrap"
 +initial = "computed::ColumnWrap::Auto"
-+
+ 
  [column-span]
  struct = "column"
- spec = "https://drafts.csswg.org/css-multicol/#propdef-column-span"
-@@ -3845,7 +4245,7 @@
+@@ -3845,7 +4242,7 @@
  
  [math-shift]
  struct = "font"
@@ -4765,7 +4777,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://w3c.github.io/mathml-core/#the-math-shift"
  animation_type = "discrete"
  affects = "layout"
-@@ -3865,6 +4265,15 @@
+@@ -3865,6 +4262,15 @@
  type = "FontSmoothing"
  initial = "computed::FontSmoothing::Auto"
  
@@ -4781,7 +4793,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [visibility]
  struct = "inherited_box"
  spec = "https://drafts.csswg.org/css-box/#propdef-visibility"
-@@ -3873,6 +4282,15 @@
+@@ -3873,6 +4279,15 @@
  type = "Visibility"
  initial = "computed::Visibility::Visible"
  
@@ -4797,7 +4809,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [direction]
  struct = "inherited_box"
  spec = "https://drafts.csswg.org/css-writing-modes/#propdef-direction"
-@@ -3901,9 +4319,9 @@
+@@ -3901,9 +4316,9 @@
  type = "TextOrientation"
  initial = "computed::TextOrientation::Mixed"
  
@@ -4808,7 +4820,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-images/#propdef-image-orientation"
  animation_type = "discrete"
  affects = "layout"
-@@ -3912,7 +4330,6 @@
+@@ -3912,7 +4327,6 @@
  
  [text-anchor]
  struct = "inherited_svg"
@@ -4816,7 +4828,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/text.html#TextAnchorProperty"
  animation_type = "discrete"
  affects = "layout"
-@@ -3921,7 +4338,6 @@
+@@ -3921,7 +4335,6 @@
  
  [color-interpolation]
  struct = "inherited_svg"
@@ -4824,7 +4836,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3930,7 +4346,6 @@
+@@ -3930,7 +4343,6 @@
  
  [color-interpolation-filters]
  struct = "inherited_svg"
@@ -4832,7 +4844,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ColorInterpolationFiltersProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -3939,7 +4354,6 @@
+@@ -3939,7 +4351,6 @@
  
  [shape-rendering]
  struct = "inherited_svg"
@@ -4840,11 +4852,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://svgwg.org/svg2-draft/painting.html#ShapeRenderingProperty"
  animation_type = "discrete"
  affects = "paint"
-@@ -4000,6 +4414,16 @@
- aliases = ["-webkit-text-size-adjust"]
+@@ -4001,6 +4412,16 @@
  type = "TextSizeAdjust"
  initial = "computed::TextSizeAdjust::Auto"
-+
+ 
 +[text-size-adjust]
 +struct = "inherited_text"
 +engine = "servo"
@@ -4854,10 +4865,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +aliases = ["-webkit-text-size-adjust"]
 +type = "TextAdjustment"
 +initial = "computed::TextAdjustment::Auto"
- 
++
  [ruby-align]
  struct = "inherited_text"
-@@ -4010,6 +4434,16 @@
+ servo_pref = "layout.css.ruby.enabled"
+@@ -4010,6 +4431,16 @@
  type = "RubyAlign"
  initial = "computed::RubyAlign::SpaceAround"
  
@@ -4874,11 +4886,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [text-combine-upright]
  struct = "inherited_text"
  servo_pref = "layout.css.text-combine-upright.enabled"
-@@ -4092,6 +4526,17 @@
- servo_restyle_damage = "rebuild_box"
+@@ -4093,6 +4524,17 @@
  type = "BoxSizing"
  initial = "computed::BoxSizing::ContentBox"
-+
+ 
 +# pyro: css-sizing-4 `frame-sizing` (responsive iframes), for Servo: blitz-dom gives an iframe the size of
 +# its embedded document's content (`data-pyro-frame-content-size`, from pyro) on the axis its value names.
 +[frame-sizing]
@@ -4889,10 +4900,11 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +affects = "layout"
 +type = "FrameSizing"
 +initial = "computed::FrameSizing::Auto"
- 
++
  [object-fit]
  struct = "position"
-@@ -4110,6 +4555,61 @@
+ spec = "https://drafts.csswg.org/css-images/#propdef-object-fit"
+@@ -4110,6 +4552,61 @@
  type = "MaskType"
  initial = "computed::MaskType::Luminance"
  
@@ -4954,7 +4966,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [mask-mode]
  struct = "svg"
  servo_pref = "layout.css.masking.enabled"
-@@ -4249,7 +4749,7 @@
+@@ -4249,7 +4746,7 @@
  
  [field-sizing]
  struct = "ui"
@@ -4963,11 +4975,10 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  spec = "https://drafts.csswg.org/css-ui/#field-sizing"
  animation_type = "discrete"
  affects = "layout"
-@@ -4289,7 +4789,62 @@
- aliases = ["-webkit-box-orient"]
+@@ -4290,6 +4787,61 @@
  type = "BoxOrient"
  initial = "computed::BoxOrient::Horizontal"
-+
+ 
 +# pyro: `-webkit-box-orient` for the servo engine (the gecko one is `-moz-box-orient`'s alias):
 +# with `display: -webkit-box` and `-webkit-line-clamp` it makes the legacy line clamp apply
 +# (`StyleAdjuster::adjust_for_webkit_box`).
@@ -5012,7 +5023,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
 +servo_restyle_damage = "rebuild_box"
 +type = "BoxDirection"
 +initial = "computed::BoxDirection::Normal"
- 
++
 +[-webkit-box-flex]
 +struct = "box"
 +engine = "servo"
@@ -5026,7 +5037,7 @@ diff -ruN a/properties/longhands.toml b/properties/longhands.toml
  [-moz-box-pack]
  struct = "xul"
  engine = "gecko"
-@@ -4344,8 +4899,92 @@
+@@ -4344,8 +4896,92 @@
  type = "ScopedName"
  initial = "computed::ScopedName::none()"
  struct = "ui"
@@ -14142,7 +14153,7 @@ diff -ruN a/traversal.rs b/traversal.rs
              let cascade_inputs = ElementCascadeInputs::new_from_element_data(data);
 diff -ruN a/url/mod.rs b/url/mod.rs
 --- a/url/mod.rs	2026-11-11 19:55:57
-+++ b/url/mod.rs	2026-11-23 06:58:46
++++ b/url/mod.rs	2026-12-04 21:00:36
 @@ -4,10 +4,12 @@
  
  //! Common handling for the specified value CSS url() values.
@@ -14187,7 +14198,7 @@ diff -ruN a/url/mod.rs b/url/mod.rs
      }
  
      /// Parse a URL from a string value that is a valid CSS token for a URL,
-@@ -69,3 +88,192 @@
+@@ -69,3 +88,230 @@
          Self::parse_with_cors_mode(context, input, CorsMode::None)
      }
  }
@@ -14261,6 +14272,17 @@ diff -ruN a/url/mod.rs b/url/mod.rs
 +    }
 +}
 +
++/// A `param()` modifier inside a `url()` function (CSS Linked Parameters § 3.2).
++#[derive(Clone, Debug, Deserialize, Eq, Hash, MallocSizeOf, PartialEq, Serialize)]
++pub struct UrlParamModifier {
++    /// Parameter name (a `<dashed-ident>`, including leading `--`).
++    pub name: String,
++    /// Optional `<syntax>` string for typed parameters.
++    pub syntax: Option<String>,
++    /// Parameter value string.
++    pub value: String,
++}
++
 +/// pyro: the request URL modifiers of a `url()` (CSS Values 5 § 4.5.4), each at most once, and
 +/// the URL of the style sheet the `url()` was written in, the referrer of its request whatever
 +/// its mode, as Blink sends it (`CSSImageValue::PrepareFetch`: the sheet for an external sheet,
@@ -14279,6 +14301,9 @@ diff -ruN a/url/mod.rs b/url/mod.rs
 +    pub integrity: Option<String>,
 +    /// `referrer-policy()`
 +    pub referrer_policy: Option<ReferrerPolicyModifier>,
++    /// `param()` link parameter modifiers.
++    #[serde(default)]
++    pub params: Vec<UrlParamModifier>,
 +    /// The URL of the style sheet (for a `<style>` sheet or a `style` attribute, the document's
 +    /// base URL) the `url()` was written in.
 +    #[ignore_malloc_size_of = "Arc"]
@@ -14301,6 +14326,7 @@ diff -ruN a/url/mod.rs b/url/mod.rs
 +            cross_origin: None,
 +            integrity: None,
 +            referrer_policy: None,
++            params: Vec::new(),
 +            referrer: None,
 +        };
 +        let mut any = false;
@@ -14341,6 +14367,16 @@ diff -ruN a/url/mod.rs b/url/mod.rs
 +                        None => Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
 +                    }
 +                })?);
++            } else if name.eq_ignore_ascii_case("param") {
++                if let Some(param) = input.parse_nested_block(|input| {
++                    crate::values::specified::param::parse_param_inner(context, input)
++                })? {
++                    modifiers.params.push(UrlParamModifier {
++                        name: param.name.0.to_string(),
++                        syntax: param.syntax.as_ref().map(|s| s.to_string()),
++                        value: param.value.0.to_string(),
++                    });
++                }
 +            } else {
 +                return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError));
 +            }
@@ -14377,12 +14413,25 @@ diff -ruN a/url/mod.rs b/url/mod.rs
 +            dest.write_str(policy.as_str())?;
 +            dest.write_char(')')?;
 +        }
++        for param in &self.params {
++            dest.write_str(" param(")?;
++            dest.write_str(&param.name)?;
++            if let Some(ref syntax) = param.syntax {
++                dest.write_char(' ')?;
++                dest.write_str(syntax)?;
++            }
++            dest.write_str(": ")?;
++            if !param.value.is_empty() {
++                dest.write_str(&param.value)?;
++            }
++            dest.write_char(')')?;
++        }
 +        Ok(())
 +    }
 +}
 diff -ruN a/url/servo.rs b/url/servo.rs
 --- a/url/servo.rs	2026-11-11 19:55:57
-+++ b/url/servo.rs	2026-11-23 06:58:46
++++ b/url/servo.rs	2026-12-04 20:58:08
 @@ -45,6 +45,10 @@
      /// The resolved value for the url, if valid.
      #[ignore_malloc_size_of = "Arc"]
@@ -14394,7 +14443,7 @@ diff -ruN a/url/servo.rs b/url/servo.rs
  }
  
  impl ToShmem for CssUrl {
-@@ -79,12 +83,40 @@
+@@ -79,12 +83,41 @@
              .then(|| context.url_data.0.join(&serialization))
              .and_then(Result::ok)
              .map(Arc::new);
@@ -14407,6 +14456,7 @@ diff -ruN a/url/servo.rs b/url/servo.rs
 +                cross_origin: None,
 +                integrity: None,
 +                referrer_policy: None,
++                params: Vec::new(),
 +                referrer: Some(context.url_data.0.clone()),
 +            })
 +        });
@@ -14435,7 +14485,7 @@ diff -ruN a/url/servo.rs b/url/servo.rs
      /// Returns true if the URL is definitely invalid. For Servo URLs, we can
      /// use its |resolved| status.
      pub fn is_invalid(&self) -> bool {
-@@ -94,12 +126,8 @@
+@@ -94,12 +127,8 @@
      /// Returns true if this URL looks like a fragment.
      /// See https://drafts.csswg.org/css-values/#local-urls
      ///
@@ -14449,7 +14499,7 @@ diff -ruN a/url/servo.rs b/url/servo.rs
      }
  
      /// Returns the resolved url if it was valid.
-@@ -123,6 +151,7 @@
+@@ -123,6 +152,7 @@
          CssUrl(Arc::new(CssUrlData {
              original: None,
              resolved: Some(url),
@@ -14457,7 +14507,7 @@ diff -ruN a/url/servo.rs b/url/servo.rs
          }))
      }
  
-@@ -134,6 +163,7 @@
+@@ -134,6 +164,7 @@
                  .then(|| ::url::Url::parse(url))
                  .and_then(Result::ok)
                  .map(Arc::new),
@@ -14465,7 +14515,7 @@ diff -ruN a/url/servo.rs b/url/servo.rs
          }))
      }
  }
-@@ -142,7 +172,7 @@
+@@ -142,7 +173,7 @@
      fn eq(&self, other: &Self) -> bool {
          // TODO(emilio): maybe we care about equality of the specified values if
          // present? Seems not.
@@ -14474,7 +14524,7 @@ diff -ruN a/url/servo.rs b/url/servo.rs
      }
  }
  
-@@ -166,6 +196,9 @@
+@@ -166,6 +197,9 @@
  
          dest.write_str("url(")?;
          string.to_css(dest)?;
@@ -14484,26 +14534,45 @@ diff -ruN a/url/servo.rs b/url/servo.rs
          dest.write_char(')')
      }
  }
-@@ -178,9 +211,16 @@
+@@ -178,9 +212,35 @@
  
      // If we can't resolve the URL from the specified one, we fall back to the original
      // but still return it as a ComputedUrl::Invalid
 -    fn to_computed_value(&self, _: &Context) -> Self::ComputedValue {
 +    fn to_computed_value(&self, context: &Context) -> Self::ComputedValue {
++        let computed_modifiers = self.modifiers.as_ref().map(|mods| {
++            if mods.params.iter().any(|p| p.syntax.is_some()) {
++                let mut cloned = (**mods).clone();
++                for param in &mut cloned.params {
++                    if let Some(ref syntax) = param.syntax
++                        && let Some(css) = crate::values::specified::param::compute_typed_param_value(
++                            syntax,
++                            &param.value,
++                            context,
++                        )
++                    {
++                        param.value = css;
++                    }
++                }
++                Arc::new(cloned)
++            } else {
++                mods.clone()
++            }
++        });
 +        if self.is_fragment()
 +            && let Some(document) = context.device().document_url()
 +            && let Some(original) = &self.original
 +            && let Ok(url) = document.join(original)
 +        {
-+            return ComputedUrl::Valid(Arc::new(url), self.modifiers.clone());
++            return ComputedUrl::Valid(Arc::new(url), computed_modifiers);
 +        }
          match self.resolved {
 -            Some(ref url) => ComputedUrl::Valid(url.clone()),
-+            Some(ref url) => ComputedUrl::Valid(url.clone(), self.modifiers.clone()),
++            Some(ref url) => ComputedUrl::Valid(url.clone(), computed_modifiers),
              None => match self.original {
                  Some(ref url) => ComputedUrl::Invalid(url.clone()),
                  None => {
-@@ -192,13 +232,15 @@
+@@ -192,13 +252,15 @@
  
      fn from_computed_value(computed: &ComputedUrl) -> Self {
          let data = match *computed {
@@ -14521,7 +14590,7 @@ diff -ruN a/url/servo.rs b/url/servo.rs
              },
          };
          CssUrl(Arc::new(data))
-@@ -210,18 +252,30 @@
+@@ -210,18 +272,30 @@
  pub enum ComputedUrl {
      /// The `url()` was invalid or it wasn't specified by the user.
      Invalid(#[ignore_malloc_size_of = "Arc"] Arc<String>),
@@ -14555,7 +14624,7 @@ diff -ruN a/url/servo.rs b/url/servo.rs
  }
  
  impl ToCss for ComputedUrl {
-@@ -230,12 +284,17 @@
+@@ -230,12 +304,17 @@
          W: Write,
      {
          let string = match *self {
@@ -22333,6 +22402,273 @@ diff -ruN a/values/specified/number.rs b/values/specified/number.rs
      /// Makes sure this number matches the clamping, or errors otherwise.
      pub fn ensure_clamping_mode(&mut self, clamping_mode: AllowedNumericType) -> Result<(), ()> {
          match self.0.unpack_mut() {
+diff -ruN a/values/specified/param.rs b/values/specified/param.rs
+--- a/values/specified/param.rs	2026-11-11 19:55:57
++++ b/values/specified/param.rs	2026-12-04 21:21:01
+@@ -6,10 +6,16 @@
+ 
+ use crate::custom_properties::VariableValue;
+ use crate::parser::{Parse, ParserContext};
++use crate::properties_and_values::{
++    syntax::Descriptor,
++    value::{AllowComputationallyDependent, ComputedValueComponent, SpecifiedValue, ValueInner},
++};
++use crate::stylesheets::UrlExtraData;
++use crate::values::computed::{Context, ToComputedValue};
+ use crate::values::CssWriter;
+ use crate::values::fmt;
+ use crate::{derives::*, values::DashedIdent};
+-use cssparser::Parser;
++use cssparser::{Parser, Token};
+ use std::fmt::Write;
+ use style_traits::arc_slice::ArcSlice;
+ use style_traits::owned_str::OwnedStr;
+@@ -29,14 +35,13 @@
+ #[repr(transparent)]
+ pub struct LinkParamValue(pub OwnedStr);
+ 
+-/// A single param(--ident, value) entry: https://drafts.csswg.org/css-link-params-1/#funcdef-param
++/// A single param(--ident <syntax>?: value) entry: https://drafts.csswg.org/css-link-params-1/#funcdef-param
+ #[derive(
+     Clone,
+     Debug,
+     MallocSizeOf,
+     PartialEq,
+     SpecifiedValueInfo,
+-    ToComputedValue,
+     ToResolvedValue,
+     ToShmem,
+ )]
+@@ -44,10 +49,34 @@
+ pub struct LinkParam {
+     /// link-parameters' param name, in the form of an <dashed-ident>: https://drafts.csswg.org/css-values-4/#typedef-dashed-ident
+     pub name: DashedIdent,
++    /// Optional <syntax> type for typed parameters (e.g. `<color>`).
++    pub syntax: Option<OwnedStr>,
+     /// link-parameters' value, in the form of a <declaration-value>: https://drafts.csswg.org/css-syntax-3/#typedef-declaration-value
+     pub value: LinkParamValue,
+ }
+ 
++impl ToComputedValue for LinkParam {
++    type ComputedValue = Self;
++
++    fn to_computed_value(&self, context: &Context) -> Self {
++        let Some(ref syntax_str) = self.syntax else {
++            return self.clone();
++        };
++        let Some(css) = compute_typed_param_value(syntax_str, &self.value.0, context) else {
++            return self.clone();
++        };
++        Self {
++            name: self.name.clone(),
++            syntax: self.syntax.clone(),
++            value: LinkParamValue(OwnedStr::from(css)),
++        }
++    }
++
++    fn from_computed_value(computed: &Self) -> Self {
++        computed.clone()
++    }
++}
++
+ /// A struct to hold all specified link-parameters: https://drafts.csswg.org/css-link-params-1/
+ ///
+ /// We treat `none` as an empty slice and vis-versa
+@@ -58,7 +87,6 @@
+     MallocSizeOf,
+     PartialEq,
+     SpecifiedValueInfo,
+-    ToComputedValue,
+     ToCss,
+     ToResolvedValue,
+     ToShmem,
+@@ -74,6 +102,26 @@
+     pub ArcSlice<LinkParam>,
+ );
+ 
++impl ToComputedValue for LinkParameters {
++    type ComputedValue = Self;
++
++    fn to_computed_value(&self, context: &Context) -> Self {
++        if !self.0.iter().any(|p| p.syntax.is_some()) {
++            return self.clone();
++        }
++        let computed: Vec<LinkParam> = self
++            .0
++            .iter()
++            .map(|p| p.to_computed_value(context))
++            .collect();
++        Self(crate::ArcSlice::from_iter(computed.into_iter()))
++    }
++
++    fn from_computed_value(computed: &Self) -> Self {
++        computed.clone()
++    }
++}
++
+ impl LinkParameters {
+     /// Returns the `none` value.
+     pub fn none() -> Self {
+@@ -81,25 +129,133 @@
+     }
+ }
+ 
++/// Computes a typed parameter's value against `context`, returning the serialized CSS value
++/// if `syntax_str` is a valid non-universal syntax descriptor and `value_str` parses under it.
++pub fn compute_typed_param_value(
++    syntax_str: &str,
++    value_str: &str,
++    context: &Context,
++) -> Option<String> {
++    let descriptor = Descriptor::from_str(syntax_str, false).ok()?;
++    if descriptor.is_universal() {
++        return None;
++    }
++    #[cfg(feature = "servo")]
++    let url_data = UrlExtraData(servo_arc::Arc::new(
++        context
++            .device()
++            .document_url()
++            .cloned()
++            .unwrap_or_else(|| url::Url::parse("about:blank").unwrap()),
++    ));
++    #[cfg(feature = "gecko")]
++    let url_data = UrlExtraData::dummy();
++    let mut parser = Parser::new(value_str);
++    let specified = SpecifiedValue::parse(
++        &mut parser,
++        &descriptor,
++        &url_data,
++        AllowComputationallyDependent::Yes,
++        Default::default(),
++        None,
++    )
++    .ok()?;
++    let mut computed = specified.to_computed_value(context);
++    let current_color = context.style().get_inherited_text().color;
++    match &mut computed.v {
++        ValueInner::Component(ComputedValueComponent::Color(c)) => {
++            if matches!(c, crate::values::computed::Color::CurrentColor) {
++                // Defer `currentcolor` to paint time when the element's own `color` is finalized.
++                return None;
++            }
++            let abs = c.resolve_to_absolute(&current_color);
++            return Some(abs.to_css_string());
++        }
++        ValueInner::List(list) => {
++            for item in list.components.iter_mut() {
++                if let ComputedValueComponent::Color(c) = item {
++                    *c = crate::values::computed::Color::Absolute(
++                        c.resolve_to_absolute(&current_color),
++                    );
++                }
++            }
++        }
++        _ => {}
++    }
++    Some(computed.to_css_string())
++}
++
++/// Parses the inside of a `param(...)` function. Returns `Ok(None)` if a typed value
++/// fails validation against its declared `<syntax>` (invalidating only that parameter).
++pub fn parse_param_inner(
++    context: &ParserContext,
++    input: &mut Parser,
++) -> Result<Option<LinkParam>, ParseError> {
++    let name = DashedIdent::parse(context, input)?;
++    let mut syntax = None;
++    if input.try_parse(|i| i.expect_colon()).is_err()
++        && input.try_parse(|i| i.expect_comma()).is_err()
++    {
++        let start = input.position();
++        loop {
++            match input.next() {
++                Ok(Token::Colon) | Ok(Token::Comma) => break,
++                Ok(_) => continue,
++                Err(e) => return Err(e.into()),
++            }
++        }
++        // `slice_from(start)` includes the trailing `:` or `,` token; strip the last byte.
++        let raw = input.slice_from(start);
++        let syntax_slice = raw[..raw.len().saturating_sub(1)].trim();
++        let descriptor = Descriptor::from_str(syntax_slice, false).map_err(|err| {
++            ParseError::custom(style_traits::StyleParseErrorKind::PropertySyntaxField(err))
++        })?;
++        if !descriptor.is_universal() && !syntax_slice.is_empty() {
++            syntax = Some((descriptor, OwnedStr::from(syntax_slice.to_string())));
++        }
++    }
++
++    let value_str = if input.is_exhausted() {
++        String::new()
++    } else {
++        VariableValue::parse(context, input)?.css
++    };
++
++    if let Some((ref descriptor, _)) = syntax {
++        let mut p = Parser::new(&value_str);
++        if SpecifiedValue::parse_with_context(context, &mut p, descriptor).is_err() {
++            return Ok(None);
++        }
++    }
++
++    Ok(Some(LinkParam {
++        name,
++        syntax: syntax.map(|(_, s)| s),
++        value: LinkParamValue(OwnedStr::from(value_str)),
++    }))
++}
++
++/// Parses a single `param(...)` function. Returns `Ok(None)` if a typed value
++/// fails validation against its declared `<syntax>` (invalidating only that parameter).
++pub fn parse_single_param(
++    context: &ParserContext,
++    input: &mut Parser,
++) -> Result<Option<LinkParam>, ParseError> {
++    input.expect_function_matching("param")?;
++    input.parse_nested_block(|input| parse_param_inner(context, input))
++}
++
+ impl Parse for LinkParameters {
+     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+         if input.try_parse(|i| i.expect_ident_matching("none")).is_ok() {
+             return Ok(Self::none());
+         }
+ 
+-        let params = input.parse_comma_separated(|input| {
+-            input.expect_function_matching("param")?;
+-            input.parse_nested_block(|input| {
+-                let name = DashedIdent::parse(context, input)?;
+-                input.expect_comma()?;
+-                // if a comma exists then parse it and set value as specified, even if no value provided
+-                // need to handle url references properly https://bugzilla.mozilla.org/show_bug.cgi?id=2028998
+-                let parsed = VariableValue::parse(context, input)?;
+-                let value = LinkParamValue(OwnedStr::from(parsed.css));
+-                Ok(LinkParam { name, value })
+-            })
+-        })?;
+-
++        let params: Vec<LinkParam> = input
++            .parse_comma_separated(|input| parse_single_param(context, input))?
++            .into_iter()
++            .flatten()
++            .collect();
+         Ok(Self(crate::ArcSlice::from_iter(params.into_iter())))
+     }
+ }
+@@ -111,7 +267,11 @@
+     {
+         dest.write_str("param(")?;
+         self.name.to_css(dest)?;
+-        dest.write_str(", ")?;
++        if let Some(ref syntax) = self.syntax {
++            dest.write_char(' ')?;
++            dest.write_str(syntax)?;
++        }
++        dest.write_str(": ")?;
+         if !self.value.0.is_empty() {
+             // Don't use to_css, instead write the raw CSS value without extra quoting.
+             dest.write_str(&self.value.0)?;
 diff -ruN a/values/specified/position.rs b/values/specified/position.rs
 --- a/values/specified/position.rs	2026-11-11 19:55:57
 +++ b/values/specified/position.rs	2026-12-04 11:09:12

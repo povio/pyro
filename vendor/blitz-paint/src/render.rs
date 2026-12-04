@@ -8673,6 +8673,19 @@ impl ElementCx<'_, '_> {
         if self.context.privacy.is_some() && blitz_dom::net::is_opaque_image(blitz_dom::net::svg_image_key(svg)) {
             return;
         }
+        // pyro: `link-parameters` CSS property and URL fragment `#:~:param(...)` parameters.
+        let parameterized;
+        let svg = match svg.for_link_parameters(
+            &self.style.get_ui().link_parameters,
+            None,
+            Some(&self.style.clone_color()),
+        ) {
+            Some(p) => {
+                parameterized = p;
+                &parameterized
+            }
+            None => svg,
+        };
         // pyro: its `prefers-color-scheme` blocks and `light-dark()` colours follow this element's
         // used colour scheme (blitz-dom `SvgImageData::for_color_scheme`).
         let schemed;

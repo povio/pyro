@@ -1330,7 +1330,7 @@ impl ImageHandler {
                 Ok(svg) => {
                     let mut svg = svg.for_url(&bytes, url);
                     const MAX_KEPT_SOURCE: usize = 256 << 10;
-                    if bytes.len() <= MAX_KEPT_SOURCE {
+                    if svg.source.is_none() && bytes.len() <= MAX_KEPT_SOURCE {
                         svg.source = crate::util::SvgSource::copy(&bytes, &self.budget);
                     }
                     // pyro: one with a `<foreignObject>` is drawn as a document of its own

@@ -1571,6 +1571,10 @@ impl BaseDocument {
         );
         if did_change {
             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+            #[cfg(feature = "svg")]
+            if node.element_data().is_some_and(|e| e.name.ns == markup5ever::ns!(svg)) {
+                self.damage_inline_svg_root(node_id);
+            }
         }
     }
 
@@ -1583,6 +1587,10 @@ impl BaseDocument {
         );
         if did_change {
             node.set_restyle_hint(RestyleHint::RESTYLE_STYLE_ATTRIBUTE);
+            #[cfg(feature = "svg")]
+            if node.element_data().is_some_and(|e| e.name.ns == markup5ever::ns!(svg)) {
+                self.damage_inline_svg_root(node_id);
+            }
         }
     }
 

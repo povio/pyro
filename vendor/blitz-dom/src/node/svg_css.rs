@@ -2362,6 +2362,50 @@ impl<'a> Writer<'a> {
             };
             self.write_attr(&attr.name, &attr.value, attr_cc);
         }
+        if is_svg && matches!(tag, "image" | "feImage") {
+            let mut lp = styles
+                .as_ref()
+                .map(|s| s.get_ui().link_parameters.clone())
+                .filter(|lp| !lp.0.is_empty());
+            if lp.is_none()
+                && let (Some(style_lock), Some(guard)) = (&data.style_attribute, &self.guard)
+            {
+                let block = style_lock.read_with(guard);
+                for decl in block.declarations() {
+                    if let style::properties::PropertyDeclaration::LinkParameters(val) = decl
+                        && !val.0.is_empty()
+                    {
+                        lp = Some(val.clone());
+                    }
+                }
+            }
+            if lp.is_none()
+                && let Some(inline_style) = data.inline_declarations()
+                && inline_style.contains("link-parameters")
+            {
+                let url = style::stylesheets::UrlExtraData(style::servo_arc::Arc::new(
+                    url::Url::parse("about:blank").unwrap(),
+                ));
+                let block = style::properties::parse_style_attribute(
+                    inline_style,
+                    &url,
+                    None,
+                    style::context::QuirksMode::NoQuirks,
+                    style::stylesheets::CssRuleType::Style,
+                );
+                for decl in block.declarations() {
+                    if let style::properties::PropertyDeclaration::LinkParameters(val) = decl
+                        && !val.0.is_empty()
+                    {
+                        lp = Some(val.clone());
+                    }
+                }
+            }
+            if let Some(lp) = lp {
+                let encoded = crate::util::encode_pyro_link_params(&lp);
+                let _ = write!(self.out, " pyro-link-params=\"{encoded}\"");
+            }
+        }
         if let Some(id) = &text_path {
             let _ = write!(self.out, " href=\"#{id}\"");
         }
