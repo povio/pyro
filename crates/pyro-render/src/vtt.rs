@@ -21,7 +21,6 @@ struct Payload {
 #[serde(rename_all = "camelCase")]
 struct Cue {
     #[serde(default)]
-    #[allow(dead_code)]
     id: String,
     #[serde(default)]
     vertical: String,
@@ -41,6 +40,8 @@ struct Cue {
     align: String,
     #[serde(default)]
     text: String,
+    #[serde(default)]
+    language: String,
     #[serde(default)]
     region: Option<Region>,
 }
@@ -84,6 +85,7 @@ pub(crate) fn build_overlay(
     snap: &crate::Snapshot,
     doc_css: &[String],
     container_css: &str,
+    media_props: &[(&'static str, String)],
     font_ctx: parley::FontContext,
     fetcher: &std::sync::Arc<dyn crate::Fetcher>,
     resources: &mut crate::net::ResourceCache,
@@ -97,21 +99,22 @@ pub(crate) fn build_overlay(
         return None;
     }
 
-    let font_size_px = f64::from(video_height) * 0.05;
+    let font_size_px = f64::from(video_width.min(video_height)) * 0.05;
 
-    // 1. Collect @font-face rules and translated ::cue / ::cue(...) rules from document CSS.
+    // 1. Collect @font-face / @keyframes rules and translated ::cue / ::cue-region rules from document CSS.
     let mut font_faces = String::new();
     let mut author_cue_css = String::new();
     for sheet in doc_css {
-        extract_font_faces(sheet, &mut font_faces);
-        rewrite_cue_stylesheet(sheet, false, &mut author_cue_css);
+        extract_at_rules(sheet, &mut font_faces);
+        rewrite_cue_stylesheet(sheet, false, media_props, &mut author_cue_css);
     }
 
     // 2. Collect embedded WebVTT STYLE blocks (placed after author stylesheets so they win
-    //    cascade priority per WebVTT § 7.2, with @import blocked).
+    //    cascade priority per WebVTT § 7.2, with @import and external URLs blocked).
     let mut embedded_cue_css = String::new();
     for block in &payload.styles {
-        rewrite_cue_stylesheet(block, true, &mut embedded_cue_css);
+        extract_at_rules(block, &mut font_faces);
+        rewrite_cue_stylesheet(block, true, media_props, &mut embedded_cue_css);
     }
 
     // 3. Build cue HTML body (grouping cues by region when a region is attached).
@@ -141,15 +144,22 @@ pub(crate) fn build_overlay(
         let region_height_px = f64::from(r.lines) * font_size_px;
         let top_px = (r.viewport_anchor_y / 100.0) * f64::from(video_height)
             - (r.region_anchor_y / 100.0) * region_height_px;
+        let mut region_id_attr = String::new();
+        if !r.id.is_empty() {
+            region_id_attr.push_str(" id=\"");
+            escape_html(&r.id, &mut region_id_attr);
+            region_id_attr.push('"');
+        }
         body.push_str(&format!(
-            "<div class=\"vtt-region\" style=\"left:{left:.4}%;top:{top_px:.4}px;width:{:.4}%;height:{region_height_px:.4}px;\">",
+            "<div{region_id_attr} class=\"vtt-region\" style=\"left:{left:.4}%;top:{top_px:.4}px;width:{:.4}%;height:{region_height_px:.4}px;\">",
             r.width
         ));
         for cue in cues {
             let align_css = css_text_align(&cue.align);
             let inner = cue_text_to_html(&cue.text, payload.current_time);
+            let cue_attrs = cue_root_attrs(cue);
             body.push_str(&format!(
-                "<div class=\"vtt-region-child\" style=\"text-align:{align_css};\"><span class=\"vtt-cue\" data-vtt-root=\"1\">{inner}</span></div>"
+                "<div class=\"vtt-region-child\" style=\"text-align:{align_css};\"><span class=\"vtt-cue\" data-vtt-root=\"1\"{cue_attrs}>{inner}</span></div>"
             ));
         }
         body.push_str("</div>");
@@ -271,8 +281,9 @@ pub(crate) fn build_overlay(
         }
 
         let inner = cue_text_to_html(&cue.text, payload.current_time);
+        let cue_attrs = cue_root_attrs(cue);
         body.push_str(&format!(
-            "<div id=\"vtt-cue-{idx}\" class=\"vtt-cue-box\" style=\"{style}\"><span class=\"vtt-cue\" data-vtt-root=\"1\">{inner}</span></div>"
+            "<div id=\"vtt-cue-{idx}\" class=\"vtt-cue-box\" style=\"{style}\"><span class=\"vtt-cue\" data-vtt-root=\"1\"{cue_attrs}>{inner}</span></div>"
         ));
     }
 
@@ -283,7 +294,7 @@ pub(crate) fn build_overlay(
         body{{{container_css}}}\
         .vtt-cue-box{{position:absolute;unicode-bidi:plaintext;overflow-wrap:break-word;text-wrap:balance;font-family:sans-serif;font-size:{font_size_px:.4}px;white-space:pre-line;}}\
         .vtt-cue{{color:rgba(255,255,255,1);background-color:rgba(0,0,0,0.8);white-space:pre-line;}}\
-        .vtt-region{{position:absolute;writing-mode:horizontal-tb;overflow-wrap:break-word;font-family:sans-serif;font-size:{font_size_px:.4}px;color:rgba(255,255,255,1);overflow:hidden;min-height:0;display:inline-flex;flex-flow:column;justify-content:flex-end;}}\
+        .vtt-region{{position:absolute;writing-mode:horizontal-tb;overflow-wrap:break-word;font-family:sans-serif;font-size:{font_size_px:.4}px;color:rgba(255,255,255,1);white-space:pre-line;overflow:hidden;min-height:0;display:inline-flex;flex-flow:column;justify-content:flex-end;}}\
         .vtt-region-child{{position:relative;unicode-bidi:plaintext;width:auto;text-align:center;}}\
         b{{font-weight:bold;}}i{{font-style:italic;}}u{{text-decoration:underline;}}\
         ruby{{display:ruby;}}rt{{display:ruby-text;font-size:50%;}}\
@@ -306,16 +317,31 @@ pub(crate) fn build_overlay(
     };
     let mut doc = blitz_html::HtmlDocument::from_html(&html, config).into_inner();
     let _ = bridge.settle(&mut doc, std::time::Instant::now() + fetch_timeout, std::time::Duration::ZERO, false);
-    if free_cues.len() > 1 {
-        adjust_snap_to_lines_cues(&mut doc, &free_cues, &cue_base_styles, video_height as f32, font_size_px as f32);
+    if !free_cues.is_empty() {
+        adjust_cues(&mut doc, &free_cues, &cue_base_styles, video_height as f32, font_size_px as f32);
     }
     doc.ensure_paint_tree();
     Some(Box::new(doc))
 }
 
-/// WebVTT § 6.1 step 10.12: post-layout line stepping, overlap avoidance, and out-of-bounds
-/// suppression for `snap-to-lines` cues using each cue's actual laid-out line height and box size.
-fn adjust_snap_to_lines_cues(
+fn cue_root_attrs(cue: &Cue) -> String {
+    let mut attrs = String::new();
+    if !cue.id.is_empty() {
+        attrs.push_str(" id=\"");
+        escape_html(&cue.id, &mut attrs);
+        attrs.push('"');
+    }
+    if !cue.language.is_empty() {
+        attrs.push_str(" lang=\"");
+        escape_html(&cue.language, &mut attrs);
+        attrs.push('"');
+    }
+    attrs
+}
+
+/// WebVTT § 6.1 step 10.12: post-layout line stepping, overlap avoidance, viewport clamping, and
+/// out-of-bounds suppression for both `snap-to-lines` and percentage-positioned cues.
+fn adjust_cues(
     doc: &mut BaseDocument,
     free_cues: &[&Cue],
     base_styles: &[String],
@@ -339,31 +365,49 @@ fn adjust_snap_to_lines_cues(
         let h = layout.size.height;
 
         let is_vertical = cue.vertical == "rl" || cue.vertical == "lr";
-        if is_vertical || !cue.snap_to_lines || h <= 0.0 {
+        if is_vertical || h <= 0.0 {
             placed.push((x, orig_y, w, h));
             continue;
         }
 
-        let first_line_h = node
-            .element_data()
-            .and_then(|e| e.inline_layout_data.as_ref())
-            .and_then(|il| il.layout.lines().next())
-            .map(|line| line.metrics().line_height)
-            .filter(|&lh| lh > 0.0)
-            .unwrap_or(if h > 0.0 { h } else { fallback_step });
-        let step = first_line_h.max(1.0);
-
-        let (init_y, step_dir) = match cue.line.as_f64() {
-            Some(n) if n >= 0.0 => ((n as f32) * step, step),
-            Some(n) => (video_height - h - ((-1.0 - n) as f32) * step, -step),
-            None => (video_height - h, -step),
-        };
+        if h > video_height + 0.5 {
+            let mut style = base_styles[idx].clone();
+            style.push_str("display:none;");
+            updates.push((node_id, style));
+            continue;
+        }
 
         let fits = |cy: f32| cy >= -0.5 && cy + h <= video_height + 0.5;
         let overlaps = |cy: f32| {
             placed.iter().any(|&(px, py, pw, ph)| {
                 x < px + pw - 0.5 && x + w > px + 0.5 && cy < py + ph - 0.5 && cy + h > py + 0.5
             })
+        };
+
+        let (init_y, step_dir) = if cue.snap_to_lines {
+            let first_line_h = node
+                .element_data()
+                .and_then(|e| e.inline_layout_data.as_ref())
+                .and_then(|il| il.layout.lines().next())
+                .map(|line| line.metrics().line_height)
+                .filter(|&lh| lh > 0.0)
+                .unwrap_or(if h > 0.0 { h } else { fallback_step });
+            let step = first_line_h.max(1.0);
+            match cue.line.as_f64() {
+                Some(n) if n >= 0.0 => ((n as f32) * step, step),
+                Some(n) => (video_height - h - ((-1.0 - n) as f32) * step, -step),
+                None => (video_height - h, -step),
+            }
+        } else {
+            let pct = cue.line.as_f64().unwrap_or(100.0).clamp(0.0, 100.0) as f32;
+            let raw_y = match cue.line_align.as_str() {
+                "center" => (pct / 100.0) * video_height - h * 0.5,
+                "end" => (pct / 100.0) * video_height - h,
+                _ => (pct / 100.0) * video_height,
+            };
+            let clamped = raw_y.clamp(0.0, (video_height - h).max(0.0));
+            let step = (video_height / 100.0).max(1.0);
+            (clamped, step)
         };
 
         let mut chosen: Option<f32> = None;
@@ -401,13 +445,10 @@ fn adjust_snap_to_lines_cues(
                     updates.push((node_id, style));
                 }
             }
-            None if !placed.is_empty() => {
+            None => {
                 let mut style = base_styles[idx].clone();
                 style.push_str("display:none;");
                 updates.push((node_id, style));
-            }
-            None => {
-                placed.push((x, orig_y, w, h));
             }
         }
     }
@@ -607,30 +648,48 @@ fn escape_html(s: &str, out: &mut String) {
     }
 }
 
-/// Extracts `@font-face { ... }` rules from a stylesheet so fonts like Ahem work in the overlay.
-fn extract_font_faces(css: &str, out: &mut String) {
+/// Extracts `@font-face { ... }` and `@keyframes { ... }` rules from a stylesheet.
+fn extract_at_rules(css: &str, out: &mut String) {
     let clean = strip_css_comments(css);
     let lower = clean.to_ascii_lowercase();
-    let mut pos = 0usize;
-    while let Some(rel) = lower[pos..].find("@font-face") {
-        let start = pos + rel;
-        let Some(brace_rel) = clean[start..].find('{') else { break };
-        let body_start = start + brace_rel + 1;
-        let Some(end) = find_matching_brace(&clean, body_start) else { break };
-        out.push_str(&clean[start..=end]);
-        out.push('\n');
-        pos = end + 1;
+    for kw in ["@font-face", "@keyframes", "@-webkit-keyframes"] {
+        let mut pos = 0usize;
+        while let Some(rel) = lower[pos..].find(kw) {
+            let start = pos + rel;
+            let Some(brace_rel) = clean[start..].find('{') else { break };
+            let body_start = start + brace_rel + 1;
+            let end = find_matching_brace(&clean, body_start).unwrap_or(clean.len());
+            if end < clean.len() {
+                out.push_str(&clean[start..=end]);
+            } else {
+                out.push_str(&clean[start..]);
+                out.push('}');
+            }
+            out.push('\n');
+            pos = end.saturating_add(1).min(clean.len());
+        }
     }
 }
 
-/// Rewrites `::cue` and `::cue(...)` rules from a CSS stylesheet into rules matching our overlay
-/// DOM, filtering declarations to WebVTT-allowed properties and blocking `@import` in embedded CSS.
-fn rewrite_cue_stylesheet(css: &str, embedded: bool, out: &mut String) {
+/// Rewrites `::cue`, `::cue(...)`, `::cue-region`, and `::cue-region(...)` rules from a CSS
+/// stylesheet into rules matching our overlay DOM, filtering declarations to WebVTT-allowed
+/// properties and blocking `@import` and external URLs in embedded CSS.
+fn rewrite_cue_stylesheet(
+    css: &str,
+    embedded: bool,
+    media_props: &[(&'static str, String)],
+    out: &mut String,
+) {
     let clean = strip_css_comments(css);
-    rewrite_block(&clean, embedded, out);
+    rewrite_block(&clean, embedded, media_props, out);
 }
 
-fn rewrite_block(css: &str, embedded: bool, out: &mut String) {
+fn rewrite_block(
+    css: &str,
+    embedded: bool,
+    media_props: &[(&'static str, String)],
+    out: &mut String,
+) {
     let bytes = css.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
@@ -666,8 +725,6 @@ fn rewrite_block(css: &str, embedded: bool, out: &mut String) {
             }
             let prelude = css[start..i].trim();
             if bytes[i] == b';' {
-                // Statement at-rule (@import, @namespace, @layer a, b;): preserve @layer order
-                // declarations, block @import in embedded styles.
                 let lower = prelude.to_ascii_lowercase();
                 if lower.starts_with("@layer") {
                     out.push_str(prelude);
@@ -677,12 +734,12 @@ fn rewrite_block(css: &str, embedded: bool, out: &mut String) {
                 continue;
             }
             // Block at-rule `{ ... }`.
-            let Some(end) = find_matching_brace(css, i + 1) else { break };
+            let end = find_matching_brace(css, i + 1).unwrap_or(css.len());
             let inner = &css[i + 1..end];
             let lower = prelude.to_ascii_lowercase();
             if lower.starts_with("@layer") {
                 let mut sub = String::new();
-                rewrite_block(inner, embedded, &mut sub);
+                rewrite_block(inner, embedded, media_props, &mut sub);
                 if !sub.is_empty() {
                     if embedded {
                         out.push_str(prelude);
@@ -690,15 +747,12 @@ fn rewrite_block(css: &str, embedded: bool, out: &mut String) {
                         out.push_str(&sub);
                         out.push_str("}\n");
                     } else {
-                        // Flatten author @layer blocks so embedded WebVTT STYLE !important rules
-                        // always take cascade precedence over author !important rules regardless
-                        // of layers (WebVTT § 7.2 / CSS Cascade 5).
                         out.push_str(&sub);
                     }
                 }
             } else if lower.starts_with("@media") || lower.starts_with("@supports") || lower.starts_with("@container") {
                 let mut sub = String::new();
-                rewrite_block(inner, embedded, &mut sub);
+                rewrite_block(inner, embedded, media_props, &mut sub);
                 if !sub.is_empty() {
                     out.push_str(prelude);
                     out.push_str(" {\n");
@@ -706,7 +760,7 @@ fn rewrite_block(css: &str, embedded: bool, out: &mut String) {
                     out.push_str("}\n");
                 }
             }
-            i = end + 1;
+            i = (end + 1).min(css.len());
             continue;
         }
 
@@ -739,32 +793,32 @@ fn rewrite_block(css: &str, embedded: bool, out: &mut String) {
             break;
         }
         let selector_list = css[sel_start..i].trim();
-        let Some(end) = find_matching_brace(css, i + 1) else { break };
+        let end = find_matching_brace(css, i + 1).unwrap_or(css.len());
         let decls = &css[i + 1..end];
-        i = end + 1;
+        i = (end + 1).min(css.len());
 
-        if !selector_list.to_ascii_lowercase().contains("::cue") {
+        let lower_list = selector_list.to_ascii_lowercase();
+        if !lower_list.contains("::cue") {
             continue;
         }
 
         let mut plain_cue_selectors = Vec::new();
+        let mut func_root_selectors = Vec::new();
         let mut func_cue_selectors = Vec::new();
-        let mut rewritten_box_selectors = Vec::new();
+        let mut region_selectors = Vec::new();
         for sel in split_top_level_commas(selector_list) {
-            if let Some((cue_sel, is_plain_cue)) = rewrite_cue_selector(sel.trim()) {
-                if is_plain_cue {
-                    plain_cue_selectors.push(cue_sel);
-                    rewritten_box_selectors.push(".vtt-cue-box".to_owned());
-                } else {
-                    func_cue_selectors.push(cue_sel);
-                }
+            match rewrite_cue_selector(sel.trim(), embedded) {
+                Some(CueSelectorTarget::PlainCue(s)) => plain_cue_selectors.push(s),
+                Some(CueSelectorTarget::FuncRoot(s)) => func_root_selectors.push(s),
+                Some(CueSelectorTarget::FuncCue(s)) => func_cue_selectors.push(s),
+                Some(CueSelectorTarget::Region(s)) => region_selectors.push(s),
+                None => {}
             }
         }
         if !plain_cue_selectors.is_empty() {
-            let (cue_decls, box_decls) = filter_vtt_declarations(decls, false);
-            if !rewritten_box_selectors.is_empty() && !box_decls.is_empty() {
-                out.push_str(&rewritten_box_selectors.join(", "));
-                out.push_str(" { ");
+            let (cue_decls, box_decls) = filter_vtt_declarations(decls, false, true, embedded, media_props);
+            if !box_decls.is_empty() {
+                out.push_str(".vtt-cue-box, .vtt-region-child { ");
                 out.push_str(&box_decls);
                 out.push_str(" }\n");
             }
@@ -775,10 +829,24 @@ fn rewrite_block(css: &str, embedded: bool, out: &mut String) {
                 out.push_str(" }\n");
             }
         }
-        if !func_cue_selectors.is_empty() {
-            let (cue_decls, box_decls) = filter_vtt_declarations(decls, true);
+        if !func_root_selectors.is_empty() {
+            let (cue_decls, box_decls) = filter_vtt_declarations(decls, true, true, embedded, media_props);
             if !box_decls.is_empty() {
-                out.push_str(".vtt-cue-box { ");
+                out.push_str(".vtt-cue-box, .vtt-region-child { ");
+                out.push_str(&box_decls);
+                out.push_str(" }\n");
+            }
+            if !cue_decls.is_empty() {
+                out.push_str(&func_root_selectors.join(", "));
+                out.push_str(" { ");
+                out.push_str(&cue_decls);
+                out.push_str(" }\n");
+            }
+        }
+        if !func_cue_selectors.is_empty() {
+            let (cue_decls, box_decls) = filter_vtt_declarations(decls, true, false, embedded, media_props);
+            if !box_decls.is_empty() {
+                out.push_str(".vtt-cue-box, .vtt-region-child { ");
                 out.push_str(&box_decls);
                 out.push_str(" }\n");
             }
@@ -789,35 +857,91 @@ fn rewrite_block(css: &str, embedded: bool, out: &mut String) {
                 out.push_str(" }\n");
             }
         }
+        if !region_selectors.is_empty() {
+            let (reg_decls, _) = filter_vtt_declarations(decls, false, false, embedded, media_props);
+            if !reg_decls.is_empty() {
+                out.push_str(&region_selectors.join(", "));
+                out.push_str(" { ");
+                out.push_str(&reg_decls);
+                out.push_str(" }\n");
+            }
+        }
     }
 }
 
-/// Rewrites a single selector containing `::cue` or `::cue(...)` into a selector matching our
-/// overlay DOM. Returns `(rewritten_selector, is_plain_cue)`.
-fn rewrite_cue_selector(sel: &str) -> Option<(String, bool)> {
+enum CueSelectorTarget {
+    PlainCue(String),
+    FuncRoot(String),
+    FuncCue(String),
+    Region(String),
+}
+
+fn prefix_matches_cue_origin(prefix: &str, embedded: bool) -> bool {
+    if prefix.is_empty() || prefix == "*" || prefix == "*|*" || prefix == "|*" {
+        return true;
+    }
+    if embedded {
+        // In embedded WebVTT STYLE blocks, the originating element is a hypothetical empty
+        // element with no tag name, no namespace, no attributes, no classes, no IDs, and
+        // no ancestors/siblings.
+        let lower = prefix.to_ascii_lowercase();
+        if prefix.contains(char::is_whitespace)
+            || prefix.contains('>')
+            || prefix.contains('+')
+            || prefix.contains('~')
+            || prefix.contains('#')
+            || prefix.contains('.')
+            || prefix.contains('[')
+            || !prefix.starts_with(':')
+        {
+            return false;
+        }
+        // `:not(|*)` or `:not(*)` does not match the hypothetical element.
+        if lower == ":not(|*)" || lower == ":not(*)" || lower == ":not(*|*)" {
+            return false;
+        }
+        return true;
+    }
+    let last_part = prefix.split_whitespace().last().unwrap_or("");
+    let lower_last = last_part.to_ascii_lowercase();
+    lower_last.starts_with("video")
+        || lower_last.starts_with('#')
+        || lower_last.starts_with('.')
+        || lower_last.starts_with('[')
+        || lower_last.starts_with(':')
+        || lower_last == "*|*"
+        || lower_last == "|*"
+        || lower_last == "*"
+}
+
+/// Rewrites a single selector containing `::cue`, `::cue(...)`, `::cue-region`, or `::cue-region(...)`
+/// into a selector matching our overlay DOM.
+fn rewrite_cue_selector(sel: &str, embedded: bool) -> Option<CueSelectorTarget> {
     let lower = sel.to_ascii_lowercase();
     let idx = lower.find("::cue")?;
-    // Ensure it's not `:::cue`.
     if idx > 0 && sel.as_bytes()[idx - 1] == b':' {
         return None;
     }
-    // Check prefix before `::cue`: allow empty, `*`, `video`, or compound selectors targeting video.
     let prefix = sel[..idx].trim();
-    if !prefix.is_empty() && prefix != "*" {
-        let last_part = prefix.split_whitespace().last().unwrap_or("");
-        let lower_last = last_part.to_ascii_lowercase();
-        if !lower_last.starts_with("video")
-            && !lower_last.starts_with('#')
-            && !lower_last.starts_with('.')
-            && !lower_last.starts_with('[')
-            && !lower_last.starts_with(':')
-        {
-            return None;
-        }
+    if !prefix_matches_cue_origin(prefix, embedded) {
+        return None;
     }
     let after = &sel[idx + 5..];
+    if let Some(reg_after) = after.strip_prefix("-region") {
+        if reg_after.is_empty() {
+            return Some(CueSelectorTarget::Region(".vtt-region".to_owned()));
+        }
+        if let Some(rest) = reg_after.strip_prefix('(') {
+            let inner = rest.strip_suffix(')')?.trim();
+            if inner.is_empty() {
+                return None;
+            }
+            return Some(CueSelectorTarget::Region(format!(".vtt-region{inner}")));
+        }
+        return None;
+    }
     if after.is_empty() {
-        return Some((".vtt-cue".to_owned(), true));
+        return Some(CueSelectorTarget::PlainCue(".vtt-cue".to_owned()));
     }
     if let Some(rest) = after.strip_prefix('(') {
         let rest = rest.strip_suffix(')')?;
@@ -825,43 +949,137 @@ fn rewrite_cue_selector(sel: &str) -> Option<(String, bool)> {
         if inner.is_empty() {
             return None;
         }
-        let rewritten = rewrite_cue_function_arg(inner)?;
-        return Some((rewritten, false));
+        return rewrite_cue_function_arg(inner);
     }
     None
 }
 
 /// Rewrites the selector inside `::cue(<arg>)`.
-fn rewrite_cue_function_arg(arg: &str) -> Option<String> {
-    if arg == "*" {
-        return Some(".vtt-cue, .vtt-cue *".to_owned());
-    }
-    // Handle namespace prefixes: `*|b` or `|b` match; `foo|b` (non-empty prefix) does not match.
+fn rewrite_cue_function_arg(arg: &str) -> Option<CueSelectorTarget> {
     let mut s = arg.to_owned();
     if let Some(pipe_idx) = s.find('|') {
         let ns = &s[..pipe_idx];
-        // Check if `|` is part of `|=` attribute selector rather than namespace.
         let is_attr_op = s.as_bytes().get(pipe_idx + 1) == Some(&b'=');
         if !is_attr_op {
             if ns.is_empty() || ns == "*" {
                 s = s[pipe_idx + 1..].to_owned();
             } else {
-                // Non-empty namespace prefix never matches null-namespace WebVTT objects.
                 return None;
             }
         }
     }
-    // Rewrite `:past`, `:future`, and `:root`.
+    if s == "*" {
+        return Some(CueSelectorTarget::FuncRoot(".vtt-cue, .vtt-cue *".to_owned()));
+    }
     s = s.replace(":past", "[data-vtt-past]");
     s = s.replace(":future", "[data-vtt-future]");
     s = s.replace(":root", "[data-vtt-root]");
-    Some(format!(".vtt-cue {s}"))
+    if s == "[data-vtt-root]" {
+        return Some(CueSelectorTarget::FuncRoot(".vtt-cue[data-vtt-root]".to_owned()));
+    }
+    if s.starts_with('#') || s.starts_with('[') || s.starts_with(':') {
+        return Some(CueSelectorTarget::FuncCue(format!(".vtt-cue{s}, .vtt-cue {s}")));
+    }
+    Some(CueSelectorTarget::FuncCue(format!(".vtt-cue {s}")))
+}
+
+fn contains_non_data_url(val: &str) -> bool {
+    let lower = val.to_ascii_lowercase();
+    let mut pos = 0usize;
+    while let Some(rel) = lower[pos..].find("url(") {
+        let after = lower[pos + rel + 4..].trim_start();
+        let unquoted = after.strip_prefix('"').or_else(|| after.strip_prefix('\'')).unwrap_or(after);
+        if !unquoted.starts_with("data:") {
+            return true;
+        }
+        pos += rel + 4;
+    }
+    false
+}
+
+fn media_prop<'a>(media_props: &'a [(&'static str, String)], name: &str) -> Option<&'a str> {
+    media_props.iter().find(|&&(k, _)| k == name).map(|(_, v)| v.as_str())
+}
+
+fn push_resolved_inherit(
+    prop: &str,
+    is_root_target: bool,
+    media_props: &[(&'static str, String)],
+    cue_out: &mut String,
+    box_out: &mut String,
+) -> bool {
+    if !is_root_target || media_props.is_empty() {
+        return false;
+    }
+    let emit = |out: &mut String, name: &str| {
+        if let Some(v) = media_prop(media_props, name) {
+            out.push_str(name);
+            out.push(':');
+            out.push_str(v);
+            out.push(';');
+        }
+    };
+    match prop {
+        "font" => {
+            for p in ["font-style", "font-variant-caps", "font-weight", "font-stretch", "font-size", "line-height", "font-family"] {
+                emit(cue_out, p);
+                emit(box_out, p);
+            }
+            true
+        }
+        "white-space" => {
+            for p in ["white-space-collapse", "text-wrap-mode"] {
+                emit(cue_out, p);
+                emit(box_out, p);
+            }
+            true
+        }
+        "background" => {
+            for p in ["background-color", "background-image", "background-repeat", "background-position-x", "background-position-y", "background-size", "background-clip", "background-origin", "background-attachment"] {
+                emit(cue_out, p);
+            }
+            true
+        }
+        "outline" => {
+            for p in ["outline-width", "outline-style", "outline-color", "outline-offset"] {
+                emit(box_out, p);
+            }
+            true
+        }
+        "text-decoration" => {
+            for p in ["text-decoration-line", "text-decoration-color", "text-decoration-style", "text-decoration-thickness"] {
+                emit(cue_out, p);
+            }
+            true
+        }
+        "outline-width" | "outline-style" | "outline-color" | "outline-offset" => {
+            emit(box_out, prop);
+            true
+        }
+        _ => {
+            if media_prop(media_props, prop).is_some() {
+                emit(cue_out, prop);
+                if matches!(prop, "font-family" | "font-size" | "font-style" | "font-weight" | "font-variant" | "font-stretch" | "line-height") {
+                    emit(box_out, prop);
+                }
+                true
+            } else {
+                false
+            }
+        }
+    }
 }
 
 /// Filters CSS declarations to ONLY the properties allowed on WebVTT cues (WebVTT § 7.2.1).
 /// Returns `(cue_decls, box_decls)` where `box_decls` holds inherited layout properties (`font*`,
-/// `line-height`, `white-space`) that also apply to `.vtt-cue-box`.
-fn filter_vtt_declarations(decls: &str, is_cue_function: bool) -> (String, String) {
+/// `line-height`, `white-space`) and `outline*` that apply to `.vtt-cue-box`.
+fn filter_vtt_declarations(
+    decls: &str,
+    is_cue_function: bool,
+    is_root_target: bool,
+    embedded: bool,
+    media_props: &[(&'static str, String)],
+) -> (String, String) {
     let mut cue_out = String::new();
     let mut box_out = String::new();
     for part in split_top_level_semicolons(decls) {
@@ -914,16 +1132,49 @@ fn filter_vtt_declarations(decls: &str, is_cue_function: bool) -> (String, Strin
                 | "transition-duration"
                 | "transition-timing-function"
                 | "transition-delay"
+                | "animation"
+                | "animation-name"
+                | "animation-duration"
+                | "animation-timing-function"
+                | "animation-delay"
+                | "animation-iteration-count"
+                | "animation-direction"
+                | "animation-fill-mode"
+                | "animation-play-state"
         ) || (!is_cue_function && prop == "opacity");
         if !allowed {
+            continue;
+        }
+        if embedded && contains_non_data_url(val) {
+            continue;
+        }
+        if val.eq_ignore_ascii_case("inherit")
+            && push_resolved_inherit(&prop, is_root_target, media_props, &mut cue_out, &mut box_out)
+        {
+            continue;
+        }
+        if is_root_target
+            && matches!(
+                prop.as_str(),
+                "outline" | "outline-width" | "outline-style" | "outline-color" | "outline-offset"
+            )
+        {
+            box_out.push_str(&prop);
+            box_out.push(':');
+            box_out.push_str(val);
+            box_out.push(';');
             continue;
         }
         cue_out.push_str(&prop);
         cue_out.push(':');
         cue_out.push_str(val);
+        let unclosed_parens = val.bytes().filter(|&b| b == b'(').count().saturating_sub(val.bytes().filter(|&b| b == b')').count());
+        for _ in 0..unclosed_parens {
+            cue_out.push(')');
+        }
         cue_out.push(';');
 
-        if !is_cue_function
+        if is_root_target
             && matches!(
                 prop.as_str(),
                 "font"
@@ -944,7 +1195,7 @@ fn filter_vtt_declarations(decls: &str, is_cue_function: bool) -> (String, Strin
         }
         if prop == "white-space" {
             let ws_val = val.split_whitespace().next().unwrap_or("").to_ascii_lowercase();
-            if matches!(ws_val.as_str(), "pre" | "nowrap") {
+            if ws_val == "pre" {
                 box_out.push_str("overflow:hidden;");
             }
         }

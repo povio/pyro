@@ -97,9 +97,9 @@
   }
 
   let i = 1;
-  // A timing arrow encountered in the header starts a new block even if
-  // the author omitted the blank separator line.
-  while (i < lines.length && lines[i] !== '' && !lines[i].includes('-->')) i++;
+  // A timing arrow, STYLE, or REGION block encountered in the header starts a new block
+  // even if the author omitted the blank separator line.
+  while (i < lines.length && lines[i] !== '' && !lines[i].includes('-->') && !/^(?:STYLE|REGION)[ \t\f]*$/.test(lines[i])) i++;
   while (i < lines.length) {
     if (lines[i] === '') { i++; continue; }
     const first = lines[i++];

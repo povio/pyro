@@ -2285,12 +2285,14 @@ impl Renderer {
             let dpr = snap.device_scale_factor.clamp(0.1, 16.0) as f32;
             let font_ctx = self.font_ctx.as_ref().expect("fonts initialized").clone();
             for (node_id, json) in video_cue_nodes {
-                let (w, h, container_css) = doc
+                let (w, h, container_css, media_props) = doc
                     .get_node(node_id)
                     .map(|n| {
                         let s = n.final_layout().content_box_size();
                         let mut c_css = String::new();
+                        let mut m_props: Vec<(&'static str, String)> = Vec::new();
                         if let Some(st) = n.primary_styles() {
+                            use style::properties::LonghandId;
                             use style::values::specified::box_::ContainerType;
                             let ct = st.get_box().container_type;
                             if ct.contains(ContainerType::SIZE) {
@@ -2309,10 +2311,52 @@ impl Renderer {
                                 }
                                 c_css.push(';');
                             }
+                            const MEDIA_LONGHANDS: &[(&str, LonghandId, bool)] = &[
+                                ("color", LonghandId::Color, false),
+                                ("font-family", LonghandId::FontFamily, false),
+                                ("font-size", LonghandId::FontSize, false),
+                                ("font-style", LonghandId::FontStyle, true),
+                                ("font-variant-caps", LonghandId::FontVariantCaps, true),
+                                ("font-weight", LonghandId::FontWeight, true),
+                                ("line-height", LonghandId::LineHeight, true),
+                                ("text-shadow", LonghandId::TextShadow, true),
+                                ("visibility", LonghandId::Visibility, true),
+                                ("white-space-collapse", LonghandId::WhiteSpaceCollapse, false),
+                                ("text-wrap-mode", LonghandId::TextWrapMode, false),
+                                ("background-color", LonghandId::BackgroundColor, false),
+                                ("background-image", LonghandId::BackgroundImage, false),
+                                ("background-repeat", LonghandId::BackgroundRepeat, false),
+                                ("background-position-x", LonghandId::BackgroundPositionX, false),
+                                ("background-position-y", LonghandId::BackgroundPositionY, false),
+                                ("background-size", LonghandId::BackgroundSize, false),
+                                ("background-clip", LonghandId::BackgroundClip, false),
+                                ("background-origin", LonghandId::BackgroundOrigin, false),
+                                ("background-attachment", LonghandId::BackgroundAttachment, false),
+                                ("outline-width", LonghandId::OutlineWidth, false),
+                                ("outline-style", LonghandId::OutlineStyle, false),
+                                ("outline-color", LonghandId::OutlineColor, false),
+                                ("outline-offset", LonghandId::OutlineOffset, false),
+                                ("text-decoration-line", LonghandId::TextDecorationLine, false),
+                                ("text-decoration-color", LonghandId::TextDecorationColor, false),
+                                ("text-decoration-style", LonghandId::TextDecorationStyle, false),
+                                ("text-decoration-thickness", LonghandId::TextDecorationThickness, false),
+                            ];
+                            for &(name, id, inherit_on_body) in MEDIA_LONGHANDS {
+                                let mut val = String::new();
+                                if st.computed_or_resolved_value(id, None, &mut val).is_ok() && !val.is_empty() {
+                                    if inherit_on_body {
+                                        c_css.push_str(name);
+                                        c_css.push(':');
+                                        c_css.push_str(&val);
+                                        c_css.push(';');
+                                    }
+                                    m_props.push((name, val));
+                                }
+                            }
                         }
-                        (s.width.round().max(0.0) as u32, s.height.round().max(0.0) as u32, c_css)
+                        (s.width.round().max(0.0) as u32, s.height.round().max(0.0) as u32, c_css, m_props)
                     })
-                    .unwrap_or((300, 150, String::new()));
+                    .unwrap_or_else(|| (300, 150, String::new(), Vec::new()));
                 let overlay = vtt::build_overlay(
                     json,
                     w,
@@ -2321,6 +2365,7 @@ impl Renderer {
                     snap,
                     &doc_css,
                     &container_css,
+                    &media_props,
                     font_ctx.clone(),
                     fetcher,
                     &mut self.resources,
