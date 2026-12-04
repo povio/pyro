@@ -1443,21 +1443,10 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                     items.iter().rev().copied().find_map(get_b)
                 }
             };
-            let real = track_items.iter().filter_map(|items| find_real(items)).reduce(if first {
+            track_items.iter().filter_map(|items| find_real(items)).reduce(if first {
                 f32::min
             } else {
                 f32::max
-            });
-            real.or_else(|| {
-                track_items
-                    .iter()
-                    .filter_map(|items| {
-                        if first ^ lanes.fill_reverse { items.first() } else { items.last() }.map(|&index| {
-                            let item = &lane_items[index].item;
-                            if first { item_baseline(item) } else { item_last_baseline(item) }
-                        })
-                    })
-                    .reduce(if first { f32::min } else { f32::max })
             })
         };
         (pick(true), pick(false))

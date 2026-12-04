@@ -5765,10 +5765,10 @@ index 037a2d1c..aab051a4 100644
      tracks.last_mut().unwrap().collapse();
 diff --git a/src/compute/grid/masonry.rs b/src/compute/grid/masonry.rs
 new file mode 100644
-index 00000000..b48b3a4f
+index 00000000..2510de26
 --- /dev/null
 +++ b/src/compute/grid/masonry.rs
-@@ -0,0 +1,1765 @@
+@@ -0,0 +1,1754 @@
 +//! pyro: grid lanes layout (css-grid-3, "masonry"; <https://drafts.csswg.org/css-grid-3/>).
 +//!
 +//! A grid lanes container has tracks in one axis (the grid axis), which are sized as a grid's are, but with
@@ -7214,21 +7214,10 @@ index 00000000..b48b3a4f
 +                    items.iter().rev().copied().find_map(get_b)
 +                }
 +            };
-+            let real = track_items.iter().filter_map(|items| find_real(items)).reduce(if first {
++            track_items.iter().filter_map(|items| find_real(items)).reduce(if first {
 +                f32::min
 +            } else {
 +                f32::max
-+            });
-+            real.or_else(|| {
-+                track_items
-+                    .iter()
-+                    .filter_map(|items| {
-+                        if first ^ lanes.fill_reverse { items.first() } else { items.last() }.map(|&index| {
-+                            let item = &lane_items[index].item;
-+                            if first { item_baseline(item) } else { item_last_baseline(item) }
-+                        })
-+                    })
-+                    .reduce(if first { f32::min } else { f32::max })
 +            })
 +        };
 +        (pick(true), pick(false))
