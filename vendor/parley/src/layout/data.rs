@@ -295,6 +295,8 @@ pub(crate) struct LayoutData<B: Brush> {
     /// pyro: per character, what CSS `hanging-punctuation` may hang of it: 1 opening, 2 closing
     /// punctuation, 4 a stop or comma (empty where no style hangs punctuation).
     pub(crate) hang_classes: Vec<u8>,
+    /// pyro: sorted byte offsets of spaces (`' '`) immediately preceded by U+200B ZERO WIDTH SPACE.
+    pub(crate) zwsp_spaces: Vec<u32>,
     /// pyro: the index of the last shaped cluster that is not white space, with `hang_classes`.
     pub(crate) last_content_cluster: u32,
     /// pyro: the least advance of a tab (0.5ch of the root style): a tab closer than this to its
@@ -353,6 +355,7 @@ impl<B: Brush> Default for LayoutData<B> {
             indent_options: IndentOptions::default(),
             tab_space: -1.0,
             hang_classes: Vec::new(),
+            zwsp_spaces: Vec::new(),
             last_content_cluster: 0,
             tab_min_advance: 0.0,
             line_height_quirk: false,
@@ -429,6 +432,7 @@ impl<B: Brush> LayoutData<B> {
         self.indent_options = IndentOptions::default();
         self.tab_space = -1.0;
         self.hang_classes.clear();
+        self.zwsp_spaces.clear();
         self.tab_min_advance = 0.0;
         self.line_height_quirk = false;
         self.central_baseline = false;
@@ -515,6 +519,11 @@ impl<B: Brush> LayoutData<B> {
             self.hang_classes.clear();
         } else {
             self.hang_classes.clone_from(&cached.hang_classes);
+        }
+        if cached.zwsp_spaces.is_empty() {
+            self.zwsp_spaces.clear();
+        } else {
+            self.zwsp_spaces.clone_from(&cached.zwsp_spaces);
         }
         self.last_content_cluster = cached.last_content_cluster;
         self.tab_min_advance = cached.tab_min_advance;
@@ -954,6 +963,7 @@ impl ContentWidthsMeasurer {
                             can_hang,
                             is_rtl,
                             &layout_data.hang_classes,
+                            &layout_data.zwsp_spaces,
                             layout_data.last_content_cluster,
                             layout_data.shaped_text.runs()[item.index].shaped_clusters_range.start,
                         );
@@ -965,6 +975,7 @@ impl ContentWidthsMeasurer {
                             can_hang,
                             is_rtl,
                             &layout_data.hang_classes,
+                            &layout_data.zwsp_spaces,
                             layout_data.last_content_cluster,
                             layout_data.shaped_text.runs()[item.index].shaped_clusters_range.start,
                         );
@@ -1075,6 +1086,7 @@ impl ContentWidthsMeasurer {
         can_hang: bool,
         is_rtl: bool,
         hang_classes: &[u8],
+        zwsp_spaces: &[u32],
         last_content_cluster: u32,
         run_cluster_start: u32,
     ) {
@@ -1106,7 +1118,11 @@ impl ContentWidthsMeasurer {
                     && !after_span_start
                     && (cluster.is_soft_wrap_opportunity_before()
                         || after_anywhere
-                        || style.overflow_wrap == OverflowWrap::Anywhere)
+                        || style.overflow_wrap == OverflowWrap::Anywhere
+                        || (!zwsp_spaces.is_empty()
+                            && zwsp_spaces
+                                .binary_search(&slice.characters_in(cluster.chars_range())[0].text_byte_start)
+                                .is_ok()))
                 {
                     self.soft_break(i != empty_at);
                 }
