@@ -87,6 +87,9 @@ pub(crate) struct Capture {
     samples: Arc<[(usize, usize, f64)]>,
     scripted: Arc<[(String, String)]>,
     tree: Option<(std::rc::Weak<dyn pyro_dom::geometry::GeometrySource>, u64)>,
+    /// The transition root's render key once the old state is captured (so screenshots taken while
+    /// rendering is suppressed during the update callback still paint the old snapshot).
+    root_key: Option<u64>,
     /// The document's snapshot containing block (its layout viewport) when the old state was captured.
     size: Option<(u32, u32)>,
 }
@@ -122,7 +125,7 @@ fn admit(page: Rc<PageDom>, local_slots: usize) -> Option<Capture> {
     if used.slots >= 16 || (child && (used.slots >= 12 || local_slots >= 4)) { return None; }
     used.slots += 1;
     drop(used);
-    Some(Capture { reservation: Arc::new(Reservation { scope:true, child, quota, pixels: 0, work: 0 }), old: Default::default(), new: Default::default(), samples: Default::default(), scripted: Default::default(), tree: None, size: None })
+    Some(Capture { reservation: Arc::new(Reservation { scope:true, child, quota, pixels: 0, work: 0 }), old: Default::default(), new: Default::default(), samples: Default::default(), scripted: Default::default(), tree: None, root_key: None, size: None })
 }
 
 pub(crate) static MODULE: crate::lazy_module::LazyModule = crate::lazy_module::LazyModule {
@@ -196,6 +199,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
             reservation.pixels = boxes.iter().filter_map(|item| item.rgba.as_ref()).map(|img| img.len() as u64 / 4).sum();
             attempt.pixels -= reservation.pixels;
             record.old = boxes.into();
+            record.root_key = Some(key);
         } else {
             let cost = 1 + 4 * (record.old.len() + boxes.len()) as u64;
             let Some(left) = work.checked_sub(cost) else { attempt.failed(0); return Ok(s.boolean(false)); };
@@ -385,8 +389,8 @@ impl PageDom {
         let captures = self.transition_captures.borrow();
         let Some(map) = captures.as_ref() else { return };
         for record in map.values() {
-            let Some((_, root)) = record.tree.as_ref() else { continue };
-            out.push(pyro_dom::geometry::TransitionFrame { document: document.to_owned(), root: *root,
+            let Some(root) = record.tree.as_ref().map(|(_, root)| *root).or(record.root_key.filter(|_| !record.old.is_empty())) else { continue };
+            out.push(pyro_dom::geometry::TransitionFrame { document: document.to_owned(), root,
                 old: record.old.clone(), new: record.new.clone(), samples: record.samples.clone(), scripted: record.scripted.clone(), reservation: record.reservation.clone(), job: None });
         }
     }
