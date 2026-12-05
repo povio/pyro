@@ -298,6 +298,7 @@ pub struct BlitzDomPainter<'dom, 'a> {
 
     // Pre-computed `Scene`s for each CustomWidget
     pub(crate) custom_widget_scenes: &'a CustomWidgetSceneMap,
+    pub(crate) is_vtt_overlay: bool,
 }
 
 impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
@@ -447,6 +448,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
             three_d: Default::default(),
             device_pixels: None,
             custom_widget_scenes,
+            is_vtt_overlay: false,
         }
     }
 
@@ -1304,6 +1306,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
     }
 
     fn should_clip_node(&self, node: &Node, styles: &ComputedValues) -> bool {
+        if self.is_vtt_overlay && *node.local_name() == local_name!("body") {
+            return false;
+        }
         let box_style = styles.get_box();
         let contain_paint = box_style.used_containment().contains(Contain::PAINT) && {
             let display = styles.clone_display();
@@ -1325,7 +1330,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
         let collapsed_span = self.is_collapsed_table_cell_span(node);
         self.root_element_id != Some(node.id)
             && (collapsed_span
-                || (element.and_then(|e| e.raster_image_data()).is_some() && !overflows_visibly)
+                || (element.and_then(|e| e.raster_image_data()).is_some()
+                    && !overflows_visibly
+                    && !element.is_some_and(|e| e.vtt_overlay.is_some()))
                 || element.and_then(|e| e.sub_doc_data()).is_some()
                 || element.and_then(|e| e.text_input_data()).is_some()
                 || contain_paint
@@ -9737,6 +9744,7 @@ impl ElementCx<'_, '_> {
             0.0,
             self.custom_widget_scenes,
         );
+        painter.is_vtt_overlay = true;
         let mut recording = anyrender::recording::Scene::new();
         if let Some(budget) = self.capture_budget {
             painter.capture_budget = Some(budget);
@@ -9747,10 +9755,7 @@ impl ElementCx<'_, '_> {
         } else {
             painter.paint_scene(&mut recording);
         }
-        let clip = Rect::new(0.0, 0.0, width as f64, height as f64);
-        scene.push_clip_layer(Fill::NonZero, transform, &clip);
         scene.append_scene(recording, transform);
-        scene.pop_layer();
     }
 
     #[cfg(feature = "custom-widget")]
@@ -9944,7 +9949,7 @@ fn create_css_rect_inner(
         *box_style.get__moz_default_appearance() == Appearance::Button
             && !matches!(
                 *box_style.get_appearance(),
-                Appearance::None | Appearance::Base | Appearance::BaseSelect
+                Appearance::None | Appearance::Base
             )
             && !style
                 .flags

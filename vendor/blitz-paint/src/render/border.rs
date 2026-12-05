@@ -779,25 +779,23 @@ impl ElementCx<'_, '_> {
             return;
         }
 
-        // Group together identical colors by sorting, then fill each group as a
-        // single path.
-        borders.sort_unstable_by(|a, b| {
-            a.0.components
-                .partial_cmp(&b.0.components)
-                .unwrap_or(std::cmp::Ordering::Equal)
-        });
-
-        let mut start = 0;
-        while start < borders.len() {
-            let color = borders[start].0;
-            let mut path = std::mem::take(&mut borders[start].1);
-            let mut next = start + 1;
-            while next < borders.len() && borders[next].0 == color {
-                path.extend(&borders[next].1);
-                next += 1;
+        // Group together identical colors while preserving edge order, then fill
+        // each group as a single path.
+        let mut i = 0;
+        while i < borders.len() {
+            let color = borders[i].0;
+            let mut path = std::mem::take(&mut borders[i].1);
+            let mut j = i + 1;
+            while j < borders.len() {
+                if borders[j].0 == color {
+                    path.extend(&borders[j].1);
+                    borders.remove(j);
+                } else {
+                    j += 1;
+                }
             }
             scene.fill(Fill::NonZero, self.transform, color, None, &path);
-            start = next;
+            i += 1;
         }
     }
 
@@ -1511,7 +1509,7 @@ impl ElementCx<'_, '_> {
         text_like
             && !matches!(
                 *self.style.get_box().get_appearance(),
-                Appearance::None | Appearance::Base | Appearance::BaseSelect
+                Appearance::None | Appearance::Base
             )
             && !self
                 .style
