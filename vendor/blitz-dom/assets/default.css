@@ -951,7 +951,7 @@ center {
     text-align: -moz-center;
 }
 
-:heading(1) {
+h1 {
     display: block;
     font-size: 2em;
     font-weight: bold;
@@ -959,7 +959,7 @@ center {
     margin-block-end: .67em;
 }
 
-:heading(2) {
+h2 {
     display: block;
     font-size: 1.5em;
     font-weight: bold;
@@ -967,7 +967,7 @@ center {
     margin-block-end: .83em;
 }
 
-:heading(3) {
+h3 {
     display: block;
     font-size: 1.17em;
     font-weight: bold;
@@ -975,7 +975,7 @@ center {
     margin-block-end: 1em;
 }
 
-:heading(4) {
+h4 {
     display: block;
     font-size: 1.00em;
     font-weight: bold;
@@ -983,7 +983,7 @@ center {
     margin-block-end: 1.33em;
 }
 
-:heading(5) {
+h5 {
     display: block;
     font-size: 0.83em;
     font-weight: bold;
@@ -991,10 +991,7 @@ center {
     margin-block-end: 1.67em;
 }
 
-:heading(6),
-:heading(7),
-:heading(8),
-:heading(9) {
+h6 {
     display: block;
     font-size: 0.67em;
     font-weight: bold;

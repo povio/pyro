@@ -640,7 +640,7 @@ pub(crate) fn after_task(page: &PageDom) {
         let cost = started.elapsed();
         page.resizes.next_gather.set(Some(Instant::now() + (cost * 2).max(Duration::from_millis(16))));
         // (Only a heavy gather holds the frames' off: a light one is cheaper than the wait.)
-        page.resizes.frame_gather_after.set((cost * 2 > Duration::from_millis(8)).then(|| Instant::now() + cost * 2));
+        page.resizes.frame_gather_after.set((cost * 2 > Duration::from_millis(50)).then(|| Instant::now() + cost * 2));
     }
     let pending =
         page.resizes.observers.borrow().iter().filter_map(Weak::upgrade).any(|o| !o.records.borrow().is_empty());
