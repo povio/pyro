@@ -9232,6 +9232,7 @@ impl ElementCx<'_, '_> {
         let p = self.frame.padding_width;
         let clipped_by_element = self.element.raster_image_data().is_some()
             && !replaced_overflow_is_visible(self.element, &self.style)
+            && self.element.vtt_overlay.is_none()
             && p.x0 == 0.0
             && p.y0 == 0.0
             && p.x1 == 0.0
@@ -9756,7 +9757,10 @@ impl ElementCx<'_, '_> {
         } else {
             painter.paint_scene(&mut recording);
         }
+        let clip = Rect::new(0.0, 0.0, width as f64, height as f64);
+        scene.push_clip_layer(Fill::NonZero, transform, &clip);
         scene.append_scene(recording, transform);
+        scene.pop_layer();
     }
 
     #[cfg(feature = "custom-widget")]
