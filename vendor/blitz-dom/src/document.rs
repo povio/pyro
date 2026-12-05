@@ -1035,6 +1035,7 @@ impl BaseDocument {
         let mut device = make_device(&viewport, None, media_type.clone(), config.media_environment, font_ctx.clone());
         let snapshots = SnapshotMap::new();
         let mut nodes = Box::new(NodeTree::new(config.raster_budget.clone()));
+        nodes.forced_colors = config.media_environment.forced_colors;
         nodes.xml_document = config.xml_document;
         nodes.quirks_mode = config.quirks_mode;
         nodes.line_height_quirk = config.line_height_quirk;
@@ -4855,8 +4856,13 @@ impl BaseDocument {
 
     pub fn set_media_environment(&mut self, environment: crate::MediaEnvironment) {
         if self.media_environment != environment {
+            let mut changes = DeviceChanges::MEDIA_TYPE;
+            if self.media_environment.forced_colors != environment.forced_colors {
+                changes |= DeviceChanges::FORCED_COLORS;
+                self.nodes.forced_colors = environment.forced_colors;
+            }
             self.media_environment = environment;
-            self.queue_device_changes(DeviceChanges::MEDIA_TYPE);
+            self.queue_device_changes(changes);
         }
     }
 
@@ -5088,11 +5094,16 @@ impl BaseDocument {
         // Color-scheme changes affect values that are resolved at cascade time
         // (`light-dark()`, system colors) without necessarily flipping any
         // media query result, so conservatively recascade the whole tree.
-        if changes.contains(DeviceChanges::COLOR_SCHEME) {
+        if changes.intersects(DeviceChanges::COLOR_SCHEME | DeviceChanges::FORCED_COLORS) {
             if let Some(root_id) = self.try_root_element().map(|el| el.id) {
                 self.nodes[root_id].set_restyle_hint(RestyleHint::recascade_subtree());
             }
         }
+    }
+
+    /// Read-only access to the Stylo [`Device`].
+    pub fn device(&self) -> &Device {
+        self.stylist.device()
     }
 
     /// Update the device and reset the stylist to process the new size

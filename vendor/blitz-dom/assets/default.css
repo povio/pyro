@@ -1393,6 +1393,10 @@ frame {
  * (`overflow-clip-margin: content-box`, which an author's margin moves out:
  * WPT css-overflow `overflow-clip-margin-svg`); in layout the overflow of a replaced
  * element is ignored (stylo_taffy). */
+svg|svg {
+    forced-color-adjust: none;
+}
+
 svg|svg:not(:root) {
     overflow: hidden;
     overflow-clip-margin: content-box;
@@ -1404,6 +1408,7 @@ svg|svg:not(:root) {
 svg|foreignObject {
     display: block;
     overflow: hidden;
+    forced-color-adjust: auto;
 }
 
 /* pyro: replaced content is cut at its content box unless the author makes its

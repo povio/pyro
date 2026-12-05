@@ -194,6 +194,7 @@ pub fn media_environment(viewport: &pyro_dom::media::Viewport) -> MediaEnvironme
         screen: Some((viewport.screen_width.unwrap_or(viewport.width), viewport.screen_height.unwrap_or(viewport.height))),
         reduced_motion: viewport.reduced_motion,
         device_posture_folded: viewport.device_posture_folded,
+        forced_colors: viewport.forced_colors,
     }
 }
 use kurbo::{Affine, Rect};

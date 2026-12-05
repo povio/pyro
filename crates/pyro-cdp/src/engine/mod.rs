@@ -1343,7 +1343,9 @@ impl EngineHost {
                         ("prefers-color-scheme", "light" | "no-preference" | "") => {}
                         ("prefers-reduced-motion", "reduce") => emulation.reduced_motion = true,
                         ("prefers-reduced-motion", "no-preference" | "") => {}
-                        // Other features (forced-colors, contrast, ...) are
+                        ("forced-colors", "active") => emulation.forced_colors = true,
+                        ("forced-colors", "none" | "") => {}
+                        // Other features (contrast, ...) are
                         // not evaluated by the media engine; accept them.
                         _ => {}
                     }

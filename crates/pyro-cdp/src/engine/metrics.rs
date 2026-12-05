@@ -68,6 +68,7 @@ struct Metrics {
 pub(super) struct MediaEmulation {
     pub(super) color_scheme: media::ColorScheme,
     pub(super) reduced_motion: bool,
+    pub(super) forced_colors: bool,
     pub(super) print: bool,
 }
 
@@ -81,6 +82,7 @@ impl EngineHost {
             self.thread.browser.page(id).ok_or_else(|| CdpError::server("page is gone"))?.viewport().clone();
         viewport.color_scheme = emulation.color_scheme;
         viewport.reduced_motion = emulation.reduced_motion;
+        viewport.forced_colors = emulation.forced_colors;
         viewport.print = emulation.print;
         self.thread.browser.set_viewport(id, viewport).map_err(remote::js_to_cdp)?;
         Ok(())

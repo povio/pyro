@@ -90,6 +90,8 @@ pub struct Viewport {
     /// `device-posture: folded` (Device Posture automation, CDP `Emulation.setDevicePostureOverride`); the
     /// posture is `continuous` otherwise.
     pub device_posture_folded: bool,
+    /// `forced-colors: active` (CDP `Emulation.setEmulatedMedia`); `none` otherwise.
+    pub forced_colors: bool,
     /// `hover: hover` (primary input can hover).
     pub hover: bool,
     pub pointer: Pointer,
@@ -121,6 +123,7 @@ impl Default for Viewport {
             color_scheme: ColorScheme::Light,
             reduced_motion: false,
             device_posture_folded: false,
+            forced_colors: false,
             hover: true,
             pointer: Pointer::Fine,
             orientation: None,
@@ -577,6 +580,15 @@ fn eval_name_value(name: &[u8], value: &[u8], viewport: &Viewport) -> bool {
                 false
             }
         }
+        "forced-colors" => {
+            if v.eq_ignore_ascii_case("active") {
+                viewport.forced_colors
+            } else if v.eq_ignore_ascii_case("none") {
+                !viewport.forced_colors
+            } else {
+                false
+            }
+        }
         "hover" | "any-hover" => {
             if v.eq_ignore_ascii_case("hover") {
                 viewport.hover
@@ -612,6 +624,7 @@ fn eval_boolean(name: &[u8], viewport: &Viewport) -> bool {
         "prefers-color-scheme" => true,
         "prefers-reduced-motion" => viewport.reduced_motion,
         "device-posture" => true,
+        "forced-colors" => viewport.forced_colors,
         "hover" | "any-hover" => viewport.hover,
         "pointer" | "any-pointer" => viewport.pointer != Pointer::None,
         _ => false,

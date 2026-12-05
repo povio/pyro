@@ -159,12 +159,12 @@ async function render(page, cdp, base, url, deadline, st) {
 
 /** The reference cache's key: the viewport and the full URL the reference loads from (the origin is the test's:
  *  an http test and an https or www one with the same relative reference render it from different origins). */
-export const refKey = (viewport, base, url) => `${viewport.width}x${viewport.height} ${url === 'about:blank' ? url : `${base}/${url}`}`;
+export const refKey = (viewport, base, url, forcedColors = false) => `${viewport.width}x${viewport.height}${forcedColors ? ' fc' : ''} ${url === 'about:blank' ? url : `${base}/${url}`}`;
 const cache = new Map();
 const CACHE_MAX = 48; // ~92 MB of 800x600 RGBA renders
 /** A reference's render, from the cache when this runner rendered it before at this viewport. */
-async function renderRef(page, cdp, base, url, viewport, deadline, st) {
-  const key = refKey(viewport, base, url);
+async function renderRef(page, cdp, base, url, viewport, deadline, st, forcedColors = false) {
+  const key = refKey(viewport, base, url, forcedColors);
   const hit = cache.get(key);
   if (hit) { cache.delete(key); cache.set(key, hit); if (st) st.cached = (st.cached ?? 0) + 1; return hit; }
   if (st) st.renders = (st.renders ?? 0) + 1;
@@ -200,13 +200,15 @@ export async function runReftest(page, t, base, limit) {
   const now = page.viewportSize();
   if (now?.width !== viewport.width || now?.height !== viewport.height) await page.setViewportSize(viewport);
   const cdp = await page.context().newCDPSession(page);
+  const forcedColors = t.url.startsWith('forced-colors-mode/');
+  if (forcedColors) await cdp.send('Emulation.setEmulatedMedia', { features: [{ name: 'forced-colors', value: 'active' }] });
   st.setup = Date.now() - t1;
   try {
     const test = await render(page, cdp, base, t.url, deadline, st);
     if (test.timeout) return { status: 'timeout', ms: Date.now() - t0, subtests: [], stages: st, error: test.wait ? 'reftest-wait was not removed' : 'the page did not load' };
     const refs = [];
     for (const r of t.refs) {
-      const shot = await renderRef(page, cdp, base, r.url, viewport, deadline, st);
+      const shot = await renderRef(page, cdp, base, r.url, viewport, deadline, st, forcedColors);
       if (shot.timeout) return { status: 'timeout', ms: Date.now() - t0, subtests: [], stages: st, error: shot.late ? `no time left for reference ${r.url}` : `reference ${r.url} ${shot.wait ? 'kept reftest-wait' : 'did not load'}` };
       refs.push(shot);
     }
@@ -216,6 +218,7 @@ export async function runReftest(page, t, base, limit) {
     if (!v.pass) await keep(t, test, refs);
     return { status: 'complete', ms: Date.now() - t0, stages: st, subtests: [{ name: 'reftest', status: v.pass ? 'Pass' : 'Fail', msg: v.msg.slice(0, 300) }] };
   } finally {
+    if (forcedColors) await cdp.send('Emulation.setEmulatedMedia', { features: [] }).catch(() => {});
     cdp.detach().catch(() => {});
   }
 }

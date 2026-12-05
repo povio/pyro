@@ -2827,7 +2827,7 @@ diff --git a/packages/blitz-paint/src/highlight.rs b/packages/blitz-paint/src/hi
 new file mode 100644
 --- /dev/null
 +++ b/packages/blitz-paint/src/highlight.rs
-@@ -0,0 +1,952 @@
+@@ -0,0 +1,980 @@
 +//! pyro: the document selection painted as Chromium paints it (CSS Pseudo-Elements 4 § 3,
 +//! highlight painting).
 +//!
@@ -3109,6 +3109,34 @@ new file mode 100644
 +        }
 +    });
 +    let nearest_style = nearest.map(|(_, style)| style);
++    let device = doc.device();
++    if device.forced_colors().is_active() {
++        let originating_style = doc.get_node(node_id).and_then(|n| n.primary_styles());
++        let originating_forced_auto = originating_style.as_ref().is_none_or(|s| {
++            s.get_inherited_text().forced_color_adjust
++                != style::values::computed::ForcedColorAdjust::None
++        });
++        if originating_forced_auto {
++            let cs = originating_style.as_ref().map_or(
++                style::values::specified::color::ColorSchemeFlags::empty(),
++                |s| s.get_inherited_ui().color_scheme.bits,
++            );
++            let highlight_bg = device
++                .system_color(style::values::specified::color::SystemColor::Highlight, cs)
++                .as_srgb_color();
++            let highlight_fg = device
++                .system_color(style::values::specified::color::SystemColor::Highlighttext, cs)
++                .as_srgb_color();
++            return LayerStyle {
++                color: Some(highlight_fg),
++                background: Background::Color(highlight_bg),
++                owner,
++                decoration: decoration.map(|d| Rc::new(d.with_current_color(highlight_fg))),
++                style: nearest_style,
++                stroke,
++            };
++        }
++    }
 +    match (color, background, defaults) {
 +        (None, None, Some((background, text))) => LayerStyle {
 +            color: Some(text),
@@ -5953,7 +5981,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          // Render debug overlay
          if self.dom.devtools().highlight_hover {
              if let Some(node_id) = self.dom.as_ref().get_hover_node_id() {
-@@ -288,1031 +586,8933 @@
+@@ -288,1031 +586,9025 @@
          }
      }
  
@@ -8122,6 +8150,9 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                        cx.draw_inset_box_shadow(scene);
 +                        cx.draw_border(scene);
 +                    }
++                    if !hidden {
++                        cx.draw_inline_backplate(scene, content_position);
++                    }
 +                    cx.stroke_devtools(scene);
 +                }
 +                FlowPhase::Foreground => {
@@ -8782,6 +8813,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +                    // pyro: HTML-in-Canvas: a canvas with content=drawable whose children are all
 +                    // inline is an inline root; that content is laid out, not painted in place.
 +                    if !hidden && !drawable_canvas {
++                        cx.draw_inline_backplate(scene, content_position);
 +                        cx.draw_marker(scene, content_position);
 +                    }
 +                    if !drawable_canvas {
@@ -11474,6 +11506,93 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        // draws it after its text (`inline_outlines`).
 +        if outline_now {
 +            cx.draw_outline(scene);
++        }
++    }
++
++    /// Draw forced-colors backplate rectangles behind paragraphs of inline text.
++    fn draw_inline_backplate(&self, scene: &mut impl PaintScene, pos: Point) {
++        let device = self.context.dom.device();
++        if !device.forced_colors().is_active()
++            || !self.node.flags.is_inline_root()
++            || self.element.is_drawable_canvas()
++            || self.element.math_stretch.is_some()
++            || self.style.get_inherited_text().forced_color_adjust
++                != style::values::computed::ForcedColorAdjust::Auto
++            || self.style.get_inherited_box().visibility != StyloVisibility::Visible
++        {
++            return;
++        }
++        let Some(text_layout) = self.element.inline_layout_data.as_ref() else {
++            return;
++        };
++        if self.node.vertical_block_axis().is_some() {
++            return;
++        }
++        let subpixel_offset = text_layout.content_box_subpixel_offset;
++        let pos = Point {
++            x: pos.x + subpixel_offset.x as f64,
++            y: pos.y + subpixel_offset.y as f64 + text_layout.block_offset as f64,
++        };
++        let transform =
++            self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
++        let (_text_shift, tops) = self.text_placement(text_layout.block_offset as f64);
++        let cs = self.style.get_inherited_ui().color_scheme.bits;
++        let backplate_color = device
++            .system_color(style::values::specified::color::SystemColor::Canvas, cs)
++            .as_srgb_color();
++
++        let mut para_rect: Option<Rect> = None;
++        for line in text_layout.layout.lines() {
++            let line_metrics = line.metrics();
++            let shift_y = tops.map_or(0.0, |t| t.shift(line_metrics));
++            let mut line_rect: Option<Rect> = None;
++            for item in line.items() {
++                let parley::PositionedLayoutItem::GlyphRun(run) = item else {
++                    continue;
++                };
++                if run.advance() <= 0.0 {
++                    continue;
++                }
++                let node_id = run.style().brush.id;
++                let visible = self
++                    .context
++                    .dom
++                    .get_node(node_id)
++                    .and_then(|n| n.primary_styles())
++                    .is_none_or(|s| s.get_inherited_box().visibility == StyloVisibility::Visible);
++                if !visible {
++                    continue;
++                }
++                let metrics = run.run().font_metrics();
++                let x0 = run.offset() as f64;
++                let x1 = (run.offset() + run.advance()) as f64;
++                let baseline = run.baseline() as f64;
++                let y0 = baseline - metrics.ascent as f64 + shift_y;
++                let y1 = baseline + metrics.descent as f64 + shift_y;
++                let r = Rect::new(x0, y0, x1, y1);
++                line_rect = Some(match line_rect {
++                    Some(acc) => acc.union(r),
++                    None => r,
++                });
++            }
++            if let Some(mut r) = line_rect {
++                if !text_layout.layout.is_rtl() && line_metrics.hanging_advance > 0.0 {
++                    r.x1 = (r.x1 - line_metrics.hanging_advance as f64).max(r.x0);
++                }
++                if r.x1 > r.x0 {
++                    para_rect = Some(match para_rect {
++                        Some(acc) => acc.union(r),
++                        None => r,
++                    });
++                } else if let Some(rect) = para_rect.take() {
++                    scene.fill(Fill::NonZero, transform, backplate_color, None, &rect);
++                }
++            } else if let Some(rect) = para_rect.take() {
++                scene.fill(Fill::NonZero, transform, backplate_color, None, &rect);
++            }
++        }
++        if let Some(rect) = para_rect.take() {
++            scene.fill(Fill::NonZero, transform, backplate_color, None, &rect);
 +        }
 +    }
 +
@@ -14387,6 +14506,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
 +        if let Some(rect) = &clamp_clip {
 +            scene.push_clip_layer(Fill::NonZero, self.transform, rect);
 +        }
++        self.draw_inline_backplate(scene, content_position);
 +        if let Some(children) = &*self.node.paint_children.borrow() {
 +            let tree = self.context.dom.as_ref().tree();
 +            for &child_id in children {
@@ -15849,7 +15969,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          if let Some(image) = self.element.raster_image_data() {
              let width = self.frame.content_box.width() as u32;
              let height = self.frame.content_box.height() as u32;
-@@ -1329,9 +9529,24 @@
+@@ -1329,9 +9621,24 @@
                  width: width as f32,
                  height: height as f32,
              };
@@ -15877,7 +15997,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
              };
              let paint_size = compute_object_fit(container_size, Some(object_size), object_fit);
  
-@@ -1345,12 +9560,32 @@
+@@ -1345,12 +9652,32 @@
              let x = x + x_offset.px() as f64;
              let y = y + y_offset.px() as f64;
  
@@ -15912,7 +16032,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  
              self.with_replaced_content_clip(
                  scene,
-@@ -1358,13 +9593,68 @@
+@@ -1358,13 +9685,68 @@
                  paint_size,
                  x_offset.px(),
                  y_offset.px(),
@@ -15982,7 +16102,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      #[cfg(feature = "custom-widget")]
      fn draw_custom_widget(&self, scene: &mut impl PaintScene) {
          if let Some(widget_scene) = self.custom_widget_scene {
-@@ -1379,26 +9669,52 @@
+@@ -1379,26 +9761,52 @@
  
      fn draw_sub_document(&self, scene: &mut impl PaintScene) {
          if let Some(sub_doc) = self.element.sub_doc_data().map(|doc| doc.inner()) {
@@ -16046,7 +16166,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
          }
      }
  
-@@ -1427,6 +9743,32 @@
+@@ -1427,6 +9835,32 @@
      }
  }
  
@@ -16079,7 +16199,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
  fn insets_from_taffy_rect(input: taffy::Rect<f64>) -> Insets {
      Insets {
          x0: input.left,
-@@ -1438,6 +9780,29 @@
+@@ -1438,6 +9872,29 @@
  
  /// Convert Stylo and Taffy types into Kurbo types
  fn create_css_rect(style: &ComputedValues, layout: &Layout, scale: f64) -> CssBox {
@@ -16109,7 +16229,7 @@ diff --git a/packages/blitz-paint/src/render.rs b/packages/blitz-paint/src/rende
      // Resolve and rescale
      // We have to scale since document pixels are not same same as rendered pixels
      let width: f64 = layout.size.width as f64;
-@@ -1457,12 +9822,503 @@
+@@ -1457,12 +9914,503 @@
          }
      };
      let s_border = style.get_border();
@@ -16738,7 +16858,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
              origin: (*get_cyclic(&svg_styles.mask_origin.0, idx)).into(),
              // There is no `mask-attachment` property
              attachment: StyloBackgroundAttachment::Scroll,
-@@ -128,86 +165,569 @@
+@@ -128,86 +165,591 @@
  }
  
  impl ElementCx<'_, '_> {
@@ -16969,12 +17089,44 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +            self.begin_text_clip_group(scene, canvas);
          }
 -        self.draw_solid_bg(scene, &background_clip_path);
+-
+-        for idx in (0..layer_count).rev() {
+-            let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
+-            if layer.text_clip != text_run {
+-                if text_run {
+-                    self.end_text_clip_group(scene);
+-                } else {
+-                    self.begin_text_clip_group(scene);
+-                }
+-                text_run = layer.text_clip;
 +        let current_color = style.clone_color();
-+        let bg_color = bg_styles
++        let mut bg_color = bg_styles
 +            .background_color
 +            .resolve_to_absolute(&current_color)
 +            .as_srgb_color();
-+        let color_with_image = bg_color != Color::TRANSPARENT
++        // CSS Color Adjust 1 § 3.2: `forced-color-adjust` does not propagate from body to viewport.
++        let device = self.context.dom.device();
++        if canvas.is_some()
++            && device.forced_colors().is_active()
++            && self.style.get_inherited_text().forced_color_adjust
++                != style::values::computed::ForcedColorAdjust::None
++            && style.get_inherited_text().forced_color_adjust
++                == style::values::computed::ForcedColorAdjust::None
++            && bg_color.components[3] > 0.0
++        {
++            let cs = self.style.get_inherited_ui().color_scheme.bits;
++            let mut forced = device
++                .system_color(style::values::specified::color::SystemColor::Canvas, cs);
++            forced.alpha = bg_color.components[3];
++            bg_color = forced.as_srgb_color();
++        }
++        let skip_inline_images = canvas.is_none()
++            && self.context.dom.device().forced_colors().is_active()
++            && style.get_inherited_text().forced_color_adjust
++                != style::values::computed::ForcedColorAdjust::None
++            && style.get_box().display.is_inline_flow();
++        let color_with_image = !skip_inline_images
++            && bg_color != Color::TRANSPARENT
 +            && canvas.is_none()
 +            && !text_run
 +            && !blends
@@ -16995,7 +17147,8 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +                    self.transform,
 +                    &self.frame.padding_box_path(),
 +                );
-+            }
+             }
+-            if layer_paints_nothing(&layer) {
 +            let color_transform = if canvas.is_none()
 +                && last_clip == StyloBackgroundClip::BorderBox
 +                && !local_color
@@ -17028,10 +17181,9 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +                scene.pop_layer();
 +            }
 +        }
- 
-         for idx in (0..layer_count).rev() {
-             let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
--            if layer.text_clip != text_run {
++
++        for idx in (0..layer_count).rev() {
++            let layer = ImageLayerStyles::from_background(bg_styles, image_data, idx);
 +            let blend = *get_cyclic(&bg_styles.background_blend_mode.0, idx);
 +            let layer_text_clip = layer.text_clip && text_clips;
 +            let layer_border_area = layer_text_clip && layer.text_border_area;
@@ -17039,20 +17191,16 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +                layer_text_clip && blend != style::values::computed::effects::Blend::Normal;
 +            let group_text_clip = layer_text_clip && !mask_text_in_layer;
 +            if group_text_clip != text_run || (text_run && layer_border_area != run_border_area) {
-                 if text_run {
--                    self.end_text_clip_group(scene);
--                } else {
--                    self.begin_text_clip_group(scene);
++                if text_run {
 +                    self.end_text_clip_group(scene, canvas, text_mask, run_border_area);
-                 }
--                text_run = layer.text_clip;
++                }
 +                if group_text_clip {
 +                    self.begin_text_clip_group(scene, canvas);
 +                }
 +                text_run = group_text_clip;
 +                run_border_area = layer_border_area;
-             }
-             if layer_paints_nothing(&layer) {
++            }
++            if skip_inline_images || layer_paints_nothing(&layer) {
                  continue;
              }
 -            let background_clip_path = self.box_path(layer.clip);
@@ -17127,8 +17275,8 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +            self.end_text_clip_group(scene, canvas, text_mask, run_border_area);
          }
 +        self.context.layer_manager.maybe_pop_layer(scene, blend_group);
-     }
- 
++    }
++
 +    /// pyro: the border box that `background-clip: border-box` layers are cut to under a rounded
 +    /// border that hides the background's edge, as Chromium paints it
 +    /// (`BoxDecorationData::ComputeBleedAvoidance`, `kBackgroundBleedShrinkBackground`): every
@@ -17270,8 +17418,8 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
 +            0.0,
 +            NonUniformRoundedRectRadii::default(),
 +        ))
-+    }
-+
+     }
+ 
      /// Starts an isolated group for `background-clip: text` layers; layers drawn
      /// until [`end_text_clip_group`](Self::end_text_clip_group) are clipped to text.
 -    fn begin_text_clip_group(&self, scene: &mut impl PaintScene) {
@@ -17335,7 +17483,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
          scene.pop_layer();
      }
  
-@@ -217,6 +737,7 @@
+@@ -217,6 +759,7 @@
              BoxModelBox::BorderBox => self.frame.border_box_path(),
              BoxModelBox::PaddingBox => self.frame.padding_box_path(),
              BoxModelBox::ContentBox => self.frame.content_box_path(),
@@ -17343,7 +17491,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
          }
      }
  
-@@ -226,41 +747,272 @@
+@@ -226,41 +769,272 @@
              BoxModelBox::BorderBox => self.frame.border_box,
              BoxModelBox::PaddingBox => self.frame.padding_box,
              BoxModelBox::ContentBox => self.frame.content_box,
@@ -17630,7 +17778,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
          }
      }
  
-@@ -275,7 +1027,18 @@
+@@ -275,7 +1049,18 @@
              return;
          };
  
@@ -17649,7 +17797,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
              let node = self.context.dom.get_node(node_id)?;
              let style = node.primary_styles()?;
              let current_color = style.clone_color();
-@@ -308,11 +1071,51 @@
+@@ -308,11 +1093,51 @@
                  ]
              })
              .collect();
@@ -17702,7 +17850,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
  
          let cell_rect = |cell_id: NodeId| -> Option<Rect> {
              let layout = self.context.dom.get_node(cell_id)?.final_layout();
-@@ -344,48 +1147,288 @@
+@@ -344,48 +1169,288 @@
          let after = gutter - before;
  
          for cell in &table.cells {
@@ -18016,7 +18164,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
      /// Whether the layer is positioned against the viewport
      /// (`background-attachment: fixed`) rather than the element's origin box.
      /// `fixed` behaves as `scroll` on elements affected by a CSS transform
-@@ -410,58 +1453,102 @@
+@@ -410,58 +1475,102 @@
  
      /// Whether this element or any of its ancestors has a CSS transform
      ///
@@ -18134,7 +18282,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
              layer,
              frame_w,
              frame_h,
-@@ -476,128 +1563,357 @@
+@@ -476,128 +1585,357 @@
              return;
          }
  
@@ -18554,7 +18702,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
          let (bg_pos, bg_size) = compute_layer_position_and_size(
              layer,
              origin_rect.width() / self.scale,
-@@ -629,24 +1945,50 @@
+@@ -629,24 +1967,50 @@
              bg_size.height,
          );
  
@@ -18618,7 +18766,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
          let transform = base_transform.then_translate(Vec2 {
              x: x.translate,
              y: y.translate,
-@@ -681,35 +2023,84 @@
+@@ -681,35 +2045,84 @@
  
      let bg_size = compute_layer_size(layer, container_w as f32, container_h as f32, size_mode);
  
@@ -18723,7 +18871,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
  }
  
  #[inline]
-@@ -875,48 +2266,64 @@
+@@ -875,48 +2288,64 @@
      stride: f64,
  }
  
@@ -18817,7 +18965,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
          },
      }
  }
-@@ -958,11 +2365,24 @@
+@@ -958,11 +2387,24 @@
          }
          Space => {
              let (count, stride) = compute_space_count_and_stride(origin_len, tile_len);
@@ -18847,7 +18995,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
              }
          }
          NoRepeat => AxisTiling {
-@@ -986,6 +2406,16 @@
+@@ -986,6 +2428,16 @@
      (count, stride)
  }
  
@@ -18864,7 +19012,7 @@ diff --git a/packages/blitz-paint/src/render/background.rs b/packages/blitz-pain
  /// Whether drawing the layer is guaranteed to paint nothing, making its clip
  /// layer unnecessary
  fn layer_paints_nothing(layer: &ImageLayerStyles) -> bool {
-@@ -1009,3 +2439,228 @@
+@@ -1009,3 +2461,228 @@
          -extend_length
      }
  }

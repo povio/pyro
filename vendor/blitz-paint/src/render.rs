@@ -1908,6 +1908,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         cx.draw_inset_box_shadow(scene);
                         cx.draw_border(scene);
                     }
+                    if !hidden {
+                        cx.draw_inline_backplate(scene, content_position);
+                    }
                     cx.stroke_devtools(scene);
                 }
                 FlowPhase::Foreground => {
@@ -2568,6 +2571,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     // pyro: HTML-in-Canvas: a canvas with content=drawable whose children are all
                     // inline is an inline root; that content is laid out, not painted in place.
                     if !hidden && !drawable_canvas {
+                        cx.draw_inline_backplate(scene, content_position);
                         cx.draw_marker(scene, content_position);
                     }
                     if !drawable_canvas {
@@ -5260,6 +5264,93 @@ impl ElementCx<'_, '_> {
         // draws it after its text (`inline_outlines`).
         if outline_now {
             cx.draw_outline(scene);
+        }
+    }
+
+    /// Draw forced-colors backplate rectangles behind paragraphs of inline text.
+    fn draw_inline_backplate(&self, scene: &mut impl PaintScene, pos: Point) {
+        let device = self.context.dom.device();
+        if !device.forced_colors().is_active()
+            || !self.node.flags.is_inline_root()
+            || self.element.is_drawable_canvas()
+            || self.element.math_stretch.is_some()
+            || self.style.get_inherited_text().forced_color_adjust
+                != style::values::computed::ForcedColorAdjust::Auto
+            || self.style.get_inherited_box().visibility != StyloVisibility::Visible
+        {
+            return;
+        }
+        let Some(text_layout) = self.element.inline_layout_data.as_ref() else {
+            return;
+        };
+        if self.node.vertical_block_axis().is_some() {
+            return;
+        }
+        let subpixel_offset = text_layout.content_box_subpixel_offset;
+        let pos = Point {
+            x: pos.x + subpixel_offset.x as f64,
+            y: pos.y + subpixel_offset.y as f64 + text_layout.block_offset as f64,
+        };
+        let transform =
+            self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
+        let (_text_shift, tops) = self.text_placement(text_layout.block_offset as f64);
+        let cs = self.style.get_inherited_ui().color_scheme.bits;
+        let backplate_color = device
+            .system_color(style::values::specified::color::SystemColor::Canvas, cs)
+            .as_srgb_color();
+
+        let mut para_rect: Option<Rect> = None;
+        for line in text_layout.layout.lines() {
+            let line_metrics = line.metrics();
+            let shift_y = tops.map_or(0.0, |t| t.shift(line_metrics));
+            let mut line_rect: Option<Rect> = None;
+            for item in line.items() {
+                let parley::PositionedLayoutItem::GlyphRun(run) = item else {
+                    continue;
+                };
+                if run.advance() <= 0.0 {
+                    continue;
+                }
+                let node_id = run.style().brush.id;
+                let visible = self
+                    .context
+                    .dom
+                    .get_node(node_id)
+                    .and_then(|n| n.primary_styles())
+                    .is_none_or(|s| s.get_inherited_box().visibility == StyloVisibility::Visible);
+                if !visible {
+                    continue;
+                }
+                let metrics = run.run().font_metrics();
+                let x0 = run.offset() as f64;
+                let x1 = (run.offset() + run.advance()) as f64;
+                let baseline = run.baseline() as f64;
+                let y0 = baseline - metrics.ascent as f64 + shift_y;
+                let y1 = baseline + metrics.descent as f64 + shift_y;
+                let r = Rect::new(x0, y0, x1, y1);
+                line_rect = Some(match line_rect {
+                    Some(acc) => acc.union(r),
+                    None => r,
+                });
+            }
+            if let Some(mut r) = line_rect {
+                if !text_layout.layout.is_rtl() && line_metrics.hanging_advance > 0.0 {
+                    r.x1 = (r.x1 - line_metrics.hanging_advance as f64).max(r.x0);
+                }
+                if r.x1 > r.x0 {
+                    para_rect = Some(match para_rect {
+                        Some(acc) => acc.union(r),
+                        None => r,
+                    });
+                } else if let Some(rect) = para_rect.take() {
+                    scene.fill(Fill::NonZero, transform, backplate_color, None, &rect);
+                }
+            } else if let Some(rect) = para_rect.take() {
+                scene.fill(Fill::NonZero, transform, backplate_color, None, &rect);
+            }
+        }
+        if let Some(rect) = para_rect.take() {
+            scene.fill(Fill::NonZero, transform, backplate_color, None, &rect);
         }
     }
 
@@ -8173,6 +8264,7 @@ impl ElementCx<'_, '_> {
         if let Some(rect) = &clamp_clip {
             scene.push_clip_layer(Fill::NonZero, self.transform, rect);
         }
+        self.draw_inline_backplate(scene, content_position);
         if let Some(children) = &*self.node.paint_children.borrow() {
             let tree = self.context.dom.as_ref().tree();
             for &child_id in children {

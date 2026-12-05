@@ -2133,6 +2133,17 @@ impl<'a> Writer<'a> {
                 let in_style = !nested_parentheses(&value);
                 rewrites.push(Rewrite { name: "filter", value: Some(value), in_style });
             }
+            let forced_auto = node.tree().forced_colors
+                && style.get_inherited_text().forced_color_adjust
+                    != style::values::computed::ForcedColorAdjust::None;
+            let format_srgb = |c: style::color::AbsoluteColor| {
+                let rgba = c.as_color_color().to_rgba8();
+                if rgba.a == 255 {
+                    format!("rgb({},{},{})", rgba.r, rgba.g, rgba.b)
+                } else {
+                    format!("rgba({},{},{},{:.6})", rgba.r, rgba.g, rgba.b, f32::from(rgba.a) / 255.0)
+                }
+            };
             let dash_scale = (!is_root
                 && matches!(tag, "path" | "rect" | "circle" | "ellipse" | "line" | "polyline" | "polygon"))
             .then(|| path_length_scale(data, Some(style)))
@@ -2160,8 +2171,64 @@ impl<'a> Writer<'a> {
                             || lower.contains("lch(")
                             || lower.contains("color(")
                     });
-                if author.contains(&id) || dashed || modern_color_attr {
-                    let value = if matches!(id, LonghandId::StrokeDasharray | LonghandId::StrokeDashoffset) {
+                let forced_svg_color = forced_auto
+                    && matches!(
+                        id,
+                        LonghandId::StopColor | LonghandId::FloodColor | LonghandId::LightingColor
+                    )
+                    && (author.contains(&id) || data.attr(markup5ever::LocalName::from(name)).is_some())
+                    && !data.attr(markup5ever::LocalName::from(name)).is_some_and(|v| {
+                        matches!(
+                            v.trim().to_ascii_lowercase().as_str(),
+                            "currentcolor"
+                                | "accentcolor"
+                                | "accentcolortext"
+                                | "activetext"
+                                | "buttonborder"
+                                | "buttonface"
+                                | "buttontext"
+                                | "canvas"
+                                | "canvastext"
+                                | "field"
+                                | "fieldtext"
+                                | "graytext"
+                                | "highlight"
+                                | "highlighttext"
+                                | "linktext"
+                                | "mark"
+                                | "marktext"
+                                | "selecteditem"
+                                | "selecteditemtext"
+                                | "visitedtext"
+                                | "activeborder"
+                                | "activecaption"
+                                | "appworkspace"
+                                | "background"
+                                | "buttonhighlight"
+                                | "buttonshadow"
+                                | "captiontext"
+                                | "inactiveborder"
+                                | "inactivecaption"
+                                | "inactivecaptiontext"
+                                | "infobackground"
+                                | "infotext"
+                                | "menu"
+                                | "menutext"
+                                | "scrollbar"
+                                | "threeddarkshadow"
+                                | "threedface"
+                                | "threedhighlight"
+                                | "threedlightshadow"
+                                | "threedshadow"
+                                | "window"
+                                | "windowframe"
+                                | "windowtext"
+                        )
+                    });
+                if author.contains(&id) || dashed || modern_color_attr || forced_svg_color {
+                    let value = if forced_svg_color {
+                        format_srgb(style.clone_color())
+                    } else if matches!(id, LonghandId::StrokeDasharray | LonghandId::StrokeDashoffset) {
                         self.resolved_dash(id, style, dash_scale)
                             .unwrap_or_else(|| {
                                 let v = computed_value(style, id);
@@ -2171,7 +2238,7 @@ impl<'a> Writer<'a> {
                                 }
                             })
                     } else if matches!(id, LonghandId::Fill | LonghandId::Stroke)
-                        && (modern_color_attr || {
+                        && (forced_auto || modern_color_attr || {
                             let v = computed_value(style, id);
                             let l = v.to_ascii_lowercase();
                             l.contains("color-mix(") || l.contains("oklch(") || l.contains("oklab(") || l.contains("lab(") || l.contains("lch(") || l.contains("color(")
@@ -2185,12 +2252,17 @@ impl<'a> Writer<'a> {
                         };
                         match &paint.kind {
                             SVGPaintKind::Color(c) => {
-                                let rgba = c.resolve_to_absolute(&style.clone_color()).as_color_color().to_rgba8();
-                                if rgba.a == 255 {
-                                    format!("rgb({},{},{})", rgba.r, rgba.g, rgba.b)
+                                let abs = if forced_auto {
+                                    let resolved = c.resolve_to_absolute(&style.clone_color());
+                                    if resolved.alpha > 0.0 {
+                                        style.clone_color()
+                                    } else {
+                                        resolved
+                                    }
                                 } else {
-                                    format!("rgba({},{},{},{:.6})", rgba.r, rgba.g, rgba.b, f32::from(rgba.a) / 255.0)
-                                }
+                                    c.resolve_to_absolute(&style.clone_color())
+                                };
+                                format_srgb(abs)
                             }
                             _ => computed_value(style, id),
                         }
@@ -2385,7 +2457,24 @@ impl<'a> Writer<'a> {
                     if author.contains(&id) || data.attr(markup5ever::LocalName::from(name)).is_some() {
                         continue;
                     }
-                    let value = computed_value(style, id);
+                    let value = if forced_auto && matches!(id, LonghandId::Fill | LonghandId::Stroke) {
+                        use style::values::generics::svg::SVGPaintKind;
+                        let paint = if id == LonghandId::Fill {
+                            &style.get_inherited_svg().fill
+                        } else {
+                            &style.get_inherited_svg().stroke
+                        };
+                        match &paint.kind {
+                            SVGPaintKind::Color(c)
+                                if c.resolve_to_absolute(&style.clone_color()).alpha > 0.0 =>
+                            {
+                                format_srgb(style.clone_color())
+                            }
+                            _ => computed_value(style, id),
+                        }
+                    } else {
+                        computed_value(style, id)
+                    };
                     if value != initial {
                         let _ = write!(declarations, "{name}:{value};");
                     }
