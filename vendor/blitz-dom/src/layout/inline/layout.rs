@@ -348,14 +348,162 @@ impl LayoutPassState<'_> {
                 }
             }
             if let Some(spec) = clamp_spec {
-                // (`line-clamp: auto` balances first and clamps after, as Chromium does: WPT
-                // css-overflow `line-clamp-balance-007`, `-010`.)
-                return (spec.lines != u32::MAX)
+                // (`line-clamp: auto` balances after clamping in `line_clamp.rs`: WPT
+                // css-overflow `line-clamp-balance-003`..`-010`.)
+                return (spec.lines != u32::MAX && !spec.auto)
                     .then(|| ((spec.lines as usize).saturating_sub(used), parent, has_following));
             }
             child = parent;
         }
         None
+    }
+
+    /// Whether `node_id` or a BFC ancestor has `line-clamp: auto` (`ClampSpec::auto`), which
+    /// balances kept lines after initial clamping rather than before.
+    fn has_auto_clamp_in_bfc(&self, node_id: NodeId) -> bool {
+        let stays_in_bfc = |id: NodeId| {
+            let node = &self.nodes[id];
+            node.is_anonymous()
+                || node.primary_styles().is_some_and(|s| {
+                    use style::values::computed::Overflow;
+                    use style::values::specified::box_::{DisplayInside, DisplayOutside};
+                    let b = s.get_box();
+                    b.display.outside() == DisplayOutside::Block
+                        && b.display.inside() == DisplayInside::Flow
+                        && matches!(b.overflow_x, Overflow::Visible | Overflow::Clip)
+                        && matches!(b.overflow_y, Overflow::Visible | Overflow::Clip)
+                        && !crate::node::style_is_out_of_flow(&s)
+                        && !b.float.is_floating()
+                })
+        };
+        let mut cur = node_id;
+        for _ in 0..64 {
+            if self.line_clamp_of(cur).is_some_and(|s| s.auto) {
+                return true;
+            }
+            if !stays_in_bfc(cur) {
+                return false;
+            }
+            let Some(parent) = self.nodes[cur].layout_parent.get() else { return false };
+            cur = parent;
+        }
+        false
+    }
+
+    /// Re-balances `block` (width `block_width` CSS px) after `line-clamp: auto` clamped it to
+    /// `kept_lines` (`None` if all lines fit so far), returning whether line break ranges changed.
+    pub(crate) fn rebalance_for_auto_clamp(
+        &mut self,
+        clamp_root: NodeId,
+        block: NodeId,
+        block_width: f32,
+        kept_lines: Option<usize>,
+        has_following: bool,
+        ellipsis_text: &str,
+    ) -> bool {
+        let scale = self.doc.viewport.scale();
+        let max_advance = block_width * scale;
+        let wants = self.nodes[block].primary_styles().is_some_and(|s| {
+            let text = s.get_inherited_text();
+            text.text_wrap_mode != style::computed_values::text_wrap_mode::T::Nowrap
+                && s.slow_clone_text_wrap_style() == style::values::computed::TextWrapStyle::Balance
+        });
+        if !wants || !max_advance.is_finite() {
+            return false;
+        }
+        let ellipsis = if ellipsis_text.is_empty() {
+            Box::default()
+        } else {
+            self.shape_ellipsis(block, ellipsis_text)
+        };
+        let ellipsis_width = ellipsis
+            .lines()
+            .next()
+            .map_or(0.0, |l| (ellipsis.full_width().max(0.0) - l.metrics().hanging_advance).max(0.0));
+        let alignment_info = self.nodes[block]
+            .primary_styles()
+            .map(|s| {
+                let text_align = s.clone_text_align();
+                let alignment = stylo_to_parley::text_align(text_align);
+                let last_line_alignment = stylo_to_parley::text_align_last(s.clone_text_align_last()).or(
+                    (text_align == style::values::specified::TextAlignKeyword::JustifyAll)
+                        .then_some(parley::Alignment::Justify),
+                );
+                (alignment, last_line_alignment)
+            })
+            .unwrap_or((parley::layout::Alignment::Start, None));
+        let Some(inline_layout) = self.nodes[block]
+            .data
+            .downcast_element_mut()
+            .and_then(|el| el.inline_layout_data.as_deref_mut())
+        else {
+            return false;
+        };
+        if inline_layout.first_line_layout
+            || inline_layout.layout.inline_boxes().any(|b| b.kind != parley::InlineBoxKind::SpanStart && b.kind != parley::InlineBoxKind::SpanEnd)
+        {
+            return false;
+        }
+        if kept_lines.is_some_and(|target| !(2..=6).contains(&target)) {
+            return false;
+        }
+        let old_height = inline_layout.layout.height() / scale;
+        let old_ranges: Vec<std::ops::Range<usize>> =
+            inline_layout.layout.lines().map(|l| l.text_range()).collect();
+        inline_layout.layout.break_all_lines(Some(max_advance));
+        let has_forced_break = inline_layout
+            .layout
+            .lines()
+            .take(inline_layout.layout.len().saturating_sub(1))
+            .any(|l| l.break_reason() == BreakReason::Explicit);
+        if has_forced_break {
+            inline_layout.layout.break_all_lines(Some(max_advance));
+            return false;
+        }
+        let total_lines = inline_layout.layout.len();
+        let limit = if let Some(target) = kept_lines {
+            if total_lines < target || (total_lines == target && !has_following) {
+                None
+            } else {
+                let cut_end = clamped_cut_end(&inline_layout.layout, target, ellipsis_width, max_advance, scale);
+                balanced_wrap_limit_with_target(
+                    |width| break_clamped_counts(&mut inline_layout.layout, width, scale, target, cut_end, ellipsis_width),
+                    max_advance,
+                    scale,
+                    target,
+                    Some(target),
+                )
+            }
+        } else {
+            balanced_wrap_limit(
+                |width| break_counts(&mut inline_layout.layout, width, scale),
+                max_advance,
+                scale,
+                6,
+            )
+        };
+        let Some(limit) = limit else {
+            return false;
+        };
+        inline_layout.layout.break_all_lines(Some(limit));
+        // pyro: `text-wrap: balance` narrows the wrap limit to balance line breaks, not the
+        // container width used for alignment or `line-clamp` ellipsis fitting (e.g. when balancing
+        // moves a word onto a second line that is then clamped away: `line-clamp-balance-005`).
+        inline_layout.layout.set_unwrapped_max_advance(max_advance);
+        let new_ranges: Vec<std::ops::Range<usize>> =
+            inline_layout.layout.lines().map(|l| l.text_range()).collect();
+        let options = AlignmentOptions {
+            align_when_overflowing: false,
+            last_line_alignment: alignment_info.1,
+        };
+        inline_layout.layout.align(alignment_info.0, options);
+        inline_layout.counted_lines = inline_layout.layout.len() as u32;
+        let new_height = inline_layout.layout.height() / scale;
+        let delta_h = new_height - old_height;
+        if block != clamp_root && delta_h.abs() > 0.01 {
+            self.nodes[block].update_unrounded_layout(|l| l.size.height = (l.size.height + delta_h).max(0.0));
+        }
+        old_ranges != new_ranges
     }
 }
 
@@ -2075,11 +2223,9 @@ impl LayoutPassState<'_> {
                 // six lines. Beside floats (whose lines differ in width) every line's room is
                 // narrowed by the most that keeps the count, as in Blink (see `FloatBalance`).
                 let balance_wanted = wraps
+                    && !self.has_auto_clamp_in_bfc(node_id)
                     && self.nodes[node_id].primary_styles().is_some_and(|s| {
                         s.slow_clone_text_wrap_style() == style::values::computed::TextWrapStyle::Balance
-                            // A block-size clamp (`max-height` with `line-clamp`) is not applied
-                            // yet: the lines it would cut stay as they are.
-                            && matches!(s.slow_clone_max_height(), style::values::computed::MaxSize::None)
                     });
                 // Lines that `line-clamp` would cut off are left as they are.
                 // pyro: and so are those an ancestor's line clamp cuts: only the lines it leaves
@@ -2094,6 +2240,22 @@ impl LayoutPassState<'_> {
                     (a, b) => a.or(b),
                 };
                 let balance_clamp = active_clamp.map_or(usize::MAX, |(lines, _, _)| lines.max(1));
+                let float_clamp_ellipsis = active_clamp
+                    .filter(|_| floats_involved)
+                    .map(|(lines_left, clamp_root, _)| {
+                        let ellipsis_text = self.clamp_ellipsis_text(clamp_root);
+                        let ellipsis_width = if ellipsis_text.is_empty() {
+                            0.0
+                        } else {
+                            let ellipsis = self.shape_ellipsis(node_id, &ellipsis_text);
+                            ellipsis
+                                .lines()
+                                .next()
+                                .map_or(0.0, |l| (ellipsis.full_width().max(0.0) - l.metrics().hanging_advance).max(0.0))
+                        };
+                        (lines_left, ellipsis_width)
+                    });
+                let text_end_trimmed = inline_layout.text.trim_end().len();
                 let mut group_balance_limits: Vec<Option<f32>> = Vec::new();
                 let balance_limit = if balance_wanted && !floats_involved {
                     let clamp = balance_clamp;
@@ -2354,8 +2516,16 @@ impl LayoutPassState<'_> {
                         match yield_data {
                             YieldData::LineBreak(line_break_data) => {
                                 if let Some(saved_state) = line_start_state.take()
-                                    && let Some(retry_slot) =
-                                        retry_line_slot(&block_ctx, &line_slot, &line_break_data, wraps, scale).or_else(|| {
+                                    && let Some(retry_slot) = {
+                                        let keep_on_clamp_line = float_clamp_ellipsis.is_some_and(|(lines_left, ew)| {
+                                            line_count_so_far + 1 == lines_left
+                                                && line_break_data.metrics.inline_max_coord > 0.0
+                                                && line_slot.width * scale >= ew - 0.01 * scale
+                                                && line_break_data.text_end < text_end_trimmed
+                                        });
+                                        retry_line_slot(&block_ctx, &line_slot, &line_break_data, wraps && !keep_on_clamp_line, scale)
+                                    }
+                                    .or_else(|| {
                                             let wider = (line_narrowed && !line_widened)
                                                 .then(|| wider_line_slot(&block_ctx, &line_slot, &line_break_data, scale))
                                                 .flatten();
@@ -2966,8 +3136,19 @@ impl LayoutPassState<'_> {
                 let edge = line.span_text_edge(line.root_style(), trim.edge, trim.over);
                 end_trim = if trim.over { edge - line.metrics().block_min_coord } else { line.metrics().block_max_coord - edge };
             }
+            // pyro: an under-ruby annotation on the last line that overflows its bare line box
+            // can bleed into the box's bottom padding without expanding its height (CSS Ruby 1
+            // § 4.4, matching `line_clamp.rs` for `line-clamp-auto-with-ruby-005.tentative`).
+            let ruby_under = if end.is_none()
+                && padding.bottom > 0.0
+                && let Some(line) = last_formatted.and_then(|i| layout.get(i))
+            {
+                line.metrics().annotation_overflow[1].max(0.0).min(padding.bottom * scale)
+            } else {
+                0.0
+            };
             // (Not above where a `<br>`'s clearance put the end of the content.)
-            height = (height - text_box_shift - end_trim).max((br_clear_floor - text_box_shift).min(height));
+            height = (height - text_box_shift - end_trim - ruby_under).max((br_clear_floor - text_box_shift).min(height));
             text_box_overflows = text_box_shift > 0.0 || end_trim > 0.0;
             // pyro: the floats placed among the lines move with them; one placed after the last
             // line moves up by its trimmed end too, as that line box itself is shorter (Blink).

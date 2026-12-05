@@ -1091,6 +1091,9 @@ pub(crate) struct TextCut {
     /// pyro: a byte offset in the root's text: the cut keeps the atoms before it (`keep_left`) or
     /// from it, wherever they are on the line, in place of those left or right of `edge`.
     pub split: Option<usize>,
+    /// pyro: horizontal shift (layout units) for kept runs displaced past `edge` by bidi
+    /// reordering of discarded atoms (`truncate_line_at_soft_wrap`).
+    pub shift: f32,
 }
 
 impl TextCut {
@@ -2527,11 +2530,17 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
             let normalized_coords: &[i16] = bytemuck::cast_slice(run.normalized_coords());
             let unshifted = transform;
             let transform = shifted(transform, shift);
-            // pyro: on macOS glyph origins snap to quarters of a device pixel along the
-            // baseline, as Skia's subpixel positioning does, where the run is drawn untransformed
-            // (only translated) into a raster: a recording paint (the PDF's) keeps the exact x.
-            let position = glyph_grid(transform, runs.is_none() && vertical.is_none() && glyph_xform.is_none());
             let (kept, kept_extent) = (paint.kept.clone(), paint.kept_extent);
+            let bidi_shift = cut.and_then(|c| {
+                if c.shift == 0.0 {
+                    return None;
+                }
+                let (kx0, kx1) = kept_extent?;
+                let shifted_past = if c.keep_left { kx1 > c.edge + 0.5 } else { kx0 < c.edge - 0.5 };
+                shifted_past.then_some(f64::from(c.shift))
+            }).unwrap_or(0.0);
+            let transform = shifted(transform, bidi_shift);
+            let position = glyph_grid(transform, runs.is_none() && vertical.is_none() && glyph_xform.is_none());
             // Zero-size text is invisible, but hinting can give its glyphs ink. Fully
             // transparent text is skipped too: backends draw color (emoji) glyphs opaque.
             // pyro: a recording paint (the PDF's) keeps it, as invisible text.

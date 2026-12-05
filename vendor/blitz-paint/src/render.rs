@@ -4119,9 +4119,9 @@ fn truncate_line_at_soft_wrap(
     let hyphenated_fit_width = hyphenated.lines().next().map_or(hyphenated_width, |l| (hyphenated_width - l.metrics().hanging_advance).max(0.0));
     let width = if metrics.inline_max_coord > 0.0 { width.min(metrics.inline_max_coord) } else { width } + scrolled;
     // The line's atoms: (logical key, x0, x1, whether it is white space, the byte offset a soft
-    // wrap opportunity before it breaks at). A cluster's key is its text offset; an atomic
-    // inline's, that of the cluster before it in the line's direction (it has no text).
-    let mut atoms: Vec<(f64, f32, f32, bool, Option<usize>)> = Vec::new();
+    // wrap opportunity before it breaks at, byte range end). A cluster's key is its text offset; an
+    // atomic inline's, that of the cluster before it in the line's direction (it has no text).
+    let mut atoms: Vec<(f64, f32, f32, bool, Option<usize>, usize)> = Vec::new();
     for item in line.items() {
         match item {
             parley::PositionedLayoutItem::GlyphRun(run) => {
@@ -4140,13 +4140,13 @@ fn truncate_line_at_soft_wrap(
                     let opportunity = (cluster.is_soft_wrap_opportunity()
                         && (wraps_here || text.get(..start).is_some_and(|before| before.ends_with('\u{200B}'))))
                     .then_some(start);
-                    atoms.push((cluster.text_range().start as f64, x, x + advance, space, opportunity));
+                    atoms.push((start as f64, x, x + advance, space, opportunity, cluster.text_range().end));
                     x += advance;
                 }
             }
             parley::PositionedLayoutItem::InlineBox(ibox) => {
                 if ibox.kind == parley::InlineBoxKind::InFlow {
-                    atoms.push((f64::NAN, ibox.x, ibox.x + ibox.width, false, None));
+                    atoms.push((f64::NAN, ibox.x, ibox.x + ibox.width, false, None, line.text_range().start));
                 }
             }
         }
@@ -4170,33 +4170,81 @@ fn truncate_line_at_soft_wrap(
     // `line-clamp/block-ellipsis-041`.)
     let line_start = if rtl { metrics.inline_min_coord + metrics.offset + metrics.advance } else { metrics.inline_min_coord + metrics.offset };
     let mut far = line_start;
+    let mut logical_far = line_start;
+    let mut non_space_far = line_start;
+    let mut non_space_atom_end = 0usize;
+    let mut non_space_byte_end = line.text_range().start;
+    let mut has_bidi_reorder = false;
     let fits_with = |far: f32, w: f32| if rtl { far - w >= -epsilon } else { far + w <= width + epsilon };
     let fits = |far: f32| fits_with(far, ellipsis_fit_width);
     // (A break at a soft hyphen shows a hyphen too.)
     let after_hyphen = |offset: usize| text.get(..offset).is_some_and(|before| before.ends_with('\u{AD}'));
-    // The last break that fits: its byte offset, where the content before it ends, and whether
-    // it is at a soft hyphen.
-    let mut best: Option<(usize, f32, bool)> = None;
-    for (index, &(_, x0, x1, space, opportunity)) in atoms.iter().enumerate() {
+    // The last break that fits: atom index, byte offset, where the content before it ends, and
+    // whether it is at a soft hyphen.
+    let mut best: Option<(usize, usize, f32, bool)> = None;
+    for (index, &(_, x0, x1, space, opportunity, range_end)) in atoms.iter().enumerate() {
+        let effective_far = if has_bidi_reorder { non_space_far } else { far };
         if index > 0
             && let Some(offset) = opportunity
         {
             let hyphen = after_hyphen(offset);
-            if fits_with(far, if hyphen { hyphenated_fit_width } else { ellipsis_fit_width }) {
-                best = Some((offset, far, hyphen));
+            if fits_with(effective_far, if hyphen { hyphenated_fit_width } else { ellipsis_fit_width }) {
+                let (idx, split_at) = if has_bidi_reorder {
+                    (non_space_atom_end, non_space_byte_end)
+                } else {
+                    (index, offset)
+                };
+                best = Some((idx, split_at, effective_far, hyphen));
             }
+        }
+        let adv = (x1 - x0).max(0.0);
+        if rtl {
+            if x1 > logical_far + 0.5 || x0 < logical_far - adv - 0.5 {
+                has_bidi_reorder = true;
+            }
+            logical_far -= adv;
+        } else {
+            if x0 < logical_far - 0.5 || x1 > logical_far + adv + 0.5 {
+                has_bidi_reorder = true;
+            }
+            logical_far += adv;
         }
         if !space {
             far = if rtl { far.min(x0) } else { far.max(x1) };
+            non_space_far = logical_far;
+            non_space_atom_end = index + 1;
+            non_space_byte_end = range_end;
         }
     }
+    let total_far = if has_bidi_reorder { non_space_far } else { far };
     // (The whole line fits beside it once its trailing spaces and break hang.)
-    if fits(far) {
+    if fits(total_far) {
         return None;
     }
-    let (split, end, hyphen) = best.unwrap_or((line.text_range().start, line_start, false));
+    let (best_idx, split, end, hyphen) = best.unwrap_or((0, line.text_range().start, line_start, false));
+    let bidi_shift = if has_bidi_reorder && best_idx > 0 {
+        let kept_edge = atoms[..best_idx]
+            .iter()
+            .filter(|&&(_, x0, x1, _, _, _)| if rtl { x0 < end - 0.5 } else { x1 > end + 0.5 })
+            .map(|&(_, x0, x1, _, _, _)| if rtl { x1 } else { x0 })
+            .fold(if rtl { f32::NEG_INFINITY } else { f32::INFINITY }, |acc, v| {
+                if rtl { acc.max(v) } else { acc.min(v) }
+            });
+        let discarded_before: f32 = if kept_edge.is_finite() {
+            atoms[best_idx..]
+                .iter()
+                .filter(|&&(_, x0, x1, _, _, _)| if rtl { x0 >= kept_edge - 0.5 } else { x1 <= kept_edge + 0.5 })
+                .map(|&(_, x0, x1, _, _, _)| (x1 - x0).max(0.0))
+                .sum()
+        } else {
+            0.0
+        };
+        if rtl { discarded_before } else { -discarded_before }
+    } else {
+        0.0
+    };
     let x = if rtl { end - if hyphen { hyphenated_width } else { ellipsis_width } } else { end };
-    Some((crate::text::TextCut { edge: end, keep_left: true, split: Some(split) }, x, hyphen))
+    Some((crate::text::TextCut { edge: end, keep_left: true, split: Some(split), shift: bidi_shift }, x, hyphen))
 }
 
 /// pyro: `text-overflow: ellipsis` on one line, as Chromium applies it: a line whose content
@@ -4230,11 +4278,11 @@ fn truncate_line(
         let line_start = metrics.inline_min_coord + metrics.offset;
         let (start, end) = (line_start, line_start + metrics.advance + line.justification_advance());
         if !rtl && end - metrics.hanging_advance + ellipsis_fit_width <= width + epsilon {
-            let cut = crate::text::TextCut { edge: f32::INFINITY, keep_left: true, split: None };
+            let cut = crate::text::TextCut { edge: f32::INFINITY, keep_left: true, split: None, shift: 0.0 };
             return Some((cut, end - metrics.hanging_advance));
         }
         if rtl && start + metrics.hanging_advance - ellipsis_fit_width >= -epsilon {
-            let cut = crate::text::TextCut { edge: f32::NEG_INFINITY, keep_left: false, split: None };
+            let cut = crate::text::TextCut { edge: f32::NEG_INFINITY, keep_left: false, split: None, shift: 0.0 };
             return Some((cut, start + metrics.hanging_advance - ellipsis_width));
         }
     }
@@ -4248,7 +4296,7 @@ fn truncate_line(
         if !forced && metrics.offset + metrics.advance - metrics.hanging_advance <= width + epsilon {
             return None;
         }
-        let cut = crate::text::TextCut { edge: width - ellipsis_width, keep_left: true, split: None };
+        let cut = crate::text::TextCut { edge: width - ellipsis_width, keep_left: true, split: None, shift: 0.0 };
         let mut end = runs().filter_map(|run| cut.kept(&run).1).map(|(_, x1)| x1).fold(None, |a: Option<f32>, x| Some(a.map_or(x, |a| a.max(x))));
         let first_box = line
             .items()
@@ -4297,7 +4345,7 @@ fn truncate_line(
                 }
             }
             if let Some(content_end) = content_end.filter(|&e| e < end) {
-                return Some((crate::text::TextCut { edge: content_end, keep_left: true, split: None }, content_end));
+                return Some((crate::text::TextCut { edge: content_end, keep_left: true, split: None, shift: 0.0 }, content_end));
             }
         }
         if let Some(end) = end {
@@ -4320,17 +4368,17 @@ fn truncate_line(
                 return None;
             }
             let edge = ibox.x + ibox.width;
-            return Some((crate::text::TextCut { edge, keep_left: true, split: None }, edge));
+            return Some((crate::text::TextCut { edge, keep_left: true, split: None, shift: 0.0 }, edge));
         }
         let Some(edge) = first_run.and_then(|run| crate::text::TextCut::end_atom(&run, false)).map(|(_, x1)| x1) else {
             return Some((cut, metrics.offset));
         };
-        Some((crate::text::TextCut { edge, keep_left: true, split: None }, edge))
+        Some((crate::text::TextCut { edge, keep_left: true, split: None, shift: 0.0 }, edge))
     } else {
         if !forced && metrics.offset + metrics.hanging_advance >= start - epsilon {
             return None;
         }
-        let cut = crate::text::TextCut { edge: start + ellipsis_width, keep_left: false, split: None };
+        let cut = crate::text::TextCut { edge: start + ellipsis_width, keep_left: false, split: None, shift: 0.0 };
         let start = runs().filter_map(|run| cut.kept(&run).1).map(|(x0, _)| x0).fold(None, |a: Option<f32>, x| Some(a.map_or(x, |a| a.min(x))));
         if let Some(start) = start {
             return Some((cut, start - ellipsis_width));
@@ -4339,7 +4387,7 @@ fn truncate_line(
         let Some(edge) = last.and_then(|run| crate::text::TextCut::end_atom(&run, true)).map(|(x0, _)| x0) else {
             return Some((cut, metrics.offset + metrics.advance - ellipsis_width));
         };
-        Some((crate::text::TextCut { edge, keep_left: false, split: None }, edge - ellipsis_width))
+        Some((crate::text::TextCut { edge, keep_left: false, split: None, shift: 0.0 }, edge - ellipsis_width))
     }
 }
 
@@ -5504,8 +5552,8 @@ impl ElementCx<'_, '_> {
                     let passes: &[Option<crate::text::TextCut>] = match edge {
                         Some(edge) => {
                             cuts = [
-                                Some(crate::text::TextCut { edge, keep_left: true, split }),
-                                Some(crate::text::TextCut { edge, keep_left: false, split }),
+                                Some(crate::text::TextCut { edge, keep_left: true, split, shift: 0.0 }),
+                                Some(crate::text::TextCut { edge, keep_left: false, split, shift: 0.0 }),
                             ];
                             &cuts
                         }

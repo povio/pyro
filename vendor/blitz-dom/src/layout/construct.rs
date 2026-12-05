@@ -648,6 +648,26 @@ pub(crate) fn collect_layout_children(
     collect_layout_children_with_wrap(doc, container_node_id, out, None);
     place_inside_marker(doc, container_node_id, out);
     place_rendered_legend(doc, container_node_id, out);
+    // pyro: Chromium lays out element `::scroll-marker`s before `::column::scroll-marker`s in
+    // `::scroll-marker-group` (WPT css-overflow `targeted-column-scroll-marker-selection-003`, `-004`),
+    // while `nodes[group].children` keeps columns first for counter evaluation.
+    if doc.nodes[container_node_id]
+        .scroll_pseudo()
+        .is_some_and(|(pe, _)| pe == style::selector_parser::PseudoElement::ScrollMarkerGroup)
+    {
+        let (col_markers, mut elem_markers): (Vec<NodeId>, Vec<NodeId>) = out
+            .children
+            .iter()
+            .copied()
+            .partition(|&id| {
+                doc.nodes[id]
+                    .scroll_pseudo()
+                    .and_then(|(_, origin)| doc.nodes.get(origin)?.scroll_pseudo())
+                    .is_some_and(|(pe, _)| pe == style::selector_parser::PseudoElement::Column)
+            });
+        elem_markers.extend(col_markers);
+        out.children = elem_markers.into();
+    }
     // pyro: table parts among a block container's children are wrapped in anonymous tables
     // (CSS 2.1 §17.2.1, `table_fixup`). A table fixes up its own children; an inline root's
     // layout children are its atomic inlines.
@@ -2742,33 +2762,56 @@ fn collect_complex_layout_children_in(
     if let Some(first) = own_first {
         place_complex_child(doc, out, container_node_id, first, hide_whitespace, needs_wrap, false, false);
     }
-    let mut index = 0usize;
-    doc.iter_children_and_pseudos_mut(container_node_id, |child_id, doc| {
-        let mut at_middle_start = false;
-        let mut at_middle_end = false;
-        if doc.nodes[child_id].data.kind() != NodeKind::Comment {
-            index += 1;
-            if let Some(middle) = &middle {
-                if !middle.contains(&(index - 1)) {
-                    return;
+    let is_marker_group = doc.nodes[container_node_id]
+        .scroll_pseudo()
+        .is_some_and(|(pe, _)| pe == style::selector_parser::PseudoElement::ScrollMarkerGroup);
+    if is_marker_group && middle.is_none() {
+        let is_column_marker = |id: NodeId| {
+            doc.nodes[id]
+                .scroll_pseudo()
+                .and_then(|(_, origin)| doc.nodes.get(origin)?.scroll_pseudo())
+                .is_some_and(|(pe, _)| pe == style::selector_parser::PseudoElement::Column)
+        };
+        let (col_markers, elem_markers): (Vec<NodeId>, Vec<NodeId>) = doc.nodes[container_node_id]
+            .children
+            .iter()
+            .copied()
+            .partition(|&id| is_column_marker(id));
+        for child_id in elem_markers {
+            place_complex_child(doc, out, container_node_id, child_id, hide_whitespace, needs_wrap, false, false);
+        }
+        for child_id in col_markers {
+            place_complex_child(doc, out, container_node_id, child_id, hide_whitespace, needs_wrap, false, false);
+        }
+    } else {
+        let mut index = 0usize;
+        doc.iter_children_and_pseudos_mut(container_node_id, |child_id, doc| {
+            let mut at_middle_start = false;
+            let mut at_middle_end = false;
+            if doc.nodes[child_id].data.kind() != NodeKind::Comment {
+                index += 1;
+                if let Some(middle) = &middle {
+                    if !middle.contains(&(index - 1)) {
+                        return;
+                    }
+                    at_middle_start = index - 1 == *middle.start();
+                    at_middle_end = index - 1 == *middle.end();
                 }
-                at_middle_start = index - 1 == *middle.start();
-                at_middle_end = index - 1 == *middle.end();
             }
-        }
-        if siblings && scroll_markers::has_box_siblings(&doc.nodes[child_id]) {
-            let boxes = scroll_markers::with_own_siblings(&doc.nodes, container_node_id, child_id);
-            for id in boxes {
-                let (start, end) = if id == child_id { (at_middle_start, at_middle_end) } else { (false, false) };
-                place_complex_child(doc, out, container_node_id, id, hide_whitespace, needs_wrap, start, end);
+            if siblings && scroll_markers::has_box_siblings(&doc.nodes[child_id]) {
+                let boxes = scroll_markers::with_own_siblings(&doc.nodes, container_node_id, child_id);
+                for id in boxes {
+                    let (start, end) = if id == child_id { (at_middle_start, at_middle_end) } else { (false, false) };
+                    place_complex_child(doc, out, container_node_id, id, hide_whitespace, needs_wrap, start, end);
+                }
+            } else {
+                place_complex_child(doc, out, container_node_id, child_id, hide_whitespace, needs_wrap, at_middle_start, at_middle_end);
             }
-        } else {
-            place_complex_child(doc, out, container_node_id, child_id, hide_whitespace, needs_wrap, at_middle_start, at_middle_end);
-        }
-        if let Some(ib) = doc.nodes[child_id].interest_button() {
-            place_complex_child(doc, out, container_node_id, ib, hide_whitespace, needs_wrap, false, false);
-        }
-    });
+            if let Some(ib) = doc.nodes[child_id].interest_button() {
+                place_complex_child(doc, out, container_node_id, ib, hide_whitespace, needs_wrap, false, false);
+            }
+        });
+    }
     for id in own.into_iter().filter(|&id| Some(id) != own_first) {
         place_complex_child(doc, out, container_node_id, id, hide_whitespace, needs_wrap, false, false);
     }

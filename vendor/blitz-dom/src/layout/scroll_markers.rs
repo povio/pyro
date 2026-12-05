@@ -1895,28 +1895,53 @@ impl BaseDocument {
         if !inside {
             return None;
         }
+        let column_of = |container: NodeId, node_id: NodeId| -> Option<usize> {
+            let (_, y, _, _) = self.layout_rect_in_scroller(container, node_id, true);
+            let strip_y = y + self.nodes[container].unrounded_layout().border.top;
+            let mut ordinal = 0;
+            for fragment in &self.nodes[container].column_fragments()?.fragments {
+                if strip_y < fragment.strip_end {
+                    return (!fragment.spanner).then_some(ordinal);
+                }
+                ordinal += usize::from(!fragment.spanner);
+            }
+            None
+        };
         let path = self.tree_path(target);
-        let mut chosen = None;
-        let mut target_columns = std::collections::HashMap::new();
+        let multicol = candidates.iter().find_map(|&(_, col)| col.and(Some(scroller))).filter(|&c| {
+            self.nodes[c].column_fragments().is_some()
+        });
+        let target_col = multicol.and_then(|c| column_of(c, target));
+        let mut chosen: Option<((usize, u8, Vec<usize>), Target)> = None;
         for &candidate in candidates {
+            let cand_path = match candidate {
+                (id, None) => Some(self.tree_path(id)),
+                (_, Some(_)) => None,
+            };
             let at_or_before = match candidate {
-                (container, Some(index)) => target_columns.entry(container).or_insert_with(|| {
-                    let (_, y, _, _) = self.layout_rect_in_scroller(container, target, true);
-                    let strip_y = y + self.nodes[container].unrounded_layout().border.top;
-                    let mut ordinal = 0;
-                    for fragment in &self.nodes[container].column_fragments()?.fragments {
-                        if strip_y < fragment.strip_end { return (!fragment.spanner).then_some(ordinal); }
-                        ordinal += usize::from(!fragment.spanner);
-                    }
-                    None
-                }).is_some_and(|column| index as usize <= column),
-                (id, None) => self.tree_path(id) <= path,
+                (container, Some(index)) => {
+                    let col = if Some(container) == multicol { target_col } else { column_of(container, target) };
+                    col.is_some_and(|c| index as usize <= c)
+                }
+                (id, None) => {
+                    let _ = id;
+                    cand_path.as_deref().is_some_and(|p| p <= path.as_slice())
+                }
             };
             if at_or_before {
-                chosen = Some(candidate);
+                let rank = match candidate {
+                    (_, Some(index)) => (index as usize, 0, Vec::new()),
+                    (id, None) => {
+                        let col = multicol.and_then(|c| column_of(c, id)).unwrap_or(0);
+                        (col, 1, cand_path.unwrap_or_default())
+                    }
+                };
+                if chosen.as_ref().is_none_or(|(best_rank, _)| rank >= *best_rank) {
+                    chosen = Some((rank, candidate));
+                }
             }
         }
-        chosen.or(candidates.first().copied())
+        chosen.map(|(_, c)| c).or(candidates.first().copied())
     }
 
     /// The child indices from the root down to `node_id` (tree order compares them).

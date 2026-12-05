@@ -5637,7 +5637,7 @@ impl Layout {
         }
         let mut chosen = none;
         let mut snap = |axis: usize, t: Option<i64>, size: f64| match (t, best[axis]) {
-            (Some(_), Some((b, id))) if mandatory || only.is_some() || target[axis].is_some_and(|t| (b - t).abs() <= size / 3.0) => {
+            (Some(_), Some((b, id))) if mandatory || only.is_some_and(|o| o[axis].is_some()) || target[axis].is_some_and(|t| (b - t).abs() <= size / 3.0) => {
                 chosen[axis] = Some(id);
                 Some(b.round() as i64)
             }
@@ -5889,13 +5889,36 @@ impl Layout {
         changes
     }
 
-    /// Records the layout `scroller` (`None`: the viewport) is settled in (nothing at the top).
+    /// CSS Scroll Anchoring: block-start physical side of `scroller` (`None`: the viewport).
+    fn anchor_block_side(&self, dom: &Dom, scroller: Option<NodeId>) -> style::logical_geometry::PhysicalSide {
+        let el = scroller.or_else(|| self.viewport_style_element(dom));
+        el.and_then(|node| self.style.stylo_style(dom, node))
+            .map_or_else(
+                style::logical_geometry::WritingMode::horizontal_tb,
+                |style| style.writing_mode,
+            )
+            .block_start_physical_side()
+    }
+
+    /// Whether `offset` has moved past the origin along `scroller`'s block axis.
+    fn is_anchor_scrolled(&self, dom: &Dom, scroller: Option<NodeId>, offset: (i32, i32)) -> bool {
+        use style::logical_geometry::PhysicalSide;
+        match self.anchor_block_side(dom, scroller) {
+            PhysicalSide::Top => offset.1 > 0,
+            PhysicalSide::Bottom => offset.1 < 0,
+            PhysicalSide::Left => offset.0 > 0,
+            PhysicalSide::Right => offset.0 < 0,
+        }
+    }
+
+    /// Records the layout `scroller` (`None`: the viewport) is settled in and the
+    /// anchor it would keep there (anything at the block-start origin clears it).
     fn capture_scroll_anchor(&mut self, dom: &Dom, scroller: Option<NodeId>) {
-        let top = match scroller {
-            Some(el) => self.scroll_top(el),
-            None => self.window_scroll.1,
+        let offset = match scroller {
+            Some(el) => self.element_scroll.get(&el).copied().unwrap_or((0, 0)),
+            None => self.window_scroll,
         };
-        if top <= 0 {
+        if !self.is_anchor_scrolled(dom, scroller, offset) {
             self.scroll_anchors.remove(&scroller);
             return;
         }
@@ -6105,11 +6128,26 @@ impl Layout {
             // does not stop there; WPT `position-change-heuristic-in-nested-scroll-box`). A scroll
             // container or a paint-contained one is the anchor itself.
             let scrolls = self.style.overflow_axes(dom, child);
-            let opaque = !propagated && (scrolls.x || scrolls.y || self.contains_paint(dom, child));
+            let child_scrolled = self.element_scroll.get(&child).is_some_and(|&(sx, sy)| sx != 0 || sy != 0);
+            let opaque = !propagated && (self.contains_paint(dom, child) || ((scrolls.x || scrolls.y) && child_scrolled));
             if !opaque {
                 let inside = positioned || self.forms_containing_block(dom, child, b);
-                if let Some(a) = self.anchor_in(dom, flow, child, port, inside, keep) {
-                    return Some(a);
+                let child_port = if clipped {
+                    let cx0 = b.rect.x + b.border[LEFT];
+                    let cy0 = b.rect.y + b.border[TOP];
+                    [
+                        port[0].max(cx0),
+                        port[1].max(cy0),
+                        port[2].min(cx0 + b.client_width),
+                        port[3].min(cy0 + b.client_height),
+                    ]
+                } else {
+                    port
+                };
+                if child_port[2] > child_port[0] && child_port[3] > child_port[1] {
+                    if let Some(a) = self.anchor_in(dom, flow, child, child_port, inside, keep) {
+                        return Some(a);
+                    }
                 }
             }
             return Some(child);
@@ -6187,7 +6225,7 @@ impl Layout {
                 }
                 None => self.window_scroll,
             };
-            if y <= 0 {
+            if !self.is_anchor_scrolled(dom, scroller, (x, y)) {
                 continue;
             }
             let el = scroller;
@@ -6201,33 +6239,50 @@ impl Layout {
                 continue;
             }
             let (Some(ab), Some(oab)) = (flow.get(anchor), old.get(anchor)) else { continue };
+            use style::logical_geometry::PhysicalSide;
+            let block_side = self.anchor_block_side(dom, el);
+            let (horizontal, reversed) = match block_side {
+                PhysicalSide::Top => (false, false),
+                PhysicalSide::Bottom => (false, true),
+                PhysicalSide::Left => (true, false),
+                PhysicalSide::Right => (true, true),
+            };
+            let edge = |b: &LayoutBox| {
+                let pos = if horizontal { b.rect.x } else { b.rect.y };
+                let size = if horizontal { b.rect.width } else { b.rect.height };
+                if reversed { pos + size } else { pos }
+            };
+            let scroller_origin = |b: &LayoutBox| if horizontal { b.rect.x } else { b.rect.y };
             let delta = match el {
                 Some(el) => {
                     let (Some(sb), Some(osb)) = (flow.get(el), old.get(el)) else { continue };
-                    (ab.rect.y - sb.rect.y) - (oab.rect.y - osb.rect.y)
+                    (edge(ab) - scroller_origin(sb)) - (edge(oab) - scroller_origin(osb))
                 }
                 // The viewport has no box: document coordinates.
-                None => ab.rect.y - oab.rect.y,
+                None => edge(ab) - edge(oab),
             };
-            let total = y as f64 + self.scroll_anchor_carry.get(&el).copied().unwrap_or(0.0) + delta;
-            let ny = total.round().clamp(0.0, i32::MAX as f64) as i32;
-            let rest = if delta != 0.0 { (total - ny as f64).clamp(-0.5, 0.5) } else { 0.0 };
+            let cur_axis = if horizontal { x } else { y };
+            let total = cur_axis as f64 + self.scroll_anchor_carry.get(&el).copied().unwrap_or(0.0) + delta;
+            let (min_clamp, max_clamp) = if reversed { (-(i32::MAX as f64), 0.0) } else { (0.0, i32::MAX as f64) };
+            let next_axis = total.round().clamp(min_clamp, max_clamp) as i32;
+            let rest = if delta != 0.0 { (total - next_axis as f64).clamp(-0.5, 0.5) } else { 0.0 };
             if rest != 0.0 {
                 self.scroll_anchor_carry.insert(el, rest);
             } else {
                 self.scroll_anchor_carry.remove(&el);
             }
-            if ny != y {
+            let (nx, ny) = if horizontal { (next_axis, y) } else { (x, next_axis) };
+            if (nx, ny) != (x, y) {
                 match el {
                     Some(el) => {
-                        self.element_scroll.insert(el, (x, ny));
+                        self.element_scroll.insert(el, (nx, ny));
                         moved.push(ScrollTarget::Container(el));
                     }
                     None => {
                         // Within the new scroll range (WPT `anchoring-with-bounds-clamping`: the
                         // anchor's move is applied before the range clamps the offset).
-                        let (_, ry) = self.viewport_scroll_range(dom);
-                        self.window_scroll = (x, ny.clamp(ry.0, ry.1));
+                        let (rx, ry) = self.viewport_scroll_range(dom);
+                        self.window_scroll = (nx.clamp(rx.0, rx.1), ny.clamp(ry.0, ry.1));
                         if self.window_scroll == (x, y) {
                             continue;
                         }
@@ -6450,8 +6505,13 @@ impl Layout {
                     let (offset_x, offset_y) = alignment.offsets(|| {
                         self.viewport_style_element(dom).and_then(|node| self.style.stylo_style(dom, node)).map(|style| style.writing_mode)
                     });
-                    let (width, height) = (self.inner_width() as f64 - gl - gr, self.inner_height() as f64 - gt - gb);
                     let root = dom.document_element(self.document()).ok().flatten();
+                    let (offset_x, offset_y) = if let Some(container) = root.or_else(|| self.viewport_style_element(dom)) {
+                        self.snap_aligned_offsets(dom, container, el, offset_x, offset_y, true)
+                    } else {
+                        (offset_x, offset_y)
+                    };
+                    let (width, height) = (self.inner_width() as f64 - gl - gr, self.inner_height() as f64 - gt - gb);
                     let [pl, pt, pr, pb] = self.reveal_scroll_padding(dom, alignment, root, width, height);
                     let left = offset_x(target.left() - gl - pl, target.width, (width - pl - pr).max(0.0), self.window_scroll.0 as i64);
                     let top = offset_y(target.top() - gt - pt, target.height, (height - pt - pb).max(0.0), self.window_scroll.1 as i64);
@@ -6559,10 +6619,14 @@ impl Layout {
                 }
             }
         }
-        let mut anchored: Vec<Option<NodeId>> =
-            self.element_scroll.iter().filter(|(_, &(_, y))| y > 0).map(|(&k, _)| Some(k)).collect();
+        let mut anchored: Vec<Option<NodeId>> = self
+            .element_scroll
+            .iter()
+            .filter(|&(&k, &o)| self.is_anchor_scrolled(dom, Some(k), o))
+            .map(|(&k, _)| Some(k))
+            .collect();
         // (The viewport last: after its offset is clamped below.)
-        if self.window_scroll.1 > 0 {
+        if self.is_anchor_scrolled(dom, None, self.window_scroll) {
             anchored.push(None);
         }
         self.scroll_anchors.retain(|k, _| anchored.contains(k));
@@ -7496,7 +7560,7 @@ impl Layout {
                 // pyro: a snap area of a snapping container is scrolled to its snap position (its
                 // `scroll-snap-align` in place of the alignment asked for), as Chromium does (CSS
                 // Scroll Snap 1 § 4; WPT css-overflow `targeted-column-scroll-marker-selection-001`).
-                let (offset_x, offset_y) = if target_owns_snap_area { self.snap_aligned_offsets(dom, node, el, offset_x, offset_y, false) } else { (offset_x, offset_y) };
+                let (offset_x, offset_y) = if target_owns_snap_area { self.snap_aligned_offsets(dom, node, el, offset_x, offset_y, script) } else { (offset_x, offset_y) };
                 target_owns_snap_area = false;
                 let (port_width, port_height) = (self.client_width(dom, node), self.client_height(dom, node));
                 let [pl, pt, pr, pb] = self.reveal_scroll_padding(dom, alignment, Some(node), port_width, port_height);
@@ -7548,8 +7612,17 @@ impl Layout {
             self.synced_geometry_source(dom).and_then(|s| s.viewport_gutters()).unwrap_or([0.0; 4]);
         let (offset_x, offset_y) = alignment.offsets(|| self.viewport_style_element(dom)
             .and_then(|node| self.style.stylo_style(dom, node)).map(|style| style.writing_mode));
-        let (width, height) = (self.inner_width() as f64 - gl - gr, self.inner_height() as f64 - gt - gb);
         let root = dom.document_element(self.document()).ok().flatten();
+        let (offset_x, offset_y) = if target_owns_snap_area {
+            if let Some(container) = root.or_else(|| self.viewport_style_element(dom)) {
+                self.snap_aligned_offsets(dom, container, el, offset_x, offset_y, script)
+            } else {
+                (offset_x, offset_y)
+            }
+        } else {
+            (offset_x, offset_y)
+        };
+        let (width, height) = (self.inner_width() as f64 - gl - gr, self.inner_height() as f64 - gt - gb);
         let [pl, pt, pr, pb] = self.reveal_scroll_padding(dom, alignment, root, width, height);
         let left = offset_x(target.left() - gl - pl, target.width, (width - pl - pr).max(0.0), self.window_scroll.0 as i64);
         let top = offset_y(target.top() - gt - pt, target.height, (height - pt - pb).max(0.0), self.window_scroll.1 as i64);
