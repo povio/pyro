@@ -908,6 +908,35 @@ impl ElementCx<'_, '_> {
                 });
                 let size = sized.as_ref().unwrap_or(layer.size);
                 let clip = area.to_path(0.1);
+                if sized.is_none()
+                    && elements
+                        .iter()
+                        .all(|e| matches!(e.image, GenericCrossFadeImage::Color(_)))
+                {
+                    let (mut pr, mut pg, mut pb, mut pa) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+                    for (element, weight) in elements.iter().zip(weights) {
+                        let w = weight * scale;
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        if let GenericCrossFadeImage::Color(color) = &element.image {
+                            let c = color.resolve_to_absolute(current_color).as_srgb_color();
+                            let a = c.components[3] * w;
+                            pr += c.components[0] * a;
+                            pg += c.components[1] * a;
+                            pb += c.components[2] * a;
+                            pa += a;
+                        }
+                    }
+                    let blended = if pa > 0.0 {
+                        let inv = 1.0 / pa;
+                        Color::new([pr * inv, pg * inv, pb * inv, pa.clamp(0.0, 1.0)])
+                    } else {
+                        Color::TRANSPARENT
+                    };
+                    scene.fill(Fill::NonZero, self.transform, blended, None, &clip);
+                    return;
+                }
                 scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, self.transform, &clip, None, None);
                 for (element, weight) in elements.iter().zip(weights) {
                     let weight = weight * scale;

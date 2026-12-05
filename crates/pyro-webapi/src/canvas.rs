@@ -1782,12 +1782,12 @@ fn image_source(
                     };
                     src_oriented && dst_oriented
                 };
-                // pyro: an SVG image's size is its natural size, whatever its bitmap's (rasterized
-                // no larger than a fixed number of pixels): the source rectangle maps onto it.
+                // pyro: an SVG image's size (and any image with `Content-DPR` / pixel density)
+                // is its natural size, whatever its bitmap's: the source rectangle maps onto it.
                 let natural = source_page
-                    .image_is_svg(n.id)
-                    .then(|| source_page.dom.borrow().natural_size(n.id))
-                    .flatten()
+                    .dom
+                    .borrow()
+                    .natural_size(n.id)
                     .filter(|(w, h)| *w >= 1.0 && *h >= 1.0);
                 if !color_space_conversion {
                     return Ok(source_page.image_pixmap_raw(n.id, from_image).map(|(pixmap, clean)| ImageHandle {

@@ -316,7 +316,9 @@ pub(crate) fn resolve_images(
                 if response.body.is_empty() || response.body.len() > MAX_BYTES {
                     continue;
                 }
-                let Some(data) = SvgResource::new(response.body, response.opaque, &doc.raster_budget) else { continue };
+                let Some(data) = SvgResource::new(response.body, response.opaque, &doc.raster_budget)
+                    .map(|r| r.with_content_dpr(response.content_dpr))
+                else { continue };
                 let data = Arc::new(data);
                 if !retain_source(sources, key, data.clone(), |(scope, url)| scope.capacity() + url.capacity()) { continue; }
                 data

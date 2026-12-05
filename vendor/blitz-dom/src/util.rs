@@ -15,6 +15,7 @@ pub type Color = AlphaColor<Srgb>;
 pub struct SvgResource {
     pub bytes: std::sync::Arc<Vec<u8>>,
     pub opaque: bool,
+    pub content_dpr: Option<f32>,
     charge: std::sync::Arc<pyro_raster::SourceLease>,
     pub bindings: Vec<(String, std::sync::Arc<SvgResource>)>,
 }
@@ -22,7 +23,12 @@ impl SvgResource {
     pub fn new(bytes: impl Into<std::sync::Arc<Vec<u8>>>, opaque: bool, page: &pyro_raster::PageRasters) -> Option<Self> {
         let bytes = bytes.into();
         let charge = page.retain_source(bytes.clone()).ok()?;
-        Some(Self { bytes, opaque, charge, bindings: Vec::new() })
+        Some(Self { bytes, opaque, content_dpr: None, charge, bindings: Vec::new() })
+    }
+
+    pub fn with_content_dpr(mut self, content_dpr: Option<f32>) -> Self {
+        self.content_dpr = content_dpr.filter(|d| d.is_finite() && *d > 0.0);
+        self
     }
 
     pub fn belongs_to(&self, page: &pyro_raster::PageRasters) -> bool { self.charge.belongs_to(page) }
@@ -1696,7 +1702,19 @@ pub fn parse_svg_resources_with_params(source: &[u8], resources: Option<&SvgReso
                         return Some(usvg::ImageKind::SVG(usvg::Tree::from_str(&wrapper, &inner).ok()?));
                     }
                 }
-                svg_data_kind("text/plain", resource.bytes.clone(), options, page, &external_images, 0)
+                let kind = svg_data_kind("text/plain", resource.bytes.clone(), options, page, &external_images, 0)?;
+                if let Some(dpr) = resource.content_dpr.filter(|d| (*d - 1.0).abs() > f32::EPSILON) {
+                    if let Ok(raster) = page.decode(&resource.bytes) {
+                        let (w, h) = (raster.width as f32 / dpr, raster.height as f32 / dpr);
+                        let wrapper = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><image href="resource" width="{w}" height="{h}" preserveAspectRatio="none"/></svg>"#);
+                        let inner_kind = std::sync::Mutex::new(Some(kind));
+                        let inner = usvg::Options { image_href_resolver: usvg::ImageHrefResolver {
+                            resolve_string: Box::new(move |_, _| inner_kind.lock().ok()?.take()), ..Default::default()
+                        }, ..Default::default() };
+                        return Some(usvg::ImageKind::SVG(usvg::Tree::from_str(&wrapper, &inner).ok()?));
+                    }
+                }
+                Some(kind)
             }),
         },
         ..Default::default()
