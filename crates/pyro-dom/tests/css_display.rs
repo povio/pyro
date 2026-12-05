@@ -17,6 +17,9 @@ fn display_ruby_and_ruby_text_parse_and_serialize_as_blink() {
         ("block ruby", "block ruby"),
         ("ruby block", "block ruby"),
         ("ruby-text", "ruby-text"),
+        ("ruby-base", "ruby-base"),
+        ("ruby-base-container", "ruby-base-container"),
+        ("ruby-text-container", "ruby-text-container"),
         ("RUBY", "ruby"),
         ("Ruby-Text", "ruby-text"),
         // Unchanged neighbours.
@@ -29,9 +32,6 @@ fn display_ruby_and_ruby_text_parse_and_serialize_as_blink() {
     }
     // WPT display-invalid.html and Chrome's rejections.
     for value in [
-        "ruby-base",
-        "ruby-base-container",
-        "ruby-text-container",
         "run-in ruby",
         "ruby run-in",
         "ruby list-item",
@@ -58,6 +58,9 @@ fn display_ruby_is_an_inline_or_block_flow_box_to_layout() {
         (Display::PyroRuby, Display::Inline, true),
         (Display::PyroBlockRuby, Display::Block, false),
         (Display::PyroRubyText, Display::Inline, true),
+        (Display::PyroRubyBase, Display::Inline, true),
+        (Display::PyroRubyBaseContainer, Display::Inline, true),
+        (Display::PyroRubyTextContainer, Display::Inline, true),
     ] {
         assert_eq!(display.without_ruby(), outside);
         assert_eq!(display.outside(), outside.outside());

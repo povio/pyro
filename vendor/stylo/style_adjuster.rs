@@ -844,10 +844,12 @@ impl<'a, 'b: 'a> StyleAdjuster<'a, 'b> {
         }
         let self_display = *self_box.get_display();
         #[cfg(feature = "servo")]
-        if self_display == Display::PyroRubyText
-            || element.is_some_and(|e| e.is_html_element() && matches!(&**e.local_name(), "rb" | "rbc" | "rtc"))
-        {
+        if self_display == Display::PyroRubyText || self_display.is_pyro_ruby_base() {
             return true;
+        }
+        #[cfg(feature = "servo")]
+        if self_display.is_pyro_ruby_base_container() || self_display.is_pyro_ruby_text_container() {
+            return false;
         }
         match self_display {
             // Ruby base and text are always non-breakable.

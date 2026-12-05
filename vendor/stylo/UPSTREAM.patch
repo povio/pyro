@@ -10339,13 +10339,11 @@ diff -ruN a/sharing/checks.rs b/sharing/checks.rs
  }
 diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 --- a/style_adjuster.rs	2026-11-11 19:55:57
-+++ b/style_adjuster.rs	2026-12-04 21:08:34
-@@ -184,8 +184,101 @@
-         self.style
-             .mutate_box()
++++ b/style_adjuster.rs	2026-12-05 09:00:02
+@@ -186,6 +186,99 @@
              .set_adjusted_display(new_display, false);
-+    }
-+
+     }
+ 
 +    /// pyro: `display: -webkit-box` in the servo engine, which has no legacy box layout. With
 +    /// `-webkit-box-orient: vertical` and a line clamp the box is a block container whose lines
 +    /// are clamped, as in Blink and Gecko (above); the style keeps that in
@@ -10421,8 +10419,8 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        if clamps {
 +            self.style.add_flags(ComputedValueFlags::WEBKIT_LINE_CLAMP_APPLIES);
 +        }
-     }
- 
++    }
++
 +    /// pyro: a child of a legacy horizontal `-webkit-box` (laid out as flex) flexes by
 +    /// `-webkit-box-flex`, growing and shrinking alike, and its `align-self` does nothing (the
 +    /// box's `-webkit-box-align` aligns it): Blink's `LayoutDeprecatedFlexibleBox`.
@@ -10480,7 +10478,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      /// Whether we should skip any item-based display property blockification on
      /// this element.
      fn skip_item_display_fixup<E>(&self, element: Option<E>) -> bool
-@@ -231,21 +355,36 @@
+@@ -231,8 +355,16 @@
  
          blockify_if!(self.style.is_root_element);
          if !self.skip_item_display_fixup(element) {
@@ -10499,17 +10497,17 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
  
          let is_item_or_root = blockify;
- 
+@@ -240,12 +372,19 @@
          blockify_if!(self.style.is_floating());
          blockify_if!(self.style.is_absolutely_positioned());
-+
+ 
 +        let is_top_layer = self.style.pseudo == Some(&crate::selector_parser::PseudoElement::Backdrop)
 +            || element.is_some_and(|e| {
 +                let s = e.state();
 +                s.contains(dom::ElementState::MODAL) || s.contains(dom::ElementState::FULLSCREEN)
 +            });
 +        blockify_if!(is_top_layer);
- 
++
          if !blockify {
              return;
          }
@@ -10530,12 +10528,10 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          {
              // TODO(emilio): Figure out if we can just set the adjusted display
              // on Gecko too and unify this code path.
-@@ -404,6 +544,51 @@
-                 self.style.mutate_box().set_display(Display::InlineBlock);
-             }
+@@ -406,6 +546,51 @@
          }
-+    }
-+
+     }
+ 
 +    /// pyro: `text-combine-upright: all` on an inline box in a vertical (not sideways) line: its
 +    /// text is combined into one upright 1em square (CSS Writing Modes 4 § 9.1.1). Laid out as an
 +    /// inline-block of `horizontal-tb` writing (`adjust_for_writing_mode` below makes it one), 1em
@@ -10579,9 +10575,11 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        self.style
 +            .mutate_font()
 +            .set_line_height(crate::values::computed::LineHeight::Length(NonNegative(Length::new(em.px()))));
-     }
- 
++    }
++
      /// CSS overflow-x and overflow-y require some fixup as well in some cases.
+     /// https://drafts.csswg.org/css-overflow-3/#overflow-properties
+     /// "Computed value: as specified, except with `visible`/`clip` computing to
 @@ -419,9 +604,14 @@
          }
  
@@ -10599,10 +10597,19 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
      }
  
-@@ -502,6 +692,31 @@
+@@ -493,6 +683,31 @@
+             return;
          }
-     }
  
++        let pos = self.style.mutate_position();
++        if let Some(width) = new_width {
++            pos.set_contain_intrinsic_width(width);
++        }
++        if let Some(height) = new_height {
++            pos.set_contain_intrinsic_height(height);
++        }
++    }
++
 +    /// pyro: the servo build's twin of the gecko adjustment above: `content-visibility: auto`
 +    /// gives `contain-intrinsic-width` and `-height` an `auto` (computed `auto 1000vmax`, not
 +    /// `1000vmax`), whose last remembered size a skipped box then takes (WPT css-sizing
@@ -10619,18 +10626,9 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
 +        if new_width.is_none() && new_height.is_none() {
 +            return;
 +        }
-+        let pos = self.style.mutate_position();
-+        if let Some(width) = new_width {
-+            pos.set_contain_intrinsic_width(width);
-+        }
-+        if let Some(height) = new_height {
-+            pos.set_contain_intrinsic_height(height);
-+        }
-+    }
-+
-     /// Handles the relevant sections in:
-     ///
-     /// https://drafts.csswg.org/css-display/#unbox-html
+         let pos = self.style.mutate_position();
+         if let Some(width) = new_width {
+             pos.set_contain_intrinsic_width(width);
 @@ -547,6 +762,7 @@
          let new_collapse = match old_collapse {
              WhiteSpaceCollapse::Preserve | WhiteSpaceCollapse::BreakSpaces => old_collapse,
@@ -10647,17 +10645,19 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      fn should_suppress_linebreak<E>(&self, element: Option<E>) -> bool
      where
          E: TElement,
-@@ -627,17 +842,19 @@
+@@ -627,17 +842,21 @@
                  return true;
              }
          }
 -        match *self_box.get_display() {
 +        let self_display = *self_box.get_display();
 +        #[cfg(feature = "servo")]
-+        if self_display == Display::PyroRubyText
-+            || element.is_some_and(|e| e.is_html_element() && matches!(&**e.local_name(), "rb" | "rbc" | "rtc"))
-+        {
++        if self_display == Display::PyroRubyText || self_display.is_pyro_ruby_base() {
 +            return true;
++        }
++        #[cfg(feature = "servo")]
++        if self_display.is_pyro_ruby_base_container() || self_display.is_pyro_ruby_text_container() {
++            return false;
 +        }
 +        match self_display {
              // Ruby base and text are always non-breakable.
@@ -10675,7 +10675,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              Display::RubyBaseContainer | Display::RubyTextContainer
                  if element.is_none_or(|e| e.is_html_element()) =>
              {
-@@ -655,13 +872,10 @@
+@@ -655,13 +874,10 @@
      /// * inlinify block descendants,
      /// * suppress border and padding for ruby level containers,
      /// * correct unicode-bidi.
@@ -10689,7 +10689,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          let self_display = *self.style.get_box().get_display();
          // Check whether line break should be suppressed for this element.
          if self.should_suppress_linebreak(element) {
-@@ -688,7 +902,10 @@
+@@ -688,7 +904,10 @@
  
          // Force bidi isolation on all internal ruby boxes and ruby container
          // per spec https://drafts.csswg.org/css-ruby-1/#bidi
@@ -10700,7 +10700,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              let new_value = match *self.style.get_text().get_unicode_bidi() {
                  UnicodeBidi::Normal | UnicodeBidi::Embed => Some(UnicodeBidi::Isolate),
                  UnicodeBidi::BidiOverride => Some(UnicodeBidi::IsolateOverride),
-@@ -793,7 +1010,9 @@
+@@ -793,7 +1012,9 @@
              a => a,
          };
  
@@ -10711,7 +10711,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
              if *self.style.get_font().get_line_height() == LineHeight::normal() {
                  return;
              }
-@@ -821,6 +1040,253 @@
+@@ -821,6 +1042,253 @@
      /// for web-compat reasons.
      /// We intentionally don't check 'list-style-image' below since we want it to use
      /// the same font as its fallback ('list-style-type') in case it fails to load.
@@ -10965,7 +10965,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      #[cfg(feature = "gecko")]
      fn adjust_for_marker_pseudo(&mut self, author_or_user_specified_properties: &LonghandIdSet) {
          use crate::values::computed::counters::Content;
-@@ -1029,7 +1495,32 @@
+@@ -1029,7 +1497,32 @@
              pos.set_align_self(flipped);
          } else {
              pos.set_justify_self(flipped);
@@ -10998,7 +10998,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
      }
  
      /// Adjusts the style to account for various fixups that don't fit naturally into the cascade.
-@@ -1064,7 +1555,20 @@
+@@ -1064,7 +1557,20 @@
          //     "Should always have an element around for non-pseudo styles"
          // );
  
@@ -11019,7 +11019,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.adjust_for_prohibited_display_contents(element);
          #[cfg(feature = "gecko")]
          {
-@@ -1072,6 +1576,15 @@
+@@ -1072,6 +1578,15 @@
              self.adjust_for_text_control_editing_root();
          }
          self.adjust_for_top_layer();
@@ -11035,7 +11035,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          self.blockify_if_necessary(layout_parent_style, element);
          #[cfg(feature = "gecko")]
          self.adjust_for_webkit_line_clamp();
-@@ -1082,14 +1595,25 @@
+@@ -1082,14 +1597,25 @@
              self.adjust_for_contain();
              self.adjust_for_contain_intrinsic_size();
          }
@@ -19388,7 +19388,7 @@ diff -ruN a/values/specified/border.rs b/values/specified/border.rs
      #[inline]
 diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 --- a/values/specified/box.rs	2026-11-11 19:55:57
-+++ b/values/specified/box.rs	2026-12-04 11:15:12
++++ b/values/specified/box.rs	2026-12-05 09:03:25
 @@ -15,7 +15,7 @@
      GenericLineClamp, GenericOverflowClipMargin, GenericPerspective, GenericScrollbarInset,
      MaxLines, OverflowClipMarginBox,
@@ -19504,7 +19504,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  #[allow(missing_docs)]
  #[derive(
      Clone,
-@@ -213,127 +253,159 @@
+@@ -213,127 +253,177 @@
      ToShmem,
  )]
  #[repr(C)]
@@ -19537,12 +19537,18 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    /// pyro: `display: ruby-text` (CSS Ruby 1, as Blink): `inline flow` with this bit, like
 +    /// [`Self::RUBY_MASK`]. It blockifies to `block`, as in Blink.
 +    pub const RUBY_TEXT_MASK: u32 = 0b0010000000000000;
++    /// pyro: `ruby-base`, `ruby-base-container`, `ruby-text-container` sub-kinds stored in bits
++    /// 16..18 when `inside() != DisplayInside::Layout`.
++    pub const RUBY_KIND_MASK: u32 = 0x0007_0000;
++    pub const RUBY_BASE_KIND: u32 = 1 << 16;
++    pub const RUBY_BASE_CONTAINER_KIND: u32 = 2 << 16;
++    pub const RUBY_TEXT_CONTAINER_KIND: u32 = 3 << 16;
 +    /// pyro: `display: run-in` (CSS 2.1 § 9.2.3), a block (`block flow`) with this bit: where it
 +    /// runs in, the next block box lays it out as its first inline box (blitz-dom
 +    /// `layout::construct`); everywhere else it is the block box it says.
 +    pub const RUN_IN_MASK: u32 = 0b0000000010000000;
 +    pub const OUTSIDE_SHIFT: u32 = 8;
- 
++
 +    /// pyro: `display: run-in` (see [`Self::RUN_IN_MASK`]).
 +    pub const RunIn: Self = Self(
 +        ((DisplayOutside::Block as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32 | Self::RUN_IN_MASK,
@@ -19560,7 +19566,19 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    pub const PyroRubyText: Self = Self(
 +        ((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32 | Self::RUBY_TEXT_MASK,
 +    );
-+
++    /// pyro: `display: ruby-base` (CSS Ruby 1).
++    pub const PyroRubyBase: Self = Self(
++        ((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32 | Self::RUBY_BASE_KIND,
++    );
++    /// pyro: `display: ruby-base-container` (CSS Ruby 1).
++    pub const PyroRubyBaseContainer: Self = Self(
++        ((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32 | Self::RUBY_BASE_CONTAINER_KIND,
++    );
++    /// pyro: `display: ruby-text-container` (CSS Ruby 1).
++    pub const PyroRubyTextContainer: Self = Self(
++        ((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32 | Self::RUBY_TEXT_CONTAINER_KIND,
++    );
+ 
      /// https://drafts.csswg.org/css-display/#the-display-properties
      /// ::new() inlined so cbindgen can use it
      pub const None: Self =
@@ -19714,7 +19732,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  
      /// Make a display enum value from <display-outside> and <display-inside> values.
-@@ -344,24 +416,52 @@
+@@ -344,24 +434,52 @@
              return v;
          }
          Self(v.0 | Self::LIST_ITEM_MASK)
@@ -19771,7 +19789,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  
      /// Whether this is `display: inline` (or `inline list-item`).
-@@ -370,6 +470,43 @@
+@@ -370,6 +488,69 @@
          self.outside() == DisplayOutside::Inline && self.inside() == DisplayInside::Flow
      }
  
@@ -19805,28 +19823,69 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +        (self.0 & Self::RUBY_TEXT_MASK) != 0
 +    }
 +
++    /// pyro: whether this is `display: ruby-base`.
++    #[inline]
++    pub const fn is_pyro_ruby_base(&self) -> bool {
++        (self.0 & Self::INSIDE_MASK) != DisplayInside::Layout as u32
++            && (self.0 & Self::RUBY_KIND_MASK) == Self::RUBY_BASE_KIND
++    }
++
++    /// pyro: whether this is `display: ruby-base-container`.
++    #[inline]
++    pub const fn is_pyro_ruby_base_container(&self) -> bool {
++        (self.0 & Self::INSIDE_MASK) != DisplayInside::Layout as u32
++            && (self.0 & Self::RUBY_KIND_MASK) == Self::RUBY_BASE_CONTAINER_KIND
++    }
++
++    /// pyro: whether this is `display: ruby-text-container`.
++    #[inline]
++    pub const fn is_pyro_ruby_text_container(&self) -> bool {
++        (self.0 & Self::INSIDE_MASK) != DisplayInside::Layout as u32
++            && (self.0 & Self::RUBY_KIND_MASK) == Self::RUBY_TEXT_CONTAINER_KIND
++    }
++
 +    /// pyro: this value without the ruby bits: the `inline` or `block` box layout sees for
-+    /// `ruby`, `block ruby` and `ruby-text` (any other value is unchanged).
++    /// `ruby`, `block ruby`, `ruby-text`, `ruby-base`, `ruby-base-container`, `ruby-text-container`
++    /// (any other value is unchanged).
 +    #[inline]
 +    pub const fn without_ruby(&self) -> Self {
-+        Self(self.0 & !(Self::RUBY_MASK | Self::RUBY_TEXT_MASK))
++        if (self.0 & Self::INSIDE_MASK) == DisplayInside::Layout as u32 {
++            Self(self.0 & !(Self::RUBY_MASK | Self::RUBY_TEXT_MASK))
++        } else {
++            Self(self.0 & !(Self::RUBY_MASK | Self::RUBY_TEXT_MASK | Self::RUBY_KIND_MASK))
++        }
 +    }
 +
      /// Returns whether this `display` value is some kind of list-item.
      #[inline]
      pub const fn is_list_item(&self) -> bool {
-@@ -387,6 +524,10 @@
+@@ -378,6 +559,10 @@
+ 
+     /// Returns whether this `display` value is a ruby level container.
+     pub fn is_ruby_level_container(&self) -> bool {
++        #[cfg(feature = "servo")]
++        if self.is_pyro_ruby_base_container() || self.is_pyro_ruby_text_container() {
++            return true;
++        }
+         match *self {
+             #[cfg(feature = "gecko")]
+             Display::RubyBaseContainer | Display::RubyTextContainer => true,
+@@ -387,6 +572,14 @@
  
      /// Returns whether this `display` value is one of the types for ruby.
      pub fn is_ruby_type(&self) -> bool {
 +        #[cfg(feature = "servo")]
-+        if (self.0 & (Self::RUBY_MASK | Self::RUBY_TEXT_MASK)) != 0 {
++        if (self.0 & (Self::RUBY_MASK | Self::RUBY_TEXT_MASK)) != 0
++            || self.is_pyro_ruby_base()
++            || self.is_pyro_ruby_base_container()
++            || self.is_pyro_ruby_text_container()
++        {
 +            return true;
 +        }
          match self.inside() {
              #[cfg(feature = "gecko")]
              DisplayInside::Ruby
-@@ -413,7 +554,7 @@
+@@ -413,7 +606,7 @@
      /// This is used to implement various style fixups.
      pub fn is_item_container(&self) -> bool {
          match self.inside() {
@@ -19835,7 +19894,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              _ => false,
          }
      }
-@@ -426,8 +567,9 @@
+@@ -426,8 +619,9 @@
              return true;
          }
          match *self {
@@ -19846,7 +19905,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              _ => false,
          }
      }
-@@ -440,6 +582,17 @@
+@@ -440,6 +634,21 @@
          if is_root_element && (self.is_contents() || self.is_list_item()) {
              return Display::Block;
          }
@@ -19858,13 +19917,17 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +        if self.is_pyro_ruby() {
 +            return Display::PyroBlockRuby;
 +        }
-+        if self.is_pyro_ruby_text() {
++        if self.is_pyro_ruby_text()
++            || self.is_pyro_ruby_base()
++            || self.is_pyro_ruby_base_container()
++            || self.is_pyro_ruby_text_container()
++        {
 +            return Display::Block;
 +        }
  
          match self.outside() {
              DisplayOutside::Inline => {
-@@ -449,7 +602,7 @@
+@@ -449,7 +658,7 @@
                      DisplayInside::FlowRoot => DisplayInside::Flow,
                      inside => inside,
                  };
@@ -19873,7 +19936,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              },
              DisplayOutside::Block | DisplayOutside::None => *self,
              _ => Display::Block,
-@@ -458,8 +611,11 @@
+@@ -458,8 +667,11 @@
  
      /// Convert this display into an equivalent inline-outside display.
      /// https://drafts.csswg.org/css-display/#inlinify
@@ -19886,7 +19949,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          match self.outside() {
              DisplayOutside::Block => {
                  let inside = match self.inside() {
-@@ -468,7 +624,7 @@
+@@ -468,7 +680,7 @@
                      DisplayInside::Flow => DisplayInside::FlowRoot,
                      inside => inside,
                  };
@@ -19895,7 +19958,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              },
              _ => *self,
          }
-@@ -495,11 +651,30 @@
+@@ -495,11 +707,30 @@
      Inside(DisplayInside),
      Outside(DisplayOutside),
      ListItem,
@@ -19926,16 +19989,25 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          Ok(try_match_ident_ignore_ascii_case! { input,
              "none" => Full(Display::None),
              "contents" => Full(Display::Contents),
-@@ -523,23 +698,26 @@
+@@ -519,27 +750,35 @@
+             "table-cell" => Full(Display::TableCell),
+             #[cfg(feature = "gecko")]
+             "ruby-base" => Full(Display::RubyBase),
++            #[cfg(feature = "servo")]
++            "ruby-base" => Full(Display::PyroRubyBase),
+             #[cfg(feature = "gecko")]
              "ruby-base-container" => Full(Display::RubyBaseContainer),
++            #[cfg(feature = "servo")]
++            "ruby-base-container" => Full(Display::PyroRubyBaseContainer),
              #[cfg(feature = "gecko")]
              "ruby-text" => Full(Display::RubyText),
-+            // pyro: `ruby-text` in servo too (Blink parses it; not `ruby-base` or the containers).
 +            #[cfg(feature = "servo")]
 +            "ruby-text" => Full(Display::PyroRubyText),
              #[cfg(feature = "gecko")]
              "ruby-text-container" => Full(Display::RubyTextContainer),
 -            #[cfg(feature = "gecko")]
++            #[cfg(feature = "servo")]
++            "ruby-text-container" => Full(Display::PyroRubyTextContainer),
              "-webkit-box" => Full(Display::WebkitBox),
 -            #[cfg(feature = "gecko")]
              "-webkit-inline-box" => Full(Display::WebkitInlineBox),
@@ -19955,7 +20027,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              "flex" => Inside(DisplayInside::Flex),
              "flow-root" => Inside(DisplayInside::FlowRoot),
              "table" => Inside(DisplayInside::Table),
-@@ -547,6 +725,8 @@
+@@ -547,6 +786,8 @@
              "grid-lanes" if is_display_grid_lanes_enabled() => Inside(DisplayInside::GridLanes),
              #[cfg(feature = "gecko")]
              "ruby" => Inside(DisplayInside::Ruby),
@@ -19964,7 +20036,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          })
      }
  }
-@@ -558,10 +738,33 @@
+@@ -558,10 +799,42 @@
      {
          let outside = self.outside();
          let inside = self.inside();
@@ -19981,6 +20053,15 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +        }
 +        if self.is_pyro_ruby_text() {
 +            return dest.write_str("ruby-text");
++        }
++        if self.is_pyro_ruby_base() {
++            return dest.write_str("ruby-base");
++        }
++        if self.is_pyro_ruby_base_container() {
++            return dest.write_str("ruby-base-container");
++        }
++        if self.is_pyro_ruby_text_container() {
++            return dest.write_str("ruby-text-container");
 +        }
 +        if inside == DisplayInside::Layout {
 +            if outside == DisplayOutside::Inline {
@@ -19999,7 +20080,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              Display::WebkitInlineBox => dest.write_str("-webkit-inline-box"),
              Display::TableCaption => dest.write_str("table-caption"),
              _ => match (outside, inside) {
-@@ -603,11 +806,18 @@
+@@ -603,11 +876,18 @@
  
          let outside = self.outside();
          let inside = self.inside();
@@ -20018,7 +20099,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  
          if self.is_list_item()
              && (outside != DisplayOutside::Block || inside != DisplayInside::Flow)
-@@ -626,10 +836,27 @@
+@@ -626,10 +906,27 @@
  impl Parse for Display {
      fn parse(_: &ParserContext, input: &mut Parser) -> Result<Display, ParseError> {
          let mut got_list_item = false;
@@ -20046,14 +20127,15 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
              DisplayKeyword::Outside(o) => {
                  outside = Some(o);
              },
-@@ -652,16 +879,41 @@
+@@ -651,17 +948,42 @@
+                 },
                  DisplayKeyword::Inside(i) if inside.is_none() => {
                      inside = Some(i);
-                 },
++                },
 +                DisplayKeyword::Layout(name) if inside.is_none() => {
 +                    layout_name = Some(name);
 +                    inside = Some(DisplayInside::Layout);
-+                },
+                 },
 +                DisplayKeyword::Math if inside.is_none() => {
 +                    got_math = true;
 +                    inside = Some(DisplayInside::Flow);
@@ -20090,7 +20172,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          Ok(Display::from3(outside, inside, got_list_item))
      }
  }
-@@ -788,7 +1040,6 @@
+@@ -788,7 +1110,6 @@
      Parse,
      PartialEq,
      SpecifiedValueInfo,
@@ -20098,7 +20180,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToShmem,
      ToComputedValue,
      ToResolvedValue,
-@@ -801,29 +1052,105 @@
+@@ -801,31 +1122,107 @@
      /// Use the text-under baseline.
      TextBottom,
      /// Use the alphabetic baseline.
@@ -20152,8 +20234,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    #[cfg(feature = "servo")]
 +    #[css(skip)]
 +    WebkitBaselineMiddle,
-+}
-+
+ }
+ 
 +#[cfg(feature = "servo")]
 +impl AlignmentBaseline {
 +    /// pyro: the value `vertical-align` sets for a keyword of this longhand (see
@@ -20206,10 +20288,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +            Self::WebkitBaselineMiddle => "-webkit-baseline-middle",
 +        })
 +    }
- }
- 
++}
++
  /// A specified value for the `baseline-source` property.
-@@ -889,6 +1216,8 @@
+ /// https://drafts.csswg.org/css-inline-3/#baseline-source
+ #[derive(
+@@ -889,6 +1286,8 @@
      Block,
      Inline,
      Both,
@@ -20218,7 +20302,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  /// https://drafts.csswg.org/css-scroll-snap-1/#snap-strictness
-@@ -953,7 +1282,7 @@
+@@ -953,7 +1352,7 @@
  }
  
  impl Parse for ScrollSnapType {
@@ -20227,15 +20311,34 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
          if input
              .try_parse(|input| input.expect_ident_matching("none"))
-@@ -1093,6 +1422,35 @@
- pub enum ScrollSnapStop {
-     Normal,
+@@ -1095,6 +1494,9 @@
      Always,
-+}
-+
+ }
+ 
 +/// pyro: the `scroll-initial-target` property (CSS Scroll Snap 2): `none | nearest`. With
 +/// `nearest`, the element's nearest scroll container starts scrolled to it.
 +/// https://drafts.csswg.org/css-scroll-snap-2/#scroll-initial-target
+ #[allow(missing_docs)]
+ #[derive(
+     Clone,
+@@ -1102,6 +1504,8 @@
+     Debug,
+     Deserialize,
+     Eq,
++    FromPrimitive,
++    Hash,
+     MallocSizeOf,
+     Parse,
+     PartialEq,
+@@ -1114,6 +1518,30 @@
+     ToTyped,
+ )]
+ #[repr(u8)]
++pub enum ScrollInitialTarget {
++    None,
++    Nearest,
++}
++
 +#[allow(missing_docs)]
 +#[derive(
 +    Clone,
@@ -20243,8 +20346,6 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    Debug,
 +    Deserialize,
 +    Eq,
-+    FromPrimitive,
-+    Hash,
 +    MallocSizeOf,
 +    Parse,
 +    PartialEq,
@@ -20257,19 +20358,14 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    ToTyped,
 +)]
 +#[repr(u8)]
-+pub enum ScrollInitialTarget {
-+    None,
-+    Nearest,
- }
- 
- #[allow(missing_docs)]
-@@ -1336,11 +1694,17 @@
+ pub enum OverscrollBehavior {
+     Auto,
+     Contain,
+@@ -1336,11 +1764,17 @@
      ToShmem,
      ToTyped,
  )]
 -#[css(bitflags(single = "none,auto,manipulation", mixed = "pan-x,pan-y,pinch-zoom"))]
--#[repr(C)]
--pub struct TouchAction(u8);
 +// pyro: `pan-left`, `pan-right`, `pan-up` and `pan-down` too (Pointer Events 3, as Chromium):
 +// `[pan-x | pan-left | pan-right] || [pan-y | pan-up | pan-down] || pinch-zoom`.
 +#[css(bitflags(
@@ -20277,7 +20373,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    mixed = "pan-x,pan-left,pan-right,pan-y,pan-up,pan-down,pinch-zoom",
 +    validate_mixed = "Self::validate_mixed_flags",
 +))]
-+#[repr(C)]
+ #[repr(C)]
+-pub struct TouchAction(u8);
 +pub struct TouchAction(u16);
  bitflags! {
 -    impl TouchAction: u8 {
@@ -20285,7 +20382,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          /// `none` variant
          const NONE = 1 << 0;
          /// `auto` variant
-@@ -1353,10 +1717,25 @@
+@@ -1353,10 +1787,25 @@
          const MANIPULATION = 1 << 4;
          /// `pinch-zoom` variant
          const PINCH_ZOOM = 1 << 5;
@@ -20311,7 +20408,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      #[inline]
      /// Get default `touch-action` as `auto`
      pub fn auto() -> TouchAction {
-@@ -1373,7 +1752,6 @@
+@@ -1373,7 +1822,6 @@
      Parse,
      PartialEq,
      SpecifiedValueInfo,
@@ -20319,7 +20416,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      ToCss,
      ToResolvedValue,
      ToShmem,
-@@ -1381,7 +1759,7 @@
+@@ -1381,7 +1829,7 @@
  )]
  #[css(bitflags(
      single = "none,strict,content",
@@ -20328,10 +20425,13 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      overlapping_bits
  ))]
  #[repr(C)]
-@@ -1410,6 +1788,25 @@
-     }
- }
- 
+@@ -1407,6 +1855,25 @@
+         const CONTENT = 1 << 6 | Contain::LAYOUT.bits() | Contain::STYLE.bits() | Contain::PAINT.bits();
+         /// `strict` variant, turns on all types of containment
+         const STRICT = 1 << 7 | Contain::LAYOUT.bits() | Contain::STYLE.bits() | Contain::PAINT.bits() | Contain::SIZE.bits();
++    }
++}
++
 +impl crate::values::computed::ToComputedValue for Contain {
 +    type ComputedValue = Self;
 +
@@ -20348,13 +20448,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +
 +    fn from_computed_value(value: &Self) -> Self {
 +        *value
-+    }
-+}
-+
- impl Parse for ContainIntrinsicSize {
-     /// none | <length> | auto <length>
-     fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
-@@ -1593,7 +1990,7 @@
+     }
+ }
+ 
+@@ -1593,7 +2060,7 @@
  )]
  #[css(bitflags(
      single = "normal",
@@ -20363,7 +20460,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      validate_mixed = "Self::validate_mixed_flags",
  ))]
  #[repr(C)]
-@@ -1614,6 +2011,8 @@
+@@ -1614,6 +2081,8 @@
          const SIZE = 1 << 1;
          /// The `scroll-state` variant.
          const SCROLL_STATE = 1 << 2;
@@ -20372,7 +20469,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      }
  }
  
-@@ -2013,8 +2412,17 @@
+@@ -2013,8 +2482,17 @@
      Auto,
      Page,
      Avoid,
@@ -20390,7 +20487,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  }
  
  impl BreakBetween {
-@@ -2030,7 +2438,12 @@
+@@ -2030,7 +2508,12 @@
              BreakBetween::Auto | BreakBetween::Avoid | BreakBetween::Left | BreakBetween::Right => {
                  Ok(break_value)
              },
@@ -20404,7 +20501,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          }
      }
  
-@@ -2047,7 +2460,12 @@
+@@ -2047,7 +2530,12 @@
                  self.to_css(dest)
              },
              BreakBetween::Page => dest.write_str("always"),
@@ -20418,7 +20515,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
          }
      }
  }
-@@ -2293,6 +2711,15 @@
+@@ -2293,6 +2781,15 @@
      Smooth,
  }
  
@@ -20434,10 +20531,12 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// https://drafts.fxtf.org/compositing/#isolation
  #[allow(missing_docs)]
  #[derive(
-@@ -2320,6 +2747,48 @@
+@@ -2318,6 +2815,48 @@
+ pub enum Isolation {
+     Auto,
      Isolate,
- }
- 
++}
++
 +/// Which view transition names are scoped to this element (`none | all`, initially `none`,
 +/// as in Chrome).
 +#[allow(missing_docs)]
@@ -20478,12 +20577,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +            &["normal", "contain", "nearest"],
 +        )?))
 +    }
-+}
-+
+ }
+ 
  /// https://drafts.csswg.org/css-transforms/#backface-visibility-property
- #[allow(missing_docs)]
- #[derive(
-@@ -2457,7 +2926,7 @@
+@@ -2457,7 +2996,7 @@
  pub enum TextOrientation {
      Mixed,
      Upright,
@@ -20492,12 +20589,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
      Sideways,
  }
  
-@@ -2486,8 +2955,41 @@
- pub enum ImageOrientation {
-     FromImage,
+@@ -2488,6 +3027,39 @@
      None,
-+}
-+
+ }
+ 
 +/// CSS Display 4 reading-flow keyword selected on a container.
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -20510,8 +20605,8 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +    GridRows,
 +    GridColumns,
 +    GridOrder,
- }
- 
++}
++
 +/// Whether the element's text is rendered aurally (CSS Speech Level 1).
 +#[allow(missing_docs)]
 +#[derive(Clone, Copy, Debug, Eq, MallocSizeOf, Parse, PartialEq, SpecifiedValueInfo, ToComputedValue, ToCss, ToResolvedValue, ToShmem, ToTyped)]
@@ -20534,11 +20629,10 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
  /// Nonstandard (https://developer.mozilla.org/en-US/docs/Web/CSS/box-align)
  #[allow(missing_docs)]
  #[derive(
-@@ -2628,4 +3130,132 @@
- pub enum DirectionProperty {
+@@ -2629,3 +3201,131 @@
      Ltr,
      Rtl,
-+}
+ }
 +
 +/// pyro: the `scroll-marker-group` property (CSS Overflow 5): whether a scroll container
 +/// generates a `::scroll-marker-group` box, and on which side of its own box it goes.
@@ -20579,7 +20673,7 @@ diff -ruN a/values/specified/box.rs b/values/specified/box.rs
 +        /// The markers are tabs (the focus model).
 +        const TABS = 1 << 3;
 +    }
- }
++}
 +
 +impl Parse for ScrollMarkerGroup {
 +    fn parse(_: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {

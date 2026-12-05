@@ -2709,10 +2709,10 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
                 TextAnnotationKind::Ruby { base } => {
                     for (range, _, extent) in atoms() {
                         // White space around a base (collapsed into it from between bases) is not
-                        // part of it, while `&nbsp;` (U+00A0) is an explicit non-breaking base.
+                        // part of it, while `&nbsp;` (U+00A0) and U+3000 are explicit characters.
                         let blank = text
                             .get(range.clone())
-                            .is_none_or(|t| t.chars().all(|c| c != '\u{00A0}' && c.is_whitespace()));
+                            .is_none_or(|t| t.chars().all(|c| c.is_ascii_whitespace()));
                         if !base.contains(&range.start) || blank {
                             continue;
                         }
@@ -2747,15 +2747,60 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
     // it (nested ruby; emphasis marks outside ruby annotations).
     let mut drawn: Vec<Drawn> = Vec::new();
     // A ruby annotation goes over the part of its base on the line its base starts on.
+    // All annotations in the same ruby level share the outermost content edge of its bases.
+    let level_content = |ann_idx: usize, under: bool, fallback: (f64, f64)| -> (f64, f64) {
+        let ruby_parent = doc.get_node(annotations[ann_idx].node_id).and_then(|n| n.parent);
+        let Some(rp) = ruby_parent else { return fallback };
+        let mut res = fallback;
+        for (other, rb) in annotations.iter().zip(&ruby_bases) {
+            let (TextAnnotationKind::Ruby { base }, Some(rb)) = (&other.kind, rb) else {
+                continue;
+            };
+            if base.start < line.text_range().start || other.under != under {
+                continue;
+            }
+            if doc.get_node(other.node_id).and_then(|n| n.parent) == Some(rp) {
+                res = (res.0.min(rb.content.0), res.1.max(rb.content.1));
+            }
+        }
+        res
+    };
     let mut fl_cache = Vec::new();
-    for (annotation, ruby_base) in annotations.iter().zip(ruby_bases) {
-        let (TextAnnotationKind::Ruby { base }, Some(ruby_base)) = (&annotation.kind, ruby_base) else {
+    let line_metrics = line.metrics();
+    let default_content = (
+        f64::from(line_metrics.content_block_min_coord),
+        f64::from(line_metrics.content_block_max_coord),
+    );
+    for (ann_idx, (annotation, ruby_base)) in annotations.iter().zip(&ruby_bases).enumerate() {
+        let TextAnnotationKind::Ruby { base } = &annotation.kind else {
             continue;
+        };
+        let ruby_base = match ruby_base {
+            Some(rb) => *rb,
+            None if base.is_empty()
+                && !text.trim().is_empty()
+                && base.start >= line.text_range().start
+                && base.start <= line.text_range().end => {
+                // Empty-base annotation (e.g. `<ruby><rt>b</rt></ruby>` or misparented `<rt>`):
+                // positioned over its `SpanStart` placeholder `InlineBox` on this line.
+                let found_box = line.items().find_map(|item| match item {
+                    PositionedLayoutItem::InlineBox(ibox)
+                        if ibox.id == annotation.node_id.as_u64() && ibox.kind == parley::InlineBoxKind::SpanStart =>
+                    {
+                        Some((f64::from(ibox.x), f64::from(ibox.x + ibox.width)))
+                    }
+                    _ => None,
+                });
+                let Some(extent) = found_box else { continue };
+                RubyBase { first: base.start, extent, content: default_content }
+            }
+            None => continue,
         };
         if base.start < line.text_range().start {
             continue;
         }
-        let content = outside(&drawn, annotation.under, ruby_base.extent, ruby_base.content);
+        let shared_content = level_content(ann_idx, annotation.under, ruby_base.content);
+        let content = outside(&drawn, annotation.under, ruby_base.extent, shared_content);
         let fl_color = brush_override.or_else(|| {
             let (root_id, fl_id) = first_line?;
             let style = doc.first_line_style(root_id, fl_id, annotation.node_id, &mut fl_cache)?;
@@ -2894,13 +2939,19 @@ fn draw_annotation<S: PaintScene>(
         Some(style::values::specified::text::RubyAlign::Start) => base.0 + rt_inline_start,
         _ => (base.0 + base.1) / 2.0 - rt_width / 2.0 + rt_inline_start,
     };
+    let visible = doc
+        .get_node(annotation.node_id)
+        .and_then(|n| n.primary_styles())
+        .is_none_or(|s| s.clone_visibility() == style::computed_values::visibility::T::Visible);
     let transform = transform * Affine::translate((x, y - baseline)) * Affine::scale(fit);
-    for item in line.items() {
-        let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-            continue;
-        };
-        let color = color.unwrap_or_else(|| text_fill_color(doc, glyph_run.style().brush.id));
-        draw_glyph_run(scene, &glyph_run, color, transform, scale, snap);
+    if visible {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+            let color = color.unwrap_or_else(|| text_fill_color(doc, glyph_run.style().brush.id));
+            draw_glyph_run(scene, &glyph_run, color, transform, scale, snap);
+        }
     }
     // The outer edge of its content area (including ruby annotation margin/border/padding).
     if annotation.under {
