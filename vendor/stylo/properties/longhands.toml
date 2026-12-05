@@ -105,6 +105,32 @@ gecko_ffi_name = "mWebkitLineClamp"
 spec = "https://drafts.csswg.org/css-overflow-4/#propdef-line-clamp"
 affects = "layout"
 
+[continue]
+type = "Continue"
+initial = "computed::Continue::Auto"
+struct = "box"
+servo_pref = "layout.css.line-clamp.enabled"
+spec = "https://drafts.csswg.org/css-overflow-4/#continue"
+affects = "layout"
+
+[block-ellipsis]
+type = "BlockEllipsisProp"
+initial = "computed::BlockEllipsisProp::None"
+struct = "box"
+aliases = ["block-overflow"]
+animation_type = "none"
+servo_pref = "layout.css.line-clamp.enabled"
+spec = "https://drafts.csswg.org/css-overflow-4/#block-ellipsis"
+affects = "layout"
+
+[max-lines]
+type = "MaxLinesProp"
+initial = "computed::MaxLinesProp::None"
+struct = "box"
+servo_pref = "layout.css.line-clamp.enabled"
+spec = "https://drafts.csswg.org/css-overflow-4/#max-lines"
+affects = "layout"
+
 [block-step-size]
 type = "Perspective"
 initial = "computed::Perspective::none()"

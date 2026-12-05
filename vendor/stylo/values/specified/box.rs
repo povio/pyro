@@ -11,9 +11,9 @@ use crate::properties::{LonghandId, PropertyDeclarationId, PropertyId};
 pub use crate::typed_om::{KeywordValue, ToTyped, TypedValue};
 use crate::values::CustomIdent;
 use crate::values::generics::box_::{
-    BaselineShiftKeyword, BlockEllipsis, GenericBaselineShift, GenericContainIntrinsicSize,
-    GenericLineClamp, GenericOverflowClipMargin, GenericPerspective, GenericScrollbarInset,
-    MaxLines, OverflowClipMarginBox,
+    BaselineShiftKeyword, BlockEllipsis, GenericBaselineShift,
+    GenericContainIntrinsicSize, GenericLineClamp, GenericMaxLinesProp, GenericOverflowClipMargin,
+    GenericPerspective, GenericScrollbarInset, MaxLines, OverflowClipMarginBox,
 };
 use crate::values::specified::length::{Length, LengthPercentage, NonNegativeLength};
 use crate::values::specified::{AllowQuirks, NonNegativeNumberOrPercentage, PositiveInteger};
@@ -1034,6 +1034,26 @@ pub type ContainIntrinsicSize = GenericContainIntrinsicSize<NonNegativeLength>;
 
 /// A specified value for the `line-clamp` property.
 pub type LineClamp = GenericLineClamp<PositiveInteger>;
+
+pub use crate::values::generics::box_::{BlockEllipsisProp, Continue};
+
+/// Specified value of `max-lines`.
+pub type MaxLinesProp = GenericMaxLinesProp<PositiveInteger>;
+
+impl Parse for BlockEllipsisProp {
+    fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        if input.try_parse(|i| i.expect_ident_matching("none")).is_ok()
+            || input.try_parse(|i| i.expect_ident_matching("no-ellipsis")).is_ok()
+        {
+            return Ok(Self::None);
+        }
+        if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+            return Ok(Self::Auto);
+        }
+        let s = input.expect_string()?.as_ref();
+        Ok(Self::String(crate::values::AtomString::from(s)))
+    }
+}
 
 /// A specified value for the `baseline-shift` property.
 pub type BaselineShift = GenericBaselineShift<LengthPercentage>;

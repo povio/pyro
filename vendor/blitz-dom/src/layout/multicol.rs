@@ -1015,11 +1015,24 @@ struct Multicol {
     wrap: bool,
     /// `row-gap` (`normal` is 0 here).
     row_gap: style::values::computed::length::NonNegativeLengthPercentageOrNormal,
+    /// pyro: `continue: discard` discards overflow columns and subsequent spanners.
+    discard_overflow: bool,
+    /// pyro: `block-ellipsis` text when discarding overflow columns.
+    block_ellipsis: String,
 }
 
 impl Multicol {
     fn of(style: &ComputedValues) -> Self {
         let column = style.get_column();
+        let box_style = style.get_box();
+        let block_ellipsis = {
+            use style::values::computed::BlockEllipsisProp;
+            match &box_style.block_ellipsis {
+                BlockEllipsisProp::None => String::new(),
+                BlockEllipsisProp::Auto => "\u{2026}".to_owned(),
+                BlockEllipsisProp::String(text) => text.to_string(),
+            }
+        };
         Self {
             count: match column.column_count {
                 ColumnCount::Integer(n) => Some(n.0.max(1) as u32),
@@ -1043,6 +1056,8 @@ impl Multicol {
                 style::values::computed::ColumnWrap::Auto => !matches!(column.column_height, LengthPercentageOrAuto::Auto),
             },
             row_gap: style.get_position().row_gap.clone(),
+            discard_overflow: matches!(box_style.continue_, style::values::computed::Continue::Discard),
+            block_ellipsis,
         }
     }
 
@@ -2168,6 +2183,7 @@ impl LayoutPassState<'_> {
             }
             row_top = top;
         }
+        let mut discarded_at: Option<f32> = None;
         for part in 0..=spanners.len() {
             if nested_ctx.is_some() || nested_rows_ctx.is_some() || nested_span_ctx.is_some() {
                 break;
@@ -2304,12 +2320,20 @@ impl LayoutPassState<'_> {
                 let per_row = if fixed_height.is_some() && multicol.wrap { count.max(1) } else { usize::MAX };
                 let row_gap = multicol.row_gap(definite_height);
                 let mut columns = run.fill(column_height, left).columns;
+                let part_discarded = if multicol.discard_overflow && !multicol.wrap && columns.len() > count {
+                    columns.truncate(count);
+                    columns.last().map(|&(_, end)| end).or(Some(run_start))
+                } else {
+                    None
+                };
                 let rows = columns.len().div_ceil(per_row).max(1);
                 // pyro: wrapping at the container's height (`column-height: auto`), `column-fill:
                 // balance` balances the last row (of at most `count` columns), that height its
                 // limit; an explicit `column-height` keeps every row at it.
                 let last_row = (rows - 1).saturating_mul(per_row.min(columns.len().max(1)));
-                let mut last_height = if matches!(multicol.fill, ColumnFill::Auto) && part == spanners.len() && limit.is_none() && self.multicol_strip_depth == 0 {
+                let mut last_height = if (part_discarded.is_some() && fixed_height.is_none())
+                    || (matches!(multicol.fill, ColumnFill::Auto) && part == spanners.len() && limit.is_none() && self.multicol_strip_depth == 0)
+                {
                     columns.iter().map(|&(a, b)| b - a).fold(0.0f32, f32::max)
                 } else {
                     column_height
@@ -2350,6 +2374,10 @@ impl LayoutPassState<'_> {
                 }
                 let last_slot = if multicol.height.is_some() { column_height } else { last_height };
                 row_top += (rows - 1) as f32 * (column_height + row_gap) + last_slot;
+                if let Some(end) = part_discarded {
+                    discarded_at = Some(end);
+                    break;
+                }
                 }
             }
             if let Some(&(start, end, indent)) = spanners.get(part) {
@@ -2381,6 +2409,9 @@ impl LayoutPassState<'_> {
             }
         }
         let (mut fragments, budget_left, capped) = sink.finish();
+        if !measuring && let Some(end) = discarded_at {
+            self.set_multicol_discard_ellipsis(dom_node_id(node_id), end, &multicol.block_ellipsis);
+        }
         if measuring {
             let made = start_budget - budget_left;
             self.column_measure_budget = self.column_measure_budget.saturating_sub(made);
@@ -2472,7 +2503,9 @@ impl LayoutPassState<'_> {
         if let Some(first) = fragments.first_mut() {
             first.start = f32::NEG_INFINITY;
         }
-        if let Some(last) = fragments.last_mut() {
+        if discarded_at.is_none()
+            && let Some(last) = fragments.last_mut()
+        {
             let truncated_gap = breaks
                 .gaps
                 .iter()

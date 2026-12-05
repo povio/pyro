@@ -4538,7 +4538,7 @@ impl BaseDocument {
             }
         }
         let node = self.get_node(node_id)?;
-        let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)));
+        let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)), Some(&self.stylist));
         let source = self.with_cross_svg_references(self.with_svg_sprites(source));
         let svg = crate::util::parse_svg_resources(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget).ok().map(|mut svg| {
             if svg.intrinsic_dimensions.view_box.is_none() {
@@ -4570,7 +4570,7 @@ impl BaseDocument {
             }
         }
         let node = self.get_node(node_id)?;
-        let (source, _) = node.svg_source_without_filters(Some((width as f64, height as f64)));
+        let (source, _) = node.svg_source_without_filters(Some((width as f64, height as f64)), Some(&self.stylist));
         let source = self.with_cross_svg_references(self.with_svg_sprites(source));
         let svg = crate::util::parse_svg_resources(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget).ok().map(|mut svg| {
             if svg.intrinsic_dimensions.view_box.is_none() {
@@ -4596,7 +4596,7 @@ impl BaseDocument {
     #[cfg(feature = "svg")]
     pub fn inline_svg_for_privacy(&self, node_id: NodeId, width: f32, height: f32) -> Option<Arc<crate::node::SvgImageData>> {
         let node = self.get_node(node_id)?;
-        let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)));
+        let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)), Some(&self.stylist));
         let mut source = self.with_cross_svg_references(self.with_svg_sprites(source));
         // A filter with the image of an opaque response is not applied (its `url(#id)` is `none`,
         // which makes the whole `filter` value invalid) — including filters referenced from
@@ -4833,7 +4833,7 @@ impl BaseDocument {
                     "filter" | "clipPath" | "mask" | "linearGradient" | "radialGradient" | "pattern" | "marker"
                 )
             });
-            let source = if target { node.svg_fragment_source() } else { node.svg_source() };
+            let source = if target { node.svg_fragment_source(Some(&self.stylist)) } else { node.svg_source(Some(&self.stylist)) };
             if svg.len().saturating_add(defs.len()).saturating_add(source.len()).saturating_add(13) > 8 << 20 { continue; }
             referenced(&source, &mut ids);
             use_targets(&source, &mut use_ids);

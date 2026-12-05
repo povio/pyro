@@ -223,6 +223,8 @@ struct Writer<'a> {
     pending_first_letter: Option<String>,
     /// Active SVG 2 `context-fill`/`context-stroke` paint while expanding a `<marker>`.
     context_paint: Option<ContextPaint>,
+    /// Stylo stylist for resolving CSS length attributes (font-relative, viewport, `calc()`).
+    stylist: Option<&'a style::stylist::Stylist>,
 }
 
 /// The side, in pixels, of the stand-in image a `<foreignObject>` is drawn as (see
@@ -279,16 +281,20 @@ thread_local! {
 /// pyro: [`svg_source`], and whether it depends on the root's laid-out size (a `view-box` reference box,
 /// percentages in `transform` say, of a root sized in percentages or not at all), serialized with the root's
 /// viewport `viewport` when given (WPT css-transforms `transform-percent-010`).
-pub(crate) fn svg_source_for_viewport(root: &Node, viewport: Option<(f64, f64)>) -> (String, bool) {
+pub(crate) fn svg_source_for_viewport(
+    root: &Node,
+    viewport: Option<(f64, f64)>,
+    stylist: Option<&style::stylist::Stylist>,
+) -> (String, bool) {
     VIEWPORT_DEPENDENT.with(|d| d.set(false));
     let old = ROOT_VIEWPORT.with(|v| v.replace(viewport));
-    let source = svg_source(root);
+    let source = svg_source(root, stylist);
     ROOT_VIEWPORT.with(|v| v.set(old));
     (source, VIEWPORT_DEPENDENT.with(|d| d.replace(false)))
 }
 
-pub(crate) fn svg_source(root: &Node) -> String {
-    svg_source_at(root, 0)
+pub(crate) fn svg_source(root: &Node, stylist: Option<&style::stylist::Stylist>) -> String {
+    svg_source_at(root, 0, stylist)
 }
 
 thread_local! {
@@ -304,9 +310,13 @@ thread_local! {
 /// `filter` the writer puts in the `style` attribute). Every non-root element is written with
 /// `filter: none` (its attribute left out), and the text of the `<svg>`'s `<style>` elements is left
 /// out: the page's cascade (those rules included) is already written into the elements' `style`.
-pub(crate) fn svg_source_without_filters(root: &Node, viewport: Option<(f64, f64)>) -> (String, bool) {
+pub(crate) fn svg_source_without_filters(
+    root: &Node,
+    viewport: Option<(f64, f64)>,
+    stylist: Option<&style::stylist::Stylist>,
+) -> (String, bool) {
     let old = NO_FILTERS.with(|flag| flag.replace(true));
-    let source = svg_source_for_viewport(root, viewport);
+    let source = svg_source_for_viewport(root, viewport, stylist);
     NO_FILTERS.with(|flag| flag.set(old));
     source
 }
@@ -316,8 +326,8 @@ pub(crate) fn svg_source_without_filters(root: &Node, viewport: Option<(f64, f64
 /// `<svg>`: written as a descendant (nesting 1, as [`Writer::clip_in_user_space`] writes a
 /// `<clipPath>`), not as the root of a document: a root's own CSS is its box's and is not written,
 /// so the page's rules on a `<g>` or `<symbol>` would be lost.
-pub(crate) fn svg_fragment_source(node: &Node) -> String {
-    svg_source_at(node, 1)
+pub(crate) fn svg_fragment_source(node: &Node, stylist: Option<&style::stylist::Stylist>) -> String {
+    svg_source_at(node, 1, stylist)
 }
 
 /// Locale-appropriate CJK fallback font family list for SVG `lang` / `xml:lang`.
@@ -570,7 +580,7 @@ fn subtree_uses_context_paint(root: &Node) -> bool {
     false
 }
 
-fn svg_source_at(root: &Node, nesting: usize) -> String {
+fn svg_source_at(root: &Node, nesting: usize, stylist: Option<&style::stylist::Stylist>) -> String {
     let guard = root.element_data().and_then(|data| data.guard.as_ref()).map(|lock| lock.read());
     let mut writer = Writer {
         out: String::new(),
@@ -594,6 +604,7 @@ fn svg_source_at(root: &Node, nesting: usize) -> String {
         use_size_override: None,
         pending_first_letter: None,
         context_paint: None,
+        stylist,
     };
     writer.write_node(root, nesting);
     if !writer.needs_boxes {
@@ -653,6 +664,91 @@ fn region_calc(data: &crate::node::ElementData, tag: &str, value: &str) -> Optio
         expect_term = false;
     }
     (!expect_term).then(|| total.to_string())
+}
+
+/// SVG presentation/geometry attributes whose values are `<length>` or `<length-percentage>`.
+fn is_svg_length_attr(local: &str) -> bool {
+    matches!(
+        local,
+        "x" | "y"
+            | "width"
+            | "height"
+            | "x1"
+            | "y1"
+            | "x2"
+            | "y2"
+            | "cx"
+            | "cy"
+            | "r"
+            | "rx"
+            | "ry"
+            | "dx"
+            | "dy"
+            | "fx"
+            | "fy"
+            | "fr"
+            | "refX"
+            | "refY"
+            | "markerWidth"
+            | "markerHeight"
+            | "textLength"
+            | "startOffset"
+    )
+}
+
+/// Resolves a CSS `<length>` (including font-relative units `em`, `ex`, `cap`, `ch`, `ic`, `lh`,
+/// `rem`, `rex`, `rcap`, `rch`, `ric`, `rlh`, viewport units, and `calc()`) in an SVG attribute
+/// into an unzoomed CSS px number for `usvg`. Leaves unitless numbers and percentages untouched.
+fn resolve_svg_length(
+    node: &Node,
+    style: &ComputedValues,
+    stylist: &style::stylist::Stylist,
+    value: &str,
+) -> Option<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let device = stylist.device();
+    let url_data = crate::url::DocumentUrl::default().url_extra_data();
+    let parser_context = style::parser::ParserContext::new(
+        style::stylesheets::Origin::Author,
+        &url_data,
+        Some(style::stylesheets::CssRuleType::Style),
+        style_traits::ParsingMode::DEFAULT,
+        device.quirks_mode(),
+        Default::default(),
+        None,
+        None,
+        Default::default(),
+    );
+    use style::parser::Parse as _;
+    let mut parser = cssparser::Parser::new(trimmed);
+    let specified = parser
+        .parse_entirely(|p| style::values::specified::Length::parse(&parser_context, p))
+        .ok()?;
+    let parent_style = node.parent.and_then(|pid| node.tree()[pid].primary_styles());
+    let builder = style::properties::StyleBuilder::for_derived_style(
+        device,
+        Some(stylist),
+        style,
+        parent_style.as_deref().map(|v| &**v),
+    );
+    let mut conditions = style::rule_cache::RuleCacheConditions::default();
+    let mut tree_counting_caches = style::context::TreeCountingCaches::default();
+    let context = style::values::computed::Context::new(
+        builder,
+        device.quirks_mode(),
+        &mut conditions,
+        style::stylesheets::container_rule::ContainerSizeQuery::none(),
+        style::rule_tree::RuleCascadeFlags::empty(),
+        &style::dom::DummyElementContext,
+        &mut tree_counting_caches,
+    );
+    let computed = style::values::computed::ToComputedValue::to_computed_value(&specified, &context);
+    let zoom = style.effective_zoom.value();
+    let px = computed.px() / if zoom > 0.0 { zoom } else { 1.0 };
+    Some(num(f64::from(px)))
 }
 
 /// The boxes of the elements named in `ids`, from a parsed tree.
@@ -3001,6 +3097,19 @@ impl<'a> Writer<'a> {
                     self.write_attr(&attr.name, &resolved, None);
                     continue;
                 }
+            }
+            // pyro: resolve CSS length attributes with font-relative (`em`, `ex`, `cap`, `ch`,
+            // `ic`, `lh`, `rem`, `rex`, `rcap`, `rch`, `ric`, `rlh`), viewport (`vw`, `vh`, ...),
+            // or `calc()` units into unzoomed CSS px numbers so usvg uses the page's font metrics,
+            // root font, and viewport.
+            if is_svg
+                && attr.name.ns == ns!()
+                && is_svg_length_attr(local)
+                && let (Some(stylist), Some(style)) = (self.stylist, styles.as_deref())
+                && let Some(resolved) = resolve_svg_length(node, style, stylist, &attr.value)
+            {
+                self.write_attr(&attr.name, &resolved, None);
+                continue;
             }
             // pyro: on SVG container elements, preserve `currentColor` inheritance for `fill`/`stroke`
             // (canonicalizing case for usvg) instead of baking the container's own `color` so

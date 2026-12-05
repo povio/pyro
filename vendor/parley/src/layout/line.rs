@@ -36,6 +36,11 @@ impl<'a, B: Brush> Line<'a, B> {
         &self.data.metrics
     }
 
+    /// pyro: total additional spacing added to this line by justified alignment.
+    pub fn justification_advance(&self) -> f32 {
+        self.data.justification.amount_per_opportunity * self.data.num_justification_opportunities as f32
+    }
+
     /// pyro: whether the line's paragraph is right-to-left: the layout's base direction, or
     /// under `unicode-bidi: plaintext` that of the paragraph the line is in.
     pub fn is_rtl(&self) -> bool {

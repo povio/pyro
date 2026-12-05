@@ -208,6 +208,19 @@ impl<B: Brush> Layout<B> {
         }
     }
 
+    /// pyro: reduces the justification free space on line `index` by `reserve` (for a line clamp's
+    /// ellipsis placed after justification).
+    pub fn adjust_line_justification(&mut self, index: usize, reserve: f32) {
+        if let Some(line) = self.data.lines.get_mut(index)
+            && line.num_justification_opportunities > 0
+            && line.justification.amount_per_opportunity > 0.0
+        {
+            let opportunities = line.num_justification_opportunities as f32;
+            let free = line.justification.amount_per_opportunity * opportunities;
+            line.justification.amount_per_opportunity = (free - reserve).max(0.0) / opportunities;
+        }
+    }
+
     /// Returns an iterator over the lines in the layout.
     pub fn lines(
         &self,

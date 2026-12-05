@@ -4158,7 +4158,7 @@ fn truncate_line(
         // pyro: the line's items start at its `inline_min_coord`, past a float before it (WPT
         // css-overflow `line-clamp-with-floats-005`).
         let line_start = metrics.inline_min_coord + metrics.offset;
-        let (start, end) = (line_start, line_start + metrics.advance);
+        let (start, end) = (line_start, line_start + metrics.advance + line.justification_advance());
         if !rtl && end - metrics.hanging_advance + ellipsis_fit_width <= width + epsilon {
             let cut = crate::text::TextCut { edge: f32::INFINITY, keep_left: true, split: None };
             return Some((cut, end - metrics.hanging_advance));

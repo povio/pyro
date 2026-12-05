@@ -514,7 +514,7 @@ impl BaseDocument {
         }
         let node = self.get_node(node_id)?;
         crate::node::svg_css::SELECTED_SVG_TEXT.with(|cell| *cell.borrow_mut() = overrides);
-        let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)));
+        let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)), Some(&self.stylist));
         crate::node::svg_css::SELECTED_SVG_TEXT.with(|cell| cell.borrow_mut().clear());
         let source = self.with_cross_svg_references(self.with_svg_sprites(source));
         crate::util::parse_svg_resources(source.as_bytes(), Some(&self.svg_images), &self.raster_budget).ok().map(|mut svg| {

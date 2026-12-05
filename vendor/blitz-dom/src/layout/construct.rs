@@ -1246,7 +1246,7 @@ fn collect_layout_children_with_wrap(
         if matches!(tag_name, "svg") {
             // pyro: noting whether the source depends on the root's laid-out size
             // (`SvgImageData::viewport_dependent`)
-            let (source, viewport_dependent) = doc.get_node(container_node_id).unwrap().svg_source_for_viewport(None);
+            let (source, viewport_dependent) = doc.get_node(container_node_id).unwrap().svg_source_for_viewport(None, Some(&doc.stylist));
             doc.viewport_svgs.borrow_mut().remove(&container_node_id);
             doc.unfiltered_svgs.borrow_mut().remove(&container_node_id);
             let outer_html = doc.with_svg_sprites(source);
