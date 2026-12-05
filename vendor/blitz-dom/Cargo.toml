@@ -53,6 +53,7 @@ taffy = { default-features = false, features = ["std", "flexbox", "flexbox_balan
 anyrender = { optional = true, version = "0.14.0" }
 accesskit = { version = "0.25", optional = true }
 parley = { version = "0.12", default-features = false, features = ["std", "complex-scripts"] }
+unicode-bidi = "0.3"
 skrifa = { version = "0.44", default-features = false, features = ["std"] }
 linebender_resource_handle = { version = "0.1" }
 color = { version = "0.3" }

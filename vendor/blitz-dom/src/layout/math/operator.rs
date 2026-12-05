@@ -365,6 +365,10 @@ fn compute(state: &LayoutPassState<'_>, natural: &ChildMetrics) -> Option<Stretc
         .unwrap_or_else(|| (natural.ascent - natural.margin.top - extra_top + natural.descent - natural.margin.bottom - extra_bottom).max(0.0));
     let display_min = if large { font.constant(MathConstant::DisplayOperatorMinHeight).unwrap_or(0.0) } else { 0.0 };
     let (ascent, descent, choice, length) = if let Some(target) = target.filter(|_| vertical) {
+        let element = state.nodes[id].element_data()?;
+        if target.ascent == 0.0 && target.descent == 0.0 && element.attr(LocalName::from("minsize")).is_none() && !large {
+            return None;
+        }
         let (mut target_ascent, mut target_descent) = (target.ascent, target.descent);
         if properties.symmetric {
             let half = (target_ascent - axis).max(target_descent + axis);
@@ -372,7 +376,6 @@ fn compute(state: &LayoutPassState<'_>, natural: &ChildMetrics) -> Option<Stretc
             target_descent = half - axis;
         }
         let target_size = target_ascent + target_descent;
-        let element = state.nodes[id].element_data()?;
         let attribute = |name: &str| element.attr(LocalName::from(name)).and_then(|value| size_attribute(value, unstretched, font_size, x_height));
         let min = attribute("minsize").unwrap_or(unstretched).max(0.0);
         let max = attribute("maxsize").unwrap_or(f32::INFINITY).max(min);
@@ -492,7 +495,15 @@ pub(crate) fn stretch_children(state: &mut LayoutPassState<'_>, metrics: &mut [C
         if core != id {
             forget_layouts(state, id, core);
         }
-        let previous = state.math_stretch.replace(StretchTarget { core, ascent, descent, inline: None });
+        let outer = state.math_stretch.filter(|t| t.core == core && t.inline.is_none());
+        let target_ascent = outer.map_or(ascent, |o| ascent.max(o.ascent));
+        let target_descent = outer.map_or(descent, |o| descent.max(o.descent));
+        let previous = state.math_stretch.replace(StretchTarget {
+            core,
+            ascent: target_ascent,
+            descent: target_descent,
+            inline: None,
+        });
         metrics[index] = state.measure_math_child(id, Size::NONE);
         state.math_stretch = previous;
     }

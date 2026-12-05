@@ -708,6 +708,7 @@ struct LineDecoration {
     /// pyro: how far a relatively positioned box (or one in such boxes of the root) moves its
     /// line with its text (device px).
     shift: Option<Vec2>,
+    closed: bool,
 }
 
 /// pyro: what a glyph run of the line being drawn is drawn with, found by the pass over the
@@ -1764,7 +1765,13 @@ fn propagated_decorations(
             || (doc.is_quirks_mode()
                 && node.element_data().is_some_and(|el| el.name.local == blitz_dom::local_name!("table")));
         // The DOM parent: a table part's box can be left out of the layout tree (a row group).
-        let parent = node.parent.or_else(|| node.layout_parent.get());
+        // An `::interest-button` is laid out as a sibling of its originating element, not inside it.
+        let mut parent = node.parent.or_else(|| node.layout_parent.get());
+        if let Some(p) = parent
+            && doc.get_node(p).is_some_and(|pn| pn.interest_button() == Some(id))
+        {
+            parent = doc.get_node(p).and_then(|pn| pn.parent.or_else(|| pn.layout_parent.get()));
+        }
         match parent {
             Some(parent) if !stops => {
                 scratch.push(id);
@@ -2036,6 +2043,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
             .collect();
 
         // pyro: the line's decorations, and what each of its glyph runs is drawn with.
+        let mut prev_ruby_base: Option<NodeId> = None;
         for glyph_run in &glyph_runs {
             let run = glyph_run.run();
             let font_size = run.font_size();
@@ -2068,7 +2076,13 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                 if node_id == inline_root_id {
                     break;
                 }
-                walk_id = doc.get_node(node_id).and_then(|node| node.parent);
+                let mut next = doc.get_node(node_id).and_then(|node| node.parent);
+                if let Some(p) = next
+                    && doc.get_node(p).is_some_and(|pn| pn.interest_button() == Some(node_id))
+                {
+                    next = doc.get_node(p).and_then(|pn| pn.parent);
+                }
+                walk_id = next;
             }
             path_scratch.reverse();
             // pyro: on the first line, the `::first-line` box is inside the root, around the rest.
@@ -2250,6 +2264,14 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                         .is_some_and(|el| el.name.local == blitz_dom::local_name!("table"))
                 })
             }).flatten();
+            let cur_ruby_base = path_scratch.iter().rev().copied().find(|&id| {
+                doc.get_node(id).is_some_and(|n| {
+                    n.element_data().is_some_and(|el| el.name.local == blitz_dom::local_name!("rb"))
+                        || n.primary_styles().is_some_and(|s| s.clone_display().is_pyro_ruby_base())
+                })
+            });
+            let ruby_base_changed = (prev_ruby_base.is_some() || cur_ruby_base.is_some()) && prev_ruby_base != cur_ruby_base;
+            prev_ruby_base = cur_ruby_base;
             let boxes = outer
                 .iter()
                 .filter(|_| quirks_table_pos.is_none() && highlight_decorations_only.is_none())
@@ -2282,9 +2304,19 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                 } else {
                     clamped_spans.push((run_x0, run_x1));
                 }
-                let idx = match deco_boxes.iter().position(|d| d.node_id == node_id && d.selection == sel_layer) {
+                let idx = match deco_boxes.iter().position(|d| {
+                    d.node_id == node_id
+                        && d.selection == sel_layer
+                        && !d.closed
+                        && !(ruby_base_changed && run_x0 > d.max_x + 0.5)
+                }) {
                     Some(idx) => idx,
                     None => {
+                        for d in deco_boxes.iter_mut() {
+                            if d.node_id == node_id && d.selection == sel_layer {
+                                d.closed = true;
+                            }
+                        }
                         deco_boxes.push(LineDecoration {
                             node_id,
                             deco: deco.clone(),
@@ -2301,6 +2333,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                                 .then(|| relative_offset(node_id))
                                 .filter(|&(dx, dy)| dx != 0.0 || dy != 0.0)
                                 .map(|(dx, dy)| Vec2::new(f64::from(dx) * scale, f64::from(dy) * scale)),
+                            closed: false,
                         });
                         deco_boxes.len() - 1
                     }
@@ -2345,7 +2378,7 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                 let recolour = acc.deco.current_color
                     || acc.deco.line == TextDecorationLine::LINE_THROUGH
                     || !highlight.decorations.is_empty()
-                    || own_style;
+                    || (own_style && highlight.color.is_none());
                 // (A style of its own without a colour of its own, or `currentcolor`: the
                 // element's text colour.)
                 let color = highlight.color.or_else(|| own_style.then(|| text_fill_color(doc, acc.node_id)));
@@ -2697,10 +2730,10 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
                 TextAnnotationKind::Ruby { base } => {
                     for (range, _, extent) in atoms() {
                         // White space around a base (collapsed into it from between bases) is not
-                        // part of it, while `&nbsp;` (U+00A0) is an explicit non-breaking base.
+                        // part of it, while `&nbsp;` (U+00A0) and U+3000 are explicit characters.
                         let blank = text
                             .get(range.clone())
-                            .is_none_or(|t| t.chars().all(|c| c != '\u{00A0}' && c.is_whitespace()));
+                            .is_none_or(|t| t.chars().all(|c| c.is_ascii_whitespace()));
                         if !base.contains(&range.start) || blank {
                             continue;
                         }
@@ -2735,15 +2768,60 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
     // it (nested ruby; emphasis marks outside ruby annotations).
     let mut drawn: Vec<Drawn> = Vec::new();
     // A ruby annotation goes over the part of its base on the line its base starts on.
+    // All annotations in the same ruby level share the outermost content edge of its bases.
+    let level_content = |ann_idx: usize, under: bool, fallback: (f64, f64)| -> (f64, f64) {
+        let ruby_parent = doc.get_node(annotations[ann_idx].node_id).and_then(|n| n.parent);
+        let Some(rp) = ruby_parent else { return fallback };
+        let mut res = fallback;
+        for (other, rb) in annotations.iter().zip(&ruby_bases) {
+            let (TextAnnotationKind::Ruby { base }, Some(rb)) = (&other.kind, rb) else {
+                continue;
+            };
+            if base.start < line.text_range().start || other.under != under {
+                continue;
+            }
+            if doc.get_node(other.node_id).and_then(|n| n.parent) == Some(rp) {
+                res = (res.0.min(rb.content.0), res.1.max(rb.content.1));
+            }
+        }
+        res
+    };
     let mut fl_cache = Vec::new();
-    for (annotation, ruby_base) in annotations.iter().zip(ruby_bases) {
-        let (TextAnnotationKind::Ruby { base }, Some(ruby_base)) = (&annotation.kind, ruby_base) else {
+    let line_metrics = line.metrics();
+    let default_content = (
+        f64::from(line_metrics.content_block_min_coord),
+        f64::from(line_metrics.content_block_max_coord),
+    );
+    for (ann_idx, (annotation, ruby_base)) in annotations.iter().zip(&ruby_bases).enumerate() {
+        let TextAnnotationKind::Ruby { base } = &annotation.kind else {
             continue;
+        };
+        let ruby_base = match ruby_base {
+            Some(rb) => *rb,
+            None if base.is_empty()
+                && !text.trim().is_empty()
+                && base.start >= line.text_range().start
+                && base.start <= line.text_range().end => {
+                // Empty-base annotation (e.g. `<ruby><rt>b</rt></ruby>` or misparented `<rt>`):
+                // positioned over its `SpanStart` placeholder `InlineBox` on this line.
+                let found_box = line.items().find_map(|item| match item {
+                    PositionedLayoutItem::InlineBox(ibox)
+                        if ibox.id == annotation.node_id.as_u64() && ibox.kind == parley::InlineBoxKind::SpanStart =>
+                    {
+                        Some((f64::from(ibox.x), f64::from(ibox.x + ibox.width)))
+                    }
+                    _ => None,
+                });
+                let Some(extent) = found_box else { continue };
+                RubyBase { first: base.start, extent, content: default_content }
+            }
+            None => continue,
         };
         if base.start < line.text_range().start {
             continue;
         }
-        let content = outside(&drawn, annotation.under, ruby_base.extent, ruby_base.content);
+        let shared_content = level_content(ann_idx, annotation.under, ruby_base.content);
+        let content = outside(&drawn, annotation.under, ruby_base.extent, shared_content);
         let fl_color = brush_override.or_else(|| {
             let (root_id, fl_id) = first_line?;
             let style = doc.first_line_style(root_id, fl_id, annotation.node_id, &mut fl_cache)?;
@@ -2882,13 +2960,19 @@ fn draw_annotation<S: PaintScene>(
         Some(style::values::specified::text::RubyAlign::Start) => base.0 + rt_inline_start,
         _ => (base.0 + base.1) / 2.0 - rt_width / 2.0 + rt_inline_start,
     };
+    let visible = doc
+        .get_node(annotation.node_id)
+        .and_then(|n| n.primary_styles())
+        .is_none_or(|s| s.clone_visibility() == style::computed_values::visibility::T::Visible);
     let transform = transform * Affine::translate((x, y - baseline)) * Affine::scale(fit);
-    for item in line.items() {
-        let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
-            continue;
-        };
-        let color = color.unwrap_or_else(|| text_fill_color(doc, glyph_run.style().brush.id));
-        draw_glyph_run(scene, &glyph_run, color, transform, scale, snap);
+    if visible {
+        for item in line.items() {
+            let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
+                continue;
+            };
+            let color = color.unwrap_or_else(|| text_fill_color(doc, glyph_run.style().brush.id));
+            draw_glyph_run(scene, &glyph_run, color, transform, scale, snap);
+        }
     }
     // The outer edge of its content area (including ruby annotation margin/border/padding).
     if annotation.under {

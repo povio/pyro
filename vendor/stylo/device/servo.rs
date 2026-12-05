@@ -133,6 +133,9 @@ pub struct MediaData {
     /// pyro: whether the emulated device is folded (`device-posture: folded`; `continuous` otherwise), as set by
     /// the Device Posture automation.
     pub device_posture_folded: bool,
+    /// pyro: whether forced-colors mode is active (`forced-colors: active`).
+    #[ignore_malloc_size_of = "Pure stack type"]
+    pub forced_colors: ForcedColors,
     /// The capabilities of the primary pointer input
     #[ignore_malloc_size_of = "Pure stack type"]
     pub primary_pointer_capabilities: PointerCapabilities,
@@ -425,17 +428,30 @@ impl Device {
 
     /// Returns whether document colors are enabled.
     pub fn forced_colors(&self) -> ForcedColors {
-        ForcedColors::None
+        self.extra.media_data.forced_colors
+    }
+
+    /// Set the [`ForcedColors`] value on this [`Device`].
+    pub fn set_forced_colors(&mut self, forced_colors: ForcedColors) {
+        self.extra.media_data.forced_colors = forced_colors;
     }
 
     /// Returns the default background color.
     pub fn default_background_color(&self) -> AbsoluteColor {
-        AbsoluteColor::WHITE
+        if self.forced_colors().is_active() {
+            self.system_color(SystemColor::Canvas, ColorSchemeFlags::empty())
+        } else {
+            AbsoluteColor::WHITE
+        }
     }
 
     /// Returns the default foreground color.
     pub fn default_color(&self) -> AbsoluteColor {
-        AbsoluteColor::BLACK
+        if self.forced_colors().is_active() {
+            self.system_color(SystemColor::Canvastext, ColorSchemeFlags::empty())
+        } else {
+            AbsoluteColor::BLACK
+        }
     }
 
     /// Set the [`PrefersColorScheme`] value on this [`Device`].
@@ -504,7 +520,8 @@ impl Device {
         return self.color_scheme() == PrefersColorScheme::Dark;
     }
 
-    pub(crate) fn system_color(
+    /// Resolve a CSS system color for the given color scheme flags.
+    pub fn system_color(
         &self,
         system_color: SystemColor,
         color_scheme_flags: ColorSchemeFlags,

@@ -15,6 +15,7 @@ pub type Color = AlphaColor<Srgb>;
 pub struct SvgResource {
     pub bytes: std::sync::Arc<Vec<u8>>,
     pub opaque: bool,
+    pub content_dpr: Option<f32>,
     charge: std::sync::Arc<pyro_raster::SourceLease>,
     pub bindings: Vec<(String, std::sync::Arc<SvgResource>)>,
 }
@@ -22,7 +23,12 @@ impl SvgResource {
     pub fn new(bytes: impl Into<std::sync::Arc<Vec<u8>>>, opaque: bool, page: &pyro_raster::PageRasters) -> Option<Self> {
         let bytes = bytes.into();
         let charge = page.retain_source(bytes.clone()).ok()?;
-        Some(Self { bytes, opaque, charge, bindings: Vec::new() })
+        Some(Self { bytes, opaque, content_dpr: None, charge, bindings: Vec::new() })
+    }
+
+    pub fn with_content_dpr(mut self, content_dpr: Option<f32>) -> Self {
+        self.content_dpr = content_dpr.filter(|d| d.is_finite() && *d > 0.0);
+        self
     }
 
     pub fn belongs_to(&self, page: &pyro_raster::PageRasters) -> bool { self.charge.belongs_to(page) }
@@ -309,6 +315,67 @@ fn load_svg_style_fonts(source: &[u8], base_db: &fontdb::Database) -> Option<Arc
         }
     }
     db.map(Arc::new)
+}
+
+/// pyro: `simplecss` (used by `usvg`) leaves the closing `}` of an `@font-face { ... }` block
+/// unconsumed, causing all subsequent rules in the same `<style>` element to be skipped.
+/// Since `load_svg_style_fonts` already loaded those `@font-face` rules into `fontdb`,
+/// strip `@font-face { ... }` blocks from `<style>` elements before `usvg` parses them.
+#[cfg(feature = "svg")]
+fn strip_svg_font_face_rules(source: &[u8]) -> Option<Vec<u8>> {
+    let text = std::str::from_utf8(source).ok()?;
+    let lower = text.to_ascii_lowercase();
+    if !lower.contains("@font-face") {
+        return None;
+    }
+    let mut out = String::with_capacity(text.len());
+    let mut pos = 0usize;
+    let bytes = text.as_bytes();
+    while let Some(rel) = lower[pos..].find("@font-face") {
+        let at_start = pos + rel;
+        // Only strip inside `<style>...</style>` or CSS blocks; advance to `{` and matching `}`.
+        let Some(open_rel) = text[at_start + 10..].find('{') else {
+            break;
+        };
+        let mut i = at_start + 10 + open_rel + 1;
+        let mut depth = 1usize;
+        let mut in_sq = false;
+        let mut in_dq = false;
+        while i < bytes.len() && depth > 0 {
+            let b = bytes[i];
+            if !in_sq && !in_dq && b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+                if let Some(end) = text[i + 2..].find("*/") {
+                    i += 2 + end + 2;
+                    continue;
+                } else {
+                    i = bytes.len();
+                    break;
+                }
+            }
+            match b {
+                b'\\' if in_sq || in_dq => {
+                    i += 1;
+                }
+                b'\'' if !in_dq => in_sq = !in_sq,
+                b'"' if !in_sq => in_dq = !in_dq,
+                b'{' if !in_sq && !in_dq => depth += 1,
+                b'}' if !in_sq && !in_dq => depth -= 1,
+                _ => {}
+            }
+            i += 1;
+        }
+        if depth == 0 {
+            out.push_str(&text[pos..at_start]);
+            pos = i;
+        } else {
+            break;
+        }
+    }
+    if pos == 0 {
+        return None;
+    }
+    out.push_str(&text[pos..]);
+    Some(out.into_bytes())
 }
 
 #[cfg(feature = "svg")]
@@ -849,8 +916,51 @@ fn set_svg_preserve_aspect_ratio_none(svg: &str) -> Option<String> {
     )
     .ok()?;
     let root = doc.root_element();
-    if root.tag_name().name() != "svg" || root.attribute("viewBox").is_none() {
+    if root.tag_name().name() != "svg" {
         return None;
+    }
+    let vb_attr = root.attributes().find(|a| a.name() == "viewBox")?;
+    // usvg ignores `preserveAspectRatio="none"` on the root `<svg>` element and always applies
+    // `xMidYMid meet` to its `viewBox`. When both `width` and `height` are concrete non-% numbers,
+    // bake the `none` stretch into an inner `<g>` and drop `viewBox`.
+    if let (Some(w_str), Some(h_str)) = (root.attribute("width"), root.attribute("height"))
+        && !w_str.contains('%')
+        && !h_str.contains('%')
+        && let (Ok(w), Ok(h)) = (w_str.trim().trim_end_matches("px").parse::<f64>(), h_str.trim().trim_end_matches("px").parse::<f64>())
+        && w > 0.0
+        && h > 0.0
+        && let Ok(vb) = vb_attr.value().parse::<svgtypes::ViewBox>()
+        && vb.w > 0.0
+        && vb.h > 0.0
+    {
+        let start = root.range().start;
+        let end = root.range().end;
+        let open_end = svg[start..end].find('>')? + start;
+        if !svg[start..open_end].ends_with('/') {
+            let close_start = svg[open_end + 1..end].rfind("</")? + open_end + 1;
+            let sx = w / vb.w;
+            let sy = h / vb.h;
+            // Rebuild `<svg ...>` without `viewBox` and `preserveAspectRatio`.
+            let mut drop_ranges: Vec<std::ops::Range<usize>> = Vec::new();
+            drop_ranges.push(vb_attr.range());
+            if let Some(par) = root.attributes().find(|a| a.name() == "preserveAspectRatio") {
+                drop_ranges.push(par.range());
+            }
+            drop_ranges.sort_by_key(|r| r.start);
+            let mut out = String::with_capacity(svg.len() + 96);
+            let mut pos = 0;
+            for r in drop_ranges {
+                out.push_str(&svg[pos..r.start]);
+                pos = r.end;
+            }
+            out.push_str(&svg[pos..open_end + 1]);
+            use std::fmt::Write;
+            let _ = write!(out, "<g transform=\"scale({sx},{sy}) translate({},{})\">", -vb.x, -vb.y);
+            out.push_str(&svg[open_end + 1..close_start]);
+            out.push_str("</g>");
+            out.push_str(&svg[close_start..]);
+            return Some(out);
+        }
     }
     if let Some(attr) = root.attributes().find(|a| a.name() == "preserveAspectRatio") {
         if attr.value().trim() == "none" {
@@ -1481,6 +1591,12 @@ pub fn parse_svg_resources_with_params(source: &[u8], resources: Option<&SvgReso
     // pyro: parsed with the fonts loaded so far (a web font loaded since changes the text).
     let (base_fontdb, generation) = svg_font_db();
     let local_fontdb = load_svg_style_fonts(source, &base_fontdb);
+    let stripped_fonts = if local_fontdb.is_some() {
+        strip_svg_font_face_rules(source)
+    } else {
+        None
+    };
+    let source = stripped_fonts.as_deref().unwrap_or(source);
     let fontdb = local_fontdb.clone().unwrap_or(base_fontdb);
     let resources = resources.filter(|map| !map.read().unwrap().is_empty());
     let cacheable = params.is_empty() && local_fontdb.is_none() && resources.is_none() && source.len() <= 65536 && !source.windows(5).any(|text| text.eq_ignore_ascii_case(b"data:")) && !source.starts_with(&[0x1f, 0x8b]);
@@ -1568,20 +1684,37 @@ pub fn parse_svg_resources_with_params(source: &[u8], resources: Option<&SvgReso
                 drop(used);
                 if resource.bytes.starts_with(&[255, 216]) {
                     let (width, height, orientation) = pyro_raster::jpeg_geometry(&resource.bytes).ok()?;
-                    if orientation != 1 {
+                    let (dx, dy) = pyro_raster::jpeg_exif_density(&resource.bytes);
+                    if orientation != 1 || dx != 1.0 || dy != 1.0 {
                         let stored = raw.is_some() && !resource.opaque;
                         let swapped = !stored && (5..=8).contains(&orientation);
-                        let (outer_width, outer_height) = if swapped { (height, width) } else { (width, height) };
+                        let (disp_w, disp_h) = if swapped { (height, width) } else { (width, height) };
+                        let (dx, dy) = if stored && (5..=8).contains(&orientation) { (dy, dx) } else { (dx, dy) };
+                        let (outer_width, outer_height) = (disp_w as f32 / dx, disp_h as f32 / dy);
                         let matrix = if stored { pyro_raster::unturn(orientation, width, height) } else { [1., 0., 0., 1., 0., 0.] };
                         let [a, b, c, d, x, y] = matrix;
-                        let wrapper = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{outer_width}" height="{outer_height}"><image href="resource" width="{width}" height="{height}" transform="matrix({a} {b} {c} {d} {x} {y})"/></svg>"#);
+                        let wrapper = format!(
+                            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{outer_width}" height="{outer_height}" viewBox="0 0 {disp_w} {disp_h}" preserveAspectRatio="none"><image href="resource" width="{width}" height="{height}" transform="matrix({a} {b} {c} {d} {x} {y})"/></svg>"#
+                        );
                         let inner = usvg::Options { image_href_resolver: usvg::ImageHrefResolver {
                             resolve_string: Box::new(|_, _| Some(usvg::ImageKind::JPEG(resource.bytes.clone()))), ..Default::default()
                         }, ..Default::default() };
                         return Some(usvg::ImageKind::SVG(usvg::Tree::from_str(&wrapper, &inner).ok()?));
                     }
                 }
-                svg_data_kind("text/plain", resource.bytes.clone(), options, page, &external_images, 0)
+                let kind = svg_data_kind("text/plain", resource.bytes.clone(), options, page, &external_images, 0)?;
+                if let Some(dpr) = resource.content_dpr.filter(|d| (*d - 1.0).abs() > f32::EPSILON) {
+                    if let Ok(raster) = page.decode(&resource.bytes) {
+                        let (w, h) = (raster.width as f32 / dpr, raster.height as f32 / dpr);
+                        let wrapper = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}"><image href="resource" width="{w}" height="{h}" preserveAspectRatio="none"/></svg>"#);
+                        let inner_kind = std::sync::Mutex::new(Some(kind));
+                        let inner = usvg::Options { image_href_resolver: usvg::ImageHrefResolver {
+                            resolve_string: Box::new(move |_, _| inner_kind.lock().ok()?.take()), ..Default::default()
+                        }, ..Default::default() };
+                        return Some(usvg::ImageKind::SVG(usvg::Tree::from_str(&wrapper, &inner).ok()?));
+                    }
+                }
+                Some(kind)
             }),
         },
         ..Default::default()

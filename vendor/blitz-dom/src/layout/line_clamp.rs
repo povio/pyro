@@ -34,12 +34,13 @@ impl LayoutPassState<'_> {
     pub(crate) fn line_clamp_of(&self, node_id: NodeId) -> Option<ClampSpec> {
         use style::computed_value_flags::ComputedValueFlags;
         let style = self.nodes[node_id].primary_styles()?;
-        let clamp = &style.get_box().line_clamp;
+        let box_style = style.get_box();
+        let clamp = &box_style.line_clamp;
         // pyro: and `line-clamp` (CSS Overflow 4, not the legacy shorthand) on a block container,
         // laid out the same way (WPT css-inline `text-box-trim-line-clamp-*`).
-        let standard = !clamp.webkit_legacy && {
+        let is_standard_container = || {
             use style::values::specified::box_::{DisplayInside, DisplayOutside};
-            let display = style.get_box().display;
+            let display = box_style.display;
             // (An inline-block is a block container too: WPT css-overflow `line-clamp-015`.)
             (display.outside() == DisplayOutside::Block
                 && matches!(display.inside(), DisplayInside::Flow | DisplayInside::FlowRoot)
@@ -52,6 +53,7 @@ impl LayoutPassState<'_> {
                     .downcast_element()
                     .is_none_or(|el| el.name.local != local_name!("fieldset"))
         };
+        let standard = !clamp.webkit_legacy && is_standard_container();
         if !standard && !style.flags.contains(ComputedValueFlags::WEBKIT_LINE_CLAMP_APPLIES) {
             return None;
         }
@@ -62,7 +64,25 @@ impl LayoutPassState<'_> {
         let lines = match clamp.max_lines.lines.clone().into_rust() {
             Some(lines) => u32::try_from(lines.0).ok().filter(|&lines| lines > 0)?,
             None if auto => u32::MAX,
-            None => return None,
+            None => {
+                // pyro: `continue: collapse | discard` on a block container clamps at its block size
+                // (and optional `max-lines` count).
+                if standard
+                    && matches!(
+                        box_style.continue_,
+                        style::values::computed::Continue::Collapse | style::values::computed::Continue::Discard
+                    )
+                {
+                    let max_lines = match &box_style.max_lines {
+                        style::values::computed::MaxLinesProp::Lines(lines) => {
+                            u32::try_from(lines.0).ok().filter(|&lines| lines > 0)?
+                        }
+                        style::values::computed::MaxLinesProp::None => u32::MAX,
+                    };
+                    return Some(ClampSpec { lines: max_lines, auto: true });
+                }
+                return None;
+            }
         };
         Some(ClampSpec { lines, auto })
     }
@@ -200,11 +220,21 @@ impl LayoutPassState<'_> {
         // pyro: and its `block-ellipsis` (the legacy clamp's is always "…").
         let ellipsis_text: String = match self.nodes[root].primary_styles() {
             Some(style) if discards => {
-                use style::values::generics::box_::BlockEllipsis;
-                match &style.get_box().line_clamp.block_ellipsis {
-                    BlockEllipsis::Ellipsis => "\u{2026}".to_owned(),
-                    BlockEllipsis::NoEllipsis => String::new(),
-                    BlockEllipsis::String(text) => text.to_string(),
+                let box_style = style.get_box();
+                if !box_style.line_clamp.is_none() {
+                    use style::values::generics::box_::BlockEllipsis;
+                    match &box_style.line_clamp.block_ellipsis {
+                        BlockEllipsis::Ellipsis => "\u{2026}".to_owned(),
+                        BlockEllipsis::NoEllipsis => String::new(),
+                        BlockEllipsis::String(text) => text.to_string(),
+                    }
+                } else {
+                    use style::values::computed::BlockEllipsisProp;
+                    match &box_style.block_ellipsis {
+                        BlockEllipsisProp::None => String::new(),
+                        BlockEllipsisProp::Auto => "\u{2026}".to_owned(),
+                        BlockEllipsisProp::String(text) => text.to_string(),
+                    }
                 }
             }
             _ => "\u{2026}".to_owned(),
@@ -790,7 +820,7 @@ impl LayoutPassState<'_> {
     }
 
     /// Marks the block `id` as ending at its line `kept` with an ellipsis, shaped in its style.
-    fn set_clamp(&mut self, id: NodeId, kept: u32, at_soft_wraps: bool, text: &str) {
+    pub(super) fn set_clamp(&mut self, id: NodeId, kept: u32, at_soft_wraps: bool, text: &str) {
         let scale = self.doc.viewport.scale();
         let doc = &mut *self.doc;
         let node = &doc.nodes[id];
@@ -836,6 +866,16 @@ impl LayoutPassState<'_> {
             && let Some(text_layout) = doc.nodes[id].data.downcast_element_mut().and_then(|el| el.inline_layout_data.as_mut())
         {
             let index = kept as usize - 1;
+            if alignment == parley::Alignment::Justify {
+                let atomic = text_layout.layout.get(index).is_some_and(|line| {
+                    line.items().any(|item| {
+                        matches!(item, parley::PositionedLayoutItem::InlineBox(ibox) if ibox.kind == parley::InlineBoxKind::InFlow)
+                    })
+                });
+                if !atomic {
+                    text_layout.layout.adjust_line_justification(index, ellipsis_width);
+                }
+            }
             let shift = text_layout.layout.get(index).and_then(|line| {
                 let atomic = line.items().any(|item| {
                     matches!(item, parley::PositionedLayoutItem::InlineBox(ibox) if ibox.kind == parley::InlineBoxKind::InFlow)
@@ -854,6 +894,42 @@ impl LayoutPassState<'_> {
         }
         if let Some(text_layout) = doc.nodes[id].data.downcast_element_mut().and_then(|el| el.inline_layout_data.as_mut()) {
             text_layout.clamp = Some(LineClamp { lines: kept, ellipsis, hyphenated_ellipsis, relaid: false, at_soft_wraps });
+        }
+    }
+
+    /// pyro: places `ellipsis` on the last line of `root` (a multicol container with
+    /// `continue: discard`) whose strip bottom is at or before `end`.
+    pub(super) fn set_multicol_discard_ellipsis(&mut self, root: NodeId, end: f32, ellipsis: &str) {
+        let scale = self.doc.viewport.scale();
+        let mut target: Option<(NodeId, u32)> = None;
+        let mut stack = vec![(root, 0.0f32)];
+        while let Some((id, top)) = stack.pop() {
+            let node = &self.nodes[id];
+            let next_top = if id == root { top } else { top + node.unrounded_layout().location.y };
+            if let Some(text) = node.data.downcast_element().and_then(|el| el.inline_layout_data.as_deref()) {
+                let mut kept = 0u32;
+                for (i, line) in text.layout.lines().enumerate() {
+                    let m = line.metrics();
+                    let line_bottom = next_top + text.line_box_top + m.block_max_coord / scale;
+                    if line_bottom <= end + 0.01 {
+                        kept = (i + 1) as u32;
+                    } else {
+                        break;
+                    }
+                }
+                if kept > 0 {
+                    target = Some((id, kept));
+                }
+            }
+            for &child_id in node.children.iter().rev() {
+                let child = &self.nodes[child_id];
+                if child.is_element() && !child.is_out_of_flow() && child.primary_styles().is_some_and(|s| !s.get_box().display.is_none()) {
+                    stack.push((child_id, next_top));
+                }
+            }
+        }
+        if let Some((id, kept)) = target {
+            self.set_clamp(id, kept, true, ellipsis);
         }
     }
 }

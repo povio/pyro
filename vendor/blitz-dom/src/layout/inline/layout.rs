@@ -468,6 +468,18 @@ fn retry_line_slot(
     let advance = (line.metrics.advance - line.metrics.hanging_advance) / scale;
 
     if wraps && advance > slot.width + FIT_TOLERANCE {
+        if block_ctx.has_exclusions() {
+            let next_x = block_ctx.find_content_slot_after_x(
+                line_y,
+                line_height,
+                Clear::None,
+                None,
+                Some(slot.x + slot.width + 0.01),
+            );
+            if next_x.segment_id.is_some() {
+                return Some(next_x);
+            }
+        }
         let next_slot =
             block_ctx.find_content_slot(line_y, line_height, Clear::None, Some(segment_id));
         if next_slot.segment_id.is_some() {
@@ -1731,6 +1743,80 @@ impl LayoutPassState<'_> {
         // Perform inline layout
         #[cfg(feature = "floats")]
         {
+            if !block_ctx.has_exclusions() {
+                let cb_w = (width / scale + container_pb.left + container_pb.right
+                    - border.left - border.right)
+                    .max(0.0);
+                let cb_h = child_inputs.parent_size.height;
+                let cb_rtl = self.child_layout_style(&self.nodes[node_id]).direction()
+                    == taffy::Direction::Rtl;
+                for ibox in inline_layout.layout.inline_boxes() {
+                    if ibox.kind.is_span_edge() {
+                        continue;
+                    }
+                    let box_id = NodeId::from_u64(ibox.id);
+                    let style = self.child_layout_style(&self.nodes[box_id]);
+                    if !style.position().is_out_of_flow() {
+                        continue;
+                    }
+                    let wrap_flow = style.wrap_flow();
+                    if wrap_flow == taffy::WrapFlow::Auto {
+                        continue;
+                    }
+                    let inset = style.inset();
+                    let inset_left = inset.left.maybe_resolve(Some(cb_w), resolve_calc_value);
+                    let inset_right = inset.right.maybe_resolve(Some(cb_w), resolve_calc_value);
+                    let inset_top = inset.top.maybe_resolve(cb_h, resolve_calc_value);
+                    let inset_bottom = inset.bottom.maybe_resolve(cb_h, resolve_calc_value);
+                    let margin = style
+                        .margin()
+                        .map(|m| m.maybe_resolve(Some(cb_w), resolve_calc_value).unwrap_or(0.0));
+                    let sz = style.size();
+                    let w_opt = sz
+                        .width
+                        .maybe_resolve(Some(cb_w), resolve_calc_value)
+                        .or_else(|| match (inset_left, inset_right) {
+                            (Some(l), Some(r)) => {
+                                Some((cb_w - l - r - margin.left - margin.right).max(0.0))
+                            }
+                            _ => None,
+                        });
+                    let h_opt = sz
+                        .height
+                        .maybe_resolve(cb_h, resolve_calc_value)
+                        .or_else(|| match (inset_top, inset_bottom, cb_h) {
+                            (Some(t), Some(b), Some(h)) => {
+                                Some((h - t - b - margin.top - margin.bottom).max(0.0))
+                            }
+                            _ => None,
+                        });
+                    if let (Some(w), Some(h)) = (w_opt, h_opt) {
+                        let pad_left = container_pb.left - border.left;
+                        let pad_top = container_pb.top - border.top;
+                        let left = inset_left
+                            .or_else(|| {
+                                inset_right.map(|r| cb_w - r - w - margin.left - margin.right)
+                            })
+                            .map_or(0.0, |l| l - pad_left);
+                        let top = inset_top
+                            .or_else(|| match (inset_bottom, cb_h) {
+                                (Some(b), Some(ch)) => {
+                                    Some(ch - b - h - margin.top - margin.bottom)
+                                }
+                                _ => None,
+                            })
+                            .map_or(0.0, |t| t - pad_top);
+                        block_ctx.add_exclusion(
+                            left,
+                            left + w + margin.left + margin.right,
+                            top,
+                            top + h + margin.top + margin.bottom,
+                            wrap_flow,
+                            cb_rtl,
+                        );
+                    }
+                }
+            }
             // pyro: breaking again with the inputs of the last break (no floats
             // involved) gives the same lines. When no line wrapped and every
             // line's advance still fits within the new `max_advance`, breaking
@@ -1952,10 +2038,16 @@ impl LayoutPassState<'_> {
                     // needs to be retried lower down (or narrower) to avoid floats.
                     // `None` if the line can't be retried (no floats beside it, or a float was placed
                     // part way through it).
-                    let mut line_start_state = has_active_floats.then(|| breaker.state().clone());
+                    #[cfg(feature = "floats")]
+                    let has_exclusions = block_ctx.has_exclusions();
+                    #[cfg(not(feature = "floats"))]
+                    let has_exclusions = false;
+                    let mut line_start_state = (has_active_floats || has_exclusions).then(|| breaker.state().clone());
                     // pyro: whether the current line was retried, and whether in a wider slot
                     // (`wider_line_slot`).
                     let (mut line_narrowed, mut line_widened) = (false, false);
+                    #[cfg(feature = "floats")]
+                    let mut row_max_y_end: Option<f64> = None;
 
                     while let Some(yield_data) = breaker.break_next() {
                         match yield_data {
@@ -1974,10 +2066,10 @@ impl LayoutPassState<'_> {
                                     // Floats queued during this line attempt will be encountered again
                                     pending_floats.clear();
                                     line_slot = retry_slot;
-                                    has_active_floats = line_slot.segment_id.is_some();
+                                    has_active_floats = line_slot.segment_id.is_some() || has_exclusions;
                                     breaker.revert_to(saved_state);
                                     set_line_slot(breaker.state_mut(), &line_slot, scale, slack, mirror_slots);
-                                    line_start_state = has_active_floats.then(|| breaker.state().clone());
+                                    line_start_state = (has_active_floats || has_exclusions).then(|| breaker.state().clone());
                                     continue;
                                 }
                                 #[cfg(feature = "floats")]
@@ -1990,7 +2082,9 @@ impl LayoutPassState<'_> {
                                         break;
                                     }
                                 }
-                                line_bottoms[line_count_so_far % 2] = line_break_data.line_y_end;
+                                line_bottoms[line_count_so_far % 2] = row_max_y_end
+                                    .unwrap_or(0.0)
+                                    .max(line_break_data.line_y_end);
                                 line_count_so_far += 1;
                                 line_narrowed = false;
                                 line_widened = false;
@@ -2066,18 +2160,55 @@ impl LayoutPassState<'_> {
                                     has_active_floats = true;
                                 }
 
-                                if has_active_floats {
-                                    let min_y = state.line_y() / scale as f64;
-                                    line_slot =
-                                        block_ctx.find_content_slot(min_y as f32, 0.0, Clear::None, None);
-                                    has_active_floats = line_slot.segment_id.is_some();
-                                    set_line_slot(state, &line_slot, scale, slack, mirror_slots);
-                                } else {
-                                    state.set_line_x(0.0);
-                                    state.set_line_max_advance(max_advance);
+                                #[cfg(feature = "floats")]
+                                let mut stayed_on_row = false;
+                                #[cfg(feature = "floats")]
+                                if block_ctx.has_exclusions() {
+                                    let line_y_start = (line_break_data.line_y_start / scale as f64) as f32;
+                                    let line_h = ((line_break_data.line_y_end - line_break_data.line_y_start)
+                                        / scale as f64) as f32;
+                                    let next_on_row = block_ctx.find_content_slot_after_x(
+                                        line_y_start,
+                                        line_h,
+                                        Clear::None,
+                                        None,
+                                        Some(line_slot.x + line_slot.width + 0.01),
+                                    );
+                                    if next_on_row.segment_id.is_some()
+                                        && (next_on_row.y - line_y_start).abs() <= FIT_TOLERANCE
+                                    {
+                                        row_max_y_end = Some(
+                                            row_max_y_end
+                                                .unwrap_or(0.0)
+                                                .max(line_break_data.line_y_end),
+                                        );
+                                        state.set_line_y(line_break_data.line_y_start);
+                                        line_slot = next_on_row;
+                                        has_active_floats = true;
+                                        set_line_slot(state, &line_slot, scale, slack, mirror_slots);
+                                        stayed_on_row = true;
+                                    } else if let Some(row_end) = row_max_y_end.take() {
+                                        let next_y = row_end.max(state.line_y());
+                                        state.set_line_y(next_y);
+                                    }
+                                }
+                                #[cfg(not(feature = "floats"))]
+                                let stayed_on_row = false;
+
+                                if !stayed_on_row {
+                                    if has_active_floats || has_exclusions {
+                                        let min_y = state.line_y() / scale as f64;
+                                        line_slot =
+                                            block_ctx.find_content_slot(min_y as f32, 0.0, Clear::None, None);
+                                        has_active_floats = line_slot.segment_id.is_some() || has_exclusions;
+                                        set_line_slot(state, &line_slot, scale, slack, mirror_slots);
+                                    } else {
+                                        state.set_line_x(0.0);
+                                        state.set_line_max_advance(max_advance);
+                                    }
                                 }
 
-                                line_start_state = has_active_floats.then(|| breaker.state().clone());
+                                line_start_state = (has_active_floats || has_exclusions).then(|| breaker.state().clone());
                                 continue;
                             }
                             YieldData::MaxHeightExceeded(_data) => {

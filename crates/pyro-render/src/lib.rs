@@ -194,6 +194,7 @@ pub fn media_environment(viewport: &pyro_dom::media::Viewport) -> MediaEnvironme
         screen: Some((viewport.screen_width.unwrap_or(viewport.width), viewport.screen_height.unwrap_or(viewport.height))),
         reduced_motion: viewport.reduced_motion,
         device_posture_folded: viewport.device_posture_folded,
+        forced_colors: viewport.forced_colors,
     }
 }
 use kurbo::{Affine, Rect};
@@ -1280,19 +1281,18 @@ fn parse_css_canvas_filter(value: &str) -> Option<anyrender::Filter> {
             None => v,
         })
     };
-    let parse_px = |arg: &str| -> Option<f32> {
+    let parse_signed_px = |arg: &str| -> Option<f32> {
         let a = arg.trim();
-        if a.is_empty() {
+        if a.is_empty() || a == "0" || a == "0.0" {
             return Some(0.0);
         }
-        let v = if let Some(px) = a.strip_suffix("px").or_else(|| a.strip_suffix("PX")) {
-            px.trim().parse::<f32>().ok()?
-        } else if a == "0" || a == "0.0" {
-            0.0
-        } else {
-            return None;
-        };
-        (v.is_finite() && v >= 0.0).then_some(v)
+        let px = a.strip_suffix("px").or_else(|| a.strip_suffix("PX"))?;
+        let v = px.trim().parse::<f32>().ok()?;
+        v.is_finite().then_some(v)
+    };
+    let parse_px = |arg: &str| -> Option<f32> {
+        let v = parse_signed_px(arg)?;
+        (v >= 0.0).then_some(v)
     };
     let parse_deg = |arg: &str| -> Option<f32> {
         let a = arg.trim();
@@ -1324,15 +1324,77 @@ fn parse_css_canvas_filter(value: &str) -> Option<anyrender::Filter> {
         let open = rest.find('(')?;
         let name = rest[..open].trim();
         let after_open = &rest[open + 1..];
-        let close = after_open.find(')')?;
-        let arg = &after_open[..close];
-        // Nested parens (e.g. rgb(...) inside drop-shadow) fall back to SVG.
-        if arg.contains('(') {
-            return None;
+        let mut depth = 1usize;
+        let mut close = None;
+        for (idx, ch) in after_open.char_indices() {
+            match ch {
+                '(' => depth += 1,
+                ')' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(idx);
+                        break;
+                    }
+                }
+                _ => {}
+            }
         }
+        let close = close?;
+        let arg = &after_open[..close];
         rest = &after_open[close + 1..];
         let effect = if name.eq_ignore_ascii_case("blur") {
-            FilterEffect::blur(parse_px(arg)?)
+            let r = parse_px(arg)?;
+            // `Filter::linear_list` downscales blurs with sigma >= 8, which diverges from
+            // full-resolution SVG `<feGaussianBlur>`; fall back to the SVG graph path.
+            if r >= 8.0 {
+                return None;
+            }
+            FilterEffect::blur(r)
+        } else if name.eq_ignore_ascii_case("drop-shadow") {
+            let mut parts = Vec::new();
+            let mut d = 0usize;
+            let mut start = None;
+            for (idx, ch) in arg.char_indices() {
+                match ch {
+                    '(' => d += 1,
+                    ')' => d = d.saturating_sub(1),
+                    c if c.is_ascii_whitespace() && d == 0 => {
+                        if let Some(s_idx) = start.take() {
+                            parts.push(&arg[s_idx..idx]);
+                        }
+                        continue;
+                    }
+                    _ => {}
+                }
+                if start.is_none() {
+                    start = Some(idx);
+                }
+            }
+            if let Some(s_idx) = start {
+                parts.push(&arg[s_idx..]);
+            }
+            let mut lengths = Vec::new();
+            let mut color_parts = Vec::new();
+            for p in parts {
+                if color_parts.is_empty() && lengths.len() < 3 {
+                    if let Some(v) = parse_signed_px(p) {
+                        lengths.push(v);
+                        continue;
+                    }
+                }
+                color_parts.push(p);
+            }
+            if lengths.len() < 2 {
+                return None;
+            }
+            let (dx, dy) = (lengths[0], lengths[1]);
+            let blur = lengths.get(2).copied().unwrap_or(0.0);
+            if blur < 0.0 || blur >= 8.0 {
+                return None;
+            }
+            let color_str = if color_parts.is_empty() { "black".to_string() } else { color_parts.join(" ") };
+            let parsed_color = pyro_dom::canvas_color::parse(&color_str, [0.0, 0.0, 0.0, 1.0])?;
+            FilterEffect::drop_shadow(dx, dy, blur, peniko::Color::new(parsed_color.rgba))
         } else if name.eq_ignore_ascii_case("brightness") {
             FilterEffect::brightness(parse_amount(arg, 1.0, None)?)
         } else if name.eq_ignore_ascii_case("contrast") {

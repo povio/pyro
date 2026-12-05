@@ -525,6 +525,10 @@ pub enum StyleProperty<'a, B: Brush> {
     TextSpacingTrim(TextSpacingTrim),
     /// pyro: where space is added between ideographs and other characters.
     TextAutospace(TextAutospace),
+    /// pyro: fraction of an em added by `text-autospace`.
+    TextAutospaceSize(f32),
+    /// pyro: maximum consecutive hyphenated lines (`hyphenate-limit-lines`).
+    HyphenateLimitLines(Option<u32>),
     /// pyro: upright glyphs in a vertical line (`text-orientation: upright`).
     Upright(bool),
     /// pyro: text in a vertical line (`TextStyle::vertical`).
@@ -635,6 +639,10 @@ pub struct TextStyle<'family, 'settings, B: Brush> {
     /// pyro: where this style's text spaces ideographs from letters and numerals (CSS
     /// `text-autospace`).
     pub text_autospace: TextAutospace,
+    /// pyro: fraction of `font_size` added by `text-autospace` (`text-autospace-size`).
+    pub text_autospace_size: f32,
+    /// pyro: maximum consecutive hyphenated lines (`hyphenate-limit-lines`).
+    pub hyphenate_limit_lines: Option<u32>,
     /// pyro: this style's glyphs stand upright in vertical lines (CSS `text-orientation:
     /// upright`): a glyph without a vertical advance (`vmtx`) advances by the font's height.
     pub upright: bool,
@@ -745,6 +753,8 @@ impl<B: Brush> Default for TextStyle<'static, 'static, B> {
             language_override: None,
             text_spacing_trim: TextSpacingTrim::default(),
             text_autospace: TextAutospace::default(),
+            text_autospace_size: 0.125,
+            hyphenate_limit_lines: None,
             upright: false,
             vertical: false,
             font_variant_emoji: FontVariantEmoji::Normal,

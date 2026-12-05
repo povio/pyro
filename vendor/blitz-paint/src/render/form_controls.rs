@@ -31,6 +31,12 @@ impl ElementCx<'_, '_> {
             self.draw_bar_widget(scene);
             return;
         }
+        if self.node.attr(local_name!("type")).is_some_and(|t| t.eq_ignore_ascii_case("color")) {
+            if *self.style.get_box().get_appearance() == style::computed_values::appearance::T::Base {
+                self.draw_color_swatch(scene);
+            }
+            return;
+        }
         let Some(checked) = self.element.checkbox_input_checked() else {
             return;
         };
@@ -211,10 +217,47 @@ impl ElementCx<'_, '_> {
         scene.stroke(&stroke, self.transform, color, None, &path);
     }
 
-    /// pyro: whether the element's `appearance` is `none` (no native look, CSS UI 4).
+    /// pyro: whether the element's `appearance` suppresses native widget painting (`none`, `base`, `base-select`).
     pub(super) fn native_appearance_none(&self) -> bool {
         use style::computed_values::appearance::T as Appearance;
-        *self.style.get_box().get_appearance() == Appearance::None
+        matches!(
+            *self.style.get_box().get_appearance(),
+            Appearance::None | Appearance::Base | Appearance::BaseSelect
+        )
+    }
+
+    /// pyro: draws the color swatch of an `<input type=color>` with `appearance: base`.
+    fn draw_color_swatch(&self, scene: &mut impl PaintScene) {
+        let raw = self.node.attr(local_name!("value")).unwrap_or("#000000").trim();
+        let hex = raw.strip_prefix('#').unwrap_or("");
+        let color = if hex.len() == 6 {
+            if let (Ok(r), Ok(g), Ok(b)) = (
+                u8::from_str_radix(&hex[0..2], 16),
+                u8::from_str_radix(&hex[2..4], 16),
+                u8::from_str_radix(&hex[4..6], 16),
+            ) {
+                Color::from_rgba8(r, g, b, 255)
+            } else {
+                Color::BLACK
+            }
+        } else {
+            Color::BLACK
+        };
+        let rect = self.frame.content_box;
+        if rect.width() <= 0.0 || rect.height() <= 0.0 {
+            return;
+        }
+        let radii = self.frame.border_radii;
+        let bw = self.frame.border_width;
+        let inset = |v: Vec2, dx: f64, dy: f64| ((v.x - dx).max(0.0) + (v.y - dy).max(0.0)) * 0.5;
+        let inner_r = kurbo::RoundedRectRadii::new(
+            inset(radii.top_left, bw.x0, bw.y0),
+            inset(radii.top_right, bw.x1, bw.y0),
+            inset(radii.bottom_right, bw.x1, bw.y1),
+            inset(radii.bottom_left, bw.x0, bw.y1),
+        );
+        let swatch = kurbo::RoundedRect::from_rect(rect, inner_r);
+        scene.fill(Fill::NonZero, self.transform, color, None, &swatch);
     }
 
     /// pyro: the used `accent-color` when it is a colour, `None` for `auto`. A (partly)
@@ -345,6 +388,54 @@ impl ElementCx<'_, '_> {
         let thumb_x = |share: Option<f64>| {
             share.map(|share| if name == "input" { x0 + 8.0 + share * (x1 - x0 - 16.0).max(0.0) } else { x0 + share * (x1 - x0) })
         };
+        if *self.style.get_box().get_appearance() == style::computed_values::appearance::T::Base {
+            match name {
+                "progress" => {
+                    if let Some(c) = track_override {
+                        let bar = kurbo::Rect::new(0.0, 0.0, length, thickness);
+                        scene.fill(Fill::NonZero, transform, c, None, &bar);
+                    }
+                    if let Some(share) = share {
+                        let value = kurbo::Rect::new(0.0, 0.0, (length * share).round(), thickness);
+                        let color = fill_override.unwrap_or_else(|| self.style.clone_color().as_srgb_color());
+                        scene.fill(Fill::NonZero, transform, color, None, &value);
+                    }
+                    return;
+                }
+                "meter" => {
+                    if let Some(c) = track_override {
+                        let bar = kurbo::Rect::new(0.0, 0.0, length, thickness);
+                        scene.fill(Fill::NonZero, transform, c, None, &bar);
+                    }
+                    let color = fill_override.unwrap_or_else(|| {
+                        let min = self.number_attr(local_name!("min")).unwrap_or(0.0);
+                        let max = self.number_attr(local_name!("max")).unwrap_or(1.0).max(min);
+                        let value = self.number_attr(local_name!("value")).unwrap_or(0.0).clamp(min, max);
+                        let low = self.number_attr(local_name!("low")).unwrap_or(min).clamp(min, max);
+                        let high = self.number_attr(local_name!("high")).unwrap_or(max).clamp(low, max);
+                        let optimum = self.number_attr(local_name!("optimum")).unwrap_or((min + max) / 2.0).clamp(min, max);
+                        let region = if optimum < low {
+                            if value <= low { 0 } else if value <= high { 1 } else { 2 }
+                        } else if optimum > high {
+                            if value >= high { 0 } else if value >= low { 1 } else { 2 }
+                        } else if value >= low && value <= high {
+                            0
+                        } else {
+                            1
+                        };
+                        match region {
+                            0 => Color::from_rgba8(0, 128, 0, 255),
+                            1 => Color::from_rgba8(255, 165, 0, 255),
+                            _ => Color::from_rgba8(255, 0, 0, 255),
+                        }
+                    });
+                    let value = kurbo::Rect::new(0.0, 0.0, (length * share.unwrap_or(0.0)).round(), thickness);
+                    scene.fill(Fill::NonZero, transform, color, None, &value);
+                    return;
+                }
+                _ => {}
+            }
+        }
         if none {
             // Chromium's non-native controls (html.css): a progress bar is a grey rectangle filled
             // green up to the value, a meter a bar half as thick with Chromium's gradients, and a

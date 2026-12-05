@@ -5438,3 +5438,21 @@ fn textarea_placeholder_and_empty_value_scroll_extents() {
     assert!(l.scroll_height(&p.dom, p.id("tall")) > l.client_height(&p.dom, p.id("tall")), "ten placeholder lines in two rows");
     assert_eq!(l.scroll_height(&p.dom, p.id("a")), l.scroll_height(&p.dom, p.id("b")), "an empty value is one line");
 }
+
+#[test]
+fn css_exclusions_wrap_flow_both() {
+    let p = page(
+        r#"<!doctype html><style>
+        #cb { position: relative; width: 400px; height: 400px; border: 1px solid #e0e0e0; font-size: 0px; }
+        #ex { position: absolute; wrap-flow: both; top: 150px; left: 150px; width: 100px; height: 100px; }
+        .frag { display: inline-block; }
+        #top, #bot { width: 400px; height: 150px; }
+        #left, #right { width: 150px; height: 100px; }
+        </style>
+        <div id="cb"><div id="ex"></div><div id="top" class="frag"></div><div id="left" class="frag"></div><div id="right" class="frag"></div><div id="bot" class="frag"></div></div>"#,
+    );
+    let r = |id: &str| p.layout.client_rect(&p.dom, p.id(id));
+    assert_eq!(r("right").unwrap().x, r("left").unwrap().x + 250.0);
+    assert_eq!(r("right").unwrap().y, r("left").unwrap().y);
+    assert_eq!(r("bot").unwrap().y, r("left").unwrap().y + 100.0);
+}

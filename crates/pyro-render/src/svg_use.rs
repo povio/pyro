@@ -40,15 +40,31 @@ pub(crate) fn fetch_text(fetcher: &Arc<dyn Fetcher>, address: &str, timeout: Dur
     String::from_utf8(bytes).map_err(|e| e.to_string())
 }
 
+fn parse_xml_or_html_resource(source: &str) -> Result<(roxmltree::Document<'_>, usize), roxmltree::Error> {
+    let opts = roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() };
+    match roxmltree::Document::parse_with_options(source, opts) {
+        Ok(doc) => Ok((doc, 0)),
+        Err(err) => {
+            let trimmed = source.trim_start();
+            let offset = source.len() - trimmed.len();
+            if trimmed.get(..9).is_some_and(|p| p.eq_ignore_ascii_case("<!DOCTYPE")) {
+                if let Some(end) = trimmed.find('>') {
+                    let skip = offset + end + 1;
+                    if let Ok(doc) = roxmltree::Document::parse_with_options(&source[skip..], opts) {
+                        return Ok((doc, skip));
+                    }
+                }
+            }
+            Err(err)
+        }
+    }
+}
+
 /// The element of `source` (an SVG document) with id `fragment` (or the root element when
 /// `fragment` is `None`, per SVG 2 § 5.6), as source, its id replaced by `local_id` (or
 /// split after the root opening tag name when the root has no `id` attribute).
 fn definition(source: &str, fragment: Option<&str>) -> Result<(std::ops::Range<usize>, std::ops::Range<usize>), String> {
-    let parsed = roxmltree::Document::parse_with_options(
-        source,
-        roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
-    )
-    .map_err(|error| error.to_string())?;
+    let (parsed, base_offset) = parse_xml_or_html_resource(source).map_err(|error| error.to_string())?;
     let symbol = match fragment {
         Some(frag) => parsed
             .descendants()
@@ -57,10 +73,16 @@ fn definition(source: &str, fragment: Option<&str>) -> Result<(std::ops::Range<u
         None => parsed.root_element(),
     };
     if let Some(id) = symbol.attribute_node("id").map(|a| a.range_value()) {
-        Ok((symbol.range().start..id.start, id.end..symbol.range().end))
+        Ok((
+            (base_offset + symbol.range().start)..(base_offset + id.start),
+            (base_offset + id.end)..(base_offset + symbol.range().end),
+        ))
     } else {
         let insert = symbol.range().start + 1 + symbol.tag_name().name().len();
-        Ok((symbol.range().start..insert, insert..symbol.range().end))
+        Ok((
+            (base_offset + symbol.range().start)..(base_offset + insert),
+            (base_offset + insert)..(base_offset + symbol.range().end),
+        ))
     }
 }
 
@@ -294,7 +316,9 @@ pub(crate) fn resolve_images(
                 if response.body.is_empty() || response.body.len() > MAX_BYTES {
                     continue;
                 }
-                let Some(data) = SvgResource::new(response.body, response.opaque, &doc.raster_budget) else { continue };
+                let Some(data) = SvgResource::new(response.body, response.opaque, &doc.raster_budget)
+                    .map(|r| r.with_content_dpr(response.content_dpr))
+                else { continue };
                 let data = Arc::new(data);
                 if !retain_source(sources, key, data.clone(), |(scope, url)| scope.capacity() + url.capacity()) { continue; }
                 data

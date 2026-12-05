@@ -11,9 +11,9 @@ use crate::properties::{LonghandId, PropertyDeclarationId, PropertyId};
 pub use crate::typed_om::{KeywordValue, ToTyped, TypedValue};
 use crate::values::CustomIdent;
 use crate::values::generics::box_::{
-    BaselineShiftKeyword, BlockEllipsis, GenericBaselineShift, GenericContainIntrinsicSize,
-    GenericLineClamp, GenericOverflowClipMargin, GenericPerspective, GenericScrollbarInset,
-    MaxLines, OverflowClipMarginBox,
+    BaselineShiftKeyword, BlockEllipsis, GenericBaselineShift,
+    GenericContainIntrinsicSize, GenericLineClamp, GenericMaxLinesProp, GenericOverflowClipMargin,
+    GenericPerspective, GenericScrollbarInset, MaxLines, OverflowClipMarginBox,
 };
 use crate::values::specified::length::{Length, LengthPercentage, NonNegativeLength};
 use crate::values::specified::{AllowQuirks, NonNegativeNumberOrPercentage, PositiveInteger};
@@ -276,6 +276,12 @@ impl Display {
     /// pyro: `display: ruby-text` (CSS Ruby 1, as Blink): `inline flow` with this bit, like
     /// [`Self::RUBY_MASK`]. It blockifies to `block`, as in Blink.
     pub const RUBY_TEXT_MASK: u32 = 0b0010000000000000;
+    /// pyro: `ruby-base`, `ruby-base-container`, `ruby-text-container` sub-kinds stored in bits
+    /// 16..18 when `inside() != DisplayInside::Layout`.
+    pub const RUBY_KIND_MASK: u32 = 0x0007_0000;
+    pub const RUBY_BASE_KIND: u32 = 1 << 16;
+    pub const RUBY_BASE_CONTAINER_KIND: u32 = 2 << 16;
+    pub const RUBY_TEXT_CONTAINER_KIND: u32 = 3 << 16;
     /// pyro: `display: run-in` (CSS 2.1 § 9.2.3), a block (`block flow`) with this bit: where it
     /// runs in, the next block box lays it out as its first inline box (blitz-dom
     /// `layout::construct`); everywhere else it is the block box it says.
@@ -298,6 +304,18 @@ impl Display {
     /// pyro: `display: ruby-text` (see [`Self::RUBY_TEXT_MASK`]).
     pub const PyroRubyText: Self = Self(
         ((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32 | Self::RUBY_TEXT_MASK,
+    );
+    /// pyro: `display: ruby-base` (CSS Ruby 1).
+    pub const PyroRubyBase: Self = Self(
+        ((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32 | Self::RUBY_BASE_KIND,
+    );
+    /// pyro: `display: ruby-base-container` (CSS Ruby 1).
+    pub const PyroRubyBaseContainer: Self = Self(
+        ((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32 | Self::RUBY_BASE_CONTAINER_KIND,
+    );
+    /// pyro: `display: ruby-text-container` (CSS Ruby 1).
+    pub const PyroRubyTextContainer: Self = Self(
+        ((DisplayOutside::Inline as u32) << Self::OUTSIDE_SHIFT) | DisplayInside::Flow as u32 | Self::RUBY_TEXT_CONTAINER_KIND,
     );
 
     /// https://drafts.csswg.org/css-display/#the-display-properties
@@ -500,11 +518,37 @@ impl Display {
         (self.0 & Self::RUBY_TEXT_MASK) != 0
     }
 
+    /// pyro: whether this is `display: ruby-base`.
+    #[inline]
+    pub const fn is_pyro_ruby_base(&self) -> bool {
+        (self.0 & Self::INSIDE_MASK) != DisplayInside::Layout as u32
+            && (self.0 & Self::RUBY_KIND_MASK) == Self::RUBY_BASE_KIND
+    }
+
+    /// pyro: whether this is `display: ruby-base-container`.
+    #[inline]
+    pub const fn is_pyro_ruby_base_container(&self) -> bool {
+        (self.0 & Self::INSIDE_MASK) != DisplayInside::Layout as u32
+            && (self.0 & Self::RUBY_KIND_MASK) == Self::RUBY_BASE_CONTAINER_KIND
+    }
+
+    /// pyro: whether this is `display: ruby-text-container`.
+    #[inline]
+    pub const fn is_pyro_ruby_text_container(&self) -> bool {
+        (self.0 & Self::INSIDE_MASK) != DisplayInside::Layout as u32
+            && (self.0 & Self::RUBY_KIND_MASK) == Self::RUBY_TEXT_CONTAINER_KIND
+    }
+
     /// pyro: this value without the ruby bits: the `inline` or `block` box layout sees for
-    /// `ruby`, `block ruby` and `ruby-text` (any other value is unchanged).
+    /// `ruby`, `block ruby`, `ruby-text`, `ruby-base`, `ruby-base-container`, `ruby-text-container`
+    /// (any other value is unchanged).
     #[inline]
     pub const fn without_ruby(&self) -> Self {
-        Self(self.0 & !(Self::RUBY_MASK | Self::RUBY_TEXT_MASK))
+        if (self.0 & Self::INSIDE_MASK) == DisplayInside::Layout as u32 {
+            Self(self.0 & !(Self::RUBY_MASK | Self::RUBY_TEXT_MASK))
+        } else {
+            Self(self.0 & !(Self::RUBY_MASK | Self::RUBY_TEXT_MASK | Self::RUBY_KIND_MASK))
+        }
     }
 
     /// Returns whether this `display` value is some kind of list-item.
@@ -515,6 +559,10 @@ impl Display {
 
     /// Returns whether this `display` value is a ruby level container.
     pub fn is_ruby_level_container(&self) -> bool {
+        #[cfg(feature = "servo")]
+        if self.is_pyro_ruby_base_container() || self.is_pyro_ruby_text_container() {
+            return true;
+        }
         match *self {
             #[cfg(feature = "gecko")]
             Display::RubyBaseContainer | Display::RubyTextContainer => true,
@@ -525,7 +573,11 @@ impl Display {
     /// Returns whether this `display` value is one of the types for ruby.
     pub fn is_ruby_type(&self) -> bool {
         #[cfg(feature = "servo")]
-        if (self.0 & (Self::RUBY_MASK | Self::RUBY_TEXT_MASK)) != 0 {
+        if (self.0 & (Self::RUBY_MASK | Self::RUBY_TEXT_MASK)) != 0
+            || self.is_pyro_ruby_base()
+            || self.is_pyro_ruby_base_container()
+            || self.is_pyro_ruby_text_container()
+        {
             return true;
         }
         match self.inside() {
@@ -590,7 +642,11 @@ impl Display {
         if self.is_pyro_ruby() {
             return Display::PyroBlockRuby;
         }
-        if self.is_pyro_ruby_text() {
+        if self.is_pyro_ruby_text()
+            || self.is_pyro_ruby_base()
+            || self.is_pyro_ruby_base_container()
+            || self.is_pyro_ruby_text_container()
+        {
             return Display::Block;
         }
 
@@ -694,15 +750,20 @@ impl DisplayKeyword {
             "table-cell" => Full(Display::TableCell),
             #[cfg(feature = "gecko")]
             "ruby-base" => Full(Display::RubyBase),
+            #[cfg(feature = "servo")]
+            "ruby-base" => Full(Display::PyroRubyBase),
             #[cfg(feature = "gecko")]
             "ruby-base-container" => Full(Display::RubyBaseContainer),
+            #[cfg(feature = "servo")]
+            "ruby-base-container" => Full(Display::PyroRubyBaseContainer),
             #[cfg(feature = "gecko")]
             "ruby-text" => Full(Display::RubyText),
-            // pyro: `ruby-text` in servo too (Blink parses it; not `ruby-base` or the containers).
             #[cfg(feature = "servo")]
             "ruby-text" => Full(Display::PyroRubyText),
             #[cfg(feature = "gecko")]
             "ruby-text-container" => Full(Display::RubyTextContainer),
+            #[cfg(feature = "servo")]
+            "ruby-text-container" => Full(Display::PyroRubyTextContainer),
             "-webkit-box" => Full(Display::WebkitBox),
             "-webkit-inline-box" => Full(Display::WebkitInlineBox),
 
@@ -751,6 +812,15 @@ impl ToCss for Display {
         }
         if self.is_pyro_ruby_text() {
             return dest.write_str("ruby-text");
+        }
+        if self.is_pyro_ruby_base() {
+            return dest.write_str("ruby-base");
+        }
+        if self.is_pyro_ruby_base_container() {
+            return dest.write_str("ruby-base-container");
+        }
+        if self.is_pyro_ruby_text_container() {
+            return dest.write_str("ruby-text-container");
         }
         if inside == DisplayInside::Layout {
             if outside == DisplayOutside::Inline {
@@ -964,6 +1034,26 @@ pub type ContainIntrinsicSize = GenericContainIntrinsicSize<NonNegativeLength>;
 
 /// A specified value for the `line-clamp` property.
 pub type LineClamp = GenericLineClamp<PositiveInteger>;
+
+pub use crate::values::generics::box_::{BlockEllipsisProp, Continue};
+
+/// Specified value of `max-lines`.
+pub type MaxLinesProp = GenericMaxLinesProp<PositiveInteger>;
+
+impl Parse for BlockEllipsisProp {
+    fn parse(_context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        if input.try_parse(|i| i.expect_ident_matching("none")).is_ok()
+            || input.try_parse(|i| i.expect_ident_matching("no-ellipsis")).is_ok()
+        {
+            return Ok(Self::None);
+        }
+        if input.try_parse(|i| i.expect_ident_matching("auto")).is_ok() {
+            return Ok(Self::Auto);
+        }
+        let s = input.expect_string()?.as_ref();
+        Ok(Self::String(crate::values::AtomString::from(s)))
+    }
+}
 
 /// A specified value for the `baseline-shift` property.
 pub type BaselineShift = GenericBaselineShift<LengthPercentage>;
@@ -2186,6 +2276,63 @@ pub enum Clear {
     // https://drafts.csswg.org/css-logical-props/#float-clear
     InlineStart,
     InlineEnd,
+}
+
+/// https://drafts.csswg.org/css-exclusions/#propdef-wrap-flow
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum WrapFlow {
+    Auto,
+    Both,
+    Start,
+    End,
+    Minimum,
+    Maximum,
+    Clear,
+}
+
+/// https://drafts.csswg.org/css-exclusions/#propdef-wrap-through
+#[allow(missing_docs)]
+#[derive(
+    Clone,
+    Copy,
+    Debug,
+    Deserialize,
+    Eq,
+    Hash,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum WrapThrough {
+    Wrap,
+    None,
 }
 
 /// https://drafts.csswg.org/css-ui/#propdef-resize

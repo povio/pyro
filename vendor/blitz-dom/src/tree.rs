@@ -112,6 +112,10 @@ pub struct NodeTree {
     /// pyro: the document lays out classic scrollbars (`stylo_taffy::scrollbars`): the process's
     /// mode when it was made, or [`crate::BaseDocument::set_classic_scrollbars`]'s.
     pub(crate) classic_scrollbars: bool,
+    /// pyro: whether `forced-colors: active` is enabled on this document.
+    pub(crate) forced_colors: bool,
+    /// pyro: shared font context from `BaseDocument` for SVG text layout.
+    pub(crate) font_ctx: Option<std::sync::Arc<Mutex<parley::FontContext>>>,
 }
 
 impl NodeTree {
@@ -140,6 +144,8 @@ impl NodeTree {
             base_url: String::new(),
             inline_url_data: None,
             classic_scrollbars: stylo_taffy::scrollbars::scrollbar_mode() == stylo_taffy::scrollbars::ScrollbarMode::Classic,
+            forced_colors: false,
+            font_ctx: None,
         }
     }
 

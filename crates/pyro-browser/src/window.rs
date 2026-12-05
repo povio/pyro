@@ -1251,6 +1251,7 @@ fn run_animation_frame(scope: &Scope<'_>, browser: &Browser) {
     // HTML "update the rendering" Step 11: update WAAPI animations that finished and drain their
     // promise reactions before Step 14 animation frame callbacks are snapshotted.
     pyro_webapi::animations::flush_due_finished(scope, &w.target.page);
+    pyro_webapi::animations::tick_worklet_animations(scope, &w.target.page);
     // pyro: the `contentvisibilityautostatechange` events of the relevance the frame determined,
     // before its callbacks (CSS Contain 2 § 4.1; none, and no layout, without a listener).
     pyro_webapi::layout_api::content_visibility_events(&w.target.page);

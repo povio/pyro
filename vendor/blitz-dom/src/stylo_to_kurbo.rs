@@ -150,6 +150,56 @@ fn zoom_transform_inner(
     changed.then(|| GenericTransform(ops.into()))
 }
 
+fn resolve_deferred_matrices(
+    list: &style::values::computed::Transform,
+    reference_box: &Rect<CSSPixelLength>,
+) -> Option<style::values::computed::Transform> {
+    use style::values::animated::{Animate, Procedure};
+    use style::values::generics::transform::{GenericTransform, GenericTransformOperation as Op, Matrix3D};
+    let has_deferred = |op: &Op<_, _, _, _, _>| {
+        matches!(op, Op::InterpolateMatrix { .. } | Op::AccumulateMatrix { .. })
+    };
+    if !list.0.iter().any(has_deferred) {
+        return None;
+    }
+    let to_matrix_transform = |sub: &style::values::computed::Transform| -> Option<style::values::computed::Transform> {
+        let resolved = resolve_deferred_matrices(sub, reference_box);
+        let eff = resolved.as_ref().unwrap_or(sub);
+        let (m, _) = eff.to_transform_3d_matrix(Some(reference_box)).ok()?;
+        Some(GenericTransform(vec![Op::Matrix3D(Matrix3D {
+            m11: m.m11, m12: m.m12, m13: m.m13, m14: m.m14,
+            m21: m.m21, m22: m.m22, m23: m.m23, m24: m.m24,
+            m31: m.m31, m32: m.m32, m33: m.m33, m34: m.m34,
+            m41: m.m41, m42: m.m42, m43: m.m43, m44: m.m44,
+        })].into()))
+    };
+    let ops: Vec<_> = list
+        .0
+        .iter()
+        .cloned()
+        .map(|op| match op {
+            Op::InterpolateMatrix { ref from_list, ref to_list, progress } => {
+                if let (Some(from_t), Some(to_t)) = (to_matrix_transform(from_list), to_matrix_transform(to_list))
+                    && let Ok(animated) = from_t.animate(&to_t, Procedure::Interpolate { progress: f64::from(progress.0) })
+                {
+                    return animated.0.into_iter().next().unwrap_or(op);
+                }
+                op
+            }
+            Op::AccumulateMatrix { ref from_list, ref to_list, count } => {
+                if let (Some(from_t), Some(to_t)) = (to_matrix_transform(from_list), to_matrix_transform(to_list))
+                    && let Ok(animated) = from_t.animate(&to_t, Procedure::Accumulate { count: count.max(0) as u64 })
+                {
+                    return animated.0.into_iter().next().unwrap_or(op);
+                }
+                op
+            }
+            other => other,
+        })
+        .collect();
+    Some(GenericTransform(ops.into()))
+}
+
 fn zoomed_transform_list(box_styles: &BoxStyleStruct, zoom: f32) -> std::borrow::Cow<'_, style::values::computed::Transform> {
     let list = &box_styles.transform;
     if zoom == 1.0 {
@@ -168,6 +218,10 @@ pub fn resolve_transform_zoomed(
     zoom: f32,
 ) -> ResolvedTransform {
     let transform_list = zoomed_transform_list(box_styles, zoom);
+    let transform_list = match resolve_deferred_matrices(&transform_list, &reference_box) {
+        Some(resolved) => std::borrow::Cow::Owned(resolved),
+        None => transform_list,
+    };
     // The transform list's matrix, which `is_3d` and the 2D path both read.
     let list = if transform_list.0.is_empty() {
         None

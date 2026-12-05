@@ -42,6 +42,8 @@ bitflags! {
         const MEDIA_TYPE = 0b0000_1000;
         /// Primary pointer precision or hover support changed.
         const INPUT = 0b0001_0000;
+        /// Forced colors mode changed.
+        const FORCED_COLORS = 0b0010_0000;
     }
 }
 
@@ -104,6 +106,11 @@ pub(crate) fn make_device(
             primary_pointer_capabilities: pointer,
             prefers_reduced_motion: environment.reduced_motion,
             device_posture_folded: environment.device_posture_folded,
+            forced_colors: if environment.forced_colors {
+                style::values::specified::color::ForcedColors::Active
+            } else {
+                style::values::specified::color::ForcedColors::None
+            },
             all_pointer_capabilities: pointer,
         },
     )

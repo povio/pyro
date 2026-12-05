@@ -349,6 +349,91 @@ impl<I: ToCss> ToCss for LineClamp<I> {
     }
 }
 
+/// CSS Overflow 4 `continue` property.
+#[derive(
+    Animate,
+    Clone,
+    ComputeSquaredDistance,
+    Copy,
+    Debug,
+    Eq,
+    MallocSizeOf,
+    PartialEq,
+    Parse,
+    SpecifiedValueInfo,
+    ToAnimatedValue,
+    ToAnimatedZero,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(u8)]
+pub enum Continue {
+    /// Normal overflow behavior.
+    Auto,
+    /// Clamp content at block-size / max-lines (collapsing remaining content).
+    Collapse,
+    /// Discard overflowing content (e.g. overflow columns in multicol).
+    Discard,
+}
+
+/// CSS Overflow 4 `block-ellipsis` / `block-overflow` property.
+#[derive(
+    Clone,
+    Debug,
+    Eq,
+    MallocSizeOf,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToAnimatedValue,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+)]
+#[repr(C, u8)]
+pub enum BlockEllipsisProp {
+    /// Do not display an ellipsis (`none` / `no-ellipsis`).
+    None,
+    /// Display the default ellipsis (`auto`).
+    Auto,
+    /// Display the given string.
+    String(crate::values::AtomString),
+}
+
+impl crate::typed_om::ToTyped for BlockEllipsisProp {}
+
+/// CSS Overflow 4 `max-lines` property.
+#[derive(
+    Animate,
+    Clone,
+    ComputeSquaredDistance,
+    Debug,
+    Eq,
+    MallocSizeOf,
+    Parse,
+    PartialEq,
+    SpecifiedValueInfo,
+    ToAnimatedValue,
+    ToAnimatedZero,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(C, u8)]
+pub enum GenericMaxLinesProp<I> {
+    /// No line limit.
+    None,
+    /// Maximum number of lines.
+    Lines(I),
+}
+
+pub use self::GenericMaxLinesProp as MaxLinesProp;
+
 /// A generic value for the `perspective` property.
 #[derive(
     Animate,

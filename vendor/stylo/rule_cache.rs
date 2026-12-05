@@ -157,6 +157,13 @@ impl CachedConditions {
             return false;
         }
 
+        if style.device.forced_colors().is_active()
+            && cached_style.get_inherited_text().forced_color_adjust
+                != style.get_inherited_text().forced_color_adjust
+        {
+            return false;
+        }
+
         if self.writing_mode.is_some_and(|wm| style.writing_mode != wm) {
             return false;
         }

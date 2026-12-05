@@ -158,6 +158,8 @@ struct Walk {
     made: Vec<(NodeId, Atom)>,
     quote_depth: usize,
     texts: HashMap<NodeId, GeneratedText>,
+    /// pyro: the generated content of each `[interestfor]::interest-button`, keyed by originating element.
+    interest_texts: HashMap<NodeId, Vec<Piece>>,
     /// pyro: the language `quotes: auto` takes its quotes from: the language of the parent of
     /// the originating element (WPT `quotes-030`: a `<q lang>` quotes as its parent does).
     quote_lang: Option<String>,
@@ -516,6 +518,23 @@ impl BaseDocument {
                 }
             }
         }
+        let old_ib = std::mem::take(&mut self.interest_button_texts);
+        let changed_ib: Vec<NodeId> = walk
+            .interest_texts
+            .iter()
+            .filter(|(id, text)| old_ib.get(*id) != Some(*text))
+            .map(|(id, _)| *id)
+            .chain(old_ib.keys().filter(|id| !walk.interest_texts.contains_key(*id)).copied())
+            .collect();
+        self.interest_button_texts = walk.interest_texts;
+        for node_id in changed_ib {
+            if let Some(node) = self.nodes.get_mut(node_id) {
+                if node.flags.is_in_document() {
+                    node.insert_damage(super::damage::ALL_DAMAGE);
+                    node.mark_damaged();
+                }
+            }
+        }
     }
 }
 
@@ -701,6 +720,38 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
     if let Some(buttons) = node.scroll_pseudos().map(|pseudos| pseudos.buttons) {
         for button in buttons.into_iter().flatten() {
             walk_generated_box(doc, scope, button, walk);
+        }
+    }
+    // pyro: its `::interest-button`, in the scope of the element.
+    if node
+        .element_data()
+        .is_some_and(|el| el.attrs().iter().any(|a| &*a.name.local == "interestfor"))
+    {
+        let ib_style = node
+            .interest_button()
+            .and_then(|ib| doc.nodes.get(ib).and_then(|n| n.primary_styles()))
+            .map(|s| style::servo_arc::Arc::clone(&*s))
+            .or_else(|| {
+                let ps = node.primary_styles()?;
+                let read_guard = doc.guard.read();
+                let guards = style::shared_lock::StylesheetGuards::same(&read_guard);
+                doc.stylist.lazily_compute_pseudo_element_style::<&crate::Node>(
+                    &guards,
+                    node,
+                    &style::selector_parser::PseudoElement::InterestButton,
+                    style::stylist::RuleInclusion::All,
+                    &ps,
+                    false,
+                    None,
+                )
+            });
+        if let Some(ib_style) = ib_style.as_deref().filter(|s| generates(s)) {
+            walk.apply(ib_style, scope, pseudo_scope(), ib_style.clone_display().is_list_item(), false);
+            walk.quote_lang = quote_language(doc, node_id);
+            if let Some(pieces) = walk.content(doc, ib_style, scope) {
+                walk.interest_texts.insert(node_id, pieces);
+            }
+            walk.leave(pseudo_scope());
         }
     }
     walk.leave(node_id);

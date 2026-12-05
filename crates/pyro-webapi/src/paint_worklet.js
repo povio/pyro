@@ -124,5 +124,6 @@
   O.defineProperty(AudioWorklet.prototype, Symbol.toStringTag, { value: 'AudioWorklet', configurable: true });
   const audioWorklet = (backend) => new AudioWorklet(token, backend);
   const layoutWorklet = (backend) => new Worklet(token, backend);
-  return { Worklet, AudioWorklet, audioWorklet, layoutWorklet, paintWorklet: new Worklet(token) };
+  const animationWorklet = (backend) => new Worklet(token, backend);
+  return { Worklet, AudioWorklet, audioWorklet, layoutWorklet, animationWorklet, paintWorklet: new Worklet(token) };
 });

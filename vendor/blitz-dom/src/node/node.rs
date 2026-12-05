@@ -1549,6 +1549,14 @@ impl Node {
                 stylo_taffy::convert::button_input_display(display)
             } else if self.is_fieldset() || crate::layout::multicol::uses_anonymous_content_box(self) {
                 stylo_taffy::convert::fieldset_display(display)
+            } else if self.is_rendered_legend_candidate() {
+                stylo_taffy::convert::legend_display(display)
+            } else if (display == StyloDisplay::PyroRuby || display == StyloDisplay::PyroRubyText)
+                && self
+                    .parent
+                    .is_some_and(|id| self.tree()[id].is_rendered_legend_candidate())
+            {
+                StyloDisplay::Block
             } else {
                 display
             },
@@ -2573,7 +2581,7 @@ impl Node {
     /// traversal, and when a cell's collapsed borders change.
     pub(crate) fn update_layout_styles(&mut self) {
         let collapsed_border = self.collapsed_border();
-        let fieldset = self.is_fieldset();
+        let fieldset = self.is_fieldset() || self.is_rendered_legend_candidate();
         let Some(stylo) = self.try_stylo_element_data_mut() else {
             return;
         };
@@ -2666,6 +2674,57 @@ impl Node {
     #[inline]
     pub(crate) fn is_fieldset(&self) -> bool {
         self.data.downcast_element().is_some_and(|el| el.name.local == local_name!("fieldset"))
+    }
+
+    /// pyro: whether this is a `<fieldset>`'s rendered `<legend>` candidate (HTML § 15.3.13):
+    /// the first non-floating, non-OOF, non-`none`/non-`contents` `<legend>` child of a
+    /// `<fieldset>` (looking through `display: contents` ancestors).
+    pub(crate) fn is_rendered_legend_candidate(&self) -> bool {
+        if !self.data.downcast_element().is_some_and(|el| el.name.local == local_name!("legend")) {
+            return false;
+        }
+        let is_eligible = |node: &Node| -> bool {
+            node.primary_styles().is_some_and(|s| {
+                let d = s.clone_display();
+                !matches!(d.inside(), DisplayInside::None | DisplayInside::Contents)
+                    && !s.get_box().float.is_floating()
+                    && !style_is_out_of_flow(&s)
+            })
+        };
+        if !is_eligible(self) {
+            return false;
+        }
+        let tree = self.tree();
+        let mut cur = self.parent.map(|id| &tree[id]);
+        let mut fieldset = None;
+        while let Some(p) = cur {
+            if p.is_fieldset() {
+                fieldset = Some(p);
+                break;
+            }
+            if p.primary_styles().is_some_and(|s| s.clone_display().inside() == DisplayInside::Contents) {
+                cur = p.parent.map(|id| &tree[id]);
+            } else {
+                return false;
+            }
+        }
+        let Some(fs) = fieldset else {
+            return false;
+        };
+        let mut stack: Vec<NodeId> = fs.children.iter().rev().copied().collect();
+        while let Some(cid) = stack.pop() {
+            let child = &tree[cid];
+            if child.primary_styles().is_some_and(|s| s.clone_display().inside() == DisplayInside::Contents) {
+                stack.extend(child.children.iter().rev().copied());
+                continue;
+            }
+            if child.data.downcast_element().is_some_and(|el| el.name.local == local_name!("legend"))
+                && is_eligible(child)
+            {
+                return cid == self.id;
+            }
+        }
+        false
     }
 
     /// The node's style for Taffy, expressed in the axes of the writing mode `layout_wm` (the writing

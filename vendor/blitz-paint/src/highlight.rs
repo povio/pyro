@@ -279,6 +279,34 @@ fn resolve_layer(
         }
     });
     let nearest_style = nearest.map(|(_, style)| style);
+    let device = doc.device();
+    if device.forced_colors().is_active() {
+        let originating_style = doc.get_node(node_id).and_then(|n| n.primary_styles());
+        let originating_forced_auto = originating_style.as_ref().is_none_or(|s| {
+            s.get_inherited_text().forced_color_adjust
+                != style::values::computed::ForcedColorAdjust::None
+        });
+        if originating_forced_auto {
+            let cs = originating_style.as_ref().map_or(
+                style::values::specified::color::ColorSchemeFlags::empty(),
+                |s| s.get_inherited_ui().color_scheme.bits,
+            );
+            let highlight_bg = device
+                .system_color(style::values::specified::color::SystemColor::Highlight, cs)
+                .as_srgb_color();
+            let highlight_fg = device
+                .system_color(style::values::specified::color::SystemColor::Highlighttext, cs)
+                .as_srgb_color();
+            return LayerStyle {
+                color: Some(highlight_fg),
+                background: Background::Color(highlight_bg),
+                owner,
+                decoration: decoration.map(|d| Rc::new(d.with_current_color(highlight_fg))),
+                style: nearest_style,
+                stroke,
+            };
+        }
+    }
     match (color, background, defaults) {
         (None, None, Some((background, text))) => LayerStyle {
             color: Some(text),

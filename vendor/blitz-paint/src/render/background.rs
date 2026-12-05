@@ -387,11 +387,33 @@ impl ElementCx<'_, '_> {
             self.begin_text_clip_group(scene, canvas);
         }
         let current_color = style.clone_color();
-        let bg_color = bg_styles
+        let mut bg_color = bg_styles
             .background_color
             .resolve_to_absolute(&current_color)
             .as_srgb_color();
-        let color_with_image = bg_color != Color::TRANSPARENT
+        // CSS Color Adjust 1 § 3.2: `forced-color-adjust` does not propagate from body to viewport.
+        let device = self.context.dom.device();
+        if canvas.is_some()
+            && device.forced_colors().is_active()
+            && self.style.get_inherited_text().forced_color_adjust
+                != style::values::computed::ForcedColorAdjust::None
+            && style.get_inherited_text().forced_color_adjust
+                == style::values::computed::ForcedColorAdjust::None
+            && bg_color.components[3] > 0.0
+        {
+            let cs = self.style.get_inherited_ui().color_scheme.bits;
+            let mut forced = device
+                .system_color(style::values::specified::color::SystemColor::Canvas, cs);
+            forced.alpha = bg_color.components[3];
+            bg_color = forced.as_srgb_color();
+        }
+        let skip_inline_images = canvas.is_none()
+            && self.context.dom.device().forced_colors().is_active()
+            && style.get_inherited_text().forced_color_adjust
+                != style::values::computed::ForcedColorAdjust::None
+            && style.get_box().display.is_inline_flow();
+        let color_with_image = !skip_inline_images
+            && bg_color != Color::TRANSPARENT
             && canvas.is_none()
             && !text_run
             && !blends
@@ -464,7 +486,7 @@ impl ElementCx<'_, '_> {
                 text_run = group_text_clip;
                 run_border_area = layer_border_area;
             }
-            if layer_paints_nothing(&layer) {
+            if skip_inline_images || layer_paints_nothing(&layer) {
                 continue;
             }
             let background_clip_path = clip_path(layer.clip, layer.border_area, layer.attachment);
@@ -886,6 +908,35 @@ impl ElementCx<'_, '_> {
                 });
                 let size = sized.as_ref().unwrap_or(layer.size);
                 let clip = area.to_path(0.1);
+                if sized.is_none()
+                    && elements
+                        .iter()
+                        .all(|e| matches!(e.image, GenericCrossFadeImage::Color(_)))
+                {
+                    let (mut pr, mut pg, mut pb, mut pa) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+                    for (element, weight) in elements.iter().zip(weights) {
+                        let w = weight * scale;
+                        if w <= 0.0 {
+                            continue;
+                        }
+                        if let GenericCrossFadeImage::Color(color) = &element.image {
+                            let c = color.resolve_to_absolute(current_color).as_srgb_color();
+                            let a = c.components[3] * w;
+                            pr += c.components[0] * a;
+                            pg += c.components[1] * a;
+                            pb += c.components[2] * a;
+                            pa += a;
+                        }
+                    }
+                    let blended = if pa > 0.0 {
+                        let inv = 1.0 / pa;
+                        Color::new([pr * inv, pg * inv, pb * inv, pa.clamp(0.0, 1.0)])
+                    } else {
+                        Color::TRANSPARENT
+                    };
+                    scene.fill(Fill::NonZero, self.transform, blended, None, &clip);
+                    return;
+                }
                 scene.push_layer(Fill::NonZero, BlendMode::default(), 1.0, self.transform, &clip, None, None);
                 for (element, weight) in elements.iter().zip(weights) {
                     let weight = weight * scale;

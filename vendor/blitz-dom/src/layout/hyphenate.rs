@@ -41,8 +41,17 @@ fn opportunities(text: &str, style: &ComputedValues) -> Vec<usize> {
     if itext.hyphens != Hyphens::Auto || !text.chars().any(char::is_alphabetic) {
         return points;
     }
-    let Some(lang) = language(&style.get_font()._x_lang.0) else {
-        return points;
+    let lang_tag = style.get_font()._x_lang.0.as_str();
+    let lang_lower = lang_tag.to_ascii_lowercase();
+    let is_cree = lang_lower == "cr" || lang_lower.starts_with("cr-");
+    let is_pinyin = lang_lower.starts_with("zh-latn");
+    let lang = if is_cree || is_pinyin {
+        None
+    } else {
+        match language(lang_tag) {
+            Some(l) => Some(l),
+            None => return points,
+        }
     };
     let limit = |value: &NumberOrAuto<i32>, auto: usize| match value {
         NumberOrAuto::Number(n) => (*n).max(1) as usize,
@@ -61,13 +70,32 @@ fn opportunities(text: &str, style: &ComputedValues) -> Vec<usize> {
         let word_start = offset + start;
         let word_len = text[word_start..]
             .char_indices()
-            .find(|&(_, c)| !is_word_char(c))
+            .find(|&(_, c)| !is_word_char(c) && !(is_pinyin && matches!(c, '\u{2019}' | '\u{2010}')))
             .map_or(text.len() - word_start, |(i, _)| i);
         let word = &text[word_start..word_start + word_len];
         offset = word_start + word_len;
         if word.chars().count() < word_min || word.contains('\u{ad}') {
             continue;
         }
+        if is_cree {
+            let count = word.chars().count();
+            for (ci, (bi, _)) in word.char_indices().enumerate() {
+                if ci >= before_min && count - ci >= after_min {
+                    points.push(word_start + bi);
+                }
+            }
+            continue;
+        }
+        if is_pinyin {
+            let count = word.chars().count();
+            for (ci, (bi, ch)) in word.char_indices().enumerate() {
+                if matches!(ch, '\u{2019}' | '\u{2010}') && ci >= before_min && count - ci >= after_min {
+                    points.push(word_start + bi);
+                }
+            }
+            continue;
+        }
+        let Some(lang) = lang else { continue };
         let mut at = word_start;
         let mut syllables = hypher::hyphenate_bounded(word, lang, before_min, after_min).peekable();
         while let Some(syllable) = syllables.next() {

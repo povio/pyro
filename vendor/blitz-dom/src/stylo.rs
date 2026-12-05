@@ -1526,14 +1526,15 @@ impl selectors::Element for BlitzNode<'_> {
             // pyro: a permission element whose permission is granted.
             NonTSPseudoClass::Granted => self.element_state().contains(style::selector_parser::GRANTED),
             NonTSPseudoClass::XrOverlay => self.element_state().contains(style::selector_parser::XR_OVERLAY),
+            NonTSPseudoClass::AnimatedImage => self.element_state().contains(style::selector_parser::ANIMATED_IMAGE),
             NonTSPseudoClass::Required => self.element_state().contains(ElementState::REQUIRED),
             NonTSPseudoClass::UserInvalid => {
                 self.element_state().contains(ElementState::USER_INVALID)
             }
             NonTSPseudoClass::UserValid => self.element_state().contains(ElementState::USER_VALID),
-            NonTSPseudoClass::MozMeterOptimum => false,
-            NonTSPseudoClass::MozMeterSubOptimum => false,
-            NonTSPseudoClass::MozMeterSubSubOptimum => false,
+            NonTSPseudoClass::MozMeterOptimum => self.meter_region() == Some(0),
+            NonTSPseudoClass::MozMeterSubOptimum => self.meter_region() == Some(1),
+            NonTSPseudoClass::MozMeterSubSubOptimum => self.meter_region() == Some(2),
             // pyro: a dialog in the top layer (modal, or kept there for its `overlay` transition):
             // the state pyro-dom gives it (Chromium's `:-internal-dialog-in-top-layer`).
             NonTSPseudoClass::MozTopmostModal => self.element_state().contains(ElementState::TOPMOST_MODAL),
@@ -2327,6 +2328,32 @@ impl RegisteredSpeculativePainters for RegisteredPaintersImpl {
 }
 
 impl Node {
+    /// pyro: HTML § 4.10.14 meter region (`0` = optimum, `1` = suboptimum, `2` = even-less-good).
+    fn meter_region(&self) -> Option<u8> {
+        let el = self.element_data()?;
+        if el.name.ns != ns!(html) || el.name.local != local_name!("meter") {
+            return None;
+        }
+        let num = |name: LocalName| -> Option<f64> {
+            el.attr(name).and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite())
+        };
+        let min = num(local_name!("min")).unwrap_or(0.0);
+        let max = num(local_name!("max")).unwrap_or(1.0).max(min);
+        let value = num(local_name!("value")).unwrap_or(0.0).clamp(min, max);
+        let low = num(local_name!("low")).unwrap_or(min).clamp(min, max);
+        let high = num(local_name!("high")).unwrap_or(max).clamp(low, max);
+        let optimum = num(local_name!("optimum")).unwrap_or((min + max) / 2.0).clamp(min, max);
+        Some(if optimum < low {
+            if value <= low { 0 } else if value <= high { 1 } else { 2 }
+        } else if optimum > high {
+            if value >= high { 0 } else if value >= low { 1 } else { 2 }
+        } else if value >= low && value <= high {
+            0
+        } else {
+            1
+        })
+    }
+
     /// The declaration blocks the element's legacy attributes map to, one
     /// per declaration.
     fn build_presentational_hints(&self, elem: &ElementData) -> crate::node::PresentationalHints {
@@ -3978,7 +4005,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 let derived = match new_primary {
                     Some(style) => {
                         let collapsed = el.collapsed_border();
-                        let fieldset = el.is_fieldset();
+                        let fieldset = el.is_fieldset() || el.is_rendered_legend_candidate();
                         let key = (
                             (&**style) as *const ComputedValues as usize,
                             collapsed.map(|b| [b[0].to_bits(), b[1].to_bits(), b[2].to_bits(), b[3].to_bits()]),
@@ -4087,6 +4114,9 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 self.scroll_marker_groups.store(true, std::sync::atomic::Ordering::Relaxed);
             }
 
+            if node.element_data().is_some_and(|el| el.attrs().iter().any(|a| &*a.name.local == "interestfor")) {
+                self.generated_counters.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             // One empty check for an element without eager pseudo styles.
             if !data.styles.pseudos.is_empty() {
                 use style::selector_parser::PseudoElement;

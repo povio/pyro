@@ -89,3 +89,26 @@ crate::util::parse::impl_parse_for_keyword_enum!(Clear,
     "both" => Both,
     "none" => None,
 );
+
+/// See <https://drafts.csswg.org/css-exclusions/#propdef-wrap-flow>
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum WrapFlow {
+    #[default]
+    Auto,
+    Both,
+    Start,
+    End,
+    Minimum,
+    Maximum,
+    Clear,
+}
+
+/// See <https://drafts.csswg.org/css-exclusions/#propdef-wrap-through>
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+pub enum WrapThrough {
+    #[default]
+    Wrap,
+    None,
+}

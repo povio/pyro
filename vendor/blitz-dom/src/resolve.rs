@@ -2412,7 +2412,7 @@ impl BaseDocument {
             .enumerate()
             .map(|(i, line)| {
                 let m = line.metrics();
-                let w = (m.offset + m.advance - m.hanging_advance) as f64;
+                let w = (m.offset + m.advance - (m.hanging_advance - m.hanging_punctuation)) as f64;
                 if Some(i) == clamp_line { w.min(content_width) } else { w }
             })
             .fold(0.0, f64::max);
@@ -2430,7 +2430,7 @@ impl BaseDocument {
             .take(kept)
             .map(|line| {
                 let m = line.metrics();
-                (m.offset + if line.is_rtl() { m.hanging_advance } else { 0.0 }) as f64
+                (m.offset + if line.is_rtl() { m.hanging_advance - m.hanging_punctuation } else { 0.0 }) as f64
             })
             .fold(0.0, f64::min);
         // The empty line parley adds after a final hard break (`<br>`)

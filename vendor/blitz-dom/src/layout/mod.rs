@@ -571,20 +571,20 @@ impl LayoutPassState<'_> {
         let handle_minmax_here = styles.get_box().get_position().is_absolutely_positioned()
             || styles.clone_display().outside() == style::values::specified::box_::DisplayOutside::Inline;
         let min_width_calc = handle_minmax_here
-            .then(|| calculation(&position.min_width).map(|lp| (lp, matches!(position.min_width.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(position.min_width.prepared_size(), StyloSize::CalcSizeMaxContent(_)))))
+            .then(|| calculation(&position.min_width).map(|lp| (lp, matches!(position.min_width.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(position.min_width.prepared_size(), StyloSize::CalcSizeMaxContent(_)), matches!(position.min_width.prepared_size(), StyloSize::CalcSizeAuto(_)))))
             .flatten();
         let min_height_calc = handle_minmax_here
-            .then(|| calculation(&position.min_height).map(|lp| (lp, matches!(position.min_height.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(position.min_height.prepared_size(), StyloSize::CalcSizeMaxContent(_)))))
+            .then(|| calculation(&position.min_height).map(|lp| (lp, matches!(position.min_height.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(position.min_height.prepared_size(), StyloSize::CalcSizeMaxContent(_)), matches!(position.min_height.prepared_size(), StyloSize::CalcSizeAuto(_)))))
             .flatten();
         let max_width_calc = handle_minmax_here
             .then(|| match &position.max_width {
-                style::values::computed::MaxSize::Calculation(inner) => calculation(inner).map(|lp| (lp, matches!(inner.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(inner.prepared_size(), StyloSize::CalcSizeMaxContent(_)))),
+                style::values::computed::MaxSize::Calculation(inner) => calculation(inner).map(|lp| (lp, matches!(inner.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(inner.prepared_size(), StyloSize::CalcSizeMaxContent(_)), false)),
                 _ => None,
             })
             .flatten();
         let max_height_calc = handle_minmax_here
             .then(|| match &position.max_height {
-                style::values::computed::MaxSize::Calculation(inner) => calculation(inner).map(|lp| (lp, matches!(inner.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(inner.prepared_size(), StyloSize::CalcSizeMaxContent(_)))),
+                style::values::computed::MaxSize::Calculation(inner) => calculation(inner).map(|lp| (lp, matches!(inner.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(inner.prepared_size(), StyloSize::CalcSizeMaxContent(_)), false)),
                 _ => None,
             })
             .flatten();
@@ -636,7 +636,10 @@ impl LayoutPassState<'_> {
                 };
                 self.dispatch_child_layout(node_id, probe, None).size
             };
-            let resolve_w_constraint = |(lp, is_min, is_max): (LengthPercentage, bool, bool), probe_axis: &mut dyn FnMut(AvailableSpace, AvailableSpace, Option<f32>) -> taffy::Size<f32>| {
+            let resolve_w_constraint = |(lp, is_min, is_max, is_auto_min): (LengthPercentage, bool, bool, bool), probe_axis: &mut dyn FnMut(AvailableSpace, AvailableSpace, Option<f32>) -> taffy::Size<f32>| {
+                if is_auto_min {
+                    return apply(&lp, 0.0, box_inset.width, inputs.parent_size.width);
+                }
                 let avail = if is_min { AvailableSpace::MinContent } else if is_max { AvailableSpace::MaxContent } else { inputs.available_space.width };
                 let measured_w = probe_axis(avail, inputs.available_space.height, None).width;
                 apply(&lp, measured_w, box_inset.width, inputs.parent_size.width)
@@ -648,7 +651,10 @@ impl LayoutPassState<'_> {
                 max.width = Some(resolve_w_constraint(spec, &mut probe_axis));
             }
             let effective_w = inputs.known_dimensions.width.maybe_min(max.width).maybe_max(min.width);
-            let resolve_h_constraint = |(lp, is_min, is_max): (LengthPercentage, bool, bool), probe_axis: &mut dyn FnMut(AvailableSpace, AvailableSpace, Option<f32>) -> taffy::Size<f32>| {
+            let resolve_h_constraint = |(lp, is_min, is_max, is_auto_min): (LengthPercentage, bool, bool, bool), probe_axis: &mut dyn FnMut(AvailableSpace, AvailableSpace, Option<f32>) -> taffy::Size<f32>| {
+                if is_auto_min {
+                    return apply(&lp, 0.0, box_inset.height, inputs.parent_size.height);
+                }
                 let avail = if is_min { AvailableSpace::MinContent } else if is_max { AvailableSpace::MaxContent } else { inputs.available_space.height };
                 let measured_h = probe_axis(inputs.available_space.width, avail, effective_w).height;
                 apply(&lp, measured_h, box_inset.height, inputs.parent_size.height)
@@ -1009,12 +1015,45 @@ impl LayoutPassState<'_> {
         // are laid out (`split_inline_containing_block`).
         if self.nodes[dom_id].is_split_inline() {
             let claims = self.split_inline_claims(dom_id);
-            if (claims.absolute || claims.fixed)
-                && output.oof_candidates.iter().all(|candidate| {
-                    candidate.containing_block.is_none() && claims.for_position(candidate.position)
-                })
-            {
-                self.clear_hoisted_children(node_id);
+            if claims.absolute || claims.fixed {
+                let mut child_held = Vec::new();
+                let mut deferred = taffy::OofCandidates::new();
+                for &candidate in output.oof_candidates.take().as_slice() {
+                    let mut candidate = candidate;
+                    if candidate.containing_block.is_none()
+                        && let Some(span) = self.split_inline_holding(dom_id, dom_node_id(candidate.node), candidate.position)
+                        && let Some(cb) = self.split_inline_containing_block(dom_id, span)
+                    {
+                        candidate.containing_block = Some(cb);
+                        child_held.push(candidate);
+                    } else if candidate.containing_block.is_none() && claims.for_position(candidate.position) {
+                        deferred.push(candidate);
+                    } else {
+                        child_held.push(candidate);
+                    }
+                }
+                if !child_held.is_empty()
+                    && let Some(area) = output.oof_positioning_area
+                {
+                    let direction = self.get_core_container_style(node_id).direction();
+                    let result = taffy::compute_oof_layout_for_area(
+                        self,
+                        node_id,
+                        &child_held,
+                        area,
+                        direction,
+                        taffy::ContainingBlockClaims::NONE,
+                    );
+                    self.add_hoisted_children(node_id, &result.hoisted);
+                    let mut unclaimed = result.unclaimed;
+                    deferred.append(&mut unclaimed);
+                } else {
+                    for c in child_held {
+                        deferred.push(c);
+                    }
+                    self.clear_hoisted_children(node_id);
+                }
+                output.oof_candidates = deferred;
                 return;
             }
         }
@@ -1741,7 +1780,7 @@ impl LayoutPassState<'_> {
             let n = &self.nodes[dom_node_id(node_id)];
             n.data
                 .downcast_element()
-                .filter(|el| el.name.local == local_name!("select") && !construct::is_base_select_dropdown(n))
+                .filter(|el| el.name.local == local_name!("select") && !construct::is_base_select(n))
                 .map(|el| {
                 let listbox = construct::select_is_listbox(el);
                 // pyro: a size-contained select is sized as if it had no options (css-contain-2
@@ -2376,12 +2415,12 @@ impl LayoutPassState<'_> {
                             let padding = style.padding().resolve_or_zero(parent, resolve_calc_value);
                             let border = style.border().resolve_or_zero(parent, resolve_calc_value);
                             // `appearance: none` leaves a checkbox or radio no natural size (Chrome: 0x0).
-                            let none = node.primary_styles().is_some_and(|s| {
-                                *s.get_box().get_appearance() == style::computed_values::appearance::T::None
-                            });
-                            // pyro: when `appearance: none` has `::before`/`::after` layout children,
-                            // lay them out as normal block/inline content rather than an empty leaf.
-                            if none
+                            let appearance = node.primary_styles().map(|s| *s.get_box().get_appearance());
+                            let none = appearance == Some(style::computed_values::appearance::T::None);
+                            let base = appearance == Some(style::computed_values::appearance::T::Base);
+                            // pyro: when `appearance: none` or `base` has `::before`/`::checkmark`/`::after`
+                            // layout children, lay them out as normal CSS content rather than an empty leaf.
+                            if (none || base)
                                 && kind != Some("range")
                                 && node.layout_children.borrow().as_ref().is_some_and(|c| !c.is_empty())
                             {
@@ -2536,7 +2575,15 @@ impl LayoutPassState<'_> {
                             // for a line height of no more than the font size (HTML rendering:
                             // `line-height` smaller than `normal` behaves as `normal`, matching
                             // `resolved_line_height` for `LineHeight::Normal`; WPT `input-line-height.html`).
-                            let line_height = if node.primary_styles().is_some_and(|s| construct::input_line_is_normal(&s)) {
+                            let line_height = if node.primary_styles().is_some_and(|s| {
+                                *s.get_box().get_appearance() == style::computed_values::appearance::T::Base
+                                    && matches!(
+                                        s.clone_line_height(),
+                                        style::values::computed::font::LineHeight::Normal
+                                    )
+                            }) {
+                                line.map(|m| m.line_height / scale).or(resolved_line_height)
+                            } else if node.primary_styles().is_some_and(|s| construct::input_line_is_normal(&s)) {
                                 Some(font_size * 1.2)
                             } else {
                                 resolved_line_height
@@ -4676,7 +4723,8 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
             return false;
         };
         match el.name.local {
-            local_name!("select") | local_name!("textarea") | local_name!("button") => true,
+            local_name!("select") => !construct::is_base_select(self.node_from_id(child_node_id)),
+            local_name!("textarea") | local_name!("button") => true,
             local_name!("input") => !matches!(el.attr(local_name!("type")), Some("hidden")),
             _ => false,
         }

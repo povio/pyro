@@ -954,6 +954,8 @@ pub(crate) fn style(
                 let lang = font_styles._x_lang.0.split(['-', '_']).next().unwrap_or("");
                 if lang.eq_ignore_ascii_case("ug") {
                     parley::SoftHyphen::Chars("\u{200D}\u{0640}".into())
+                } else if lang.eq_ignore_ascii_case("cr") {
+                    parley::SoftHyphen::Char('\u{1400}')
                 } else {
                     parley::SoftHyphen::Auto
                 }
@@ -976,6 +978,11 @@ pub(crate) fn style(
         line_break,
         text_spacing_trim: text_spacing_trim(style, &font_features),
         text_autospace: text_autospace(style),
+        text_autospace_size: itext_styles.text_autospace_size,
+        hyphenate_limit_lines: match itext_styles.hyphenate_limit_lines {
+            style::values::computed::HyphenateLimitLines::NoLimit => None,
+            style::values::computed::HyphenateLimitLines::Number(n) => Some(n.max(0) as u32),
+        },
         upright: style.writing_mode.is_vertical()
             && !style.writing_mode.is_sideways()
             && style.writing_mode.contains(style::logical_geometry::WritingMode::UPRIGHT),

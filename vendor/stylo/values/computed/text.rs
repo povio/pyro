@@ -14,8 +14,8 @@ use crate::values::animated::{Context as AnimatedContext, ToAnimatedValue};
 use crate::values::computed::length::{CSSPixelLength, LengthPercentage};
 use crate::values::generics::NumberOrAuto;
 use crate::values::generics::text::{
-    GenericHyphenateLimitChars, GenericInitialLetter, GenericTextDecorationInset,
-    GenericTextDecorationLength, GenericTextIndent,
+    GenericHyphenateLimitChars, GenericHyphenateLimitLines, GenericInitialLetter,
+    GenericTextDecorationInset, GenericTextDecorationLength, GenericTextIndent,
 };
 use crate::values::specified::text as specified;
 use crate::values::specified::text::{TextEmphasisFillMode, TextEmphasisShapeKeyword};
@@ -110,6 +110,9 @@ impl TextFit {
         Self { kind: TextFitKind::None, target: TextFitTarget::Consistent, limit: None }
     }
 }
+
+/// A computed value for the `hyphenate-limit-lines` property.
+pub type HyphenateLimitLines = GenericHyphenateLimitLines<CSSInteger>;
 
 /// A computed value for the `hyphenate-character` property.
 pub type HyphenateLimitChars = GenericHyphenateLimitChars<CSSInteger>;

@@ -30,7 +30,7 @@ pub use self::block::{BlockContainerStyle, BlockItemStyle, TextAlign};
 #[cfg(feature = "flexbox")]
 pub use self::flex::{FlexDirection, FlexWrap, FlexboxContainerStyle, FlexboxItemStyle};
 #[cfg(feature = "float_layout")]
-pub use self::float::{Clear, Float, FloatDirection};
+pub use self::float::{Clear, Float, FloatDirection, WrapFlow, WrapThrough};
 #[cfg(feature = "grid")]
 pub use self::grid::{
     ExpandedMaxTrackSizingFunction, ExpandedMinTrackSizingFunction, GenericGridPlacement, GenericGridTemplateComponent,
@@ -842,6 +842,12 @@ pub struct Style<S: CheapCloneStr = DefaultCheapStr> {
     #[cfg(feature = "float_layout")]
     /// Should the box clear floats
     pub clear: Clear,
+    #[cfg(feature = "float_layout")]
+    /// CSS Exclusions `wrap-flow`
+    pub wrap_flow: WrapFlow,
+    #[cfg(feature = "float_layout")]
+    /// CSS Exclusions `wrap-through`
+    pub wrap_through: WrapThrough,
 
     // Position properties
     /// What should the `position` value of this struct use as a base offset?
@@ -994,6 +1000,10 @@ impl<S: CheapCloneStr> Style<S> {
         float: Float::None,
         #[cfg(feature = "float_layout")]
         clear: Clear::None,
+        #[cfg(feature = "float_layout")]
+        wrap_flow: WrapFlow::Auto,
+        #[cfg(feature = "float_layout")]
+        wrap_through: WrapThrough::Wrap,
         position: Position::Static,
         inset: Rect::auto(),
         margin: Rect::zero(),
@@ -1366,6 +1376,18 @@ impl<S: CheapCloneStr> BlockItemStyle for Style<S> {
     fn clear(&self) -> Clear {
         self.clear
     }
+
+    #[cfg(feature = "float_layout")]
+    #[inline(always)]
+    fn wrap_flow(&self) -> WrapFlow {
+        self.wrap_flow
+    }
+
+    #[cfg(feature = "float_layout")]
+    #[inline(always)]
+    fn wrap_through(&self) -> WrapThrough {
+        self.wrap_through
+    }
 }
 
 #[cfg(feature = "block_layout")]
@@ -1409,6 +1431,18 @@ impl<T: BlockItemStyle> BlockItemStyle for &'_ T {
     #[inline(always)]
     fn clear(&self) -> Clear {
         (*self).clear()
+    }
+
+    #[cfg(feature = "float_layout")]
+    #[inline(always)]
+    fn wrap_flow(&self) -> WrapFlow {
+        (*self).wrap_flow()
+    }
+
+    #[cfg(feature = "float_layout")]
+    #[inline(always)]
+    fn wrap_through(&self) -> WrapThrough {
+        (*self).wrap_through()
     }
 }
 

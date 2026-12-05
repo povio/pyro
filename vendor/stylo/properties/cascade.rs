@@ -564,10 +564,10 @@ fn tweak_when_ignoring_colors(
                 .push(PropertyDeclaration::BackgroundColor(color.into()))
         },
         PropertyDeclaration::Color(ref color) => {
-            // We honor color: transparent and system colors.
+            // We honor system colors (and not transparent, which is forced to CanvasText).
             if color
                 .0
-                .honored_in_forced_colors_mode(context, /* allow_transparent = */ true)
+                .honored_in_forced_colors_mode(context, /* allow_transparent = */ false)
             {
                 return;
             }
@@ -580,6 +580,11 @@ fn tweak_when_ignoring_colors(
                 .get_color()
                 .alpha
                 == 0.0
+                || *context
+                    .builder
+                    .get_parent_inherited_text()
+                    .get_forced_color_adjust()
+                    == computed::ForcedColorAdjust::None
             {
                 let color = context.builder.device.default_color();
                 declarations_to_apply_unless_overridden.push(PropertyDeclaration::Color(
@@ -588,10 +593,13 @@ fn tweak_when_ignoring_colors(
             }
         },
         // We honor url background-images if backplating.
-        #[cfg(feature = "gecko")]
         PropertyDeclaration::BackgroundImage(ref bkg) => {
             use crate::values::generics::image::Image;
-            if crate::pref!("browser.display.permit_backplate")
+            #[cfg(feature = "gecko")]
+            let permit_backplate = crate::pref!("browser.display.permit_backplate");
+            #[cfg(not(feature = "gecko"))]
+            let permit_backplate = true;
+            if permit_backplate
                 && bkg
                     .0
                     .iter()
@@ -605,6 +613,32 @@ fn tweak_when_ignoring_colors(
                 if color.honored_in_forced_colors_mode(context, /* allow_transparent = */ false) {
                     return;
                 }
+            }
+        },
+        PropertyDeclaration::OutlineColor(ref outline) => {
+            use crate::values::generics::color::GenericColorOrAuto;
+            match outline.0 {
+                GenericColorOrAuto::Auto => return,
+                GenericColorOrAuto::Color(ref color) => {
+                    if color.honored_in_forced_colors_mode(context, /* allow_transparent = */ false) {
+                        return;
+                    }
+                },
+            }
+        },
+        PropertyDeclaration::ColumnRuleColor(ref rule_color)
+        | PropertyDeclaration::RowRuleColor(ref rule_color) => {
+            use crate::values::generics::column::RuleEntry;
+            let honored = rule_color.0.iter().all(|entry| match entry {
+                RuleEntry::Single(c) => {
+                    c.honored_in_forced_colors_mode(context, /* allow_transparent = */ false)
+                },
+                RuleEntry::Repeat(_, cs) => cs.iter().all(|c| {
+                    c.honored_in_forced_colors_mode(context, /* allow_transparent = */ false)
+                }),
+            });
+            if honored {
+                return;
             }
         },
         _ => {

@@ -48,6 +48,33 @@ pub enum NumberOrAuto<N> {
     Number(N),
 }
 
+/// A generic value for the `hyphenate-limit-lines` property.
+#[derive(
+    Animate,
+    Clone,
+    ComputeSquaredDistance,
+    Copy,
+    Debug,
+    MallocSizeOf,
+    PartialEq,
+    Serialize,
+    SpecifiedValueInfo,
+    ToAnimatedValue,
+    ToAnimatedZero,
+    ToComputedValue,
+    ToCss,
+    ToResolvedValue,
+    ToShmem,
+    ToTyped,
+)]
+#[repr(C)]
+pub enum GenericHyphenateLimitLines<Integer> {
+    /// No limit on consecutive hyphenated lines.
+    NoLimit,
+    /// Maximum number of consecutive hyphenated lines.
+    Number(Integer),
+}
+
 /// A generic value for the `hyphenate-limit-chars` property.
 #[derive(
     Animate,

@@ -566,7 +566,28 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                 AbsoluteAxis::Horizontal => subgrid::resolve_standalone_heights(tree, &mut standalone_buf, owner_count, &s_tracks),
                 AbsoluteAxis::Vertical => {
                     if let Some(s_width) = inner_node_size.width {
-                        s_tracks[1].base_size = s_width;
+                        let mut max_w = s_width;
+                        for item in standalone_buf[..owner_count].iter() {
+                            if item.subgrid.height {
+                                let min_w = tree.measure_child_size(
+                                    item.node,
+                                    Size::NONE,
+                                    Size::NONE,
+                                    Size { width: AvailableSpace::MinContent, height: AvailableSpace::MaxContent },
+                                    SizingMode::InherentSize,
+                                    AbsoluteAxis::Horizontal,
+                                    Line::FALSE,
+                                );
+                                let calc = |val, basis| tree.calc(val, basis);
+                                let m = tree
+                                    .get_grid_child_style(item.node)
+                                    .margin()
+                                    .map(|m| m.resolve_or_zero(Some(s_width), calc))
+                                    .horizontal_axis_sum();
+                                max_w = max_w.max(min_w + m);
+                            }
+                        }
+                        s_tracks[1].base_size = max_w;
                         subgrid::resolve_standalone_widths(tree, &mut standalone_buf, owner_count, Some(&s_tracks), &subgrid_parent);
                         s_tracks[1].base_size = 0.0;
                     } else {

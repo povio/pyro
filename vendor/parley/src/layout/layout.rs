@@ -208,6 +208,19 @@ impl<B: Brush> Layout<B> {
         }
     }
 
+    /// pyro: reduces the justification free space on line `index` by `reserve` (for a line clamp's
+    /// ellipsis placed after justification).
+    pub fn adjust_line_justification(&mut self, index: usize, reserve: f32) {
+        if let Some(line) = self.data.lines.get_mut(index)
+            && line.num_justification_opportunities > 0
+            && line.justification.amount_per_opportunity > 0.0
+        {
+            let opportunities = line.num_justification_opportunities as f32;
+            let free = line.justification.amount_per_opportunity * opportunities;
+            line.justification.amount_per_opportunity = (free - reserve).max(0.0) / opportunities;
+        }
+    }
+
     /// Returns an iterator over the lines in the layout.
     pub fn lines(
         &self,
@@ -275,10 +288,16 @@ impl<B: Brush> Layout<B> {
                 }
                 LayoutItemKind::TextRun => {
                     let slice = data.shaped_text.run_slice(item.index as u32);
-                    let cluster = slice.shaped_clusters().first()?;
-                    let character = slice.characters_in(cluster.chars_range()).first()?;
-                    let ch = text.get(character.text_byte_start as usize..)?.chars().next()?;
-                    return hangs(ch).then_some(cluster.advance);
+                    for cluster in slice.shaped_clusters() {
+                        if cluster.advance == 0.0 && cluster.whitespace() != parley_engine::shape::Whitespace::None {
+                            continue;
+                        }
+                        let Some(character) = slice.characters_in(cluster.chars_range()).first() else {
+                            return None;
+                        };
+                        let ch = text.get(character.text_byte_start as usize..)?.chars().next()?;
+                        return hangs(ch).then_some(cluster.advance);
+                    }
                 }
             }
         }

@@ -146,6 +146,7 @@ pub(crate) fn init_stylo_prefs() {
 
         // Properties that were previously enabled by the `layout.unimplemented` pref
         style_config::set_pref!("layout.css.appearance.enabled", true);
+        style_config::set_pref!("layout.css.appearance-base.enabled", true);
         style_config::set_pref!("layout.css.backdrop-filter.enabled", true);
         style_config::set_pref!("layout.css.contain.enabled", true);
         style_config::set_pref!("layout.css.content.alt-text.enabled", true);
@@ -892,6 +893,9 @@ pub struct BaseDocument {
     /// pyro: the generated text of each element's `::after` and `::before` with counters and
     /// quotes evaluated (`layout::counters`), while `generated_counters`.
     pub(crate) generated_text: HashMap<NodeId, crate::layout::counters::GeneratedText>,
+    /// pyro: the generated text of each `[interestfor]::interest-button` with counters and quotes
+    /// evaluated (`layout::counters`), keyed by originating element.
+    pub(crate) interest_button_texts: HashMap<NodeId, Vec<crate::layout::counters::Piece>>,
     /// pyro: a style change or a child list change since the last evaluation can have changed
     /// counters or quotes (`layout::counters`).
     pub(crate) counters_dirty: bool,
@@ -1035,6 +1039,8 @@ impl BaseDocument {
         let mut device = make_device(&viewport, None, media_type.clone(), config.media_environment, font_ctx.clone());
         let snapshots = SnapshotMap::new();
         let mut nodes = Box::new(NodeTree::new(config.raster_budget.clone()));
+        nodes.forced_colors = config.media_environment.forced_colors;
+        nodes.font_ctx = Some(font_ctx.clone());
         nodes.xml_document = config.xml_document;
         nodes.quirks_mode = config.quirks_mode;
         nodes.line_height_quirk = config.line_height_quirk;
@@ -1257,6 +1263,7 @@ impl BaseDocument {
             scroll_snap_styles: false,
             scroll_initial_target_styles: false,
             generated_text: HashMap::new(),
+            interest_button_texts: HashMap::new(),
             counters_dirty: true,
             marker_counters: false,
             marker_counters_pending: false,
@@ -4531,7 +4538,7 @@ impl BaseDocument {
             }
         }
         let node = self.get_node(node_id)?;
-        let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)));
+        let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)), Some(&self.stylist));
         let source = self.with_cross_svg_references(self.with_svg_sprites(source));
         let svg = crate::util::parse_svg_resources(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget).ok().map(|mut svg| {
             if svg.intrinsic_dimensions.view_box.is_none() {
@@ -4563,7 +4570,7 @@ impl BaseDocument {
             }
         }
         let node = self.get_node(node_id)?;
-        let (source, _) = node.svg_source_without_filters(Some((width as f64, height as f64)));
+        let (source, _) = node.svg_source_without_filters(Some((width as f64, height as f64)), Some(&self.stylist));
         let source = self.with_cross_svg_references(self.with_svg_sprites(source));
         let svg = crate::util::parse_svg_resources(source.as_bytes(), Some(&self.svg_images_for_paint()), &self.raster_budget).ok().map(|mut svg| {
             if svg.intrinsic_dimensions.view_box.is_none() {
@@ -4589,7 +4596,7 @@ impl BaseDocument {
     #[cfg(feature = "svg")]
     pub fn inline_svg_for_privacy(&self, node_id: NodeId, width: f32, height: f32) -> Option<Arc<crate::node::SvgImageData>> {
         let node = self.get_node(node_id)?;
-        let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)));
+        let (source, _) = node.svg_source_for_viewport(Some((width as f64, height as f64)), Some(&self.stylist));
         let mut source = self.with_cross_svg_references(self.with_svg_sprites(source));
         // A filter with the image of an opaque response is not applied (its `url(#id)` is `none`,
         // which makes the whole `filter` value invalid) — including filters referenced from
@@ -4826,7 +4833,7 @@ impl BaseDocument {
                     "filter" | "clipPath" | "mask" | "linearGradient" | "radialGradient" | "pattern" | "marker"
                 )
             });
-            let source = if target { node.svg_fragment_source() } else { node.svg_source() };
+            let source = if target { node.svg_fragment_source(Some(&self.stylist)) } else { node.svg_source(Some(&self.stylist)) };
             if svg.len().saturating_add(defs.len()).saturating_add(source.len()).saturating_add(13) > 8 << 20 { continue; }
             referenced(&source, &mut ids);
             use_targets(&source, &mut use_ids);
@@ -4855,8 +4862,13 @@ impl BaseDocument {
 
     pub fn set_media_environment(&mut self, environment: crate::MediaEnvironment) {
         if self.media_environment != environment {
+            let mut changes = DeviceChanges::MEDIA_TYPE;
+            if self.media_environment.forced_colors != environment.forced_colors {
+                changes |= DeviceChanges::FORCED_COLORS;
+                self.nodes.forced_colors = environment.forced_colors;
+            }
             self.media_environment = environment;
-            self.queue_device_changes(DeviceChanges::MEDIA_TYPE);
+            self.queue_device_changes(changes);
         }
     }
 
@@ -5088,11 +5100,16 @@ impl BaseDocument {
         // Color-scheme changes affect values that are resolved at cascade time
         // (`light-dark()`, system colors) without necessarily flipping any
         // media query result, so conservatively recascade the whole tree.
-        if changes.contains(DeviceChanges::COLOR_SCHEME) {
+        if changes.intersects(DeviceChanges::COLOR_SCHEME | DeviceChanges::FORCED_COLORS) {
             if let Some(root_id) = self.try_root_element().map(|el| el.id) {
                 self.nodes[root_id].set_restyle_hint(RestyleHint::recascade_subtree());
             }
         }
+    }
+
+    /// Read-only access to the Stylo [`Device`].
+    pub fn device(&self) -> &Device {
+        self.stylist.device()
     }
 
     /// Update the device and reset the stylist to process the new size

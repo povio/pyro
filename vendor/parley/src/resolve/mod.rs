@@ -183,6 +183,8 @@ impl ResolveContext {
             StyleProperty::LanguageOverride(value) => LanguageOverride(*value),
             StyleProperty::TextSpacingTrim(value) => TextSpacingTrim(*value),
             StyleProperty::TextAutospace(value) => TextAutospace(*value),
+            StyleProperty::TextAutospaceSize(value) => TextAutospaceSize(*value),
+            StyleProperty::HyphenateLimitLines(value) => HyphenateLimitLines(*value),
             StyleProperty::Upright(value) => Upright(*value),
             StyleProperty::Vertical(value) => Vertical(*value),
             StyleProperty::FontVariantEmoji(value) => FontVariantEmoji(*value),
@@ -244,6 +246,8 @@ impl ResolveContext {
             language_override: raw_style.language_override,
             text_spacing_trim: raw_style.text_spacing_trim,
             text_autospace: raw_style.text_autospace,
+            text_autospace_size: raw_style.text_autospace_size,
+            hyphenate_limit_lines: raw_style.hyphenate_limit_lines,
             upright: raw_style.upright,
             vertical: raw_style.vertical,
             font_variant_emoji: raw_style.font_variant_emoji,
@@ -465,6 +469,10 @@ pub(crate) enum ResolvedProperty<B: Brush> {
     TextSpacingTrim(crate::style::TextSpacingTrim),
     /// pyro: where space is added between ideographs and other characters.
     TextAutospace(crate::style::TextAutospace),
+    /// pyro: fraction of `font_size` added by `text-autospace`.
+    TextAutospaceSize(f32),
+    /// pyro: maximum consecutive hyphenated lines (`hyphenate-limit-lines`).
+    HyphenateLimitLines(Option<u32>),
     /// pyro: upright glyphs in a vertical line.
     Upright(bool),
     /// pyro: text in a vertical line.
@@ -561,6 +569,10 @@ pub(crate) struct ResolvedStyle<B: Brush> {
     pub(crate) text_spacing_trim: crate::style::TextSpacingTrim,
     /// pyro: where space is added between ideographs and other characters.
     pub(crate) text_autospace: crate::style::TextAutospace,
+    /// pyro: fraction of `font_size` added by `text-autospace`.
+    pub(crate) text_autospace_size: f32,
+    /// pyro: maximum consecutive hyphenated lines (`hyphenate-limit-lines`).
+    pub(crate) hyphenate_limit_lines: Option<u32>,
     /// pyro: upright glyphs in a vertical line.
     pub(crate) upright: bool,
     /// pyro: text in a vertical line (`TextStyle::vertical`).
@@ -622,6 +634,8 @@ impl<B: Brush> ResolvedStyle<B> {
             LanguageOverride(value) => self.language_override = value,
             TextSpacingTrim(value) => self.text_spacing_trim = value,
             TextAutospace(value) => self.text_autospace = value,
+            TextAutospaceSize(value) => self.text_autospace_size = value,
+            HyphenateLimitLines(value) => self.hyphenate_limit_lines = value,
             Upright(value) => self.upright = value,
             Vertical(value) => self.vertical = value,
             FontVariantEmoji(value) => self.font_variant_emoji = value,
@@ -674,6 +688,8 @@ impl<B: Brush> ResolvedStyle<B> {
             LanguageOverride(value) => self.language_override == *value,
             TextSpacingTrim(value) => self.text_spacing_trim == *value,
             TextAutospace(value) => self.text_autospace == *value,
+            TextAutospaceSize(value) => nearly_eq(self.text_autospace_size, *value),
+            HyphenateLimitLines(value) => self.hyphenate_limit_lines == *value,
             Upright(value) => self.upright == *value,
             Vertical(value) => self.vertical == *value,
             FontVariantEmoji(value) => self.font_variant_emoji == *value,
@@ -698,6 +714,7 @@ impl<B: Brush> ResolvedStyle<B> {
             wrap_avoid_depth: self.wrap_avoid_depth,
             hanging_punctuation: self.hanging_punctuation,
             soft_hyphen: self.soft_hyphen.clone(),
+            hyphenate_limit_lines: self.hyphenate_limit_lines,
             text_spacing_trim: self.text_spacing_trim,
             upright: self.upright,
             letter_spacing: self.letter_spacing,

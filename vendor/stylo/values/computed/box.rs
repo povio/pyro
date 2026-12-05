@@ -10,16 +10,17 @@ use crate::values::computed::length::{LengthPercentage, NonNegativeLength};
 use crate::values::computed::{Context, Integer, Number, ToComputedValue};
 use crate::values::generics::GreaterThanOrEqualToOne;
 use crate::values::generics::box_::{
-    GenericBaselineShift, GenericContainIntrinsicSize, GenericLineClamp, GenericOverflowClipMargin,
-    GenericPerspective, GenericScrollbarInset,
+    GenericBaselineShift, GenericContainIntrinsicSize, GenericLineClamp, GenericMaxLinesProp,
+    GenericOverflowClipMargin, GenericPerspective, GenericScrollbarInset,
 };
 use crate::values::specified::box_ as specified;
 use std::fmt;
 use style_traits::{CssWriter, ToCss};
 
 pub use crate::values::specified::box_::{
-    AlignmentBaseline, Appearance, BackfaceVisibility, BaselineSource, BoxAlign, BoxCollapse,
+    AlignmentBaseline, Appearance, BackfaceVisibility, BaselineSource, BlockEllipsisProp, BoxAlign, BoxCollapse, Continue,
     BoxDirection, BoxOrient, BoxPack, BreakBetween, BreakWithin, Clear, Contain, ContainerName,
+    WrapFlow, WrapThrough,
     ContainerType, ContentVisibility, DirectionProperty, Display, DominantBaseline, Float,
     ImageOrientation, InterpolateSize, Isolation, ReadingFlow, Speak, MarginTrim, Orient, Overflow, OverflowAnchor, OverscrollBehavior, ViewTransitionGroup, ViewTransitionScope,
     PositionProperty, ScrollAxisLock, ScrollBehavior, ScrollInitialTarget, ScrollMarkerGroup, ScrollSnapAlign, ScrollSnapAxis, ScrollSnapStop,
@@ -52,6 +53,9 @@ impl ContainIntrinsicSize {
 
 /// A computed value for the `line-clamp` property.
 pub type LineClamp = GenericLineClamp<GreaterThanOrEqualToOne<Integer>>;
+
+/// A computed value for the `max-lines` property.
+pub type MaxLinesProp = GenericMaxLinesProp<GreaterThanOrEqualToOne<Integer>>;
 
 /// A computed value for the `perspective` property.
 pub type Perspective = GenericPerspective<NonNegativeLength>;

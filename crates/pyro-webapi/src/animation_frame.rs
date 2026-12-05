@@ -1434,6 +1434,7 @@ impl PageDom {
             }
         }
         crate::animation_events::before_render(self);
+        self.sync_image_animations();
     }
 
     /// The animated values now, transitions included: what a screenshot or

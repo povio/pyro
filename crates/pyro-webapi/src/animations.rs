@@ -51,6 +51,7 @@ where
         "ScrollTimeline",
         "ViewTimeline",
         "TimelineTrigger",
+        "WorkletAnimation",
     );
 }
 
@@ -111,6 +112,14 @@ fn existing<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Option<Object<'s>
 pub fn flush_due_finished(s: &Scope<'_>, page: &Rc<PageDom>) {
     if let Ok(Some(module)) = existing(s, page) {
         let _ = call(module, "flushDueFinished", &[]);
+    }
+}
+
+/// Runs `animate(currentTime, effect)` for all active `WorkletAnimation`s in this realm
+/// before animation frame callbacks and rendering.
+pub fn tick_worklet_animations(s: &Scope<'_>, page: &Rc<PageDom>) {
+    if let Ok(Some(module)) = existing(s, page) {
+        let _ = call(module, "tickWorkletAnimations", &[]);
     }
 }
 
@@ -392,6 +401,24 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         Ok(s.number(epoch as f64))
     })?;
     natives.set_atom("timelineEpoch", timeline_epoch.value())?;
+    let tick_worklet = s.function("tickWorkletAnimator", |s, _this, a| {
+        let page = page_of(s)?;
+        let id = a.get(0).to_number()? as u64;
+        let name = a.get(1).to_string()?;
+        let options_json = if a.get(2).is_nullish() { String::new() } else { a.get(2).to_string()? };
+        let current_time = a.get(3).to_number()?;
+        let timings_json = a.get(4).to_string()?;
+        crate::animation_worklet::tick_instance(s, &page, id, &name, &options_json, current_time, &timings_json)
+    })?;
+    natives.set_atom("tickWorkletAnimator", tick_worklet.value())?;
+    let destroy_worklet = s.function("destroyWorkletAnimator", |s, _this, a| {
+        if let Ok(page) = page_of(s) {
+            let id = a.get(0).to_number()? as u64;
+            crate::animation_worklet::destroy_instance(&page, id);
+        }
+        Ok(s.undefined())
+    })?;
+    natives.set_atom("destroyWorkletAnimator", destroy_worklet.value())?;
     Ok(natives)
 }
 

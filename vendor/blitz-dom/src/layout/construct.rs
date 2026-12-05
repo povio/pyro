@@ -277,14 +277,14 @@ fn push_children_and_pseudos(layout_children: &mut ThinVec<NodeId>, node: &Node)
             scroll_markers::with_box_siblings(node.tree(), node.id, children),
         ));
     }
+    if let Some(picker) = node.picker() {
+        layout_children.push(picker);
+    }
     if let Some(after) = node.after() {
         layout_children.push(after);
     }
     if let Some(picker_icon) = node.picker_icon() {
         layout_children.push(picker_icon);
-    }
-    if let Some(picker) = node.picker() {
-        layout_children.push(picker);
     }
 }
 
@@ -433,14 +433,14 @@ fn push_non_whitespace_children_and_pseudos(layout_children: &mut ThinVec<NodeId
             scroll_markers::with_box_siblings(node.tree(), node.id, children),
         ));
     }
+    if let Some(picker) = node.picker() {
+        layout_children.push(picker);
+    }
     if let Some(after) = node.after() {
         layout_children.push(after);
     }
     if let Some(picker_icon) = node.picker_icon() {
         layout_children.push(picker_icon);
-    }
-    if let Some(picker) = node.picker() {
-        layout_children.push(picker);
     }
 }
 
@@ -528,6 +528,13 @@ fn classify_flow_children(
     } else {
         child_ids.enumerate().collect()
     };
+    let indexed: Vec<(usize, NodeId)> = indexed
+        .into_iter()
+        .flat_map(|(i, id)| {
+            let ib = doc.nodes[id].interest_button();
+            std::iter::once((i, id)).chain(ib.map(|ib_id| (usize::MAX, ib_id)))
+        })
+        .collect();
     for (index, child_id) in indexed {
         let child = &doc.nodes[child_id];
 
@@ -1095,7 +1102,7 @@ fn collect_layout_children_with_wrap(
         });
     }
 
-    if is_base_select_dropdown(&doc.nodes[container_node_id]) && !is_open_base_select(&doc.nodes[container_node_id]) {
+    if is_base_select_dropdown(&doc.nodes[container_node_id]) && doc.nodes[container_node_id].picker().is_none() {
         // pyro: a closed `base-select` drop-down lays out its button box through the normal
         // CSS display path below (`Flex`/`Grid`/`Flow`), using only its invoker button
         // (or `select_label`) and `::picker-icon` / `::before` / `::after`. Clear construction
@@ -1132,15 +1139,21 @@ fn collect_layout_children_with_wrap(
                 return;
             } else if matches!(type_attr, Some("checkbox" | "radio")) {
                 create_checkbox_input(doc, container_node_id);
-                // pyro: with `appearance: none`, checkbox/radio inputs can render `::before` and
-                // `::after` pseudo-elements (WPT `input-checkbox-no-centering`, `input-radio-no-centering`).
+                // pyro: with `appearance: none` or `base`, checkbox/radio inputs can render `::before`,
+                // `::checkmark` (`base`), and `::after` pseudo-elements.
                 let node = &doc.nodes[container_node_id];
-                if node
-                    .primary_styles()
-                    .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::None)
-                {
+                let appearance = node.primary_styles().map(|s| *s.get_box().get_appearance());
+                if matches!(
+                    appearance,
+                    Some(style::computed_values::appearance::T::None | style::computed_values::appearance::T::Base)
+                ) {
                     if let Some(before) = node.before() {
                         out.children.push(before);
+                    }
+                    if appearance == Some(style::computed_values::appearance::T::Base) {
+                        if let Some(checkmark) = node.checkmark() {
+                            out.children.push(checkmark);
+                        }
                     }
                     if let Some(after) = node.after() {
                         out.children.push(after);
@@ -1233,7 +1246,7 @@ fn collect_layout_children_with_wrap(
         if matches!(tag_name, "svg") {
             // pyro: noting whether the source depends on the root's laid-out size
             // (`SvgImageData::viewport_dependent`)
-            let (source, viewport_dependent) = doc.get_node(container_node_id).unwrap().svg_source_for_viewport(None);
+            let (source, viewport_dependent) = doc.get_node(container_node_id).unwrap().svg_source_for_viewport(None, Some(&doc.stylist));
             doc.viewport_svgs.borrow_mut().remove(&container_node_id);
             doc.unfiltered_svgs.borrow_mut().remove(&container_node_id);
             let outer_html = doc.with_svg_sprites(source);
@@ -1412,6 +1425,7 @@ fn collect_layout_children_with_wrap(
                     .children
                     .iter()
                     .copied()
+                    .flat_map(|c| std::iter::once(c).chain(doc.nodes[c].interest_button()))
                     .chain(container.checkmark())
                     .chain(container.before())
                     .chain(container.after())
@@ -2060,13 +2074,31 @@ fn sync_interest_button(doc: &mut BaseDocument, node_id: NodeId) {
             {
                 return None;
             }
-            let pieces = super::counters::plain_content(doc, &style, node_id).unwrap_or_default();
+            let style = match node.element_data().and_then(|e| e.sampled_checkmark.clone()) {
+                Some(block) => doc.stylist.compute_for_declarations::<&Node>(&guards, &style, block),
+                None => style,
+            };
+            let pieces = existing
+                .and_then(|_| doc.interest_button_texts.get(&node_id).cloned())
+                .or_else(|| doc.interest_button_texts.get(&node_id).cloned())
+                .or_else(|| super::counters::plain_content(doc, &style, node_id))
+                .unwrap_or_default();
             Some((style, pieces))
         })
     } else {
         None
     };
     sync_extra_pseudo(doc, node_id, existing, spec, |el, v| el.interest_button = v);
+    if doc.nodes[node_id].interest_button() != existing {
+        if let Some(pid) = doc.nodes[node_id].parent {
+            doc.nodes[pid].insert_damage(ALL_DAMAGE);
+            doc.nodes[pid].mark_damaged();
+        }
+        if let Some(lpid) = doc.nodes[node_id].layout_parent.get() {
+            doc.nodes[lpid].insert_damage(ALL_DAMAGE);
+            doc.nodes[lpid].mark_damaged();
+        }
+    }
 }
 
 /// pyro: syncs `::picker-icon`, `select_label`, and `option::checkmark` for `appearance: base-select`.
@@ -2096,9 +2128,38 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
             found
         };
 
-    // 1. `select::picker-icon`
+    let is_base_checkable = !is_select
+        && !is_option
+        && doc.nodes[node_id]
+            .element_data()
+            .filter(|el| el.name.local == local_name!("input"))
+            .is_some_and(|el| {
+                matches!(
+                    input_type_keyword(el.attr(local_name!("type"))),
+                    Some("checkbox" | "radio")
+                )
+            })
+        && doc.nodes[node_id]
+            .primary_styles()
+            .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::Base);
+
+    let is_submenu_item = !is_select
+        && doc.nodes[node_id]
+            .element_data()
+            .is_some_and(|el| &*el.name.local == "menuitem")
+        && doc.nodes[node_id].parent.is_some_and(|p| {
+            let pn = &doc.nodes[p];
+            pn.element_data().is_some_and(|el| &*el.name.local == "submenu")
+                && pn.parent.is_some_and(|gp| {
+                    doc.nodes[gp]
+                        .element_data()
+                        .is_some_and(|el| &*el.name.local == "menulist")
+                })
+        });
+
+    // 1. `select::picker-icon` (and `menulist > submenu > menuitem::picker-icon` expand icon)
     let existing_icon = doc.nodes[node_id].picker_icon();
-    let icon_spec = if is_select {
+    let icon_spec = if is_select || is_submenu_item {
         let node = &doc.nodes[node_id];
         let parent_style = node.primary_styles();
         parent_style.and_then(|ps| {
@@ -2161,9 +2222,9 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
     };
     sync_extra_pseudo(doc, node_id, existing_label, label_spec, |el, v| el.select_label = v);
 
-    // 3. `option::checkmark`
+    // 3. `option::checkmark` and `input[type=checkbox|radio]::checkmark` (for `appearance: base`)
     let existing_check = doc.nodes[node_id].checkmark();
-    let check_spec = if is_option {
+    let check_spec = if is_option || is_base_checkable {
         let node = &doc.nodes[node_id];
         let parent_style = node.primary_styles();
         parent_style.and_then(|ps| {
@@ -2183,6 +2244,10 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
             {
                 return None;
             }
+            let style = match node.element_data().and_then(|e| e.sampled_checkmark.clone()) {
+                Some(block) => doc.stylist.compute_for_declarations::<&Node>(&guards, &style, block),
+                None => style,
+            };
             let pieces = super::counters::plain_content(doc, &style, node_id).unwrap_or_default();
             Some((style, pieces))
         })
@@ -2191,9 +2256,10 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
     };
     sync_extra_pseudo(doc, node_id, existing_check, check_spec, |el, v| el.checkmark = v);
 
-    // 4. `select::picker(select)` popover when open (`:open`) with `appearance: base-select`.
+    // 4. `select::picker(select)` popover when open (`:open`) or styled visible with `appearance: base-select`.
     let existing_picker = doc.nodes[node_id].picker();
-    let picker_style = if is_open_base_select(&doc.nodes[node_id]) {
+    let picker_open = is_open_base_select(&doc.nodes[node_id]);
+    let picker_style = if is_select {
         let node = &doc.nodes[node_id];
         let parent_style = node.primary_styles();
         parent_style.and_then(|ps| {
@@ -2234,6 +2300,9 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
             if doc.nodes[node_id].flags.contains(NodeFlags::IS_IN_DOCUMENT) {
                 doc.nodes[new_id].flags.insert(NodeFlags::IS_IN_DOCUMENT);
             }
+            if let Some(el) = doc.nodes[node_id].element_data_mut() {
+                el.picker = Some(new_id);
+            }
             doc.note_tracked_style(new_id, &pe_style);
             doc.nodes[new_id].record_out_of_flow(&pe_style);
             let mut element_data = StyloElementData::default();
@@ -2245,9 +2314,8 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
             doc.nodes[new_id].update_layout_styles();
             doc.nodes[new_id].mark_damaged();
             doc.refresh_anchor_state(new_id);
-            doc.top_layer.set(new_id, Some(u32::MAX / 2));
-            if let Some(el) = doc.nodes[node_id].element_data_mut() {
-                el.picker = Some(new_id);
+            if picker_open {
+                doc.top_layer.set(new_id, Some(u32::MAX / 2));
             }
             // Non-invoker children had their construction damage cleared while closed; re-damage them.
             let invoker = base_select_invoker_button(doc, node_id);
@@ -2263,7 +2331,11 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
         }
         (Some(pe_id), Some(pe_style)) => {
             doc.nodes[pe_id].record_out_of_flow(&pe_style);
-            doc.top_layer.set(pe_id, Some(u32::MAX / 2));
+            if picker_open {
+                doc.top_layer.set(pe_id, Some(u32::MAX / 2));
+            } else {
+                doc.top_layer.remove(pe_id);
+            }
             let replaced = {
                 let mut node_styles = doc.nodes[pe_id].try_stylo_element_data_mut().and_then(|s| s.get_mut());
                 let node_styles = node_styles.as_mut().unwrap();
@@ -2602,6 +2674,9 @@ fn collect_complex_layout_children_in(
             }
         } else {
             place_complex_child(doc, out, container_node_id, child_id, hide_whitespace, needs_wrap, at_middle_start, at_middle_end);
+        }
+        if let Some(ib) = doc.nodes[child_id].interest_button() {
+            place_complex_child(doc, out, container_node_id, ib, hide_whitespace, needs_wrap, false, false);
         }
     });
     for id in own.into_iter().filter(|&id| Some(id) != own_first) {

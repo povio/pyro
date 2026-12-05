@@ -1908,6 +1908,9 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                         cx.draw_inset_box_shadow(scene);
                         cx.draw_border(scene);
                     }
+                    if !hidden {
+                        cx.draw_inline_backplate(scene, content_position);
+                    }
                     cx.stroke_devtools(scene);
                 }
                 FlowPhase::Foreground => {
@@ -2568,6 +2571,7 @@ impl<'dom, 'a> BlitzDomPainter<'dom, 'a> {
                     // pyro: HTML-in-Canvas: a canvas with content=drawable whose children are all
                     // inline is an inline root; that content is laid out, not painted in place.
                     if !hidden && !drawable_canvas {
+                        cx.draw_inline_backplate(scene, content_position);
                         cx.draw_marker(scene, content_position);
                     }
                     if !drawable_canvas {
@@ -4154,7 +4158,7 @@ fn truncate_line(
         // pyro: the line's items start at its `inline_min_coord`, past a float before it (WPT
         // css-overflow `line-clamp-with-floats-005`).
         let line_start = metrics.inline_min_coord + metrics.offset;
-        let (start, end) = (line_start, line_start + metrics.advance);
+        let (start, end) = (line_start, line_start + metrics.advance + line.justification_advance());
         if !rtl && end - metrics.hanging_advance + ellipsis_fit_width <= width + epsilon {
             let cut = crate::text::TextCut { edge: f32::INFINITY, keep_left: true, split: None };
             return Some((cut, end - metrics.hanging_advance));
@@ -5260,6 +5264,93 @@ impl ElementCx<'_, '_> {
         // draws it after its text (`inline_outlines`).
         if outline_now {
             cx.draw_outline(scene);
+        }
+    }
+
+    /// Draw forced-colors backplate rectangles behind paragraphs of inline text.
+    fn draw_inline_backplate(&self, scene: &mut impl PaintScene, pos: Point) {
+        let device = self.context.dom.device();
+        if !device.forced_colors().is_active()
+            || !self.node.flags.is_inline_root()
+            || self.element.is_drawable_canvas()
+            || self.element.math_stretch.is_some()
+            || self.style.get_inherited_text().forced_color_adjust
+                != style::values::computed::ForcedColorAdjust::Auto
+            || self.style.get_inherited_box().visibility != StyloVisibility::Visible
+        {
+            return;
+        }
+        let Some(text_layout) = self.element.inline_layout_data.as_ref() else {
+            return;
+        };
+        if self.node.vertical_block_axis().is_some() {
+            return;
+        }
+        let subpixel_offset = text_layout.content_box_subpixel_offset;
+        let pos = Point {
+            x: pos.x + subpixel_offset.x as f64,
+            y: pos.y + subpixel_offset.y as f64 + text_layout.block_offset as f64,
+        };
+        let transform =
+            self.transform * Affine::translate((pos.x * self.scale, pos.y * self.scale));
+        let (_text_shift, tops) = self.text_placement(text_layout.block_offset as f64);
+        let cs = self.style.get_inherited_ui().color_scheme.bits;
+        let backplate_color = device
+            .system_color(style::values::specified::color::SystemColor::Canvas, cs)
+            .as_srgb_color();
+
+        let mut para_rect: Option<Rect> = None;
+        for line in text_layout.layout.lines() {
+            let line_metrics = line.metrics();
+            let shift_y = tops.map_or(0.0, |t| t.shift(line_metrics));
+            let mut line_rect: Option<Rect> = None;
+            for item in line.items() {
+                let parley::PositionedLayoutItem::GlyphRun(run) = item else {
+                    continue;
+                };
+                if run.advance() <= 0.0 {
+                    continue;
+                }
+                let node_id = run.style().brush.id;
+                let visible = self
+                    .context
+                    .dom
+                    .get_node(node_id)
+                    .and_then(|n| n.primary_styles())
+                    .is_none_or(|s| s.get_inherited_box().visibility == StyloVisibility::Visible);
+                if !visible {
+                    continue;
+                }
+                let metrics = run.run().font_metrics();
+                let x0 = run.offset() as f64;
+                let x1 = (run.offset() + run.advance()) as f64;
+                let baseline = run.baseline() as f64;
+                let y0 = baseline - metrics.ascent as f64 + shift_y;
+                let y1 = baseline + metrics.descent as f64 + shift_y;
+                let r = Rect::new(x0, y0, x1, y1);
+                line_rect = Some(match line_rect {
+                    Some(acc) => acc.union(r),
+                    None => r,
+                });
+            }
+            if let Some(mut r) = line_rect {
+                if !text_layout.layout.is_rtl() && line_metrics.hanging_advance > 0.0 {
+                    r.x1 = (r.x1 - line_metrics.hanging_advance as f64).max(r.x0);
+                }
+                if r.x1 > r.x0 {
+                    para_rect = Some(match para_rect {
+                        Some(acc) => acc.union(r),
+                        None => r,
+                    });
+                } else if let Some(rect) = para_rect.take() {
+                    scene.fill(Fill::NonZero, transform, backplate_color, None, &rect);
+                }
+            } else if let Some(rect) = para_rect.take() {
+                scene.fill(Fill::NonZero, transform, backplate_color, None, &rect);
+            }
+        }
+        if let Some(rect) = para_rect.take() {
+            scene.fill(Fill::NonZero, transform, backplate_color, None, &rect);
         }
     }
 
@@ -7573,8 +7664,14 @@ impl ElementCx<'_, '_> {
             let node = &tree[id];
             if let Some(style) = node.primary_styles() {
                 let box_style = style.get_box();
+                let effects = style.get_effects();
                 if box_style.position != style::computed_values::position::T::Static
                     || !box_style.transform.0.is_empty()
+                    || !effects.filter.0.is_empty()
+                    || !effects.backdrop_filter.0.is_empty()
+                    || box_style.will_change.bits.intersects(
+                        style::values::specified::box_::WillChangeBits::FIXPOS_CB_NON_SVG,
+                    )
                     || box_style.used_containment().intersects(
                         style::values::specified::box_::Contain::LAYOUT | style::values::specified::box_::Contain::PAINT,
                     )
@@ -8173,6 +8270,7 @@ impl ElementCx<'_, '_> {
         if let Some(rect) = &clamp_clip {
             scene.push_clip_layer(Fill::NonZero, self.transform, rect);
         }
+        self.draw_inline_backplate(scene, content_position);
         if let Some(children) = &*self.node.paint_children.borrow() {
             let tree = self.context.dom.as_ref().tree();
             for &child_id in children {
@@ -8301,7 +8399,7 @@ impl ElementCx<'_, '_> {
             }
             let Some(node) = tree.get(id) else { break };
             // (Out of a multi-column container's strip the walk is not a sum of offsets.)
-            if node.column_fragments().is_some() {
+            if node.column_fragments().is_some_and(|c| c.fragments.len() > 1) {
                 if in_columns {
                     clips.reverse();
                     return clips;
@@ -8332,7 +8430,7 @@ impl ElementCx<'_, '_> {
                 }
                 clips.push((id, parent_style_transform.pre_translate(origin), clip));
             }
-            current = node.containing_block();
+            current = node.containing_block().or_else(|| node.layout_parent.get());
         }
         Vec::new()
     }
@@ -9844,7 +9942,10 @@ fn create_css_rect_inner(
         use style::computed_values::appearance::T as Appearance;
         let box_style = style.get_box();
         *box_style.get__moz_default_appearance() == Appearance::Button
-            && *box_style.get_appearance() != Appearance::None
+            && !matches!(
+                *box_style.get_appearance(),
+                Appearance::None | Appearance::Base | Appearance::BaseSelect
+            )
             && !style
                 .flags
                 .contains(style::computed_value_flags::ComputedValueFlags::HAS_AUTHOR_OR_USER_SPECIFIED_BORDER_BACKGROUND)
@@ -9857,7 +9958,10 @@ fn create_css_rect_inner(
         use style::computed_values::appearance::T as Appearance;
         let box_style = style.get_box();
         *box_style.get__moz_default_appearance() == Appearance::Menulist
-            && !matches!(*box_style.get_appearance(), Appearance::None | Appearance::MenulistButton)
+            && !matches!(
+                *box_style.get_appearance(),
+                Appearance::None | Appearance::MenulistButton | Appearance::Base | Appearance::BaseSelect
+            )
             && !style
                 .flags
                 .contains(style::computed_value_flags::ComputedValueFlags::HAS_AUTHOR_OR_USER_SPECIFIED_BORDER_BACKGROUND)
@@ -10225,6 +10329,44 @@ fn relative_offset_block(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: O
     }
 }
 
+/// pyro: relative block offset baked into an OOF box by a `split_inline` containing block.
+fn split_inline_cb_relative_block(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: Option<bool>) -> f32 {
+    let node = &tree[id];
+    if !node.is_out_of_flow() {
+        return 0.0;
+    }
+    let Some(cb) = node.containing_block() else {
+        return 0.0;
+    };
+    let mut cur = node.parent;
+    let mut steps = 0;
+    while let Some(anc) = cur.filter(|&a| a != cb) {
+        steps += 1;
+        if steps > 64 {
+            break;
+        }
+        let anc_node = &tree[anc];
+        if anc_node.is_split_inline()
+            && anc_node.layout_parent.get() == Some(cb)
+            && anc_node.primary_styles().is_some_and(|s| {
+                let pos = s.clone_position();
+                let is_abs = node.primary_styles().is_some_and(|ns| {
+                    ns.clone_position() == style::computed_values::position::T::Absolute
+                });
+                if is_abs {
+                    pos != style::computed_values::position::T::Static
+                } else {
+                    s.get_box().transform.0.len() > 0 || !s.get_effects().filter.0.is_empty()
+                }
+            })
+        {
+            return relative_offset_block(tree, anc, vertical_rtl);
+        }
+        cur = anc_node.parent;
+    }
+    0.0
+}
+
 /// pyro: whether `id` has a post-fragmentation offset (`position: relative` or CSS `transform`).
 fn node_has_post_frag_offset(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rtl: Option<bool>) -> bool {
     let node = &tree[id];
@@ -10232,6 +10374,7 @@ fn node_has_post_frag_offset(tree: &blitz_dom::NodeTree, id: NodeId, vertical_rt
         return true;
     }
     relative_offset_block(tree, id, vertical_rtl).abs() > 0.01
+        || split_inline_cb_relative_block(tree, id, vertical_rtl).abs() > 0.01
 }
 
 /// pyro: whether `root` (if `include_root`) or any paint descendant has a post-fragmentation offset.
@@ -10268,7 +10411,9 @@ pub(super) fn subtree_has_post_frag_offset(
 fn static_top_in_container(tree: &blitz_dom::NodeTree, container: NodeId, id: NodeId, vertical: bool) -> Option<f32> {
     let vertical_rtl = vertical.then(|| tree[container].vertical_column_fragments().is_some_and(|(_, rtl)| rtl));
     let layout = |nid: NodeId| if vertical { tree[nid].unrounded_layout() } else { tree[nid].final_layout() };
-    let mut top = layout(id).location.y - relative_offset_block(tree, id, vertical_rtl);
+    let mut top = layout(id).location.y
+        - relative_offset_block(tree, id, vertical_rtl)
+        - split_inline_cb_relative_block(tree, id, vertical_rtl);
     let mut at = tree[id].layout_parent.get();
     let mut steps = 0;
     while let Some(parent) = at.filter(|&p| p != container) {

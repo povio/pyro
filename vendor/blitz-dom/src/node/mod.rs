@@ -12,6 +12,8 @@ mod stylo_data;
 pub(crate) mod svg;
 #[cfg(feature = "svg")]
 pub(crate) mod svg_css;
+#[cfg(feature = "svg")]
+pub(crate) mod svg_text_layout;
 mod text;
 
 pub use attributes::{Attribute, Attributes, PresentationalHints};

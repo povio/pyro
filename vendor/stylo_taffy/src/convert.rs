@@ -23,7 +23,7 @@ pub(crate) mod stylo {
     pub(crate) use style::values::specified::align::{AlignFlags, ContentDistribution};
     pub(crate) use style::values::specified::border::BorderStyle;
     pub(crate) use style::values::specified::box_::{
-        Display, DisplayInside, DisplayOutside, Overflow,
+        Display, DisplayInside, DisplayOutside, Overflow, WrapFlow, WrapThrough,
     };
     pub(crate) use style::values::specified::position::GridTemplateAreas;
     pub(crate) use style::values::specified::position::NamedArea;
@@ -305,6 +305,22 @@ pub fn fieldset_display(input: stylo::Display) -> stylo::Display {
         (DisplayOutside::Inline, DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes | DisplayInside::Layout) => input,
         (DisplayOutside::Inline, _) => stylo::Display::InlineBlock,
         (DisplayOutside::Block, DisplayInside::Flex | DisplayInside::Grid | DisplayInside::GridLanes | DisplayInside::Layout | DisplayInside::Flow | DisplayInside::FlowRoot) => input,
+        _ => stylo::Display::Block,
+    }
+}
+
+/// pyro: the display a rendered `<legend>` is laid out with (HTML § 15.3.13): blockified,
+/// keeping `none` and `contents`, turning `inline-table`/`inline-flex`/`inline-grid` into their
+/// block-level counterparts, and turning table-internal/ruby/inline/run-in into `block`.
+pub fn legend_display(input: stylo::Display) -> stylo::Display {
+    use stylo::{DisplayInside, DisplayOutside};
+    match (input.outside(), input.inside()) {
+        (DisplayOutside::None, _) => input,
+        (_, DisplayInside::Table) => stylo::Display::Table,
+        (_, DisplayInside::Flex) => stylo::Display::Flex,
+        (_, DisplayInside::Grid) => stylo::Display::Grid,
+        (_, DisplayInside::GridLanes) => stylo::Display::GridLanes,
+        (_, DisplayInside::FlowRoot | DisplayInside::Layout) => stylo::Display::FlowRoot,
         _ => stylo::Display::Block,
     }
 }
@@ -861,6 +877,29 @@ pub fn clear(input: stylo::Clear) -> taffy::Clear {
     }
 }
 
+#[inline]
+#[cfg(feature = "floats")]
+pub fn wrap_flow(input: stylo::WrapFlow) -> taffy::WrapFlow {
+    match input {
+        stylo::WrapFlow::Auto => taffy::WrapFlow::Auto,
+        stylo::WrapFlow::Both => taffy::WrapFlow::Both,
+        stylo::WrapFlow::Start => taffy::WrapFlow::Start,
+        stylo::WrapFlow::End => taffy::WrapFlow::End,
+        stylo::WrapFlow::Minimum => taffy::WrapFlow::Minimum,
+        stylo::WrapFlow::Maximum => taffy::WrapFlow::Maximum,
+        stylo::WrapFlow::Clear => taffy::WrapFlow::Clear,
+    }
+}
+
+#[inline]
+#[cfg(feature = "floats")]
+pub fn wrap_through(input: stylo::WrapThrough) -> taffy::WrapThrough {
+    match input {
+        stylo::WrapThrough::Wrap => taffy::WrapThrough::Wrap,
+        stylo::WrapThrough::None => taffy::WrapThrough::None,
+    }
+}
+
 // CSS Grid styles
 // ===============
 
@@ -1106,6 +1145,10 @@ pub fn to_taffy_style(style: &stylo::ComputedValues) -> taffy::Style<Atom> {
         float: self::float(style.clone_float()),
         #[cfg(feature = "floats")]
         clear: self::clear(style.clone_clear()),
+        #[cfg(feature = "floats")]
+        wrap_flow: self::wrap_flow(style.get_box().wrap_flow),
+        #[cfg(feature = "floats")]
+        wrap_through: self::wrap_through(style.get_box().wrap_through),
 
         size: taffy::Size {
             width: self::dimension(&pos.width),

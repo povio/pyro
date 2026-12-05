@@ -1125,8 +1125,7 @@ impl Browser {
             // (and as `fetch_for_load_event` has it for `<object>` and SVG `<image>`). A format
             // without a header parser here (AVIF, ICO, ...) loads with no natural size.
             if !ok_status
-                || matches!(r.mime.as_str(), "image/png" | "image/gif" | "image/jpeg" | "image/webp")
-                || (cfg!(target_os = "macos") && r.mime == "image/jxl")
+                || matches!(r.mime.as_str(), "image/png" | "image/gif" | "image/jpeg" | "image/webp" | "image/jxl")
             {
                 return None;
             }
@@ -1147,10 +1146,12 @@ impl Browser {
         // size; one with none keeps sizing from its ratio in layout.
         let natural = natural.or(reported.filter(|(_, intrinsic)| *intrinsic).map(|(size, _)| size));
         let reported = reported.map(|(size, _)| size);
+        let animated = decodable && raster.as_ref().is_some_and(|r| pyro_raster::is_animated_image(&r.body));
         {
             let mut dom = bindings.dom.borrow_mut();
             dom.set_natural_size(node, natural);
             dom.set_reported_natural_size(node, reported);
+            dom.set_animated_image(node, animated);
         }
         bindings.image_loaded(node, &src, decodable);
         // pyro: a successful load goes into the list of available images (HTML "update the image
@@ -1723,7 +1724,17 @@ impl Browser {
             ch_width: None,
             integrity: None,
         };
-        if let Some(cancel) = self.fetch_document_resource(page, &resource_loader, request, Box::new(|_, _| {})) {
+        let bindings_cb = bindings.clone();
+        if let Some(cancel) = self.fetch_document_resource(
+            page,
+            &resource_loader,
+            request,
+            Box::new(move |browser, result| {
+                let ok = result.is_ok_and(|r| (200..300).contains(&r.status));
+                pyro_webapi::lifecycle::resource_loaded(&bindings_cb, node, ok);
+                browser.maybe_fire_load(page);
+            }),
+        ) {
             cancel.disarm();
         }
     }
@@ -1981,8 +1992,7 @@ impl Browser {
                         && (pyro_dom::image::dimensions(body).is_some()
                             || r.mime == "image/svg+xml"
                             || body.trim_ascii_start().starts_with(b"<svg")
-                            || (!matches!(r.mime.as_str(), "image/png" | "image/gif" | "image/jpeg" | "image/webp")
-                                && !(cfg!(target_os = "macos") && r.mime == "image/jxl")))
+                            || !matches!(r.mime.as_str(), "image/png" | "image/gif" | "image/jpeg" | "image/webp" | "image/jxl"))
                 })
         });
         // pyro: an SVG `<image>`'s request settles its `decode()` calls, as an `<img>`'s does.

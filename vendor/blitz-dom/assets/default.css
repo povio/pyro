@@ -134,6 +134,26 @@ input[type="checkbox"] {
 
 /* pyro: native controls (Chromium's html.css); `appearance: none` turns their native look off
    (blitz-paint form_controls.rs, layout/mod.rs). */
+input[type="checkbox" i] {
+    -moz-default-appearance: checkbox;
+}
+
+input[type="radio" i] {
+    -moz-default-appearance: radio;
+}
+
+input[type="range" i] {
+    -moz-default-appearance: range;
+}
+
+progress {
+    -moz-default-appearance: progress-bar;
+}
+
+meter {
+    -moz-default-appearance: meter;
+}
+
 input[type="checkbox" i],
 input[type="radio" i],
 input[type="range" i],
@@ -154,6 +174,7 @@ input[type="radio"] {
 /* pyro: Chromium's color well (html.css): sized in logical axes, so it turns with the
    writing mode. */
 input[type="color" i] {
+    -moz-default-appearance: auto;
     box-sizing: border-box;
     inline-size: 50px;
     block-size: 27px;
@@ -198,6 +219,7 @@ meter {
 /* pyro: and of native appearance (Chromium's html.css: `appearance: auto`), which blitz-paint
    draws as Chromium's themed field (`native_textfield`); `appearance: none` shows this border. */
 input {
+    -moz-default-appearance: textfield;
     border: 2px inset #767676;
     color: FieldText;
     padding-block: 1px;
@@ -211,10 +233,12 @@ input {
 input[type="hidden" i],
 input[type="file" i],
 input[type="image" i] {
+    -moz-default-appearance: none;
     appearance: none;
 }
 
 textarea {
+    -moz-default-appearance: textarea;
     appearance: auto;
     color: FieldText;
     border: 1px solid #999;
@@ -260,8 +284,7 @@ select[size]:not([size="0"]):not([size="1"]) {
 }
 
 /* Chromium: `select:-internal-list-box { vertical-align: text-bottom }`. */
-select[multiple],
-select[size]:not([size="0"], [size="1"], [size=""]) {
+select:where([multiple], [size]:not([size="0"], [size="1"], [size=""])) {
     vertical-align: text-bottom;
 }
 
@@ -411,6 +434,10 @@ select {
         margin-inline-start: auto;
     }
 
+    select:not(:open)::picker(select) {
+        display: none;
+    }
+
     select::picker(select) {
         overlay: auto;
         position: fixed;
@@ -519,6 +546,112 @@ input[type="file" i]::file-selector-button {
     font-family: system-ui, sans-serif;
 }
 
+/* pyro: CSS Forms 1 base appearance (`appearance: base`) for form controls. */
+@appearance-base {
+    input,
+    textarea,
+    button,
+    progress,
+    meter {
+        box-sizing: border-box;
+        background-color: transparent;
+        color: inherit;
+        font: inherit;
+        border: 1px solid currentColor;
+    }
+
+    input,
+    textarea {
+        padding: 0;
+    }
+
+    button,
+    input[type="submit" i],
+    input[type="reset" i],
+    input[type="button" i] {
+        display: inline-flex;
+        box-sizing: border-box;
+        background-color: transparent;
+        color: inherit;
+        font: inherit;
+        border: 1px solid currentColor;
+        padding-block: 0.25em;
+        padding-inline: 0.5em;
+        border-radius: 0.5em;
+    }
+
+    input[type="checkbox" i],
+    input[type="radio" i] {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        box-sizing: border-box;
+        background-color: transparent;
+        color: inherit;
+        border: 1px solid currentColor;
+        font-size: 24px;
+        block-size: 1em;
+        inline-size: 1em;
+        margin: 0;
+        padding: 0;
+    }
+
+    input[type="checkbox" i] {
+        border-radius: 0;
+    }
+
+    input[type="checkbox" i]::checkmark {
+        content: '\2713' / '';
+    }
+
+    input[type="checkbox" i]:indeterminate::checkmark {
+        content: '\2500' / '';
+    }
+
+    input[type="checkbox" i]:not(:checked):not(:indeterminate)::checkmark {
+        visibility: hidden;
+    }
+
+    input[type="radio" i] {
+        border-radius: 50%;
+    }
+
+    input[type="radio" i]::checkmark {
+        content: '\2022' / '';
+    }
+
+    input[type="radio" i]:not(:checked)::checkmark {
+        visibility: hidden;
+    }
+
+    input[type="color" i] {
+        display: inline-flex;
+        box-sizing: border-box;
+        background-color: transparent;
+        color: inherit;
+        font: inherit;
+        border: 1px solid currentColor;
+        inline-size: auto;
+        block-size: auto;
+        min-inline-size: 24px;
+        min-block-size: 24px;
+        padding: 0;
+        border-radius: 0.5em;
+        overflow: clip;
+    }
+
+    progress,
+    meter {
+        inline-size: auto;
+        block-size: 1em;
+        vertical-align: baseline;
+    }
+
+    progress {
+        block-size: calc(1em + 2px);
+    }
+}
+
 /* pyro: an image button is replaced content laid out like <img>
    at its image's intrinsic size, without the text-input border, padding and
    background (Chromium's UA sheet: padding/border/background-color initial). */
@@ -597,7 +730,8 @@ option:where(select option) {
         background-color: color-mix(in oklab, currentcolor 10%, transparent);
     }
 
-    select:not(:disabled) option:disabled {
+    select:not(:disabled) > option:disabled,
+    select:not(:disabled) optgroup:not(:disabled) > option:disabled {
         color: color-mix(in oklab, currentcolor 50%, transparent);
     }
 
@@ -1393,6 +1527,10 @@ frame {
  * (`overflow-clip-margin: content-box`, which an author's margin moves out:
  * WPT css-overflow `overflow-clip-margin-svg`); in layout the overflow of a replaced
  * element is ignored (stylo_taffy). */
+svg|svg {
+    forced-color-adjust: none;
+}
+
 svg|svg:not(:root) {
     overflow: hidden;
     overflow-clip-margin: content-box;
@@ -1404,6 +1542,7 @@ svg|svg:not(:root) {
 svg|foreignObject {
     display: block;
     overflow: hidden;
+    forced-color-adjust: auto;
 }
 
 /* pyro: replaced content is cut at its content box unless the author makes its
@@ -1493,10 +1632,10 @@ title {
     display: none;
 }
 
-/* pyro: as Chromium's UA sheet, `area` is hidden like the elements above, without
- * `!important` (Gecko's), so a page can show it (`area { display: block }`). */
+/* pyro: `area` is `display: inline` (0x0 void element unless styled or given pseudo-elements;
+ * WPT html/semantics/interestfor `interestfor-pseudo-element-appearance`). */
 area {
-    display: none;
+    display: inline;
 }
 
 iframe:fullscreen {
@@ -1900,7 +2039,7 @@ button[interestfor] {
 }
 
 [interestfor]::interest-button {
-    display: none;
+    display: inline-block;
     vertical-align: middle;
     color: inherit;
     background-color: transparent;
@@ -1977,6 +2116,12 @@ menulist menuitem {
 
 menuitem a {
     display: none;
+}
+
+menulist > submenu > menuitem::picker-icon {
+    content: counter(fake-counter-name, disclosure-closed);
+    display: block;
+    margin-inline-start: auto;
 }
 
 /* pyro: MathML Core's user agent rules for fractions (MathML Core Appendix A; Chromium's

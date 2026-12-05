@@ -36,6 +36,11 @@ impl<'a, B: Brush> Line<'a, B> {
         &self.data.metrics
     }
 
+    /// pyro: total additional spacing added to this line by justified alignment.
+    pub fn justification_advance(&self) -> f32 {
+        self.data.justification.amount_per_opportunity * self.data.num_justification_opportunities as f32
+    }
+
     /// pyro: whether the line's paragraph is right-to-left: the layout's base direction, or
     /// under `unicode-bidi: plaintext` that of the paragraph the line is in.
     pub fn is_rtl(&self) -> bool {
@@ -254,6 +259,9 @@ pub struct LineMetrics {
     // content could hang past both the start and end edge. That would likely require splitting this
     // into two fields.
     pub hanging_advance: f32,
+
+    /// pyro: the portion of [`Self::hanging_advance`] that is hanging punctuation (`end_hang`).
+    pub hanging_punctuation: f32,
 
     /// pyro: the part of [`Self::hanging_advance`] that is collapsible white space (spaces, tabs
     /// and segment breaks of a collapsing `white-space`) at the line's very end. It is in no box,

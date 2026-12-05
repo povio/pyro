@@ -194,6 +194,8 @@ pub struct MediaEnvironment {
     pub reduced_motion: bool,
     /// pyro: `device-posture: folded` (the Device Posture automation); `continuous` otherwise.
     pub device_posture_folded: bool,
+    /// pyro: `forced-colors: active`.
+    pub forced_colors: bool,
 }
 
 /// Options used when constructing a [`BaseDocument`](crate::BaseDocument)

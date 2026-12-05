@@ -739,17 +739,182 @@ fn font_parent_line_height(c: &ContextData, parent_size: f64) -> f64 {
 /// referenced `<filter>` inside a link (`<a href>`) whose flood or lighting
 /// color takes `currentcolor` paints with a color that `:visited` may decide,
 /// which a page must not read back.
-fn canvas_filter(page: &PageDom, value: &str) -> (Option<pyro_canvas::CanvasFilter>, bool) {
+fn fetch_external_svg(page: &PageDom, url: &url::Url) -> Option<String> {
+    use pyro_net::{Destination, Request, ResponseEvent, ResponseKind};
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    let net_ref = page.net.borrow();
+    let net = net_ref.as_ref()?;
+    let net_url = pyro_net::Url::parse(url.as_str()).ok()?;
+    let mut request = Request::get(net_url, Destination::Image);
+    request.skip_interception = true;
+    request.frame_id = page.request_context().frame_id;
+    page.apply_request_defaults(&mut request);
+    let (tx, rx) = mpsc::channel();
+    let sink: pyro_net::ResponseSink = Box::new(move |event| {
+        let _ = tx.send(event);
+    });
+    let id = net.next_request_id();
+    crate::service_worker::route_blocking(page, net, id, request, sink);
+    let deadline = Instant::now() + Duration::from_secs(2);
+    let mut body = Vec::new();
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            net.cancel(id);
+            return None;
+        }
+        match rx.recv_timeout(remaining) {
+            Ok(ResponseEvent::Redirect { .. } | ResponseEvent::EarlyHints { .. }) => {}
+            Ok(ResponseEvent::Response(head)) => {
+                if !head.status.is_success() && !matches!(head.kind, ResponseKind::Opaque) {
+                    net.cancel(id);
+                    return None;
+                }
+            }
+            Ok(ResponseEvent::Data(chunk)) => {
+                if body.len() + chunk.len() > 4 * 1024 * 1024 {
+                    net.cancel(id);
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            Ok(ResponseEvent::Finished { .. }) => break,
+            Ok(ResponseEvent::Failed(_)) | Err(_) => return None,
+        }
+    }
+    String::from_utf8(body).ok()
+}
+
+fn extract_svg_filter_element(svg: &str, id: &str) -> Option<String> {
+    let mut search_from = 0usize;
+    while let Some(rel) = svg[search_from..].find("<filter") {
+        let start = search_from + rel;
+        let after = svg.as_bytes().get(start + 7).copied();
+        if !after.is_some_and(|b| b.is_ascii_whitespace() || b == b'>' || b == b'/') {
+            search_from = start + 7;
+            continue;
+        }
+        let Some(tag_end_rel) = svg[start..].find('>') else { break };
+        let open_tag = &svg[start..start + tag_end_rel + 1];
+        let has_id = open_tag.contains(&format!("id=\"{id}\"")) || open_tag.contains(&format!("id='{id}'"));
+        if !has_id {
+            search_from = start + tag_end_rel + 1;
+            continue;
+        }
+        if open_tag.ends_with("/>") {
+            return Some(open_tag.to_owned());
+        }
+        let mut depth = 1usize;
+        let mut cursor = start + tag_end_rel + 1;
+        while depth > 0 {
+            let next_open = svg[cursor..].find("<filter");
+            let next_close = svg[cursor..].find("</filter>");
+            match (next_open, next_close) {
+                (Some(o), Some(c)) if o < c => {
+                    let b = svg.as_bytes().get(cursor + o + 7).copied();
+                    if b.is_some_and(|ch| ch.is_ascii_whitespace() || ch == b'>' || ch == b'/') {
+                        depth += 1;
+                    }
+                    cursor += o + 7;
+                }
+                (_, Some(c)) => {
+                    depth -= 1;
+                    cursor += c + "</filter>".len();
+                }
+                _ => return None,
+            }
+        }
+        return Some(svg[start..cursor].to_owned());
+    }
+    None
+}
+
+fn resolve_filter_lh_rlh(input: &str, lh_px: f64, rlh_px: f64) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let is_num_start = bytes[i].is_ascii_digit()
+            || ((bytes[i] == b'.' || bytes[i] == b'-' || bytes[i] == b'+')
+                && i + 1 < bytes.len()
+                && (bytes[i + 1].is_ascii_digit() || (bytes[i + 1] == b'.' && i + 2 < bytes.len() && bytes[i + 2].is_ascii_digit())));
+        let prev_is_ident = i > 0 && (bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'-' || bytes[i - 1] == b'_' || bytes[i - 1] == b'#');
+        if is_num_start && !prev_is_ident {
+            let num_start = i;
+            if bytes[i] == b'-' || bytes[i] == b'+' {
+                i += 1;
+            }
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && bytes[i] == b'.' {
+                i += 1;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+            }
+            if let Ok(num) = input[num_start..i].parse::<f64>() {
+                let rest = &input[i..];
+                let unit = if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case("rlh") {
+                    Some((3, rlh_px))
+                } else if rest.len() >= 2 && rest[..2].eq_ignore_ascii_case("lh") {
+                    Some((2, lh_px))
+                } else {
+                    None
+                };
+                if let Some((ulen, factor)) = unit {
+                    let after = i + ulen;
+                    let ident_continues = after < bytes.len() && (bytes[after].is_ascii_alphanumeric() || bytes[after] == b'-' || bytes[after] == b'_');
+                    if !ident_continues {
+                        use std::fmt::Write;
+                        let _ = write!(out, "{}px", num * factor);
+                        i = after;
+                        continue;
+                    }
+                }
+            }
+            out.push_str(&input[num_start..i]);
+        } else {
+            let ch = input[i..].chars().next().unwrap();
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+    }
+    out
+}
+
+fn root_line_height(page: &PageDom) -> f64 {
+    let Ok(Some(root)) = page.dom.borrow().document_element(page.document()) else { return 16.0 * 1.2 };
+    let dom = page.dom.borrow();
+    if let Some(layout) = page.try_layout() {
+        let lh = layout.computed_style_value(&dom, root, "line-height");
+        if let Some(px) = lh.strip_suffix("px").and_then(|n| n.parse::<f64>().ok()).filter(|n| n.is_finite() && *n >= 0.0) {
+            return px;
+        }
+        let fs = layout.computed_style_value(&dom, root, "font-size");
+        if let Some(px) = fs.strip_suffix("px").and_then(|n| n.parse::<f64>().ok()).filter(|n| n.is_finite() && *n >= 0.0) {
+            return px * 1.2;
+        }
+    }
+    16.0 * 1.2
+}
+
+fn canvas_filter(page: &PageDom, value: &str, lh_px: f64, rlh_px: f64) -> (Option<pyro_canvas::CanvasFilter>, bool) {
     let trimmed = value.trim();
     if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("none") {
         return (None, false);
     }
     let mut taints = false;
-    let dom = page.dom.borrow();
-    let doc = page.document();
     let mut defs = String::new();
     let mut normalized = String::with_capacity(trimmed.len());
     let mut rest = trimmed;
+    let base_url = {
+        let dom = page.dom.borrow();
+        let doc = page.document();
+        dom.document_base_url(doc).ok().and_then(|s| url::Url::parse(&s).ok())
+    };
     while let Some(at) = rest.find("url(") {
         normalized.push_str(&rest[..at]);
         let after = &rest[at + 4..];
@@ -760,6 +925,8 @@ fn canvas_filter(page: &PageDom, value: &str) -> (Option<pyro_canvas::CanvasFilt
         };
         let reference = after[..end].trim().trim_matches(|c| c == '"' || c == '\'');
         if let Some(id) = reference.strip_prefix('#') {
+            let dom = page.dom.borrow();
+            let doc = page.document();
             if let Some(el) = dom.get_element_by_id(doc, id).ok().flatten() {
                 if let Ok(markup) = dom.xml_serialize(el) {
                     taints |= visited_dependent_filter(&dom, el, &markup);
@@ -770,14 +937,41 @@ fn canvas_filter(page: &PageDom, value: &str) -> (Option<pyro_canvas::CanvasFilt
             normalized.push_str("url(#");
             normalized.push_str(id);
             normalized.push(')');
+        } else if let Some((doc_part, id)) = reference.split_once('#') {
+            if !doc_part.is_empty() && !id.is_empty() {
+                if let Some(resolved) = base_url.as_ref().and_then(|b| b.join(doc_part).ok()) {
+                    if base_url.as_ref().is_some_and(|b| resolved.origin() != b.origin()) {
+                        taints = true;
+                    }
+                    if let Some(svg_text) = fetch_external_svg(page, &resolved) {
+                        if let Some(filter_markup) = extract_svg_filter_element(&svg_text, id) {
+                            defs.push_str(&filter_markup);
+                            normalized.push_str("url(#");
+                            normalized.push_str(id);
+                            normalized.push(')');
+                        } else {
+                            normalized.push_str(&rest[at..at + 4 + end + 1]);
+                        }
+                    } else {
+                        normalized.push_str(&rest[at..at + 4 + end + 1]);
+                    }
+                } else {
+                    normalized.push_str(&rest[at..at + 4 + end + 1]);
+                }
+            } else {
+                normalized.push_str(&rest[at..at + 4 + end + 1]);
+            }
         } else {
             normalized.push_str(&rest[at..at + 4 + end + 1]);
         }
         rest = &after[end + 1..];
     }
     normalized.push_str(rest);
+    let defs = resolve_filter_lh_rlh(&defs, lh_px, rlh_px);
+    let dom = page.dom.borrow();
+    let doc = page.document();
     let Some(data) = dom.document_data(doc).ok() else { return (None, taints) };
-    let resolved = resolve_filter_system_colors(&normalized);
+    let resolved = resolve_filter_system_colors(&resolve_filter_lh_rlh(&normalized, lh_px, rlh_px));
     let spec = pyro_canvas::CanvasFilter {
         page: data.raster_budget.clone(),
         value: resolved,
@@ -882,11 +1076,13 @@ fn css_filter(c: &ContextData, value: &str) -> Option<(Option<pyro_canvas::Canva
     {
         return None;
     }
+    let lh_px = c.state.borrow().font.size * 1.2;
+    let rlh_px = root_line_height(&c.page);
     if matches!(c.target, Target::PaintWorklet { .. }) {
         let resolved = resolve_paint_worklet_filter_lengths(value);
-        return Some(canvas_filter(&c.page, &resolved));
+        return Some(canvas_filter(&c.page, &resolved, lh_px, rlh_px));
     }
-    Some(canvas_filter(&c.page, value))
+    Some(canvas_filter(&c.page, value, lh_px, rlh_px))
 }
 
 /// pyro: resolves CSS length units in a PaintRenderingContext2D `filter` string to `px`
@@ -1586,12 +1782,12 @@ fn image_source(
                     };
                     src_oriented && dst_oriented
                 };
-                // pyro: an SVG image's size is its natural size, whatever its bitmap's (rasterized
-                // no larger than a fixed number of pixels): the source rectangle maps onto it.
+                // pyro: an SVG image's size (and any image with `Content-DPR` / pixel density)
+                // is its natural size, whatever its bitmap's: the source rectangle maps onto it.
                 let natural = source_page
-                    .image_is_svg(n.id)
-                    .then(|| source_page.dom.borrow().natural_size(n.id))
-                    .flatten()
+                    .dom
+                    .borrow()
+                    .natural_size(n.id)
                     .filter(|(w, h)| *w >= 1.0 && *h >= 1.0);
                 if !color_space_conversion {
                     return Ok(source_page.image_pixmap_raw(n.id, from_image).map(|(pixmap, clean)| ImageHandle {
