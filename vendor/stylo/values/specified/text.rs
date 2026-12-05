@@ -13,8 +13,8 @@ use crate::values::computed::text::TextEmphasisStyle as ComputedTextEmphasisStyl
 use crate::values::computed::{Context, ToComputedValue};
 use crate::values::generics::NumberOrAuto;
 use crate::values::generics::text::{
-    GenericHyphenateLimitChars, GenericInitialLetter, GenericTextDecorationInset,
-    GenericTextDecorationLength, GenericTextIndent,
+    GenericHyphenateLimitChars, GenericHyphenateLimitLines, GenericInitialLetter,
+    GenericTextDecorationInset, GenericTextDecorationLength, GenericTextIndent,
 };
 use crate::values::specified::length::{Length, LengthPercentage};
 use crate::values::specified::{AllowQuirks, Integer, Number};
@@ -137,6 +137,18 @@ pub enum HyphenateCharacter {
     Auto,
     /// `<string>`
     String(crate::OwnedStr),
+}
+
+/// A value for the `hyphenate-limit-lines` property.
+pub type HyphenateLimitLines = GenericHyphenateLimitLines<Integer>;
+
+impl Parse for HyphenateLimitLines {
+    fn parse(context: &ParserContext, input: &mut Parser) -> Result<Self, ParseError> {
+        if input.try_parse(|i| i.expect_ident_matching("no-limit")).is_ok() {
+            return Ok(Self::NoLimit);
+        }
+        Ok(Self::Number(Integer::parse_non_negative(context, input)?))
+    }
 }
 
 /// A value for the `hyphenate-limit-chars` property.

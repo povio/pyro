@@ -275,10 +275,16 @@ impl<B: Brush> Layout<B> {
                 }
                 LayoutItemKind::TextRun => {
                     let slice = data.shaped_text.run_slice(item.index as u32);
-                    let cluster = slice.shaped_clusters().first()?;
-                    let character = slice.characters_in(cluster.chars_range()).first()?;
-                    let ch = text.get(character.text_byte_start as usize..)?.chars().next()?;
-                    return hangs(ch).then_some(cluster.advance);
+                    for cluster in slice.shaped_clusters() {
+                        if cluster.advance == 0.0 && cluster.whitespace() != parley_engine::shape::Whitespace::None {
+                            continue;
+                        }
+                        let Some(character) = slice.characters_in(cluster.chars_range()).first() else {
+                            return None;
+                        };
+                        let ch = text.get(character.text_byte_start as usize..)?.chars().next()?;
+                        return hangs(ch).then_some(cluster.advance);
+                    }
                 }
             }
         }

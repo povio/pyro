@@ -744,6 +744,8 @@ pub struct BreakerState {
     /// pyro: the last opportunities inside 1, 2 and 3 or more `wrap-inside: avoid` boxes, which
     /// a line takes only without one in fewer of them (`TextStyle::wrap_avoid_depth`).
     avoid_boundaries: [Option<PrevBoundaryState>; 3],
+    /// pyro: consecutive lines that ended with a hyphenation break (`hyphenate-limit-lines`).
+    consecutive_hyphens: u32,
 }
 
 impl Default for BreakerState {
@@ -762,6 +764,7 @@ impl Default for BreakerState {
             line_max_height: f32::MAX,
             wrap_limit: f32::INFINITY,
             wrap_reduction: 0.0,
+            consecutive_hyphens: 0,
             line: LineState::default(),
             contributed: Vec::new(),
             subtrees: SubtreeHistory::default(),
@@ -829,19 +832,27 @@ impl BreakerState {
         };
         if let Some((cluster, keep, shy_style)) = shy_at {
             use crate::style::SoftHyphen;
+            let limit_reached = data.styles[shy_style as usize]
+                .hyphenate_limit_lines
+                .is_some_and(|limit| self.consecutive_hyphens >= limit);
             let run = data.shaped_text.runs().get(self.run_idx);
             let font_hyphen = || run.and_then(|run| run.hyphen);
             let rtl = run.is_some_and(|run| run.bidi_level.is_rtl());
             let replacement = data.replacements.iter().position(|entry| (entry.0, entry.1) == (shy_style, rtl));
-            let glyph = match data.styles[shy_style as usize].soft_hyphen {
-                SoftHyphen::Auto => font_hyphen(),
-                SoftHyphen::Char(_) | SoftHyphen::Chars(_) => {
-                    replacement.map(|index| (0, data.replacements[index].2.full_width()))
-                }
-                SoftHyphen::Hidden => None,
-                SoftHyphen::NoBreak => {
-                    self.line.no_break_after = true;
-                    None
+            let glyph = if limit_reached {
+                self.line.no_break_after = true;
+                None
+            } else {
+                match data.styles[shy_style as usize].soft_hyphen {
+                    SoftHyphen::Auto => font_hyphen(),
+                    SoftHyphen::Char(_) | SoftHyphen::Chars(_) => {
+                        replacement.map(|index| (0, data.replacements[index].2.full_width()))
+                    }
+                    SoftHyphen::Hidden => None,
+                    SoftHyphen::NoBreak => {
+                        self.line.no_break_after = true;
+                        None
+                    }
                 }
             };
             let form = data.broken_forms.iter().position(|part| {
@@ -1593,6 +1604,11 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                 self.state.line.x += shy.advance;
             }
         }
+        if shy.is_some() {
+            self.state.consecutive_hyphens += 1;
+        } else {
+            self.state.consecutive_hyphens = 0;
+        }
         // pyro: the line's tabs take the advances that reach their stops.
         if !self.state.line.tabs.is_empty() {
             let shaped = self.layout.data.shaped_text_mut();
@@ -1909,7 +1925,8 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                         InlineBoxKind::SpanEnd => {
                             let (index, width) = (item.index, inline_box.width);
                             let next_x = self.state.line.x + width;
-                            if next_x > fit_advance + FIT_TOLERANCE
+                            let hang_deduct = if width == 0.0 { self.state.line.end_hang } else { 0.0 };
+                            if next_x - hang_deduct > fit_advance + FIT_TOLERANCE
                                 && let Some(prev) = self.state.prev_boundary.take()
                             {
                                 self.state.reset_to(prev);
@@ -1920,6 +1937,9 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                 );
                             }
                             self.append_layout_inline_box(index, next_x);
+                            if width > 0.0 {
+                                self.state.line.end_hang = 0.0;
+                            }
                             self.state.line.after_span_start = false;
                             continue;
                         }
@@ -3035,6 +3055,7 @@ fn commit_line<B: Brush>(
             indent: line_indent,
             advance: line_advance,
             hanging_advance: hanging_advance + state.end_hang,
+            hanging_punctuation: state.end_hang,
             collapsed_advance,
             ..Default::default()
         },

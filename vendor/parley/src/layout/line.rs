@@ -255,6 +255,9 @@ pub struct LineMetrics {
     // into two fields.
     pub hanging_advance: f32,
 
+    /// pyro: the portion of [`Self::hanging_advance`] that is hanging punctuation (`end_hang`).
+    pub hanging_punctuation: f32,
+
     /// pyro: the part of [`Self::hanging_advance`] that is collapsible white space (spaces, tabs
     /// and segment breaks of a collapsing `white-space`) at the line's very end. It is in no box,
     /// as browsers remove it; preserved white space and ideographic spaces that hang are content

@@ -112,14 +112,14 @@ pub(crate) fn apply<B: Brush>(
                 if allowed(style) && allowed(last_style) {
                     if !before_rtl {
                         let before_style = &styles[characters[clusters[before_index as usize].chars_range().start as usize].style_index as usize];
-                        spaces.push((before_index, before_style.font_size / 8.0, true));
+                        spaces.push((before_index, before_style.font_size * before_style.text_autospace_size, true));
                     } else if !rtl {
                         // The right edge of the right-to-left text before: its first cluster.
                         let mut start = position - 1;
                         while start > 0 && order[start - 1].1 {
                             start -= 1;
                         }
-                        spaces.push((order[start].0, style.font_size / 8.0, false));
+                        spaces.push((order[start].0, style.font_size * style.text_autospace_size, false));
                     }
                 }
             }

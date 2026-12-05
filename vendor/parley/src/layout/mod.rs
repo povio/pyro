@@ -77,6 +77,8 @@ pub struct Style<B: Brush> {
     pub(crate) hanging_punctuation: u8,
     /// pyro: what a soft hyphen of this style does at the end of a line.
     pub(crate) soft_hyphen: crate::style::SoftHyphen,
+    /// pyro: maximum consecutive hyphenated lines (`hyphenate-limit-lines`).
+    pub(crate) hyphenate_limit_lines: Option<u32>,
     /// pyro: which fullwidth punctuation of this style is set half-width at line edges.
     pub(crate) text_spacing_trim: crate::style::TextSpacingTrim,
     /// pyro: upright glyphs in a vertical line (`text-orientation: upright` on this span).

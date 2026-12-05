@@ -572,6 +572,111 @@ fn word_space_char(style: &style::properties::ComputedValues) -> Option<char> {
     }
 }
 
+/// pyro: the virtual word separator CSS Text 4 `word-space-transform: auto-phrase` inserts at
+/// detected word/phrase boundaries, if `auto-phrase` is enabled.
+fn phrase_space_char(style: &style::properties::ComputedValues) -> Option<char> {
+    use style::values::computed::WordSpaceTransform as W;
+    let value = style.get_inherited_text().word_space_transform;
+    if !value.contains(W::AUTO_PHRASE) {
+        return None;
+    }
+    let lang = style.get_font()._x_lang.0.as_str();
+    let primary = lang.split(['-', '_']).next().unwrap_or("");
+    if !matches!(
+        primary.to_ascii_lowercase().as_str(),
+        "ja" | "th" | "zh" | "lo" | "km" | "my" | "yue" | "wuu" | "nan" | "hak" | "cmn"
+    ) {
+        return None;
+    }
+    Some(word_space_char(style).unwrap_or('\u{200B}'))
+}
+
+fn is_phrase_char(c: char) -> bool {
+    let cp = c as u32;
+    matches!(
+        cp,
+        0x0E00..=0x0E7F   // Thai
+        | 0x0E80..=0x0EFF // Lao
+        | 0x1000..=0x109F // Myanmar
+        | 0x1780..=0x17FF // Khmer
+        | 0x3041..=0x309F // Hiragana
+        | 0x30A1..=0x30FF // Katakana
+        | 0x3400..=0x4DBF // CJK Ext A
+        | 0x4E00..=0x9FFF // CJK Unified Ideographs
+        | 0xF900..=0xFAFF // CJK Compatibility Ideographs
+        | 0x20000..=0x3FFFD // CJK Ext B+
+    )
+}
+
+fn is_hiragana(c: char) -> bool {
+    matches!(c as u32, 0x3041..=0x309F)
+}
+
+/// pyro: whether a `WordSegmenter` boundary between `prev` and `next` should receive a virtual
+/// word separator under `word-space-transform: auto-phrase`.
+fn is_phrase_boundary(prev: char, next: char) -> bool {
+    if !is_phrase_char(prev) || !is_phrase_char(next) {
+        return false;
+    }
+    // In Japanese, avoid breaking between a stem and trailing hiragana inflections/particles
+    // when both sides are kana, or before hiragana particles when kanji precedes.
+    let prev_jp = is_hiragana(prev) || matches!(prev as u32, 0x30A1..=0x30FF);
+    let next_jp = is_hiragana(next);
+    if next_jp && (prev_jp || matches!(prev as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x3FFFD)) {
+        return false;
+    }
+    true
+}
+
+/// pyro: byte offsets in `text` (in `1..=text.len()`) where `auto-phrase` inserts a separator,
+/// given `before` and `after` context from adjacent inline nodes.
+fn phrase_boundaries(before: &str, text: &str, after: &str) -> Vec<usize> {
+    if !text.chars().any(is_phrase_char) && !(before.chars().any(is_phrase_char) && after.chars().any(is_phrase_char)) {
+        return Vec::new();
+    }
+    let context = format!("{before}{text}{after}");
+    let segmenter = icu_segmenter::WordSegmenter::new_auto(Default::default());
+    let start = before.len();
+    let end = start + text.len();
+    let mut out = Vec::new();
+    for pos in segmenter.segment_str(&context) {
+        if pos <= start || pos > end || pos == context.len() {
+            continue;
+        }
+        let Some(prev) = context[..pos].chars().next_back() else { continue };
+        let Some(next) = context[pos..].chars().next() else { continue };
+        if is_phrase_boundary(prev, next) {
+            out.push(pos - start);
+        }
+    }
+    out
+}
+
+fn insert_phrase_spaces<'a>(
+    before: &str,
+    text: &'a str,
+    after: &str,
+    space: char,
+    insert_at_end: bool,
+) -> std::borrow::Cow<'a, str> {
+    let mut points = phrase_boundaries(before, text, after);
+    if !insert_at_end {
+        points.retain(|&p| p < text.len());
+    }
+    if points.is_empty() {
+        return std::borrow::Cow::Borrowed(text);
+    }
+    let mut out = String::with_capacity(text.len() + points.len() * space.len_utf8());
+    let mut last = 0;
+    for at in points {
+        out.push_str(&text[last..at]);
+        out.push(space);
+        last = at;
+    }
+    out.push_str(&text[last..]);
+    std::borrow::Cow::Owned(out)
+}
+
 /// pyro: next node in tree order within `root_id`.
 fn next_in_inline_root(
     nodes: &crate::NodeTree,
@@ -2292,6 +2397,20 @@ fn build_inline_layout_with(
                                 bidi_scan.open_controls.pop();
                             }
                             builder.pop_style_span();
+                            if has_next_inline_sibling(nodes, node_id)
+                                && let Some(parent_style) = node.parent.and_then(|p| nodes.get(p)?.primary_styles())
+                                && let Some(space) = phrase_space_char(&parent_style)
+                            {
+                                let before = text_before(builder.text(), is_phrase_char);
+                                let after = text_after(nodes, node_id, is_phrase_char);
+                                if !before.is_empty()
+                                    && !after.is_empty()
+                                    && phrase_boundaries("", &before, &after).contains(&before.len())
+                                {
+                                    let mut buf = [0u8; 4];
+                                    builder.push_text(space.encode_utf8(&mut buf));
+                                }
+                            }
                             if trim.contains(WhiteSpaceTrim::DISCARD_AFTER) {
                                 builder.discard_next_whitespace();
                             }
@@ -2530,6 +2649,16 @@ fn build_inline_layout_with(
                             text_transformer.transform(&data.content, parent_text_transform, builder);
                         let before = if hyphenates { word_before(builder.text()) } else { String::new() };
                         let text = hyphenate(&before, text);
+                        let text: std::borrow::Cow<'_, str> = if let Some(space) = parent_style.as_ref().and_then(|s| phrase_space_char(s)) {
+                            let p_before = text_before(builder.text(), is_phrase_char);
+                            let p_after = text_after(nodes, node_id, is_phrase_char);
+                            let insert_at_end = has_next_inline_sibling(nodes, node_id);
+                            insert_phrase_spaces(&p_before, &text, &p_after, space, insert_at_end)
+                                .into_owned()
+                                .into()
+                        } else {
+                            text.into()
+                        };
                         let discard = parent_style.as_ref().is_some_and(|s| {
                             s.get_inherited_text().white_space_collapse
                                 == style::computed_values::white_space_collapse::T::Discard
@@ -3421,13 +3550,17 @@ pub(crate) fn line_end_ellipsis(style: &style::properties::ComputedValues, clips
 /// pyro: the end of the word that the built text ends in (its letters, marks and soft hyphens,
 /// across invisible formatting), for `hyphens: auto`.
 fn word_before(text: &str) -> String {
-    use crate::layout::hyphenate::{is_invisible, is_word_char};
+    text_before(text, crate::layout::hyphenate::is_word_char)
+}
+
+fn text_before(text: &str, keep: fn(char) -> bool) -> String {
+    use crate::layout::hyphenate::is_invisible;
     let mut chars: Vec<char> = Vec::new();
     for c in text.chars().rev() {
         if is_invisible(c) {
             continue;
         }
-        if !is_word_char(c) || chars.len() >= 64 {
+        if !keep(c) || chars.len() >= 64 {
             break;
         }
         chars.push(c);
@@ -3435,24 +3568,43 @@ fn word_before(text: &str) -> String {
     chars.iter().rev().collect()
 }
 
+fn inline_continues(nodes: &crate::NodeTree, id: NodeId) -> bool {
+    use style::values::specified::box_::{DisplayInside, DisplayOutside};
+    nodes.get(id).and_then(|node| node.primary_styles()).is_some_and(|style| {
+        let display = style.get_box().display;
+        matches!(
+            (display.outside(), display.inside()),
+            (DisplayOutside::Inline, DisplayInside::Flow) | (DisplayOutside::None, DisplayInside::Contents)
+        ) && !style.clone_position().is_absolutely_positioned()
+            && !style.clone_float().is_floating()
+    })
+}
+
+/// Whether `node_id` has a following sibling in an inline parent (so the parent does not close
+/// immediately after `node_id`).
+fn has_next_inline_sibling(nodes: &crate::NodeTree, node_id: NodeId) -> bool {
+    let Some(node) = nodes.get(node_id) else { return false };
+    let Some(parent_id) = node.parent else { return false };
+    let Some(parent) = nodes.get(parent_id) else { return false };
+    if !inline_continues(nodes, parent_id) {
+        return true;
+    }
+    if let Some(pos) = parent.children.iter().position(|&c| c == node_id) {
+        return pos + 1 < parent.children.len() || parent.after().is_some();
+    }
+    parent.before() == Some(node_id) && (!parent.children.is_empty() || parent.after().is_some())
+}
+
 /// pyro: the start of the word that goes on after the text node `node_id`, in the text of the
 /// inline content that follows it (out-of-flow boxes and hidden elements passed over, atomic
 /// inlines, `<br>` and blocks ending it), for `hyphens: auto`.
 fn word_after(nodes: &crate::NodeTree, node_id: NodeId) -> String {
-    use crate::layout::hyphenate::{is_invisible, is_word_char};
-    use style::values::specified::box_::{DisplayInside, DisplayOutside};
+    text_after(nodes, node_id, crate::layout::hyphenate::is_word_char)
+}
+
+fn text_after(nodes: &crate::NodeTree, node_id: NodeId, keep: fn(char) -> bool) -> String {
+    use crate::layout::hyphenate::is_invisible;
     let mut out = String::new();
-    // Whether an element's content continues the inline content: an inline or contents element.
-    let continues = |id: NodeId| {
-        nodes.get(id).and_then(|node| node.primary_styles()).is_some_and(|style| {
-            let display = style.get_box().display;
-            matches!(
-                (display.outside(), display.inside()),
-                (DisplayOutside::Inline, DisplayInside::Flow) | (DisplayOutside::None, DisplayInside::Contents)
-            ) && !style.clone_position().is_absolutely_positioned()
-                && !style.clone_float().is_floating()
-        })
-    };
     let passed_over = |id: NodeId| {
         nodes.get(id).and_then(|node| node.primary_styles()).is_some_and(|style| {
             let display = style.get_box().display;
@@ -3471,7 +3623,7 @@ fn word_after(nodes: &crate::NodeTree, node_id: NodeId) -> String {
             if let Some(&sibling) = siblings.get(index + 1) {
                 return Some(sibling);
             }
-            if !continues(parent) {
+            if !inline_continues(nodes, parent) {
                 return None;
             }
             id = parent;
@@ -3486,7 +3638,7 @@ fn word_after(nodes: &crate::NodeTree, node_id: NodeId) -> String {
                     if is_invisible(c) {
                         continue;
                     }
-                    if !is_word_char(c) || out.len() >= 64 {
+                    if !keep(c) || out.len() >= 64 {
                         return out;
                     }
                     out.push(c);
@@ -3496,7 +3648,7 @@ fn word_after(nodes: &crate::NodeTree, node_id: NodeId) -> String {
             crate::node::NodeData::Element(element) => {
                 if passed_over(id) {
                     current = next(id);
-                } else if continues(id) && !element.name.local.eq_str_ignore_ascii_case("br") {
+                } else if inline_continues(nodes, id) && !element.name.local.eq_str_ignore_ascii_case("br") {
                     current = match node.children.first() {
                         Some(&child) => Some(child),
                         None => next(id),
