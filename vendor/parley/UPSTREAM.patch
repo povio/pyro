@@ -359,7 +359,7 @@ index 0000000..4d84328
 +    }
 +}
 diff --git a/src/builder.rs b/src/builder.rs
-index 4d5dcf2..23f678d 100644
+index 4d5dcf2..c71ee50 100644
 --- a/src/builder.rs
 +++ b/src/builder.rs
 @@ -35,6 +35,11 @@ impl BuilderOptions<'_> {
@@ -484,15 +484,19 @@ index 4d5dcf2..23f678d 100644
          }
  
          // TODO: arrange type better here to factor out the index
-@@ -297,7 +363,27 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
+@@ -297,7 +363,31 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
              inline_box,
              parent_style_index,
              baseline_offset: 0.,
 +            glued_before: false,
 +            glued_after: false,
          });
-+        if matches!(kind, InlineBoxKind::SpanStart | InlineBoxKind::SpanEnd) {
-+            // pyro: white space pending before a span's edge goes before the edge if it is kept.
++        if matches!(
++            kind,
++            InlineBoxKind::SpanStart | InlineBoxKind::SpanEnd | InlineBoxKind::OutOfFlow
++        ) {
++            // pyro: white space pending before a span's edge (or an out-of-flow box's static
++            // position) goes before it if it is kept.
 +            let box_index = self.lcx.inline_boxes.len() - 1;
 +            self.lcx.tree_style_builder.pushed_span_edge(box_index);
 +        }
@@ -512,7 +516,7 @@ index 4d5dcf2..23f678d 100644
      }
  
      /// Sets the paragraph's base direction.
-@@ -315,12 +401,9 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
+@@ -315,12 +405,9 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
      }
  
      #[inline]
@@ -527,7 +531,7 @@ index 4d5dcf2..23f678d 100644
  
          // Call generic layout builder method
          build_into_layout(layout, &text, self.lcx, self.fcx, self.options);
-@@ -334,6 +417,22 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
+@@ -334,6 +421,22 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
          let text = self.build_into(&mut layout);
          (layout, text)
      }
@@ -550,7 +554,7 @@ index 4d5dcf2..23f678d 100644
  }
  
  fn build_into_layout<B: Brush>(
-@@ -355,6 +454,48 @@ fn build_into_layout<B: Brush>(
+@@ -355,6 +458,48 @@ fn build_into_layout<B: Brush>(
          "at least one style run is required"
      );
  
@@ -599,7 +603,7 @@ index 4d5dcf2..23f678d 100644
      crate::analysis::analyze_text(
          lcx,
          text,
-@@ -366,6 +507,7 @@ fn build_into_layout<B: Brush>(
+@@ -366,6 +511,7 @@ fn build_into_layout<B: Brush>(
      layout.data.scale = options.scale;
      layout.data.quantize = options.quantize;
      layout.data.base_level = lcx.analysis.paragraph_level();
@@ -607,7 +611,7 @@ index 4d5dcf2..23f678d 100644
      layout.data.text_len = text.len();
  
      // Characters not covered by any style run (e.g. the space substituted for empty text during
-@@ -386,13 +528,40 @@ fn build_into_layout<B: Brush>(
+@@ -386,13 +532,40 @@ fn build_into_layout<B: Brush>(
          .data
          .styles
          .extend(lcx.style_table.iter().map(|s| s.as_layout_style()));
@@ -649,7 +653,7 @@ index 4d5dcf2..23f678d 100644
  
      {
          super::shape::shape_text(
-@@ -406,6 +575,7 @@ fn build_into_layout<B: Brush>(
+@@ -406,6 +579,7 @@ fn build_into_layout<B: Brush>(
              text,
              layout,
              &lcx.analysis_data_sources,
@@ -657,7 +661,7 @@ index 4d5dcf2..23f678d 100644
          );
      }
  
-@@ -415,13 +585,162 @@ fn build_into_layout<B: Brush>(
+@@ -415,13 +589,162 @@ fn build_into_layout<B: Brush>(
          fcx,
          &lcx.style_table,
          &layout.data.shaped_text,
