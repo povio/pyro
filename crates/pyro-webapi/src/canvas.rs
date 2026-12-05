@@ -248,6 +248,21 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<Object<'s>> {
         crate::webxr::webgl_context(s, &page, a.get(0), a.get(1).to_bool(), a.get(2))
     })?;
     natives.set_atom("offscreenWebGLContext", offscreen_webgl.value())?;
+    let transfer_webgl = s.function("transferWebGL", |s, _this, a| {
+        let page = crate::target::page_of(s)?;
+        let (w, h) = (size_u32(a.get(1).to_number()?), size_u32(a.get(2).to_number()?));
+        let pixmap = match crate::webxr::webgl_transfer(s, &page, a.get(0)) {
+            Ok(pixels) => match crate::encoding::buffer_source_bytes(s, pixels) {
+                Ok(Some(bytes)) if bytes.len() == (w as usize) * (h as usize) * 4 => {
+                    pyro_canvas::pixmap_from_straight(bytes, w, h).and_then(Bitmap::new)
+                }
+                _ => None,
+            },
+            _ => None,
+        };
+        bitmap_triple(s, ImageHandle { pixmap, width: w, height: h, clean: true, space: Space::Srgb, unoriented: None, float_pixels: None, svg_bytes: None })
+    })?;
+    natives.set_atom("transferWebGL", transfer_webgl.value())?;
     // offscreenElementImageSize(placeholder or null, elementImage or element): HTML-in-Canvas
     // `OffscreenCanvas.getElementImageDefaultSize`.
     let element_size = s.function("offscreenElementImageSize", |s, _this, a| {

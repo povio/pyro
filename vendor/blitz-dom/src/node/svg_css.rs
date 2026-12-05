@@ -881,7 +881,7 @@ fn local_urls(value: &str) -> String {
     while let Some(start) = rest.find("url(") {
         out.push_str(&rest[..start]);
         let after = &rest[start + 4..];
-        let Some(end) = after.find(')') else {
+        let Some(end) = super::svg::find_url_closing_paren(after) else {
             out.push_str(&rest[start..]);
             return out;
         };
@@ -899,6 +899,20 @@ fn local_urls(value: &str) -> String {
     }
     out.push_str(rest);
     out
+}
+
+/// Returns the fallback `<paint>` after an unresolved external `url(...)` value
+/// (e.g. `url('http://.../resources.svg#g') green` -> `Some("green")`).
+fn paint_fallback_after_external_url(value: &str) -> Option<String> {
+    let trimmed = value.trim();
+    let after = trimmed.strip_prefix("url(")?;
+    let end = super::svg::find_url_closing_paren(after)?;
+    let inner = after[..end].trim().trim_matches(|c| c == '"' || c == '\'').trim();
+    if inner.starts_with('#') {
+        return None;
+    }
+    let fallback = after[end + 1..].trim();
+    (!fallback.is_empty()).then(|| fallback.to_string())
 }
 
 /// The byte offset in `content` of the UTF-16 offset `utf16` (the end past its end).
@@ -1965,7 +1979,11 @@ impl<'a> Writer<'a> {
             NodeData::Text(data) => {
                 // pyro (SECURITY): no style sheet text in a source without filters
                 // (`svg_source_without_filters`): a rule's `!important` filter would beat the writer's.
-                if NO_FILTERS.with(|flag| flag.get())
+                // Also omit `<style>` text whenever Stylo's guard is active (`self.guard.is_some()`),
+                // because the page's cascade (including these rules) is already written onto every
+                // element's `style` attribute; keeping `<style>` would let `usvg` re-apply root
+                // `transform` / `filter` rules on `<svg>` a second time (WPT `non-scaling-stroke-004`).
+                if (NO_FILTERS.with(|flag| flag.get()) || self.guard.is_some())
                     && node
                         .parent
                         .and_then(|parent| node.tree()[parent].element_data())
@@ -2993,6 +3011,75 @@ impl<'a> Writer<'a> {
         if let Some(clip) = &marker_clip {
             let _ = write!(self.out, "<g clip-path=\"url(#{clip})\">");
         }
+        let marker_filter = if expand_markers.is_some() {
+            let f = match rewrites.iter().find(|r| r.name == "filter") {
+                Some(r) => r.value.clone(),
+                None => data.attr(markup5ever::LocalName::from("filter")).map(str::to_string),
+            };
+            if let Some(val) = f.filter(|v| !v.trim().eq_ignore_ascii_case("none")) {
+                rewrites.retain(|r| r.name != "filter");
+                rewrites.push(Rewrite { name: "filter", value: None, in_style: true });
+                let in_style = !nested_parentheses(&val);
+                if in_style {
+                    self.out.push_str("<g style=\"filter:");
+                    encode_quoted_attribute_to_string(&val, &mut self.out);
+                    self.out.push_str(";\">");
+                } else {
+                    self.out.push_str("<g filter=\"");
+                    encode_quoted_attribute_to_string(&val, &mut self.out);
+                    self.out.push_str("\">");
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        let in_clip_path = {
+            let mut cur = node.parent;
+            let mut found = false;
+            while let Some(pid) = cur {
+                let p = &node.tree()[pid];
+                if let Some(pe) = p.element_data()
+                    && pe.name.ns == ns!(svg)
+                    && &*pe.name.local == "clipPath"
+                {
+                    found = true;
+                    break;
+                }
+                cur = p.parent;
+            }
+            found
+        };
+        let use_transform = if is_svg && !is_root && orig_tag == "use" && !expand_use_shadow && !in_clip_path {
+            let tr = match rewrites.iter().find(|r| r.name == "transform") {
+                Some(r) => r.value.as_ref().map(|v| (v.clone(), r.in_style)),
+                None => data
+                    .attr(local_name!("transform"))
+                    .filter(|v| is_transform_list(v))
+                    .map(|v| (v.to_string(), false)),
+            };
+            if let Some((val, in_style)) = tr {
+                rewrites.retain(|r| !matches!(r.name, "transform" | "transform-origin"));
+                rewrites.push(Rewrite { name: "transform", value: None, in_style: false });
+                rewrites.push(Rewrite { name: "transform-origin", value: None, in_style: false });
+                if in_style {
+                    self.out.push_str("<g style=\"transform:");
+                    encode_quoted_attribute_to_string(&val, &mut self.out);
+                    self.out.push_str(";transform-origin:0 0;\">");
+                } else {
+                    self.out.push_str("<g transform=\"");
+                    encode_quoted_attribute_to_string(&val, &mut self.out);
+                    self.out.push_str("\">");
+                }
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
         if let Some(ops) = &backdrop_filter {
             let id = self.new_id("backdrop");
             let _ = write!(self.out, "<g id=\"__pyro_backdrop_{ops}_{}\">", &id["__pyro_backdrop_".len()..]);
@@ -3002,6 +3089,7 @@ impl<'a> Writer<'a> {
             let _ = write!(self.out, "<g id=\"__pyro_compose_pluslighter_{}\">", &id["__pyro_compose_".len()..]);
         }
         let mut expand_markers = expand_markers;
+        let had_expanded_markers = expand_markers.is_some();
         if paint_order.is_some_and(|o| o[0] == PaintLayer::Markers)
             && let Some(expansion) = expand_markers.take()
         {
@@ -3356,7 +3444,7 @@ impl<'a> Writer<'a> {
         let strip_ta = rewrites.iter().any(|r| r.in_style && r.name == "text-anchor");
         let strip_wm = rewrites.iter().any(|r| r.in_style && r.name == "writing-mode");
         let strip_op = rewrites.iter().any(|r| r.in_style && r.name == "opacity");
-        let strip_mk = expand_markers.is_some();
+        let strip_mk = had_expanded_markers;
         let strip_decls = |s: &str| {
             s.split(';')
                 .filter(|d| {
@@ -3366,6 +3454,8 @@ impl<'a> Writer<'a> {
                         && !(strip_ta && k == "text-anchor")
                         && !(strip_wm && k == "writing-mode")
                         && !(strip_op && k == "opacity")
+                        && !(marker_filter && k == "filter")
+                        && !(use_transform && matches!(k.as_str(), "transform" | "transform-origin"))
                         && !(strip_mk
                             && matches!(
                                 k.as_str(),
@@ -3377,7 +3467,16 @@ impl<'a> Writer<'a> {
                 .collect::<String>()
         };
         let style_attr = match style_attr {
-            Some(style) if strip_td || strip_ov || strip_ta || strip_wm || strip_op || strip_mk => {
+            Some(style)
+                if strip_td
+                    || strip_ov
+                    || strip_ta
+                    || strip_wm
+                    || strip_op
+                    || strip_mk
+                    || marker_filter
+                    || use_transform =>
+            {
                 Some(strip_decls(&style)).filter(|v| !v.is_empty())
             }
             other => other,
@@ -3628,8 +3727,14 @@ impl<'a> Writer<'a> {
         if backdrop_filter.is_some() {
             self.out.push_str("</g>");
         }
+        if use_transform {
+            self.out.push_str("</g>");
+        }
         if let Some(expansion) = expand_markers {
             self.emit_expanded_markers(expansion);
+        }
+        if marker_filter {
+            self.out.push_str("</g>");
         }
         if marker_clip.is_some() {
             self.out.push_str("</g>");
@@ -4643,7 +4748,7 @@ impl<'a> Writer<'a> {
             let Some(frag) = href.and_then(|h| h.trim().strip_prefix('#')) else {
                 return false;
             };
-            let Some(target) = self.element_node(frag) else {
+            let Some(target) = self.element_node(frag).or_else(|| self.document_element_node(frag)) else {
                 return false;
             };
             let Some(tdata) = target.element_data() else {
@@ -4705,6 +4810,31 @@ impl<'a> Writer<'a> {
             ids
         });
         ids.get(id).map(|&found| &root.tree()[found])
+    }
+
+    /// Searches the owning document when serializing a cross-SVG fragment (`with_cross_svg_references`).
+    fn document_element_node(&self, id: &str) -> Option<&'a Node> {
+        let tree = self.root.tree();
+        let mut doc_root = self.root;
+        while let Some(parent) = doc_root.parent {
+            doc_root = &tree[parent];
+        }
+        if doc_root.id == self.root.id {
+            return None;
+        }
+        let mut stack = vec![doc_root];
+        while let Some(node) = stack.pop() {
+            if let Some(data) = node.element_data() {
+                if data.attr(local_name!("id")) == Some(id) {
+                    return Some(node);
+                }
+                if node.is_shadow_host() && data.name.ns == ns!(svg) && &*data.name.local == "use" {
+                    continue;
+                }
+            }
+            stack.extend(node.children.iter().rev().map(|&child| &tree[child]));
+        }
+        None
     }
 
     /// The `gradientTransform` (`patternTransform`) a `<linearGradient>`/`<radialGradient>`
@@ -4792,10 +4922,7 @@ impl<'a> Writer<'a> {
                 any |= self.import_document(reference.url.as_str(), source);
             }
         }
-        if !any {
-            return;
-        }
-        if declarations.contains("url(") {
+        if any && declarations.contains("url(") {
             *declarations = local_urls(declarations);
         }
         for name in [
@@ -4817,12 +4944,24 @@ impl<'a> Writer<'a> {
             let Some(value) = value.filter(|value| value.trim_start().starts_with("url(")) else {
                 continue;
             };
-            let local = local_urls(&value);
-            if local == value {
+            let rewritten = if any {
+                local_urls(&value)
+            } else {
+                value.clone()
+            };
+            // SVG 2 § 13.2: if a `<paint>` external `url(...)` failed to load (e.g. blocked by
+            // CORS), fall back to the trailing paint color instead of passing an external URL to
+            // usvg (which cannot resolve it and would paint black).
+            let final_val = if matches!(name, "fill" | "stroke") && !any {
+                paint_fallback_after_external_url(&value).unwrap_or(rewritten)
+            } else {
+                rewritten
+            };
+            if final_val == value {
                 continue;
             }
             rewrites.retain(|r| r.name != name);
-            rewrites.push(Rewrite { name, value: Some(local), in_style });
+            rewrites.push(Rewrite { name, value: Some(final_val), in_style });
         }
     }
 

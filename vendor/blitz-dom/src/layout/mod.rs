@@ -2840,11 +2840,12 @@ impl LayoutPassState<'_> {
                     // loaded SVG takes the token's value only for a dimension its own intrinsic size has,
                     // and keeps its own ratio (`<svg width=200>` with no `viewBox` has no ratio: an `<img
                     // width=100>` of it is 150 tall, not 75; WPT html/rendering svg-embedded-sizing).
+                    let snap_svg_px = |px: f32| if px.round() > 0.0 && (px - px.round()).abs() < 1e-4 { px.round() } else { px };
                     let (intrinsic_sizes, default_object_size) = match pyro_natural_size(element_data) {
                         Some((width, height)) if svg_image && is_image && loaded && !raster => (
                             IntrinsicSizes {
-                                width: intrinsic_sizes.width.map(|_| width),
-                                height: intrinsic_sizes.height.map(|_| height),
+                                width: intrinsic_sizes.width.map(|_| snap_svg_px(width)),
+                                height: intrinsic_sizes.height.map(|_| snap_svg_px(height)),
                                 ratio: intrinsic_sizes.ratio,
                             },
                             default_object_size,

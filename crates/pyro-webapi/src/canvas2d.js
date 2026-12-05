@@ -1063,7 +1063,7 @@
         return newBitmap(made);
       }
       if (o.webgl) {
-        return newBitmap(natives.blankBitmap(o.width, o.height));
+        return newBitmap(natives.transferWebGL(o.webgl, o.width, o.height));
       }
       if (!o.context) throw domError('InvalidStateError', 'Cannot transfer an ImageBitmap from an OffscreenCanvas with no context');
       return newBitmap(natives.transferContext(o.context));

@@ -1604,6 +1604,12 @@ svg|svg {
     forced-color-adjust: none;
 }
 
+svg|svg:root {
+    display: block;
+    width: 100%;
+    height: 100%;
+}
+
 svg|svg:not(:root) {
     overflow: hidden;
     overflow-clip-margin: content-box;

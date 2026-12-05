@@ -7953,9 +7953,13 @@ impl blitz_dom::HtmlParserProvider for SvgImageParser {
     fn parse_document(&self, html: &str, mut config: DocumentConfig) -> Box<dyn blitz_dom::Document> {
         config.ua_stylesheets.push(NO_TRANSITIONS.clone());
         config.ua_stylesheets.push(FILE_INPUT.clone());
-        // A frame is rebuilt from its HTML serialization (`xml_document` is false here) and
-        // inherits its parent's sheets: an HTML parent's already hold HTML_ONLY.
-        if !config.xml_document && !config.ua_stylesheets.contains(&HTML_ONLY) {
+        let is_xml_svg = is_xml_svg_snapshot(html);
+        if is_xml_svg {
+            config.xml_document = true;
+            config.ua_stylesheets.retain(|sheet| sheet != &*HTML_ONLY);
+        } else if !config.xml_document && !config.ua_stylesheets.contains(&HTML_ONLY) {
+            // A frame is rebuilt from its HTML serialization (`xml_document` is false here) and
+            // inherits its parent's sheets: an HTML parent's already hold HTML_ONLY.
             config.ua_stylesheets.push(HTML_ONLY.clone());
         }
         config.html_parser_provider = Some(Arc::new(SvgImageParser));
@@ -7970,6 +7974,25 @@ impl blitz_dom::HtmlParserProvider for SvgImageParser {
         apply_engine_offsets(&mut doc);
         Box::new(doc)
     }
+}
+
+/// Whether `html` is the render-snapshot serialization of an XML `<svg>` document (no `<html>`
+/// or `<body>`, at most leading XML processing-instruction `<link>`/`<style>` elements before `<svg>`).
+fn is_xml_svg_snapshot(html: &str) -> bool {
+    let mut rest = html.trim_start();
+    loop {
+        if rest.starts_with("<link") && rest.as_bytes().get(5).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/') {
+            let Some(end) = rest.find('>') else { return false };
+            rest = rest[end + 1..].trim_start();
+        } else if rest.starts_with("<style") && rest.as_bytes().get(6).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>') {
+            let Some(end) = rest.find("</style>") else { return false };
+            rest = rest[end + 8..].trim_start();
+        } else {
+            break;
+        }
+    }
+    rest.starts_with("<svg")
+        && rest.as_bytes().get(4).is_some_and(|b| b.is_ascii_whitespace() || *b == b'>' || *b == b'/')
 }
 
 #[cfg(test)]

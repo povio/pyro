@@ -262,7 +262,7 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                             }
                         }
                         let size = svg.size();
-                        let bbox = svg.root().abs_bounding_box();
+                        let bbox = svg.root().abs_layer_bounding_box();
                         let needs_clip = !is_single_raster_wrap(svg.root())
                             && (bbox.left() < -1e-3
                                 || bbox.top() < -1e-3

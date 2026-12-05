@@ -8784,6 +8784,9 @@ impl ElementCx<'_, '_> {
             }
         }
         scene.pop_layer();
+        #[cfg(feature = "scrollbars")]
+        cx.draw_scrollbars(scene);
+        cx.draw_classic_scrollbars(scene);
     }
 
     /// pyro: see [`Self::draw_svg`]; `false` when the image is drawn from its usvg tree.
