@@ -383,6 +383,8 @@ pub struct Snapshot {
     pub focus_visible: bool,
     /// Render key of the activated (`:active`) element, if any.
     pub active: Option<u64>,
+    /// URLs committed in this context, for `:visited` link matching.
+    pub visited_urls: Vec<String>,
     /// Permissions-Policy `vertical-scroll` is disabled for this document.
     pub vertical_scroll_disabled: bool,
     /// The page as a keyed tree, rendered with the page's persistent
@@ -1156,6 +1158,7 @@ struct CachedFramebuffer {
     url_target: Option<u64>,
     interaction: Option<(Option<u64>, Option<u64>)>,
     active: Option<u64>,
+    visited_urls: Vec<String>,
     focus_visible: bool,
     vertical_scroll_disabled: bool,
     element_scroll: Option<Vec<(u64, (f64, f64))>>,
@@ -2359,6 +2362,7 @@ impl Renderer {
                         m.doc.set_dom_caret(caret);
                         let target = snap.url_target.and_then(|key| m.node(key));
                         m.doc.set_url_target(target);
+                        m.doc.set_visited_urls(&snap.visited_urls);
                         m.doc.set_image_time_ms(snap.image_time_ms);
                         let anim_times = snap
                             .image_anim_times
@@ -2435,6 +2439,7 @@ impl Renderer {
                 let bridge = net::Bridge::new(snap, fetcher.clone(), self.resources.scoped(&snap.resource_scope));
                 let doc = blitz_html::HtmlDocument::from_html(&snap.html, self.config(snap, bridge.provider(), style_only));
                 let mut doc = doc.into_inner();
+                doc.set_visited_urls(&snap.visited_urls);
                 // pyro: the scrolled elements and stuck sticky boxes, by their engine attributes
                 // (with this snapshot's nonce: `engine_nodes`; selectors never see the reserved
                 // family). Sticky shifts too: this markup path has no other source of them (the
@@ -5171,6 +5176,7 @@ impl Renderer {
                 || fb.url_target != snap.url_target
                 || fb.interaction != live.interaction
                 || fb.active != snap.active
+                || fb.visited_urls != snap.visited_urls
                 || fb.focus_visible != snap.focus_visible
                 || fb.vertical_scroll_disabled != snap.vertical_scroll_disabled
                 || fb.element_scroll != snap.element_scroll
@@ -5497,6 +5503,7 @@ impl Renderer {
             url_target: snap.url_target,
             interaction: live.interaction,
             active: snap.active,
+            visited_urls: snap.visited_urls.clone(),
             focus_visible: snap.focus_visible,
             vertical_scroll_disabled: snap.vertical_scroll_disabled,
             element_scroll: snap.element_scroll.clone(),

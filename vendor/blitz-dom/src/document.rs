@@ -427,6 +427,8 @@ pub struct BaseDocument {
     /// Base url for resolving linked resources (stylesheets, images, fonts, etc)
     pub(crate) url: DocumentUrl,
     fragment_document: Option<DocumentUrl>,
+    /// pyro: visited URLs in this browsing context (from committed navigations), for `:visited`.
+    pub(crate) visited_urls: std::sync::Arc<style::FxHashSet<String>>,
     // Devtool settings. Currently used to render debug overlays
     pub(crate) devtool_settings: DevtoolSettings,
     // Viewport details such as the dimensions, HiDPI scale, and zoom factor,
@@ -1128,6 +1130,7 @@ impl BaseDocument {
             devtool_settings: DevtoolSettings::default(),
             url: base_url,
             fragment_document,
+            visited_urls: Default::default(),
             nodes_to_stylesheet: BTreeMap::new(),
             shadow_sheet_hosts: HashMap::new(),
             linked_page_css: BTreeMap::new(),
@@ -2629,6 +2632,39 @@ impl BaseDocument {
         let mut document = base.clone();
         document.set_fragment(None);
         (base, document)
+    }
+
+    /// pyro: updates the context's visited URL set and re-evaluates `:visited`/`:link` state on
+    /// existing links. Returns true when any link changed visitedness.
+    pub fn set_visited_urls(&mut self, urls: &[String]) -> bool {
+        let next: style::FxHashSet<String> = urls.iter().cloned().collect();
+        if *self.visited_urls == next {
+            return false;
+        }
+        self.visited_urls = std::sync::Arc::new(next);
+        let (base, document) = self.link_urls();
+        let visited = self.visited_urls.clone();
+        let mut dirty = Vec::new();
+        for (id, node) in self.nodes.iter_mut() {
+            if let Some(el) = node.element_data_mut() {
+                if el.is_link() {
+                    let before = el.element_state;
+                    el.flush_link_visited(&base, &document, &visited);
+                    if el.element_state != before {
+                        dirty.push(id);
+                    }
+                }
+            }
+        }
+        if dirty.is_empty() {
+            return false;
+        }
+        for id in dirty {
+            let node = &mut self.nodes[id];
+            node.set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::RESTYLE_SELF);
+            node.mark_ancestors_dirty();
+        }
+        true
     }
 
     /// Iterate over the author stylesheets (from `<style>` and `<link>` nodes)

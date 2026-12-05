@@ -348,9 +348,7 @@ pub fn object_hosts_document(e: &crate::node::ElementData) -> bool {
     match e.attr("type").map(str::trim) {
         Some(mime) if !mime.is_empty() => {
             let essence = mime.split(';').next().unwrap_or_default().trim();
-            essence.eq_ignore_ascii_case("text/html")
-                || essence.eq_ignore_ascii_case("application/xhtml+xml")
-                || essence.eq_ignore_ascii_case("image/svg+xml")
+            essence.eq_ignore_ascii_case("text/html") || crate::parse::is_xml_mime(essence)
         }
         _ => url.is_some_and(|data| {
             let trimmed = data.trim();
@@ -359,16 +357,13 @@ pub fn object_hosts_document(e: &crate::node::ElementData) -> bool {
             }
             if let Some(rest) = trimmed.strip_prefix("data:") {
                 let essence = rest.split([',', ';']).next().unwrap_or_default().trim();
-                if essence.eq_ignore_ascii_case("text/html")
-                    || essence.eq_ignore_ascii_case("application/xhtml+xml")
-                    || essence.eq_ignore_ascii_case("image/svg+xml")
-                {
+                if essence.eq_ignore_ascii_case("text/html") || crate::parse::is_xml_mime(essence) {
                     return true;
                 }
             }
             let path = trimmed.split(['?', '#']).next().unwrap_or_default();
             let extension = path.rsplit_once('.').map_or("", |(_, ext)| ext);
-            ["html", "htm", "xhtml", "xht", "svg"].iter().any(|known| extension.eq_ignore_ascii_case(known))
+            ["html", "htm", "xhtml", "xht", "svg", "xml"].iter().any(|known| extension.eq_ignore_ascii_case(known))
         }),
     }
 }

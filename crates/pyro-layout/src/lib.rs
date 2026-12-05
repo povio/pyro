@@ -544,6 +544,7 @@ impl BlitzGeometry {
             frame_margin_height: dom.frame_margins(style.document()).1,
             vertical_scroll_disabled: dom.vertical_scroll_disabled(style.document()),
             active: dom.activated(style.document()).map(pyro_dom::snapshot::render_key),
+            visited_urls: Vec::new(),
             focus_visible: dom.focus_visible(style.document()),
             content_language: dom.content_language(style.document()).map(str::to_owned),
             registered_properties: style

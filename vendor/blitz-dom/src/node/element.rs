@@ -867,20 +867,23 @@ impl ElementData {
         }
     }
 
-    /// pyro: a link whose `href` resolves (against `base`) to `document` itself is visited, as
-    /// the page a browser shows is in its history (WPT `css-color/currentcolor-004`, `href=""`):
-    /// `:visited` matches it instead of `:link`. Other links stay unvisited: there is no
-    /// history. Call after [`Self::flush_link_state`].
-    pub fn flush_link_visited(&mut self, base: &url::Url, document: &url::Url) {
-        if !self.element_state.contains(ElementState::UNVISITED) {
+    /// pyro: a link whose `href` resolves (against `base`) to `document` itself or a URL in the
+    /// context's visited history is visited (`:visited` matches it instead of `:link`). Call after
+    /// [`Self::flush_link_state`].
+    pub fn flush_link_visited(&mut self, base: &url::Url, document: &url::Url, visited: &style::FxHashSet<String>) {
+        if !self.is_link() {
             return;
         }
-        let Some(href) = self.attr(local_name!("href")) else {
-            return;
-        };
-        if base.join(href.trim()).is_ok_and(|url| url == *document) {
+        let is_visited = self.attr(local_name!("href")).is_some_and(|href| {
+            base.join(href.trim())
+                .is_ok_and(|url| url == *document || visited.contains(url.as_str()))
+        });
+        if is_visited {
             self.element_state.remove(ElementState::UNVISITED);
             self.element_state.insert(ElementState::VISITED);
+        } else {
+            self.element_state.remove(ElementState::VISITED);
+            self.element_state.insert(ElementState::UNVISITED);
         }
     }
 

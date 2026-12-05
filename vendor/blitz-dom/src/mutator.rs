@@ -200,10 +200,10 @@ impl DocumentMutator<'_> {
             data.sync_lp_attribute_state();
         }
         data.flush_style_attribute(self.doc.guard(), &self.doc.url.url_extra_data());
-        // pyro: a link to the document itself is visited.
+        // pyro: a link to the document itself or visited history is visited.
         if data.is_link() {
             let (base, document) = self.doc.link_urls();
-            data.flush_link_visited(&base, &document);
+            data.flush_link_visited(&base, &document, &self.doc.visited_urls);
         }
 
         let id = self.doc.create_node(NodeData::Element(Box::new(data)));
@@ -513,7 +513,7 @@ impl DocumentMutator<'_> {
         let engine = self.state_write;
         // pyro: what a link's visited state is decided against (`flush_link_visited`), for an
         // `href` change only.
-        let link_urls = (name.local == local_name!("href")).then(|| self.doc.link_urls());
+        let link_urls = (name.local == local_name!("href")).then(|| (self.doc.link_urls(), self.doc.visited_urls.clone()));
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
@@ -624,8 +624,8 @@ impl DocumentMutator<'_> {
 
         if name.local == local_name!("href") {
             element.flush_link_state();
-            if let Some((base, document)) = &link_urls {
-                element.flush_link_visited(base, document);
+            if let Some(((base, document), visited)) = &link_urls {
+                element.flush_link_visited(base, document, visited);
             }
         }
 
@@ -843,7 +843,7 @@ impl DocumentMutator<'_> {
         let engine = self.state_write;
         // pyro: what a link's visited state is decided against (`flush_link_visited`), for an
         // `href` change only.
-        let link_urls = (name.local == local_name!("href")).then(|| self.doc.link_urls());
+        let link_urls = (name.local == local_name!("href")).then(|| (self.doc.link_urls(), self.doc.visited_urls.clone()));
         let node_is_in_document = self.doc.nodes[node_id].flags.is_in_document();
         if node_is_in_document {
             self.doc.snapshot_node(node_id, &name.local);
@@ -956,8 +956,8 @@ impl DocumentMutator<'_> {
 
         if name.local == local_name!("href") {
             element.flush_link_state();
-            if let Some((base, document)) = &link_urls {
-                element.flush_link_visited(base, document);
+            if let Some(((base, document), visited)) = &link_urls {
+                element.flush_link_visited(base, document, visited);
             }
         }
 
@@ -1738,13 +1738,21 @@ impl DocumentMutator<'_> {
                 .store((index + offset) as u32, std::sync::atomic::Ordering::Relaxed);
             let child = &mut self.doc.nodes[child_id];
             // A moved or re-attached subtree keeps its styles, but everything above it changed.
-            // pyro: a move within the same parent changed no ancestor (see
-            // `same_parent_moves`).
-            if new_parent_is_in_document
-                && child.primary_styles().is_some()
-                && !same_parent_moves.contains(&child_id)
-            {
-                child.set_restyle_hint(RestyleHint::restyle_subtree());
+            // pyro: a move within the same parent changed no ancestor (see `same_parent_moves`),
+            // while a new wrapper parent (`primary_styles().is_none()`) may hold already-styled
+            // moved descendants whose ancestors changed too.
+            if new_parent_is_in_document && !same_parent_moves.contains(&child_id) {
+                if child.primary_styles().is_some() {
+                    child.set_restyle_hint(RestyleHint::restyle_subtree());
+                } else {
+                    self.doc.iter_subtree_mut(child_id, |id, doc| {
+                        let node = &mut doc.nodes[id];
+                        if node.primary_styles().is_some() {
+                            node.set_restyle_hint(RestyleHint::restyle_subtree());
+                            node.mark_ancestors_dirty();
+                        }
+                    });
+                }
             }
 
             if new_parent_is_in_document {

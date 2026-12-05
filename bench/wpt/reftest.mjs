@@ -75,19 +75,25 @@ export function verdict(t, test, refs) {
 // document.fonts.ready does not wait for fonts not requested yet.
 function settle(ms) {
   return new Promise((resolve) => {
-    const root = document.documentElement;
-    const timer = setTimeout(() => resolve({ done: false, wait: !!root?.classList.contains('reftest-wait') }), ms);
+    const timer = setTimeout(() => resolve({ done: false, wait: !!document.documentElement?.classList.contains('reftest-wait') }), ms);
     let observer = null;
+    let docObserver = null;
     const ready = () => {
+      const root = document.documentElement;
       if (root && root.classList.contains('reftest-wait')) {
         if (!observer) {
           observer = new MutationObserver(paints);
           observer.observe(root, { attributes: true });
+          docObserver = new MutationObserver(() => {
+            if (!document.documentElement) paints();
+          });
+          docObserver.observe(document, { childList: true });
           root.dispatchEvent(new Event('TestRendered', { bubbles: true }));
         }
         return;
       }
       observer?.disconnect();
+      docObserver?.disconnect();
       clearTimeout(timer);
       resolve({ done: true });
     };
@@ -95,7 +101,7 @@ function settle(ms) {
     const frame = (then) => setTimeout(() => requestAnimationFrame(then), 1000 / 60);
     function paints() { frame(() => frame(ready)); }
     const load = () => {
-      void root?.getBoundingClientRect();
+      void document.documentElement?.getBoundingClientRect();
       void document.body?.offsetWidth;
       (document.fonts ? document.fonts.ready : Promise.resolve()).then(paints, paints);
     };
