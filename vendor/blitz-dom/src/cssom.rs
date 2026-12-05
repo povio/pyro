@@ -185,6 +185,7 @@ fn css_rule_interface(rule: &CssRule) -> &'static str {
         CssRule::PositionTry(_) => "CSSPositionTryRule",
         CssRule::NestedDeclarations(_) => "CSSNestedDeclarations",
         CssRule::ViewTransition(_) => "CSSViewTransitionRule",
+        CssRule::Location(_) => "CSSLocationRule",
     }
 }
 

@@ -2,7 +2,7 @@
 // `Element.startViewTransition`): per-scope lifecycle and native capture.
 (function (native) {
   'use strict';
-  const {captureValid, transitionAnimations, callbackGone, scopeState, activeState, sizeChanged, suppressRendering, animationEvent} = native;
+  const {captureValid, syncGeometry, transitionAnimations, callbackGone, scopeState, activeState, sizeChanged, suppressRendering, animationEvent} = native;
   const global = globalThis;
   const rafFn = global.requestAnimationFrame, setTimeoutFn = global.setTimeout;
   const clearTimeoutFn = global.clearTimeout;
@@ -258,6 +258,7 @@
       // The document became hidden while the transition ran: it is skipped (css-view-transitions-1 "update the
       // rendering": a hidden document skips its active transition).
       if (native.isHidden(st.root)) { skip(st, new DOMException('Document is hidden', 'InvalidStateError')); return; }
+      if (!syncGeometry(st.root, st.scope)) { skip(st, abortError('Cannot sync transition geometry'), true); return; }
       const entries = transitionAnimations(st.root, true);
       // The window was resized since the old state was captured: the transition is skipped.
       if (sizeChanged(st.root, st.scope)) { skip(st, new DOMException('The snapshot containing block size changed', 'InvalidStateError')); return; }

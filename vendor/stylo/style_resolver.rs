@@ -513,7 +513,8 @@ where
 
         let bloom_filter = self.context.thread_local.bloom_filter.filter();
         let selector_caches = &mut self.context.thread_local.selector_caches;
-        let mut matching_context = MatchingContext::new_for_visited(
+        let mut matching_context: MatchingContext<'_, crate::selector_parser::SelectorImpl> =
+            MatchingContext::new_for_visited(
             MatchingMode::Normal,
             Some(bloom_filter),
             selector_caches,
@@ -524,6 +525,10 @@ where
         );
 
         let stylist = &self.context.shared.stylist;
+        #[cfg(feature = "servo")]
+        {
+            matching_context.extra_data.cascade_data = Some(stylist.cascade_data());
+        }
         // Compute the primary rule node.
         stylist.push_applicable_declarations(
             self.element,
@@ -594,7 +599,10 @@ where
         );
         matching_context.extra_data.originating_element_style = Some(originating_element_style);
         #[cfg(feature = "servo")]
-        { matching_context.pseudo_element_state = pseudo_element.scrollbar_orientation(); }
+        {
+            matching_context.extra_data.cascade_data = Some(stylist.cascade_data());
+            matching_context.pseudo_element_state = pseudo_element.scrollbar_orientation();
+        }
 
         // pyro: no rule that can generate a `::before`/`::after` box matches, so the
         // style matched and cascaded below would be dropped by

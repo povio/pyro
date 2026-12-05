@@ -368,7 +368,7 @@ pub enum FontLoad {
 enum Slot {
     Pending(u64),
     Ready(std::sync::Arc<LayoutBody>),
-    Failed,
+    Failed { blocked: bool },
 }
 
 #[derive(Default)]
@@ -421,7 +421,7 @@ impl BodySlots {
         if let (Slot::Ready(body), Some(page)) = (&mut slot, self.budgets.get(&key.document)) {
             match page.retain_source(body.bytes.clone()) {
                 Ok(lease) => std::sync::Arc::make_mut(body).image_lease = Some(lease),
-                Err(_) => slot = Slot::Failed,
+                Err(_) => slot = Slot::Failed { blocked: false },
             }
         }
         let dispatched = self.images.shift_remove_entry(&key).and_then(|(old, slot)| {
@@ -436,7 +436,7 @@ impl BodySlots {
     /// same network identity (`Browser::layout_bodies_for`), so a bound over all of them would let
     /// one document's images evict another's (a page's ready body gone before its screenshot).
     fn insert_image(&mut self, key: LayoutBodyKey, mut slot: ImageSlot) {
-        if slot.cost(&key) > Self::IMAGE_BYTES { slot.state = Slot::Failed; }
+        if slot.cost(&key) > Self::IMAGE_BYTES { slot.state = Slot::Failed { blocked: false }; }
         let cost = slot.cost(&key);
         if cost > Self::IMAGE_BYTES { return; }
         let (mut count, mut bytes) = self.images.iter().filter(|(k, _)| k.document == key.document)
@@ -617,9 +617,17 @@ impl SubresourceBodies {
     }
 
     pub fn fail_request(&self, key: &LayoutBodyKey, generation: Option<u64>) {
+        self.fail_request_with(key, generation, false);
+    }
+
+    pub fn fail_blocked_request(&self, key: &LayoutBodyKey, generation: Option<u64>) {
+        self.fail_request_with(key, generation, true);
+    }
+
+    fn fail_request_with(&self, key: &LayoutBodyKey, generation: Option<u64>, blocked: bool) {
         let mut slots = locked(&self.slots);
         if matches!(slots.get(key), Some(Slot::Pending(id)) if generation.is_none_or(|expected| expected == *id)) {
-            slots.insert(key.clone(), Slot::Failed);
+            slots.insert(key.clone(), Slot::Failed { blocked });
         }
     }
 
@@ -642,7 +650,7 @@ impl SubresourceBodies {
         match locked(&self.slots).get(key) {
             Some(Slot::Pending(_)) => FontLoad::Loading,
             Some(Slot::Ready(_)) => FontLoad::Loaded,
-            Some(Slot::Failed) => FontLoad::Failed,
+            Some(Slot::Failed { .. }) => FontLoad::Failed,
             None if asked.is_some_and(|asked| asked.contains(key)) => FontLoad::Loading,
             None => FontLoad::NotAsked,
         }
@@ -650,7 +658,12 @@ impl SubresourceBodies {
 
     /// pyro: whether `key`'s load failed ([`Self::fail`]).
     pub fn has_failed(&self, key: &LayoutBodyKey) -> bool {
-        matches!(locked(&self.slots).get(key), Some(Slot::Failed))
+        matches!(locked(&self.slots).get(key), Some(Slot::Failed { .. }))
+    }
+
+    /// pyro: whether `key`'s load was blocked by CSP.
+    pub fn has_blocked(&self, key: &LayoutBodyKey) -> bool {
+        matches!(locked(&self.slots).get(key), Some(Slot::Failed { blocked: true }))
     }
 
     /// pyro: whether any load in flight for `document` is one `matches` picks.
@@ -705,6 +718,7 @@ pub struct TransitionBox {
     pub key: u64,
     pub size: (f64, f64),
     pub transform: [f64; 6],
+    pub transform_3d: Option<[f64; 16]>,
     pub ink: [f64; 4],
     pub rgba: Option<std::sync::Arc<Vec<u8>>>,
     pub raster_size: (u32, u32),
@@ -741,6 +755,7 @@ pub struct TransitionFrame {
     pub root: u64,
     pub old: std::sync::Arc<[TransitionBox]>,
     pub new: std::sync::Arc<[TransitionBox]>,
+    pub paused: Option<std::sync::Arc<TransitionBox>>,
     pub samples: std::sync::Arc<[(usize, usize, f64)]>,
     pub scripted: std::sync::Arc<[(String, String)]>,
     pub reservation: std::sync::Arc<dyn std::fmt::Debug + Send + Sync>,
@@ -837,6 +852,19 @@ pub trait GeometrySource {
         _child_transitions: &[TransitionFrame],
     ) -> Option<Vec<TransitionBox>> {
         self.capture_transition(root, old, pixels, work)
+    }
+    /// Captures a frozen whole-subtree snapshot of an element transition scope for rendering pause
+    /// during its update callback. `Some(None)` when `scope` is the document root or absent.
+    fn capture_paused_transition_scope(
+        &self,
+        _scope: u64,
+        _pixels: u64,
+        _work: &mut u64,
+    ) -> Option<Option<TransitionBox>> {
+        Some(None)
+    }
+    fn update_transition_new_boxes(&self, _root: u64, _old: &[TransitionBox], _new: &[TransitionBox]) -> bool {
+        true
     }
     /// Brings the engine's layout up to the document; the other queries
     /// answer from it.

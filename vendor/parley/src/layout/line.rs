@@ -448,6 +448,28 @@ impl<'a, B: Brush> GlyphRun<'a, B> {
         })
     }
 
+    /// pyro: whether each atom in [`Self::atom_texts`] is a word space (`Whitespace::Space`) and
+    /// its number of glyphs.
+    pub fn atom_spaces(&self) -> impl Iterator<Item = (bool, usize)> + 'a {
+        let slice = self.run.full_slice().narrow(self.shaped_clusters.clone());
+        let rtl = self.run.is_rtl();
+        let mut atoms = if rtl {
+            slice.atoms_end()
+        } else {
+            slice.atoms_start()
+        };
+        let trim = self.glyph_slice.0 + self.glyph_slice.1;
+        core::iter::from_fn(move || {
+            let atom = if rtl { atoms.prev() } else { atoms.next() }?;
+            let glyphs: usize = atom.shaped_clusters().iter().map(|cluster| usize::from(cluster.glyph_len())).sum();
+            let is_space = atom
+                .characters()
+                .iter()
+                .any(|c| c.whitespace == parley_engine::shape::Whitespace::Space);
+            Some((is_space, glyphs.saturating_sub(trim)))
+        })
+    }
+
     /// Returns the associated style.
     ///
     /// See also [`Self::style_index`].

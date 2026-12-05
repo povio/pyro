@@ -1179,6 +1179,11 @@ impl ImageHandler {
 }
 
 impl NetHandler for ResourceHandler<ImageHandler> {
+    fn error(self: Box<Self>, resolved_url: String, error: String) {
+        let key = self.data.options.cache_key(&resolved_url);
+        self.respond(key, Err(error));
+    }
+
     fn bytes(self: Box<Self>, resolved_url: String, bytes: Bytes) {
         self.bytes_from(resolved_url.clone(), resolved_url, false, bytes)
     }

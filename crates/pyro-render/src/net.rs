@@ -156,11 +156,15 @@ pub(crate) struct Meta {
     opaque: bool,
     referrer_policy: Option<String>,
     content_dpr: Option<f32>,
+    error: Option<String>,
 }
 
 impl Meta {
     fn of(url: &str) -> Meta {
-        Meta { final_url: url.to_owned(), opaque: false, referrer_policy: None, content_dpr: None }
+        Meta { final_url: url.to_owned(), opaque: false, referrer_policy: None, content_dpr: None, error: None }
+    }
+    fn blocked(url: &str, error: String) -> Meta {
+        Meta { final_url: url.to_owned(), opaque: false, referrer_policy: None, content_dpr: None, error: Some(error) }
     }
 }
 
@@ -259,7 +263,7 @@ impl NetProvider for Provider {
             // response's, which the key carries.)
             let opaque = options.sheet.as_deref().is_some_and(|sheet| sheet.ends_with(":o"));
             text.map(|text| {
-                (Bytes::from(utf8_sheet(&text)), Meta { final_url: url.clone(), opaque, referrer_policy: None, content_dpr: None })
+                (Bytes::from(utf8_sheet(&text)), Meta { final_url: url.clone(), opaque, referrer_policy: None, content_dpr: None, error: None })
             })
             .or_else(cached)
         };
@@ -304,7 +308,7 @@ impl NetProvider for Provider {
             let (bytes, meta) = match result {
                 Ok(Fetched { body, url: final_url, opaque, referrer_policy, content_dpr }) => {
                     let bytes = Bytes::from_owner(SharedBody(body));
-                    let meta = Meta { final_url, opaque, referrer_policy, content_dpr };
+                    let meta = Meta { final_url, opaque, referrer_policy, content_dpr, error: None };
                     if cacheable {
                         // pyro: the body with its response's metadata, one entry.
                         if let Ok(mut c) = cache.lock() {
@@ -315,8 +319,9 @@ impl NetProvider for Provider {
                 }
                 // Empty bytes: Blitz's handlers treat it as a failed load, unless
                 // `defer_this` keeps the handler to deliver when the resource arrives.
-                Err(_) => {
-                    if defer_this {
+                Err(err) => {
+                    let blocked = err.contains("ERR_BLOCKED_BY_CSP");
+                    if !blocked && defer_this {
                         if let Ok(mut q) = pending_retries.lock() {
                             q.push(PendingRetry { url, options: retry_options, key, cacheable, handler });
                         }
@@ -328,7 +333,8 @@ impl NetProvider for Provider {
                     if defer_failed {
                         non_deferred_failure.store(true, Ordering::Release);
                     }
-                    (Bytes::new(), Meta::of(&url))
+                    let meta = if blocked { Meta::blocked(&url, err) } else { Meta::of(&url) };
+                    (Bytes::new(), meta)
                 }
             };
             let _ = tx.send((handler, url, meta, bytes, counted));
@@ -445,7 +451,7 @@ impl Bridge {
             match res {
                 Some(Ok(Fetched { body, url: final_url, opaque, referrer_policy, content_dpr })) => {
                     let bytes = Bytes::from_owner(SharedBody(body));
-                    let meta = Meta { final_url, opaque, referrer_policy, content_dpr };
+                    let meta = Meta { final_url, opaque, referrer_policy, content_dpr, error: None };
                     if item.cacheable {
                         if let Ok(mut c) = self.provider.cache.lock() {
                             c.insert(item.key, (bytes.clone(), meta.clone()));
@@ -457,6 +463,10 @@ impl Bridge {
                         .is_some_and(|period| fetcher.late(&item.url, &item.options, period) == Some(true));
                     let bytes = if late { Bytes::new() } else { bytes };
                     arrived.push((item.handler, item.url, meta, bytes, false));
+                }
+                Some(Err(err)) if err.contains("ERR_BLOCKED_BY_CSP") => {
+                    let meta = Meta::blocked(&item.url, err);
+                    arrived.push((item.handler, item.url, meta, Bytes::new(), false));
                 }
                 _ => {
                     if fetcher.defers(&item.url, &item.options) {
@@ -524,7 +534,11 @@ impl Bridge {
             crate::compare::run_parallel(jobs);
         }
         for (handler, url, meta, bytes, counted) in arrived {
-            handler.bytes_meta_dpr(url, meta.final_url, meta.opaque, meta.referrer_policy, meta.content_dpr, bytes);
+            if let Some(error) = meta.error {
+                handler.error(url, error);
+            } else {
+                handler.bytes_meta_dpr(url, meta.final_url, meta.opaque, meta.referrer_policy, meta.content_dpr, bytes);
+            }
             if counted {
                 self.outstanding.fetch_sub(1, Ordering::AcqRel);
             }

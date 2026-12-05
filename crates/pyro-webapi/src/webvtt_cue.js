@@ -39,18 +39,25 @@
     if (property.set) define(property.set, 'name', { value: 'set ' + name, configurable: true });
     define(proto, name, { enumerable: true, configurable: true, ...property });
   }
-  function attribute(proto, map, name, convert) {
+  function attribute(proto, map, name, convert, resetCue) {
     const property = { get() { return state(map, this)[name]; } };
-    if (convert) property.set = { set(v) { state(map, this)[name] = convert(v); } }.set;
+    if (convert) property.set = { set(v) {
+      const s = state(map, this);
+      s[name] = convert(v);
+      if (resetCue) { s.hasBeenReset = true; s.computedLine = null; }
+    } }.set;
     defineAttribute(proto, name, property);
   }
-  function enumAttribute(proto, map, name, choices) {
+  function enumAttribute(proto, map, name, choices, resetCue) {
     defineAttribute(proto, name, {
       get() { return state(map, this)[name]; },
       set(value) {
         const s = state(map, this), v = string(value);
         // A Web IDL attribute setter ignores an unrecognized enumeration value.
-        if (choices.includes(v)) s[name] = v;
+        if (choices.includes(v)) {
+          s[name] = v;
+          if (resetCue) { s.hasBeenReset = true; s.computedLine = null; }
+        }
       }
     });
   }
@@ -124,7 +131,8 @@
       const start = finite(startTime), finish = +end, content = string(text);
       cues.set(this, { startTime: start, endTime: endTime(finish), text: content, id: '', track: null,
         pauseOnExit: false, onenter: null, onexit: null, region: null, vertical: '', snapToLines: true,
-        line: 'auto', lineAlign: 'start', position: 'auto', positionAlign: 'auto', size: 100, align: 'center' });
+        line: 'auto', lineAlign: 'start', position: 'auto', positionAlign: 'auto', size: 100, align: 'center',
+        hasBeenReset: true, computedLine: null });
     }
     getCueAsHTML() { return cueHTML(state(cues, this).text); }
   }
@@ -160,20 +168,20 @@
       }
     });
   }
-  attribute(cue, cues, 'text', string);
-  attribute(cue, cues, 'size', percent);
-  attribute(cue, cues, 'line', lineSetting);
-  attribute(cue, cues, 'position', v => { const n = lineSetting(v); return n === 'auto' ? n : range(n); });
-  attribute(cue, cues, 'snapToLines', Boolean);
+  attribute(cue, cues, 'text', string, true);
+  attribute(cue, cues, 'size', percent, true);
+  attribute(cue, cues, 'line', lineSetting, true);
+  attribute(cue, cues, 'position', v => { const n = lineSetting(v); return n === 'auto' ? n : range(n); }, true);
+  attribute(cue, cues, 'snapToLines', Boolean, true);
   attribute(cue, cues, 'region', value => {
     if (value == null) return null;
     state(regions, value);
     return value;
-  });
-  enumAttribute(cue, cues, 'vertical', ['', 'rl', 'lr']);
-  enumAttribute(cue, cues, 'lineAlign', ['start', 'center', 'end']);
-  enumAttribute(cue, cues, 'positionAlign', ['line-left', 'center', 'line-right', 'auto']);
-  enumAttribute(cue, cues, 'align', ['start', 'center', 'end', 'left', 'right']);
+  }, true);
+  enumAttribute(cue, cues, 'vertical', ['', 'rl', 'lr'], true);
+  enumAttribute(cue, cues, 'lineAlign', ['start', 'center', 'end'], true);
+  enumAttribute(cue, cues, 'positionAlign', ['line-left', 'center', 'line-right', 'auto'], true);
+  enumAttribute(cue, cues, 'align', ['start', 'center', 'end', 'left', 'right'], true);
   attribute(region, regions, 'id', string);
   attribute(region, regions, 'lines', v => v >>> 0);
   for (const name of ['width', 'regionAnchorX', 'regionAnchorY', 'viewportAnchorX', 'viewportAnchorY'])

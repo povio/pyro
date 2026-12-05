@@ -130,8 +130,27 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
 
                 let local_transform = transform;
                 let transform = global_transform * local_transform;
-                let backdrop = backdrop_marker(path.id());
-                if let Some(backdrop) = backdrop {
+                let backdrop = backdrop_marker(path.id()).map(|(f, ea)| (std::sync::Arc::new(f), ea));
+                if let Some((backdrop, elem_alpha)) = &backdrop {
+                    scene.push_layer(
+                        Fill::NonZero,
+                        BlendMode::default(),
+                        0.0,
+                        transform,
+                        &local_path,
+                        None,
+                        Some(backdrop.clone()),
+                    );
+                    scene.pop_layer();
+                    scene.push_layer(
+                        Fill::NonZero,
+                        BlendMode::default(),
+                        *elem_alpha,
+                        transform,
+                        &local_path,
+                        None,
+                        None,
+                    );
                     scene.push_layer(
                         Fill::NonZero,
                         BlendMode::default(),
@@ -139,8 +158,9 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                         transform,
                         &local_path,
                         None,
-                        Some(std::sync::Arc::new(backdrop)),
+                        Some(backdrop.clone()),
                     );
+                    scene.pop_layer();
                 }
                 match path.paint_order() {
                     usvg::PaintOrder::FillAndStroke => {
@@ -186,7 +206,7 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                         );
                     }
                 }
-                if backdrop_marker(path.id()).is_some() {
+                if backdrop.is_some() {
                     scene.pop_layer();
                 }
             }
@@ -242,7 +262,7 @@ pub(crate) fn render_group<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                             }
                         }
                         let size = svg.size();
-                        let bbox = svg.root().abs_bounding_box();
+                        let bbox = svg.root().abs_layer_bounding_box();
                         let needs_clip = !is_single_raster_wrap(svg.root())
                             && (bbox.left() < -1e-3
                                 || bbox.top() < -1e-3
@@ -302,15 +322,21 @@ pub(crate) fn compose_marker(id: &str) -> Option<Compose> {
 }
 
 /// Parses a CSS `backdrop-filter` marker (`__pyro_backdrop_<ops>_<num>`) written by `blitz-dom`.
-pub(crate) fn backdrop_marker(id: &str) -> Option<anyrender::filters::Filter> {
+/// Returns `(filter, element_alpha)` where `element_alpha` comes from `+ea:<alpha>` when element opacity was hoisted.
+pub(crate) fn backdrop_marker(id: &str) -> Option<(anyrender::filters::Filter, f32)> {
     use anyrender::filters::color_transformation::ColorMatrix;
     use anyrender::filters::{Filter, FilterEffect};
     let rest = id.strip_prefix("__pyro_backdrop_")?;
     let (ops, _) = rest.rsplit_once('_')?;
     let mut effects = Vec::new();
+    let mut elem_alpha = 1.0f32;
     for part in ops.split('+') {
         let (kind, val) = part.split_once(':')?;
         let v: f32 = val.parse().ok()?;
+        if kind == "ea" {
+            elem_alpha = v.clamp(0.0, 1.0);
+            continue;
+        }
         let cm = |m: [f32; 20]| FilterEffect::ColorMatrix(ColorMatrix(m));
         let effect = match kind {
             "b" => FilterEffect::blur(v),
@@ -328,7 +354,7 @@ pub(crate) fn backdrop_marker(id: &str) -> Option<anyrender::filters::Filter> {
         };
         effects.push(effect);
     }
-    (!effects.is_empty()).then(|| Filter::linear_list(effects.into_iter()))
+    (!effects.is_empty()).then(|| (Filter::linear_list(effects.into_iter()), elem_alpha))
 }
 
 /// pyro: a group with its clip path, mask, opacity and blend mode, applied in
@@ -356,22 +382,49 @@ fn render_group_node<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
             render_group_node(scene, g, base, transform, global_transform, error_handler, ctx)
         });
     }
-    if let Some(backdrop) = backdrop_marker(g.id()) {
+    if let Some((backdrop, elem_alpha)) = backdrop_marker(g.id()) {
         if let Some(clip) = g.bounding_box().to_non_zero_rect().map(to_rect) {
             let ts = global_transform * transform;
+            let backdrop = std::sync::Arc::new(backdrop);
             scene.push_layer(
                 Fill::NonZero,
                 BlendMode::default(),
-                1.0,
+                0.0,
                 ts,
                 &clip,
                 None,
-                Some(std::sync::Arc::new(backdrop)),
+                Some(backdrop.clone()),
             );
-            render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx);
             scene.pop_layer();
+            let draw = (ts, clip, backdrop, elem_alpha);
+            if let [usvg::Node::Group(inner)] = g.children() {
+                let inner_transform = transform * util::to_affine(&inner.abs_transform());
+                render_group_node_inner(
+                    scene,
+                    inner,
+                    transform,
+                    inner_transform,
+                    global_transform,
+                    error_handler,
+                    ctx,
+                    Some(&draw),
+                );
+            } else {
+                scene.push_layer(
+                    Fill::NonZero,
+                    BlendMode::default(),
+                    elem_alpha,
+                    draw.0,
+                    &draw.1,
+                    None,
+                    None,
+                );
+                emit_backdrop_draw(scene, &(draw.0, draw.1, draw.2));
+                render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx, None);
+                scene.pop_layer();
+            }
         } else {
-            render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx);
+            render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx, None);
         }
         return;
     }
@@ -386,11 +439,24 @@ fn render_group_node<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
                 None,
                 None,
             );
-            render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx);
+            render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx, None);
             scene.pop_layer();
         }
-        _ => render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx),
+        _ => render_group_node_inner(scene, g, base, transform, global_transform, error_handler, ctx, None),
     }
+}
+
+fn emit_backdrop_draw<S: PaintScene>(scene: &mut S, draw: &(Affine, Rect, std::sync::Arc<anyrender::filters::Filter>)) {
+    scene.push_layer(
+        Fill::NonZero,
+        BlendMode::default(),
+        1.0,
+        draw.0,
+        &draw.1,
+        None,
+        Some(draw.2.clone()),
+    );
+    scene.pop_layer();
 }
 
 fn render_group_node_inner<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
@@ -401,8 +467,9 @@ fn render_group_node_inner<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
     global_transform: Affine,
     error_handler: &mut F,
     ctx: &Ctx,
+    backdrop_draw: Option<&(Affine, Rect, std::sync::Arc<anyrender::filters::Filter>, f32)>,
 ) {
-    let alpha = g.opacity().get();
+    let alpha = g.opacity().get() * backdrop_draw.map_or(1.0, |d| d.3);
     let mix = util::to_mix(g.blend_mode());
     // The group's user space (its own `transform` included) in the scene.
     let ts = global_transform * transform;
@@ -459,13 +526,28 @@ fn render_group_node_inner<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
         }
     }
 
+    let direct_backdrop_layer = backdrop_draw.filter(|_| !needs_layer && simple_clip.is_none() && filters.is_empty());
+    if let Some(draw) = direct_backdrop_layer {
+        scene.push_layer(
+            Fill::NonZero,
+            BlendMode::default(),
+            draw.3,
+            draw.0,
+            &draw.1,
+            None,
+            None,
+        );
+    }
+
     // One filled rectangle clipped by one shape (a reftest's usual subject, a
     // background cut to a shape): the shape is filled with the rectangle's
     // paint, so its edges are a filled shape's (a clip layer's coverage rounds a
     // level apart from a fill's), as a reference drawing the shape has them.
-    if let (Some(shapes), false, None, true) = (&clip_shapes, blends, mask, filters.is_empty()) {
-        if fill_clip_shapes(scene, g, base, global_transform, shapes, ctx) {
-            return;
+    if backdrop_draw.is_none() {
+        if let (Some(shapes), false, None, true) = (&clip_shapes, blends, mask, filters.is_empty()) {
+            if fill_clip_shapes(scene, g, base, global_transform, shapes, ctx) {
+                return;
+            }
         }
     }
 
@@ -484,7 +566,7 @@ fn render_group_node_inner<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
             None,
             None,
         );
-        render_filtered(scene, g, base, ts, &filters, global_transform, error_handler, ctx);
+        render_filtered(scene, g, base, ts, &filters, global_transform, error_handler, ctx, backdrop_draw);
         scene.pop_layer();
         return;
     }
@@ -515,7 +597,7 @@ fn render_group_node_inner<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
         );
     }
 
-    render_filtered(scene, g, base, ts, &filters, global_transform, error_handler, ctx);
+    render_filtered(scene, g, base, ts, &filters, global_transform, error_handler, ctx, backdrop_draw);
 
     if let Some(clip) = complex_clip {
         apply_clip(scene, clip, ts, layer_rect);
@@ -528,6 +610,9 @@ fn render_group_node_inner<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
         scene.pop_layer();
     }
     if simple_clip.is_some() {
+        scene.pop_layer();
+    }
+    if direct_backdrop_layer.is_some() {
         scene.pop_layer();
     }
 }
@@ -736,6 +821,7 @@ fn render_filtered<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
     global_transform: Affine,
     error_handler: &mut F,
     ctx: &Ctx,
+    backdrop_draw: Option<&(Affine, Rect, std::sync::Arc<anyrender::filters::Filter>, f32)>,
 ) {
     for graph in filters.iter().rev() {
         graph.push_layer(scene, ts);
@@ -752,6 +838,9 @@ fn render_filtered<S: PaintScene, F: FnMut(&mut S, &usvg::Node)>(
     });
     if let Some(region) = clip {
         scene.push_clip_layer(Fill::NonZero, ts, &region);
+    }
+    if let Some(draw) = backdrop_draw {
+        emit_backdrop_draw(scene, &(draw.0, draw.1, draw.2.clone()));
     }
     render_group(scene, g, base, global_transform, error_handler, ctx);
     if clip.is_some() {

@@ -272,7 +272,15 @@ impl ElementCx<'_, '_> {
             let end_inset = self.inset_px(cap_end, None, width);
             let to = to_y - end_inset;
             let thickness = (width * scale).round().max(1.0);
-            let across = (rule.center * scale - thickness / 2.0).round();
+            let across = if width - rule.gap_half * 2.0 < -0.5
+                && let Some((origin, exact_x, painted_left, _)) =
+                    self.context.column_inline_offsets(self.node, self.node.final_layout().location.x, scale)
+            {
+                let exact_x_px = f64::from(origin + exact_x) * scale;
+                (exact_x_px + rule.center * scale - thickness / 2.0).round() - painted_left
+            } else {
+                (rule.center * scale - thickness / 2.0).round()
+            };
             let (p_from, p_to) = ((from_y * scale).round(), (to * scale).round());
             if p_to <= p_from {
                 continue;
@@ -870,19 +878,52 @@ impl ElementCx<'_, '_> {
                 }
                 // Map from the container's logical border-box space to physical space, then snap:
                 // thickness to whole device pixels, bar centered in the gap, ends to whole pixels.
+                // When fragmented inside a multi-column container with fractional column widths,
+                // snap inline coordinates in the column's global device-pixel grid so rules align
+                // with column-snapped boxes and reference elements.
+                let (exact_x_px, painted_x_px) = if !vertical_wm
+                    && let Some((origin, exact_x, painted_left, _)) = self.context.column_inline_offsets(
+                        self.node,
+                        self.node.final_layout().location.x,
+                        scale,
+                    )
+                {
+                    (f64::from(origin + exact_x) * scale, painted_left)
+                } else {
+                    (0.0, 0.0)
+                };
+                let snap_x = |css_x: f64| (exact_x_px + css_x * scale).round() - painted_x_px;
                 let mut thickness = (width * scale).round().max(1.0);
                 let (horizontal, across, p_from, p_to) = if !vertical_wm {
                     let center_px = rule.center * scale;
                     let outwards = rule.snap_outwards && style == BorderStyle::Solid && (width - rule.gap_half * 2.0).abs() <= 0.5;
-                    let across = if outwards {
+                    let across = if rule.vertical {
+                        if outwards {
+                            snap_x(rule.center - rule.gap_half)
+                        } else if width - rule.gap_half * 2.0 < -0.5 {
+                            (exact_x_px + center_px - thickness / 2.0).round() - painted_x_px
+                        } else {
+                            (center_px - thickness / 2.0).round()
+                        }
+                    } else if outwards {
                         ((rule.center - rule.gap_half) * scale).round()
                     } else {
                         (center_px - thickness / 2.0).round()
                     };
                     if outwards {
-                        thickness = (((rule.center + rule.gap_half) * scale).round() - across).max(thickness);
+                        let far = if rule.vertical {
+                            snap_x(rule.center + rule.gap_half)
+                        } else {
+                            ((rule.center + rule.gap_half) * scale).round()
+                        };
+                        thickness = (far - across).max(thickness);
                     }
-                    (!rule.vertical, across, (from * scale).round(), (to * scale).round())
+                    let (pf, pt) = if rule.vertical {
+                        ((from * scale).round(), (to * scale).round())
+                    } else {
+                        (snap_x(from), snap_x(to))
+                    };
+                    (!rule.vertical, across, pf, pt)
                 } else if rule.vertical {
                     // Logical vertical (constant logical x, running along logical y/block) ->
                     // physical horizontal (constant physical y, running along physical x).
@@ -1428,7 +1469,11 @@ impl ElementCx<'_, '_> {
             1
         };
         let max_row_cols = col_rows.iter().map(|r| r.cols.len()).max().unwrap_or(0);
-        let nc = used_cols.max(max_row_cols);
+        let nc = if self.style.get_column().column_count.is_auto() {
+            max_row_cols
+        } else {
+            used_cols.max(max_row_cols)
+        };
         if nc == 0 || (nc < 2 && nr < 2) {
             return;
         }

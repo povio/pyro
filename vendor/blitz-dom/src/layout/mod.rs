@@ -272,6 +272,7 @@ pub(crate) struct LayoutPassState<'doc> {
     spanner_border_heights: std::collections::HashMap<NodeId, (f32, f32)>,
     column_space_used: std::collections::HashMap<crate::NodeId, f32>,
     column_expansion: std::collections::HashMap<crate::NodeId, f32>,
+    parallel_monolithic_trims: std::collections::HashMap<crate::NodeId, f32>,
     pub(crate) line_shifts: std::collections::HashMap<crate::NodeId, Vec<f32>>,
     flex_line_lengths: std::collections::HashMap<crate::NodeId, Vec<usize>>,
     /// pyro: how many multi-column strips are being laid out (`block_container_is_fragmented`).
@@ -361,6 +362,7 @@ impl<'doc> LayoutPassState<'doc> {
             spanner_border_heights: std::collections::HashMap::new(),
             column_space_used: std::collections::HashMap::new(),
             column_expansion: std::collections::HashMap::new(),
+            parallel_monolithic_trims: std::collections::HashMap::new(),
             line_shifts: std::collections::HashMap::new(),
             flex_line_lengths: std::collections::HashMap::new(),
             multicol_strip_depth: 0,
@@ -2838,11 +2840,12 @@ impl LayoutPassState<'_> {
                     // loaded SVG takes the token's value only for a dimension its own intrinsic size has,
                     // and keeps its own ratio (`<svg width=200>` with no `viewBox` has no ratio: an `<img
                     // width=100>` of it is 150 tall, not 75; WPT html/rendering svg-embedded-sizing).
+                    let snap_svg_px = |px: f32| if px.round() > 0.0 && (px - px.round()).abs() < 1e-4 { px.round() } else { px };
                     let (intrinsic_sizes, default_object_size) = match pyro_natural_size(element_data) {
                         Some((width, height)) if svg_image && is_image && loaded && !raster => (
                             IntrinsicSizes {
-                                width: intrinsic_sizes.width.map(|_| width),
-                                height: intrinsic_sizes.height.map(|_| height),
+                                width: intrinsic_sizes.width.map(|_| snap_svg_px(width)),
+                                height: intrinsic_sizes.height.map(|_| snap_svg_px(height)),
                                 ratio: intrinsic_sizes.ratio,
                             },
                             default_object_size,
@@ -4771,6 +4774,13 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
 
     fn block_child_min_top(&self, child_node_id: NodeId) -> Option<f32> {
         self.child_min_top(child_node_id)
+    }
+
+    fn block_child_overflow_trim(&self, child_node_id: NodeId) -> f32 {
+        if self.multicol_strip_depth == 0 || self.parallel_monolithic_trims.is_empty() {
+            return 0.0;
+        }
+        self.parallel_monolithic_trims.get(&dom_node_id(child_node_id)).copied().unwrap_or(0.0)
     }
 
     fn block_child_clears_floats(&self, child_node_id: NodeId) -> bool {

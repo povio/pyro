@@ -1430,6 +1430,7 @@ impl selectors::Element for BlitzNode<'_> {
                 self.element_state().contains(ElementState::INDETERMINATE)
             }
             NonTSPseudoClass::Lang(ref lang) => self.match_element_lang(None, lang),
+            NonTSPseudoClass::LinkTo(ref arg) => self.match_link_to(None, arg, context),
             // pyro: the element's directionality (`crate::direction`).
             NonTSPseudoClass::Dir(ref dir) => match &**dir {
                 "ltr" => !crate::direction::is_rtl(self),
@@ -1555,7 +1556,58 @@ impl selectors::Element for BlitzNode<'_> {
                         wanted.iter().map(|w| &*w.0),
                     )
             }
-            NonTSPseudoClass::Heading(_) => false,
+            NonTSPseudoClass::Heading(ref levels) => {
+                let mut cur: Option<&crate::Node> = Some(self);
+                let mut level = None;
+                if let Some(el) = self.element_data()
+                    && el.name.ns == markup5ever::ns!(html)
+                {
+                    let base: Option<i32> = match el.name.local.as_ref() {
+                        "h1" => Some(1),
+                        "h2" => Some(2),
+                        "h3" => Some(3),
+                        "h4" => Some(4),
+                        "h5" => Some(5),
+                        "h6" => Some(6),
+                        _ => None,
+                    };
+                    if let Some(base) = base {
+                        let mut offset: i32 = 0;
+                        while let Some(node) = cur {
+                            if let Some(attrs) = node.attrs() {
+                                if let Some(val) = attrs
+                                    .iter()
+                                    .find(|a| &*a.name.local == "headingoffset")
+                                    .map(|a| a.value.as_str())
+                                {
+                                    if let Ok(n) = val
+                                        .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                                        .parse::<i32>()
+                                        && n >= 0
+                                    {
+                                        offset = (offset + n.min(8)).min(8);
+                                    }
+                                }
+                                if attrs
+                                    .iter()
+                                    .any(|a| &*a.name.local == "headingreset")
+                                {
+                                    break;
+                                }
+                            }
+                            cur = TNode::traversal_parent(&node).and_then(|p| p.as_element());
+                        }
+                        level = Some((base + offset).min(9));
+                    }
+                }
+                let Some(level) = level else {
+                    return false;
+                };
+                match levels {
+                    None => true,
+                    Some(list) => list.contains(&level),
+                }
+            }
         }
     }
 
@@ -2074,6 +2126,39 @@ impl<'a> TElement for BlitzNode<'a> {
             None => crate::lang::language(self)
                 .is_some_and(|lang| value.split(',').any(|r| crate::lang::range_matches(lang, r))),
         }
+    }
+
+    fn match_link_to(
+        &self,
+        override_href: Option<Option<style::selector_parser::AttrValue>>,
+        arg: &style::selector_parser::LinkToArgument,
+        context: &MatchingContext<'_, Self::Impl>,
+    ) -> bool {
+        let is_html_link = self.element_data().is_some_and(|e| {
+            e.name.ns == markup5ever::ns!(html)
+                && matches!(e.name.local.as_ref(), "a" | "area" | "link")
+        });
+        if !is_html_link {
+            return false;
+        }
+        let href = match &override_href {
+            Some(h) => h.as_deref().map(|v| &**v),
+            None => self
+                .attrs()
+                .and_then(|attrs| {
+                    attrs
+                        .iter()
+                        .find(|a| &*a.name.local == "href" && a.name.ns == markup5ever::ns!())
+                        .map(|a| a.value.as_str())
+                }),
+        };
+        let elem_base = url::Url::parse(&self.tree().base_url).ok();
+        style::stylesheets::location_rule::matches_link_to(
+            href,
+            elem_base.as_ref(),
+            arg,
+            context.extra_data.cascade_data,
+        )
     }
 
     // pyro: a link to the document itself (`ElementData::flush_link_visited`); its visited style

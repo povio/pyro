@@ -662,8 +662,10 @@ pub struct PageDom {
     /// before a checkpoint pass saw the frame not rendered: the pass owes it a resume once the
     /// frame is rendered again.
     pub(crate) media_audio_blocked: Cell<bool>,
-    /// The paint worklet global (`crate::paint_worklet`), made on the first `addModule()`.
+    /// The paint worklet globals (`crate::paint_worklet`: spec requires at least two), made on the first `addModule()`.
     pub(crate) paint_worklet: RefCell<Option<Rc<pyro_js::Realm>>>,
+    pub(crate) paint_worklet_second: RefCell<Option<Rc<pyro_js::Realm>>>,
+    pub(crate) paint_worklet_defs: RefCell<rustc_hash::FxHashMap<String, crate::paint_worklet::DocumentPaintDef>>,
     /// That worklet's module map (every module of its graphs: entries and imports).
     pub(crate) paint_worklet_modules: pyro_js::WorkletModuleMap,
     /// The animation worklet global (`crate::animation_worklet`), made on the first `addModule()`.
@@ -733,6 +735,7 @@ pub struct PageDom {
     /// A child frame's viewport (its iframe's content box): `None` for top
     /// documents, which keep the emulated viewport.
     frame_viewport: RefCell<Option<FrameViewportSource>>,
+    image_document_url: RefCell<Option<String>>,
     /// pyro: brings the content sizes of the responsively embedded documents its iframes show up to
     /// date in the DOM store before a script reads its layout (css-sizing-4 `frame-sizing`;
     /// [`PageDom::sync_responsive_frames`]), and whether it is running.
@@ -1595,6 +1598,8 @@ impl PageDom {
             media_frame_rendered: Cell::new(true),
             media_audio_blocked: Cell::new(false),
             paint_worklet: RefCell::new(None),
+            paint_worklet_second: RefCell::new(None),
+            paint_worklet_defs: RefCell::new(Default::default()),
             paint_worklet_modules: Default::default(),
             animation_worklet: RefCell::new(None),
             animation_worklet_modules: Default::default(),
@@ -1629,6 +1634,7 @@ impl PageDom {
                 layout
             }),
             frame_viewport: RefCell::new(None),
+            image_document_url: RefCell::new(None),
             responsive_frames: RefCell::new(None),
             responsive_frames_running: Cell::new(false),
         })
@@ -1878,6 +1884,14 @@ impl PageDom {
     pub fn set_window_closed(&self, closed: bool) {
         self.window_closed.set(closed);
     }
+
+    pub fn set_image_document_url(&self, url: Option<&str>) {
+        *self.image_document_url.borrow_mut() = url.map(str::to_owned);
+    }
+
+    pub fn is_image_document_url(&self, url: &str) -> bool {
+        self.image_document_url.borrow().as_deref() == Some(url)
+    }
     pub(crate) fn is_window_closed(&self) -> bool {
         self.window_closed.get()
     }
@@ -2098,6 +2112,7 @@ impl PageDom {
         crate::web_locks::dispose(self);
         crate::usb::dispose(self);
         drop(self.paint_worklet.take());
+        drop(self.paint_worklet_second.take());
         drop(self.animation_worklet.take());
         drop(self.layout_worklet.take());
         drop(self.layout_worklet_engine.take());
@@ -4794,6 +4809,12 @@ impl PageDom {
     /// than its natural size: `pyro_canvas::codec::is_svg`).
     pub(crate) fn image_is_svg(&self, el: NodeId) -> bool {
         self.image_bytes.borrow().get(&el).is_some_and(|entry| pyro_canvas::codec::is_svg(entry.bytes.bytes()))
+    }
+
+    pub(crate) fn image_svg_lease(&self, el: NodeId) -> Option<std::sync::Arc<pyro_raster::SourceLease>> {
+        let map = self.image_bytes.borrow();
+        let entry = map.get(&el)?;
+        pyro_canvas::codec::is_svg(entry.bytes.bytes()).then(|| entry.bytes.clone())
     }
 
     pub(crate) fn image_pixmap(&self, el: NodeId, from_image: bool) -> Option<(pyro_canvas::Bitmap, bool)> {

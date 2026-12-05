@@ -378,6 +378,193 @@ fn strip_svg_font_face_rules(source: &[u8]) -> Option<Vec<u8>> {
     Some(out.into_bytes())
 }
 
+/// pyro: `usvg`'s `simplecss` skips CSS `font:` shorthand declarations inside SVG `<style>`
+/// blocks (e.g. `svg { font: 25px/1 CustomFont }`). Expand simple `font:` declarations inside
+/// `<style>` into `font-style`/`font-weight`/`font-size`/`font-family` so `usvg` applies them.
+#[cfg(feature = "svg")]
+fn expand_svg_font_shorthand(source: &[u8]) -> Option<Vec<u8>> {
+    if !source.windows(5).any(|w| w.eq_ignore_ascii_case(b"font:"))
+        && !source.windows(6).any(|w| w.eq_ignore_ascii_case(b"font :"))
+    {
+        return None;
+    }
+    let text = std::str::from_utf8(source).ok()?;
+    let lower = text.to_ascii_lowercase();
+    let mut out = String::with_capacity(text.len() + 64);
+    let mut pos = 0usize;
+    let mut changed = false;
+
+    while let Some(rel_open) = lower[pos..].find("<style") {
+        let tag_start = pos + rel_open;
+        let after_tag = tag_start + 6;
+        let next_b = text.as_bytes().get(after_tag).copied();
+        if !matches!(next_b, Some(b'>' | b' ' | b'\t' | b'\r' | b'\n')) {
+            out.push_str(&text[pos..after_tag]);
+            pos = after_tag;
+            continue;
+        }
+        let Some(rel_gt) = text[after_tag..].find('>') else { break };
+        let content_start = after_tag + rel_gt + 1;
+        let Some(rel_close) = lower[content_start..].find("</style") else { break };
+        let content_end = content_start + rel_close;
+        out.push_str(&text[pos..content_start]);
+        let css = &text[content_start..content_end];
+        if let Some(rewritten) = rewrite_css_font_shorthands(css) {
+            out.push_str(&rewritten);
+            changed = true;
+        } else {
+            out.push_str(css);
+        }
+        pos = content_end;
+    }
+    if !changed {
+        return None;
+    }
+    out.push_str(&text[pos..]);
+    Some(out.into_bytes())
+}
+
+#[cfg(feature = "svg")]
+fn rewrite_css_font_shorthands(css: &str) -> Option<String> {
+    let mut out = String::with_capacity(css.len() + 32);
+    let mut changed = false;
+    let mut rest = css;
+    while let Some(open) = rest.find('{') {
+        let (before, after_open) = rest.split_at(open + 1);
+        out.push_str(before);
+        let Some(close) = after_open.find('}') else {
+            out.push_str(after_open);
+            rest = "";
+            break;
+        };
+        let (block, after_close) = after_open.split_at(close);
+        let mut decls = block;
+        while !decls.is_empty() {
+            let mut end = decls.len();
+            let (mut in_sq, mut in_dq, mut paren) = (false, false, 0usize);
+            for (i, ch) in decls.char_indices() {
+                match ch {
+                    '\'' if !in_dq => in_sq = !in_sq,
+                    '"' if !in_sq => in_dq = !in_dq,
+                    '(' if !in_sq && !in_dq => paren += 1,
+                    ')' if !in_sq && !in_dq => paren = paren.saturating_sub(1),
+                    ';' if !in_sq && !in_dq && paren == 0 => {
+                        end = i;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            let decl = &decls[..end];
+            let has_semi = end < decls.len();
+            decls = if has_semi { &decls[end + 1..] } else { "" };
+            if let Some((name, val)) = decl.split_once(':')
+                && name.trim().eq_ignore_ascii_case("font")
+                && let Some(expanded) = expand_single_font_shorthand(val.trim())
+            {
+                out.push_str(&expanded);
+                changed = true;
+                continue;
+            }
+            out.push_str(decl);
+            if has_semi {
+                out.push(';');
+            }
+        }
+        out.push('}');
+        rest = &after_close[1..];
+    }
+    out.push_str(rest);
+    changed.then_some(out)
+}
+
+#[cfg(feature = "svg")]
+fn expand_single_font_shorthand(val: &str) -> Option<String> {
+    let important = val.trim_end().ends_with("!important");
+    let clean = val
+        .trim_end()
+        .strip_suffix("!important")
+        .unwrap_or(val)
+        .trim();
+    if clean.is_empty()
+        || matches!(
+            clean.to_ascii_lowercase().as_str(),
+            "caption" | "icon" | "menu" | "message-box" | "small-caption" | "status-bar"
+        )
+    {
+        return None;
+    }
+    let mut font_style: Option<&str> = None;
+    let mut font_weight: Option<&str> = None;
+    let mut idx = 0usize;
+    let bytes = clean.as_bytes();
+    while idx < bytes.len() {
+        while idx < bytes.len() && bytes[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        let tok_start = idx;
+        while idx < bytes.len() && !bytes[idx].is_ascii_whitespace() && bytes[idx] != b'/' {
+            idx += 1;
+        }
+        let tok = &clean[tok_start..idx];
+        if tok.is_empty() {
+            break;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if matches!(lower.as_str(), "normal" | "small-caps")
+            || matches!(
+                lower.as_str(),
+                "ultra-condensed" | "extra-condensed" | "condensed" | "semi-condensed"
+                    | "semi-expanded" | "expanded" | "extra-expanded" | "ultra-expanded"
+            )
+        {
+            continue;
+        }
+        if matches!(lower.as_str(), "italic" | "oblique") {
+            font_style = Some(tok);
+            continue;
+        }
+        if matches!(lower.as_str(), "bold" | "bolder" | "lighter")
+            || (tok.bytes().all(|b| b.is_ascii_digit()) && (1..=1000).contains(&tok.parse::<u16>().unwrap_or(0)))
+        {
+            font_weight = Some(tok);
+            continue;
+        }
+        // Must be font-size (optionally followed by /line-height), then font-family.
+        let size = tok;
+        let looks_like_size = size.as_bytes().first().is_some_and(|b| b.is_ascii_digit() || *b == b'.')
+            || matches!(
+                lower.as_str(),
+                "xx-small" | "x-small" | "small" | "medium" | "large" | "x-large" | "xx-large" | "xxx-large"
+                    | "smaller" | "larger"
+            );
+        if !looks_like_size {
+            return None;
+        }
+        let mut after = clean[idx..].trim_start();
+        if let Some(after_slash) = after.strip_prefix('/') {
+            let lh = after_slash.trim_start();
+            let lh_end = lh.find(|c: char| c.is_ascii_whitespace()).unwrap_or(lh.len());
+            after = lh[lh_end..].trim_start();
+        }
+        if after.is_empty() {
+            return None;
+        }
+        let imp = if important { " !important" } else { "" };
+        let mut out = String::new();
+        use std::fmt::Write;
+        if let Some(st) = font_style {
+            let _ = write!(out, "font-style:{st}{imp};");
+        }
+        if let Some(wt) = font_weight {
+            let _ = write!(out, "font-weight:{wt}{imp};");
+        }
+        let _ = write!(out, "font-size:{size}{imp};font-family:{after}{imp};");
+        return Some(out);
+    }
+    None
+}
+
 #[cfg(feature = "svg")]
 fn svg_font_db() -> (Arc<fontdb::Database>, u64) {
     match &*WEB_FONT_DB.read().unwrap_or_else(|e| e.into_inner()) {
@@ -909,7 +1096,7 @@ fn inject_svg_viewport_size(svg: &str, vw: f32, vh: f32) -> Option<String> {
 /// pyro: per SVG 2, `<image>` ignores the referenced SVG root's `preserveAspectRatio` (treating
 /// it as `none`) unless the `<image>`'s `preserveAspectRatio` begins with `defer`.
 #[cfg(feature = "svg")]
-fn set_svg_preserve_aspect_ratio_none(svg: &str) -> Option<String> {
+fn set_svg_preserve_aspect_ratio_none(svg: &str, fallback_size: Option<(f64, f64)>) -> Option<String> {
     let doc = usvg::roxmltree::Document::parse_with_options(
         svg,
         usvg::roxmltree::ParsingOptions { allow_dtd: true, ..Default::default() },
@@ -921,14 +1108,22 @@ fn set_svg_preserve_aspect_ratio_none(svg: &str) -> Option<String> {
     }
     let vb_attr = root.attributes().find(|a| a.name() == "viewBox")?;
     // usvg ignores `preserveAspectRatio="none"` on the root `<svg>` element and always applies
-    // `xMidYMid meet` to its `viewBox`. When both `width` and `height` are concrete non-% numbers,
-    // bake the `none` stretch into an inner `<g>` and drop `viewBox`.
-    if let (Some(w_str), Some(h_str)) = (root.attribute("width"), root.attribute("height"))
-        && !w_str.contains('%')
-        && !h_str.contains('%')
-        && let (Ok(w), Ok(h)) = (w_str.trim().trim_end_matches("px").parse::<f64>(), h_str.trim().trim_end_matches("px").parse::<f64>())
-        && w > 0.0
-        && h > 0.0
+    // `xMidYMid meet` to its `viewBox`. When both `width` and `height` are concrete non-% numbers
+    // (or `fallback_size` gives the `<image>` viewport when omitted), bake the `none` stretch into
+    // an inner `<g>` and drop `viewBox`.
+    let parse_attr_dim = |name: &str| -> Option<f64> {
+        let s = root.attribute(name)?;
+        (!s.contains('%'))
+            .then(|| s.trim().trim_end_matches("px").parse::<f64>().ok())
+            .flatten()
+            .filter(|&v| v > 0.0)
+    };
+    let dims = match (parse_attr_dim("width"), parse_attr_dim("height")) {
+        (Some(w), Some(h)) => Some((w, h)),
+        (None, None) => fallback_size.filter(|&(w, h)| w > 0.0 && h > 0.0),
+        _ => None,
+    };
+    if let Some((w, h)) = dims
         && let Ok(vb) = vb_attr.value().parse::<svgtypes::ViewBox>()
         && vb.w > 0.0
         && vb.h > 0.0
@@ -1094,7 +1289,14 @@ fn bind_inline_svg_images(source: &[u8], fallback: usvg::Size) -> Option<(String
                     && !node
                         .attribute("preserveAspectRatio")
                         .is_some_and(|v| v.trim_start().starts_with("defer"))
-                    && let Some(rewritten) = set_svg_preserve_aspect_ratio_none(&current)
+                    && let Some(rewritten) = set_svg_preserve_aspect_ratio_none(
+                        &current,
+                        matches!(
+                            node.attribute("preserveAspectRatio").map(str::trim),
+                            None | Some("none")
+                        )
+                        .then_some((f64::from(size.width()), f64::from(size.height()))),
+                    )
                 {
                     current = std::borrow::Cow::Owned(rewritten);
                 }
@@ -1597,6 +1799,8 @@ pub fn parse_svg_resources_with_params(source: &[u8], resources: Option<&SvgReso
         None
     };
     let source = stripped_fonts.as_deref().unwrap_or(source);
+    let expanded_fonts = expand_svg_font_shorthand(source);
+    let source = expanded_fonts.as_deref().unwrap_or(source);
     let fontdb = local_fontdb.clone().unwrap_or(base_fontdb);
     let resources = resources.filter(|map| !map.read().unwrap().is_empty());
     let cacheable = params.is_empty() && local_fontdb.is_none() && resources.is_none() && source.len() <= 65536 && !source.windows(5).any(|text| text.eq_ignore_ascii_case(b"data:")) && !source.starts_with(&[0x1f, 0x8b]);

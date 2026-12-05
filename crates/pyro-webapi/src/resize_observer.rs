@@ -32,7 +32,8 @@ use pyro_dom::NodeId;
 use pyro_js::{
     ClassDef, IdentityKey, JsClass, JsError, JsResult, NoParent, Persistent, RealmId, Scope, Value, WeakRealm,
 };
-use rustc_hash::FxHashMap;
+use std::hash::{Hash, Hasher};
+use rustc_hash::{FxHashMap, FxHasher};
 
 use crate::collections::NodeHold;
 use crate::target::page_of;
@@ -46,9 +47,41 @@ type Stamp = (NodeId, ((u64, u64, u32, u32), u64), Option<u64>);
 /// the animated values that can change a box's size (not those only painted: a toast's progress
 /// bar scaling for seconds changes no size, and gathering on each of its frames kept every
 /// settle waiting for it).
-fn observation_stamp(page: &PageDom) -> Stamp {
-    let layout = page.layout().observation_stamp(&page.dom.borrow());
+fn observation_stamp_with(page: &PageDom, dom: &pyro_dom::Dom) -> Stamp {
+    let layout = page.layout().observation_stamp(dom);
     (page.document(), layout, page.resize_animation_stamp())
+}
+
+fn observation_stamp(page: &PageDom) -> Stamp {
+    observation_stamp_with(page, &page.dom.borrow())
+}
+
+fn combined_stamp(page: &PageDom, own_dom: Option<&pyro_dom::Dom>) -> Option<u64> {
+    let mut h = FxHasher::default();
+    let own = match own_dom {
+        Some(dom) => observation_stamp_with(page, dom),
+        None => observation_stamp(page),
+    };
+    own.hash(&mut h);
+    let observers: Vec<_> = page.resizes.observers.borrow().iter().filter_map(Weak::upgrade).collect();
+    let mut seen_pages = Vec::new();
+    for obs in observers {
+        for t in obs.targets.borrow().iter() {
+            let Some(tp) = t.node.page.upgrade() else { continue };
+            let tid = tp.id();
+            if tid == page.id() || seen_pages.contains(&tid) {
+                continue;
+            }
+            seen_pages.push(tid);
+            tid.hash(&mut h);
+            if let Ok(dom) = tp.dom.try_borrow() {
+                observation_stamp_with(&tp, &dom).hash(&mut h);
+            } else {
+                return None;
+            };
+        }
+    }
+    Some(h.finish())
 }
 
 /// Why a gather wake is queued.
@@ -100,8 +133,11 @@ fn schedule_gather(owner: &Rc<PageDom>, delay: Duration, wake: Wake) {
 pub(crate) struct BindingState {
     owner: RefCell<Weak<PageDom>>,
     observers: RefCell<Vec<Weak<Observer>>>,
+    /// Owner pages that have a `ResizeObserver` observing targets inside this document.
+    linked_owners: RefCell<Vec<Weak<PageDom>>>,
+    visiting: Cell<bool>,
     pub(crate) pins: RefCell<FxHashMap<u64, Persistent>>,
-    stamp: Cell<Option<Stamp>>,
+    stamp: Cell<Option<u64>>,
     queued: Cell<bool>,
     /// Flow layout pacing: when the next gather may run, and the identity
     /// of the delayed wake that may perform it.
@@ -138,14 +174,11 @@ impl BindingState {
             return true;
         }
         let Some(seen) = self.stamp.get() else { return false };
-        let (layout_stamp, has_anim_source) = {
-            let Some(layout) = page.try_layout() else { return false };
-            (layout.observation_stamp(dom), layout.style().animation_stamp().is_some())
-        };
-        let anim_stamp = if has_anim_source { page.resize_animation_stamp() } else { None };
-        if seen != (page.document(), layout_stamp, anim_stamp) {
+        let Some(now_stamp) = combined_stamp(page, Some(dom)) else { return false };
+        if seen != now_stamp {
             return false;
         }
+        let has_anim_source = page.try_layout().is_some_and(|l| l.style().animation_stamp().is_some());
         if !self.queued.get()
             && self.observers.borrow().iter().filter_map(Weak::upgrade).any(|o| !o.records.borrow().is_empty())
         {
@@ -300,15 +333,12 @@ impl Observer {
         }
         Ok(())
     }
-    fn element(&self, s: &Scope<'_>, value: Value<'_>) -> JsResult<NodeId> {
-        let page = self.page()?;
+    fn element(&self, s: &Scope<'_>, value: Value<'_>) -> JsResult<(Rc<PageDom>, NodeId)> {
+        let _ = self.page()?;
         let node = s
             .unwrap::<crate::node::Element>(value)
             .ok_or_else(|| JsError::Type("ResizeObserver target must be an Element".into()))?;
-        if node.page().id() != page.id() {
-            return Err(JsError::dom("NotSupportedError", "Cross-PageDom observation is not implemented"));
-        }
-        Ok(node.id)
+        Ok((node.page().clone(), node.id))
     }
 }
 
@@ -337,12 +367,16 @@ fn measure(page: &PageDom, id: NodeId) -> Sizes {
     let [top, right, bottom, left] = layout.padding_widths(&dom, id);
     let width = (layout.client_width(&dom, id) - left - right).max(0.0);
     let height = (layout.client_height(&dom, id) - top - bottom).max(0.0);
+    let (cx0, cy0) = layout.content_box_origin(&dom, id);
     let dpr = layout.device_pixel_ratio();
     let sizes = Sizes {
         origin: (left / zoom, top / zoom),
         content: (width / zoom, height / zoom),
         border: (layout.offset_width(&dom, id) / zoom, layout.offset_height(&dom, id) / zoom),
-        device_pixel_content: ((width * dpr).round(), (height * dpr).round()),
+        device_pixel_content: (
+            (((cx0 + width) * dpr).round() - (cx0 * dpr).round()).max(0.0),
+            (((cy0 + height) * dpr).round() - (cy0 * dpr).round()).max(0.0),
+        ),
         vertical: false,
     };
     Sizes { vertical: has_vertical_writing_mode(&layout, &dom, id), ..sizes }
@@ -469,7 +503,7 @@ impl JsClass for ResizeObserver {
         });
         def.method("observe", 1, |s, o, args| {
             args.require(1, "ResizeObserver.observe")?;
-            let id = o.element(s, args.get(0))?;
+            let (target_page, id) = o.element(s, args.get(0))?;
             let mut observed = ObservedBox::Content;
             if let Some(opts) = args.get(1).as_object() {
                 let b = opts.get_atom("box")?;
@@ -488,11 +522,21 @@ impl JsClass for ResizeObserver {
                 }
             }
             let page = o.page()?;
+            let same_target = |t: &Observation| {
+                t.node.id == id && t.node.page.upgrade().is_some_and(|p| p.id() == target_page.id())
+            };
             // Observing again with another box starts a new observation.
-            if !o.targets.borrow().iter().any(|t| t.node.id == id && t.observed == observed) {
-                o.targets.borrow_mut().retain(|t| t.node.id != id);
-                let node = NodeLease::new(&page, id)?;
+            if !o.targets.borrow().iter().any(|t| same_target(t) && t.observed == observed) {
+                o.targets.borrow_mut().retain(|t| !same_target(t));
+                let node = NodeLease::new(&target_page, id)?;
                 o.targets.borrow_mut().push(Observation { node, observed, last: None });
+                if target_page.id() != page.id() {
+                    let mut linked = target_page.resizes.linked_owners.borrow_mut();
+                    linked.retain(|w| w.strong_count() > 0);
+                    if !linked.iter().any(|w| w.upgrade().is_some_and(|p| p.id() == page.id())) {
+                        linked.push(Rc::downgrade(&page));
+                    }
+                }
                 page.resizes.stamp.set(None);
                 o.reconcile(&page)?;
             }
@@ -500,9 +544,11 @@ impl JsClass for ResizeObserver {
         });
         def.method("unobserve", 1, |s, o, args| {
             args.require(1, "ResizeObserver.unobserve")?;
-            let id = o.element(s, args.get(0))?;
+            let (target_page, id) = o.element(s, args.get(0))?;
             let page = o.page()?;
-            o.targets.borrow_mut().retain(|t| t.node.id != id);
+            o.targets.borrow_mut().retain(|t| {
+                !(t.node.id == id && t.node.page.upgrade().is_some_and(|p| p.id() == target_page.id()))
+            });
             o.reconcile(&page)?;
             Ok(s.undefined())
         });
@@ -558,10 +604,11 @@ fn sizes<'s>(s: &Scope<'s>, size: (f64, f64)) -> JsResult<Value<'s>> {
     freeze.as_object().expect("Object.freeze").call(None, &[list.value()])
 }
 
-fn entries<'s>(s: &Scope<'s>, page: &Rc<PageDom>, records: Vec<Pending>) -> JsResult<Value<'s>> {
+fn entries<'s>(s: &Scope<'s>, _page: &Rc<PageDom>, records: Vec<Pending>) -> JsResult<Value<'s>> {
     let mut values = pyro_js::RootedVec::new();
     for record in records {
-        let target = NodeHold::new(page, record.target.id)?;
+        let Some(target_page) = record.target.page.upgrade() else { continue };
+        let target = NodeHold::new(&target_page, record.target.id)?;
         let entry = s.wrap::<ResizeObserverEntry>(EntryData { target, sizes: record.sizes }, None)?;
         values.push(s, entry.value());
     }
@@ -576,8 +623,8 @@ pub(crate) fn request_update(page: &PageDom) {
     if page.is_disposed() || !page.resizes.has_observers() {
         return;
     }
-    let stamp = observation_stamp(page);
-    if page.resizes.stamp.get() == Some(stamp) && page.resizes.wake_queued.borrow().is_none() {
+    let stamp = combined_stamp(page, None);
+    if stamp.is_some() && page.resizes.stamp.get() == stamp && page.resizes.wake_queued.borrow().is_none() {
         return;
     }
     // A stale delayed closure still exists, but cannot consume a later wake.
@@ -593,25 +640,42 @@ pub(crate) fn request_update(page: &PageDom) {
 /// callbacks run before the caller's next step) instead of from a task of its own. No work for a
 /// document without observers, or whose layout did not change.
 pub fn rendering_step(page: &Rc<PageDom>) {
-    if page.is_disposed() || !page.resizes.has_observers() {
+    if page.is_disposed() {
         return;
     }
-    // A loop that left shallow targets active owes them to this update, whatever else changed
-    // (their observations differ from their last report: the stamp says nothing about them).
-    let owed = page.resizes.deferred.replace(false);
-    if owed {
-        page.resizes.stamp.set(None);
-    }
-    // A heavy document is not laid out again by every frame: its checkpoint pacing gathers it.
-    let too_soon = page.resizes.frame_gather_after.get().is_some_and(|after| after > Instant::now());
-    if too_soon && !owed && !page.resizes.queued.get() {
-        after_task(page);
+    if page.resizes.visiting.replace(true) {
         return;
     }
-    request_update(page);
-    if page.resizes.queued.get() {
-        notify(page);
+    if page.resizes.has_observers() {
+        // A loop that left shallow targets active owes them to this update, whatever else changed
+        // (their observations differ from their last report: the stamp says nothing about them).
+        let owed = page.resizes.deferred.replace(false);
+        if owed {
+            page.resizes.stamp.set(None);
+        }
+        // A heavy document is not laid out again by every frame: its checkpoint pacing gathers it.
+        let too_soon = page.resizes.frame_gather_after.get().is_some_and(|after| after > Instant::now());
+        if too_soon && !owed && !page.resizes.queued.get() {
+            after_task(page);
+        } else {
+            request_update(page);
+            if page.resizes.queued.get() {
+                notify(page);
+            }
+        }
     }
+    let linked: Vec<_> = page
+        .resizes
+        .linked_owners
+        .borrow()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|p| !p.is_disposed() && p.id() != page.id())
+        .collect();
+    for owner in linked {
+        rendering_step(&owner);
+    }
+    page.resizes.visiting.set(false);
 }
 
 /// Checkpoint from `PageDom::after_task`.
@@ -619,10 +683,30 @@ pub(crate) fn after_task(page: &PageDom) {
     if page.is_disposed() {
         return;
     }
-    let Some(owner) = page.resizes.owner.borrow().upgrade() else { return };
-    if !page.resizes.has_observers() { return; }
-    let stamp = observation_stamp(page);
-    if page.resizes.stamp.get() != Some(stamp) && !page.resizes.observers.borrow().is_empty() {
+    if page.resizes.visiting.replace(true) {
+        return;
+    }
+    let linked: Vec<_> = page
+        .resizes
+        .linked_owners
+        .borrow()
+        .iter()
+        .filter_map(Weak::upgrade)
+        .filter(|p| !p.is_disposed() && p.id() != page.id())
+        .collect();
+    for owner in linked {
+        after_task(&owner);
+    }
+    let Some(owner) = page.resizes.owner.borrow().upgrade() else {
+        page.resizes.visiting.set(false);
+        return;
+    };
+    if !page.resizes.has_observers() {
+        page.resizes.visiting.set(false);
+        return;
+    }
+    let stamp = combined_stamp(page, None);
+    if page.resizes.stamp.get() != stamp && !page.resizes.observers.borrow().is_empty() {
         // Each gather lays out the whole document under the flow layout.
         // Chromium gathers once per rendering update, not per task: gather
         // at most every max(16 ms, twice the last gather's cost), and wake
@@ -630,11 +714,12 @@ pub(crate) fn after_task(page: &PageDom) {
         let now = Instant::now();
         if let Some(next) = page.resizes.next_gather.get().filter(|&n| n > now) {
             schedule_gather(&owner, next - now, Wake::Owed);
+            page.resizes.visiting.set(false);
             return;
         }
     }
     let started = Instant::now();
-    if page.resizes.stamp.replace(Some(stamp)) != Some(stamp) {
+    if stamp.is_none() || page.resizes.stamp.replace(stamp) != stamp {
         page.resizes.deferred.set(false);
         gather(page, &owner, None);
         let cost = started.elapsed();
@@ -673,13 +758,21 @@ pub(crate) fn after_task(page: &PageDom) {
             }
         }
     }
+    page.resizes.visiting.set(false);
+}
+
+fn target_depth(tpage: &PageDom, id: NodeId) -> usize {
+    if tpage.is_disposed() {
+        return 0;
+    }
+    depth_of(&tpage.dom.borrow(), id)
 }
 
 /// RO § 3.4 "gather active resize observations at depth": every observation whose observed box
 /// differs from the one last reported becomes a record of its observer, unless its target is not
 /// deeper than `limit` (the shallowest target the loop delivered last): then the observation is
 /// skipped and stays active. Returns whether one was skipped.
-fn gather(page: &PageDom, owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
+fn gather(page: &PageDom, _owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
     // HTML "update the rendering" (whatwg/html#11613): update post-layout scroll-state snapshots
     // (`scroll-state(stuck)`) inside the ResizeObserver loop before gathering observations.
     if let (Ok(dom), Some(layout)) = (page.dom.try_borrow(), page.try_layout()) {
@@ -695,26 +788,31 @@ fn gather(page: &PageDom, owner: &Rc<PageDom>, limit: Option<usize>) -> bool {
             continue;
         }
         for target in observer.targets.borrow_mut().iter_mut() {
-            // Contents `content-visibility` skips are not rendered, so their targets are not
-            // observed until they are again: what they had last stays the size to compare (CSS
-            // Contain 2 § 4.1; WPT css-contain `content-visibility-031`).
-            if page.layout().style().in_ancestors_skipped_contents(&page.dom.borrow(), target.node.id) {
-                continue;
-            }
-            let sizes = measure(page, target.node.id);
+            let Some(tpage) = target.node.page.upgrade() else { continue };
+            let (sizes, depth) = if tpage.is_disposed() {
+                (Sizes::default(), 0)
+            } else {
+                // Contents `content-visibility` skips are not rendered, so their targets are not
+                // observed until they are again: what they had last stays the size to compare (CSS
+                // Contain 2 § 4.1; WPT css-contain `content-visibility-031`).
+                if tpage.layout().style().in_ancestors_skipped_contents(&tpage.dom.borrow(), target.node.id) {
+                    continue;
+                }
+                (measure(&tpage, target.node.id), target_depth(&tpage, target.node.id))
+            };
             let size = sizes.of(target.observed);
             if target.last == Some(size) {
                 continue;
             }
-            if limit.is_some_and(|limit| depth_of(&page.dom.borrow(), target.node.id) <= limit) {
+            if limit.is_some_and(|limit| depth <= limit) {
                 skipped = true;
                 continue;
             }
             target.last = Some(size);
-            if let Ok(node) = NodeLease::new(owner, target.node.id) {
+            if let Ok(node) = NodeLease::new(&tpage, target.node.id) {
                 let mut records = observer.records.borrow_mut();
                 // Only the latest size per target is reported.
-                records.retain(|r| r.target.id != target.node.id);
+                records.retain(|r| !(r.target.id == target.node.id && r.target.page.as_ptr() == node.page.as_ptr()));
                 records.push(Pending { target: node, sizes });
             }
         }
@@ -745,8 +843,8 @@ fn notify(page: &Rc<PageDom>) {
     // loop the page did not make, whose `error` event fails the page (WPT css-sizing
     // `responsive-iframe/responsive-iframe-navigation?origin=same`). Gather what changed since
     // first, so the delivery reports the layout it is delivered at.
-    let stamp = observation_stamp(page);
-    if page.resizes.stamp.replace(Some(stamp)) != Some(stamp) {
+    let stamp = combined_stamp(page, None);
+    if stamp.is_none() || page.resizes.stamp.replace(stamp) != stamp {
         page.resizes.deferred.set(false);
         gather(page, page, None);
     }
@@ -773,7 +871,7 @@ fn notify(page: &Rc<PageDom>) {
     } else if gathered && !page.is_disposed() {
         page.resizes.deferred_streak.set(0);
         // The callbacks' own changes are gathered: the checkpoint need not gather them again.
-        page.resizes.stamp.set(Some(observation_stamp(page)));
+        page.resizes.stamp.set(combined_stamp(page, None));
     }
 }
 
@@ -803,10 +901,9 @@ fn broadcast(page: &Rc<PageDom>) -> Option<usize> {
         if records.is_empty() {
             continue;
         }
-        {
-            let dom = page.dom.borrow();
-            for record in &records {
-                let depth = depth_of(&dom, record.target.id);
+        for record in &records {
+            if let Some(tpage) = record.target.page.upgrade().filter(|p| !p.is_disposed()) {
+                let depth = depth_of(&tpage.dom.borrow(), record.target.id);
                 shallowest = Some(shallowest.map_or(depth, |d: usize| d.min(depth)));
             }
         }

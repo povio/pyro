@@ -1063,7 +1063,7 @@
         return newBitmap(made);
       }
       if (o.webgl) {
-        return newBitmap(natives.blankBitmap(o.width, o.height));
+        return newBitmap(natives.transferWebGL(o.webgl, o.width, o.height));
       }
       if (!o.context) throw domError('InvalidStateError', 'Cannot transfer an ImageBitmap from an OffscreenCanvas with no context');
       return newBitmap(natives.transferContext(o.context));
@@ -1549,7 +1549,7 @@
       const seed = filterNumber(o, 'seed', 0);
       const stitch = filterEnum(o, 'stitchTiles', ['stitch', 'noStitch'], 'noStitch');
       const type = filterEnum(o, 'type', ['fractalNoise', 'turbulence'], 'turbulence');
-      return `<feTurbulence baseFrequency="${fx} ${fy}" numOctaves="${octaves}" seed="${seed}" stitchTiles="${stitch}" type="${type}"/>`;
+      return `<feTurbulence color-interpolation-filters="linearRGB" baseFrequency="${fx} ${fy}" numOctaves="${octaves}" seed="${seed}" stitchTiles="${stitch}" type="${type}"/>`;
     },
   };
   // The primitives of `init` (a dictionary or a sequence of them) as SVG markup. A dictionary

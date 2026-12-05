@@ -327,6 +327,9 @@ pub struct Dom {
     /// pyro: each frame document's animations now, by its client (`FrameDocument::client`): the
     /// renderer samples them into the frame's document (`data-pyro-key` elements).
     pub frame_animations: rustc_hash::FxHashMap<String, std::sync::Arc<crate::animation::AnimationFrame>>,
+    /// pyro: each frame document's active WebVTT cues JSON now, by its client
+    /// (`FrameDocument::client`): the renderer builds cue overlays for frame `<video>` elements.
+    pub frame_video_cues: rustc_hash::FxHashMap<String, Vec<(u64, String)>>,
     /// Versions at or below this have no complete journal.
     journal_floor: std::cell::Cell<u64>,
     /// Lazy/Active/Disabled state of the change journal.
@@ -503,6 +506,7 @@ impl Dom {
             sheet_policies: Default::default(),
             sheet_tainted: Default::default(),
             frame_animations: Default::default(),
+            frame_video_cues: Default::default(),
             journal_floor: std::cell::Cell::new(0),
             journal_mode: std::cell::Cell::new(JournalMode::Lazy),
             style_snapshots: Default::default(),
@@ -1250,6 +1254,7 @@ impl Dom {
             pragma_language: None,
             client_hint_metas: Vec::new(),
             scanned_client_hint_metas: Vec::new(),
+            vertical_scroll_disabled: false,
         };
         let idx = self.alloc(NodeKind::Document(Box::new(data)), NIL);
         // A document owns itself, and is connected.
@@ -1343,6 +1348,20 @@ impl Dom {
         if let NodeKind::Document(d) = &mut self.n_mut(i).kind {
             if d.frame_margins != margins {
                 d.frame_margins = margins;
+                self.bump_tree();
+            }
+        }
+    }
+
+    pub fn vertical_scroll_disabled(&self, doc: NodeId) -> bool {
+        self.document_data(doc).is_ok_and(|d| d.vertical_scroll_disabled)
+    }
+
+    pub fn set_vertical_scroll_disabled(&mut self, doc: NodeId, disabled: bool) {
+        let Ok(i) = self.check(doc) else { return };
+        if let NodeKind::Document(d) = &mut self.n_mut(i).kind {
+            if d.vertical_scroll_disabled != disabled {
+                d.vertical_scroll_disabled = disabled;
                 self.bump_tree();
             }
         }
@@ -6127,6 +6146,10 @@ pub struct FrameDocument {
     /// pyro: custom highlights and target-text ranges inside this frame, addressed by 0-based
     /// preorder text-node index and UTF-16 code-unit offset.
     pub highlights: Vec<(Option<String>, Vec<((usize, u32), (usize, u32))>)>,
+    /// Permissions-Policy `vertical-scroll` is disabled for this frame's document.
+    pub vertical_scroll_disabled: bool,
+    /// This frame's document is an XML document (e.g. XHTML or SVG).
+    pub xml_document: bool,
 }
 
 /// pyro: a document's frame table: its frame elements' documents by index, and the nonce its
@@ -6148,6 +6171,8 @@ impl FrameDocument {
         self.client.hash(&mut h);
         self.sheets.hash(&mut h);
         self.highlights.hash(&mut h);
+        self.vertical_scroll_disabled.hash(&mut h);
+        self.xml_document.hash(&mut h);
         for (index, frame) in &self.frames.entries {
             index.hash(&mut h);
             frame.version().hash(&mut h);

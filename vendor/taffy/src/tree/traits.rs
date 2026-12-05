@@ -636,6 +636,14 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
         None
     }
 
+    /// pyro: vertical overflow of a monolithic block child past its column end in a parallel
+    /// fragmentainer row, so subsequent siblings begin in the next column rather than past the
+    /// overflow (CSS Break 3).
+    fn block_child_overflow_trim(&self, child_node_id: NodeId) -> f32 {
+        let _ = child_node_id;
+        0.0
+    }
+
     /// pyro: whether a block-level child clears every float before it whatever its `clear` (a
     /// column spanner: the floats before it are in the row of columns it ends).
     fn block_child_clears_floats(&self, child_node_id: NodeId) -> bool {

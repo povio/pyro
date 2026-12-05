@@ -205,6 +205,8 @@ pub fn frame_table(table: pyro_dom::FrameTable) -> pyro_render::FrameTable {
                 version,
                 sheets: frame.sheets,
                 highlights: frame.highlights,
+                vertical_scroll_disabled: frame.vertical_scroll_disabled,
+                xml_document: frame.xml_document,
             };
             (index, content)
         })
@@ -536,6 +538,8 @@ impl BlitzGeometry {
             limited_quirks_mode: dom.is_limited_quirks_mode(style.document()),
             frame_margin_width: dom.frame_margins(style.document()).0,
             frame_margin_height: dom.frame_margins(style.document()).1,
+            vertical_scroll_disabled: dom.vertical_scroll_disabled(style.document()),
+            focus_visible: dom.focus_visible(style.document()),
             content_language: dom.content_language(style.document()).map(str::to_owned),
             registered_properties: style
                 .registered_properties()
@@ -553,6 +557,7 @@ impl BlitzGeometry {
             image_time_ms: 0.0,
             image_anim_times: Vec::new(),
             video_cues: Vec::new(),
+            frame_video_cues: Vec::new(),
             delta: None,
         };
         if let Some(t) = t {
@@ -568,6 +573,7 @@ impl BlitzGeometry {
         let focused = dom.focused(doc).ok().flatten().map(pyro_dom::snapshot::render_key);
         let active = dom.activated(doc).map(pyro_dom::snapshot::render_key);
         let focus_visible = dom.focus_visible(doc);
+        let vertical_scroll_disabled = dom.vertical_scroll_disabled(doc);
         let marker_group = dom.marker_focus(doc).map(|(owner, ring)| (pyro_dom::snapshot::render_key(owner), ring));
         // pyro: what the selection holds relevant to the user (`content-visibility: auto`).
         let selection = dom
@@ -580,7 +586,7 @@ impl BlitzGeometry {
                     // (A selection change is journaled for the engine only while an element follows it.)
                     dom.set_selection_tracked(r.has_content_visibility_auto(self.page));
                     r.set_content_visibility_selection(self.page, selection);
-                    r.set_interaction_states(self.page, hovered, focused, active, focus_visible, style_only);
+                    r.set_interaction_states(self.page, hovered, focused, active, focus_visible, vertical_scroll_disabled, style_only);
                     let target_states = r.scroll_target_states(self.page);
                     dom.set_scroll_target_states(
                         target_states
@@ -1490,8 +1496,14 @@ impl GeometrySource for BlitzGeometry {
 
     fn set_transition_boxes(&self, root: u64, old: &[pyro_dom::geometry::TransitionBox], new: &[pyro_dom::geometry::TransitionBox]) -> bool {
         if old.len() > 256 || new.len() > 256 { return false; }
-        let convert = |boxes: &[pyro_dom::geometry::TransitionBox]| boxes.iter().map(|item| pyro_render::TransitionBox { key: item.key, name: item.name.clone(), size: item.size, transform: item.transform, ink: item.ink, image: None, group_styles: item.group_styles.clone(), group_classes: item.group_classes.clone(), containing_group: item.containing_group.clone(), children_border: item.children_border.clone(), children_border_insets: item.children_border_insets }).collect::<Vec<_>>();
+        let convert = |boxes: &[pyro_dom::geometry::TransitionBox]| boxes.iter().map(|item| pyro_render::TransitionBox { key: item.key, name: item.name.clone(), size: item.size, transform: item.transform, transform_3d: item.transform_3d, ink: item.ink, image: None, group_styles: item.group_styles.clone(), group_classes: item.group_classes.clone(), containing_group: item.containing_group.clone(), children_border: item.children_border.clone(), children_border_insets: item.children_border_insets }).collect::<Vec<_>>();
         RENDERER.with(|renderer| renderer.try_borrow_mut().ok()?.as_mut()?.set_transition_boxes(self.page, root, &convert(old), &convert(new))).is_some()
+    }
+
+    fn update_transition_new_boxes(&self, root: u64, old: &[pyro_dom::geometry::TransitionBox], new: &[pyro_dom::geometry::TransitionBox]) -> bool {
+        if old.len() > 256 || new.len() > 256 { return false; }
+        let convert = |boxes: &[pyro_dom::geometry::TransitionBox]| boxes.iter().map(|item| pyro_render::TransitionBox { key: item.key, name: item.name.clone(), size: item.size, transform: item.transform, transform_3d: item.transform_3d, ink: item.ink, image: None, group_styles: item.group_styles.clone(), group_classes: item.group_classes.clone(), containing_group: item.containing_group.clone(), children_border: item.children_border.clone(), children_border_insets: item.children_border_insets }).collect::<Vec<_>>();
+        RENDERER.with(|renderer| renderer.try_borrow_mut().ok().and_then(|mut r| Some(r.as_mut()?.update_transition_new_boxes(self.page, root, &convert(old), &convert(new))))).unwrap_or(false)
     }
 
     fn set_transition_samples(&self, root:u64, values:&[(usize,usize,f64)]) -> bool {
@@ -1528,9 +1540,29 @@ impl GeometrySource for BlitzGeometry {
                 None => (None, (0, 0)),
             };
             pyro_dom::geometry::TransitionBox {
-                key: item.key, name: item.name, size: item.size, transform: item.transform, ink: item.ink, rgba, raster_size, group_styles: item.group_styles, group_classes: item.group_classes, containing_group: item.containing_group, children_border: item.children_border, children_border_insets: item.children_border_insets,
+                key: item.key, name: item.name, size: item.size, transform: item.transform, transform_3d: item.transform_3d, ink: item.ink, rgba, raster_size, group_styles: item.group_styles, group_classes: item.group_classes, containing_group: item.containing_group, children_border: item.children_border, children_border_insets: item.children_border_insets,
             }
         }).collect()))
+    }
+
+    fn capture_paused_transition_scope(
+        &self,
+        scope: u64,
+        pixels: u64,
+        work: &mut u64,
+    ) -> Option<Option<pyro_dom::geometry::TransitionBox>> {
+        RENDERER.with(|renderer| {
+            let item = renderer.try_borrow_mut().ok()?.as_mut()?.capture_paused_scope(self.page, scope, pixels, work, &mut 0)?;
+            Some(item.map(|item| {
+                let (rgba, raster_size) = match item.image {
+                    Some(image) => (Some(Arc::new(image.data)), (image.width, image.height)),
+                    None => (None, (0, 0)),
+                };
+                pyro_dom::geometry::TransitionBox {
+                    key: item.key, name: item.name, size: item.size, transform: item.transform, transform_3d: item.transform_3d, ink: item.ink, rgba, raster_size, group_styles: item.group_styles, group_classes: item.group_classes, containing_group: item.containing_group, children_border: item.children_border, children_border_insets: item.children_border_insets,
+                }
+            }))
+        })
     }
 
     fn element_displayed(&self, key: u64) -> Option<bool> {

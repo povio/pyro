@@ -1324,12 +1324,20 @@ impl<'a, B: Brush> BreakLines<'a, B> {
     /// opportunity before it or is whitespace, or no non-zero span edge or non-wrapping in-flow
     /// box intervenes before such a cluster or the end of the layout.
     fn can_hang_after_atom(&self, atom: &Atom<'_>, run_end: u32) -> bool {
-        let atom_end = atom.shaped_clusters_range().end;
+        let mut atom_end = atom.shaped_clusters_range().end;
         let data = &self.layout.data;
-        if atom_end < run_end {
-            return data.shaped_text.shaped_clusters().get(atom_end as usize).is_none_or(|next| {
-                next.is_soft_wrap_opportunity_before() || next.whitespace() != Whitespace::None
-            });
+        while atom_end < run_end {
+            let Some(next) = data.shaped_text.shaped_clusters().get(atom_end as usize) else {
+                break;
+            };
+            if next.advance == 0.0
+                && next.whitespace() == Whitespace::None
+                && !next.is_soft_wrap_opportunity_before()
+            {
+                atom_end += 1;
+                continue;
+            }
+            return next.is_soft_wrap_opportunity_before() || next.whitespace() != Whitespace::None;
         }
         let atom_wraps = atom.characters().last().is_some_and(|c| {
             data.styles[usize::from(c.style_index)].text_wrap_mode == TextWrapMode::Wrap
@@ -1354,11 +1362,10 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                 }
                 LayoutItemKind::TextRun => {
                     let slice = data.shaped_text.run_slice(item.index as u32);
-                    if let Some(next) = slice.shaped_clusters().first() {
+                    for next in slice.shaped_clusters() {
                         if next.advance == 0.0
                             && next.whitespace() == Whitespace::None
                             && !next.is_soft_wrap_opportunity_before()
-                            && slice.shaped_clusters().len() == 1
                         {
                             continue;
                         }
@@ -1892,7 +1899,16 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     let (width_contribution, height_contribution) = match inline_box.kind {
                         InlineBoxKind::InFlow => (inline_box.width, inline_box.height),
                         InlineBoxKind::OutOfFlow => {
-                            self.append_layout_inline_box(item.index, self.state.line.x);
+                            let index = item.index;
+                            if self.state.line.x != 0.0
+                                && !self.state.line.after_span_start
+                                && self.state.line.text_wrap_mode == TextWrapMode::Wrap
+                                && self.wraps_before_item(self.state.item_idx + 1)
+                            {
+                                self.state.mark_line_break_opportunity();
+                                self.state.line.after_span_start = true;
+                            }
+                            self.append_layout_inline_box(index, self.state.line.x);
                             continue;
                         }
                         // If the box is a `CustomOutOfFlow` box then we yield control flow back to the caller.
@@ -2945,15 +2961,70 @@ fn commit_line<B: Brush>(
                 text_end = text_end.max(item_text_range.end);
                 needs_reorder |= shaped_run.bidi_level != BidiLevel::new(0);
 
-                lines.line_items.push(LineItemData {
-                    kind: LayoutItemKind::TextRun,
-                    index: item.index,
-                    bidi_level: shaped_run.bidi_level,
-                    shaped_cluster_range: cluster_range,
-                    text_range: item_text_range,
-                    trailing_letter_trim: 0.0,
-                    gap_after: 0.0,
-                });
+                let mut cur_cluster = cluster_range.start;
+                if !layout.data.in_run_oof_boxes.is_empty() {
+                    let run_idx = item.index as u32;
+                    let start_pos = layout.data.in_run_oof_boxes.partition_point(|e| e.0 < run_idx);
+                    for &(r, box_idx, box_level) in &layout.data.in_run_oof_boxes[start_pos..] {
+                        if r != run_idx {
+                            break;
+                        }
+                        let box_byte = layout.data.inline_boxes[box_idx].inline_box.index;
+                        if box_byte < item_text_range.start || box_byte >= item_text_range.end {
+                            continue;
+                        }
+                        let split_cluster = (cur_cluster..cluster_range.end)
+                            .find(|&c| {
+                                let char_start = shaped_clusters[c as usize].chars_range().start;
+                                slice.text_byte_at(char_start) >= box_byte
+                            })
+                            .unwrap_or(cluster_range.end);
+                        if split_cluster > cur_cluster {
+                            let sub_char_range = shaped_clusters[cur_cluster as usize].chars_range().start
+                                ..shaped_clusters[split_cluster as usize - 1].chars_range().end;
+                            let sub_text_range = slice.text_byte_range(sub_char_range);
+                            lines.line_items.push(LineItemData {
+                                kind: LayoutItemKind::TextRun,
+                                index: item.index,
+                                bidi_level: shaped_run.bidi_level,
+                                shaped_cluster_range: cur_cluster..split_cluster,
+                                text_range: sub_text_range,
+                                trailing_letter_trim: 0.0,
+                                gap_after: 0.0,
+                            });
+                            cur_cluster = split_cluster;
+                        }
+                        lines.line_items.push(LineItemData {
+                            kind: LayoutItemKind::InlineBox,
+                            index: box_idx,
+                            bidi_level: box_level,
+                            shaped_cluster_range: 0..0,
+                            text_range: 0..0,
+                            trailing_letter_trim: 0.0,
+                            gap_after: 0.0,
+                        });
+                        needs_reorder |= box_level != BidiLevel::new(0);
+                    }
+                }
+                if cur_cluster < cluster_range.end || (cur_cluster == cluster_range.start && cluster_range.is_empty()) {
+                    let rem_range = cur_cluster..cluster_range.end;
+                    let rem_text_range = if cur_cluster == cluster_range.start {
+                        item_text_range
+                    } else {
+                        let sub_char_range = shaped_clusters[cur_cluster as usize].chars_range().start
+                            ..shaped_clusters[cluster_range.end as usize - 1].chars_range().end;
+                        slice.text_byte_range(sub_char_range)
+                    };
+                    lines.line_items.push(LineItemData {
+                        kind: LayoutItemKind::TextRun,
+                        index: item.index,
+                        bidi_level: shaped_run.bidi_level,
+                        shaped_cluster_range: rem_range,
+                        text_range: rem_text_range,
+                        trailing_letter_trim: 0.0,
+                        gap_after: 0.0,
+                    });
+                }
             }
         }
     }

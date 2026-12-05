@@ -3220,6 +3220,15 @@ impl<'s> Scope<'s> {
     pub fn current_stack(&self) -> JsResult<String> {
         self.realm.helper(self, "stack")?.call(None, &[])?.to_string()
     }
+
+    /// Sets a JS function's `.name` and `Function.prototype.toString` source text
+    /// without binding its name into the function's own lexical scope.
+    pub fn set_function_metadata(&self, func: Object<'_>, name: &str, source_text: &str) -> JsResult<()> {
+        self.realm
+            .cached_helper(self, "fnMeta")?
+            .call(None, &[func.value(), self.string(name), self.string(source_text)])?;
+        Ok(())
+    }
 }
 
 /// Borrow of a wrapper payload that keeps the wrapper GC-protected.

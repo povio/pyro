@@ -29,6 +29,9 @@ impl Fetcher for Resources {
                 "sprite.svg" => Ok(br#"<svg xmlns="http://www.w3.org/2000/svg"><defs><mask id="m"><rect width="10" height="10" fill="white"/></mask></defs></svg>"#.to_vec()),
                 "sizeless.svg" => Ok(br#"<svg xmlns="http://www.w3.org/2000/svg"><rect width="50" height="50" fill="blue"/></svg>"#.to_vec()),
                 "blend.svg" => Ok(br#"<svg xmlns="http://www.w3.org/2000/svg" width="50" height="50"><rect width="50" height="50" style="fill:rgb(0,255,0);mix-blend-mode:difference"/></svg>"#.to_vec()),
+                "svg100.svg" => Ok(br#"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100"><rect width="100%" height="100%" fill="red"/></svg>"#.to_vec()),
+                "svg99.svg" => Ok(br#"<svg xmlns="http://www.w3.org/2000/svg" width="99.99999" height="100"><rect width="100%" height="100%" fill="green"/></svg>"#.to_vec()),
+                "icons.svg" => Ok(br##"<svg xmlns="http://www.w3.org/2000/svg"><symbol id="green-square" viewBox="0 0 16 16"><rect width="16" height="16" fill="green"/></symbol></svg>"##.to_vec()),
                 _ => Err("404".into()),
             })
         });
@@ -452,4 +455,23 @@ fn a_use_draws_a_symbol_or_group_of_another_inline_svg() {
     assert_eq!(px(&img, 25, 25), GREEN, "the symbol of the other svg");
     assert_eq!(px(&img, 85, 25), BLUE, "the group, with the page's rule for its rect");
     assert_eq!(px(&img, 150, 25), WHITE);
+}
+
+#[test]
+fn near_integral_svg_width_covers_right_edge_at_half_pixel_left() {
+    let img = render(
+        r##"<img src="svg100.svg" style="left:7.5px;top:8px;position:absolute"><img src="svg99.svg" style="left:7.5px;top:8px;position:absolute">"##,
+    );
+    assert_eq!(px(&img, 107, 50), GREEN, "pixel x=107 should be covered by 99.99999px green SVG");
+}
+
+#[test]
+fn external_use_symbol_with_transform_scale_covers_full_height() {
+    let img = render(
+        r##"<svg><rect width="100" height="100" fill="red"/><use href="icons.svg#green-square" x="0" width="50" height="50" transform="scale(1, 2)"/><use href="icons.svg#green-square" x="50" width="50" height="50" transform="scale(1, 2)"/></svg>"##,
+    );
+    assert_eq!(px(&img, 25, 25), GREEN, "top left");
+    assert_eq!(px(&img, 75, 25), GREEN, "top right");
+    assert_eq!(px(&img, 25, 75), GREEN, "bottom left");
+    assert_eq!(px(&img, 75, 75), GREEN, "bottom right");
 }

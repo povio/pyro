@@ -1177,9 +1177,13 @@ impl BaseDocument {
                 new.push(None);
                 continue;
             };
-            // pyro: kept only for the same request (URL, mode, integrity, referrer policy, client):
-            // a changed `integrity()` asks again, and its response alone goes in.
-            let options = self.request_options(options);
+            // pyro: SVG 2 § 17.2.1 URL processing requires CORS mode for external SVG resource
+            // documents, unless a CSS `cross-origin()` modifier already specifies otherwise;
+            // kept only for the same request (URL, mode, integrity, referrer policy, client).
+            let mut options = self.request_options(options);
+            if options.cors.is_none() {
+                options.cors = Some(blitz_traits::net::CorsCredentials::SameOrigin);
+            }
             if let Some(kept) = old.get(idx).and_then(Option::as_ref).filter(|kept| kept.is_request(&url, &options)) {
                 new.push(Some(kept.clone()));
                 continue;

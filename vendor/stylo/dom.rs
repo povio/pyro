@@ -913,6 +913,17 @@ pub trait TElement:
     /// to implement matching of `:lang()` against snapshots.)
     fn match_element_lang(&self, override_lang: Option<Option<AttrValue>>, value: &Lang) -> bool;
 
+    /// Returns whether this link element matches `:link-to(...)`.
+    #[cfg(feature = "servo")]
+    fn match_link_to(
+        &self,
+        _override_href: Option<Option<AttrValue>>,
+        _arg: &crate::selector_parser::LinkToArgument,
+        _context: &::selectors::context::MatchingContext<'_, Self::Impl>,
+    ) -> bool {
+        false
+    }
+
     /// Returns whether this element is the main body element of the HTML
     /// document it is on.
     fn is_html_document_body_element(&self) -> bool;

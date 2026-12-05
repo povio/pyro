@@ -383,9 +383,9 @@ impl BaseDocument {
             PositionAnchorKeyword::Ident(name) => self.anchor_rect(node,container,name,pos.position_anchor.scope),
             PositionAnchorKeyword::MatchParent => {
                 if depth >= 32 { return None; }
-                let mut parent = node.layout_parent.get().or(node.parent).and_then(|id| self.nodes.get(id))?;
+                let mut parent = node.parent.and_then(|id| self.nodes.get(id))?;
                 while parent.element_data().is_none() {
-                    parent = parent.layout_parent.get().or(parent.parent).and_then(|id| self.nodes.get(id))?;
+                    parent = parent.parent.and_then(|id| self.nodes.get(id))?;
                 }
                 let parent_style = parent.primary_styles()?;
                 if !parent_style.get_box().position.is_absolutely_positioned() {

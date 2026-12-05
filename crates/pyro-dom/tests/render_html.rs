@@ -444,7 +444,7 @@ fn render_tree_keeps_event_handler_attributes_markup_drops() {
 }
 
 fn frame(html: &str, client: &str) -> FrameDocument {
-    FrameDocument { document_url: None, html: html.into(), url: "http://test/frame".into(), scroll: (0.0, 0.0), client: client.into(), frames: Default::default(), sheets: Default::default(), highlights: Default::default() }
+    FrameDocument { document_url: None, html: html.into(), url: "http://test/frame".into(), scroll: (0.0, 0.0), client: client.into(), frames: Default::default(), sheets: Default::default(), highlights: Default::default(), vertical_scroll_disabled: false, xml_document: false }
 }
 
 /// Every attribute the renderer reads from the engine is the engine's: a page attribute whose

@@ -468,6 +468,8 @@ pub struct BaseDocument {
     /// pyro: this is the document of an `<iframe scrolling=no>`: its viewport shows no scrollbars
     /// (`viewport_overflow` is `hidden`).
     pub(crate) frame_no_scrollbars: bool,
+    /// pyro: Permissions-Policy `vertical-scroll` is disabled: viewport vertical scrollbar is hidden.
+    pub vertical_scroll_disabled: bool,
     /// pyro: classic scrollbars: what viewport units see the viewport smaller by (CSS px; the
     /// root's `scroll`/`stable` gutters, `stylo` `Device::set_viewport_unit_inset`).
     pub(crate) viewport_unit_inset: (f32, f32),
@@ -1110,6 +1112,7 @@ impl BaseDocument {
             viewport_scrollbars: ViewportScrollbars::default(),
             layout_ran: false,
             frame_no_scrollbars: false,
+            vertical_scroll_disabled: config.vertical_scroll_disabled,
             viewport_unit_inset: (0.0, 0.0),
             layout_size: None,
             layout_available: None,
@@ -3237,14 +3240,17 @@ impl BaseDocument {
         let resource = match res.result {
             Ok(resource) => resource,
             Err(err) => {
+                let blocked_by_csp = err.contains("ERR_BLOCKED_BY_CSP");
                 if let Some(url) = res.resolved_url.as_ref() {
                     let waiting_nodes = self.pending_images.remove(url).unwrap_or_default();
                     // pyro: a broken `<img>` with alt text shows that text.
                     for (node_id, image_type) in &waiting_nodes {
                         if matches!(image_type, ImageType::Image) {
-                            if let Some(element) = self.nodes.get_mut(*node_id).and_then(|n| n.element_data_mut()) {
-                                if element.name.local == local_name!("img") {
-                                    element.image_failed = true;
+                            if !blocked_by_csp {
+                                if let Some(element) = self.nodes.get_mut(*node_id).and_then(|n| n.element_data_mut()) {
+                                    if element.name.local == local_name!("img") {
+                                        element.image_failed = true;
+                                    }
                                 }
                             }
                             self.nodes[*node_id].insert_damage(ALL_DAMAGE);
@@ -4158,6 +4164,16 @@ impl BaseDocument {
             }
             node.mark_ancestors_dirty();
         });
+        true
+    }
+
+    pub fn set_vertical_scroll_disabled(&mut self, disabled: bool) -> bool {
+        if self.vertical_scroll_disabled == disabled {
+            return false;
+        }
+        self.vertical_scroll_disabled = disabled;
+        self.last_layout_space = None;
+        self.mark_all_damaged();
         true
     }
 

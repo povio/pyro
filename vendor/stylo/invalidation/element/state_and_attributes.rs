@@ -72,7 +72,7 @@ impl<'a, 'b: 'a, E: TElement + 'b> StateAndAttrInvalidationProcessor<'a, 'b, E> 
         data: &'a mut ElementData,
         selector_caches: &'a mut SelectorCaches,
     ) -> Self {
-        let matching_context = MatchingContext::new_for_visited(
+        let mut matching_context: MatchingContext<'_, E::Impl> = MatchingContext::new_for_visited(
             MatchingMode::Normal,
             None,
             selector_caches,
@@ -81,6 +81,10 @@ impl<'a, 'b: 'a, E: TElement + 'b> StateAndAttrInvalidationProcessor<'a, 'b, E> 
             NeedsSelectorFlags::No,
             MatchingForInvalidation::Yes,
         );
+        #[cfg(feature = "servo")]
+        {
+            matching_context.extra_data.cascade_data = Some(shared_context.stylist.cascade_data());
+        }
 
         Self {
             shared_context,

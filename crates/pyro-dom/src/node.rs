@@ -191,6 +191,8 @@ pub struct DocumentData {
     /// What the preload scanner found in markup the parser had not reached: provisional, they count
     /// only until the parser reaches `<body>` (then only the ones it inserted itself stand).
     pub(crate) scanned_client_hint_metas: Vec<(bool, Box<str>)>,
+    /// Permissions-Policy `vertical-scroll` is disabled for this document.
+    pub(crate) vertical_scroll_disabled: bool,
 }
 
 #[derive(Debug, Clone)]

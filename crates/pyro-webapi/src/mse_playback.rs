@@ -156,8 +156,16 @@ impl Presentation {
         for b in self.video_buffer.iter() {
             let b = b.lock().unwrap_or_else(|e| e.into_inner());
             for track in b.track_buffers().iter().filter(|tr| tr.track().width > 0) {
-                let Some(i) = index_at(track, t) else { continue };
                 let samples = track.samples();
+                let i = match index_at(track, t) {
+                    Some(i) => i,
+                    // If playback has moved past the last video sample (e.g. an audio track
+                    // extends longer or the element ended), keep displaying the final video frame.
+                    None if samples.last().is_some_and(|last| t >= last.sample.pts + last.sample.duration) => {
+                        samples.len() - 1
+                    }
+                    None => continue,
+                };
                 let target = &samples[i];
                 if let Some(frame) = self.frame.as_ref().filter(|f| f.time == target.sample.pts) {
                     return Some(frame.clone());

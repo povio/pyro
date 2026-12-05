@@ -86,6 +86,7 @@ pub(crate) fn build_overlay(
     doc_css: &[String],
     container_css: &str,
     media_props: &[(&'static str, String)],
+    media_device: Option<&style::device::Device>,
     font_ctx: parley::FontContext,
     fetcher: &std::sync::Arc<dyn crate::Fetcher>,
     resources: &mut crate::net::ResourceCache,
@@ -106,7 +107,7 @@ pub(crate) fn build_overlay(
     let mut author_cue_css = String::new();
     for sheet in doc_css {
         extract_at_rules(sheet, &mut font_faces);
-        rewrite_cue_stylesheet(sheet, false, media_props, &mut author_cue_css);
+        rewrite_cue_stylesheet(sheet, false, media_props, media_device, &mut author_cue_css);
     }
 
     // 2. Collect embedded WebVTT STYLE blocks (placed after author stylesheets so they win
@@ -114,7 +115,7 @@ pub(crate) fn build_overlay(
     let mut embedded_cue_css = String::new();
     for block in &payload.styles {
         extract_at_rules(block, &mut font_faces);
-        rewrite_cue_stylesheet(block, true, media_props, &mut embedded_cue_css);
+        rewrite_cue_stylesheet(block, true, media_props, media_device, &mut embedded_cue_css);
     }
 
     // 3. Build cue HTML body (grouping cues by region when a region is attached).
@@ -739,16 +740,18 @@ fn rewrite_cue_stylesheet(
     css: &str,
     embedded: bool,
     media_props: &[(&'static str, String)],
+    media_device: Option<&style::device::Device>,
     out: &mut String,
 ) {
     let clean = strip_css_comments(css);
-    rewrite_block(&clean, embedded, media_props, out);
+    rewrite_block(&clean, embedded, media_props, media_device, out);
 }
 
 fn rewrite_block(
     css: &str,
     embedded: bool,
     media_props: &[(&'static str, String)],
+    media_device: Option<&style::device::Device>,
     out: &mut String,
 ) {
     let bytes = css.as_bytes();
@@ -759,6 +762,10 @@ fn rewrite_block(
         }
         if i >= bytes.len() {
             break;
+        }
+        if bytes[i] == b'}' {
+            i += 1;
+            continue;
         }
         if bytes[i] == b'@' {
             // At-rule: handle @layer / @media / @supports by recursing; skip @import / @font-face / etc.
@@ -800,7 +807,7 @@ fn rewrite_block(
             let lower = prelude.to_ascii_lowercase();
             if lower.starts_with("@layer") {
                 let mut sub = String::new();
-                rewrite_block(inner, embedded, media_props, &mut sub);
+                rewrite_block(inner, embedded, media_props, media_device, &mut sub);
                 if !sub.is_empty() {
                     if embedded {
                         out.push_str(prelude);
@@ -811,9 +818,29 @@ fn rewrite_block(
                         out.push_str(&sub);
                     }
                 }
-            } else if lower.starts_with("@media") || lower.starts_with("@supports") || lower.starts_with("@container") {
+            } else if lower.starts_with("@media") {
+                let query = prelude[6..].trim();
+                let matches = media_device
+                    .is_none_or(|d| pyro_dom::cssom::MediaQueryList::parse(query).matches(d));
+                if matches {
+                    let mut sub = String::new();
+                    rewrite_block(inner, embedded, media_props, media_device, &mut sub);
+                    if !sub.is_empty() {
+                        if media_device.is_some() {
+                            // Evaluated against the host document's viewport so `@media` does not
+                            // re-evaluate against the video cue box dimensions.
+                            out.push_str(&sub);
+                        } else {
+                            out.push_str(prelude);
+                            out.push_str(" {\n");
+                            out.push_str(&sub);
+                            out.push_str("}\n");
+                        }
+                    }
+                }
+            } else if lower.starts_with("@supports") || lower.starts_with("@container") {
                 let mut sub = String::new();
-                rewrite_block(inner, embedded, media_props, &mut sub);
+                rewrite_block(inner, embedded, media_props, media_device, &mut sub);
                 if !sub.is_empty() {
                     out.push_str(prelude);
                     out.push_str(" {\n");

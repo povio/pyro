@@ -121,6 +121,7 @@ impl SVGPathData {
     where
         W: fmt::Write,
     {
+        let _reparse = crate::values::EasingSerialization::enter();
         if quote {
             dest.write_char('"')?;
         }
@@ -413,12 +414,12 @@ impl PathCommand {
             Move { point } => {
                 dest.write_char(if point.is_abs() { 'M' } else { 'm' })?;
                 dest.write_char(' ')?;
-                CoordPair::from(point).to_css(dest)
+                serialize_coord_pair(CoordPair::from(point), dest)
             },
             Line { point } => {
                 dest.write_char(if point.is_abs() { 'L' } else { 'l' })?;
                 dest.write_char(' ')?;
-                CoordPair::from(point).to_css(dest)
+                serialize_coord_pair(CoordPair::from(point), dest)
             },
             CubicCurve {
                 point,
@@ -431,14 +432,14 @@ impl PathCommand {
                 dest.write_char(' ')?;
                 control2.to_css(dest, point.is_abs())?;
                 dest.write_char(' ')?;
-                CoordPair::from(point).to_css(dest)
+                serialize_coord_pair(CoordPair::from(point), dest)
             },
             QuadCurve { point, control1 } => {
                 dest.write_char(if point.is_abs() { 'Q' } else { 'q' })?;
                 dest.write_char(' ')?;
                 control1.to_css(dest, point.is_abs())?;
                 dest.write_char(' ')?;
-                CoordPair::from(point).to_css(dest)
+                serialize_coord_pair(CoordPair::from(point), dest)
             },
             Arc {
                 point,
@@ -451,38 +452,45 @@ impl PathCommand {
                 dest.write_char(' ')?;
                 radii.to_css(dest)?;
                 dest.write_char(' ')?;
-                rotate.to_css(dest)?;
+                crate::values::serialize_number(rotate, dest)?;
                 dest.write_char(' ')?;
                 (arc_size as i32).to_css(dest)?;
                 dest.write_char(' ')?;
                 (arc_sweep as i32).to_css(dest)?;
                 dest.write_char(' ')?;
-                CoordPair::from(point).to_css(dest)
+                serialize_coord_pair(CoordPair::from(point), dest)
             },
             HLine { x } => {
                 dest.write_char(if x.is_abs() { 'H' } else { 'h' })?;
                 dest.write_char(' ')?;
-                CSSFloat::from(x).to_css(dest)
+                crate::values::serialize_number(CSSFloat::from(x), dest)
             },
             VLine { y } => {
                 dest.write_char(if y.is_abs() { 'V' } else { 'v' })?;
                 dest.write_char(' ')?;
-                CSSFloat::from(y).to_css(dest)
+                crate::values::serialize_number(CSSFloat::from(y), dest)
             },
             SmoothCubic { point, control2 } => {
                 dest.write_char(if point.is_abs() { 'S' } else { 's' })?;
                 dest.write_char(' ')?;
                 control2.to_css(dest, point.is_abs())?;
                 dest.write_char(' ')?;
-                CoordPair::from(point).to_css(dest)
+                serialize_coord_pair(CoordPair::from(point), dest)
             },
             SmoothQuad { point } => {
                 dest.write_char(if point.is_abs() { 'T' } else { 't' })?;
                 dest.write_char(' ')?;
-                CoordPair::from(point).to_css(dest)
+                serialize_coord_pair(CoordPair::from(point), dest)
             },
         }
     }
+}
+
+#[inline]
+fn serialize_coord_pair<W: fmt::Write>(pair: CoordPair, dest: &mut CssWriter<W>) -> fmt::Result {
+    crate::values::serialize_number(pair.x, dest)?;
+    dest.write_char(' ')?;
+    crate::values::serialize_number(pair.y, dest)
 }
 
 /// The path coord type.
@@ -664,9 +672,9 @@ impl ToCss for SVGPathPosition {
     where
         W: Write,
     {
-        self.horizontal.to_css(dest)?;
+        crate::values::serialize_number(self.horizontal, dest)?;
         dest.write_char(' ')?;
-        self.vertical.to_css(dest)
+        crate::values::serialize_number(self.vertical, dest)
     }
 }
 

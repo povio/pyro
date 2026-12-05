@@ -241,6 +241,7 @@ impl Browser {
         if layout && request.kind == ResourceKind::Image {
             let embed_or_object = self.doc(frame).and_then(|state| {
                 let page = state.main_frame.page_dom.clone()?;
+                if page.is_image_document_url(&request.url) { return None; }
                 let dom = page.dom.borrow();
                 let mut kind = None;
                 for (node, i) in &state.images.entries {
@@ -321,6 +322,7 @@ impl Browser {
         if layout && request.csp.is_none() {
             let guard = self.doc(frame).and_then(|state| {
                 let page = state.main_frame.page_dom.clone()?;
+                if page.is_image_document_url(&request.url) { return None; }
                 let dom = page.dom.borrow();
                 let of_element = state.images.entries.iter().any(|(node, i)| i.url == request.url && dom.is_alive(*node) && dom.is_connected(*node) == Ok(true));
                 drop(dom);
@@ -824,7 +826,7 @@ impl Browser {
             Source::Url(url) if available.is_some() => {
                 if let Ok(parsed) = url::Url::parse(&url) {
                     let check = pyro_net::csp::CspRequest::new(parsed, pyro_net::csp::RequestDest::Image);
-                    if pyro_webapi::csp::check_request(&bindings, check, None).is_err() {
+                    if !bindings.is_image_document_url(&url) && pyro_webapi::csp::check_request(&bindings, check, None).is_err() {
                         bindings.note_blocked_image(node, &url);
                         bindings.set_image_state(node, Some(raw_src.as_deref().unwrap_or("")), false);
                         bindings.keep_loading_image(node, true);
@@ -952,22 +954,26 @@ impl Browser {
         // CSP `img-src`; blocked, a network error. Its violations are at the document, as
         // Chrome (WPT img-src-targeting). The guard checks the redirects, reported when the
         // fetch ends.
-        let csp = match url::Url::parse(&url) {
-            Ok(parsed) => {
-                let check = pyro_net::csp::CspRequest::new(parsed, pyro_net::csp::RequestDest::Image);
-                match pyro_webapi::csp::check_request(&bindings, check, None) {
-                    Ok(guard) => guard,
-                    Err(_) => {
-                        // Reported once: the layout engine asks for this image again when it
-                        // draws the element (`dispatch_image`), which must not report again.
-                        bindings.note_blocked_image(node, &url);
-                        let error = format!("{} {url}", pyro_webapi::csp::BLOCKED_BY_CSP);
-                        self.scheduler().post(TaskSource::Networking, move |b| finish(b, Err(error), None));
-                        return;
+        let csp = if bindings.is_image_document_url(&url) {
+            None
+        } else {
+            match url::Url::parse(&url) {
+                Ok(parsed) => {
+                    let check = pyro_net::csp::CspRequest::new(parsed, pyro_net::csp::RequestDest::Image);
+                    match pyro_webapi::csp::check_request(&bindings, check, None) {
+                        Ok(guard) => guard,
+                        Err(_) => {
+                            // Reported once: the layout engine asks for this image again when it
+                            // draws the element (`dispatch_image`), which must not report again.
+                            bindings.note_blocked_image(node, &url);
+                            let error = format!("{} {url}", pyro_webapi::csp::BLOCKED_BY_CSP);
+                            self.scheduler().post(TaskSource::Networking, move |b| finish(b, Err(error), None));
+                            return;
+                        }
                     }
                 }
+                Err(_) => None,
             }
-            Err(_) => None,
         };
         let finish = {
             let (bindings, guard) = (Rc::downgrade(&bindings), csp.clone());

@@ -782,7 +782,7 @@
         stencilBackFail: GL_CONSTS.KEEP, stencilBackZFail: GL_CONSTS.KEEP, stencilBackZPass: GL_CONSTS.KEEP,
         clearColor: [0, 0, 0, 0], clearDepth: 1.0, clearStencil: 0,
         colorMask: [true, true, true, true], defaultRgba: null, defaultW: 0, defaultH: 0,
-        depthTest: false, stencilTest: false, depthFunc: GL_CONSTS.LESS, depthMask: true,
+        depthTest: false, stencilTest: false, scissorTest: false, scissorBox: null, depthFunc: GL_CONSTS.LESS, depthMask: true,
         unpackAlignment: 4, packAlignment: 4, unpackFlipY: false, unpackPremultiplyAlpha: false,
         enabledExts: new SetC(), vertexAttribs: new MapC(),
         attrs: {
@@ -1136,7 +1136,10 @@
     uniform4fv(loc, v) { const p = glContexts.get(this).program; if (p && loc instanceof WebGLUniformLocation && v) p._uniformValues.set(loc._name, Array.from(v)); }
     uniformMatrix2fv() {} uniformMatrix3fv() {}
     uniformMatrix4fv(loc, transpose, v) { const p = glContexts.get(this).program; if (p && loc instanceof WebGLUniformLocation && v) p._uniformValues.set(loc._name, Array.from(v)); }
-    viewport() {} scissor() {}
+    viewport() {}
+    scissor(x, y, width, height) {
+      glContexts.get(this).scissorBox = [x | 0, y | 0, width | 0, height | 0];
+    }
     clearColor(r, g, b, a) {
       const clamp01 = (v) => { const n = +v; return n < 0 ? 0 : n > 1 ? 1 : (n === n ? n : 0); };
       glContexts.get(this).clearColor = [clamp01(r), clamp01(g), clamp01(b), clamp01(a)];
@@ -1223,11 +1226,23 @@
           const g = Math.round(st.clearColor[1] * 255);
           const b = Math.round(st.clearColor[2] * 255);
           const a = Math.round(st.clearColor[3] * 255);
-          for (let i = 0; i < dst.length; i += 4) {
-            if (cm[0]) dst[i] = r;
-            if (cm[1]) dst[i + 1] = g;
-            if (cm[2]) dst[i + 2] = b;
-            if (cm[3]) dst[i + 3] = a;
+          let x0 = 0, y0 = 0, x1 = st.defaultW, y1 = st.defaultH;
+          if (st.scissorTest && st.scissorBox) {
+            const [sx, sy, sw, sh] = st.scissorBox;
+            x0 = MathC.max(0, sx);
+            x1 = MathC.min(st.defaultW, sx + MathC.max(0, sw));
+            y0 = MathC.max(0, sy);
+            y1 = MathC.min(st.defaultH, sy + MathC.max(0, sh));
+          }
+          for (let gy = y0; gy < y1; gy++) {
+            const row = st.defaultH - 1 - gy;
+            for (let gx = x0; gx < x1; gx++) {
+              const i = (row * st.defaultW + gx) * 4;
+              if (cm[0]) dst[i] = r;
+              if (cm[1]) dst[i + 1] = g;
+              if (cm[2]) dst[i + 2] = b;
+              if (cm[3]) dst[i + 3] = a;
+            }
           }
         }
         if (mask & GL_CONSTS.STENCIL_BUFFER_BIT) {
@@ -1244,11 +1259,13 @@
       const st = glContexts.get(this);
       if (cap === GL_CONSTS.DEPTH_TEST) st.depthTest = true;
       else if (cap === GL_CONSTS.STENCIL_TEST) st.stencilTest = true;
+      else if (cap === GL_CONSTS.SCISSOR_TEST) st.scissorTest = true;
     }
     disable(cap) {
       const st = glContexts.get(this);
       if (cap === GL_CONSTS.DEPTH_TEST) st.depthTest = false;
       else if (cap === GL_CONSTS.STENCIL_TEST) st.stencilTest = false;
+      else if (cap === GL_CONSTS.SCISSOR_TEST) st.scissorTest = false;
     }
     blendFunc() {}
     depthFunc(func) { glContexts.get(this).depthFunc = func; }
@@ -1674,6 +1691,17 @@
 
   const createWebGLContext = (canvas, isV2, opts) => {
     return isV2 ? new WebGL2RenderingContext(token, canvas, opts) : new WebGLRenderingContext(token, canvas, opts);
+  };
+  const transferWebGLPixels = (gl) => {
+    const st = glContexts.get(gl);
+    if (!st) return null;
+    const w = (st.canvas && st.canvas.width) || st.defaultW || 300;
+    const h = (st.canvas && st.canvas.height) || st.defaultH || 150;
+    if (!st.defaultRgba || st.defaultW !== w || st.defaultH !== h) return null;
+    const copy = new Uint8Array(st.defaultRgba);
+    st.defaultRgba.fill(0);
+    if (st.canvas && native.markDrawn) native.markDrawn(st.canvas, st.defaultRgba, st.defaultW, st.defaultH);
+    return copy;
   };
 
   // ---- Layers & WebGLBinding ------------------------------------------------------------------
@@ -3635,6 +3663,7 @@
   return {
     xr: xrSingleton,
     createWebGLContext,
+    transferWebGLPixels,
     XRSystem, XRSession, XRRenderState, XRFrame, XRSpace, XRReferenceSpace, XRBoundedReferenceSpace,
     XRView, XRViewport, XRRigidTransform, XRPose, XRViewerPose, XRInputSource, XRInputSourceArray,
     XRLayer, XRWebGLLayer, XRWebGLBinding, XRSessionEvent, XRInputSourceEvent, XRInputSourcesChangeEvent,
