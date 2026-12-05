@@ -2162,7 +2162,12 @@ fn build_inline_layout_with(
                                 && !is_rbc
                                 && (*tag_name == local_name!("rb")
                                     || node.display_style().is_some_and(|d| d.is_pyro_ruby_base()));
-                            if !is_ruby && !is_rbc && !is_explicit_rb && annotations.ruby_state.anon_ruby {
+                            if !is_ruby
+                                && !is_rbc
+                                && !is_explicit_rb
+                                && annotations.ruby_state.anon_ruby
+                                && node.parent == annotations.ruby_state.ruby
+                            {
                                 // Non-ruby inline content breaks out of an anonymous `<ruby>`.
                                 annotations.flush_anon_base(builder);
                                 annotations.ruby_state = RubySegmentState::default();
@@ -2567,6 +2572,7 @@ fn build_inline_layout_with(
                     None => {
                         let is_ws_only = data.content.chars().all(|c| c != '\u{00A0}' && c.is_whitespace());
                         if annotations.ruby_state.anon_ruby
+                            && node.parent == annotations.ruby_state.ruby
                             && (!is_ws_only || !has_following_internal_ruby_sibling(nodes, node.parent, node_id))
                         {
                             annotations.flush_anon_base(builder);
@@ -3014,11 +3020,32 @@ impl FoundAnnotations {
                 (end..end, None, None)
             }
         } else {
+            let text = builder.text();
+            let is_anon_ws = |range: &std::ops::Range<usize>, base_node: Option<NodeId>| {
+                base_node.is_none()
+                    && text
+                        .get(range.clone())
+                        .is_some_and(|t| t.chars().all(|c| c != '\u{00A0}' && c.is_whitespace()))
+            };
             let idx = if let Some(ref mut rtc_idx) = self.ruby_state.rtc_rt_idx {
+                while let Some((_, range, base_node)) = self.ruby_state.bases.get(*rtc_idx) {
+                    if is_anon_ws(range, *base_node) {
+                        *rtc_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
                 let i = *rtc_idx;
                 *rtc_idx += 1;
                 i
             } else {
+                while let Some((_, range, base_node)) = self.ruby_state.bases.get(self.ruby_state.rt_idx) {
+                    if is_anon_ws(range, *base_node) {
+                        self.ruby_state.rt_idx += 1;
+                    } else {
+                        break;
+                    }
+                }
                 let i = self.ruby_state.rt_idx;
                 self.ruby_state.rt_idx += 1;
                 i

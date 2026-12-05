@@ -2896,6 +2896,9 @@ fn draw_annotation<S: PaintScene>(
     let Some(line) = annotation.layout.lines().next() else {
         return if annotation.under { content.1 } else { content.0 };
     };
+    if !line.items().any(|item| matches!(item, PositionedLayoutItem::GlyphRun(_))) {
+        return if annotation.under { content.1 } else { content.0 };
+    }
     // pyro: on a line `text-fit` scales, the annotation scales with the text it is over.
     let metrics = line.metrics();
     let baseline = f64::from(metrics.baseline) * fit;
@@ -2960,17 +2963,27 @@ fn draw_annotation<S: PaintScene>(
         Some(style::values::specified::text::RubyAlign::Start) => base.0 + rt_inline_start,
         _ => (base.0 + base.1) / 2.0 - rt_width / 2.0 + rt_inline_start,
     };
-    let visible = doc
-        .get_node(annotation.node_id)
-        .and_then(|n| n.primary_styles())
+    let rt_style = doc.get_node(annotation.node_id).and_then(|n| n.primary_styles());
+    let visible = rt_style
+        .as_deref()
         .is_none_or(|s| s.clone_visibility() == style::computed_values::visibility::T::Visible);
+    let rt_opacity = rt_style.as_deref().map_or(1.0, |s| s.get_effects().opacity);
     let transform = transform * Affine::translate((x, y - baseline)) * Affine::scale(fit);
-    if visible {
+    if visible && rt_opacity > 0.0 {
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                 continue;
             };
-            let color = color.unwrap_or_else(|| text_fill_color(doc, glyph_run.style().brush.id));
+            let brush_opacity = if glyph_run.style().brush.id == annotation.node_id {
+                1.0
+            } else {
+                doc.get_node(glyph_run.style().brush.id)
+                    .and_then(|n| n.primary_styles())
+                    .map_or(1.0, |s| s.get_effects().opacity)
+            };
+            let color = color
+                .unwrap_or_else(|| text_fill_color(doc, glyph_run.style().brush.id))
+                .multiply_alpha(rt_opacity * brush_opacity);
             draw_glyph_run(scene, &glyph_run, color, transform, scale, snap);
         }
     }
