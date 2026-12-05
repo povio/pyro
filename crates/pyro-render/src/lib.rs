@@ -3534,7 +3534,7 @@ impl Renderer {
                     }
                     cur = n.parent;
                 }
-                if !viewport_fixed {
+                if !viewport_fixed && Some(id) != document_root {
                     let (x, y) = self.timeline_scroll.get(&page).map_or((scroll.x, scroll.y), |state| state.viewport);
                     let t = Affine::translate((-x * scale, -y * scale));
                     m4 = m4_mul(m4, m4_affine(t));
