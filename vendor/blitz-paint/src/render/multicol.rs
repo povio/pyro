@@ -149,7 +149,7 @@ impl ElementCx<'_, '_> {
             let outer_range = self
                 .context
                 .column_range
-                .replace(unclipped.then_some((self.node.id, fragment.start, fragment.end, transform, range)));
+                .replace((unclipped || fragment.end.is_finite()).then_some((self.node.id, fragment.start, fragment.end, transform, range)));
             if vertical.is_none() && !fragment.spanner && fragment.start.is_finite() {
                 let lead = (fragment.start + fragment.offset.y - fragment.top) as f64;
                 if lead > 0.5 / scale {

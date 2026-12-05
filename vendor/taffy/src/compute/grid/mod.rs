@@ -1141,6 +1141,43 @@ pub fn compute_grid_layout<Tree: LayoutGridContainer>(
         }
     }
 
+    // pyro: push grid rows down when fragmentation pushes an item across a column break (`child_min_top`).
+    if !table_rows && own_subgrid.is_none() {
+        let mut row_floors: Option<Vec<f32>> = None;
+        for item in &items[..own_item_count] {
+            if let Some(floor) = tree.child_min_top(item.node) {
+                let track_idx = item.row_indexes.start as usize + 1;
+                let m_top = item.margin.top.resolve_or_zero(Some(container_content_box.width), |v, b| tree.resolve_calc_value(v, b));
+                let needed_track_top = floor - m_top;
+                let floors = row_floors.get_or_insert_with(|| vec![f32::NEG_INFINITY; rows.len()]);
+                if needed_track_top > floors[track_idx] {
+                    floors[track_idx] = needed_track_top;
+                }
+            }
+        }
+        if let Some(floors) = row_floors {
+            let mut shift = 0.0f32;
+            for (idx, track) in rows.iter_mut().enumerate() {
+                let new_offset = track.offset + shift;
+                if floors[idx] > new_offset {
+                    shift += floors[idx] - new_offset;
+                    track.offset = floors[idx];
+                } else {
+                    track.offset = new_offset;
+                }
+            }
+            if shift > 0.0 && resolved_style_size.get(AbstractAxis::Block).is_none() {
+                let last_end = rows.last().map_or(0.0, |t| t.offset + t.base_size);
+                let needed_height = (last_end + content_box_inset.bottom)
+                    .maybe_clamp(min_size.height, max_size.height)
+                    .max(padding_border_size.height);
+                if needed_height > container_border_box.height {
+                    container_border_box.height = needed_height;
+                }
+            }
+        }
+    }
+
     // pyro: the baseline shims with the final track sizes (an item's baselines can depend on both), with the
     // parent's group baselines in a subgrid's subgridded axes; a subgrid's items here give it this grid's.
     if has_baseline_aligned_item && replay.is_none() {

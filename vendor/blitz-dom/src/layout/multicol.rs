@@ -415,8 +415,8 @@ struct Breaks {
     parallel_floats: Vec<(crate::NodeId, f32, f32, f32)>,
     /// pyro: monolithic children inside side-by-side flex/grid items `(child_id, parent_top, top, bottom, push_if_tall)`.
     parallel_items: Vec<(crate::NodeId, f32, f32, f32, bool)>,
-    /// pyro: inline-root auto-height items in parallel lanes `(item_id, lines)`.
-    parallel_inline_items: Vec<(crate::NodeId, Vec<(f32, f32)>)>,
+    /// pyro: inline-root auto-height items in parallel lanes `(item_id, allow_first_line_shift, lines)`.
+    parallel_inline_items: Vec<(crate::NodeId, bool, Vec<(f32, f32)>)>,
     /// pyro: items in parallel flex/grid-lanes columns with a forced break before them `(id, parent_top, top)`.
     forced_parallel_items: Vec<(crate::NodeId, f32, f32)>,
     /// pyro: collapsed top margins `(parent, child_index, gap_start, child_top)` overlapped by an
@@ -1059,6 +1059,64 @@ impl LayoutPassState<'_> {
     /// Lays out the multi-column container `node_id`: its content in a strip one column wide
     /// (`inline_root`: an inline formatting context), broken into columns. The fragments are
     /// stored in its `LayoutData::columns` by a `PerformLayout` run.
+    fn apply_parallel_inline_shifts(
+        &mut self,
+        dom_id: crate::NodeId,
+        content_top: f32,
+        height: f32,
+        columns: Option<&[(f32, f32)]>,
+        items: &[(crate::NodeId, bool, Vec<(f32, f32)>)],
+    ) -> bool {
+        let mut changed = false;
+        for (id, allow_first, lines) in items {
+            let mut shift = 0.0f32;
+            let mut deltas = Vec::with_capacity(lines.len());
+            let base_start = if !*allow_first
+                && let Some(cols) = columns
+                && let Some(&(lt0, _)) = lines.first()
+            {
+                let ci = cols.partition_point(|&(_, end)| end <= lt0 + EPSILON);
+                cols.get(ci).map(|&(s, _)| s)
+            } else {
+                None
+            };
+            for (idx, &(lt, lb)) in lines.iter().enumerate() {
+                let t = lt + shift;
+                let b = lb + shift;
+                if (idx > 0 || *allow_first) && t >= content_top - EPSILON && b - t <= height + EPSILON {
+                    let origin = base_start.unwrap_or(content_top);
+                    let col_index = ((t - origin) / height + 1e-4).floor().max(0.0);
+                    let col_start = origin + col_index * height;
+                    let col_end = col_start + height;
+                    if t > col_start + EPSILON && b > col_end + EPSILON {
+                        shift += col_end - t;
+                    }
+                }
+                deltas.push(shift);
+            }
+            if shift > EPSILON {
+                if std::env::var_os("DEBUG_GRID").is_some() {
+                    eprintln!("DEBUG_GRID shift id={:?} lines={:?} deltas={:?}", id, lines, deltas);
+                }
+                let entry = self.line_shifts.entry(*id).or_insert_with(|| vec![0.0; deltas.len()]);
+                if entry.len() != deltas.len() {
+                    entry.resize(deltas.len(), 0.0);
+                }
+                for (e, d) in entry.iter_mut().zip(deltas.iter()) {
+                    *e += d;
+                }
+                use taffy::CacheTree as _;
+                let mut at = Some(*id);
+                while let Some(node) = at.filter(|&n| n != dom_id) {
+                    self.cache_clear(crate::taffy_node_id(node));
+                    at = self.nodes[node].layout_parent.get();
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
     #[inline(never)]
     pub(crate) fn compute_multicol_layout(
         &mut self,
@@ -1293,14 +1351,25 @@ impl LayoutPassState<'_> {
                     .filter(|&h| h >= 1.0)
             });
             if let Some(height) = fragmentainer && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.parallel_items.is_empty() || !breaks.forced_parallel_items.is_empty() || !breaks.parallel_inline_items.is_empty()) {
+                let run = breaks.fill(height, MAX_COLUMNS);
+                let col_of = |y: f32, for_forced: bool| -> (f32, f32) {
+                    let col_index = ((y - content_top) / height + 1e-4).floor().max(0.0);
+                    let nom_start = content_top + col_index * height;
+                    let ci = run.columns.partition_point(|&(_, end)| end <= y + EPSILON);
+                    if let Some(&(s, e)) = run.columns.get(ci)
+                        && ((for_forced && ci == 0) || (ci > 0 && s >= run.columns[ci - 1].0 + height - EPSILON))
+                    {
+                        (s, e.max(s + height))
+                    } else {
+                        (nom_start, nom_start + height)
+                    }
+                };
                 let mut changed = false;
                 for &(id, parent_top, top) in &breaks.forced_parallel_items {
                     if top < content_top - EPSILON {
                         continue;
                     }
-                    let col_index = ((top - content_top) / height + 1e-4).floor().max(0.0);
-                    let col_start = content_top + col_index * height;
-                    let col_end = col_start + height;
+                    let (col_start, col_end) = col_of(top, true);
                     if top > col_start + EPSILON {
                         let margin_shift = self.nodes[id].unrounded_layout().location.y + (col_end - top);
                         let floor = (col_end - parent_top).max(margin_shift);
@@ -1340,9 +1409,7 @@ impl LayoutPassState<'_> {
                     if height <= EPSILON || top < content_top - EPSILON || (!push_if_tall && bottom - top > height + EPSILON) {
                         continue;
                     }
-                    let col_index = ((top - content_top) / height + 1e-4).floor().max(0.0);
-                    let col_start = content_top + col_index * height;
-                    let col_end = col_start + height;
+                    let (col_start, col_end) = col_of(top, false);
                     if top > col_start + EPSILON && bottom > col_end + EPSILON {
                         let floor = col_end - parent_top;
                         if floor > self.nodes[id].unrounded_layout().location.y + EPSILON {
@@ -1358,45 +1425,15 @@ impl LayoutPassState<'_> {
                         }
                     }
                 }
-                for (id, lines) in &breaks.parallel_inline_items {
-                    let mut shift = 0.0f32;
-                    let mut deltas = Vec::with_capacity(lines.len());
-                    for &(lt, lb) in lines {
-                        let t = lt + shift;
-                        let b = lb + shift;
-                        if t >= content_top - EPSILON && b - t <= height + EPSILON {
-                            let col_index = ((t - content_top) / height + 1e-4).floor().max(0.0);
-                            let col_start = content_top + col_index * height;
-                            let col_end = col_start + height;
-                            if t > col_start + EPSILON && b > col_end + EPSILON {
-                                shift += col_end - t;
-                            }
-                        }
-                        deltas.push(shift);
-                    }
-                    if shift > EPSILON {
-                        let entry = self.line_shifts.entry(*id).or_insert_with(|| vec![0.0; deltas.len()]);
-                        if entry.len() != deltas.len() {
-                            entry.resize(deltas.len(), 0.0);
-                        }
-                        for (e, d) in entry.iter_mut().zip(deltas.iter()) {
-                            *e += d;
-                        }
-                        use taffy::CacheTree as _;
-                        let mut at = Some(*id);
-                        while let Some(node) = at.filter(|&n| n != dom_id) {
-                            self.cache_clear(crate::taffy_node_id(node));
-                            at = self.nodes[node].layout_parent.get();
-                        }
-                        changed = true;
-                    }
+                if self.apply_parallel_inline_shifts(dom_id, content_top, height, Some(&run.columns), &breaks.parallel_inline_items) {
+                    changed = true;
                 }
                 if changed {
                     self.nested_pass_budget -= 1;
                     continue;
                 }
             }
-            if let Some(height) = space_frag && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.overflow_parents.is_empty() || !breaks.definite_boxes.is_empty()) {
+            if let Some(height) = space_frag && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.overflow_parents.is_empty() || !breaks.definite_boxes.is_empty() || !breaks.parallel_inline_items.is_empty()) {
                 let run = breaks.fill(height, MAX_COLUMNS);
                 let mut changed = false;
                 for &(id, parent_top, top, bottom) in &breaks.parallel_floats {
@@ -1445,38 +1482,8 @@ impl LayoutPassState<'_> {
                         changed = true;
                     }
                 }
-                for (id, lines) in &breaks.parallel_inline_items {
-                    let mut shift = 0.0f32;
-                    let mut deltas = Vec::with_capacity(lines.len());
-                    for &(lt, lb) in lines {
-                        let t = lt + shift;
-                        let b = lb + shift;
-                        if t >= content_top - EPSILON && b - t <= height + EPSILON {
-                            let col_index = ((t - content_top) / height + 1e-4).floor().max(0.0);
-                            let col_start = content_top + col_index * height;
-                            let col_end = col_start + height;
-                            if t > col_start + EPSILON && b > col_end + EPSILON {
-                                shift += col_end - t;
-                            }
-                        }
-                        deltas.push(shift);
-                    }
-                    if shift > EPSILON {
-                        let entry = self.line_shifts.entry(*id).or_insert_with(|| vec![0.0; deltas.len()]);
-                        if entry.len() != deltas.len() {
-                            entry.resize(deltas.len(), 0.0);
-                        }
-                        for (e, d) in entry.iter_mut().zip(deltas.iter()) {
-                            *e += d;
-                        }
-                        use taffy::CacheTree as _;
-                        let mut at = Some(*id);
-                        while let Some(node) = at.filter(|&n| n != dom_id) {
-                            self.cache_clear(crate::taffy_node_id(node));
-                            at = self.nodes[node].layout_parent.get();
-                        }
-                        changed = true;
-                    }
+                if self.apply_parallel_inline_shifts(dom_id, content_top, height, Some(&run.columns), &breaks.parallel_inline_items) {
+                    changed = true;
                 }
                 if changed {
                     self.nested_pass_budget -= 1;
@@ -1504,38 +1511,8 @@ impl LayoutPassState<'_> {
                         }
                     }
                 }
-                for (id, lines) in &breaks.parallel_inline_items {
-                    let mut shift = 0.0f32;
-                    let mut deltas = Vec::with_capacity(lines.len());
-                    for &(lt, lb) in lines {
-                        let t = lt + shift;
-                        let b = lb + shift;
-                        if t >= content_top - EPSILON && b - t <= height + EPSILON {
-                            let col_index = ((t - content_top) / height + 1e-4).floor().max(0.0);
-                            let col_start = content_top + col_index * height;
-                            let col_end = col_start + height;
-                            if t > col_start + EPSILON && b > col_end + EPSILON {
-                                shift += col_end - t;
-                            }
-                        }
-                        deltas.push(shift);
-                    }
-                    if shift > EPSILON {
-                        let entry = self.line_shifts.entry(*id).or_insert_with(|| vec![0.0; deltas.len()]);
-                        if entry.len() != deltas.len() {
-                            entry.resize(deltas.len(), 0.0);
-                        }
-                        for (e, d) in entry.iter_mut().zip(deltas.iter()) {
-                            *e += d;
-                        }
-                        use taffy::CacheTree as _;
-                        let mut at = Some(*id);
-                        while let Some(node) = at.filter(|&n| n != dom_id) {
-                            self.cache_clear(crate::taffy_node_id(node));
-                            at = self.nodes[node].layout_parent.get();
-                        }
-                        changed = true;
-                    }
+                if self.apply_parallel_inline_shifts(dom_id, content_top, height, Some(&run.columns), &breaks.parallel_inline_items) {
+                    changed = true;
                 }
                 if changed {
                     self.nested_pass_budget -= 1;
@@ -2476,8 +2453,14 @@ impl LayoutPassState<'_> {
             first.start = f32::NEG_INFINITY;
         }
         if let Some(last) = fragments.last_mut() {
-            last.end = f32::INFINITY;
-            last.strip_end = f32::INFINITY;
+            let truncated_gap = breaks
+                .gaps
+                .iter()
+                .any(|&(gs, ge)| (gs - last.end).abs() <= EPSILON && ge >= breaks.end - EPSILON);
+            if !truncated_gap {
+                last.end = f32::INFINITY;
+                last.strip_end = f32::INFINITY;
+            }
         }
         let columns_height = row_top - content_top;
         // pyro: what a fieldset's rendered legend adds above its content box (see `content_top`).
@@ -5372,7 +5355,7 @@ impl BaseDocument {
             }
         }
 
-        let mut prev_row: Option<(f32, f32, f32, bool)> = None;
+        let mut prev_row: Option<(f32, f32, f32, bool, bool)> = None;
         for (r_idx, &(row_top, row_bottom, _, ref row_items)) in rows.iter().enumerate() {
             let row_force_before = row_items.iter().any(|&i| items[i].force_before);
             let row_force_after = row_items.iter().any(|&i| items[i].force_after);
@@ -5386,8 +5369,8 @@ impl BaseDocument {
                     if !contains_layout {
                         found.forced.push(top - grid_layout.margin.top.max(0.0));
                     }
-                } else {
-                    found.forced.push(row_top - row_m_top);
+                } else if let Some(&first_idx) = row_items.first() {
+                    found.forced_parallel_items.push((items[first_idx].id, top, row_top - row_m_top));
                 }
             }
             if row_force_after {
@@ -5399,8 +5382,8 @@ impl BaseDocument {
                     found.forced.push(row_bottom + row_m_bot);
                 }
             }
-            if let Some((prev_bottom, prev_m_bot, prev_unit_top, prev_avoid_after)) = prev_row {
-                if row_avoid_before || prev_avoid_after {
+            if let Some((prev_bottom, prev_m_bot, prev_unit_top, prev_avoid_after, prev_force_after)) = prev_row {
+                if (row_avoid_before || prev_avoid_after) && !row_force_before && !prev_force_after {
                     let end = if row_leaf {
                         row_bottom
                     } else {
@@ -5432,7 +5415,7 @@ impl BaseDocument {
                     .map(|&i| self.last_unit_top(items[i].id, items[i].top, items[i].bottom))
                     .fold(row_bottom, f32::min)
             };
-            prev_row = Some((row_bottom, row_m_bot, unit_top, row_avoid_after));
+            prev_row = Some((row_bottom, row_m_bot, unit_top, row_avoid_after, row_force_after));
 
             for &idx in row_items {
                 let it = &items[idx];
@@ -5440,6 +5423,18 @@ impl BaseDocument {
                 let child = &self.nodes[it.id];
                 if let Some(style) = child.primary_styles() {
                     let layout = child.unrounded_layout();
+                    let avoid_inside = avoids_column_break_inside(&style);
+                    if (r_idx > 0 || it.top > top + grid_layout.border.top + grid_layout.padding.top + EPSILON)
+                        && ((!fragmentable(child, &style)
+                            && !fragmentable_flex_or_grid(child, &style)
+                            && !(child.flags.is_table_root() && !avoid_inside))
+                            || avoid_inside)
+                    {
+                        found.parallel_items.push((it.id, top, it.top, it.bottom, !fragmentable(child, &style)));
+                    }
+                    if child.flags.is_inline_root() && style.get_position().height.is_auto() {
+                        Self::collect_inline_root_lines(child, it.id, it.top, layout, false, &mut found.parallel_inline_items);
+                    }
                     self.collect_item_breaks(it.id, it.top, it.bottom, &style, layout, found, trims);
                 }
             }
@@ -5491,6 +5486,32 @@ impl BaseDocument {
         }
     }
 
+    fn collect_inline_root_lines(
+        item: &crate::Node,
+        item_id: crate::NodeId,
+        item_top: f32,
+        layout: &taffy::Layout,
+        allow_first: bool,
+        out: &mut Vec<(crate::NodeId, bool, Vec<(f32, f32)>)>,
+    ) {
+        if let Some(text) = item.element_data().and_then(|e| e.inline_layout_data.as_deref()) {
+            let origin = item_top + layout.padding.top + layout.border.top + text.block_offset;
+            let scale = text.layout.scale();
+            let lines: Vec<(f32, f32)> = text
+                .layout
+                .lines()
+                .filter(|line| !line.text_range().is_empty() || line.items().next().is_some())
+                .map(|line| {
+                    let m = line.metrics();
+                    (origin + m.block_min_coord / scale, origin + m.block_max_coord / scale)
+                })
+                .collect();
+            if lines.len() > 1 {
+                out.push((item_id, allow_first, lines));
+            }
+        }
+    }
+
     /// pyro: collects monolithic direct block children of a side-by-side flex/grid item so
     /// `compute_multicol_layout` can push them to the next column boundary via `spanner_floors`.
     fn collect_parallel_item_monolithics(&self, item_id: crate::NodeId, item_top: f32, found: &mut Found) {
@@ -5498,23 +5519,8 @@ impl BaseDocument {
         if item.flags.is_inline_root() {
             if found.parallel_lanes
                 && item.primary_styles().is_some_and(|s| s.get_position().height.is_auto())
-                && let Some(text) = item.element_data().and_then(|e| e.inline_layout_data.as_deref())
             {
-                let layout = item.unrounded_layout();
-                let origin = item_top + layout.padding.top + layout.border.top + text.block_offset;
-                let scale = text.layout.scale();
-                let lines: Vec<(f32, f32)> = text
-                    .layout
-                    .lines()
-                    .filter(|line| !line.text_range().is_empty() || line.items().next().is_some())
-                    .map(|line| {
-                        let m = line.metrics();
-                        (origin + m.block_min_coord / scale, origin + m.block_max_coord / scale)
-                    })
-                    .collect();
-                if lines.len() > 1 {
-                    found.parallel_inline_items.push((item_id, lines));
-                }
+                Self::collect_inline_root_lines(item, item_id, item_top, item.unrounded_layout(), true, &mut found.parallel_inline_items);
             }
             return;
         }
@@ -5887,6 +5893,7 @@ impl BaseDocument {
                         found.whole.push(range);
                     }
                 }
+                self.collect_parallel_item_monolithics(cell_id, cell_top, found);
                 crate::util::ensure_stack(|| self.collect_breaks(cell_id, cell_top, found, None, trims));
             }
             let last = bands.len() - 1;
@@ -5912,7 +5919,7 @@ struct Found {
     parallel_lanes: bool,
     parallel_floats: Vec<(crate::NodeId, f32, f32, f32)>,
     parallel_items: Vec<(crate::NodeId, f32, f32, f32, bool)>,
-    parallel_inline_items: Vec<(crate::NodeId, Vec<(f32, f32)>)>,
+    parallel_inline_items: Vec<(crate::NodeId, bool, Vec<(f32, f32)>)>,
     forced_parallel_items: Vec<(crate::NodeId, f32, f32)>,
     strict: Vec<(f32, f32)>,
     /// pyro: see [`Breaks::whole`].

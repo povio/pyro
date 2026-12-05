@@ -4283,7 +4283,9 @@ impl TableTreeWrapper<'_, '_> {
             inputs.known_dimensions_are_definite.height = false;
             inputs.parent_size.height = None;
             // Its own length `height` (border box) is (the layout style has none: `stylo_data`).
-            own_basis = cell.height_base.map(|(height, _)| (cell.node_id, height));
+            if inputs.run_mode == taffy::RunMode::PerformLayout || self.doc.multicol_strip_depth == 0 {
+                own_basis = cell.height_base.map(|(height, _)| (cell.node_id, height));
+            }
         }
         (inputs, own_basis)
     }
