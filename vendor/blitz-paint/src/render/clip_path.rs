@@ -375,8 +375,10 @@ impl ElementCx<'_, '_> {
                 ElementClip::shape(oval(center, rx, ry), Fill::NonZero)
             }
             GenericBasicShape::Polygon(polygon) => {
-                let path = blitz_dom::shape_path::polygon_path(polygon.coordinates.iter().map(|coord|
-                    Point::new(ox + resolve_lp(&coord.0, w), oy + resolve_lp(&coord.1, h))), resolve_lp(&polygon.round.0, 0.0));
+                let points = polygon.coordinates.iter().map(|coord| {
+                    Point::new(ox + resolve_lp(&coord.0, w), oy + resolve_lp(&coord.1, h))
+                });
+                let path = rounded_polygon_path(points, resolve_lp(&polygon.round.0, 0.0));
                 ElementClip::shape(path, fill_rule(polygon.fill))
             }
             GenericBasicShape::Rect(inset_rect) => {
@@ -579,6 +581,49 @@ fn is_oval(path: &BezPath) -> bool {
         }
     }
     curves == 4
+}
+
+/// Rounded polygon clip path using the same `0.1` arc tolerance as `CssBox::border_box_path`.
+fn rounded_polygon_path(points: impl Iterator<Item = Point>, radius: f64) -> BezPath {
+    if radius <= 0.0 {
+        return blitz_dom::shape_path::polygon_path(points, radius);
+    }
+    let points: Vec<_> = points.collect();
+    let mut path = BezPath::new();
+    for (index, &vertex) in points.iter().enumerate() {
+        let incoming = vertex - points[(index + points.len() - 1) % points.len()];
+        let outgoing = points[(index + 1) % points.len()] - vertex;
+        let limit = incoming.hypot().min(outgoing.hypot()) * 0.5;
+        let turn = incoming.cross(outgoing).atan2(incoming.dot(outgoing));
+        let tangent = (turn.abs() * 0.5).tan();
+        let distance = (radius * tangent).min(limit);
+        let arc = if distance > 0.0 && incoming.cross(outgoing) != 0.0 {
+            let from = vertex - incoming.normalize() * distance;
+            let to = vertex + outgoing.normalize() * distance;
+            kurbo::Arc::from_svg_arc(&kurbo::SvgArc {
+                from,
+                to,
+                radii: Vec2::splat(distance / tangent),
+                x_rotation: 0.0,
+                large_arc: false,
+                sweep: turn > 0.0,
+            })
+            .map(|arc| (from, arc))
+        } else {
+            None
+        };
+        let start = arc.as_ref().map_or(vertex, |(from, _)| *from);
+        if index == 0 {
+            path.move_to(start);
+        } else {
+            path.line_to(start);
+        }
+        if let Some((_, arc)) = arc {
+            path.extend(arc.append_iter(0.1));
+        }
+    }
+    path.close_path();
+    path
 }
 
 /// A rectangle with elliptical corners, the radii shrunk together where they overlap (as

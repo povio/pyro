@@ -6021,6 +6021,7 @@ impl ElementCx<'_, '_> {
                     line_transform(index),
                     self.node.id,
                     vertical,
+                    self.scale,
                 );
             }
         }

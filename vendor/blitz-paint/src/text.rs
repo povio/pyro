@@ -342,6 +342,7 @@ pub(crate) fn draw_inline_backgrounds<'a>(
     transform: Affine,
     inline_root_id: NodeId,
     vertical: Option<VerticalLine>,
+    scale: f64,
 ) {
     for line in lines {
         for item in line.items() {
@@ -408,6 +409,21 @@ pub(crate) fn draw_inline_backgrounds<'a>(
             let y0 = baseline - metrics.ascent as f64 + f64::from(trimmed.0 - content.0);
             let y1 = baseline + metrics.descent as f64 + f64::from(trimmed.1 - content.1);
             let rect = Rect::new(x, y0, x + w, y1);
+            // pyro: vertical (`sideways-lr`) inline boxes snap to whole CSS px where they land,
+            // matching `inline_box_fragments` and highlight overlays.
+            let rect = if vertical.is_some() && scale > 0.0 {
+                let [a, b, c, d, ..] = transform.as_coeffs();
+                if (a == 0.0 && d == 0.0) || (b == 0.0 && c == 0.0) {
+                    let snap = |v: f64| (v / scale).round() * scale;
+                    let placed = transform.transform_rect_bbox(rect);
+                    let snapped = Rect::new(snap(placed.x0), snap(placed.y0), snap(placed.x1), snap(placed.y1));
+                    transform.inverse().transform_rect_bbox(snapped)
+                } else {
+                    rect
+                }
+            } else {
+                rect
+            };
 
             for color in backgrounds.into_iter().rev() {
                 scene.fill(Fill::NonZero, transform, color, None, &rect);
@@ -1762,6 +1778,7 @@ fn propagated_decorations(
             break Rc::from([]);
         };
         let stops = node.primary_styles().is_some_and(|styles| stops_propagation(&styles))
+            || node.element_data().is_some_and(|el| el.is_drawable_canvas())
             || (doc.is_quirks_mode()
                 && node.element_data().is_some_and(|el| el.name.local == blitz_dom::local_name!("table")));
         // The DOM parent: a table part's box can be left out of the layout tree (a row group).
@@ -2563,39 +2580,62 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                     } else {
                         None
                     };
+                    let node_style = doc.get_node(glyph_run.style().brush.id).and_then(|node| node.primary_styles());
                     let stroke = match highlight_stroke {
                         Some(s) => s,
-                        None => doc.get_node(glyph_run.style().brush.id).and_then(|node| node.primary_styles()).and_then(|style| {
+                        None => node_style.as_ref().and_then(|style| {
                             let itext = style.get_inherited_text();
                             let width = itext._webkit_text_stroke_width.to_f32_px();
                             let color = itext._webkit_text_stroke_color.resolve_to_absolute(&style.clone_color()).as_srgb_color();
                             (width > 0.0 && color.components[3] > 0.0).then_some((width, color))
                         }),
                     };
-                    if fill_color.components[3] > 0.0 || runs.is_some() {
-                        // Only drawn runs are recorded: the PDF matches each drawn glyph run to
-                        // the next recorded one, so a run recorded but not drawn would stop the
-                        // matching.
-                        if let Some(runs) = runs.as_mut() {
-                            runs.push(crate::TextRun::new(glyph_run, source, unshifted, kept.clone(), kept_extent));
+                    let stroke_first = node_style.as_ref().is_some_and(|style| {
+                        use style::values::specified::svg::PaintOrder;
+                        let po = style.get_inherited_svg().paint_order;
+                        (0..3)
+                            .find_map(|i| match po.order_at(i) {
+                                PaintOrder::Stroke => Some(true),
+                                PaintOrder::Fill => Some(false),
+                                _ => None,
+                            })
+                            .unwrap_or(false)
+                    });
+                    let draw_stroke = |scene: &mut S| {
+                        if let Some((width, color)) = stroke {
+                            let stroke = kurbo::Stroke::new(f64::from(width) * scale);
+                            scene.draw_glyphs(
+                                font,
+                                font_size,
+                                false,
+                                normalized_coords,
+                                kurbo::Vec2::default(),
+                                &stroke,
+                                &anyrender::Paint::from(color),
+                                1.0,
+                                transform,
+                                glyph_xform,
+                                glyphs(),
+                            );
                         }
-                        draw(scene, fill_color, transform);
-                    }
-                    if let Some((width, color)) = stroke {
-                        let stroke = kurbo::Stroke::new(f64::from(width) * scale);
-                        scene.draw_glyphs(
-                            font,
-                            font_size,
-                            false,
-                            normalized_coords,
-                            kurbo::Vec2::default(),
-                            &stroke,
-                            &anyrender::Paint::from(color),
-                            1.0,
-                            transform,
-                            glyph_xform,
-                            glyphs(),
-                        );
+                    };
+                    let mut draw_fill = |scene: &mut S| {
+                        if fill_color.components[3] > 0.0 || runs.is_some() {
+                            // Only drawn runs are recorded: the PDF matches each drawn glyph run to
+                            // the next recorded one, so a run recorded but not drawn would stop the
+                            // matching.
+                            if let Some(runs) = runs.as_mut() {
+                                runs.push(crate::TextRun::new(glyph_run, source, unshifted, kept.clone(), kept_extent));
+                            }
+                            draw(scene, fill_color, transform);
+                        }
+                    };
+                    if stroke_first {
+                        draw_stroke(scene);
+                        draw_fill(scene);
+                    } else {
+                        draw_fill(scene);
+                        draw_stroke(scene);
                     }
                 }
             }

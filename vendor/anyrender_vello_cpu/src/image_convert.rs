@@ -36,20 +36,37 @@ pub(crate) fn convert_image(image: &peniko::ImageData) -> Arc<Pixmap> {
         format => unimplemented!("Unsupported image format: {format:?}"),
     }
 
-    // `Pixmap::from_parts` premultiplies (and computes an exact transparency
-    // hint for) non-premultiplied data, but trusts the hint for premultiplied data.
-    let may_have_transparency = match image.alpha_type {
+    // Premultiply non-premultiplied RGBA8 data with exact round-to-nearest (`(c * a + 127) / 255`),
+    // matching `pyro_canvas::premultiply` and avoiding `vello_common`'s `(c * a + 255) >> 8` tail.
+    let (alpha_type, may_have_transparency) = match image.alpha_type {
         peniko::ImageAlphaType::AlphaPremultiplied => {
-            bytes.as_chunks::<4>().0.iter().any(|p| p[3] != 255)
+            let has_alpha = bytes.as_chunks::<4>().0.iter().any(|p| p[3] != 255);
+            (peniko::ImageAlphaType::AlphaPremultiplied, has_alpha)
         }
-        _ => true,
+        peniko::ImageAlphaType::Alpha => {
+            let mut has_alpha = false;
+            for p in bytes.chunks_exact_mut(4) {
+                let a = u32::from(p[3]);
+                if a != 255 {
+                    has_alpha = true;
+                    if a == 0 {
+                        p[..3].fill(0);
+                    } else {
+                        for c in &mut p[..3] {
+                            *c = ((u32::from(*c) * a + 127) / 255) as u8;
+                        }
+                    }
+                }
+            }
+            (peniko::ImageAlphaType::AlphaPremultiplied, has_alpha)
+        }
     };
 
     Arc::new(Pixmap::from_parts(
         bytes,
         width,
         height,
-        PixelMetadata::new(image.alpha_type, may_have_transparency),
+        PixelMetadata::new(alpha_type, may_have_transparency),
     ))
 }
 
