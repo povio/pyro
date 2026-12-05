@@ -532,10 +532,10 @@ pub(crate) fn build_inline_layout_into(
     inline_context_root_node_id: NodeId,
 ) {
     // pyro: built with the bidi formatting characters of `unicode-bidi` when they matter.
-    let built = build_inline_layout_with(nodes, layout_ctx, font_ctx, text_layout, scale, inline_context_root_node_id, false, &[], &[], false);
+    let built = build_inline_layout_with(nodes, layout_ctx, font_ctx, text_layout, scale, inline_context_root_node_id, false, &[], &[], &[], false);
     let bidi = !built;
     if bidi {
-        build_inline_layout_with(nodes, layout_ctx, font_ctx, text_layout, scale, inline_context_root_node_id, false, &[], &[], true);
+        build_inline_layout_with(nodes, layout_ctx, font_ctx, text_layout, scale, inline_context_root_node_id, false, &[], &[], &[], true);
     }
     // A line holding atomic inlines but no text still has its strut (CSS 2.1
     // 10.8.1): the root's font and line height. Parley makes no line height
@@ -554,7 +554,7 @@ pub(crate) fn build_inline_layout_into(
         // (The zero-width span an outside image marker adds to the first line is no text.)
         && text_layout.text.chars().all(|c| (c.is_whitespace() && c != '\n') || is_bidi_control(c) || c == '\u{2060}')
     {
-        build_inline_layout_with(nodes, layout_ctx, font_ctx, text_layout, scale, inline_context_root_node_id, true, &[], &[], bidi);
+        build_inline_layout_with(nodes, layout_ctx, font_ctx, text_layout, scale, inline_context_root_node_id, true, &[], &[], &[], bidi);
     }
 }
 
@@ -1057,6 +1057,9 @@ fn build_inline_layout_with(
     // pyro: inline-axis extra space `(start, end, word_spacing)` in CSS px for ruby bases whose
     // annotation is wider than their base, keyed by `base_idx`, measured by a first build.
     ruby_extra: &[(usize, f32, f32, f32)],
+    // pyro: remaining trailing ruby overhang space `(tab_byte_offset, width_px)` placed right
+    // after a tab stop so `SpanEnd` does not push the tab onto the following stop.
+    post_tab_trail: &[(usize, f32)],
     bidi: bool,
 ) -> bool {
     // Get the inline context's root node's text styles
@@ -1212,6 +1215,7 @@ fn build_inline_layout_with(
     let annotations = &mut FoundAnnotations {
         space: annotation_space.to_vec(),
         ruby_extra: ruby_extra.to_vec(),
+        post_tab_trail: post_tab_trail.to_vec(),
         first_line: (text_layout.first_line_styles.clone(), text_layout.first_line_end.unwrap_or(usize::MAX)),
         ..Default::default()
     };
@@ -1521,13 +1525,17 @@ fn build_inline_layout_with(
         })
         .collect();
     let space = annotation_room(nodes, &built, scale);
-    let extra = if ruby_extra.is_empty() {
+    let (extra, post_tab) = if ruby_extra.is_empty() && post_tab_trail.is_empty() {
         ruby_inline_room(nodes, &mut text_layout.layout, &text_layout.text, &built, scale)
     } else {
-        Vec::new()
+        (Vec::new(), Vec::new())
     };
     text_layout.annotations = built.into_iter().map(|(annotation, _, _, _)| annotation).collect();
-    if annotation_space.is_empty() && ruby_extra.is_empty() && (!space.is_empty() || !extra.is_empty()) {
+    if annotation_space.is_empty()
+        && ruby_extra.is_empty()
+        && post_tab_trail.is_empty()
+        && (!space.is_empty() || !extra.is_empty() || !post_tab.is_empty())
+    {
         return build_inline_layout_with(
             nodes,
             layout_ctx,
@@ -1538,6 +1546,7 @@ fn build_inline_layout_with(
             strut_build,
             &space,
             &extra,
+            &post_tab,
             bidi,
         );
     }
@@ -1636,7 +1645,10 @@ fn build_inline_layout_with(
                     });
                     let text_transform = CaseTransform::from_style(&style);
                     let mut text_transformer = TextTransformer::default();
-                    let mut nested = FoundAnnotations::default();
+                    let mut nested = FoundAnnotations {
+                        in_annotation: true,
+                        ..Default::default()
+                    };
                     let children = node.before().into_iter().chain(node.children.iter().copied()).chain(node.after());
                     if matches!(node.data, NodeData::Text(_)) {
                         if let NodeData::Text(data) = &node.data {
@@ -1826,6 +1838,140 @@ fn build_inline_layout_with(
     }
 
     #[allow(clippy::too_many_arguments)]
+    fn push_ruby_annotation(
+        builder: &mut TreeBuilder<TextBrush>,
+        text_transformer: &mut TextTransformer,
+        nodes: &crate::NodeTree,
+        node_id: NodeId,
+        text_transform: &CaseTransform,
+        text_nodes: &mut Vec<(NodeId, std::ops::Range<usize>)>,
+        strut: &mut bool,
+        first_letter: Option<&FirstLetterSplit>,
+        annotations: &mut FoundAnnotations,
+        bidi: bool,
+        bidi_scan: &mut BidiScan,
+    ) {
+        let node = &nodes[node_id];
+        let Some(element_data) = node.element_data() else {
+            return;
+        };
+        let tag_name = &element_data.name.local;
+        let style = node.primary_styles();
+        if annotations.ruby_state.ruby.is_none() {
+            annotations.ruby_state.ruby = Some(node.parent.unwrap_or(node_id));
+            annotations.ruby_state.anon_ruby = true;
+        }
+        annotations.flush_anon_base(builder);
+        let is_rtc_container = (*tag_name == local_name!("rtc")
+            || style.as_deref().is_some_and(|s| s.clone_display().is_pyro_ruby_text_container()))
+            && node.children.iter().any(|&c| {
+                let child = &nodes[c];
+                child.data.is_element_with_tag_name(&local_name!("rt"))
+                    || child
+                        .primary_styles()
+                        .is_some_and(|s| s.clone_display() == Display::PyroRubyText)
+            });
+        if is_rtc_container {
+            annotations.ruby_state.in_annotations = true;
+            let prev_rtc = annotations.ruby_state.rtc_rt_idx.replace(0);
+            let span_style = style
+                .as_deref()
+                .map(|s| stylo_to_parley::style(node.id, s))
+                .unwrap_or_else(|| parley::TextStyle {
+                    white_space_collapse: WhiteSpaceCollapse::Collapse,
+                    ..Default::default()
+                });
+            builder.push_style_span(span_style);
+            let children = node.before().into_iter().chain(node.children.iter().copied()).chain(node.after());
+            for child_id in children {
+                crate::util::ensure_stack(|| build_inline_layout_recursive(
+                    builder,
+                    text_transformer,
+                    nodes, node_id,
+                    child_id,
+                    text_transform,
+                    text_nodes,
+                    strut,
+                    first_letter,
+                    annotations,
+                    bidi,
+                    bidi_scan,
+                ));
+            }
+            builder.pop_style_span();
+            annotations.ruby_state.rtc_rt_idx = prev_rtc;
+        } else {
+            // pyro: a ruby annotation of the text since its base started, drawn
+            // over that text rather than in the line (`TextAnnotation`).
+            let is_rtc = *tag_name == local_name!("rtc");
+            let improperly_in_rbc = node.parent.is_some_and(|pid| {
+                let p = &nodes[pid];
+                p.element_data().is_some_and(|el| &*el.name.local == "rbc")
+                    || p.display_style().is_some_and(|d| d.is_pyro_ruby_base_container())
+            });
+            if improperly_in_rbc {
+                let end = builder.text().len();
+                let base_idx = annotations.alloc_base_idx();
+                let (w, _, _) = ruby_extra_of(&annotations.ruby_extra, base_idx);
+                if w > 0.0 {
+                    let scale = builder.scale();
+                    builder.push_inline_box(InlineBox {
+                        id: node_id.as_u64(),
+                        kind: InlineBoxKind::SpanStart,
+                        index: 0,
+                        width: w * scale,
+                        height: 0.0,
+                        baseline: None,
+                        vertical_align: Default::default(),
+                        rtl: false,
+                        central: false,
+                        glue: false,
+                    });
+                    builder.push_empty_box_strut();
+                    bidi_scan.empty_box_struts = true;
+                }
+                annotations.found.push((node_id, TextAnnotationKind::Ruby { base: end..end }, node_id, Some(base_idx), None));
+            } else {
+                annotations.annotate_ruby_base(node_id, builder, is_rtc);
+            }
+            // pyro: its absolutely positioned descendants (its `::before` and
+            // `::after` too) are no annotation text: they are positioned as out of
+            // flow boxes of this line, at the annotation's place (WPT css-contain
+            // `contain-layout-004`, `-005`: containment does not apply to ruby
+            // annotations, so they are positioned against the box around).
+            let mut stack: Vec<NodeId> =
+                node.before().into_iter().chain(node.children.iter().copied()).chain(node.after()).collect();
+            stack.reverse();
+            while let Some(id) = stack.pop() {
+                let child = &nodes[id];
+                let Some(cs) = child.primary_styles() else { continue };
+                if cs.clone_display().is_none() {
+                    continue;
+                }
+                if cs.clone_position().is_absolutely_positioned() {
+                    builder.push_inline_box(InlineBox {
+                        id: id.as_u64(),
+                        kind: InlineBoxKind::OutOfFlow,
+                        index: 0,
+                        width: 0.0,
+                        height: 0.0,
+                        baseline: None,
+                        vertical_align: Default::default(),
+                        rtl: false,
+                        central: false,
+                        glue: false,
+                    });
+                    continue;
+                }
+                let mut kids: Vec<NodeId> =
+                    child.before().into_iter().chain(child.children.iter().copied()).chain(child.after()).collect();
+                kids.reverse();
+                stack.extend(kids);
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn build_inline_layout_node(
         builder: &mut TreeBuilder<TextBrush>,
         text_transformer: &mut TextTransformer,
@@ -1985,128 +2131,20 @@ fn build_inline_layout_with(
                                 central: false,
                                 glue: false,
                             });
-                        } else if annotations.is_ruby_annotation(tag_name, style.map(|v| &***v))
-                            || (annotations.ruby_state.ruby.is_none()
-                                && (*tag_name == local_name!("rt")
-                                    || *tag_name == local_name!("rtc")
-                                    || style.is_some_and(|s| {
-                                        let d = s.clone_display();
-                                        d == Display::PyroRubyText || d.is_pyro_ruby_text_container()
-                                    }))
-                                && has_following_internal_ruby_sibling(nodes, node.parent, node_id))
-                        {
-                            if annotations.ruby_state.ruby.is_none() {
-                                annotations.ruby_state.ruby = Some(node.parent.unwrap_or(node_id));
-                                annotations.ruby_state.anon_ruby = true;
-                            }
-                            annotations.flush_anon_base(builder);
-                            let is_rtc_container = (*tag_name == local_name!("rtc")
-                                || style.is_some_and(|s| s.clone_display().is_pyro_ruby_text_container()))
-                                && node.children.iter().any(|&c| {
-                                    let child = &nodes[c];
-                                    child.data.is_element_with_tag_name(&local_name!("rt"))
-                                        || child
-                                            .primary_styles()
-                                            .is_some_and(|s| s.clone_display() == Display::PyroRubyText)
-                                });
-                            if is_rtc_container {
-                                annotations.ruby_state.in_annotations = true;
-                                let prev_rtc = annotations.ruby_state.rtc_rt_idx.replace(0);
-                                let span_style = node
-                                    .primary_styles()
-                                    .map(|s| stylo_to_parley::style(node.id, &s))
-                                    .unwrap_or_else(|| parley::TextStyle {
-                                        white_space_collapse: WhiteSpaceCollapse::Collapse,
-                                        ..Default::default()
-                                    });
-                                builder.push_style_span(span_style);
-                                let children = node.before().into_iter().chain(node.children.iter().copied()).chain(node.after());
-                                for child_id in children {
-                                    crate::util::ensure_stack(|| build_inline_layout_recursive(
-                                        builder,
-                                        text_transformer,
-                                        nodes, node_id,
-                                        child_id,
-                                        &text_transform,
-                                        text_nodes,
-                                        strut,
-                                        first_letter,
-                                        annotations,
-                                        bidi,
-                                        bidi_scan,
-                                    ));
-                                }
-                                builder.pop_style_span();
-                                annotations.ruby_state.rtc_rt_idx = prev_rtc;
-                            } else {
-                                // pyro: a ruby annotation of the text since its base started, drawn
-                                // over that text rather than in the line (`TextAnnotation`).
-                                let is_rtc = *tag_name == local_name!("rtc");
-                                let improperly_in_rbc = node.parent.is_some_and(|pid| {
-                                    let p = &nodes[pid];
-                                    p.element_data().is_some_and(|el| &*el.name.local == "rbc")
-                                        || p.display_style().is_some_and(|d| d.is_pyro_ruby_base_container())
-                                });
-                                if improperly_in_rbc {
-                                    let end = builder.text().len();
-                                    let base_idx = annotations.alloc_base_idx();
-                                    let (w, _, _) = ruby_extra_of(&annotations.ruby_extra, base_idx);
-                                    if w > 0.0 {
-                                        let scale = builder.scale();
-                                        builder.push_inline_box(InlineBox {
-                                            id: node_id.as_u64(),
-                                            kind: InlineBoxKind::SpanStart,
-                                            index: 0,
-                                            width: w * scale,
-                                            height: 0.0,
-                                            baseline: None,
-                                            vertical_align: Default::default(),
-                                            rtl: false,
-                                            central: false,
-                                            glue: false,
-                                        });
-                                        builder.push_empty_box_strut();
-                                        bidi_scan.empty_box_struts = true;
-                                    }
-                                    annotations.found.push((node_id, TextAnnotationKind::Ruby { base: end..end }, node_id, Some(base_idx), None));
-                                } else {
-                                    annotations.annotate_ruby_base(node_id, builder, is_rtc);
-                                }
-                                // pyro: its absolutely positioned descendants (its `::before` and
-                                // `::after` too) are no annotation text: they are positioned as out of
-                                // flow boxes of this line, at the annotation's place (WPT css-contain
-                                // `contain-layout-004`, `-005`: containment does not apply to ruby
-                                // annotations, so they are positioned against the box around).
-                                let mut stack: Vec<NodeId> =
-                                    node.before().into_iter().chain(node.children.iter().copied()).chain(node.after()).collect();
-                                stack.reverse();
-                                while let Some(id) = stack.pop() {
-                                    let child = &nodes[id];
-                                    let Some(cs) = child.primary_styles() else { continue };
-                                    if cs.clone_display().is_none() {
-                                        continue;
-                                    }
-                                    if cs.clone_position().is_absolutely_positioned() {
-                                        builder.push_inline_box(InlineBox {
-                                            id: id.as_u64(),
-                                            kind: InlineBoxKind::OutOfFlow,
-                                            index: 0,
-                                            width: 0.0,
-                                            height: 0.0,
-                                            baseline: None,
-                                            vertical_align: Default::default(),
-                                            rtl: false,
-                                            central: false,
-                                            glue: false,
-                                        });
-                                        continue;
-                                    }
-                                    let mut kids: Vec<NodeId> =
-                                        child.before().into_iter().chain(child.children.iter().copied()).chain(child.after()).collect();
-                                    kids.reverse();
-                                    stack.extend(kids);
-                                }
-                            }
+                        } else if annotations.is_ruby_annotation_element(nodes, node.parent, node_id, tag_name, style.map(|v| &***v)) {
+                            push_ruby_annotation(
+                                builder,
+                                text_transformer,
+                                nodes,
+                                node_id,
+                                &text_transform,
+                                text_nodes,
+                                strut,
+                                first_letter,
+                                annotations,
+                                bidi,
+                                bidi_scan,
+                            );
                         } else {
                             // node.remove_damage(CONSTRUCT_DESCENDENT | CONSTRUCT_FC | CONSTRUCT_BOX);
                             let mut style = node
@@ -2397,7 +2435,11 @@ fn build_inline_layout_with(
                                 annotations.flush_anon_base(builder);
                                 annotations.ruby_state = RubySegmentState::default();
                             }
-                            if !is_ruby && annotations.ruby_state.anon_ruby && !has_following_internal_ruby_sibling(nodes, node.parent, node_id) {
+                            if !is_ruby
+                                && annotations.ruby_state.anon_ruby
+                                && node.parent == annotations.ruby_state.ruby
+                                && !has_following_internal_ruby_sibling(nodes, node.parent, node_id)
+                            {
                                 annotations.flush_anon_base(builder);
                                 annotations.ruby_state = RubySegmentState::default();
                             }
@@ -2445,18 +2487,112 @@ fn build_inline_layout_with(
                     }
                     // Inline box
                     (_, _) => {
-                        if annotations.is_ruby_annotation(&element_data.name.local, style.map(|v| &***v)) {
-                            annotations.flush_anon_base(builder);
-                            annotations.annotate_ruby_base(node_id, builder, false);
+                        // Inside a ruby annotation layout (e.g. `<rt><span style="writing-mode: horizontal-tb">X</span></rt>`),
+                        // orthogonal inline spans have no separate Taffy inline-block layout; recurse
+                        // inline so their text paints as part of the annotation.
+                        if annotations.in_annotation
+                            && display.outside() == DisplayOutside::Inline
+                            && !node.element_data().is_some_and(|el| {
+                                crate::layout::replaced::is_replaced(el)
+                                    || crate::layout::replaced::is_inline_box(el)
+                            })
+                        {
+                            if let Some(style) = node.primary_styles() {
+                                builder.push_style_span(stylo_to_parley::style(node.id, &style));
+                                let children = node.before().into_iter().chain(node.children.iter().copied()).chain(node.after());
+                                for child_id in children {
+                                    crate::util::ensure_stack(|| build_inline_layout_recursive(
+                                        builder,
+                                        text_transformer,
+                                        nodes,
+                                        node_id,
+                                        child_id,
+                                        &text_transform,
+                                        text_nodes,
+                                        strut,
+                                        first_letter,
+                                        annotations,
+                                        bidi,
+                                        bidi_scan,
+                                    ));
+                                }
+                                builder.pop_style_span();
+                            }
                             return;
                         }
+                        // Stylo forces `display: inline-block` on `text-combine-upright: all` elements
+                        // (`IS_TEXT_COMBINED`), including `<rt>`/`<rb>`. Keep `<rt>` as a ruby annotation
+                        // and `<rb>` as an explicit ruby base wrapped around its combined box.
+                        let is_combined = box_kind == InlineBoxKind::InFlow
+                            && node.primary_styles().is_some_and(|s| {
+                                s.flags.contains(style::computed_value_flags::ComputedValueFlags::IS_TEXT_COMBINED)
+                            });
+                        if (is_combined
+                            && annotations.is_ruby_annotation_element(
+                                nodes,
+                                node.parent,
+                                node_id,
+                                &element_data.name.local,
+                                style.map(|v| &***v),
+                            ))
+                            || annotations.is_ruby_annotation(&element_data.name.local, style.map(|v| &***v))
+                        {
+                            push_ruby_annotation(
+                                builder,
+                                text_transformer,
+                                nodes,
+                                node_id,
+                                &text_transform,
+                                text_nodes,
+                                strut,
+                                first_letter,
+                                annotations,
+                                bidi,
+                                bidi_scan,
+                            );
+                            return;
+                        }
+                        let is_combined_rb = is_combined && element_data.name.local == local_name!("rb");
+                        let combined_rb_start = if is_combined_rb {
+                            if annotations.ruby_state.ruby.is_none() {
+                                annotations.ruby_state.ruby = Some(node.parent.unwrap_or(node_id));
+                                annotations.ruby_state.anon_ruby = true;
+                            }
+                            if annotations.is_direct_ruby_base_child(node.parent, nodes) {
+                                annotations.flush_anon_base(builder);
+                                if annotations.ruby_state.in_annotations {
+                                    annotations.ruby_state.reset_segment();
+                                }
+                                let base_idx = annotations.alloc_base_idx();
+                                let (lead, trail, _) = ruby_extra_of(&annotations.ruby_extra, base_idx);
+                                let scale = builder.scale();
+                                if lead > 0.0 {
+                                    builder.push_inline_box(InlineBox {
+                                        id: node_id.as_u64(),
+                                        kind: InlineBoxKind::SpanStart,
+                                        index: 0,
+                                        width: lead * scale,
+                                        height: 0.0,
+                                        baseline: None,
+                                        vertical_align: Default::default(),
+                                        rtl: false,
+                                        central: false,
+                                        glue: false,
+                                    });
+                                }
+                                Some((base_idx, builder.text().len(), builder.has_pending_whitespace(), trail))
+                            } else {
+                                None
+                            }
+                        } else {
+                            None
+                        };
                         let is_direct_base_child = annotations.is_direct_ruby_base_child(node.parent, nodes);
-                        let is_ruby_base_box = is_direct_base_child
+                        let is_ruby_base_box = !is_combined_rb
+                            && is_direct_base_child
                             && (*element_data.name.local == local_name!("rb")
                                 || display.is_pyro_ruby_base()
-                                || style.is_some_and(|s| {
-                                    s.flags.contains(style::computed_value_flags::ComputedValueFlags::IS_TEXT_COMBINED)
-                                }));
+                                || is_combined);
                         let ruby_base_box = if is_ruby_base_box {
                             annotations.flush_anon_base(builder);
                             if annotations.ruby_state.in_annotations {
@@ -2522,6 +2658,22 @@ fn build_inline_layout_with(
                                 glue: false,
                             });
                         }
+                        let in_explicit_rb = box_kind == InlineBoxKind::InFlow
+                            && (combined_rb_start.is_some()
+                                || node.parent.is_some_and(|p| {
+                                    let pn = &nodes[p];
+                                    let is_rb = pn.element_data().is_some_and(|el| el.name.local == local_name!("rb"))
+                                        || pn.display_style().is_some_and(|d| d.is_pyro_ruby_base());
+                                    is_rb
+                                        && node.primary_styles().is_some_and(|cs| {
+                                            pn.primary_styles().is_some_and(|ps| {
+                                                cs.writing_mode.is_vertical() != ps.writing_mode.is_vertical()
+                                            })
+                                        })
+                                }));
+                        if in_explicit_rb {
+                            builder.push_text("\u{2060}");
+                        }
                         builder.push_inline_box(InlineBox {
                             id: node_id.as_u64(),
                             kind: box_kind,
@@ -2539,8 +2691,7 @@ fn build_inline_layout_with(
                             central: false,
                             // pyro: `text-combine-upright` text (Stylo makes it a horizontal inline-block in
                             // the vertical line) breaks lines as one letter (`InlineBox::glue`).
-                            glue: box_kind == InlineBoxKind::InFlow
-                                && node.primary_styles().is_some_and(|style| style.flags.contains(style::computed_value_flags::ComputedValueFlags::IS_TEXT_COMBINED)),
+                            glue: is_combined,
                         });
                         if ruby_trail > 0.0 {
                             builder.push_inline_box(InlineBox {
@@ -2558,6 +2709,26 @@ fn build_inline_layout_with(
                         }
                         if let Some((base_idx, start)) = ruby_base_box {
                             annotations.ruby_state.bases.push((base_idx, start..start, Some(node_id)));
+                        }
+                        if in_explicit_rb {
+                            builder.push_text("\u{2060}");
+                        }
+                        if let Some((base_idx, start, pending, trail)) = combined_rb_start {
+                            annotations.push_explicit_base(base_idx, node_id, start, builder.text(), pending);
+                            if trail > 0.0 {
+                                builder.push_inline_box(InlineBox {
+                                    id: node_id.as_u64(),
+                                    kind: InlineBoxKind::SpanEnd,
+                                    index: 0,
+                                    width: trail * scale,
+                                    height: 0.0,
+                                    baseline: None,
+                                    vertical_align: Default::default(),
+                                    rtl: false,
+                                    central: false,
+                                    glue: false,
+                                });
+                            }
                         }
                         if trim_block.contains(WhiteSpaceTrim::DISCARD_AFTER) {
                             builder.discard_next_whitespace();
@@ -2610,6 +2781,86 @@ fn build_inline_layout_with(
                 let letter = first_letter
                     .filter(|split| split.text == node_id && data.content.get(split.range.clone()).is_some())
                     .and_then(|split| Some((split, nodes.get(split.style_node)?.primary_styles()?.clone())));
+                let is_ws_only = data.content.chars().all(|c| c != '\u{00A0}' && c.is_whitespace());
+                if annotations.ruby_state.anon_ruby
+                    && node.parent == annotations.ruby_state.ruby
+                    && (!is_ws_only || !has_following_internal_ruby_sibling(nodes, node.parent, node_id))
+                {
+                    annotations.flush_anon_base(builder);
+                    annotations.ruby_state = RubySegmentState::default();
+                }
+                let is_direct_text_base = annotations.is_direct_ruby_base_child(node.parent, nodes);
+                if is_direct_text_base {
+                    if is_ws_only && letter.is_none() {
+                        let next_kind = next_ruby_sibling_kind(nodes, node.parent, node_id);
+                        if annotations.ruby_state.in_annotations {
+                            match next_kind {
+                                Some(RubySiblingKind::Annotation) => {
+                                    let next_is_ws = annotations
+                                        .ruby_state
+                                        .bases
+                                        .get(annotations.ruby_state.rt_idx)
+                                        .and_then(|(_, r, _)| builder.text().get(r.clone()))
+                                        .is_some_and(|t| t.chars().all(|c| c != '\u{00A0}' && c.is_whitespace()));
+                                    if next_is_ws {
+                                        annotations.ruby_state.rt_idx += 1;
+                                    }
+                                    return;
+                                }
+                                Some(RubySiblingKind::InlineBase) => {
+                                    annotations.flush_anon_base(builder);
+                                    annotations.ruby_state.reset_segment();
+                                    annotations.open_anon_base_if_needed(builder);
+                                }
+                                Some(RubySiblingKind::ExplicitBase) => {
+                                    annotations.flush_anon_base(builder);
+                                    annotations.ruby_state.reset_segment();
+                                    let text = text_transformer.transform(&data.content, parent_text_transform, builder);
+                                    let text = text.replace(['\n', '\r'], " ");
+                                    push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s), &annotations.post_tab_trail);
+                                    return;
+                                }
+                                None => return,
+                            }
+                        } else if annotations.ruby_state.anon_base.is_none() {
+                            match next_kind {
+                                Some(RubySiblingKind::InlineBase) => {
+                                    annotations.open_anon_base_if_needed(builder);
+                                }
+                                Some(RubySiblingKind::ExplicitBase) if !annotations.ruby_state.bases.is_empty() => {
+                                    annotations.open_anon_base_if_needed(builder);
+                                    let text = text_transformer.transform(&data.content, parent_text_transform, builder);
+                                    let text = text.replace(['\n', '\r'], " ");
+                                    push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s), &annotations.post_tab_trail);
+                                    annotations.flush_anon_base(builder);
+                                    return;
+                                }
+                                _ => return,
+                            }
+                        }
+                    } else {
+                        if annotations.ruby_state.in_annotations {
+                            annotations.flush_anon_base(builder);
+                            annotations.ruby_state.reset_segment();
+                        }
+                        annotations.open_anon_base_if_needed(builder);
+                    }
+                } else if letter.is_none()
+                    && annotations.ruby_state.rtc_rt_idx.is_some()
+                    && is_ws_only
+                    && node.parent.is_some_and(|p| {
+                        let parent = &nodes[p];
+                        parent.data.is_element_with_tag_name(&local_name!("rtc"))
+                            || parent.display_style().is_some_and(|d| d.is_pyro_ruby_text_container())
+                    })
+                {
+                    if let Some(ref mut rtc_idx) = annotations.ruby_state.rtc_rt_idx {
+                        if *rtc_idx > 0 && next_ruby_sibling_kind(nodes, node.parent, node_id) == Some(RubySiblingKind::Annotation) {
+                            *rtc_idx += 1;
+                        }
+                    }
+                    return;
+                }
                 match letter {
                     // pyro: an initial letter is a box of its own (`layout::first_letter`): the
                     // root's text leaves the letter out and holds the box in its place.
@@ -2658,85 +2909,6 @@ fn build_inline_layout_with(
                         { let before = word_before(builder.text()); builder.push_text(&hyphenate(&before, text)); }
                     }
                     None => {
-                        let is_ws_only = data.content.chars().all(|c| c != '\u{00A0}' && c.is_whitespace());
-                        if annotations.ruby_state.anon_ruby
-                            && node.parent == annotations.ruby_state.ruby
-                            && (!is_ws_only || !has_following_internal_ruby_sibling(nodes, node.parent, node_id))
-                        {
-                            annotations.flush_anon_base(builder);
-                            annotations.ruby_state = RubySegmentState::default();
-                        }
-                        let is_direct_text_base = annotations.is_direct_ruby_base_child(node.parent, nodes);
-                        if is_direct_text_base {
-                            if is_ws_only {
-                                let next_kind = next_ruby_sibling_kind(nodes, node.parent, node_id);
-                                if annotations.ruby_state.in_annotations {
-                                    match next_kind {
-                                        Some(RubySiblingKind::Annotation) => {
-                                            let next_is_ws = annotations
-                                                .ruby_state
-                                                .bases
-                                                .get(annotations.ruby_state.rt_idx)
-                                                .and_then(|(_, r, _)| builder.text().get(r.clone()))
-                                                .is_some_and(|t| t.chars().all(|c| c != '\u{00A0}' && c.is_whitespace()));
-                                            if next_is_ws {
-                                                annotations.ruby_state.rt_idx += 1;
-                                            }
-                                            return;
-                                        }
-                                        Some(RubySiblingKind::InlineBase) => {
-                                            annotations.flush_anon_base(builder);
-                                            annotations.ruby_state.reset_segment();
-                                            annotations.open_anon_base_if_needed(builder);
-                                        }
-                                        Some(RubySiblingKind::ExplicitBase) => {
-                                            annotations.flush_anon_base(builder);
-                                            annotations.ruby_state.reset_segment();
-                                            let text = text_transformer.transform(&data.content, parent_text_transform, builder);
-                                            let text = text.replace(['\n', '\r'], " ");
-                                            push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s));
-                                            return;
-                                        }
-                                        None => return,
-                                    }
-                                } else if annotations.ruby_state.anon_base.is_none() {
-                                    match next_kind {
-                                        Some(RubySiblingKind::InlineBase) => {
-                                            annotations.open_anon_base_if_needed(builder);
-                                        }
-                                        Some(RubySiblingKind::ExplicitBase) if !annotations.ruby_state.bases.is_empty() => {
-                                            annotations.open_anon_base_if_needed(builder);
-                                            let text = text_transformer.transform(&data.content, parent_text_transform, builder);
-                                            let text = text.replace(['\n', '\r'], " ");
-                                            push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s));
-                                            annotations.flush_anon_base(builder);
-                                            return;
-                                        }
-                                        _ => return,
-                                    }
-                                }
-                            } else {
-                                if annotations.ruby_state.in_annotations {
-                                    annotations.flush_anon_base(builder);
-                                    annotations.ruby_state.reset_segment();
-                                }
-                                annotations.open_anon_base_if_needed(builder);
-                            }
-                        } else if annotations.ruby_state.rtc_rt_idx.is_some()
-                            && is_ws_only
-                            && node.parent.is_some_and(|p| {
-                                let parent = &nodes[p];
-                                parent.data.is_element_with_tag_name(&local_name!("rtc"))
-                                    || parent.display_style().is_some_and(|d| d.is_pyro_ruby_text_container())
-                            })
-                        {
-                            if let Some(ref mut rtc_idx) = annotations.ruby_state.rtc_rt_idx {
-                                if *rtc_idx > 0 && next_ruby_sibling_kind(nodes, node.parent, node_id) == Some(RubySiblingKind::Annotation) {
-                                    *rtc_idx += 1;
-                                }
-                            }
-                            return;
-                        }
                         let text =
                             text_transformer.transform(&data.content, parent_text_transform, builder);
                         let before = if hyphenates { word_before(builder.text()) } else { String::new() };
@@ -2822,7 +2994,7 @@ fn build_inline_layout_with(
                             builder.push_text(&text);
                             builder.pop_style_span();
                         } else {
-                            push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s));
+                            push_text_with_small_caps(builder, &text, parent_style.as_deref().map(|s| &**s), &annotations.post_tab_trail);
                         }
                     }
                 }
@@ -2836,22 +3008,62 @@ fn build_inline_layout_with(
     }
 }
 
+fn push_text_with_post_tab(
+    builder: &mut TreeBuilder<TextBrush>,
+    text: &str,
+    post_tab_trail: &[(usize, f32)],
+) {
+    if post_tab_trail.is_empty() || !text.contains('\t') {
+        builder.push_text(text);
+        return;
+    }
+    let scale = builder.scale();
+    let mut last = 0;
+    for (idx, ch) in text.char_indices() {
+        if ch != '\t' {
+            continue;
+        }
+        let byte_pos = builder.text().len() + (idx - last);
+        if let Some(&(_, trail)) = post_tab_trail.iter().find(|(pos, _)| *pos == byte_pos) {
+            let end = idx + 1;
+            builder.push_text(&text[last..end]);
+            builder.push_inline_box(InlineBox {
+                id: u64::MAX,
+                kind: InlineBoxKind::SpanEnd,
+                index: 0,
+                width: trail * scale,
+                height: 0.0,
+                baseline: None,
+                vertical_align: Default::default(),
+                rtl: false,
+                central: false,
+                glue: false,
+            });
+            last = end;
+        }
+    }
+    if last < text.len() {
+        builder.push_text(&text[last..]);
+    }
+}
+
 /// pyro: synthesizes `font-variant-caps: small-caps` when `font-synthesis-small-caps` is `auto`
 /// and the first available font lacks `smcp`, uppercasing lowercase/ligature characters at 0.8x size.
 fn push_text_with_small_caps(
     builder: &mut TreeBuilder<TextBrush>,
     text: &str,
     style: Option<&style::properties::ComputedValues>,
+    post_tab_trail: &[(usize, f32)],
 ) {
     let Some(style) = style else {
-        builder.push_text(text);
+        push_text_with_post_tab(builder, text, post_tab_trail);
         return;
     };
     let font = style.get_font();
     if font.font_variant_caps != style::computed_values::font_variant_caps::T::SmallCaps
         || font.font_synthesis_small_caps != style::values::computed::font::FontSynthesis::Auto
     {
-        builder.push_text(text);
+        push_text_with_post_tab(builder, text, post_tab_trail);
         return;
     }
     let is_small_cap = |c: char| c.is_lowercase() || matches!(c, '\u{FB00}'..='\u{FB06}');
@@ -2955,8 +3167,12 @@ struct FoundAnnotations {
     /// pyro: extra inline-axis space `(start, end, word_spacing)` in CSS px for ruby bases whose
     /// annotation is wider than their base, keyed by `base_idx`.
     ruby_extra: Vec<(usize, f32, f32, f32)>,
+    /// pyro: remaining trailing ruby overhang space `(tab_byte_offset, width_px)` placed after a tab.
+    post_tab_trail: Vec<(usize, f32)>,
     /// Monotonically increasing base index across this inline root.
     next_base_idx: usize,
+    /// Whether we are building inside a ruby annotation layout (`build_annotation`).
+    in_annotation: bool,
     /// pyro: `TextLayout::first_line_styles` and where the first line's text ends.
     first_line: (Vec<(NodeId, style::servo_arc::Arc<style::properties::ComputedValues>)>, usize),
 }
@@ -3079,6 +3295,28 @@ impl FoundAnnotations {
         if !matches!(style.get_inherited_text().text_emphasis_style, TextEmphasisStyle::None) {
             self.found.push((node_id, TextAnnotationKind::Emphasis, node_id, None, None));
         }
+    }
+
+    /// Whether an element of this name or display is a ruby annotation here: an `<rt>` (or an
+    /// `<rtc>` of them, or `display: ruby-text` / `ruby-text-container`) inside a `<ruby>`, or
+    /// starting an anonymous ruby before a following internal ruby sibling.
+    fn is_ruby_annotation_element(
+        &self,
+        nodes: &crate::NodeTree,
+        parent_id: Option<NodeId>,
+        node_id: NodeId,
+        tag_name: &markup5ever::LocalName,
+        style: Option<&style::properties::ComputedValues>,
+    ) -> bool {
+        self.is_ruby_annotation(tag_name, style)
+            || (self.ruby_state.ruby.is_none()
+                && (*tag_name == local_name!("rt")
+                    || *tag_name == local_name!("rtc")
+                    || style.is_some_and(|s| {
+                        let d = s.clone_display();
+                        d == Display::PyroRubyText || d.is_pyro_ruby_text_container()
+                    }))
+                && has_following_internal_ruby_sibling(nodes, parent_id, node_id))
     }
 
     /// Whether an element of this name or display is a ruby annotation here: an `<rt>` (or an
@@ -3326,10 +3564,10 @@ fn ruby_inline_room(
     text: &str,
     built: &[(TextAnnotation, NodeId, Option<usize>, Option<NodeId>)],
     scale: f32,
-) -> Vec<(usize, f32, f32, f32)> {
+) -> (Vec<(usize, f32, f32, f32)>, Vec<(usize, f32)>) {
     use style::values::specified::text::{RubyAlign, RubyOverhang};
     if !built.iter().any(|(a, _, _, _)| matches!(a.kind, TextAnnotationKind::Ruby { .. })) {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     }
     layout.break_all_lines(None);
     let mut atoms: Vec<(std::ops::Range<usize>, f32)> = Vec::new();
@@ -3359,6 +3597,7 @@ fn ruby_inline_room(
 
     let mut out: Vec<(usize, f32, f32, f32)> = Vec::new();
     let mut empty_lead: Vec<(usize, f32)> = Vec::new();
+    let mut post_tab_trail: Vec<(usize, f32)> = Vec::new();
     for (annotation, holder, base_idx, base_node) in built {
         let TextAnnotationKind::Ruby { base } = &annotation.kind else {
             continue;
@@ -3420,12 +3659,28 @@ fn ruby_inline_room(
                 }
             }
         }
+        let base_style = base_node.and_then(|id| nodes[id].primary_styles());
+        if base_width == 0.0
+            && let Some(rb_id) = *base_node
+            && let Some(bs) = base_style.as_deref()
+        {
+            if bs.flags.contains(style::computed_value_flags::ComputedValueFlags::IS_TEXT_COMBINED) {
+                base_width = bs.get_font().font_size.computed_size().px();
+            } else {
+                for &child_id in &nodes[rb_id].children {
+                    if let Some(cs) = nodes[child_id].primary_styles()
+                        && cs.writing_mode.is_vertical() != bs.writing_mode.is_vertical()
+                    {
+                        base_width += cs.get_font().font_size.computed_size().px();
+                    }
+                }
+            }
+        }
         let excess = rt_width - base_width;
         if excess <= 0.01 {
             continue;
         }
         let ruby_style = nodes[*holder].primary_styles();
-        let base_style = base_node.and_then(|id| nodes[id].primary_styles());
         let ruby_align = base_style
             .as_deref()
             .or(ruby_style.as_deref())
@@ -3483,6 +3738,7 @@ fn ruby_inline_room(
         }
 
         // Measure overhang after the ruby base.
+        let mut tab_trail_target: Option<(usize, f32)> = None;
         if !is_empty_base && trail > 0.0 && let Some(last_idx) = last_atom_idx {
             let tab_interval = ruby_style.as_deref().and_then(|s| {
                 match s.get_inherited_text().tab_size {
@@ -3492,6 +3748,7 @@ fn ruby_inline_room(
             });
             let mut x_pos = atoms[..=last_idx].iter().map(|(_, a)| *a).sum::<f32>() + lead;
             let mut overhang = 0.0f32;
+            let mut last_tab: Option<(usize, f32)> = None;
             let mut i = last_idx + 1;
             while i < atoms.len() {
                 let (range, adv) = &atoms[i];
@@ -3507,6 +3764,9 @@ fn ruby_inline_room(
                     };
                     overhang += eff_adv;
                     x_pos += eff_adv;
+                    if ch == '\t' {
+                        last_tab = Some((range.start, overhang));
+                    }
                     i += 1;
                     continue;
                 }
@@ -3523,9 +3783,23 @@ fn ruby_inline_room(
                 }
                 break;
             }
-            trail = (trail - overhang).max(0.0);
+            if overhang < trail && let Some((tab_byte, _)) = last_tab {
+                tab_trail_target = Some((tab_byte, trail - overhang));
+                trail = 0.0;
+            } else {
+                trail = (trail - overhang).max(0.0);
+            }
         }
 
+        if let Some((tab_byte, rem)) = tab_trail_target
+            && rem > 0.01
+        {
+            if let Some(entry) = post_tab_trail.iter_mut().find(|(pos, _)| *pos == tab_byte) {
+                entry.1 = entry.1.max(rem);
+            } else {
+                post_tab_trail.push((tab_byte, rem));
+            }
+        }
         if lead > 0.0 || trail > 0.0 || extra_ws > 0.0 {
             if let Some(entry) = out.iter_mut().find(|(id, _, _, _)| *id == base_idx) {
                 entry.1 = entry.1.max(lead);
@@ -3543,7 +3817,7 @@ fn ruby_inline_room(
             out.push((base_idx, rt_width, 0.0, 0.0));
         }
     }
-    out
+    (out, post_tab_trail)
 }
 
 /// pyro: returns `(over, under, inline_start, inline_end)` margin+padding+border (CSS px) for a

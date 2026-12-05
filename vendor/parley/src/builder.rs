@@ -380,13 +380,13 @@ impl<'b, B: Brush> TreeBuilder<'b, B> {
             glued_before: false,
             glued_after: false,
         });
-        if matches!(
-            kind,
-            InlineBoxKind::SpanStart | InlineBoxKind::SpanEnd | InlineBoxKind::OutOfFlow
-        ) {
-            // pyro: white space pending before a span's edge or an out-of-flow box goes before it if kept.
+        if matches!(kind, InlineBoxKind::SpanStart | InlineBoxKind::SpanEnd) {
+            // pyro: white space pending before a span's edge goes before the edge if it is kept.
             let box_index = self.lcx.inline_boxes.len() - 1;
             self.lcx.tree_style_builder.pushed_span_edge(box_index);
+        } else if kind == InlineBoxKind::OutOfFlow {
+            let box_index = self.lcx.inline_boxes.len() - 1;
+            self.lcx.tree_style_builder.pushed_oof_box(box_index);
         }
     }
 
