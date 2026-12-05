@@ -2376,12 +2376,12 @@ impl LayoutPassState<'_> {
                             let padding = style.padding().resolve_or_zero(parent, resolve_calc_value);
                             let border = style.border().resolve_or_zero(parent, resolve_calc_value);
                             // `appearance: none` leaves a checkbox or radio no natural size (Chrome: 0x0).
-                            let none = node.primary_styles().is_some_and(|s| {
-                                *s.get_box().get_appearance() == style::computed_values::appearance::T::None
-                            });
-                            // pyro: when `appearance: none` has `::before`/`::after` layout children,
-                            // lay them out as normal block/inline content rather than an empty leaf.
-                            if none
+                            let appearance = node.primary_styles().map(|s| *s.get_box().get_appearance());
+                            let none = appearance == Some(style::computed_values::appearance::T::None);
+                            let base = appearance == Some(style::computed_values::appearance::T::Base);
+                            // pyro: when `appearance: none` or `base` has `::before`/`::checkmark`/`::after`
+                            // layout children, lay them out as normal CSS content rather than an empty leaf.
+                            if (none || base)
                                 && kind != Some("range")
                                 && node.layout_children.borrow().as_ref().is_some_and(|c| !c.is_empty())
                             {
@@ -2536,7 +2536,15 @@ impl LayoutPassState<'_> {
                             // for a line height of no more than the font size (HTML rendering:
                             // `line-height` smaller than `normal` behaves as `normal`, matching
                             // `resolved_line_height` for `LineHeight::Normal`; WPT `input-line-height.html`).
-                            let line_height = if node.primary_styles().is_some_and(|s| construct::input_line_is_normal(&s)) {
+                            let line_height = if node.primary_styles().is_some_and(|s| {
+                                *s.get_box().get_appearance() == style::computed_values::appearance::T::Base
+                                    && matches!(
+                                        s.clone_line_height(),
+                                        style::values::computed::font::LineHeight::Normal
+                                    )
+                            }) {
+                                line.map(|m| m.line_height / scale).or(resolved_line_height)
+                            } else if node.primary_styles().is_some_and(|s| construct::input_line_is_normal(&s)) {
                                 Some(font_size * 1.2)
                             } else {
                                 resolved_line_height

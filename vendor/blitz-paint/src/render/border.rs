@@ -1509,7 +1509,10 @@ impl ElementCx<'_, '_> {
             false
         };
         text_like
-            && *self.style.get_box().get_appearance() != Appearance::None
+            && !matches!(
+                *self.style.get_box().get_appearance(),
+                Appearance::None | Appearance::Base | Appearance::BaseSelect
+            )
             && !self
                 .style
                 .flags

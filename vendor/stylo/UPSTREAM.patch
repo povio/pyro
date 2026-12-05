@@ -9217,7 +9217,7 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
          !self.transform.0.is_empty()
 diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 --- a/servo/selector_parser.rs	2026-11-11 19:55:57
-+++ b/servo/selector_parser.rs	2026-12-04 21:10:25
++++ b/servo/selector_parser.rs	2026-12-05 09:02:52
 @@ -24,7 +24,6 @@
  use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
  use selectors::parser::SelectorParseErrorKind;
@@ -9457,15 +9457,18 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +    }
      fn parses_as_element_backed(&self) -> bool {
          matches!(self, Self::DetailsContent)
-+    }
-+
+     }
+-}
+ 
+-/// The number of eager pseudo-elements. Keep this in sync with cascade_type.
+-pub const EAGER_PSEUDO_COUNT: usize = 5;
 +    // pyro: `::picker(select)` is followed by the pseudo-elements of its own boxes and by another
 +    // `::picker(select)` (`::picker(select)::before`, WPT css-forms parsing/picker-select-pseudo-element)
 +    // but is not styled as an element-backed pseudo-element (`is_element_backed`).
 +    fn allows_pseudo_element_after(&self) -> bool {
 +        matches!(self, Self::PickerSelect)
-     }
-+
++    }
+ 
 +    // pyro: `::search-text:current` (the match find-in-page is on, CSS Pseudo-Elements 4 § 3.6) is
 +    // the one state pseudo-class a highlight pseudo-element takes; it never matches here.
 +    fn accepts_highlight_state(&self) -> bool {
@@ -9524,12 +9527,11 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +                    | Self::ScrollMarker
 +            )
 +    }
- }
- 
- /// The number of eager pseudo-elements. Keep this in sync with cascade_type.
--pub const EAGER_PSEUDO_COUNT: usize = 5;
++}
++
++/// The number of eager pseudo-elements. Keep this in sync with cascade_type.
 +pub const EAGER_PSEUDO_COUNT: usize = 8;
- 
++
  impl PseudoElement {
 +    /// Builds the name and classes owned by a generated view-transition box.
 +    pub fn transition_box_argument(name: &str, classes: &[Atom]) -> Option<crate::ArcSlice<Atom>> {
@@ -10124,6 +10126,19 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "user-invalid" => NonTSPseudoClass::UserInvalid,
              "user-valid" => NonTSPseudoClass::UserValid,
              "valid" => NonTSPseudoClass::Valid,
+@@ -658,9 +1249,9 @@
+                 }
+                 NonTSPseudoClass::MozInert
+             },
+-            "-moz-meter-optimum" => NonTSPseudoClass::MozMeterOptimum,
+-            "-moz-meter-sub-optimum" => NonTSPseudoClass::MozMeterSubOptimum,
+-            "-moz-meter-sub-sub-optimum" => NonTSPseudoClass::MozMeterSubSubOptimum,
++            "-moz-meter-optimum" | "optimum" => NonTSPseudoClass::MozMeterOptimum,
++            "-moz-meter-sub-optimum" | "suboptimum" => NonTSPseudoClass::MozMeterSubOptimum,
++            "-moz-meter-sub-sub-optimum" | "even-less-good" => NonTSPseudoClass::MozMeterSubSubOptimum,
+             "-moz-topmost-modal" => {
+                 if !self.in_user_agent_stylesheet() {
+                     return Err(ParseError::custom(
 @@ -669,6 +1260,14 @@
                  }
                  NonTSPseudoClass::MozTopmostModal
@@ -10162,7 +10177,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "state" => {
                  let result = AtomIdent::from(parser.expect_ident()?.as_ref());
                  NonTSPseudoClass::CustomState(CustomState(result))
-             },
++            },
 +            "dir" => {
 +                NonTSPseudoClass::Dir(parser.expect_ident()?.to_ascii_lowercase().into())
 +            },
@@ -10192,7 +10207,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +                    return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent));
 +                }
 +                NonTSPseudoClass::HasSlotted(Some(HasSlottedArgument(list)))
-+            },
+             },
 +            "heading" => {
 +                let levels = parser.parse_comma_separated(|p| -> Result<i32, ParseError> {
 +                    Ok(p.expect_integer()?)

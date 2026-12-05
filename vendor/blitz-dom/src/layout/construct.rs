@@ -1132,15 +1132,21 @@ fn collect_layout_children_with_wrap(
                 return;
             } else if matches!(type_attr, Some("checkbox" | "radio")) {
                 create_checkbox_input(doc, container_node_id);
-                // pyro: with `appearance: none`, checkbox/radio inputs can render `::before` and
-                // `::after` pseudo-elements (WPT `input-checkbox-no-centering`, `input-radio-no-centering`).
+                // pyro: with `appearance: none` or `base`, checkbox/radio inputs can render `::before`,
+                // `::checkmark` (`base`), and `::after` pseudo-elements.
                 let node = &doc.nodes[container_node_id];
-                if node
-                    .primary_styles()
-                    .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::None)
-                {
+                let appearance = node.primary_styles().map(|s| *s.get_box().get_appearance());
+                if matches!(
+                    appearance,
+                    Some(style::computed_values::appearance::T::None | style::computed_values::appearance::T::Base)
+                ) {
                     if let Some(before) = node.before() {
                         out.children.push(before);
+                    }
+                    if appearance == Some(style::computed_values::appearance::T::Base) {
+                        if let Some(checkmark) = node.checkmark() {
+                            out.children.push(checkmark);
+                        }
                     }
                     if let Some(after) = node.after() {
                         out.children.push(after);
@@ -2060,6 +2066,10 @@ fn sync_interest_button(doc: &mut BaseDocument, node_id: NodeId) {
             {
                 return None;
             }
+            let style = match node.element_data().and_then(|e| e.sampled_checkmark.clone()) {
+                Some(block) => doc.stylist.compute_for_declarations::<&Node>(&guards, &style, block),
+                None => style,
+            };
             let pieces = super::counters::plain_content(doc, &style, node_id).unwrap_or_default();
             Some((style, pieces))
         })
@@ -2095,6 +2105,21 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
             }
             found
         };
+
+    let is_base_checkable = !is_select
+        && !is_option
+        && doc.nodes[node_id]
+            .element_data()
+            .filter(|el| el.name.local == local_name!("input"))
+            .is_some_and(|el| {
+                matches!(
+                    input_type_keyword(el.attr(local_name!("type"))),
+                    Some("checkbox" | "radio")
+                )
+            })
+        && doc.nodes[node_id]
+            .primary_styles()
+            .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::Base);
 
     // 1. `select::picker-icon`
     let existing_icon = doc.nodes[node_id].picker_icon();
@@ -2161,9 +2186,9 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
     };
     sync_extra_pseudo(doc, node_id, existing_label, label_spec, |el, v| el.select_label = v);
 
-    // 3. `option::checkmark`
+    // 3. `option::checkmark` and `input[type=checkbox|radio]::checkmark` (for `appearance: base`)
     let existing_check = doc.nodes[node_id].checkmark();
-    let check_spec = if is_option {
+    let check_spec = if is_option || is_base_checkable {
         let node = &doc.nodes[node_id];
         let parent_style = node.primary_styles();
         parent_style.and_then(|ps| {
@@ -2183,6 +2208,10 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
             {
                 return None;
             }
+            let style = match node.element_data().and_then(|e| e.sampled_checkmark.clone()) {
+                Some(block) => doc.stylist.compute_for_declarations::<&Node>(&guards, &style, block),
+                None => style,
+            };
             let pieces = super::counters::plain_content(doc, &style, node_id).unwrap_or_default();
             Some((style, pieces))
         })

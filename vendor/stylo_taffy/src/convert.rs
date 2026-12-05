@@ -309,6 +309,22 @@ pub fn fieldset_display(input: stylo::Display) -> stylo::Display {
     }
 }
 
+/// pyro: the display a rendered `<legend>` is laid out with (HTML § 15.3.13): blockified,
+/// keeping `none` and `contents`, turning `inline-table`/`inline-flex`/`inline-grid` into their
+/// block-level counterparts, and turning table-internal/ruby/inline/run-in into `block`.
+pub fn legend_display(input: stylo::Display) -> stylo::Display {
+    use stylo::{DisplayInside, DisplayOutside};
+    match (input.outside(), input.inside()) {
+        (DisplayOutside::None, _) => input,
+        (_, DisplayInside::Table) => stylo::Display::Table,
+        (_, DisplayInside::Flex) => stylo::Display::Flex,
+        (_, DisplayInside::Grid) => stylo::Display::Grid,
+        (_, DisplayInside::GridLanes) => stylo::Display::GridLanes,
+        (_, DisplayInside::FlowRoot | DisplayInside::Layout) => stylo::Display::FlowRoot,
+        _ => stylo::Display::Block,
+    }
+}
+
 #[inline]
 pub fn is_block(input: stylo::Display) -> bool {
     self::display(input) == taffy::Display::Block

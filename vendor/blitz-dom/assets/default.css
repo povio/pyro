@@ -134,6 +134,26 @@ input[type="checkbox"] {
 
 /* pyro: native controls (Chromium's html.css); `appearance: none` turns their native look off
    (blitz-paint form_controls.rs, layout/mod.rs). */
+input[type="checkbox" i] {
+    -moz-default-appearance: checkbox;
+}
+
+input[type="radio" i] {
+    -moz-default-appearance: radio;
+}
+
+input[type="range" i] {
+    -moz-default-appearance: range;
+}
+
+progress {
+    -moz-default-appearance: progress-bar;
+}
+
+meter {
+    -moz-default-appearance: meter;
+}
+
 input[type="checkbox" i],
 input[type="radio" i],
 input[type="range" i],
@@ -154,6 +174,7 @@ input[type="radio"] {
 /* pyro: Chromium's color well (html.css): sized in logical axes, so it turns with the
    writing mode. */
 input[type="color" i] {
+    -moz-default-appearance: auto;
     box-sizing: border-box;
     inline-size: 50px;
     block-size: 27px;
@@ -198,6 +219,7 @@ meter {
 /* pyro: and of native appearance (Chromium's html.css: `appearance: auto`), which blitz-paint
    draws as Chromium's themed field (`native_textfield`); `appearance: none` shows this border. */
 input {
+    -moz-default-appearance: textfield;
     border: 2px inset #767676;
     color: FieldText;
     padding-block: 1px;
@@ -211,10 +233,12 @@ input {
 input[type="hidden" i],
 input[type="file" i],
 input[type="image" i] {
+    -moz-default-appearance: none;
     appearance: none;
 }
 
 textarea {
+    -moz-default-appearance: textarea;
     appearance: auto;
     color: FieldText;
     border: 1px solid #999;
@@ -519,6 +543,112 @@ input[type="file" i]::file-selector-button {
     font-family: system-ui, sans-serif;
 }
 
+/* pyro: CSS Forms 1 base appearance (`appearance: base`) for form controls. */
+@appearance-base {
+    input,
+    textarea,
+    button,
+    progress,
+    meter {
+        box-sizing: border-box;
+        background-color: transparent;
+        color: inherit;
+        font: inherit;
+        border: 1px solid currentColor;
+    }
+
+    input,
+    textarea {
+        padding: 0;
+    }
+
+    button,
+    input[type="submit" i],
+    input[type="reset" i],
+    input[type="button" i] {
+        display: inline-flex;
+        box-sizing: border-box;
+        background-color: transparent;
+        color: inherit;
+        font: inherit;
+        border: 1px solid currentColor;
+        padding-block: 0.25em;
+        padding-inline: 0.5em;
+        border-radius: 0.5em;
+    }
+
+    input[type="checkbox" i],
+    input[type="radio" i] {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        box-sizing: border-box;
+        background-color: transparent;
+        color: inherit;
+        border: 1px solid currentColor;
+        font-size: 24px;
+        block-size: 1em;
+        inline-size: 1em;
+        margin: 0;
+        padding: 0;
+    }
+
+    input[type="checkbox" i] {
+        border-radius: 0;
+    }
+
+    input[type="checkbox" i]::checkmark {
+        content: '\2713' / '';
+    }
+
+    input[type="checkbox" i]:indeterminate::checkmark {
+        content: '\2500' / '';
+    }
+
+    input[type="checkbox" i]:not(:checked):not(:indeterminate)::checkmark {
+        visibility: hidden;
+    }
+
+    input[type="radio" i] {
+        border-radius: 50%;
+    }
+
+    input[type="radio" i]::checkmark {
+        content: '\2022' / '';
+    }
+
+    input[type="radio" i]:not(:checked)::checkmark {
+        visibility: hidden;
+    }
+
+    input[type="color" i] {
+        display: inline-flex;
+        box-sizing: border-box;
+        background-color: transparent;
+        color: inherit;
+        font: inherit;
+        border: 1px solid currentColor;
+        inline-size: auto;
+        block-size: auto;
+        min-inline-size: 24px;
+        min-block-size: 24px;
+        padding: 0;
+        border-radius: 0.5em;
+        overflow: clip;
+    }
+
+    progress,
+    meter {
+        inline-size: auto;
+        block-size: 1em;
+        vertical-align: baseline;
+    }
+
+    progress {
+        block-size: calc(1em + 2px);
+    }
+}
+
 /* pyro: an image button is replaced content laid out like <img>
    at its image's intrinsic size, without the text-input border, padding and
    background (Chromium's UA sheet: padding/border/background-color initial). */
@@ -817,7 +947,7 @@ center {
     text-align: -moz-center;
 }
 
-h1 {
+:heading(1) {
     display: block;
     font-size: 2em;
     font-weight: bold;
@@ -825,7 +955,7 @@ h1 {
     margin-block-end: .67em;
 }
 
-h2 {
+:heading(2) {
     display: block;
     font-size: 1.5em;
     font-weight: bold;
@@ -833,7 +963,7 @@ h2 {
     margin-block-end: .83em;
 }
 
-h3 {
+:heading(3) {
     display: block;
     font-size: 1.17em;
     font-weight: bold;
@@ -841,7 +971,7 @@ h3 {
     margin-block-end: 1em;
 }
 
-h4 {
+:heading(4) {
     display: block;
     font-size: 1.00em;
     font-weight: bold;
@@ -849,7 +979,7 @@ h4 {
     margin-block-end: 1.33em;
 }
 
-h5 {
+:heading(5) {
     display: block;
     font-size: 0.83em;
     font-weight: bold;
@@ -857,7 +987,10 @@ h5 {
     margin-block-end: 1.67em;
 }
 
-h6 {
+:heading(6),
+:heading(7),
+:heading(8),
+:heading(9) {
     display: block;
     font-size: 0.67em;
     font-weight: bold;

@@ -1531,9 +1531,9 @@ impl selectors::Element for BlitzNode<'_> {
                 self.element_state().contains(ElementState::USER_INVALID)
             }
             NonTSPseudoClass::UserValid => self.element_state().contains(ElementState::USER_VALID),
-            NonTSPseudoClass::MozMeterOptimum => false,
-            NonTSPseudoClass::MozMeterSubOptimum => false,
-            NonTSPseudoClass::MozMeterSubSubOptimum => false,
+            NonTSPseudoClass::MozMeterOptimum => self.meter_region() == Some(0),
+            NonTSPseudoClass::MozMeterSubOptimum => self.meter_region() == Some(1),
+            NonTSPseudoClass::MozMeterSubSubOptimum => self.meter_region() == Some(2),
             // pyro: a dialog in the top layer (modal, or kept there for its `overlay` transition):
             // the state pyro-dom gives it (Chromium's `:-internal-dialog-in-top-layer`).
             NonTSPseudoClass::MozTopmostModal => self.element_state().contains(ElementState::TOPMOST_MODAL),
@@ -1554,7 +1554,15 @@ impl selectors::Element for BlitzNode<'_> {
                         wanted.iter().map(|w| &*w.0),
                     )
             }
-            NonTSPseudoClass::Heading(_) => false,
+            NonTSPseudoClass::Heading(ref levels) => {
+                let Some(level) = self.heading_level() else {
+                    return false;
+                };
+                match levels {
+                    None => true,
+                    Some(list) => list.contains(&level),
+                }
+            }
         }
     }
 
@@ -2327,6 +2335,76 @@ impl RegisteredSpeculativePainters for RegisteredPaintersImpl {
 }
 
 impl Node {
+    /// pyro: HTML § 4.10.14 meter region (`0` = optimum, `1` = suboptimum, `2` = even-less-good).
+    fn meter_region(&self) -> Option<u8> {
+        let el = self.element_data()?;
+        if el.name.ns != ns!(html) || el.name.local != local_name!("meter") {
+            return None;
+        }
+        let num = |name: LocalName| -> Option<f64> {
+            el.attr(name).and_then(|s| s.trim().parse::<f64>().ok()).filter(|v| v.is_finite())
+        };
+        let min = num(local_name!("min")).unwrap_or(0.0);
+        let max = num(local_name!("max")).unwrap_or(1.0).max(min);
+        let value = num(local_name!("value")).unwrap_or(0.0).clamp(min, max);
+        let low = num(local_name!("low")).unwrap_or(min).clamp(min, max);
+        let high = num(local_name!("high")).unwrap_or(max).clamp(low, max);
+        let optimum = num(local_name!("optimum")).unwrap_or((min + max) / 2.0).clamp(min, max);
+        Some(if optimum < low {
+            if value <= low { 0 } else if value <= high { 1 } else { 2 }
+        } else if optimum > high {
+            if value >= high { 0 } else if value >= low { 1 } else { 2 }
+        } else if value >= low && value <= high {
+            0
+        } else {
+            1
+        })
+    }
+
+    /// pyro: effective HTML heading level (1..=9) for `:heading` / `:heading(...)`,
+    /// accumulating `headingoffset` up to the nearest `headingreset` ancestor.
+    fn heading_level(&self) -> Option<i32> {
+        let el = self.element_data()?;
+        if el.name.ns != ns!(html) {
+            return None;
+        }
+        let base: i32 = match &*el.name.local {
+            "h1" => 1,
+            "h2" => 2,
+            "h3" => 3,
+            "h4" => 4,
+            "h5" => 5,
+            "h6" => 6,
+            _ => return None,
+        };
+        let mut offset: i32 = 0;
+        let mut cur: Option<&Node> = Some(self);
+        while let Some(node) = cur {
+            if let Some(e) = node.element_data() {
+                if let Some(val) = e
+                    .attrs
+                    .iter()
+                    .find(|a| &*a.name.local == "headingoffset")
+                    .map(|a| &*a.value)
+                {
+                    if let Ok(n) = val
+                        .trim_start_matches(|c: char| c.is_ascii_whitespace())
+                        .parse::<i32>()
+                    {
+                        if n >= 0 {
+                            offset = (offset + n.min(8)).min(8);
+                        }
+                    }
+                }
+                if e.attrs.iter().any(|a| &*a.name.local == "headingreset") {
+                    break;
+                }
+            }
+            cur = selectors::Element::parent_element(&node);
+        }
+        Some((base + offset).min(9))
+    }
+
     /// The declaration blocks the element's legacy attributes map to, one
     /// per declaration.
     fn build_presentational_hints(&self, elem: &ElementData) -> crate::node::PresentationalHints {
@@ -3978,7 +4056,7 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 let derived = match new_primary {
                     Some(style) => {
                         let collapsed = el.collapsed_border();
-                        let fieldset = el.is_fieldset();
+                        let fieldset = el.is_fieldset() || el.is_rendered_legend_candidate();
                         let key = (
                             (&**style) as *const ComputedValues as usize,
                             collapsed.map(|b| [b[0].to_bits(), b[1].to_bits(), b[2].to_bits(), b[3].to_bits()]),

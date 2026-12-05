@@ -1249,9 +1249,9 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                 }
                 NonTSPseudoClass::MozInert
             },
-            "-moz-meter-optimum" => NonTSPseudoClass::MozMeterOptimum,
-            "-moz-meter-sub-optimum" => NonTSPseudoClass::MozMeterSubOptimum,
-            "-moz-meter-sub-sub-optimum" => NonTSPseudoClass::MozMeterSubSubOptimum,
+            "-moz-meter-optimum" | "optimum" => NonTSPseudoClass::MozMeterOptimum,
+            "-moz-meter-sub-optimum" | "suboptimum" => NonTSPseudoClass::MozMeterSubOptimum,
+            "-moz-meter-sub-sub-optimum" | "even-less-good" => NonTSPseudoClass::MozMeterSubSubOptimum,
             "-moz-topmost-modal" => {
                 if !self.in_user_agent_stylesheet() {
                     return Err(ParseError::custom(

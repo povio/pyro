@@ -9936,7 +9936,10 @@ fn create_css_rect_inner(
         use style::computed_values::appearance::T as Appearance;
         let box_style = style.get_box();
         *box_style.get__moz_default_appearance() == Appearance::Button
-            && *box_style.get_appearance() != Appearance::None
+            && !matches!(
+                *box_style.get_appearance(),
+                Appearance::None | Appearance::Base | Appearance::BaseSelect
+            )
             && !style
                 .flags
                 .contains(style::computed_value_flags::ComputedValueFlags::HAS_AUTHOR_OR_USER_SPECIFIED_BORDER_BACKGROUND)
@@ -9949,7 +9952,10 @@ fn create_css_rect_inner(
         use style::computed_values::appearance::T as Appearance;
         let box_style = style.get_box();
         *box_style.get__moz_default_appearance() == Appearance::Menulist
-            && !matches!(*box_style.get_appearance(), Appearance::None | Appearance::MenulistButton)
+            && !matches!(
+                *box_style.get_appearance(),
+                Appearance::None | Appearance::MenulistButton | Appearance::Base | Appearance::BaseSelect
+            )
             && !style
                 .flags
                 .contains(style::computed_value_flags::ComputedValueFlags::HAS_AUTHOR_OR_USER_SPECIFIED_BORDER_BACKGROUND)
