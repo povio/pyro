@@ -1470,16 +1470,30 @@ impl LayoutPassState<'_> {
 
     #[inline(never)]
     fn flexbox_layout(&mut self, node_id: NodeId, inputs: taffy::tree::LayoutInput) -> taffy::tree::LayoutOutput {
-        self.fieldset_flex_or_grid_layout(node_id, inputs, |tree, inputs| {
+        let mut output = self.fieldset_flex_or_grid_layout(node_id, inputs, |tree, inputs| {
             tree.quirky_fill_layout(node_id, inputs, |tree, inputs| compute_flexbox_layout(tree, node_id, inputs))
-        })
+        });
+        if self.multicol_strip_depth > 0
+            && inputs.run_mode == taffy::RunMode::PerformLayout
+            && !self.spanner_floors.is_empty()
+        {
+            self.apply_multicol_flex_or_grid_floors(dom_node_id(node_id), inputs, &mut output, true);
+        }
+        output
     }
 
     #[inline(never)]
     fn grid_layout(&mut self, node_id: NodeId, inputs: taffy::tree::LayoutInput) -> taffy::tree::LayoutOutput {
-        self.fieldset_flex_or_grid_layout(node_id, inputs, |tree, inputs| {
+        let mut output = self.fieldset_flex_or_grid_layout(node_id, inputs, |tree, inputs| {
             tree.quirky_fill_layout(node_id, inputs, |tree, inputs| compute_grid_layout(tree, node_id, inputs))
-        })
+        });
+        if self.multicol_strip_depth > 0
+            && inputs.run_mode == taffy::RunMode::PerformLayout
+            && !self.spanner_floors.is_empty()
+        {
+            self.apply_multicol_flex_or_grid_floors(dom_node_id(node_id), inputs, &mut output, false);
+        }
+        output
     }
 
     /// pyro: HTML § 15.3.13: a `<fieldset>` with `display: flex`/`inline-flex`/`grid`/`inline-grid`
