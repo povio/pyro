@@ -527,10 +527,30 @@ impl ElementCx<'_, '_> {
                             continue;
                         }
 
-                        // pyro: the shadow shape is the border box grown by the spread, each
-                        // corner's radii grown by the spread formula (CSS Backgrounds 3 §7.1.1).
+                        // pyro: the shadow shape is the border box grown by the spread. When
+                        // `corner-shape` is non-round, Blink offsets the contoured border box
+                        // along its normals (`inset_contour(-spread)`) rather than using the
+                        // round-corner cubic spread formula.
                         let rect = self.frame.border_box.inflate(spread, spread);
                         if rect.width() <= 0.0 || rect.height() <= 0.0 {
+                            continue;
+                        }
+                        if let Some(contour) = self
+                            .frame
+                            .corner_curvature
+                            .filter(|&c| c != crate::kurbo_css::CornerCurvature::ROUND)
+                            .and_then(|_| self.frame.inset_contour(Insets::uniform(-spread)))
+                        {
+                            let path = contour.path();
+                            if blur == 0.0 {
+                                scene.fill(Fill::NonZero, transform, shadow_color, None, &path);
+                            } else {
+                                let offset = Vec2::new(
+                                    shadow.base.horizontal.px() as f64 * self.scale,
+                                    shadow.base.vertical.px() as f64 * self.scale,
+                                );
+                                self.fill_shadow_path(scene, &path, shadow_color, offset, blur * self.scale);
+                            }
                             continue;
                         }
                         let radii = spread_radii(

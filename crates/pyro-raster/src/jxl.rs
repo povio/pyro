@@ -104,6 +104,18 @@ pub(crate) fn is_animated_jxl(bytes: &[u8]) -> bool {
     is_jxl(bytes) && oxide::is_animated(bytes)
 }
 
+pub(crate) fn is_animated_avif(bytes: &[u8]) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        return is_avif(bytes) && macos::is_animated(bytes);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = bytes;
+        false
+    }
+}
+
 pub(crate) fn decode_animated_jxl(
     bytes: &[u8],
     charge_slot: &mut Option<Reservation>,
@@ -112,6 +124,24 @@ pub(crate) fn decode_animated_jxl(
         return Ok(None);
     }
     oxide::decode_animated(bytes, charge_slot)
+}
+
+pub(crate) fn decode_animated_avif(
+    bytes: &[u8],
+    charge_slot: &mut Option<Reservation>,
+) -> ImageResult<Option<Raster>> {
+    #[cfg(target_os = "macos")]
+    {
+        if !is_avif(bytes) {
+            return Ok(None);
+        }
+        return macos::decode_animated_avif(bytes, charge_slot);
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        let _ = (bytes, charge_slot);
+        Ok(None)
+    }
 }
 
 #[cfg(target_os = "macos")]
@@ -204,6 +234,13 @@ mod macos {
             buffer_size: isize,
             encoding: u32,
         ) -> bool;
+        fn CFStringCreateWithBytes(
+            alloc: CFAllocatorRef,
+            bytes: *const u8,
+            num_bytes: isize,
+            encoding: u32,
+            is_external_representation: bool,
+        ) -> CFStringRef;
     }
 
     #[link(name = "ImageIO", kind = "framework")]
@@ -218,6 +255,7 @@ mod macos {
 
         fn CGImageSourceCreateWithData(data: CFDataRef, options: CFDictionaryRef) -> CGImageSourceRef;
         fn CGImageSourceGetCount(isrc: CGImageSourceRef) -> usize;
+        fn CGImageSourceCopyProperties(isrc: CGImageSourceRef, options: CFDictionaryRef) -> CFDictionaryRef;
         fn CGImageSourceCopyPropertiesAtIndex(
             isrc: CGImageSourceRef,
             index: usize,
@@ -511,12 +549,25 @@ mod macos {
         ok.then_some(out)
     }
 
-    /// Fallback animated GIF decoder via macOS ImageIO when the Rust `gif` crate rejects lenient
-    /// LZW streams (e.g. WPT `gif/reset-no-gce-1.html`).
-    pub(super) fn decode_animated_gif(
+    fn cf_str(s: &[u8]) -> Option<CfGuard> {
+        let len = isize::try_from(s.len()).ok()?;
+        // SAFETY: `s.as_ptr()` is valid UTF-8 for `len` bytes.
+        CfGuard::new(unsafe {
+            CFStringCreateWithBytes(ptr::null(), s.as_ptr(), len, K_CF_STRING_ENCODING_UTF8, false)
+        })
+    }
+
+    pub(super) fn is_animated(bytes: &[u8]) -> bool {
+        let Ok(src) = create_source(bytes) else { return false };
+        // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
+        unsafe { CGImageSourceGetCount(src.as_ptr()) > 1 }
+    }
+
+    /// Decodes an animated GIF or AVIF sequence via macOS ImageIO.
+    fn decode_animated_imageio(
         bytes: &[u8],
         max_frames: usize,
-    ) -> Option<(u32, u32, Vec<(Vec<u8>, u32)>)> {
+    ) -> Option<(u32, u32, u32, Vec<(Vec<u8>, u32)>)> {
         let len = isize::try_from(bytes.len()).ok()?;
         // SAFETY: `bytes.as_ptr()` is valid for `len` bytes.
         let data = CfGuard::new(unsafe { CFDataCreate(ptr::null(), bytes.as_ptr(), len) })?;
@@ -526,6 +577,21 @@ mod macos {
         let count = unsafe { CGImageSourceGetCount(src.as_ptr()) }.min(max_frames);
         if count < 2 {
             return None;
+        }
+        let k_avis = cf_str(b"{AVIS}");
+        let k_loop_count = cf_str(b"LoopCount");
+        let mut num_plays = 0u32;
+        if let (Some(k_avis_ref), Some(k_loop_ref)) = (&k_avis, &k_loop_count) {
+            // SAFETY: `src.as_ptr()` is a valid CGImageSourceRef.
+            if let Some(top) = CfGuard::new(unsafe { CGImageSourceCopyProperties(src.as_ptr(), ptr::null()) }) {
+                // SAFETY: `top` is a valid CFDictionaryRef.
+                let avis_dict = unsafe { CFDictionaryGetValue(top.as_ptr(), k_avis_ref.as_ptr()) };
+                if !avis_dict.is_null() {
+                    if let Some(loops) = dict_i32(avis_dict, k_loop_ref.as_ptr()).filter(|&v| v >= 0) {
+                        num_plays = loops as u32;
+                    }
+                }
+            }
         }
         // SAFETY: `kCGColorSpaceSRGB` is a valid CoreGraphics constant.
         let color_space = CfGuard::new(unsafe { CGColorSpaceCreateWithName(kCGColorSpaceSRGB) })?;
@@ -609,8 +675,13 @@ mod macos {
                 };
                 // SAFETY: `props` is a valid CFDictionaryRef.
                 let gif_dict = unsafe { CFDictionaryGetValue(props.as_ptr(), k_gif) };
-                if !gif_dict.is_null() {
-                    if let Some(secs) = dict_f64(gif_dict, k_unclamped).or_else(|| dict_f64(gif_dict, k_delay)) {
+                let avis_dict = k_avis
+                    .as_ref()
+                    .map(|k| unsafe { CFDictionaryGetValue(props.as_ptr(), k.as_ptr()) })
+                    .unwrap_or(ptr::null());
+                let dict = if !gif_dict.is_null() { gif_dict } else { avis_dict };
+                if !dict.is_null() {
+                    if let Some(secs) = dict_f64(dict, k_unclamped).or_else(|| dict_f64(dict, k_delay)) {
                         if secs.is_finite() && secs > 0.0 {
                             delay_ms = (secs * 1000.0).round().min(f64::from(u32::MAX)) as u32;
                         }
@@ -619,7 +690,68 @@ mod macos {
             }
             out_frames.push((rgba, delay_ms));
         }
-        Some((canvas_w, canvas_h, out_frames))
+        Some((canvas_w, canvas_h, num_plays, out_frames))
+    }
+
+    /// Fallback animated GIF decoder via macOS ImageIO when the Rust `gif` crate rejects lenient
+    /// LZW streams (e.g. WPT `gif/reset-no-gce-1.html`).
+    pub(super) fn decode_animated_gif(
+        bytes: &[u8],
+        max_frames: usize,
+    ) -> Option<(u32, u32, Vec<(Vec<u8>, u32)>)> {
+        let (w, h, _, frames) = decode_animated_imageio(bytes, max_frames)?;
+        Some((w, h, frames))
+    }
+
+    pub(super) fn decode_animated_avif(
+        bytes: &[u8],
+        charge_slot: &mut Option<crate::Reservation>,
+    ) -> ImageResult<Option<crate::Raster>> {
+        use std::sync::Arc;
+        use linebender_resource_handle::Blob;
+        use crate::apng::{AnimatedFrame, AnimatedRaster};
+        use crate::Pixels;
+
+        const MAX_AVIF_FRAMES: usize = 64;
+        let Some((w, h, num_plays, raw_frames)) = decode_animated_imageio(bytes, MAX_AVIF_FRAMES) else {
+            return Ok(None);
+        };
+        let frame_bytes = rgba_bytes(w.into(), h.into())?;
+        let anchor_charge = charge_slot.take().ok_or_else(limit)?;
+        if frame_bytes != anchor_charge.1 {
+            *charge_slot = Some(anchor_charge);
+            return Err(limit());
+        }
+        let mut extra_charges = Vec::with_capacity(raw_frames.len().saturating_sub(1));
+        for (rgba, _) in raw_frames.iter().skip(1) {
+            extra_charges.push(anchor_charge.reserve_more(rgba.capacity())?);
+        }
+        let mut total_duration_ms = 0u64;
+        let mut frames = Vec::with_capacity(raw_frames.len());
+        let mut iter = raw_frames.into_iter();
+        let (first_rgba, first_raw_delay) = iter.next().unwrap();
+        let first_delay = if first_raw_delay == 0 { 100 } else { first_raw_delay.max(10) };
+        total_duration_ms = total_duration_ms.saturating_add(u64::from(first_delay));
+        let first_blob = Blob::new(Arc::new(Pixels(first_rgba, anchor_charge, Default::default())));
+        frames.push(AnimatedFrame { blob: first_blob.clone(), delay_ms: first_delay });
+        for ((rgba, raw_delay), extra) in iter.zip(extra_charges) {
+            let delay_ms = if raw_delay == 0 { 100 } else { raw_delay.max(10) };
+            total_duration_ms = total_duration_ms.saturating_add(u64::from(delay_ms));
+            let blob = Blob::new(Arc::new(Pixels(rgba, extra, Default::default())));
+            frames.push(AnimatedFrame { blob, delay_ms });
+        }
+        Ok(Some(crate::Raster {
+            width: w,
+            height: h,
+            blob: first_blob,
+            orientation: 1,
+            animation: Some(Arc::new(AnimatedRaster {
+                frames,
+                num_plays,
+                total_duration_ms,
+            })),
+            density: (1.0, 1.0),
+        }))
     }
 }
 
