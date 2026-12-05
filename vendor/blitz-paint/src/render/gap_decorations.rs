@@ -1526,6 +1526,16 @@ impl ElementCx<'_, '_> {
                 };
                 let start = if first > 0 { make_join(first - 1) } else { None };
                 let end = if i + 1 < nr { make_join(i) } else { None };
+                let mut rule_from = bands[first].from;
+                let mut rule_to = bands[i].to;
+                if mode == RuleBreak::None {
+                    if first > 0 && col_rows[first].has_spanner_before && !bands[first - 1].visible {
+                        rule_from = col_rows[first - 1].bottom;
+                    }
+                    if i + 1 < nr && col_rows[i + 1].has_spanner_before && !bands[i + 1].visible {
+                        rule_to = col_rows[i + 1].top;
+                    }
+                }
                 out.push(GapRule {
                     row: false,
                     vertical: true,
@@ -1533,8 +1543,8 @@ impl ElementCx<'_, '_> {
                     total: column_gaps,
                     center,
                     gap_half: (hi - lo) / 2.0,
-                    from: bands[first].from,
-                    to: bands[i].to,
+                    from: rule_from,
+                    to: rule_to,
                     start,
                     end,
                     snap_outwards,

@@ -396,6 +396,7 @@ struct Breaks {
     gaps: Vec<(f32, f32)>,
     /// pyro: alignment gaps (e.g. `space-between`) that suppress across a single break but must not skip whole columns.
     alignment_gaps: Vec<(f32, f32)>,
+    interior_gaps: Vec<(f32, f32)>,
     /// pyro: lines `text-box-trim` trims where they start or end a column (`layout::text_box`):
     /// `(top, bottom, start trim, end trim)`, sorted by top.
     trims: Vec<(f32, f32, f32, f32)>,
@@ -658,11 +659,21 @@ impl Breaks {
     /// margins it lies in, the first ends where they start and the second starts past them.
     fn break_at(&self, at: f32) -> (f32, f32) {
         let index = self.gaps.partition_point(|&(a, _)| a <= at + EPSILON);
-        self.gaps[..index]
+        let found = self.gaps[..index]
             .iter()
             .rev()
             .take(4)
-            .find(|&&(a, b)| a <= at + EPSILON && at < b - EPSILON)
+            .find(|&&(a, b)| a <= at + EPSILON && at <= b + EPSILON)
+            .map(|&(a, b)| (a.min(at), b.max(at)));
+        if let Some(res) = found {
+            return res;
+        }
+        let idx2 = self.interior_gaps.partition_point(|&(a, _)| a < at - EPSILON);
+        self.interior_gaps[..idx2]
+            .iter()
+            .rev()
+            .take(4)
+            .find(|&&(a, b)| a + EPSILON < at && at <= b + EPSILON)
             .map_or((at, at), |&(a, b)| (a.min(at), b.max(at)))
     }
 
@@ -3542,7 +3553,15 @@ impl BaseDocument {
             floats.get(index).is_none_or(|&(start, _)| start >= b - EPSILON)
         });
         found.gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+<<<<<<< HEAD
         found.alignment_gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+=======
+        found.interior_gaps.retain(|&(a, b)| {
+            let index = floats.partition_point(|&(_, end)| end <= a + EPSILON);
+            floats.get(index).is_none_or(|&(start, _)| start >= b - EPSILON)
+        });
+        found.interior_gaps.sort_by(|a, b| a.0.total_cmp(&b.0));
+>>>>>>> 8f9a083e1 (fix(css-gaps): guard spanned grid row gaps in multicol breaks and extend multicol RuleBreak::None across spanners)
         // What overflows a box of a fixed height is content of the strip too.
         let end = end.max(found.bottom);
         found.trims.sort_by(|a, b| a.0.total_cmp(&b.0));
@@ -3561,6 +3580,7 @@ impl BaseDocument {
             constrained_whole: found.constrained_whole,
             gaps: found.gaps,
             alignment_gaps: found.alignment_gaps,
+            interior_gaps: found.interior_gaps,
             trims: found.trims,
             forced: found.forced,
             forced_at_start,
@@ -5153,6 +5173,7 @@ impl BaseDocument {
         }
 
         let mut items: Vec<GridItem> = Vec::new();
+        let mut subgrid_ranges: Vec<(f32, f32)> = Vec::new();
         let mut stack: Vec<(crate::NodeId, f32, Size<f32>)> = vec![(grid_id, top, grid_layout.size)];
         while let Some((cur_id, cur_top, cur_size)) = stack.pop() {
             let children_ref = self.nodes[cur_id].layout_children.borrow();
@@ -5191,6 +5212,7 @@ impl BaseDocument {
                     matches!(&el.detailed_layout_info, taffy::DetailedLayoutInfo::Grid(sub) if sub.rows.subgrid)
                 });
                 if is_row_subgrid && fragmentable_flex_or_grid(child, &style) {
+                    subgrid_ranges.push((item_top, item_bottom));
                     self.record_fragmentable_decorations(child_id, &style, layout, item_top, item_bottom, found);
                     stack.push((child_id, item_top, layout.size));
                     continue;
@@ -5243,7 +5265,11 @@ impl BaseDocument {
                     if gap_end > gap_start + EPSILON
                         && !items.iter().any(|it| it.top < gap_end - EPSILON && it.bottom > gap_start + EPSILON)
                     {
-                        found.gaps.push((gap_start, gap_end));
+                        if subgrid_ranges.iter().any(|&(st, sb)| st < gap_end - EPSILON && sb > gap_start + EPSILON) {
+                            found.interior_gaps.push((gap_start, gap_end));
+                        } else {
+                            found.gaps.push((gap_start, gap_end));
+                        }
                     }
                 }
                 prev_end = Some(pos.end);
@@ -5399,8 +5425,14 @@ impl BaseDocument {
                 }
                 let gap_start = prev_bottom + prev_m_bot;
                 let gap_end = row_top - row_m_top;
-                if gap_end > gap_start + EPSILON {
-                    found.gaps.push((gap_start, gap_end));
+                if gap_end > gap_start + EPSILON
+                    && !items.iter().any(|it| it.top < gap_end - EPSILON && it.bottom > gap_start + EPSILON)
+                {
+                    if subgrid_ranges.iter().any(|&(st, sb)| st < gap_end - EPSILON && sb > gap_start + EPSILON) {
+                        found.interior_gaps.push((gap_start, gap_end));
+                    } else {
+                        found.gaps.push((gap_start, gap_end));
+                    }
                 }
             }
             let unit_top = if row_leaf {
@@ -5936,6 +5968,7 @@ struct Found {
     loose: Vec<(f32, f32)>,
     gaps: Vec<(f32, f32)>,
     alignment_gaps: Vec<(f32, f32)>,
+    interior_gaps: Vec<(f32, f32)>,
     /// pyro: see [`Breaks::trims`].
     trims: Vec<(f32, f32, f32, f32)>,
     /// pyro: see [`Breaks::forced`]; `forced_after` from `break-after` (dropped after the last child).
@@ -6435,6 +6468,7 @@ mod tests {
             constrained_whole: Vec::new(),
             gaps: Vec::new(),
             alignment_gaps: Vec::new(),
+            interior_gaps: Vec::new(),
             trims: Vec::new(),
             forced: Vec::new(),
             forced_row_ends: Vec::new(),
