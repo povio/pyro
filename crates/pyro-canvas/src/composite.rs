@@ -258,22 +258,39 @@ pub(crate) fn shadow(src: &[u8], w: usize, h: usize, shadow: &Shadow) -> Vec<u8>
     let (wf, hf) = (w as f64 + 1.0, h as f64 + 1.0);
     let ox = shadow.offset.x.round().clamp(-wf, wf) as i64;
     let oy = shadow.offset.y.round().clamp(-hf, hf) as i64;
-    let mut alpha = vec![0f32; w * h];
-    for y in 0..h as i64 {
-        let sy = y - oy;
+    let sigma = shadow.blur / 2.0;
+    let pad = if sigma > 0.0 && (ox != 0 || oy != 0) {
+        (sigma * 3.0).ceil().min(w.max(h) as f64) as usize
+    } else {
+        0
+    };
+    let sw = w + 2 * pad;
+    let sh = h + 2 * pad;
+    let mut alpha = vec![0f32; sw * sh];
+    let pad_i = pad as i64;
+    for y in 0..sh as i64 {
+        let sy = y - pad_i - oy;
         if sy < 0 || sy >= h as i64 {
             continue;
         }
-        for x in 0..w as i64 {
-            let sx = x - ox;
+        for x in 0..sw as i64 {
+            let sx = x - pad_i - ox;
             if sx < 0 || sx >= w as i64 {
                 continue;
             }
-            alpha[(y as usize) * w + x as usize] = unit(src[((sy as usize) * w + sx as usize) * 4 + 3]);
+            alpha[(y as usize) * sw + x as usize] = unit(src[((sy as usize) * w + sx as usize) * 4 + 3]);
         }
     }
-    blur(&mut alpha, w, h, shadow.blur / 2.0);
-    colorize(&alpha, shadow)
+    blur(&mut alpha, sw, sh, sigma);
+    if pad == 0 {
+        return colorize(&alpha, shadow);
+    }
+    let mut cut = Vec::with_capacity(w * h);
+    for y in 0..h {
+        let start = (y + pad) * sw + pad;
+        cut.extend_from_slice(&alpha[start..start + w]);
+    }
+    colorize(&cut, shadow)
 }
 
 /// pyro: the shadow of a source already offset (see `lib::shadow_source`),

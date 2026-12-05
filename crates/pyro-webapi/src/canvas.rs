@@ -1784,11 +1784,18 @@ fn image_source(
                 };
                 // pyro: an SVG image's size (and any image with `Content-DPR` / pixel density)
                 // is its natural size, whatever its bitmap's: the source rectangle maps onto it.
-                let natural = source_page
-                    .dom
-                    .borrow()
-                    .natural_size(n.id)
-                    .filter(|(w, h)| *w >= 1.0 && *h >= 1.0);
+                // When `from_image` is false for a raster image, `pixmap` is unoriented so its
+                // own dimensions (which may swap width/height) must be used instead of `natural`.
+                let is_svg = source_page.image_is_svg(n.id);
+                let natural = (from_image || is_svg)
+                    .then(|| {
+                        source_page
+                            .dom
+                            .borrow()
+                            .natural_size(n.id)
+                            .filter(|(w, h)| *w >= 1.0 && *h >= 1.0)
+                    })
+                    .flatten();
                 if !color_space_conversion {
                     return Ok(source_page.image_pixmap_raw(n.id, from_image).map(|(pixmap, clean)| ImageHandle {
                         width: natural.map_or(u32::from(pixmap.width()), |(w, _)| w.round() as u32),
@@ -1807,7 +1814,7 @@ fn image_source(
                         Some([12, 8, 0, 1]) => Space::DisplayP3Linear,
                         _ => Space::Srgb,
                     };
-                    let unoriented = if image_data && natural.is_none() {
+                    let unoriented = if image_data && !is_svg {
                         source_page.image_pixmap_with_cicp(n.id, false).map(|(p, _, _)| p)
                     } else {
                         None

@@ -565,6 +565,9 @@ impl Surface {
                 }) {
                     layer = Some(expanded);
                 } else {
+                    if let Some(device_lf) = device_space_layer_filter(&lf, linear_ctm) {
+                        lf = device_lf;
+                    }
                     let src = layer.as_ref().map(|b| (*b.pixmap()).clone()).unwrap_or_else(|| Arc::new(Pixmap::new(w, h)));
                     if let Some(filtered) = render(&src, &lf).filter(|p| p.width() == w && p.height() == h) {
                         layer = Bitmap::new(filtered);
@@ -1943,6 +1946,68 @@ fn scale_bitmap_alpha(bmp: Bitmap, alpha: f32) -> Option<Bitmap> {
     Bitmap::new(out)
 }
 
+/// Converts a simple `blur` or `drop-shadow` filter with a non-identity linear CTM into an
+/// equivalent device-space `CanvasFilter` with `Affine::IDENTITY` so `FILTER_RENDERER` does not
+/// need to apply a rotated/scaled layer transform.
+fn device_space_layer_filter(filter: &CanvasFilter, linear_ctm: Affine) -> Option<CanvasFilter> {
+    if linear_ctm == Affine::IDENTITY {
+        return None;
+    }
+    let reach = parse_layer_filter_reach(filter)?;
+    let [a, b, cc, d, _, _] = linear_ctm.as_coeffs();
+    let sx = a.hypot(b).max(1e-6);
+    let sy = cc.hypot(d).max(1e-6);
+    let attr = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+    match reach {
+        LayerFilterReach::Blur { rx, ry } => {
+            let (arx, ary) = (rx * sx, ry * sy);
+            if filter.defs.is_empty() && (arx - ary).abs() < 1e-6 {
+                Some(CanvasFilter {
+                    page: filter.page.clone(),
+                    value: format!("blur({arx}px)"),
+                    defs: String::new(),
+                    transform: Affine::IDENTITY,
+                })
+            } else {
+                Some(CanvasFilter {
+                    page: filter.page.clone(),
+                    value: "url(#pyro-canvas-filter)".to_string(),
+                    defs: format!(
+                        "<filter id=\"pyro-canvas-filter\" x=\"-100%\" y=\"-100%\" width=\"300%\" height=\"300%\" color-interpolation-filters=\"sRGB\">\
+                         <feGaussianBlur stdDeviation=\"{arx} {ary}\"/></filter>"
+                    ),
+                    transform: Affine::IDENTITY,
+                })
+            }
+        }
+        LayerFilterReach::DropShadow { dx, dy, rx, ry, color, opacity } => {
+            let tdx = a * dx + cc * dy;
+            let tdy = b * dx + d * dy;
+            let (arx, ary) = (rx * sx, ry * sy);
+            if filter.defs.is_empty() && (arx - ary).abs() < 1e-6 && opacity == "1" {
+                Some(CanvasFilter {
+                    page: filter.page.clone(),
+                    value: format!("drop-shadow({tdx}px {tdy}px {arx}px {color})"),
+                    defs: String::new(),
+                    transform: Affine::IDENTITY,
+                })
+            } else {
+                Some(CanvasFilter {
+                    page: filter.page.clone(),
+                    value: "url(#pyro-canvas-filter)".to_string(),
+                    defs: format!(
+                        "<filter id=\"pyro-canvas-filter\" x=\"-100%\" y=\"-100%\" width=\"300%\" height=\"300%\" color-interpolation-filters=\"sRGB\">\
+                         <feDropShadow dx=\"{tdx}\" dy=\"{tdy}\" stdDeviation=\"{arx} {ary}\" flood-color=\"{}\" flood-opacity=\"{}\"/></filter>",
+                        attr(&color),
+                        attr(&opacity),
+                    ),
+                    transform: Affine::IDENTITY,
+                })
+            }
+        }
+    }
+}
+
 fn render_filtered_layer_ops(
     w: u16,
     h: u16,
@@ -1953,6 +2018,8 @@ fn render_filtered_layer_ops(
     render: FilterRenderer,
 ) -> Option<Bitmap> {
     let reach = parse_layer_filter_reach(filter)?;
+    let device_filter = device_space_layer_filter(filter, linear_ctm);
+    let effective_filter = device_filter.as_ref().unwrap_or(filter);
     let [a, b, cc, d, _, _] = linear_ctm.as_coeffs();
     let sx = a.hypot(b).max(1e-6);
     let sy = cc.hypot(d).max(1e-6);
@@ -1966,7 +2033,7 @@ fn render_filtered_layer_ops(
             }
             let src = replay_layer_ops(pw, ph, ops, Vec2::new(f64::from(pad_x), f64::from(pad_y)))?;
             let src = scale_bitmap_alpha(src, pre_alpha)?;
-            let filtered = render(src.pixmap(), filter)?;
+            let filtered = render(src.pixmap(), effective_filter)?;
             crop_pixmap(&filtered, pad_x, pad_y, w, h).and_then(Bitmap::new)
         }
         LayerFilterReach::DropShadow { dx, dy, rx, ry, color, opacity } => {
@@ -1981,7 +2048,7 @@ fn render_filtered_layer_ops(
                 if valid_size(pw, ph) {
                     let src = replay_layer_ops(pw, ph, ops, Vec2::new(f64::from(pad_x), f64::from(pad_y)))?;
                     let src = scale_bitmap_alpha(src, pre_alpha)?;
-                    let filtered = render(src.pixmap(), filter)?;
+                    let filtered = render(src.pixmap(), effective_filter)?;
                     return crop_pixmap(&filtered, pad_x, pad_y, w, h).and_then(Bitmap::new);
                 }
             }
@@ -1995,11 +2062,12 @@ fn render_filtered_layer_ops(
             let sh_src = replay_layer_ops(pw, ph, ops, Vec2::new(tdx + f64::from(bx), tdy + f64::from(by)))?;
             let sh_src = scale_bitmap_alpha(sh_src, pre_alpha)?;
             let attr = |s: &str| s.replace('&', "&amp;").replace('"', "&quot;").replace('<', "&lt;");
+            let (arx, ary) = (rx * sx, ry * sy);
             let defs = format!(
                 "<filter id=\"pyro-canvas-filter\" x=\"-100%\" y=\"-100%\" width=\"300%\" height=\"300%\" color-interpolation-filters=\"sRGB\">\
                  <feFlood flood-color=\"{}\" flood-opacity=\"{}\"/>\
                  <feComposite in2=\"SourceAlpha\" operator=\"in\"/>\
-                 <feGaussianBlur stdDeviation=\"{rx} {ry}\"/></filter>",
+                 <feGaussianBlur stdDeviation=\"{arx} {ary}\"/></filter>",
                 attr(&color),
                 attr(&opacity),
             );
@@ -2007,7 +2075,7 @@ fn render_filtered_layer_ops(
                 page: filter.page.clone(),
                 value: "url(#pyro-canvas-filter)".to_string(),
                 defs,
-                transform: linear_ctm,
+                transform: Affine::IDENTITY,
             };
             let sh_filtered = render(sh_src.pixmap(), &sh_filter)?;
             let mut out = crop_pixmap(&sh_filtered, bx, by, w, h)?;
