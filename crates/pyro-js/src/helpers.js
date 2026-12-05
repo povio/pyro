@@ -484,6 +484,10 @@
         if (d !== undefined) defineProperty(to, names[i], d);
       }
     },
+    fnMeta(fn, name, sourceText) {
+      defineProperty(fn, 'name', { value: name, writable: false, enumerable: false, configurable: true });
+      apply(wmSet, nativeInterfaceStrings, [fn, sourceText]);
+    },
     // Methods or statics of a population step, `list` as name, function,
     // name, function, ... (realm.rs `MemberBatch`). Defined, not assigned:
     // a page may have put an accessor of the same name on Object.prototype

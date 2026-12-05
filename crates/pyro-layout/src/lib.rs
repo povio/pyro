@@ -205,6 +205,8 @@ pub fn frame_table(table: pyro_dom::FrameTable) -> pyro_render::FrameTable {
                 version,
                 sheets: frame.sheets,
                 highlights: frame.highlights,
+                vertical_scroll_disabled: frame.vertical_scroll_disabled,
+                xml_document: frame.xml_document,
             };
             (index, content)
         })
@@ -536,6 +538,8 @@ impl BlitzGeometry {
             limited_quirks_mode: dom.is_limited_quirks_mode(style.document()),
             frame_margin_width: dom.frame_margins(style.document()).0,
             frame_margin_height: dom.frame_margins(style.document()).1,
+            vertical_scroll_disabled: dom.vertical_scroll_disabled(style.document()),
+            focus_visible: dom.focus_visible(style.document()),
             content_language: dom.content_language(style.document()).map(str::to_owned),
             registered_properties: style
                 .registered_properties()
@@ -568,6 +572,7 @@ impl BlitzGeometry {
         let focused = dom.focused(doc).ok().flatten().map(pyro_dom::snapshot::render_key);
         let active = dom.activated(doc).map(pyro_dom::snapshot::render_key);
         let focus_visible = dom.focus_visible(doc);
+        let vertical_scroll_disabled = dom.vertical_scroll_disabled(doc);
         let marker_group = dom.marker_focus(doc).map(|(owner, ring)| (pyro_dom::snapshot::render_key(owner), ring));
         // pyro: what the selection holds relevant to the user (`content-visibility: auto`).
         let selection = dom
@@ -580,7 +585,7 @@ impl BlitzGeometry {
                     // (A selection change is journaled for the engine only while an element follows it.)
                     dom.set_selection_tracked(r.has_content_visibility_auto(self.page));
                     r.set_content_visibility_selection(self.page, selection);
-                    r.set_interaction_states(self.page, hovered, focused, active, focus_visible, style_only);
+                    r.set_interaction_states(self.page, hovered, focused, active, focus_visible, vertical_scroll_disabled, style_only);
                     let target_states = r.scroll_target_states(self.page);
                     dom.set_scroll_target_states(
                         target_states

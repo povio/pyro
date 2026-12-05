@@ -1453,6 +1453,17 @@ impl Layout {
         self.layout_box(dom, el).map_or([0.0; 4], |b| b.padding)
     }
 
+    /// `el`'s untransformed content-box origin in layout px, for pixel-snapped
+    /// `ResizeObserverEntry.devicePixelContentBoxSize`.
+    pub fn content_box_origin(&self, dom: &Dom, el: NodeId) -> (f64, f64) {
+        let Some(b) = self.layout_box(dom, el) else { return (0.0, 0.0) };
+        let (ox, oy) = match b.layout_origin {
+            Some([x, y]) => (x, y),
+            None => (b.rect.x, b.rect.y),
+        };
+        (ox + b.border[LEFT] + b.padding[LEFT], oy + b.border[TOP] + b.padding[TOP])
+    }
+
     fn client_axis(&self, dom: &Dom, el: NodeId, axis: Axis) -> f64 {
         if !self.is_visible(dom, el) {
             return 0.0;

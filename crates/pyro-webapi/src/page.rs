@@ -735,6 +735,7 @@ pub struct PageDom {
     /// A child frame's viewport (its iframe's content box): `None` for top
     /// documents, which keep the emulated viewport.
     frame_viewport: RefCell<Option<FrameViewportSource>>,
+    image_document_url: RefCell<Option<String>>,
     /// pyro: brings the content sizes of the responsively embedded documents its iframes show up to
     /// date in the DOM store before a script reads its layout (css-sizing-4 `frame-sizing`;
     /// [`PageDom::sync_responsive_frames`]), and whether it is running.
@@ -1633,6 +1634,7 @@ impl PageDom {
                 layout
             }),
             frame_viewport: RefCell::new(None),
+            image_document_url: RefCell::new(None),
             responsive_frames: RefCell::new(None),
             responsive_frames_running: Cell::new(false),
         })
@@ -1881,6 +1883,14 @@ impl PageDom {
     }
     pub fn set_window_closed(&self, closed: bool) {
         self.window_closed.set(closed);
+    }
+
+    pub fn set_image_document_url(&self, url: Option<&str>) {
+        *self.image_document_url.borrow_mut() = url.map(str::to_owned);
+    }
+
+    pub fn is_image_document_url(&self, url: &str) -> bool {
+        self.image_document_url.borrow().as_deref() == Some(url)
     }
     pub(crate) fn is_window_closed(&self) -> bool {
         self.window_closed.get()

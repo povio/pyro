@@ -32,7 +32,7 @@ use crate::stylesheets::{
     CustomMediaCondition, CustomMediaRule, DocumentRule, FontFeatureValuesRule,
     FontPaletteValuesRule, KeyframesRule, MarginRule, MarginRuleType, MediaRule, NamespaceRule,
     NestedDeclarationsRule, PageRule, PageSelectors, PositionTryRule, RulesMutateError,
-    StartingStyleRule, StyleRule, StylesheetLoader, SupportsRule, ViewTransitionRule,
+    StartingStyleRule, StyleRule, StylesheetLoader, SupportsRule, ViewTransitionRule, LocationRule,
 };
 use crate::values::computed::font::FamilyName;
 use crate::values::{CssUrl, CustomIdent, DashedIdent, KeyframesName};
@@ -271,6 +271,7 @@ pub enum AtRuleType {
     AppearanceBase,
     PositionTry,
     ViewTransition,
+    Location,
     Margin(MarginRuleType),
 }
 
@@ -301,6 +302,7 @@ impl AtRuleType {
             "appearance-base" if context.chrome_rules_enabled() => Self::AppearanceBase,
             "position-try" if crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) => Self::PositionTry,
             "view-transition" if crate::pref!("dom.viewTransitions.cross-document.enabled") => Self::ViewTransition,
+            "location" => Self::Location,
             _ => {
                 // The margin at-rules supported within @page.
                 if cfg!(feature = "gecko") && crate::pref!("layout.css.margin-rules.enabled")
@@ -384,6 +386,8 @@ pub enum AtRulePrelude {
     CustomMedia(DashedIdent, CustomMediaCondition),
     /// A @view-transition prelude.
     ViewTransition,
+    /// A @location prelude.
+    Location(DashedIdent),
 }
 
 impl<'a, 'i> AtRuleParser<'i> for TopLevelRuleParser<'a, 'i> {
@@ -705,6 +709,10 @@ impl<'a, 'i> NestedRuleParser<'a, 'i> {
                 AtRulePrelude::CustomMedia(name, condition)
             },
             AtRuleType::ViewTransition => AtRulePrelude::ViewTransition,
+            AtRuleType::Location => {
+                let name = DashedIdent::parse(&self.context, input)?;
+                AtRulePrelude::Location(name)
+            },
             AtRuleType::Margin(rule_type) => AtRulePrelude::Margin(rule_type),
             AtRuleType::Import | AtRuleType::Namespace | AtRuleType::FontFeatureValuesBlock => {
                 // @import and @namespace are only valid and handled at the
@@ -748,7 +756,8 @@ impl<'a, 'i> NestedRuleParser<'a, 'i> {
             | AtRulePrelude::Property(..)
             | AtRulePrelude::Import(..)
             | AtRulePrelude::PositionTry(..)
-            | AtRulePrelude::ViewTransition => !self.in_style_or_page_rule(),
+            | AtRulePrelude::ViewTransition
+            | AtRulePrelude::Location(..) => !self.in_style_or_page_rule(),
             AtRulePrelude::Margin(..) => self.in_page_rule(),
         }
     }
@@ -1095,6 +1104,14 @@ impl<'a, 'i> AtRuleParser<'i> for NestedRuleParser<'a, 'i> {
             AtRulePrelude::ViewTransition => self.nest_for_rule(CssRuleType::ViewTransition, |p| {
                 CssRule::ViewTransition(Arc::new(ViewTransitionRule::parse(
                     &p.context,
+                    input,
+                    source_location,
+                )))
+            }),
+            AtRulePrelude::Location(name) => self.nest_for_rule(CssRuleType::Location, |p| {
+                CssRule::Location(Arc::new(LocationRule::parse(
+                    &p.context,
+                    name,
                     input,
                     source_location,
                 )))

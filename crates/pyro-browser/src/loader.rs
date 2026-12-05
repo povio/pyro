@@ -2354,6 +2354,9 @@ fn csp_precheck(browser: &mut Browser, mut request: FetchRequest, done: FetchDon
     }
     let Some(dest) = csp_dest(&request) else { return Some((request, done)) };
     let Some(document) = requesting_document(browser, &request) else { return Some((request, done)) };
+    if request.kind == ResourceKind::Image && document.is_image_document_url(&request.url) {
+        return Some((request, done));
+    }
     let Some(list) = pyro_webapi::csp::policy_list(&document) else { return Some((request, done)) };
     let Ok(url) = url::Url::parse(&request.url) else { return Some((request, done)) };
     let silent = matches!(request.kind, ResourceKind::Script | ResourceKind::ModuleScript);
@@ -5040,6 +5043,7 @@ impl Browser {
             };
             // A media document is in standards mode and reports its resource's MIME type.
             let _ = dom.borrow_mut().set_content_type(doc, &resource.mime);
+            page_dom.set_image_document_url(Some(&resource.url));
             format!("<!DOCTYPE html><html><head><meta name=\"viewport\" content=\"width=device-width, minimum-scale=0.1\"></head><body style=\"{body}\"><img style=\"{img}\" src=\"{src}\"></body></html>")
                 .into_bytes()
         } else if resource.mime.starts_with("video/") || resource.mime.starts_with("audio/") {

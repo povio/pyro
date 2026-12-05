@@ -68,7 +68,7 @@ use crate::stylesheets::{
     CounterStyleRule, CssRule, CssRuleRef, EffectiveRulesIterator, FontFaceRule,
     FontFeatureValuesRule, FontPaletteValuesRule, Origin, OriginSet, PagePseudoClassFlags,
     PageRule, PerOrigin, PerOriginIter, PositionTryRule, StylesheetContents, StylesheetInDocument,
-    ViewTransitionRule,
+    ViewTransitionRule, LocationRule,
 };
 use crate::stylesheets::{CustomMediaEvaluator, CustomMediaMap};
 use crate::substitution::AttrTaint;
@@ -476,6 +476,12 @@ pub struct DocumentCascadeData {
     per_origin: PerOrigin<()>,
 }
 
+impl std::fmt::Debug for DocumentCascadeData {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("DocumentCascadeData").finish_non_exhaustive()
+    }
+}
+
 impl Default for DocumentCascadeData {
     fn default() -> Self {
         Self {
@@ -525,6 +531,15 @@ impl DocumentCascadeData {
             iter: self.per_origin.iter_origins_rev(),
             cascade_data: self,
         }
+    }
+
+    /// Look up the highest-precedence `@location` rule by `--name`.
+    pub fn lookup_location(&self, name: &Atom) -> Option<&Arc<LocationRule>> {
+        self.iter_origins()
+            .flat_map(|(d, _)| d.extra_data.locations.iter())
+            .filter(|(rule, _)| rule.name.0 == *name)
+            .last()
+            .map(|(rule, _)| rule)
     }
 
     fn custom_media_for_sheet(
@@ -2115,12 +2130,17 @@ impl Stylist {
     where
         E: TElement,
     {
-        let mut matching_context = MatchingContext::new_for_revalidation(
+        let mut matching_context: MatchingContext<'_, crate::selector_parser::SelectorImpl> =
+            MatchingContext::new_for_revalidation(
             bloom,
             selector_caches,
             self.quirks_mode,
             needs_selector_flags,
         );
+        #[cfg(feature = "servo")]
+        {
+            matching_context.extra_data.cascade_data = Some(self.cascade_data());
+        }
 
         // Note that, by the time we're revalidating, we're guaranteed that the
         // candidate and the entry have the same id, classes, and local name.
@@ -2184,7 +2204,8 @@ impl Stylist {
         selector_caches: &mut SelectorCaches,
         needs_selector_flags: NeedsSelectorFlags,
     ) -> ScopeRevalidationResult {
-        let mut matching_context = MatchingContext::new(
+        let mut matching_context: MatchingContext<'_, crate::selector_parser::SelectorImpl> =
+            MatchingContext::new(
             MatchingMode::Normal,
             None,
             selector_caches,
@@ -2192,6 +2213,10 @@ impl Stylist {
             needs_selector_flags,
             MatchingForInvalidation::No,
         );
+        #[cfg(feature = "servo")]
+        {
+            matching_context.extra_data.cascade_data = Some(self.cascade_data());
+        }
 
         let mut result = ScopeRevalidationResult::default();
         let matches_document_rules =
@@ -2624,6 +2649,8 @@ pub struct ExtraStyleData {
 
     /// A list of effective @view-transition rules.
     pub view_transitions: LayerOrderedVec<Arc<ViewTransitionRule>>,
+    /// `@location` rules.
+    pub locations: LayerOrderedVec<Arc<LocationRule>>,
 }
 
 impl ExtraStyleData {
@@ -2692,6 +2719,10 @@ impl ExtraStyleData {
         self.view_transitions.push(rule.clone(), layer)
     }
 
+    fn add_location(&mut self, rule: &Arc<LocationRule>, layer: LayerId) {
+        self.locations.push(rule.clone(), layer)
+    }
+
     fn sort_by_layer(&mut self, layers: &[CascadeLayer]) {
         self.font_faces.sort(layers);
         self.font_feature_values.sort(layers);
@@ -2700,6 +2731,7 @@ impl ExtraStyleData {
         self.counter_styles.sort(layers);
         self.position_try_rules.sort(layers);
         self.view_transitions.sort(layers);
+        self.locations.sort(layers);
     }
 
     fn clear(&mut self) {
@@ -2711,6 +2743,7 @@ impl ExtraStyleData {
         self.position_try_rules.clear();
         self.pages.clear();
         self.view_transitions.clear();
+        self.locations.clear();
     }
 }
 
@@ -4686,6 +4719,10 @@ impl CascadeData {
                     self.extra_data
                         .add_view_transition(rule, containing_rule_state.layer_id);
                 },
+                CssRule::Location(ref rule) => {
+                    self.extra_data
+                        .add_location(rule, containing_rule_state.layer_id);
+                },
                 _ => {
                     handled = false;
                 },
@@ -5123,7 +5160,8 @@ impl CascadeData {
                 | CssRule::AppearanceBase(..)
                 | CssRule::CustomMedia(..)
                 | CssRule::PositionTry(..)
-                | CssRule::ViewTransition(..) => {
+                | CssRule::ViewTransition(..)
+                | CssRule::Location(..) => {
                     // Not affected by device changes. @custom-media is handled by the potential
                     // @media rules referencing it being handled.
                     continue;

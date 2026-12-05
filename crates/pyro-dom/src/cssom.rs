@@ -599,6 +599,25 @@ fn parse_at_rule(p: &mut Parser<'_>, name: &str, namespaces: &mut Namespaces, re
             text: rule.to_css_string(&SharedRwLock::new().read()),
         });
     }
+    if lower == "location" {
+        use style::shared_lock::{SharedRwLock, ToCssWithGuard};
+        use style::stylesheets::{CssRuleType, LocationRule, Origin};
+
+        let mut input = Parser::new(&prelude);
+        let ident = input.expect_ident_cloned().ok()?;
+        input.expect_exhausted().ok()?;
+        let name = style::values::DashedIdent::from_ident(&ident).ok()?;
+        let url = crate::stylo::url_data();
+        let context = style::parser::ParserContext::new(
+            Origin::Author, &url, Some(CssRuleType::Location), style_traits::ParsingMode::DEFAULT,
+            style::context::QuirksMode::NoQuirks, Default::default(), None, None, Default::default(),
+        );
+        let block = block?;
+        let mut input = Parser::new(&block);
+        let location = input.current_source_location();
+        let rule = LocationRule::parse(&context, name, &mut input, location);
+        return Some(ParsedRule::Other { rule_type: 0, text: rule.to_css_string(&SharedRwLock::new().read()) });
+    }
     if lower == "font-palette-values" {
         use style::shared_lock::{SharedRwLock, ToCssWithGuard};
         use style::stylesheets::{CssRuleType, FontPaletteValuesRule, Origin};

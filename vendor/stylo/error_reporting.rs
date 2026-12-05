@@ -58,6 +58,8 @@ pub enum ContextualParseError<'a> {
     NeverMatchingHostSelector(String),
     /// A view-transition declaration was not recognized.
     UnsupportedViewTransitionDescriptor(&'a str, ParseError),
+    /// A @location descriptor declaration was not recognized.
+    UnsupportedLocationDescriptor(&'a str, ParseError),
 }
 
 impl<'a> fmt::Display for ContextualParseError<'a> {
@@ -189,6 +191,14 @@ impl<'a> fmt::Display for ContextualParseError<'a> {
                 write!(
                     f,
                     "Unsupported @view-transition descriptor declaration: '{}', ",
+                    decl
+                )?;
+                parse_error_to_str(err, f)
+            },
+            ContextualParseError::UnsupportedLocationDescriptor(decl, ref err) => {
+                write!(
+                    f,
+                    "Unsupported @location descriptor declaration: '{}', ",
                     decl
                 )?;
                 parse_error_to_str(err, f)

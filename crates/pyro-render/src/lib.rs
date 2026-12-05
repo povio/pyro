@@ -379,6 +379,10 @@ pub struct Snapshot {
     /// Sub-resource bytes fetched for an earlier snapshot of the same
     /// document are reused while this key is unchanged (the loader id).
     pub resource_scope: String,
+    /// Whether the focused element matches `:focus-visible`.
+    pub focus_visible: bool,
+    /// Permissions-Policy `vertical-scroll` is disabled for this document.
+    pub vertical_scroll_disabled: bool,
     /// The page as a keyed tree, rendered with the page's persistent
     /// document instead of `html` (see [`Live`]).
     pub live: Option<Live>,
@@ -1146,6 +1150,8 @@ struct CachedFramebuffer {
     subpixel: bool,
     url_target: Option<u64>,
     interaction: Option<(Option<u64>, Option<u64>)>,
+    focus_visible: bool,
+    vertical_scroll_disabled: bool,
     element_scroll: Option<Vec<(u64, (f64, f64))>>,
     sticky_offsets: Option<Vec<(u64, (f64, f64))>>,
     scroll_targets: Option<Vec<(u64, u64)>>,
@@ -2229,11 +2235,15 @@ impl Renderer {
                     }
                 }
                 if let Some((hovered, focused)) = live.interaction {
+                    if let Some(m) = self.mirrors.get_mut(&live.page) {
+                        m.doc.set_focus_ring(snap.focus_visible);
+                    }
                     // Restyled and laid out by the settle below.
                     self.mark_interaction(live.page, hovered, focused);
                 }
                 match self.mirrors.get_mut(&live.page) {
                     Some(m) => {
+                        m.doc.set_vertical_scroll_disabled(snap.vertical_scroll_disabled);
                         if let Some(offsets) = &snap.element_scroll {
                             m.set_element_scroll(offsets);
                             // pyro: a `::before` / `::after` box may be made anew by the settle
@@ -2943,6 +2953,7 @@ impl Renderer {
         focused: Option<u64>,
         active: Option<u64>,
         focus_visible: bool,
+    vertical_scroll_disabled: bool,
         style_only: bool,
     ) {
         // The ring first, so a newly focused node gets it as it is focused.
@@ -2950,7 +2961,8 @@ impl Renderer {
             Some(m) => {
                 let active = active.and_then(|k| m.node(k));
                 let ring = m.doc.set_focus_ring(focus_visible);
-                m.doc.set_active_to(active) || ring
+                let vscroll = m.doc.set_vertical_scroll_disabled(vertical_scroll_disabled);
+                m.doc.set_active_to(active) || ring || vscroll
             }
             None => false,
         };
@@ -5184,6 +5196,8 @@ impl Renderer {
                 || fb.subpixel != self.subpixel_text_positioning
                 || fb.url_target != snap.url_target
                 || fb.interaction != live.interaction
+                || fb.focus_visible != snap.focus_visible
+                || fb.vertical_scroll_disabled != snap.vertical_scroll_disabled
                 || fb.element_scroll != snap.element_scroll
                 || fb.sticky_offsets != snap.sticky_offsets
                 || fb.scroll_targets != snap.scroll_targets
@@ -5507,6 +5521,8 @@ impl Renderer {
             subpixel: self.subpixel_text_positioning,
             url_target: snap.url_target,
             interaction: live.interaction,
+            focus_visible: snap.focus_visible,
+            vertical_scroll_disabled: snap.vertical_scroll_disabled,
             element_scroll: snap.element_scroll.clone(),
             sticky_offsets: snap.sticky_offsets.clone(),
             scroll_targets: snap.scroll_targets.clone(),
@@ -7817,7 +7833,11 @@ impl blitz_dom::HtmlParserProvider for SvgImageParser {
             config.ua_stylesheets.push(HTML_ONLY.clone());
         }
         config.html_parser_provider = Some(Arc::new(SvgImageParser));
-        let mut doc = blitz_html::HtmlDocument::from_html(html, config);
+        let mut doc = if config.xml_document {
+            blitz_html::HtmlDocument::from_xml(html, config)
+        } else {
+            blitz_html::HtmlDocument::from_html(html, config)
+        };
         // The frame's scrolled elements and moved sticky boxes, as the page has them.
         // The frame's scrolled elements and moved sticky boxes, as the page has them (by their
         // engine attributes, with the frame document's nonce).

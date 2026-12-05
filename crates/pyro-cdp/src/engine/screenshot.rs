@@ -422,6 +422,10 @@ fn serve_capture(b: &mut Browser, request: CaptureRequest, done: Box<dyn FnOnce(
     // External `<use>` resource documents (`Destination::Document`) may be HTML/XML, whereas
     // `required_images` fetches them as `ResourceKind::Image` which rejects non-SVG MIME types.
     if dest != pyro_render::Destination::Document {
+        if bodies.as_ref().is_some_and(|bodies| bodies.has_blocked(&key)) {
+            done(Err(pyro_net::csp::BLOCKED_BY_CSP.into()));
+            return;
+        }
         if bodies.as_ref().is_some_and(|bodies| bodies.has_failed(&key)) {
             done(Err("the document's own fetch of it failed".into()));
             return;
@@ -848,6 +852,8 @@ impl EngineHost {
                 clip: mark.map(pyro_dom::snapshot::render_key),
                 interaction: Some((s.hovered, s.focused)),
             }),
+            focus_visible: s.focus_visible,
+            vertical_scroll_disabled: s.vertical_scroll_disabled,
             background: self.pages.values().find(|p| p.id == pid).and_then(|p| p.background_override),
             canvases: s
                 .canvases

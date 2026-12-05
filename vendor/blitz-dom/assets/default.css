@@ -1036,6 +1036,42 @@ h6 {
     margin-block-end: 2.33em;
 }
 
+:heading(1) {
+    font-size: 2em;
+    margin-block-start: .67em;
+    margin-block-end: .67em;
+}
+
+:heading(2) {
+    font-size: 1.5em;
+    margin-block-start: .83em;
+    margin-block-end: .83em;
+}
+
+:heading(3) {
+    font-size: 1.17em;
+    margin-block-start: 1em;
+    margin-block-end: 1em;
+}
+
+:heading(4) {
+    font-size: 1.00em;
+    margin-block-start: 1.33em;
+    margin-block-end: 1.33em;
+}
+
+:heading(5) {
+    font-size: 0.83em;
+    margin-block-start: 1.67em;
+    margin-block-end: 1.67em;
+}
+
+:heading(6), :heading(7), :heading(8), :heading(9) {
+    font-size: 0.67em;
+    margin-block-start: 2.33em;
+    margin-block-end: 2.33em;
+}
+
 listing {
     display: block;
     font-family: -moz-fixed;

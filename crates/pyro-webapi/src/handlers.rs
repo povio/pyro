@@ -359,9 +359,12 @@ pub(crate) fn compile_handler<'s>(
     // The body alone must parse as a function body (a body that closes the function early does
     // not); it passed the Trusted Types attribute check already.
     s.compile_exempt(|| ctor.construct(&args))?;
-    // HTML "getting the current value of the event handler": the function's source text is
-    // `function on<type>(<params>) {\n<body>\n}` (WPT event-handler-sourcetext).
-    let source = format!("(function on{ty}({}) {{\n{body}\n}})", params.join(", "));
+    // HTML "getting the current value of the event handler": the function's `.name` is `on<type>`
+    // and its source text is `function on<type>(<params>) {\n<body>\n}` (WPT event-handler-sourcetext),
+    // without creating a named function expression lexical binding that shadows outer/global
+    // functions of the same name (e.g. `<body onload="onload()">`).
+    let params_list = params.join(", ");
+    let source = format!("(function ({params_list}) {{\n{body}\n}})");
     // The outer function is evaluated as a script without a URL, laid out as the Function
     // constructor would lay it out (the same lines; unnamed, so it binds no `anonymous`). Through the constructor it would take
     // the source origin of whatever script is running when the handler is first read (an inline
@@ -373,22 +376,30 @@ pub(crate) fn compile_handler<'s>(
         let outer = s.eval(&format!("(function (\n) {{\n{code}\n}})"), None, 1)?;
         outer.as_object().ok_or_else(|| pyro_js::JsError::type_error("event handler did not compile to a function"))
     };
-    let Some(element) = element else {
-        return outer(&format!("return {source}"))?.call(None, &[]);
-    };
-    // The scopes are the outer function's: `with` on the document, the form owner (an empty object
-    // for none) and the element, read from `this` (not an identifier, so no scope can shadow it,
-    // as `arguments` could: a form control or image named "arguments").
-    let outer = outer(&format!("with(this[0]){{with(this[1]){{with(this[2]){{return {source}}}}}}}"))?;
-    let wrap = |id: Option<pyro_dom::NodeId>| -> JsResult<Value<'s>> {
-        match id {
-            Some(id) => Ok(crate::node::wrap_node(s, page, id)?.value()),
-            None => Ok(s.object().value()),
+    let handler = match element {
+        None => outer(&format!("return {source}"))?.call(None, &[])?,
+        Some(element) => {
+            // The scopes are the outer function's: `with` on the document, the form owner (an empty object
+            // for none) and the element, read from `this` (not an identifier, so no scope can shadow it,
+            // as `arguments` could: a form control or image named "arguments").
+            let outer = outer(&format!("with(this[0]){{with(this[1]){{with(this[2]){{return {source}}}}}}}"))?;
+            let wrap = |id: Option<pyro_dom::NodeId>| -> JsResult<Value<'s>> {
+                match id {
+                    Some(id) => Ok(crate::node::wrap_node(s, page, id)?.value()),
+                    None => Ok(s.object().value()),
+                }
+            };
+            let element = wrap(Some(element))?;
+            let scopes = s.array(&[wrap(document)?, wrap(form)?, element])?;
+            outer.call(Some(scopes), &[])?
         }
     };
-    let element = wrap(Some(element))?;
-    let scopes = s.array(&[wrap(document)?, wrap(form)?, element])?;
-    outer.call(Some(scopes), &[])
+    if let Some(obj) = handler.as_object() {
+        let name = format!("on{ty}");
+        let source_text = format!("function {name}({params_list}) {{\n{body}\n}}");
+        s.set_function_metadata(obj, &name, &source_text)?;
+    }
+    Ok(handler)
 }
 
 /// Whether `ty` on `<body>`/`<frameset>` targets the Window (HTML "Window-

@@ -91,13 +91,13 @@ impl BaseDocument {
             subdocument_depth: self.subdocument_depth + 1,
             raster_budget: self.raster_budget.clone(),
             line_break_override: self.layout_ctx.line_break_override(),
-            // pyro: a frame's document is parsed as HTML.
-            xml_document: false,
+            xml_document: frame.is_some_and(|f| f.xml_document),
             quirks_mode: false,
             line_height_quirk: false,
             content_language: None,
             frame_margin_width,
             frame_margin_height,
+            vertical_scroll_disabled: frame.is_some_and(|f| f.vertical_scroll_disabled),
             // A sub-document is a separate devtools target with its own provider
             #[cfg(feature = "devtools")]
             devtools_provider: None,

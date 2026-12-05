@@ -948,8 +948,13 @@ fn respond_head(job: &mut FetchJob, info: &crate::response::RespondInfo, relay: 
         timing.timing_allow_checked = true;
         timing.timing_allow_failed = false;
     }
+    let mut final_url = url.unwrap_or_else(|| request.url.clone());
+    // Fetch "main fetch" step 21: if response's URL's fragment is null, set it to request's current URL's fragment.
+    if final_url.fragment().is_none() && request.url.fragment().is_some() {
+        final_url.set_fragment(request.url.fragment());
+    }
     let head = ResponseHead {
-        url: url.unwrap_or_else(|| request.url.clone()),
+        url: final_url,
         status,
         status_text: info.status_text.clone(),
         headers,

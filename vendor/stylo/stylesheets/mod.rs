@@ -32,6 +32,7 @@ mod style_rule;
 mod stylesheet;
 pub mod supports_rule;
 pub mod view_transition_rule;
+pub mod location_rule;
 
 use crate::derives::*;
 #[cfg(feature = "gecko")]
@@ -90,6 +91,7 @@ pub use self::stylesheet::{DocumentStyleSheet, Namespaces, Stylesheet};
 pub use self::stylesheet::{StylesheetContents, StylesheetInDocument};
 pub use self::supports_rule::SupportsRule;
 pub use self::view_transition_rule::{NavigationType, ViewTransitionRule};
+pub use self::location_rule::LocationRule;
 
 /// The CORS mode used for a CSS load.
 #[repr(u8)]
@@ -363,6 +365,8 @@ pub enum CssRule {
     PositionTry(Arc<Locked<PositionTryRule>>),
     NestedDeclarations(Arc<Locked<NestedDeclarationsRule>>),
     ViewTransition(Arc<ViewTransitionRule>),
+    /// A `@location` rule.
+    Location(Arc<LocationRule>),
 }
 
 impl CssRule {
@@ -434,6 +438,11 @@ impl CssRule {
 
                 rule.unconditional_shallow_size_of(ops) + rule.size_of(ops)
             },
+            CssRule::Location(ref rule) => {
+                use malloc_size_of::MallocSizeOf;
+
+                rule.unconditional_shallow_size_of(ops) + rule.size_of(ops)
+            },
         }
     }
 
@@ -462,7 +471,8 @@ impl CssRule {
             | CssRule::FontPaletteValues(_)
             | CssRule::NestedDeclarations(_)
             | CssRule::PositionTry(_)
-            | CssRule::ViewTransition(_) => &[],
+            | CssRule::ViewTransition(_)
+            | CssRule::Location(_) => &[],
             CssRule::Page(ref page_rule) => {
                 let page_rule = page_rule.read_with(guard);
                 let rules = page_rule.rules.read_with(guard);
@@ -542,6 +552,8 @@ pub enum CssRuleRef<'a> {
     PositionTry(&'a LockedPositionTryRule),
     NestedDeclarations(&'a LockedNestedDeclarationsRule),
     ViewTransition(&'a ViewTransitionRule),
+    /// A `@location` rule.
+    Location(&'a LocationRule),
 }
 
 impl<'a> From<&'a CssRule> for CssRuleRef<'a> {
@@ -572,6 +584,7 @@ impl<'a> From<&'a CssRule> for CssRuleRef<'a> {
             CssRule::PositionTry(r) => CssRuleRef::PositionTry(r.as_ref()),
             CssRule::NestedDeclarations(r) => CssRuleRef::NestedDeclarations(r.as_ref()),
             CssRule::ViewTransition(r) => CssRuleRef::ViewTransition(r.as_ref()),
+            CssRule::Location(r) => CssRuleRef::Location(r.as_ref()),
         }
     }
 }
@@ -623,6 +636,8 @@ pub enum CssRuleType {
     // https://drafts.csswg.org/css-view-transitions-2/#view-transition-rule
     ViewTransition = 27,
     Function = 28,
+    /// `@location` rule.
+    Location = 29,
 }
 
 impl CssRuleType {
@@ -757,6 +772,7 @@ impl CssRule {
             CssRule::PositionTry(_) => CssRuleType::PositionTry,
             CssRule::NestedDeclarations(_) => CssRuleType::NestedDeclarations,
             CssRule::ViewTransition(_) => CssRuleType::ViewTransition,
+            CssRule::Location(_) => CssRuleType::Location,
         }
     }
 
@@ -870,6 +886,7 @@ impl DeepCloneWithLock for CssRule {
             },
             CssRule::FontFeatureValues(ref arc) => CssRule::FontFeatureValues(arc.clone()),
             CssRule::Function(ref arc) => CssRule::Function(arc.clone()),
+            CssRule::Location(ref arc) => CssRule::Location(arc.clone()),
             CssRule::FontPaletteValues(ref arc) => CssRule::FontPaletteValues(arc.clone()),
             CssRule::CounterStyle(ref arc) => {
                 let rule = arc.read_with(guard);
@@ -954,6 +971,7 @@ impl ToCssWithGuard for CssRule {
             CssRule::PositionTry(ref lock) => lock.read_with(guard).to_css(guard, dest),
             CssRule::NestedDeclarations(ref lock) => lock.read_with(guard).to_css(guard, dest),
             CssRule::ViewTransition(ref rule) => rule.to_css(guard, dest),
+            CssRule::Location(ref rule) => rule.to_css(guard, dest),
         }
     }
 }

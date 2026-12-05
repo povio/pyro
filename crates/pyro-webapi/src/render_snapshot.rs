@@ -52,6 +52,8 @@ pub struct RenderSnapshot {
     /// pointer and the focused element, in every form.
     pub hovered: Option<u64>,
     pub focused: Option<u64>,
+    pub focus_visible: bool,
+    pub vertical_scroll_disabled: bool,
     /// Bitmaps of the canvases drawn on (`PageDom::canvas_bitmaps_for_render`), in
     /// every form, with whether the RGBA rows are premultiplied.
     pub canvases: Vec<(NodeId, u32, u32, std::sync::Arc<Vec<u8>>, bool)>,
@@ -387,6 +389,8 @@ fn snapshot_of(
             canvas_drawn_transforms: Vec::new(),
             hovered: dom.hovered(document).map(pyro_dom::snapshot::render_key),
             focused: dom.focused(document).ok().flatten().map(pyro_dom::snapshot::render_key),
+            focus_visible: dom.focus_visible(document),
+            vertical_scroll_disabled: dom.vertical_scroll_disabled(document),
             canvases: Vec::new(),
             tainting_canvases: Vec::new(),
             xml_document: dom.is_xml_document(document),
