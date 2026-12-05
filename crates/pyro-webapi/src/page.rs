@@ -664,6 +664,10 @@ pub struct PageDom {
     pub(crate) paint_worklet: RefCell<Option<Rc<pyro_js::Realm>>>,
     /// That worklet's module map (every module of its graphs: entries and imports).
     pub(crate) paint_worklet_modules: pyro_js::WorkletModuleMap,
+    /// The animation worklet global (`crate::animation_worklet`), made on the first `addModule()`.
+    pub(crate) animation_worklet: RefCell<Option<Rc<pyro_js::Realm>>>,
+    /// That worklet's module map (every module of its graphs: entries and imports).
+    pub(crate) animation_worklet_modules: pyro_js::WorkletModuleMap,
     /// The layout worklet's own JS Engine (isolated microtask queue) and global (`crate::layout_worklet`).
     pub(crate) layout_worklet_engine: RefCell<Option<pyro_js::Engine>>,
     pub(crate) layout_worklet: RefCell<Option<Rc<pyro_js::Realm>>>,
@@ -1589,6 +1593,8 @@ impl PageDom {
             media_audio_blocked: Cell::new(false),
             paint_worklet: RefCell::new(None),
             paint_worklet_modules: Default::default(),
+            animation_worklet: RefCell::new(None),
+            animation_worklet_modules: Default::default(),
             layout_worklet_engine: RefCell::new(None),
             layout_worklet: RefCell::new(None),
             layout_worklet_modules: Default::default(),
@@ -2089,6 +2095,7 @@ impl PageDom {
         crate::web_locks::dispose(self);
         crate::usb::dispose(self);
         drop(self.paint_worklet.take());
+        drop(self.animation_worklet.take());
         drop(self.layout_worklet.take());
         drop(self.layout_worklet_engine.take());
         crate::audio_worklet::dispose(self);

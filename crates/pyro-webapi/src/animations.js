@@ -750,8 +750,9 @@
   const scrollingElement = () => document.scrollingElement;
   const isScrollTimelineState = st => st && st.scroll === true;
   function axisOf(options, what) {
-    if (!isObject(options) || options.axis === undefined) return 'block';
-    const axis = String(options.axis);
+    const raw = isObject(options) ? (options.axis !== undefined ? options.axis : options.orientation) : undefined;
+    if (raw === undefined) return 'block';
+    const axis = String(raw);
     if (!AXES.includes(axis)) {
       throw new TypeError(`Failed to construct '${what}': The provided value '${axis}' is not a valid enum value of type ScrollAxis.`);
     }
@@ -943,14 +944,21 @@
         throw new TypeError("Failed to construct 'ScrollTimeline': The provided value is not of type 'ScrollTimelineOptions'.");
       }
       let source = scrollingElement();
-      if (isObject(options) && options.source !== undefined) {
-        if (options.source !== null && !isElement(options.source)) {
-          throw new TypeError("Failed to construct 'ScrollTimeline': Failed to read the 'source' property from 'ScrollTimelineOptions': The provided value is not of type 'Element'.");
+      if (isObject(options)) {
+        const srcOpt = options.source !== undefined ? options.source : options.scrollSource;
+        if (srcOpt !== undefined) {
+          if (srcOpt !== null && !isElement(srcOpt)) {
+            throw new TypeError("Failed to construct 'ScrollTimeline': Failed to read the 'source' property from 'ScrollTimelineOptions': The provided value is not of type 'Element'.");
+          }
+          source = srcOpt;
         }
-        source = options.source;
       }
       const axis = axisOf(options, 'ScrollTimeline');
-      timelines.set(self, { scroll: true, source, subject: null, axis, inset: [[0, 0], [0, 0]] });
+      let timeRange = null;
+      if (isObject(options) && options.timeRange !== undefined && options.timeRange !== 'auto') {
+        timeRange = toDouble(options.timeRange, 'timeRange');
+      }
+      timelines.set(self, { scroll: true, source, subject: null, axis, inset: [[0, 0], [0, 0]], timeRange });
       return self;
     }
     get source() {
@@ -1351,7 +1359,7 @@
     return (t - a.startTime) * a.rate + 0;
   }
   const effectiveRate = a => (a.pendingRate !== null ? a.pendingRate : a.rate);
-  const endOf = a => (a.effect ? endTime(timingOn(a.effect)) : 0);
+  const endOf = a => (a.isWorklet ? Infinity : a.effect ? endTime(timingOn(a.effect)) : 0);
   function applyPendingRate(a) {
     if (a.pendingRate === null) return;
     a.rate = a.pendingRate;
@@ -1595,6 +1603,7 @@
     }
     if (a.holdTime === null && seek === null && !abortedPause && a.pendingRate === null && !realign) return;
     if (!hasPendingReady) a.ready = deferred();
+    if (a.isWorklet) workletAnimations.add(a);
     schedulePending(a, 'play');
     track(a);
     updateFinished(a, false, false);
@@ -1623,6 +1632,7 @@
       hasPendingReady = true;
     }
     if (!hasPendingReady) a.ready = deferred();
+    if (a.isWorklet) workletAnimations.add(a);
     schedulePending(a, 'pause');
     a.pauseAligned = align;
     track(a);
@@ -1675,6 +1685,36 @@
   // none to come without script.
   function report(a) {
     if (a.viewRun) return;
+    if (a.isWorklet) {
+      const state = playStateOf(a);
+      const active = a.replaceState !== 'removed' && state !== 'idle';
+      const effs = a.workletEffects;
+      for (let i = 0; i < effs.length; i++) {
+        const e = effs[i];
+        if (e.workletKey === undefined) e.workletKey = reportKey();
+        const lt = active ? a.workletLocalTimes[i] : null;
+        const pseudo = e.pseudo === null ? 0
+          : ({ '::marker': 1, '::before': 2, ':before': 2, '::after': 3, ':after': 3, '::backdrop': 4, '::checkmark': 5, '::picker-icon': 6 })[e.pseudo] || -1;
+        const target = e.keyframe && pseudo >= 0 ? e.target : null;
+        if (!target || lt === null || lt === undefined || !Number.isFinite(lt)) {
+          reportState(e.workletKey, null);
+          continue;
+        }
+        const t = e.timing;
+        const frames = sampledFrames(e).map(({ frame: f, offset }) => {
+          let text = '';
+          for (const { prop, value } of f.values.values()) text += `${prop}: ${value}; `;
+          return [offset, f.easing.text === 'linear' ? null : f.easing.text, f.composite === 'auto' ? null : f.composite, text];
+        });
+        reportState(e.workletKey, [
+          target, -1, frames, null, lt, 0, null,
+          t.delay, t.endDelay, t.fill === 'auto' ? 'none' : t.fill, t.iterationStart, t.iterations,
+          iterationDuration(t), t.direction, t.easing.text === 'linear' ? null : t.easing.text, e.composite,
+          0, pseudo, null, 0, e.iterationComposite === 'accumulate' ? 1 : 0,
+        ]);
+      }
+      return;
+    }
     // (A scroll-driven CSS animation `animation-play-state` holds is reported too: the engine would
     // follow the scroll position.)
     if (a.css !== undefined && !a.scripted && !a.cssHeld) return;
@@ -1857,6 +1897,10 @@
     a.timerGen++;
     a.finishGen++;
     live.delete(a.self);
+    if (a.isWorklet) {
+      a.workletLocalTimes = a.workletEffects.map(() => null);
+      workletAnimations.delete(a);
+    }
     report(a);
   }
 
@@ -3229,9 +3273,112 @@
     return relevant(target => isConnected(target) && apply(getRootNode, target, []) === root);
   }
 
+  const workletAnimations = new Set();
+  class WorkletAnimation extends Animation {
+    constructor(animatorName, effectsArg, timeline, options) {
+      if (arguments.length < 1) {
+        throw new TypeError("Failed to construct 'WorkletAnimation': 1 argument required, but only 0 present.");
+      }
+      const name = String(animatorName);
+      let effectList;
+      if (effectsArg === undefined || effectsArg === null) {
+        throw new TypeError("Failed to construct 'WorkletAnimation': The provided value is not of type 'AnimationEffect'.");
+      } else if (effects.has(effectsArg)) {
+        effectList = [effectsArg];
+      } else if (isObject(effectsArg) && typeof effectsArg[Symbol.iterator] === 'function') {
+        effectList = Array.from(effectsArg);
+        if (effectList.length === 0) {
+          throw new DOMException("Failed to construct 'WorkletAnimation': Effects sequence must not be empty.", 'NotSupportedError');
+        }
+        for (const e of effectList) {
+          if (!effects.has(e)) {
+            throw new TypeError("Failed to construct 'WorkletAnimation': Element of effects sequence is not of type 'AnimationEffect'.");
+          }
+        }
+      } else {
+        throw new TypeError("Failed to construct 'WorkletAnimation': The provided value is not of type 'AnimationEffect'.");
+      }
+      super(effectList[0], timeline);
+      const a = animations.get(this);
+      let optionsJson = '';
+      if (options !== undefined) {
+        try { optionsJson = JSON.stringify(options) ?? ''; } catch { optionsJson = ''; }
+      }
+      a.isWorklet = true;
+      a.workletAnimatorName = name;
+      a.workletOptionsJson = optionsJson;
+      a.workletEffects = effectList.map(e => effects.get(e));
+      a.workletLocalTimes = effectList.map(() => null);
+      a.workletInstanceId = 0;
+    }
+    get animatorName() { return brand(animations, this, 'a WorkletAnimation').workletAnimatorName; }
+  }
+  Object.defineProperty(WorkletAnimation.prototype, Symbol.toStringTag, { value: 'WorkletAnimation', configurable: true });
+
+  function tickWorkletAnimations() {
+    if (workletAnimations.size === 0) return;
+    for (const a of [...workletAnimations]) {
+      const state = playStateOf(a);
+      if (state === 'idle' || a.replaceState === 'removed') {
+        workletAnimations.delete(a);
+        report(a);
+        continue;
+      }
+      let ct;
+      if (progressBased(a)) {
+        if (a.pending === 'play' && a.autoAlign && timelineTime(a.timeline) !== null) {
+          runPendingPlay(a);
+        }
+        const rawPct = currentTimeOf(a);
+        if (rawPct === null) {
+          if (a.workletLocalTimes.some(x => x !== null)) {
+            a.workletLocalTimes = a.workletEffects.map(() => null);
+            report(a);
+          }
+          continue;
+        }
+        const tlSt = timelines.get(a.timeline);
+        const t0 = a.workletEffects[0].timing;
+        const dur0 = t0.duration === 'auto' ? 0 : t0.duration;
+        const act0 = (dur0 === 0 || t0.iterations === 0) ? 0 : dur0 * t0.iterations;
+        const end = Math.max(t0.delay + act0 + t0.endDelay, 0);
+        const range = (tlSt && tlSt.timeRange != null) ? tlSt.timeRange : (end > 0 && end < Infinity ? end : 1000);
+        ct = (rawPct / 100) * range;
+      } else {
+        ct = currentTimeOf(a);
+        if (ct === null) {
+          if (a.workletLocalTimes.some(x => x !== null)) {
+            a.workletLocalTimes = a.workletEffects.map(() => null);
+            report(a);
+          }
+          continue;
+        }
+      }
+      const timingsJson = JSON.stringify(a.workletEffects.map(e => {
+        const t = e.timing;
+        return {
+          delay: t.delay,
+          endDelay: t.endDelay,
+          fill: t.fill === 'auto' ? 'none' : t.fill,
+          iterationStart: t.iterationStart,
+          iterations: t.iterations,
+          duration: t.duration,
+          direction: t.direction,
+          easing: t.easing.text,
+        };
+      }));
+      const res = native.tickWorkletAnimator(a.workletInstanceId, a.workletAnimatorName, a.workletOptionsJson, ct, timingsJson);
+      if (res !== null) {
+        a.workletInstanceId = res[0];
+        a.workletLocalTimes = JSON.parse(res[1]);
+        report(a);
+      }
+    }
+  }
+
   // WebIDL: the attributes and operations of an interface are enumerable properties of its prototype.
   for (const C of [Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent,
-    ScrollTimeline, ViewTimeline, TimelineTrigger, CSSAnimation, CSSTransition]) {
+    ScrollTimeline, ViewTimeline, TimelineTrigger, CSSAnimation, CSSTransition, WorkletAnimation]) {
     for (const key of Reflect.ownKeys(C.prototype)) {
       if (key === 'constructor' || typeof key === 'symbol') continue;
       const d = Object.getOwnPropertyDescriptor(C.prototype, key);
@@ -3242,7 +3389,7 @@
   return {
     Animation, AnimationEffect, KeyframeEffect, AnimationTimeline, DocumentTimeline, AnimationPlaybackEvent,
     ScrollTimeline, ViewTimeline, TimelineTrigger,
-    CSSAnimation, CSSTransition,
+    CSSAnimation, CSSTransition, WorkletAnimation,
     validateEventAnimation(value, transition) {
       if (animations.get(value)?.css !== (transition ? CSS_TRANSITION : CSS_ANIMATION))
         throw new TypeError(transition ? 'Expected a CSSTransition' : 'Expected a CSSAnimation');
@@ -3252,6 +3399,6 @@
       const st = timelines.get(tl);
       return st === undefined ? null : st.scroll ? true : st.origin;
     },
-    animate, elementAnimations, rootAnimations, cssSync, viewRuns, flushDueFinished, timeline: () => documentTimeline,
+    animate, elementAnimations, rootAnimations, cssSync, viewRuns, flushDueFinished, tickWorkletAnimations, timeline: () => documentTimeline,
   };
 })

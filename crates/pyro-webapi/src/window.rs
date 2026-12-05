@@ -1389,6 +1389,10 @@ pub fn css_namespace<'s>(s: &Scope<'s>) -> JsResult<Value<'s>> {
     if let Some(worklet) = crate::layout_worklet::layout_worklet(s, &page)? {
         o.set_atom("layoutWorklet", worklet)?;
     }
+    // CSS Animation Worklet API: `animationWorklet` ([SecureContext]).
+    if let Some(worklet) = crate::animation_worklet::animation_worklet(s, &page)? {
+        o.set_atom("animationWorklet", worklet)?;
+    }
     Ok(o.value())
 }
 

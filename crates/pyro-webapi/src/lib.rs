@@ -105,6 +105,7 @@ pub mod credentialless;
 mod webauthn;
 mod sensors;
 mod idle_detection;
+mod animation_worklet;
 mod paint_worklet;
 mod layout_worklet;
 mod audio_worklet;
