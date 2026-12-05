@@ -7852,7 +7852,10 @@ impl Layout {
         // them (`repeat(auto-fill, …)` counts, implicit tracks, how many tracks a subgrid spans)
         if matches!(name, "grid-template-columns" | "grid-template-rows")
             && (declared.as_deref().is_some_and(|value| value.starts_with("subgrid"))
-                || self.style.computed_display(dom, el).is_some_and(|display| display.ends_with("grid")))
+                || self
+                    .style
+                    .computed_display(dom, el)
+                    .is_some_and(|display| display.ends_with("grid") || display.ends_with("grid-lanes")))
         {
             if let Some(value) = self
                 .synced_geometry_source(dom)
@@ -7868,7 +7871,10 @@ impl Layout {
         if name == "grid-template"
             && declared.as_deref() == Some("none")
             && !self.style.style_overridden()
-            && self.style.computed_display(dom, el).is_some_and(|display| display.ends_with("grid"))
+            && self
+                .style
+                .computed_display(dom, el)
+                .is_some_and(|display| display.ends_with("grid") || display.ends_with("grid-lanes"))
         {
             let rows = self.computed_style_value(dom, el, "grid-template-rows");
             let columns = self.computed_style_value(dom, el, "grid-template-columns");

@@ -26,6 +26,7 @@ use style::values::computed::{GridTemplateAreas, GridTemplateComponent, LengthPe
 use style::values::generics::position::{Inset as GenericInset, PreferredRatio};
 use style::values::resolved;
 use style::values::specified::box_::{DisplayInside, DisplayOutside};
+use style::values::specified::position::GridLanesDirection;
 use style_traits::{CssStringWriter, ParsingMode, ToCss};
 use stylo_taffy::CopyStyleGetters;
 
@@ -676,14 +677,27 @@ impl BaseDocument {
                 }
             }
             "grid-template-columns" | "grid-template-rows"
-                if display.inside() == DisplayInside::Grid =>
+                if matches!(display.inside(), DisplayInside::Grid | DisplayInside::GridLanes) =>
             {
-                if let Some(info) =
-                    node.element_data()
-                        .and_then(|data| match &data.detailed_layout_info {
-                            taffy::DetailedLayoutInfo::Grid(info) => Some(info),
-                            _ => None,
-                        })
+                let resolve_grid_axis = if display.inside() == DisplayInside::Grid {
+                    true
+                } else {
+                    let pos_styles = styles.get_position();
+                    let is_rows = if pos_styles.grid_lanes_direction.contains(GridLanesDirection::ROW) {
+                        true
+                    } else if pos_styles.grid_lanes_direction.contains(GridLanesDirection::COLUMN) {
+                        false
+                    } else {
+                        matches!(pos_styles.grid_template_columns, GridTemplateComponent::None)
+                            && !matches!(pos_styles.grid_template_rows, GridTemplateComponent::None)
+                    };
+                    (property_name == "grid-template-rows") == is_rows
+                };
+                if resolve_grid_axis
+                    && let Some(info) = node.element_data().and_then(|data| match &data.detailed_layout_info {
+                        taffy::DetailedLayoutInfo::Grid(info) => Some(info),
+                        _ => None,
+                    })
                 {
                     return if property_name == "grid-template-columns" {
                         info.grid_template_columns(zoom)
