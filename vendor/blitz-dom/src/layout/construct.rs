@@ -277,14 +277,14 @@ fn push_children_and_pseudos(layout_children: &mut ThinVec<NodeId>, node: &Node)
             scroll_markers::with_box_siblings(node.tree(), node.id, children),
         ));
     }
+    if let Some(picker) = node.picker() {
+        layout_children.push(picker);
+    }
     if let Some(after) = node.after() {
         layout_children.push(after);
     }
     if let Some(picker_icon) = node.picker_icon() {
         layout_children.push(picker_icon);
-    }
-    if let Some(picker) = node.picker() {
-        layout_children.push(picker);
     }
 }
 
@@ -433,14 +433,14 @@ fn push_non_whitespace_children_and_pseudos(layout_children: &mut ThinVec<NodeId
             scroll_markers::with_box_siblings(node.tree(), node.id, children),
         ));
     }
+    if let Some(picker) = node.picker() {
+        layout_children.push(picker);
+    }
     if let Some(after) = node.after() {
         layout_children.push(after);
     }
     if let Some(picker_icon) = node.picker_icon() {
         layout_children.push(picker_icon);
-    }
-    if let Some(picker) = node.picker() {
-        layout_children.push(picker);
     }
 }
 
@@ -528,6 +528,13 @@ fn classify_flow_children(
     } else {
         child_ids.enumerate().collect()
     };
+    let indexed: Vec<(usize, NodeId)> = indexed
+        .into_iter()
+        .flat_map(|(i, id)| {
+            let ib = doc.nodes[id].interest_button();
+            std::iter::once((i, id)).chain(ib.map(|ib_id| (usize::MAX, ib_id)))
+        })
+        .collect();
     for (index, child_id) in indexed {
         let child = &doc.nodes[child_id];
 
@@ -1095,7 +1102,7 @@ fn collect_layout_children_with_wrap(
         });
     }
 
-    if is_base_select_dropdown(&doc.nodes[container_node_id]) && !is_open_base_select(&doc.nodes[container_node_id]) {
+    if is_base_select_dropdown(&doc.nodes[container_node_id]) && doc.nodes[container_node_id].picker().is_none() {
         // pyro: a closed `base-select` drop-down lays out its button box through the normal
         // CSS display path below (`Flex`/`Grid`/`Flow`), using only its invoker button
         // (or `select_label`) and `::picker-icon` / `::before` / `::after`. Clear construction
@@ -1418,6 +1425,7 @@ fn collect_layout_children_with_wrap(
                     .children
                     .iter()
                     .copied()
+                    .flat_map(|c| std::iter::once(c).chain(doc.nodes[c].interest_button()))
                     .chain(container.checkmark())
                     .chain(container.before())
                     .chain(container.after())
@@ -2070,13 +2078,27 @@ fn sync_interest_button(doc: &mut BaseDocument, node_id: NodeId) {
                 Some(block) => doc.stylist.compute_for_declarations::<&Node>(&guards, &style, block),
                 None => style,
             };
-            let pieces = super::counters::plain_content(doc, &style, node_id).unwrap_or_default();
+            let pieces = existing
+                .and_then(|_| doc.interest_button_texts.get(&node_id).cloned())
+                .or_else(|| doc.interest_button_texts.get(&node_id).cloned())
+                .or_else(|| super::counters::plain_content(doc, &style, node_id))
+                .unwrap_or_default();
             Some((style, pieces))
         })
     } else {
         None
     };
     sync_extra_pseudo(doc, node_id, existing, spec, |el, v| el.interest_button = v);
+    if doc.nodes[node_id].interest_button() != existing {
+        if let Some(pid) = doc.nodes[node_id].parent {
+            doc.nodes[pid].insert_damage(ALL_DAMAGE);
+            doc.nodes[pid].mark_damaged();
+        }
+        if let Some(lpid) = doc.nodes[node_id].layout_parent.get() {
+            doc.nodes[lpid].insert_damage(ALL_DAMAGE);
+            doc.nodes[lpid].mark_damaged();
+        }
+    }
 }
 
 /// pyro: syncs `::picker-icon`, `select_label`, and `option::checkmark` for `appearance: base-select`.
@@ -2121,9 +2143,23 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
             .primary_styles()
             .is_some_and(|s| *s.get_box().get_appearance() == style::computed_values::appearance::T::Base);
 
-    // 1. `select::picker-icon`
+    let is_submenu_item = !is_select
+        && doc.nodes[node_id]
+            .element_data()
+            .is_some_and(|el| &*el.name.local == "menuitem")
+        && doc.nodes[node_id].parent.is_some_and(|p| {
+            let pn = &doc.nodes[p];
+            pn.element_data().is_some_and(|el| &*el.name.local == "submenu")
+                && pn.parent.is_some_and(|gp| {
+                    doc.nodes[gp]
+                        .element_data()
+                        .is_some_and(|el| &*el.name.local == "menulist")
+                })
+        });
+
+    // 1. `select::picker-icon` (and `menulist > submenu > menuitem::picker-icon` expand icon)
     let existing_icon = doc.nodes[node_id].picker_icon();
-    let icon_spec = if is_select {
+    let icon_spec = if is_select || is_submenu_item {
         let node = &doc.nodes[node_id];
         let parent_style = node.primary_styles();
         parent_style.and_then(|ps| {
@@ -2220,9 +2256,10 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
     };
     sync_extra_pseudo(doc, node_id, existing_check, check_spec, |el, v| el.checkmark = v);
 
-    // 4. `select::picker(select)` popover when open (`:open`) with `appearance: base-select`.
+    // 4. `select::picker(select)` popover when open (`:open`) or styled visible with `appearance: base-select`.
     let existing_picker = doc.nodes[node_id].picker();
-    let picker_style = if is_open_base_select(&doc.nodes[node_id]) {
+    let picker_open = is_open_base_select(&doc.nodes[node_id]);
+    let picker_style = if is_select {
         let node = &doc.nodes[node_id];
         let parent_style = node.primary_styles();
         parent_style.and_then(|ps| {
@@ -2263,6 +2300,9 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
             if doc.nodes[node_id].flags.contains(NodeFlags::IS_IN_DOCUMENT) {
                 doc.nodes[new_id].flags.insert(NodeFlags::IS_IN_DOCUMENT);
             }
+            if let Some(el) = doc.nodes[node_id].element_data_mut() {
+                el.picker = Some(new_id);
+            }
             doc.note_tracked_style(new_id, &pe_style);
             doc.nodes[new_id].record_out_of_flow(&pe_style);
             let mut element_data = StyloElementData::default();
@@ -2274,9 +2314,8 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
             doc.nodes[new_id].update_layout_styles();
             doc.nodes[new_id].mark_damaged();
             doc.refresh_anchor_state(new_id);
-            doc.top_layer.set(new_id, Some(u32::MAX / 2));
-            if let Some(el) = doc.nodes[node_id].element_data_mut() {
-                el.picker = Some(new_id);
+            if picker_open {
+                doc.top_layer.set(new_id, Some(u32::MAX / 2));
             }
             // Non-invoker children had their construction damage cleared while closed; re-damage them.
             let invoker = base_select_invoker_button(doc, node_id);
@@ -2292,7 +2331,11 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
         }
         (Some(pe_id), Some(pe_style)) => {
             doc.nodes[pe_id].record_out_of_flow(&pe_style);
-            doc.top_layer.set(pe_id, Some(u32::MAX / 2));
+            if picker_open {
+                doc.top_layer.set(pe_id, Some(u32::MAX / 2));
+            } else {
+                doc.top_layer.remove(pe_id);
+            }
             let replaced = {
                 let mut node_styles = doc.nodes[pe_id].try_stylo_element_data_mut().and_then(|s| s.get_mut());
                 let node_styles = node_styles.as_mut().unwrap();
@@ -2631,6 +2674,9 @@ fn collect_complex_layout_children_in(
             }
         } else {
             place_complex_child(doc, out, container_node_id, child_id, hide_whitespace, needs_wrap, at_middle_start, at_middle_end);
+        }
+        if let Some(ib) = doc.nodes[child_id].interest_button() {
+            place_complex_child(doc, out, container_node_id, ib, hide_whitespace, needs_wrap, false, false);
         }
     });
     for id in own.into_iter().filter(|&id| Some(id) != own_first) {

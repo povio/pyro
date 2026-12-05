@@ -233,6 +233,11 @@ impl BaseDocument {
             self.iter_children_mut(node_id, &mut cb);
         }
 
+        let picker = self.nodes[node_id].picker();
+        if let Some(picker_id) = picker {
+            cb(picker_id, self);
+        }
+
         let after = self.nodes[node_id].after();
         self.nodes[node_id].set_pe_by_index(0, None);
         if let Some(after_node_id) = after {
@@ -243,11 +248,6 @@ impl BaseDocument {
         let picker_icon = self.nodes[node_id].picker_icon();
         if let Some(picker_icon_id) = picker_icon {
             cb(picker_icon_id, self);
-        }
-
-        let picker = self.nodes[node_id].picker();
-        if let Some(picker_id) = picker {
-            cb(picker_id, self);
         }
     }
 

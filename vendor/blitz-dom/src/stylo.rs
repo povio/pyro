@@ -4165,6 +4165,9 @@ impl<'dom> DomTraversal<BlitzNode<'dom>> for RecalcStyle<'_> {
                 self.scroll_marker_groups.store(true, std::sync::atomic::Ordering::Relaxed);
             }
 
+            if node.element_data().is_some_and(|el| el.attrs().iter().any(|a| &*a.name.local == "interestfor")) {
+                self.generated_counters.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
             // One empty check for an element without eager pseudo styles.
             if !data.styles.pseudos.is_empty() {
                 use style::selector_parser::PseudoElement;

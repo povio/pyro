@@ -571,20 +571,20 @@ impl LayoutPassState<'_> {
         let handle_minmax_here = styles.get_box().get_position().is_absolutely_positioned()
             || styles.clone_display().outside() == style::values::specified::box_::DisplayOutside::Inline;
         let min_width_calc = handle_minmax_here
-            .then(|| calculation(&position.min_width).map(|lp| (lp, matches!(position.min_width.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(position.min_width.prepared_size(), StyloSize::CalcSizeMaxContent(_)))))
+            .then(|| calculation(&position.min_width).map(|lp| (lp, matches!(position.min_width.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(position.min_width.prepared_size(), StyloSize::CalcSizeMaxContent(_)), matches!(position.min_width.prepared_size(), StyloSize::CalcSizeAuto(_)))))
             .flatten();
         let min_height_calc = handle_minmax_here
-            .then(|| calculation(&position.min_height).map(|lp| (lp, matches!(position.min_height.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(position.min_height.prepared_size(), StyloSize::CalcSizeMaxContent(_)))))
+            .then(|| calculation(&position.min_height).map(|lp| (lp, matches!(position.min_height.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(position.min_height.prepared_size(), StyloSize::CalcSizeMaxContent(_)), matches!(position.min_height.prepared_size(), StyloSize::CalcSizeAuto(_)))))
             .flatten();
         let max_width_calc = handle_minmax_here
             .then(|| match &position.max_width {
-                style::values::computed::MaxSize::Calculation(inner) => calculation(inner).map(|lp| (lp, matches!(inner.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(inner.prepared_size(), StyloSize::CalcSizeMaxContent(_)))),
+                style::values::computed::MaxSize::Calculation(inner) => calculation(inner).map(|lp| (lp, matches!(inner.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(inner.prepared_size(), StyloSize::CalcSizeMaxContent(_)), false)),
                 _ => None,
             })
             .flatten();
         let max_height_calc = handle_minmax_here
             .then(|| match &position.max_height {
-                style::values::computed::MaxSize::Calculation(inner) => calculation(inner).map(|lp| (lp, matches!(inner.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(inner.prepared_size(), StyloSize::CalcSizeMaxContent(_)))),
+                style::values::computed::MaxSize::Calculation(inner) => calculation(inner).map(|lp| (lp, matches!(inner.prepared_size(), StyloSize::CalcSizeMinContent(_)), matches!(inner.prepared_size(), StyloSize::CalcSizeMaxContent(_)), false)),
                 _ => None,
             })
             .flatten();
@@ -636,7 +636,10 @@ impl LayoutPassState<'_> {
                 };
                 self.dispatch_child_layout(node_id, probe, None).size
             };
-            let resolve_w_constraint = |(lp, is_min, is_max): (LengthPercentage, bool, bool), probe_axis: &mut dyn FnMut(AvailableSpace, AvailableSpace, Option<f32>) -> taffy::Size<f32>| {
+            let resolve_w_constraint = |(lp, is_min, is_max, is_auto_min): (LengthPercentage, bool, bool, bool), probe_axis: &mut dyn FnMut(AvailableSpace, AvailableSpace, Option<f32>) -> taffy::Size<f32>| {
+                if is_auto_min {
+                    return apply(&lp, 0.0, box_inset.width, inputs.parent_size.width);
+                }
                 let avail = if is_min { AvailableSpace::MinContent } else if is_max { AvailableSpace::MaxContent } else { inputs.available_space.width };
                 let measured_w = probe_axis(avail, inputs.available_space.height, None).width;
                 apply(&lp, measured_w, box_inset.width, inputs.parent_size.width)
@@ -648,7 +651,10 @@ impl LayoutPassState<'_> {
                 max.width = Some(resolve_w_constraint(spec, &mut probe_axis));
             }
             let effective_w = inputs.known_dimensions.width.maybe_min(max.width).maybe_max(min.width);
-            let resolve_h_constraint = |(lp, is_min, is_max): (LengthPercentage, bool, bool), probe_axis: &mut dyn FnMut(AvailableSpace, AvailableSpace, Option<f32>) -> taffy::Size<f32>| {
+            let resolve_h_constraint = |(lp, is_min, is_max, is_auto_min): (LengthPercentage, bool, bool, bool), probe_axis: &mut dyn FnMut(AvailableSpace, AvailableSpace, Option<f32>) -> taffy::Size<f32>| {
+                if is_auto_min {
+                    return apply(&lp, 0.0, box_inset.height, inputs.parent_size.height);
+                }
                 let avail = if is_min { AvailableSpace::MinContent } else if is_max { AvailableSpace::MaxContent } else { inputs.available_space.height };
                 let measured_h = probe_axis(inputs.available_space.width, avail, effective_w).height;
                 apply(&lp, measured_h, box_inset.height, inputs.parent_size.height)
@@ -1741,7 +1747,7 @@ impl LayoutPassState<'_> {
             let n = &self.nodes[dom_node_id(node_id)];
             n.data
                 .downcast_element()
-                .filter(|el| el.name.local == local_name!("select") && !construct::is_base_select_dropdown(n))
+                .filter(|el| el.name.local == local_name!("select") && !construct::is_base_select(n))
                 .map(|el| {
                 let listbox = construct::select_is_listbox(el);
                 // pyro: a size-contained select is sized as if it had no options (css-contain-2
@@ -4684,7 +4690,8 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
             return false;
         };
         match el.name.local {
-            local_name!("select") | local_name!("textarea") | local_name!("button") => true,
+            local_name!("select") => !construct::is_base_select(self.node_from_id(child_node_id)),
+            local_name!("textarea") | local_name!("button") => true,
             local_name!("input") => !matches!(el.attr(local_name!("type")), Some("hidden")),
             _ => false,
         }

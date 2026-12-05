@@ -520,6 +520,14 @@ impl DocumentMutator<'_> {
 
             self.restyle_for_attribute_change(node_id, &name.local);
             self.restyle_siblings_for_attribute_change(node_id, &name, Some(value));
+            if &*name.local == "interestfor" {
+                self.doc.nodes[node_id].insert_damage(crate::layout::damage::ALL_DAMAGE);
+                self.doc.nodes[node_id].mark_damaged();
+                if let Some(pid) = self.doc.nodes[node_id].parent {
+                    self.doc.nodes[pid].insert_damage(crate::layout::damage::ALL_DAMAGE);
+                    self.doc.nodes[pid].mark_damaged();
+                }
+            }
         }
 
         // pyro: a `<style>`'s `media` is its sheet's media list (`process_style_element`).
@@ -823,6 +831,14 @@ impl DocumentMutator<'_> {
 
             self.restyle_for_attribute_change(node_id, &name.local);
             self.restyle_siblings_for_attribute_change(node_id, &name, None);
+            if &*name.local == "interestfor" {
+                self.doc.nodes[node_id].insert_damage(crate::layout::damage::ALL_DAMAGE);
+                self.doc.nodes[node_id].mark_damaged();
+                if let Some(pid) = self.doc.nodes[node_id].parent {
+                    self.doc.nodes[pid].insert_damage(crate::layout::damage::ALL_DAMAGE);
+                    self.doc.nodes[pid].mark_damaged();
+                }
+            }
         }
 
         // pyro: without its `media`, a `<style>`'s sheet is for all media again.

@@ -31364,7 +31364,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
                  }
                  geom
              }
-@@ -442,160 +1379,527 @@
+@@ -442,160 +1379,533 @@
          let brush = anyrender::Paint::from(brush_override.unwrap_or(deco.color));
  
          // `text-decoration-inset` shortens (or, when negative, extends) the line from the
@@ -31877,7 +31877,13 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +            || (doc.is_quirks_mode()
 +                && node.element_data().is_some_and(|el| el.name.local == blitz_dom::local_name!("table")));
 +        // The DOM parent: a table part's box can be left out of the layout tree (a row group).
-+        let parent = node.parent.or_else(|| node.layout_parent.get());
++        // An `::interest-button` is laid out as a sibling of its originating element, not inside it.
++        let mut parent = node.parent.or_else(|| node.layout_parent.get());
++        if let Some(p) = parent
++            && doc.get_node(p).is_some_and(|pn| pn.interest_button() == Some(id))
++        {
++            parent = doc.get_node(p).and_then(|pn| pn.parent.or_else(|| pn.layout_parent.get()));
++        }
 +        match parent {
 +            Some(parent) if !stops => {
 +                scratch.push(id);
@@ -32019,7 +32025,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
      stack.clear();
      path_scratch.clear();
      deco_boxes.clear();
-@@ -608,152 +1912,1046 @@
+@@ -608,152 +1918,1052 @@
      // for each run, only resolve styles for the nodes newly descended into (popping
      // as we ascend). `path_scratch` is a reusable buffer for the run's node path.
      for line in lines {
@@ -32206,7 +32212,13 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
 +                if node_id == inline_root_id {
 +                    break;
 +                }
-+                walk_id = doc.get_node(node_id).and_then(|node| node.parent);
++                let mut next = doc.get_node(node_id).and_then(|node| node.parent);
++                if let Some(p) = next
++                    && doc.get_node(p).is_some_and(|pn| pn.interest_button() == Some(node_id))
++                {
++                    next = doc.get_node(p).and_then(|pn| pn.parent);
++                }
++                walk_id = next;
 +            }
 +            path_scratch.reverse();
 +            // pyro: on the first line, the `::first-line` box is inside the root, around the rest.
@@ -33177,7 +33189,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
      selection_start: usize,
      selection_end: usize,
  ) {
-@@ -761,12 +2959,54 @@
+@@ -761,12 +2971,54 @@
      let focus = Cursor::from_byte_index(layout, selection_end, Affinity::Downstream);
      let selection = Selection::new(anchor, focus);
  
@@ -33234,7 +33246,7 @@ diff --git a/packages/blitz-paint/src/text.rs b/packages/blitz-paint/src/text.rs
  /// Approximates macOS font smoothing (stem dilation). CoreGraphics dilates each side by an amount
  /// in device pixels that grows with the device ppem up to 0.3px (fitted to Safari's ink at 9-72px
  /// and 1x-3x scale), and keeps dilating at large sizes, so there is no ppem cutoff. glifo applies
-@@ -804,3 +3044,384 @@
+@@ -804,3 +3056,384 @@
      }
      prev.1
  }

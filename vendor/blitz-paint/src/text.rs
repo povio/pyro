@@ -1764,7 +1764,13 @@ fn propagated_decorations(
             || (doc.is_quirks_mode()
                 && node.element_data().is_some_and(|el| el.name.local == blitz_dom::local_name!("table")));
         // The DOM parent: a table part's box can be left out of the layout tree (a row group).
-        let parent = node.parent.or_else(|| node.layout_parent.get());
+        // An `::interest-button` is laid out as a sibling of its originating element, not inside it.
+        let mut parent = node.parent.or_else(|| node.layout_parent.get());
+        if let Some(p) = parent
+            && doc.get_node(p).is_some_and(|pn| pn.interest_button() == Some(id))
+        {
+            parent = doc.get_node(p).and_then(|pn| pn.parent.or_else(|| pn.layout_parent.get()));
+        }
         match parent {
             Some(parent) if !stops => {
                 scratch.push(id);
@@ -2068,7 +2074,13 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                 if node_id == inline_root_id {
                     break;
                 }
-                walk_id = doc.get_node(node_id).and_then(|node| node.parent);
+                let mut next = doc.get_node(node_id).and_then(|node| node.parent);
+                if let Some(p) = next
+                    && doc.get_node(p).is_some_and(|pn| pn.interest_button() == Some(node_id))
+                {
+                    next = doc.get_node(p).and_then(|pn| pn.parent);
+                }
+                walk_id = next;
             }
             path_scratch.reverse();
             // pyro: on the first line, the `::first-line` box is inside the root, around the rest.

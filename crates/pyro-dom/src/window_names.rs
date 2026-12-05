@@ -113,16 +113,13 @@ impl Dom {
 
     fn announce_element_names(&self, i: u32, hook: &std::rc::Rc<dyn Fn(&str)>) {
         let Some(e) = self.n(i).element() else { return };
-        if !document_named_by_name(e) {
-            return;
-        }
-        if let Some(name) = e.attr_local(&markup5ever::local_name!("name")).filter(|v| !v.is_empty()) {
-            hook(name);
-        }
-        if document_named_by_id(e) {
-            if let Some(id) = e.id().filter(|v| !v.is_empty()) {
-                hook(id);
+        if named_by_name(e) {
+            if let Some(name) = e.attr_local(&markup5ever::local_name!("name")).filter(|v| !v.is_empty()) {
+                hook(name);
             }
+        }
+        if let Some(id) = e.id().filter(|v| !v.is_empty()) {
+            hook(id);
         }
     }
 

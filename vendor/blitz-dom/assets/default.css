@@ -284,8 +284,7 @@ select[size]:not([size="0"]):not([size="1"]) {
 }
 
 /* Chromium: `select:-internal-list-box { vertical-align: text-bottom }`. */
-select[multiple],
-select[size]:not([size="0"], [size="1"], [size=""]) {
+select:where([multiple], [size]:not([size="0"], [size="1"], [size=""])) {
     vertical-align: text-bottom;
 }
 
@@ -433,6 +432,10 @@ select {
         content: counter(fake-counter-name, disclosure-open);
         display: block;
         margin-inline-start: auto;
+    }
+
+    select:not(:open)::picker(select) {
+        display: none;
     }
 
     select::picker(select) {
@@ -727,7 +730,8 @@ option:where(select option) {
         background-color: color-mix(in oklab, currentcolor 10%, transparent);
     }
 
-    select:not(:disabled) option:disabled {
+    select:not(:disabled) > option:disabled,
+    select:not(:disabled) optgroup:not(:disabled) > option:disabled {
         color: color-mix(in oklab, currentcolor 50%, transparent);
     }
 
@@ -1631,10 +1635,10 @@ title {
     display: none;
 }
 
-/* pyro: as Chromium's UA sheet, `area` is hidden like the elements above, without
- * `!important` (Gecko's), so a page can show it (`area { display: block }`). */
+/* pyro: `area` is `display: inline` (0x0 void element unless styled or given pseudo-elements;
+ * WPT html/semantics/interestfor `interestfor-pseudo-element-appearance`). */
 area {
-    display: none;
+    display: inline;
 }
 
 iframe:fullscreen {
@@ -2038,7 +2042,7 @@ button[interestfor] {
 }
 
 [interestfor]::interest-button {
-    display: none;
+    display: inline-block;
     vertical-align: middle;
     color: inherit;
     background-color: transparent;
@@ -2115,6 +2119,12 @@ menulist menuitem {
 
 menuitem a {
     display: none;
+}
+
+menulist > submenu > menuitem::picker-icon {
+    content: counter(fake-counter-name, disclosure-closed);
+    display: block;
+    margin-inline-start: auto;
 }
 
 /* pyro: MathML Core's user agent rules for fractions (MathML Core Appendix A; Chromium's

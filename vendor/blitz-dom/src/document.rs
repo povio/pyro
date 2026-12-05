@@ -893,6 +893,9 @@ pub struct BaseDocument {
     /// pyro: the generated text of each element's `::after` and `::before` with counters and
     /// quotes evaluated (`layout::counters`), while `generated_counters`.
     pub(crate) generated_text: HashMap<NodeId, crate::layout::counters::GeneratedText>,
+    /// pyro: the generated text of each `[interestfor]::interest-button` with counters and quotes
+    /// evaluated (`layout::counters`), keyed by originating element.
+    pub(crate) interest_button_texts: HashMap<NodeId, Vec<crate::layout::counters::Piece>>,
     /// pyro: a style change or a child list change since the last evaluation can have changed
     /// counters or quotes (`layout::counters`).
     pub(crate) counters_dirty: bool,
@@ -1259,6 +1262,7 @@ impl BaseDocument {
             scroll_snap_styles: false,
             scroll_initial_target_styles: false,
             generated_text: HashMap::new(),
+            interest_button_texts: HashMap::new(),
             counters_dirty: true,
             marker_counters: false,
             marker_counters_pending: false,
