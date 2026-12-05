@@ -764,10 +764,145 @@ fn compatibility_mode(user_agent: &str) -> CompatibilityMode {
     }
 }
 
+const NAMED_PROPERTIES_FALLBACK_JS: &str = r#"((doc, resolve) => {
+  const g = globalThis;
+  const getProto = Object.getPrototypeOf;
+  const getDesc = Object.getOwnPropertyDescriptor;
+  const defineProp = Object.defineProperty;
+  const deleteProp = Reflect.deleteProperty;
+  const proto = getProto(g);
+  const tag = proto && getDesc(proto, Symbol.toStringTag);
+  if (tag && tag.value === 'WindowProperties') return;
+  const wp = g.Window && g.Window.prototype && getProto(g.Window.prototype);
+  const wpTag = wp && getDesc(wp, Symbol.toStringTag);
+  if (wpTag && wpTag.value === 'WindowProperties') return;
+
+  const ownGetters = new WeakSet();
+  const NAMED_TAGS = new Set(['EMBED', 'FORM', 'FRAME', 'IFRAME', 'IMG', 'OBJECT']);
+
+  const syncName = (name) => {
+    if (!name) return;
+    const desc = getDesc(g, name);
+    const val = resolve(name);
+    if (val === undefined) {
+      if (desc && desc.get && ownGetters.has(desc.get)) {
+        deleteProp(g, name);
+      }
+      return;
+    }
+    if (desc || (name in g)) {
+      return;
+    }
+    const get = () => {
+      const current = resolve(name);
+      if (current === undefined) {
+        const d = getDesc(g, name);
+        if (d && d.get === get) deleteProp(g, name);
+      }
+      return current;
+    };
+    const set = (v) => {
+      defineProp(g, name, { value: v, writable: true, enumerable: true, configurable: true });
+    };
+    ownGetters.add(get);
+    try {
+      defineProp(g, name, { get, set, enumerable: false, configurable: true });
+    } catch (_) {}
+  };
+
+  const collectNames = (node, out) => {
+    if (!node || node.nodeType !== 1) return;
+    const id = node.getAttribute('id');
+    if (id) out.add(id);
+    if (NAMED_TAGS.has(node.tagName)) {
+      const nm = node.getAttribute('name');
+      if (nm) out.add(nm);
+    }
+    let child = node.firstElementChild;
+    while (child) {
+      collectNames(child, out);
+      child = child.nextElementSibling;
+    }
+  };
+
+  const mo = new MutationObserver((records) => {
+    const names = new Set();
+    for (let i = 0; i < records.length; i++) {
+      const r = records[i];
+      if (r.type === 'attributes') {
+        if (r.oldValue) names.add(r.oldValue);
+        if (r.target && r.target.nodeType === 1) {
+          const cur = r.target.getAttribute(r.attributeName);
+          if (cur) names.add(cur);
+        }
+      } else if (r.type === 'childList') {
+        for (let j = 0; j < r.addedNodes.length; j++) {
+          collectNames(r.addedNodes[j], names);
+        }
+        for (let j = 0; j < r.removedNodes.length; j++) {
+          collectNames(r.removedNodes[j], names);
+        }
+      }
+    }
+    names.forEach(syncName);
+  });
+
+  mo.observe(doc, {
+    subtree: true,
+    childList: true,
+    attributes: true,
+    attributeFilter: ['id', 'name'],
+    attributeOldValue: true,
+  });
+
+  if (doc.documentElement) {
+    const initial = new Set();
+    collectNames(doc.documentElement, initial);
+    initial.forEach(syncName);
+  }
+})"#;
+
+/// Fallback for engines without `WindowProperties` in the global prototype chain
+/// (e.g. unpatched system JavaScriptCore): tracks `id` and qualifying `name`
+/// attributes via `MutationObserver` and exposes them as configurable,
+/// non-enumerable accessors on `globalThis` without shadowing JS globals or
+/// prototype members.
+fn install_named_properties_fallback(s: &Scope<'_>) -> JsResult<()> {
+    if pyro_js::Realm::can_set_global_chain() {
+        return Ok(());
+    }
+    let Ok(page) = crate::target::page_of(s) else {
+        return Ok(());
+    };
+    if page.is_disposed() {
+        return Ok(());
+    }
+    let doc = crate::node::wrap_node(s, &page, page.document())?;
+    let resolve_page = page.clone();
+    let resolve_fn = s.function("resolveWindowNamed", move |s, _this, args| {
+        if resolve_page.is_disposed() || args.len() == 0 {
+            return Ok(s.undefined());
+        }
+        let name = crate::util::dom_string(args.get(0))?;
+        let resolved = pyro_js::NamedProperties::resolve(&WindowNamedProperties(resolve_page.clone()), s, &name)?;
+        Ok(resolved.unwrap_or_else(|| s.undefined()))
+    })?;
+    let setup = s.eval(
+        NAMED_PROPERTIES_FALLBACK_JS,
+        Some("pyro://internal/window_named_properties.js"),
+        1,
+    )?;
+    if let Some(setup_fn) = setup.as_object() {
+        setup_fn.call(None, &[doc.value(), resolve_fn.value()])?;
+    }
+    Ok(())
+}
+
 /// Removes the Gecko-mode-only members (`taintEnabled()`, `oscpu`) from a window whose user agent is in
 /// Chrome or WebKit mode, so `'oscpu' in navigator` is false there. Run when the realm is set up, so a user
 /// agent override (CDP `Emulation.setUserAgentOverride`) applies to the documents loaded after it.
 pub(crate) fn apply_compatibility_mode(s: &Scope<'_>, page: &PageDom) -> JsResult<()> {
+    install_named_properties_fallback(s)?;
     if compatibility_mode(&user_agent(page)) == CompatibilityMode::Gecko {
         return Ok(());
     }
