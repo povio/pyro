@@ -3324,7 +3324,8 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                     .collapse_with_set(bottom_margin_set);
                 y_offset_for_absolute = committed_y_offset + item_layout.size.height + y_margin_offset;
             } else {
-                committed_y_offset = location.y - inset_offset.y + item_layout.size.height;
+                let overflow_trim = tree.block_child_overflow_trim(item.node_id);
+                committed_y_offset = location.y - inset_offset.y + (item_layout.size.height - overflow_trim).max(0.0);
                 last_solid_item_bottom = Some(committed_y_offset);
                 // A self-collapsing item with clearance is not collapsed through (its margins do not collapse
                 // with margins of preceding siblings), but its top and bottom margins still collapse with each

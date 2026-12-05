@@ -272,6 +272,7 @@ pub(crate) struct LayoutPassState<'doc> {
     spanner_border_heights: std::collections::HashMap<NodeId, (f32, f32)>,
     column_space_used: std::collections::HashMap<crate::NodeId, f32>,
     column_expansion: std::collections::HashMap<crate::NodeId, f32>,
+    parallel_monolithic_trims: std::collections::HashMap<crate::NodeId, f32>,
     pub(crate) line_shifts: std::collections::HashMap<crate::NodeId, Vec<f32>>,
     flex_line_lengths: std::collections::HashMap<crate::NodeId, Vec<usize>>,
     /// pyro: how many multi-column strips are being laid out (`block_container_is_fragmented`).
@@ -361,6 +362,7 @@ impl<'doc> LayoutPassState<'doc> {
             spanner_border_heights: std::collections::HashMap::new(),
             column_space_used: std::collections::HashMap::new(),
             column_expansion: std::collections::HashMap::new(),
+            parallel_monolithic_trims: std::collections::HashMap::new(),
             line_shifts: std::collections::HashMap::new(),
             flex_line_lengths: std::collections::HashMap::new(),
             multicol_strip_depth: 0,
@@ -4771,6 +4773,13 @@ impl taffy::LayoutBlockContainer for LayoutPassState<'_> {
 
     fn block_child_min_top(&self, child_node_id: NodeId) -> Option<f32> {
         self.child_min_top(child_node_id)
+    }
+
+    fn block_child_overflow_trim(&self, child_node_id: NodeId) -> f32 {
+        if self.multicol_strip_depth == 0 || self.parallel_monolithic_trims.is_empty() {
+            return 0.0;
+        }
+        self.parallel_monolithic_trims.get(&dom_node_id(child_node_id)).copied().unwrap_or(0.0)
     }
 
     fn block_child_clears_floats(&self, child_node_id: NodeId) -> bool {
