@@ -1,5 +1,5 @@
 diff --git a/src/compute/block.rs b/src/compute/block.rs
-index 3cd3e713..8ecc57bd 100644
+index 3cd3e713..f783f5a1 100644
 --- a/src/compute/block.rs
 +++ b/src/compute/block.rs
 @@ -6,8 +6,8 @@ use crate::style::{
@@ -1774,9 +1774,8 @@ index 3cd3e713..8ecc57bd 100644
 +    // through, and whether there is one.
 +    let mut last_solid_item_bottom: Option<f32> = None;
 +    let mut has_in_flow_box = false;
- 
-     #[cfg(feature = "float_layout")]
--    let mut has_active_floats = block_ctx.has_active_floats(committed_y_offset);
++
++    #[cfg(feature = "float_layout")]
 +    {
 +        let cb_w = (container_outer_width - resolved_border.horizontal_axis_sum()).max(0.0);
 +        let cb_h = container_percentage_resolution_height;
@@ -1824,8 +1823,9 @@ index 3cd3e713..8ecc57bd 100644
 +            }
 +        }
 +    }
-+
-+    #[cfg(feature = "float_layout")]
+ 
+     #[cfg(feature = "float_layout")]
+-    let mut has_active_floats = block_ctx.has_active_floats(committed_y_offset);
 +    let mut has_active_floats = block_ctx.has_active_floats(committed_y_offset) || block_ctx.has_exclusions();
      #[cfg(not(feature = "float_layout"))]
      let has_active_floats = false;
@@ -2083,8 +2083,7 @@ index 3cd3e713..8ecc57bd 100644
 +                            if width.max(item.padding_border_sum.width) > slot.border_width + FIT_TOLERANCE {
 +                                slot_segment = Some(segment_id);
 +                                continue;
-                             }
--                            slot_segment = Some(segment_id);
++                            }
 +                            // pyro: a container query container in a slot of another width than it was
 +                            // styled at takes the slot for now: it is styled at the slot's width, and
 +                            // placed again from here (css-contain-3 § 2.1; the queries may change what
@@ -2116,7 +2115,8 @@ index 3cd3e713..8ecc57bd 100644
 +                                    height_retries += 1;
 +                                    continue;
 +                                }
-+                            }
+                             }
+-                            slot_segment = Some(segment_id);
 +                            break slot;
                          };
  
@@ -2134,16 +2134,34 @@ index 3cd3e713..8ecc57bd 100644
              #[cfg(feature = "float_layout")]
              let clear_pos = clear_threshold.unwrap_or(f32::NEG_INFINITY);
              #[cfg(not(feature = "float_layout"))]
-@@ -1603,6 +2908,8 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1601,8 +2906,15 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+                 // the preceding margins (the child's own collapsed-through margins are not yet known).
+                 let estimated_y = committed_y_offset
                      + active_collapsible_margin_set.collapse_with_margin(item_non_auto_margin.top).resolve();
-                 let mut child_block_ctx = block_ctx.sub_context(estimated_y.max(clear_pos), insets);
+-                let mut child_block_ctx = block_ctx.sub_context(estimated_y.max(clear_pos), insets);
++                let child_y_offset = estimated_y.max(clear_pos);
++                #[cfg(feature = "float_layout")]
++                let float_mark = block_ctx.float_mark();
++                #[cfg(feature = "float_layout")]
++                let float_snapshot = block_ctx.float_snapshot();
++                let mut child_block_ctx = block_ctx.sub_context(child_y_offset, insets);
                  let output = tree.compute_block_child_layout(item.node_id, inputs, Some(&mut child_block_ctx));
 +                item.trim_relayout = (margin_trim.end && inputs.run_mode == RunMode::PerformLayout)
-+                    .then_some((inputs, estimated_y.max(clear_pos), insets));
++                    .then_some((inputs, child_y_offset, insets));
  
                  // Extract float contribution from child block context
                  #[cfg(feature = "float_layout")]
-@@ -1621,8 +2928,57 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1614,15 +2926,65 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+                     block_ctx.merge_adjoining_floats(child_top_adjoining_floats);
+                 }
+ 
+-                output
++                (output, Some((inputs, insets, child_y_offset, float_mark, float_snapshot)))
+             } else {
+-                tree.compute_child_layout(item.node_id, inputs)
++                (tree.compute_child_layout(item.node_id, inputs), None)
+             };
++            let (mut item_layout, same_bfc_state) = item_layout;
              item.oof_candidates = item_layout.oof_candidates.take();
              let final_size = item_layout.size;
  
@@ -2203,7 +2221,7 @@ index 3cd3e713..8ecc57bd 100644
  
              // Expand auto margins to fill available space
              // Note: Vertical auto-margins for relatively positioned block items simply resolve to 0.
-@@ -1644,7 +3000,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1644,7 +3006,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
              };
  
              // Resolve item inset
@@ -2212,7 +2230,7 @@ index 3cd3e713..8ecc57bd 100644
  
              // Set y_margin_offset (same bfc child)
              if item.is_in_same_bfc
-@@ -1674,7 +3030,6 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1674,7 +3036,6 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                      // adjoining the margin-collapse strut that the item's top margin would collapse into:
                      // if the margins were allowed to collapse they would pull the float down with the item,
                      // so clearance is inserted to separate the two, placing the item just below the float.
@@ -2220,7 +2238,31 @@ index 3cd3e713..8ecc57bd 100644
                      if forced_clearance || hypothetical_y < threshold {
                          has_clearance = true;
                          // Clearance stops the item's top margin collapsing with preceding margins. If those
-@@ -1791,7 +3146,11 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1759,10 +3120,19 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+             // Floats within the child are positioned relative to the child's border-top, so the
+             // child's (margin-collapsed) position, rather than its relative offset, is added.
+             #[cfg(feature = "float_layout")]
+-            if item.is_in_same_bfc {
+-                block_ctx.add_child_floated_content_height_contribution(
+-                    location.y - inset_offset.y + child_float_contribution,
+-                );
++            if let Some((inputs, insets, child_y_offset, float_mark, float_snapshot)) = same_bfc_state {
++                let actual_y = location.y - inset_offset.y;
++                if (actual_y - child_y_offset).abs() > 0.01 && block_ctx.float_mark() != float_mark {
++                    block_ctx.restore_floats(&float_snapshot);
++                    let mut child_block_ctx = block_ctx.sub_context(actual_y, insets);
++                    item_layout = tree.compute_block_child_layout(item.node_id, inputs, Some(&mut child_block_ctx));
++                    item.trim_relayout =
++                        (margin_trim.end && inputs.run_mode == RunMode::PerformLayout).then_some((inputs, actual_y, insets));
++                    child_float_contribution = child_block_ctx.floated_content_height_contribution();
++                    let child_top_adjoining_floats = child_block_ctx.top_adjoining_floats();
++                    block_ctx.merge_adjoining_floats(child_top_adjoining_floats);
++                }
++                block_ctx.add_child_floated_content_height_contribution(actual_y + child_float_contribution);
+             }
+ 
+             // Apply alignment. `justify-self` aligns the item's margin box within its alignment
+@@ -1791,7 +3161,11 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                  };
                  let align_to_end = match keyword {
                      AlignItemsKeyword::Center => None,
@@ -2233,7 +2275,7 @@ index 3cd3e713..8ecc57bd 100644
                      _ => Some(false),
                  };
                  let offset = match align_to_end {
-@@ -1821,10 +3180,61 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1821,10 +3195,61 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
  
              // A block container's first baseline is the first baseline of its first in-flow child
              // that has one. The child's relative offset does not affect it.
@@ -2296,7 +2338,7 @@ index 3cd3e713..8ecc57bd 100644
              }
  
              // Used auto margins include float-avoidance offsets, unlike the alignment margins above.
-@@ -1845,6 +3255,13 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1845,6 +3270,13 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
                  margin
              };
  
@@ -2310,15 +2352,18 @@ index 3cd3e713..8ecc57bd 100644
              // Defer `set_unrounded_layout` to the post-loop pass in `compute_inner` so that
              // `align-content` can shift `location.y` before the layout is committed to the tree.
              item.final_layout = Some(Layout {
-@@ -1908,6 +3325,7 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1907,7 +3339,9 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+                     .collapse_with_set(bottom_margin_set);
                  y_offset_for_absolute = committed_y_offset + item_layout.size.height + y_margin_offset;
              } else {
-                 committed_y_offset = location.y - inset_offset.y + item_layout.size.height;
+-                committed_y_offset = location.y - inset_offset.y + item_layout.size.height;
++                let overflow_trim = tree.block_child_overflow_trim(item.node_id);
++                committed_y_offset = location.y - inset_offset.y + (item_layout.size.height - overflow_trim).max(0.0);
 +                last_solid_item_bottom = Some(committed_y_offset);
                  // A self-collapsing item with clearance is not collapsed through (its margins do not collapse
                  // with margins of preceding siblings), but its top and bottom margins still collapse with each
                  // other and with the margins of following siblings.
-@@ -1931,6 +3349,52 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1931,6 +3365,52 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
          }
      }
  
@@ -2371,7 +2416,7 @@ index 3cd3e713..8ecc57bd 100644
      // The margins of a self-collapsing element with clearance do not collapse with the bottom
      // margin of the parent block: they extend the parent's content height instead of escaping it
      let last_child_bottom_margin_set =
-@@ -1947,5 +3411,5 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
+@@ -1947,5 +3427,5 @@ fn perform_final_layout_on_in_flow_children<Tree: LayoutBlockContainer>(
  
      committed_y_offset += resolved_content_box_inset.bottom + bottom_y_margin_offset;
      let content_height = f32_max(0.0, committed_y_offset);
@@ -15694,7 +15739,7 @@ index 983e40d2..c61cca9e 100644
      }
  }
 diff --git a/src/tree/traits.rs b/src/tree/traits.rs
-index 7d4adf22..34bb2af9 100644
+index 7d4adf22..2a22f59a 100644
 --- a/src/tree/traits.rs
 +++ b/src/tree/traits.rs
 @@ -188,6 +188,35 @@ pub trait LayoutPartialTree: TraversePartialTree {
@@ -15990,7 +16035,7 @@ index 7d4adf22..34bb2af9 100644
  }
  
  #[cfg(feature = "block_layout")]
-@@ -373,6 +598,170 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
+@@ -373,6 +598,178 @@ pub trait LayoutBlockContainer: LayoutPartialTree {
      /// Interpreted in the container's axes (see [`LayoutPartialTree::get_core_container_style`]).
      fn get_block_child_style(&self, child_node_id: NodeId) -> Self::BlockItemStyle<'_>;
  
@@ -16030,6 +16075,14 @@ index 7d4adf22..34bb2af9 100644
 +    fn block_child_min_top(&self, child_node_id: NodeId) -> Option<f32> {
 +        let _ = child_node_id;
 +        None
++    }
++
++    /// pyro: vertical overflow of a monolithic block child past its column end in a parallel
++    /// fragmentainer row, so subsequent siblings begin in the next column rather than past the
++    /// overflow (CSS Break 3).
++    fn block_child_overflow_trim(&self, child_node_id: NodeId) -> f32 {
++        let _ = child_node_id;
++        0.0
 +    }
 +
 +    /// pyro: whether a block-level child clears every float before it whatever its `clear` (a
@@ -16161,7 +16214,7 @@ index 7d4adf22..34bb2af9 100644
      /// Compute the specified node's size or full layout given the specified constraints
      #[cfg(feature = "block_layout")]
      fn compute_block_child_layout(
-@@ -403,6 +792,32 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -403,6 +800,32 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
          sizing_mode: SizingMode,
          axis: AbsoluteAxis,
          vertical_margins_are_collapsible: Line<bool>,
@@ -16194,7 +16247,7 @@ index 7d4adf22..34bb2af9 100644
      ) -> f32 {
          self.compute_child_layout(
              node_id,
-@@ -415,6 +830,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -415,6 +838,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                  axis: axis.into(),
                  run_mode: RunMode::ComputeSize,
                  vertical_margins_are_collapsible,
@@ -16202,7 +16255,7 @@ index 7d4adf22..34bb2af9 100644
              },
          )
          .size
-@@ -444,6 +860,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -444,6 +868,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                  axis: RequestedAxis::Both,
                  run_mode: RunMode::ComputeSize,
                  vertical_margins_are_collapsible,
@@ -16210,7 +16263,7 @@ index 7d4adf22..34bb2af9 100644
              },
          )
          .size
-@@ -459,6 +876,30 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -459,6 +884,30 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
          available_space: Size<AvailableSpace>,
          sizing_mode: SizingMode,
          vertical_margins_are_collapsible: Line<bool>,
@@ -16241,7 +16294,7 @@ index 7d4adf22..34bb2af9 100644
      ) -> LayoutOutput {
          self.compute_child_layout(
              node_id,
-@@ -471,6 +912,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
+@@ -471,6 +920,7 @@ pub(crate) trait LayoutPartialTreeExt: LayoutPartialTree {
                  axis: RequestedAxis::Both,
                  run_mode: RunMode::PerformLayout,
                  vertical_margins_are_collapsible,

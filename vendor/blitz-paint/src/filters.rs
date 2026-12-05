@@ -68,6 +68,7 @@ pub(crate) fn holds_unreadable_frame(dom: &BaseDocument, node_id: blitz_dom::Nod
                     }
                 }
             }
+            marked.extend(dom.unreadable_transition_nodes(|id| marked.contains(&id)));
             marked
         });
         marked.contains(&node_id)

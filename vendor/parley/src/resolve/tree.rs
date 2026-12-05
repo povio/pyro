@@ -81,6 +81,10 @@ pub(crate) struct TreeStyleBuilder<B: Brush> {
     /// pyro: span start and end edges (indices into the context's inline boxes) pushed while white space
     /// was pending. That white space is inside their spans: when it is kept, they move behind it.
     deferred_edges: Vec<usize>,
+    /// pyro: out-of-flow boxes pushed while white space was pending. Moved behind the white space
+    /// when non-whitespace content follows (WPT `line-breaking-019`), or kept before it when
+    /// collapsible whitespace follows (`out-of-flow-in-multicolumn-057`).
+    deferred_oof: Vec<usize>,
     /// pyro: the moves of [`Self::deferred_edges`]: inline box index and its new text index.
     edge_moves: Vec<(usize, usize)>,
     /// pyro: bidi formatting characters pushed while white space was pending, with their style
@@ -105,6 +109,7 @@ impl<B: Brush> Default for TreeStyleBuilder<B> {
             discard_leading_whitespace: false,
             last_item_is_inline_box: false,
             deferred_edges: Vec::new(),
+            deferred_oof: Vec::new(),
             edge_moves: Vec::new(),
             deferred_controls: Vec::new(),
             has_content: false,
@@ -137,6 +142,7 @@ impl<B: Brush> TreeStyleBuilder<B> {
         self.pending_whitespace = None;
         self.last_item_is_inline_box = false;
         self.deferred_edges.clear();
+        self.deferred_oof.clear();
         self.edge_moves.clear();
         self.deferred_controls.clear();
         self.has_content = false;
@@ -172,6 +178,12 @@ impl<B: Brush> TreeStyleBuilder<B> {
     pub(crate) fn pushed_span_edge(&mut self, box_index: usize) {
         if self.pending_whitespace.is_some() {
             self.deferred_edges.push(box_index);
+        }
+    }
+
+    pub(crate) fn pushed_oof_box(&mut self, box_index: usize) {
+        if self.pending_whitespace.is_some() {
+            self.deferred_oof.push(box_index);
         }
     }
 
@@ -212,6 +224,8 @@ impl<B: Brush> TreeStyleBuilder<B> {
                         continue;
                     }
                     if whitespace_len > 0 {
+                        // Collapsible whitespace after an out-of-flow box keeps the box before the space.
+                        self.deferred_oof.clear();
                         // The collapsed space is attributed to the span the whitespace sequence
                         // started in, but is a wrap opportunity if any of the spans it collapses
                         // whitespace from allows wrapping.
@@ -307,6 +321,7 @@ impl<B: Brush> TreeStyleBuilder<B> {
             || (ends_with_segment_break(&self.text) && !self.last_item_is_inline_box)
         {
             self.deferred_edges.clear();
+            self.deferred_oof.clear();
             self.commit_deferred_controls();
             return;
         }
@@ -321,8 +336,12 @@ impl<B: Brush> TreeStyleBuilder<B> {
         self.commit_styled_text(style_index, space);
         // pyro: the kept space is inside the spans whose end edges followed it.
         let end = self.text.len();
-        self.edge_moves
-            .extend(self.deferred_edges.drain(..).map(|index| (index, end)));
+        self.edge_moves.extend(
+            self.deferred_edges
+                .drain(..)
+                .chain(self.deferred_oof.drain(..))
+                .map(|index| (index, end)),
+        );
         self.commit_deferred_controls();
     }
 
@@ -346,6 +365,7 @@ impl<B: Brush> TreeStyleBuilder<B> {
     fn drop_pending_whitespace(&mut self) {
         self.pending_whitespace = None;
         self.deferred_edges.clear();
+        self.deferred_oof.clear();
         self.commit_deferred_controls();
     }
 

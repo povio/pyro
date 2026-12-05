@@ -806,6 +806,17 @@ impl malloc_size_of::MallocSizeOf for HasSlottedArgument {
     }
 }
 
+/// Argument to `:link-to(...)`.
+#[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
+pub enum LinkToArgument {
+    /// `--location-name`
+    Name(AtomIdent),
+    /// `url-pattern("...")`
+    UrlPattern(Box<str>),
+    /// `url(...)`
+    Url(Box<str>),
+}
+
 /// A non tree-structural pseudo-class.
 /// See https://drafts.csswg.org/selectors-4/#structural-pseudos
 #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
@@ -837,6 +848,8 @@ pub enum NonTSPseudoClass {
     Indeterminate,
     Invalid,
     Lang(Lang),
+    /// `:link-to(...)`
+    LinkTo(LinkToArgument),
     Link,
     Modal,
     MozInert,
@@ -961,6 +974,23 @@ impl ToCss for NonTSPseudoClass {
             }
             return dest.write_char(')');
         }
+        if let LinkTo(ref arg) = *self {
+            dest.write_str(":link-to(")?;
+            match arg {
+                LinkToArgument::Name(ident) => ident.to_css(dest)?,
+                LinkToArgument::UrlPattern(pat) => {
+                    dest.write_str("url-pattern(")?;
+                    cssparser::serialize_string(pat, dest)?;
+                    dest.write_char(')')?;
+                },
+                LinkToArgument::Url(u) => {
+                    dest.write_str("url(")?;
+                    cssparser::serialize_string(u, dest)?;
+                    dest.write_char(')')?;
+                },
+            }
+            return dest.write_char(')');
+        }
         if let HasSlotted(ref argument) = *self {
             dest.write_str(":has-slotted")?;
             if let Some(argument) = argument {
@@ -1042,7 +1072,7 @@ impl ToCss for NonTSPseudoClass {
             Self::Valid => ":valid",
             Self::Visited => ":visited",
             Self::AnimatedImage => ":animated-image",
-            Self::Lang(_) | Self::Dir(_) | Self::HasSlotted(_) | Self::Heading(_) | Self::ActiveViewTransitionType(_) => unreachable!(),
+            Self::Lang(_) | Self::LinkTo(_) | Self::Dir(_) | Self::HasSlotted(_) | Self::Heading(_) | Self::ActiveViewTransitionType(_) => unreachable!(),
         })
     }
 }
@@ -1104,6 +1134,7 @@ impl NonTSPseudoClass {
             | Self::ScrollbarVertical
             | Self::ScrollbarHorizontal
             | Self::Lang(_)
+            | Self::LinkTo(_)
             | Self::Dir(_)
             | Self::HasSlotted(_)
             | Self::Heading(_)
@@ -1148,6 +1179,9 @@ pub struct ExtraMatchingData<'a> {
     /// size container queries skip the originating element (CSS Conditional 5 § 3.3) and look at
     /// its ancestors (the root element has none and is its own container).
     pub skip_originating_container: bool,
+
+    /// `@location` cascade data for matching `:link-to(--name)`.
+    pub cascade_data: Option<&'a crate::stylist::DocumentCascadeData>,
 }
 
 impl ::selectors::SelectorImpl for SelectorImpl {
@@ -1305,6 +1339,29 @@ impl<'a, 'i> ::selectors::Parser<'i> for SelectorParser<'a> {
                     Ok(p.expect_ident_or_string()?.as_ref().to_owned())
                 })?;
                 NonTSPseudoClass::Lang(ranges.join(",").into())
+            },
+            "link-to" => {
+                let arg = if let Ok(id) = parser.try_parse(|p| -> Result<AtomIdent, ParseError> {
+                    let ident = p.expect_ident()?;
+                    if !ident.starts_with("--") {
+                        return Err(ParseError::custom(
+                            SelectorParseErrorKind::UnexpectedIdent,
+                        ));
+                    }
+                    Ok(AtomIdent::from(&**ident))
+                }) {
+                    LinkToArgument::Name(id)
+                } else if parser
+                    .try_parse(|p| p.expect_function_matching("url-pattern"))
+                    .is_ok()
+                {
+                    let pat = parser.parse_nested_block(|p| Ok(p.expect_string()?.as_ref().to_owned()))?;
+                    LinkToArgument::UrlPattern(pat.into_boxed_str())
+                } else {
+                    let u = parser.expect_url()?;
+                    LinkToArgument::Url(u.as_ref().to_owned().into_boxed_str())
+                };
+                NonTSPseudoClass::LinkTo(arg)
             },
             "state" => {
                 let result = AtomIdent::from(parser.expect_ident()?.as_ref());
@@ -1674,6 +1731,11 @@ impl ElementSnapshot for ServoElementSnapshot {
     fn lang_attr(&self) -> Option<SelectorAttrValue> {
         self.get_attr(&ns!(xml), &local_name!("lang"))
             .or_else(|| self.get_attr(&ns!(), &local_name!("lang")))
+            .map(|v| SelectorAttrValue::from(v as &str))
+    }
+
+    fn href_attr(&self) -> Option<SelectorAttrValue> {
+        self.get_attr(&ns!(), &local_name!("href"))
             .map(|v| SelectorAttrValue::from(v as &str))
     }
 

@@ -2403,10 +2403,12 @@
  
      fn new(
          script: Script,
-@@ -281,6 +356,27 @@
+@@ -279,6 +354,27 @@
+                 | (is_emoji_modifier as u16) << Self::EMOJI_MODIFIER_SHIFT
+                 | (is_emoji_modifier_base as u16) << Self::EMOJI_MODIFIER_BASE_SHIFT,
          }
-     }
- 
++    }
++
 +    /// pyro: sets whether there is a soft wrap opportunity before the character.
 +    #[inline(always)]
 +    fn set_soft_wrap_opportunity(&mut self, value: bool) {
@@ -2426,25 +2428,23 @@
 +    #[inline(always)]
 +    pub fn is_phrase_fallback(self) -> bool {
 +        self.flags & Self::PHRASE_FALLBACK_MASK != 0
-+    }
-+
+     }
+ 
      /// Whether this character is a variation selector.
-     #[inline(always)]
-     pub fn is_variation_selector(self) -> bool {
-@@ -636,6 +732,13 @@
+@@ -634,6 +730,13 @@
+         .line_break
+         .iter()
          .filter(|(_, config)| config.line_break == LineBreak::Anywhere)
-         .map(|(range, _)| range)
-         .peekable();
++        .map(|(range, _)| range)
++        .peekable();
 +    // pyro: the `word-break: break-all` ranges.
 +    let mut break_all_iter = options
 +        .line_break
 +        .iter()
 +        .filter(|(_, config)| config.word_break == WordBreak::BreakAll && config.line_break != LineBreak::Anywhere)
-+        .map(|(range, _)| range)
-+        .peekable();
+         .map(|(range, _)| range)
+         .peekable();
      let boundary_iter = text.char_indices().map(|(byte_pos, ch)| {
-         // advance any stale word boundary positions
-         while let Some(&w) = wb_iter.peek() {
 @@ -709,7 +812,7 @@
          prev_is_break_space = break_spaces_iter
              .peek()
@@ -2508,7 +2508,7 @@
              };
              // Consumers can override soft wrap opportunities, except around a mandatory
              // break.
-@@ -808,21 +943,313 @@
+@@ -808,21 +943,318 @@
          ));
      }
  
@@ -2562,12 +2562,17 @@
 +        analysis.object_levels.clear();
 +        analysis.paragraph_levels.clear();
 +        let mut start = 0;
++        let auto_fallback = BidiLevel::new(u8::from(options.plaintext_fallback_rtl));
 +        while start < stream.len() {
 +            let end = stream[start..]
 +                .iter()
 +                .position(|(_, (class, _))| *class == BidiClass::ParagraphSeparator)
 +                .map_or(stream.len(), |at| start + at + 1);
-+            analyzer.bidi.resolve(stream[start..end].iter().cloned(), options.base_direction);
++            analyzer.bidi.resolve_with_auto_fallback(
++                stream[start..end].iter().cloned(),
++                options.base_direction,
++                auto_fallback,
++            );
 +            if start == 0 {
 +                analysis.paragraph_level = analyzer.bidi.base_level();
 +            } else {
@@ -2588,16 +2593,16 @@
 +        if analysis.paragraph_levels.iter().all(|&(_, level)| level == first) {
 +            analysis.paragraph_levels.clear();
 +        }
-     }
- }
- 
++    }
++}
++
 +/// pyro: `word-break: keep-all` keeps letters together, not what a hyphen-minus separates: the
 +/// line may break after one before a letter, as under `normal` (UAX #14: HY ÷ AL; ICU4X's
 +/// keep-all data drops it; WPT css-text `word-break-keep-all-u002d`).
 +fn keep_all_hyphen_breaks(text: &str, options: &AnalysisOptions<'_>, info: &mut [CharInfo]) {
 +    if !text.contains('-') || !options.line_break.iter().any(|(_, config)| config.word_break == WordBreak::KeepAll) {
 +        return;
-+    }
+     }
 +    let config_at = |byte: usize| {
 +        options
 +            .line_break
@@ -2621,8 +2626,8 @@
 +            info[index + 1].set_soft_wrap_opportunity(true);
 +        }
 +    }
-+}
-+
+ }
+ 
 +/// pyro: a soft hyphen whose style ends no line there (`hyphens: none`) is no soft wrap
 +/// opportunity, so it does not narrow min-content sizes either; under `word-break: auto-phrase`
 +/// it is a phrase fallback. Runs after [`phrase_breaks`].
@@ -2852,7 +2857,18 @@
  }
  
  /// Options controlling [`Analyzer::analyze`].
-@@ -90,6 +100,12 @@
+@@ -61,6 +71,10 @@
+     /// Defaults to [`BaseDirection::Auto`], which infers the direction from the text.
+     pub base_direction: BaseDirection,
+ 
++    /// Fallback direction for neutral-only first paragraphs under [`BaseDirection::Auto`]
++    /// (`unicode-bidi: plaintext` with `direction: rtl`).
++    pub plaintext_fallback_rtl: bool,
++
+     /// Line breaking configuration for ranges of the source text.
+     ///
+     /// Ranges must be sorted and non-overlapping, and must start and end on character boundaries of
+@@ -90,6 +104,12 @@
      ///
      /// See [`LineBreakOverrideFn`] for more details.
      pub line_break_override: Option<&'a LineBreakOverrideFn>,
@@ -3624,3 +3640,61 @@
                  mapped = mapped.saturating_add(1);
              }
          }
+--- a/src/bidi.rs
++++ b/src/bidi.rs
+@@ -54,6 +54,17 @@
+         chars: impl Iterator<Item = (char, (BidiClass, BidiMirroringGlyph))>,
+         base_direction: BaseDirection,
+     ) {
++        self.resolve_with_auto_fallback(chars, base_direction, BidiLevel::new(0));
++    }
++
++    /// Resolves a paragraph with `auto_fallback` used when `base_direction` is
++    /// [`BaseDirection::Auto`] and the paragraph has no strong characters.
++    pub(crate) fn resolve_with_auto_fallback(
++        &mut self,
++        chars: impl Iterator<Item = (char, (BidiClass, BidiMirroringGlyph))>,
++        base_direction: BaseDirection,
++        auto_fallback: BidiLevel,
++    ) {
+         self.clear();
+         let mut needs_bidi = false;
+         let mut len = 0;
+@@ -68,7 +79,7 @@
+             len += 1;
+         }
+         self.base_level = match base_direction {
+-            BaseDirection::Auto => Self::default_level(&self.initial_types),
++            BaseDirection::Auto => Self::default_level_opt(&self.initial_types).unwrap_or(auto_fallback),
+             BaseDirection::Ltr => BidiLevel::new(0),
+             BaseDirection::Rtl => BidiLevel::new(1),
+         };
+@@ -149,7 +160,7 @@
+         }
+     }
+ 
+-    fn default_level(types: &[BidiClass]) -> BidiLevel {
++    fn default_level_opt(types: &[BidiClass]) -> Option<BidiLevel> {
+         let mut isolates = 0;
+         for ty in types {
+             let ty = *ty;
+@@ -161,16 +172,16 @@
+                 BidiClass::LeftToRight | BidiClass::RightToLeft | BidiClass::ArabicLetter
+                     if isolates == 0 =>
+                 {
+-                    return if ty == BidiClass::LeftToRight {
++                    return Some(if ty == BidiClass::LeftToRight {
+                         BidiLevel::new(0)
+                     } else {
+                         BidiLevel::new(1)
+-                    };
++                    });
+                 }
+                 _ => {}
+             }
+         }
+-        BidiLevel::new(0)
++        None
+     }
+ 
+     fn default_level_until_pdi(types: &[BidiClass]) -> u8 {

@@ -218,27 +218,7 @@ impl LayoutPassState<'_> {
         // discard`): later blocks' lines are not painted either.
         let discards = self.nodes[root].primary_styles().is_some_and(|style| !style.get_box().line_clamp.webkit_legacy);
         // pyro: and its `block-ellipsis` (the legacy clamp's is always "…").
-        let ellipsis_text: String = match self.nodes[root].primary_styles() {
-            Some(style) if discards => {
-                let box_style = style.get_box();
-                if !box_style.line_clamp.is_none() {
-                    use style::values::generics::box_::BlockEllipsis;
-                    match &box_style.line_clamp.block_ellipsis {
-                        BlockEllipsis::Ellipsis => "\u{2026}".to_owned(),
-                        BlockEllipsis::NoEllipsis => String::new(),
-                        BlockEllipsis::String(text) => text.to_string(),
-                    }
-                } else {
-                    use style::values::computed::BlockEllipsisProp;
-                    match &box_style.block_ellipsis {
-                        BlockEllipsisProp::None => String::new(),
-                        BlockEllipsisProp::Auto => "\u{2026}".to_owned(),
-                        BlockEllipsisProp::String(text) => text.to_string(),
-                    }
-                }
-            }
-            _ => "\u{2026}".to_owned(),
-        };
+        let ellipsis_text = self.clamp_ellipsis_text(root);
         let mut discarded: Vec<NodeId> = Vec::new();
         let mut count = 0u32;
         // The clamp point: after `kept` lines of an inline root (`ClampPoint::Lines`), or after a
@@ -587,8 +567,34 @@ impl LayoutPassState<'_> {
             .collect()
     }
 
+    /// pyro: the ellipsis string `root`'s line clamp paints (`"…"` for legacy `-webkit-line-clamp`).
+    pub(super) fn clamp_ellipsis_text(&self, root: NodeId) -> String {
+        let Some(style) = self.nodes[root].primary_styles() else {
+            return "\u{2026}".to_owned();
+        };
+        let box_style = style.get_box();
+        if box_style.line_clamp.webkit_legacy {
+            return "\u{2026}".to_owned();
+        }
+        if !box_style.line_clamp.is_none() {
+            use style::values::generics::box_::BlockEllipsis;
+            match &box_style.line_clamp.block_ellipsis {
+                BlockEllipsis::Ellipsis => "\u{2026}".to_owned(),
+                BlockEllipsis::NoEllipsis => String::new(),
+                BlockEllipsis::String(text) => text.to_string(),
+            }
+        } else {
+            use style::values::computed::BlockEllipsisProp;
+            match &box_style.block_ellipsis {
+                BlockEllipsisProp::None => String::new(),
+                BlockEllipsisProp::Auto => "\u{2026}".to_owned(),
+                BlockEllipsisProp::String(text) => text.to_string(),
+            }
+        }
+    }
+
     /// pyro: `text` shaped as an ellipsis in the style of the inline root `id` ([`Self::set_clamp`]).
-    fn shape_ellipsis(&mut self, id: NodeId, text: &str) -> Box<parley::layout::Layout<crate::node::TextBrush>> {
+    pub(super) fn shape_ellipsis(&mut self, id: NodeId, text: &str) -> Box<parley::layout::Layout<crate::node::TextBrush>> {
         let scale = self.doc.viewport.scale();
         let doc = &mut *self.doc;
         let node = &doc.nodes[id];

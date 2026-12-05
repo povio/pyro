@@ -111,6 +111,7 @@ const FEATURES: &[(&str, DefaultAllowlist)] = {
         ("tools", SelfOrigin),
         ("unload", Delegated),
         ("usb", SelfOrigin),
+        ("vertical-scroll", Star),
         ("web-share", SelfOrigin),
         ("webnn", SelfOrigin),
         ("xr-spatial-tracking", SelfOrigin),
@@ -506,7 +507,9 @@ impl PageDom {
     /// The permissions policy the document starts with, as pyro-browser computed it when it made
     /// the document ([`inherit`], or [`PermissionsPolicy::top_level`]). Replaces any header policy.
     pub fn set_permissions_policy(&self, policy: PermissionsPolicy) {
+        let disabled = !policy.enabled("vertical-scroll");
         *self.permissions_policy.borrow_mut() = policy;
+        self.dom.borrow_mut().set_vertical_scroll_disabled(self.document(), disabled);
     }
 
     /// The document committed with these policy headers: the `Permissions-Policy` value, and after
@@ -517,9 +520,13 @@ impl PageDom {
             Some(v) => v.split_once('\n').unwrap_or((v, "")),
             None => ("", ""),
         };
-        let mut policy = self.permissions_policy.borrow_mut();
-        policy.declared = parse_header(enforced);
-        policy.report_only = parse_header(report_only);
+        let disabled = {
+            let mut policy = self.permissions_policy.borrow_mut();
+            policy.declared = parse_header(enforced);
+            policy.report_only = parse_header(report_only);
+            !policy.enabled("vertical-scroll")
+        };
+        self.dom.borrow_mut().set_vertical_scroll_disabled(self.document(), disabled);
     }
 }
 

@@ -922,6 +922,7 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
             if let Ok(mut dom) = page_dom.dom.try_borrow_mut() {
                 dom.set_frame_documents(&frame_tree_documents_of(frames, main), Vec::new());
                 dom.frame_animations.clear();
+                dom.frame_video_cues.clear();
             }
         }
         return transitions;
@@ -939,6 +940,7 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
     keys.sort_by(|a, b| b.0.cmp(&a.0));
     let mut documents = Vec::new();
     let mut frame_animations = Vec::new();
+    let mut frame_video_cues = Vec::new();
     for (_, key) in keys {
         if only.is_some_and(|only| !only.contains(&key)) {
             continue;
@@ -960,7 +962,7 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
         let table = page_dom.dom.try_borrow().map(|dom| dom.frame_table(page_dom.document())).unwrap_or_default();
         let start = transitions.len();
         page_dom.transition_frames(&table.nonce, &mut transitions);
-        let (snapshot, animations) = page_dom.render_snapshot_frame(&base, &transitions[start..]);
+        let (snapshot, animations, cues) = page_dom.render_snapshot_frame(&base, &transitions[start..]);
         let document = pyro_dom::FrameDocument {
             html: snapshot.html,
             document_url: (url != base).then_some(url),
@@ -971,9 +973,14 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
             // pyro: its own sheets, with it (never merged into the page's by URL).
             sheets: snapshot.sheets.into_iter().collect(),
             highlights: snapshot.frame_highlights,
+            vertical_scroll_disabled: snapshot.vertical_scroll_disabled,
+            xml_document: snapshot.xml_document,
         };
         if let Ok(mut dom) = page_dom.dom.try_borrow_mut() {
             dom.set_frame_document(owner, Some(document.clone()));
+        }
+        if !cues.is_empty() {
+            frame_video_cues.push((document.client.clone(), cues));
         }
         frame_animations.push((document.client.clone(), animations));
         documents.push((owner, document));
@@ -987,6 +994,7 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
                     .into_iter()
                     .filter_map(|(client, frame)| Some((client, std::sync::Arc::new(frame?))))
                     .collect();
+                dom.frame_video_cues = frame_video_cues.into_iter().collect();
                 return transitions;
             }
             dom.set_frame_documents(&frame_tree_documents_of(frames, main), documents);
@@ -994,6 +1002,7 @@ pub(crate) fn update_frame_documents_of(frames: &frames::FrameHost, main: Option
                 .into_iter()
                 .filter_map(|(client, frame)| Some((client, std::sync::Arc::new(frame?))))
                 .collect();
+            dom.frame_video_cues = frame_video_cues.into_iter().collect();
         }
     }
     transitions
@@ -3053,19 +3062,10 @@ impl Browser {
             HistoryHandling::Reload => "reload",
         };
         // (A document that replaces its own about:blank or a reload keeps no old state to show.)
-        // Only a top-level document, or a frame whose ancestors all share its origin (a cross-origin
-        // parent must not make a child capture its pixels), and only along a chain that is proven
-        // same-origin and stays in the browsing context group (`vt_blocked`).
-        let family = frame.child.is_none() || self.page(frame.page).map(|p| p.frames.clone()).is_some_and(|host| {
-            let mut key = frame;
-            for _ in 0..64 {
-                if key.child.is_none() { return true; }
-                key = host.parent_key(key);
-                if self.doc(key).is_none_or(|d| d.main_frame.origin != old_origin) { return false; }
-            }
-            false
-        });
-        let transitions = same_origin && !local && history != HistoryHandling::Reload && !vt_blocked && family;
+        // Only along a chain that is proven same-origin and stays in the browsing context group
+        // (`vt_blocked`). A cross-origin iframe may still run its own same-origin cross-document
+        // view transition (`root-element-transition-iframe-cross-origin.sub.html`).
+        let transitions = same_origin && !local && history != HistoryHandling::Reload && !vt_blocked;
         let scope = realm.scope().ok();
         let outbound = pyro_webapi::lifecycle::page_swap(
             &dom,

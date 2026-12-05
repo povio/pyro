@@ -342,6 +342,7 @@ pub(crate) fn draw_inline_backgrounds<'a>(
     transform: Affine,
     inline_root_id: NodeId,
     vertical: Option<VerticalLine>,
+    scale: f64,
 ) {
     for line in lines {
         for item in line.items() {
@@ -408,6 +409,21 @@ pub(crate) fn draw_inline_backgrounds<'a>(
             let y0 = baseline - metrics.ascent as f64 + f64::from(trimmed.0 - content.0);
             let y1 = baseline + metrics.descent as f64 + f64::from(trimmed.1 - content.1);
             let rect = Rect::new(x, y0, x + w, y1);
+            // pyro: vertical (`sideways-lr`) inline boxes snap to whole CSS px where they land,
+            // matching `inline_box_fragments` and highlight overlays.
+            let rect = if vertical.is_some() && scale > 0.0 {
+                let [a, b, c, d, ..] = transform.as_coeffs();
+                if (a == 0.0 && d == 0.0) || (b == 0.0 && c == 0.0) {
+                    let snap = |v: f64| (v / scale).round() * scale;
+                    let placed = transform.transform_rect_bbox(rect);
+                    let snapped = Rect::new(snap(placed.x0), snap(placed.y0), snap(placed.x1), snap(placed.y1));
+                    transform.inverse().transform_rect_bbox(snapped)
+                } else {
+                    rect
+                }
+            } else {
+                rect
+            };
 
             for color in backgrounds.into_iter().rev() {
                 scene.fill(Fill::NonZero, transform, color, None, &rect);
@@ -1762,6 +1778,7 @@ fn propagated_decorations(
             break Rc::from([]);
         };
         let stops = node.primary_styles().is_some_and(|styles| stops_propagation(&styles))
+            || node.element_data().is_some_and(|el| el.is_drawable_canvas())
             || (doc.is_quirks_mode()
                 && node.element_data().is_some_and(|el| el.name.local == blitz_dom::local_name!("table")));
         // The DOM parent: a table part's box can be left out of the layout tree (a row group).
@@ -2563,39 +2580,62 @@ pub(crate) fn stroke_text<'a, S: PaintScene>(
                     } else {
                         None
                     };
+                    let node_style = doc.get_node(glyph_run.style().brush.id).and_then(|node| node.primary_styles());
                     let stroke = match highlight_stroke {
                         Some(s) => s,
-                        None => doc.get_node(glyph_run.style().brush.id).and_then(|node| node.primary_styles()).and_then(|style| {
+                        None => node_style.as_ref().and_then(|style| {
                             let itext = style.get_inherited_text();
                             let width = itext._webkit_text_stroke_width.to_f32_px();
                             let color = itext._webkit_text_stroke_color.resolve_to_absolute(&style.clone_color()).as_srgb_color();
                             (width > 0.0 && color.components[3] > 0.0).then_some((width, color))
                         }),
                     };
-                    if fill_color.components[3] > 0.0 || runs.is_some() {
-                        // Only drawn runs are recorded: the PDF matches each drawn glyph run to
-                        // the next recorded one, so a run recorded but not drawn would stop the
-                        // matching.
-                        if let Some(runs) = runs.as_mut() {
-                            runs.push(crate::TextRun::new(glyph_run, source, unshifted, kept.clone(), kept_extent));
+                    let stroke_first = node_style.as_ref().is_some_and(|style| {
+                        use style::values::specified::svg::PaintOrder;
+                        let po = style.get_inherited_svg().paint_order;
+                        (0..3)
+                            .find_map(|i| match po.order_at(i) {
+                                PaintOrder::Stroke => Some(true),
+                                PaintOrder::Fill => Some(false),
+                                _ => None,
+                            })
+                            .unwrap_or(false)
+                    });
+                    let draw_stroke = |scene: &mut S| {
+                        if let Some((width, color)) = stroke {
+                            let stroke = kurbo::Stroke::new(f64::from(width) * scale);
+                            scene.draw_glyphs(
+                                font,
+                                font_size,
+                                false,
+                                normalized_coords,
+                                kurbo::Vec2::default(),
+                                &stroke,
+                                &anyrender::Paint::from(color),
+                                1.0,
+                                transform,
+                                glyph_xform,
+                                glyphs(),
+                            );
                         }
-                        draw(scene, fill_color, transform);
-                    }
-                    if let Some((width, color)) = stroke {
-                        let stroke = kurbo::Stroke::new(f64::from(width) * scale);
-                        scene.draw_glyphs(
-                            font,
-                            font_size,
-                            false,
-                            normalized_coords,
-                            kurbo::Vec2::default(),
-                            &stroke,
-                            &anyrender::Paint::from(color),
-                            1.0,
-                            transform,
-                            glyph_xform,
-                            glyphs(),
-                        );
+                    };
+                    let mut draw_fill = |scene: &mut S| {
+                        if fill_color.components[3] > 0.0 || runs.is_some() {
+                            // Only drawn runs are recorded: the PDF matches each drawn glyph run to
+                            // the next recorded one, so a run recorded but not drawn would stop the
+                            // matching.
+                            if let Some(runs) = runs.as_mut() {
+                                runs.push(crate::TextRun::new(glyph_run, source, unshifted, kept.clone(), kept_extent));
+                            }
+                            draw(scene, fill_color, transform);
+                        }
+                    };
+                    if stroke_first {
+                        draw_stroke(scene);
+                        draw_fill(scene);
+                    } else {
+                        draw_fill(scene);
+                        draw_stroke(scene);
                     }
                 }
             }
@@ -2777,7 +2817,7 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
             let (TextAnnotationKind::Ruby { base }, Some(rb)) = (&other.kind, rb) else {
                 continue;
             };
-            if base.start < line.text_range().start || other.under != under {
+            if base.end <= line.text_range().start || base.start >= line.text_range().end || other.under != under {
                 continue;
             }
             if doc.get_node(other.node_id).and_then(|n| n.parent) == Some(rp) {
@@ -2799,11 +2839,12 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
         let ruby_base = match ruby_base {
             Some(rb) => *rb,
             None if base.is_empty()
-                && !text.trim().is_empty()
                 && base.start >= line.text_range().start
                 && base.start <= line.text_range().end => {
-                // Empty-base annotation (e.g. `<ruby><rt>b</rt></ruby>` or misparented `<rt>`):
-                // positioned over its `SpanStart` placeholder `InlineBox` on this line.
+                // Empty-base annotation (e.g. `<ruby><rt>b</rt></ruby>` or misparented `<rt>`),
+                // or atomic inline-box ruby base (e.g. `<rb style="text-combine-upright: all">`):
+                // positioned over its `SpanStart` placeholder or `InFlow` base `InlineBox`.
+                let ruby_parent = doc.get_node(annotation.node_id).and_then(|n| n.parent);
                 let found_box = line.items().find_map(|item| match item {
                     PositionedLayoutItem::InlineBox(ibox)
                         if ibox.id == annotation.node_id.as_u64() && ibox.kind == parley::InlineBoxKind::SpanStart =>
@@ -2811,15 +2852,52 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
                         Some((f64::from(ibox.x), f64::from(ibox.x + ibox.width)))
                     }
                     _ => None,
+                }).or_else(|| {
+                    let rp = ruby_parent?;
+                    line.items().find_map(|item| match item {
+                        PositionedLayoutItem::InlineBox(ibox)
+                            if ibox.kind == parley::InlineBoxKind::InFlow
+                                && doc.get_node(NodeId::from_u64(ibox.id)).and_then(|n| n.parent) == Some(rp) =>
+                        {
+                            Some((f64::from(ibox.x), f64::from(ibox.x + ibox.width)))
+                        }
+                        _ => None,
+                    })
                 });
                 let Some(extent) = found_box else { continue };
                 RubyBase { first: base.start, extent, content: default_content }
             }
             None => continue,
         };
-        if base.start < line.text_range().start {
-            continue;
-        }
+        let line_range = line.text_range();
+        let atom_slice = if !base.is_empty() && (base.start < line_range.start || base.end > line_range.end) {
+            let total_chars = text.get(base.clone()).map_or(0, |s| s.chars().count());
+            if total_chars > 0 {
+                let line_start = base.start.max(line_range.start);
+                let line_end = base.end.min(line_range.end);
+                let chars_before = text.get(base.start..line_start).map_or(0, |s| s.chars().count());
+                let chars_end = text.get(base.start..line_end).map_or(total_chars, |s| s.chars().count());
+                let rt_total: usize = annotation
+                    .layout
+                    .lines()
+                    .next()
+                    .map_or(0, |l| {
+                        l.items()
+                            .filter_map(|item| match item {
+                                PositionedLayoutItem::GlyphRun(gr) => Some(gr.atom_texts().count()),
+                                _ => None,
+                            })
+                            .sum()
+                    });
+                let rt_start = (rt_total * chars_before) / total_chars;
+                let rt_end = (rt_total * chars_end) / total_chars;
+                Some((rt_start, rt_end))
+            } else {
+                None
+            }
+        } else {
+            None
+        };
         let shared_content = level_content(ann_idx, annotation.under, ruby_base.content);
         let content = outside(&drawn, annotation.under, ruby_base.extent, shared_content);
         let fl_color = brush_override.or_else(|| {
@@ -2827,7 +2905,7 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
             let style = doc.first_line_style(root_id, fl_id, annotation.node_id, &mut fl_cache)?;
             Some(decoration_entry_of(annotation.node_id, &style).fill_color)
         });
-        let edge = draw_annotation(scene, annotation, ruby_base.extent, content, fl_color, doc, transform, scale, snap, fit);
+        let edge = draw_annotation(scene, annotation, ruby_base.extent, content, fl_color, doc, transform, scale, snap, fit, atom_slice);
         drawn.push(Drawn { under: annotation.under, extent: ruby_base.extent, edge });
     }
     let ruby_drawn = drawn.len();
@@ -2835,7 +2913,7 @@ pub(crate) fn draw_text_annotations<S: PaintScene>(
         let annotation = &annotations[index];
         let color = brush_override.unwrap_or_else(|| emphasis_color(doc, annotation.node_id));
         let content = outside(&drawn[..ruby_drawn], annotation.under, extent, content);
-        draw_annotation(scene, annotation, extent, content, Some(color), doc, transform, scale, snap, fit);
+        draw_annotation(scene, annotation, extent, content, Some(color), doc, transform, scale, snap, fit, None);
     }
 }
 
@@ -2892,6 +2970,7 @@ fn draw_annotation<S: PaintScene>(
     scale: f64,
     snap: bool,
     fit: f64,
+    atom_slice: Option<(usize, usize)>,
 ) -> f64 {
     let Some(line) = annotation.layout.lines().next() else {
         return if annotation.under { content.1 } else { content.0 };
@@ -2949,31 +3028,104 @@ fn draw_annotation<S: PaintScene>(
     } else {
         content.0 - rt_bottom_inset - (content_max - baseline)
     };
+    let rt_style = doc.get_node(annotation.node_id).and_then(|n| n.primary_styles());
     let ruby_align = matches!(annotation.kind, TextAnnotationKind::Ruby { .. })
         .then(|| {
-            doc.get_node(annotation.node_id)
-                .and_then(|node| node.parent)
-                .and_then(|parent| doc.get_node(parent))
-                .and_then(|parent| parent.primary_styles())
+            rt_style
+                .as_deref()
                 .map(|s| s.get_inherited_text().ruby_align)
+                .or_else(|| {
+                    doc.get_node(annotation.node_id)
+                        .and_then(|node| node.parent)
+                        .and_then(|parent| doc.get_node(parent))
+                        .and_then(|parent| parent.primary_styles())
+                        .map(|s| s.get_inherited_text().ruby_align)
+                })
         })
         .flatten();
-    let rt_width = f64::from(annotation.layout.width()) * fit + rt_inline_start + rt_inline_end;
-    let x = match ruby_align {
-        Some(style::values::specified::text::RubyAlign::Start) => base.0 + rt_inline_start,
-        _ => (base.0 + base.1) / 2.0 - rt_width / 2.0 + rt_inline_start,
+    let (slice_x0, slice_width) = if let Some((s0, s1)) = atom_slice {
+        if s0 >= s1 {
+            return if annotation.under { content.1 } else { content.0 };
+        }
+        let mut x0 = f64::INFINITY;
+        let mut x1 = f64::NEG_INFINITY;
+        let mut atom_idx = 0usize;
+        for item in line.items() {
+            if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                let mut g_iter = glyph_run.positioned_glyphs();
+                for (_, count) in glyph_run.atom_spaces() {
+                    let in_slice = atom_idx >= s0 && atom_idx < s1;
+                    for _ in 0..count {
+                        if let Some(g) = g_iter.next()
+                            && in_slice
+                        {
+                            x0 = x0.min(f64::from(g.x));
+                            x1 = x1.max(f64::from(g.x + g.advance));
+                        }
+                    }
+                    atom_idx += 1;
+                }
+            }
+        }
+        if x0.is_finite() && x1 > x0 {
+            (x0, x1 - x0)
+        } else {
+            return if annotation.under { content.1 } else { content.0 };
+        }
+    } else {
+        (0.0, f64::from(annotation.layout.width()))
     };
-    let rt_style = doc.get_node(annotation.node_id).and_then(|n| n.primary_styles());
+    let rt_width = slice_width * fit + rt_inline_start + rt_inline_end;
+    let base_width = (base.1 - base.0).max(0.0);
+    let excess = base_width - rt_width;
+    let opp = if atom_slice.is_none()
+        && excess > 0.01
+        && matches!(
+            ruby_align,
+            Some(
+                style::values::specified::text::RubyAlign::SpaceAround
+                    | style::values::specified::text::RubyAlign::SpaceBetween
+            )
+        ) {
+        let mut spaces: Vec<bool> = Vec::new();
+        for item in line.items() {
+            if let PositionedLayoutItem::GlyphRun(glyph_run) = item {
+                for (is_space, _) in glyph_run.atom_spaces() {
+                    spaces.push(is_space);
+                }
+            }
+        }
+        let start = spaces.iter().position(|&s| !s).unwrap_or(spaces.len());
+        let end = spaces.iter().rposition(|&s| !s).map_or(start, |i| i + 1);
+        spaces[start..end].iter().filter(|&&s| s).count()
+    } else {
+        0
+    };
+    let (x, extra_ws) = match ruby_align {
+        Some(style::values::specified::text::RubyAlign::Start) => (base.0 + rt_inline_start - slice_x0 * fit, 0.0),
+        Some(style::values::specified::text::RubyAlign::SpaceBetween) if atom_slice.is_none() && excess > 0.01 && opp > 0 => {
+            (base.0 + rt_inline_start, excess / opp as f64)
+        }
+        Some(style::values::specified::text::RubyAlign::SpaceAround) if atom_slice.is_none() && excess > 0.01 && opp > 0 => {
+            let pad = excess / (1.0 + opp as f64) / 2.0;
+            (base.0 + rt_inline_start + pad, (excess - 2.0 * pad) / opp as f64)
+        }
+        _ => ((base.0 + base.1) / 2.0 - rt_width / 2.0 + rt_inline_start - slice_x0 * fit, 0.0),
+    };
     let visible = rt_style
         .as_deref()
         .is_none_or(|s| s.clone_visibility() == style::computed_values::visibility::T::Visible);
     let rt_opacity = rt_style.as_deref().map_or(1.0, |s| s.get_effects().opacity);
     let transform = transform * Affine::translate((x, y - baseline)) * Affine::scale(fit);
     if visible && rt_opacity > 0.0 {
+        let mut ws_shift = 0.0f32;
+        let ws_step = if fit > 0.0 { (extra_ws / fit) as f32 } else { 0.0 };
+        let mut atom_idx = 0usize;
         for item in line.items() {
             let PositionedLayoutItem::GlyphRun(glyph_run) = item else {
                 continue;
             };
+            let run_atoms = glyph_run.atom_spaces().count();
             let brush_opacity = if glyph_run.style().brush.id == annotation.node_id {
                 1.0
             } else {
@@ -2984,7 +3136,14 @@ fn draw_annotation<S: PaintScene>(
             let color = color
                 .unwrap_or_else(|| text_fill_color(doc, glyph_run.style().brush.id))
                 .multiply_alpha(rt_opacity * brush_opacity);
-            draw_glyph_run(scene, &glyph_run, color, transform, scale, snap);
+            if let Some((s0, s1)) = atom_slice {
+                draw_glyph_run_slice(scene, &glyph_run, color, transform, scale, snap, atom_idx, s0, s1);
+            } else if ws_step > 0.0 {
+                draw_glyph_run_spaced(scene, &glyph_run, color, transform, scale, snap, ws_step, &mut ws_shift);
+            } else {
+                draw_glyph_run(scene, &glyph_run, color, transform, scale, snap);
+            }
+            atom_idx += run_atoms;
         }
     }
     // The outer edge of its content area (including ruby annotation margin/border/padding).
@@ -2996,13 +3155,16 @@ fn draw_annotation<S: PaintScene>(
 }
 
 /// pyro: draws a glyph run as `stroke_text` draws one (no shadows, decorations or recording).
-fn draw_glyph_run<S: PaintScene>(
+fn draw_glyph_run_slice<S: PaintScene>(
     scene: &mut S,
     glyph_run: &parley::GlyphRun<'_, TextBrush>,
     color: Color,
     transform: Affine,
     scale: f64,
     snap: bool,
+    atom_offset: usize,
+    s0: usize,
+    s1: usize,
 ) {
     let run = glyph_run.run();
     let font_size = run.font_size();
@@ -3024,6 +3186,123 @@ fn draw_glyph_run<S: PaintScene>(
     };
     let normalized_coords: &[i16] = bytemuck::cast_slice(run.normalized_coords());
     let position = glyph_grid(transform, snap && glyph_xform.is_none());
+    let mut glyphs_buf: Vec<anyrender::Glyph> = Vec::new();
+    let mut pos_iter = glyph_run.positioned_glyphs();
+    for (idx, (_, count)) in glyph_run.atom_spaces().enumerate() {
+        let in_slice = atom_offset + idx >= s0 && atom_offset + idx < s1;
+        for _ in 0..count {
+            if let Some(g) = pos_iter.next()
+                && in_slice
+            {
+                glyphs_buf.push(anyrender::Glyph {
+                    id: g.id as _,
+                    x: position(g.x),
+                    y: g.y,
+                });
+            }
+        }
+    }
+    if glyphs_buf.is_empty() {
+        return;
+    }
+    scene.draw_glyphs(
+        run.font(),
+        font_size,
+        !FONT_EMBOLDEN_ENABLED && !CORE_TEXT_GLYPHS,
+        normalized_coords,
+        embolden,
+        Fill::NonZero,
+        &anyrender::Paint::from(color),
+        1.0,
+        transform,
+        glyph_xform,
+        glyphs_buf.into_iter(),
+    );
+}
+
+fn draw_glyph_run<S: PaintScene>(
+    scene: &mut S,
+    glyph_run: &parley::GlyphRun<'_, TextBrush>,
+    color: Color,
+    transform: Affine,
+    scale: f64,
+    snap: bool,
+) {
+    let mut unused_shift = 0.0;
+    draw_glyph_run_spaced(scene, glyph_run, color, transform, scale, snap, 0.0, &mut unused_shift);
+}
+
+fn draw_glyph_run_spaced<S: PaintScene>(
+    scene: &mut S,
+    glyph_run: &parley::GlyphRun<'_, TextBrush>,
+    color: Color,
+    transform: Affine,
+    scale: f64,
+    snap: bool,
+    ws_step: f32,
+    ws_shift: &mut f32,
+) {
+    let run = glyph_run.run();
+    let font_size = run.font_size();
+    if font_size <= 0.0 || color.components[3] <= 0.0 {
+        return;
+    }
+    let synthesis = run.synthesis();
+    let glyph_xform = synthesis
+        .skew()
+        .map(|angle| Affine::skew(angle.to_radians().tan() as f64, 0.0));
+    let embolden = if FONT_EMBOLDEN_ENABLED {
+        font_embolden(font_size as f64, color, transform)
+    } else {
+        kurbo::Vec2::default()
+    } + if synthesis.embolden() {
+        synthetic_bold(font_size as f64, scale, color, transform)
+    } else {
+        kurbo::Vec2::default()
+    };
+    let normalized_coords: &[i16] = bytemuck::cast_slice(run.normalized_coords());
+    let position = glyph_grid(transform, snap && glyph_xform.is_none());
+    let mut glyphs_buf: Vec<anyrender::Glyph> = Vec::new();
+    if ws_step > 0.0 {
+        let mut pos_iter = glyph_run.positioned_glyphs();
+        for (is_space, count) in glyph_run.atom_spaces() {
+            for _ in 0..count {
+                if let Some(g) = pos_iter.next() {
+                    glyphs_buf.push(anyrender::Glyph {
+                        id: g.id as _,
+                        x: position(g.x + *ws_shift),
+                        y: g.y,
+                    });
+                }
+            }
+            if is_space {
+                *ws_shift += ws_step;
+            }
+        }
+    }
+    #[derive(Clone)]
+    enum GlyphIter<A, B> {
+        A(A),
+        B(B),
+    }
+    impl<A: Iterator<Item = anyrender::Glyph>, B: Iterator<Item = anyrender::Glyph>> Iterator for GlyphIter<A, B> {
+        type Item = anyrender::Glyph;
+        fn next(&mut self) -> Option<Self::Item> {
+            match self {
+                Self::A(a) => a.next(),
+                Self::B(b) => b.next(),
+            }
+        }
+    }
+    let iter = if ws_step > 0.0 {
+        GlyphIter::A(glyphs_buf.into_iter())
+    } else {
+        GlyphIter::B(glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
+            id: glyph.id as _,
+            x: position(glyph.x),
+            y: glyph.y,
+        }))
+    };
     scene.draw_glyphs(
         run.font(),
         font_size,
@@ -3035,11 +3314,7 @@ fn draw_glyph_run<S: PaintScene>(
         1.0, // alpha
         transform,
         glyph_xform,
-        glyph_run.positioned_glyphs().map(|glyph| anyrender::Glyph {
-            id: glyph.id as _,
-            x: position(glyph.x),
-            y: glyph.y,
-        }),
+        iter,
     );
 }
 

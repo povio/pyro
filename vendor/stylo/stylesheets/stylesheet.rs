@@ -388,7 +388,7 @@ impl SanitizationKind {
             CssRule::Function(..) |
             CssRule::FontPaletteValues(..) |
             CssRule::CounterStyle(..) |
-            CssRule::ViewTransition(..) => !is_standard,
+            CssRule::ViewTransition(..) | CssRule::Location(..) => !is_standard,
         }
     }
 }

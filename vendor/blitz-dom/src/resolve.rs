@@ -480,6 +480,7 @@ impl BaseDocument {
             let entry = node
                 .reserved_attr(crate::FRAME_ATTRIBUTE)
                 .and_then(|value| frames.lookup(value));
+            let vertical_scroll_disabled = entry.is_some_and(|frame| frame.vertical_scroll_disabled);
             let frame_effects = entry.and_then(|frame| frame_animations.get(&frame.client).cloned());
             let frame_highlights = entry.map(|frame| frame.highlights.clone()).unwrap_or_default();
             let frame_scroll = entry
@@ -487,8 +488,9 @@ impl BaseDocument {
                 .filter(|&(x, y)| x.is_finite() && y.is_finite() && (x, y) != (0.0, 0.0));
             if let Some(mut sub_doc) = node.subdoc_mut().map(|doc| doc.inner_mut()) {
                 sub_doc.set_media_environment(self.media_environment);
-                if sub_doc.frame_no_scrollbars != no_scrollbars {
+                if sub_doc.frame_no_scrollbars != no_scrollbars || sub_doc.vertical_scroll_disabled != vertical_scroll_disabled {
                     sub_doc.frame_no_scrollbars = no_scrollbars;
+                    sub_doc.vertical_scroll_disabled = vertical_scroll_disabled;
                     sub_doc.last_layout_space = None;
                     sub_doc.layout_ran = true;
                 }
@@ -3437,7 +3439,10 @@ impl BaseDocument {
             Overflow::Clip => Overflow::Hidden,
             other => other,
         };
-        taffy::Point { x: used(overflow.0), y: used(overflow.1) }
+        taffy::Point {
+            x: used(overflow.0),
+            y: if self.vertical_scroll_disabled { Overflow::Hidden } else { used(overflow.1) },
+        }
     }
 
     /// pyro: lays this document out with classic scrollbars (`true`) or overlay scrollbars, whatever

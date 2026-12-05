@@ -50,6 +50,10 @@ pub struct FrameContent {
     /// pyro: custom highlights and target-text ranges inside this frame, addressed by 0-based
     /// preorder text-node index and UTF-16 code-unit offset.
     pub highlights: Vec<(Option<String>, Vec<((usize, u32), (usize, u32))>)>,
+    /// pyro: Permissions-Policy `vertical-scroll` is disabled for this frame's document.
+    pub vertical_scroll_disabled: bool,
+    /// pyro: this frame's document is an XML document (e.g. XHTML or SVG).
+    pub xml_document: bool,
 }
 
 /// pyro: a document's frame documents by the index its frame elements' markers name, and the
@@ -274,6 +278,8 @@ pub struct DocumentConfig {
     /// attributes propagated to the child document's `<body>` as fallback presentational hints.
     pub frame_margin_width: Option<f32>,
     pub frame_margin_height: Option<f32>,
+    /// pyro: Permissions-Policy `vertical-scroll` is disabled for this document.
+    pub vertical_scroll_disabled: bool,
     /// Devtools provider notified of DOM mutations (e.g. by a remote inspector)
     #[cfg(feature = "devtools")]
     pub devtools_provider: Option<Arc<dyn DevtoolsProvider>>,
@@ -307,6 +313,7 @@ impl Default for DocumentConfig {
             content_language: None,
             frame_margin_width: None,
             frame_margin_height: None,
+            vertical_scroll_disabled: false,
             #[cfg(feature = "devtools")]
             devtools_provider: None,
         }

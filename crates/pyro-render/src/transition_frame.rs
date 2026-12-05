@@ -124,6 +124,16 @@ impl Resolved {
                 Some(base) if key == frame.root => Raster { pixels: under_base(&raster.pixels, base), ..raster },
                 _ => raster,
             };
+            if frame.new.is_empty() && !(top_level && doc.try_root_element().is_some_and(|root| root.id == origin)) {
+                if let Some(paused) = frame.paused.as_deref() {
+                    let raster = match paused.rgba.as_ref() {
+                        Some(pixels) => opaque(Raster { pixels: pixels.clone(), ink: paused.ink, size: paused.size, raster_size: paused.raster_size }, paused.key),
+                        None => Raster { pixels: std::sync::Arc::new(Vec::new()), ink: [0.0; 4], size: paused.size, raster_size: (0, 0) },
+                    };
+                    self.installed = doc.install_paused_transition_scope(origin, paused.size, paused.transform, raster);
+                    return;
+                }
+            }
             let mut groups = Vec::<Participant>::new();
             let mut indices = FxHashMap::default();
             let mut rasters = Vec::new();
@@ -145,7 +155,7 @@ impl Resolved {
                         groups.len()-1
                     });
                     let part = &mut groups[index];
-                    let geometry = Some(Geometry { size: item.size, transform: item.transform });
+                    let geometry = Some(Geometry { size: item.size, transform: item.transform, transform_3d: item.transform_3d });
                     if before {
                         part.old = geometry;
                         if part.containing_group.is_none() {

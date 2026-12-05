@@ -514,7 +514,7 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
                 && operation.eval_str(&a.value)
         })
     }
-    fn match_non_ts_pseudo_class(&self, pc: &NonTSPseudoClass, _ctx: &mut MatchingContext<SelectorImpl>) -> bool {
+    fn match_non_ts_pseudo_class(&self, pc: &NonTSPseudoClass, ctx: &mut MatchingContext<SelectorImpl>) -> bool {
         use NonTSPseudoClass as N;
         match pc {
             N::Active => self.matches(PseudoClass::Active),
@@ -566,6 +566,7 @@ impl<'a, C: CxSource<'a>> selectors::Element for SNode<'a, C> {
             N::UserValid => self.matches(PseudoClass::UserValid),
             N::UserInvalid => self.matches(PseudoClass::UserInvalid),
             N::Lang(lang) => self.match_element_lang(None, lang),
+            N::LinkTo(arg) => self.match_link_to(None, arg, ctx),
             N::Dir(dir) => match &**dir {
                 "ltr" => self.cx().dom.directionality_idx(self.i()) == crate::direction::Direction::Ltr,
                 "rtl" => self.cx().dom.directionality_idx(self.i()) == crate::direction::Direction::Rtl,
@@ -897,6 +898,32 @@ impl<'a, C: CxSource<'a>> TElement for SNode<'a, C> {
             Some(None) => false,
             None => self.cx().dom.lang_matches(self.i(), value),
         }
+    }
+    fn match_link_to(
+        &self,
+        override_href: Option<Option<style::selector_parser::AttrValue>>,
+        arg: &style::selector_parser::LinkToArgument,
+        context: &MatchingContext<'_, SelectorImpl>,
+    ) -> bool {
+        let e = self.element();
+        if !(e.is_html() && matches!(&*e.name.local, "a" | "area" | "link")) {
+            return false;
+        }
+        let href = match override_href {
+            Some(h) => h,
+            None => self.element().attr_local(&local_name!("href")).map(style::values::AtomString::from),
+        };
+        let dom = &self.cx().dom;
+        let elem_base = dom
+            .document_fallback_base_url(dom.id_of(self.node().owner_doc))
+            .ok()
+            .and_then(|s| url::Url::parse(s).ok());
+        style::stylesheets::location_rule::matches_link_to(
+            href.as_deref().map(|v| &**v),
+            elem_base.as_ref(),
+            arg,
+            context.extra_data.cascade_data,
+        )
     }
     fn is_html_document_body_element(&self) -> bool {
         let e = self.element();

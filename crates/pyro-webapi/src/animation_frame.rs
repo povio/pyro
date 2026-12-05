@@ -130,9 +130,11 @@ fn in_effect_or_current_bounded(
     let duration = timing.duration.max(0.0);
     let active = if duration == 0.0 || timing.iterations == 0.0 { 0.0 } else { duration * timing.iterations };
     let end = (timing.delay + active + timing.end_delay).max(0.0);
+    let active_after = (timing.delay + active).min(end).max(0.0);
     let before_phase = local < timing.delay.min(end).max(0.0);
-    (!settled && rate > 0.0 && before_phase)
-        .then_some((Progress { progress: 0.0, before: true, moving: false, iteration: 0 }, Level::Current))
+    let after_phase = local > active_after;
+    (!settled && ((rate > 0.0 && before_phase) || (rate < 0.0 && after_phase)))
+        .then_some((Progress { progress: 0.0, before: before_phase, moving: false, iteration: 0 }, Level::Current))
 }
 
 /// The iteration progress of an effect with `timing` at `local` time, for

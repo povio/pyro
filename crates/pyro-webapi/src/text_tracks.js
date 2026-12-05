@@ -55,8 +55,18 @@
         }
       });
     }
+    function cueState(c) {
+      return cueAPI.localState('cue', c) ?? native.foreignState('cue', c);
+    }
+    function resetCueDisplay(c) {
+      const cs = cueState(c);
+      if (cs) { cs.hasBeenReset = true; cs.computedLine = null; }
+    }
     function resetCues(s) {
-      for (const c of s.cues) setCueOwner(c, null);
+      for (const c of s.cues) {
+        resetCueDisplay(c);
+        setCueOwner(c, null);
+      }
       s.cues = [];
       s.active = [];
       s.styles = [];
@@ -141,6 +151,7 @@
         s.explicit = true;
         if (s.mode === v) return;
         s.mode = v;
+        if (v === 'disabled') for (const c of s.cues) resetCueDisplay(c);
         if (s.element) native.check(s.element);
         if (s.media) {
           const list=mediaLists.get(s.media);
@@ -203,13 +214,47 @@
           const cueIndex=ordered.indexOf(cue);
           if ((!was && is) || missed) events.push({time:start,trackIndex,cueIndex,cue,type:'enter'});
           if ((was && !is) || missed) {
+            resetCueDisplay(cue);
             events.push({time:Math.max(start,end),trackIndex,cueIndex,cue,type:'exit'});
             if (normal && pauseOnExit) pause=true;
           }
         }
+        if (s.mode === 'disabled' || native.showPoster(l.media)) {
+          for (const cue of previous) resetCueDisplay(cue);
+        }
         s.active=next;
         s.previousCues=new Set(ordered);
         if (events.length!==count) affected.push(s);
+      }
+      // WebVTT § 6.1: keep each active cue's computed auto line while it stays active, and place
+      // newly active auto-line cues onto the first unoccupied bottom line.
+      const usedLines = new Set();
+      const pendingAuto = [];
+      for (const track of l.items) {
+        const s = tracks.get(track);
+        if (!s || s.mode !== 'showing') continue;
+        const k = track.kind;
+        if (k !== 'subtitles' && k !== 'captions') continue;
+        for (const cue of s.active) {
+          const cs = cueState(cue);
+          if (!cs || !cs.snapToLines || cs.region !== null || cs.vertical !== '') continue;
+          if (!cs.hasBeenReset) {
+            const line = cs.line === 'auto' ? cs.computedLine : cs.line;
+            if (typeof line === 'number' && Number.isFinite(line) && line < 0) usedLines.add(Math.trunc(line));
+          } else if (cs.line !== 'auto') {
+            if (typeof cs.line === 'number' && Number.isFinite(cs.line) && cs.line < 0) usedLines.add(Math.trunc(cs.line));
+            cs.hasBeenReset = false;
+          } else {
+            pendingAuto.push(cs);
+          }
+        }
+      }
+      for (const cs of pendingAuto) {
+        let line = -1;
+        while (usedLines.has(line)) line--;
+        cs.computedLine = line;
+        cs.hasBeenReset = false;
+        usedLines.add(line);
       }
       events.sort((a,b)=>a.time-b.time || a.trackIndex-b.trackIndex || a.cueIndex-b.cueIndex ||
         (a.type===b.type ? 0 : a.type==='enter' ? -1 : 1));
@@ -375,7 +420,7 @@
               endTime:cs.endTime,
               vertical:cs.vertical,
               snapToLines:cs.snapToLines,
-              line:cs.line,
+              line:(cs.line === 'auto' && cs.computedLine != null) ? cs.computedLine : cs.line,
               lineAlign:cs.lineAlign,
               position:cs.position,
               positionAlign:cs.positionAlign,

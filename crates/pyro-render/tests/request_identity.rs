@@ -200,6 +200,8 @@ fn a_frame_shows_only_its_table_entry_for_its_client() {
         version: 7,
         sheets: Default::default(),
         highlights: Default::default(),
+        vertical_scroll_disabled: false,
+        xml_document: false,
     };
     let first = FrameContent {
         html: format!(
@@ -215,6 +217,8 @@ fn a_frame_shows_only_its_table_entry_for_its_client() {
         version: 1,
         sheets: Default::default(),
         highlights: Default::default(),
+        vertical_scroll_disabled: false,
+        xml_document: false,
     };
     let snapshot = Snapshot {
         html: format!(
@@ -585,6 +589,8 @@ fn each_frame_is_served_its_own_sheets_and_only_admitted_clients() {
             version: 1,
             sheets,
             highlights: Default::default(),
+            vertical_scroll_disabled: false,
+            xml_document: false,
         }
     };
     let snapshot = Snapshot {
@@ -666,6 +672,8 @@ fn a_urls_policy_is_its_sheet_objects() {
         version: 1,
         sheets: frame_sheets,
         highlights: Default::default(),
+        vertical_scroll_disabled: false,
+        xml_document: false,
     };
     let snapshot = Snapshot {
         html: "<!doctype html><link rel=stylesheet href='http://test/s.css' data-pyro-n-sheet=P data-pyro-n-sheet-referrer-policy='origin'>\

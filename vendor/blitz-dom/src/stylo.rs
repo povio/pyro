@@ -1430,6 +1430,7 @@ impl selectors::Element for BlitzNode<'_> {
                 self.element_state().contains(ElementState::INDETERMINATE)
             }
             NonTSPseudoClass::Lang(ref lang) => self.match_element_lang(None, lang),
+            NonTSPseudoClass::LinkTo(ref arg) => self.match_link_to(None, arg, context),
             // pyro: the element's directionality (`crate::direction`).
             NonTSPseudoClass::Dir(ref dir) => match &**dir {
                 "ltr" => !crate::direction::is_rtl(self),
@@ -2074,6 +2075,39 @@ impl<'a> TElement for BlitzNode<'a> {
             None => crate::lang::language(self)
                 .is_some_and(|lang| value.split(',').any(|r| crate::lang::range_matches(lang, r))),
         }
+    }
+
+    fn match_link_to(
+        &self,
+        override_href: Option<Option<style::selector_parser::AttrValue>>,
+        arg: &style::selector_parser::LinkToArgument,
+        context: &MatchingContext<'_, Self::Impl>,
+    ) -> bool {
+        let is_html_link = self.element_data().is_some_and(|e| {
+            e.name.ns == markup5ever::ns!(html)
+                && matches!(e.name.local.as_ref(), "a" | "area" | "link")
+        });
+        if !is_html_link {
+            return false;
+        }
+        let href = match &override_href {
+            Some(h) => h.as_deref().map(|v| &**v),
+            None => self
+                .attrs()
+                .and_then(|attrs| {
+                    attrs
+                        .iter()
+                        .find(|a| &*a.name.local == "href" && a.name.ns == markup5ever::ns!())
+                        .map(|a| a.value.as_str())
+                }),
+        };
+        let elem_base = url::Url::parse(&self.tree().base_url).ok();
+        style::stylesheets::location_rule::matches_link_to(
+            href,
+            elem_base.as_ref(),
+            arg,
+            context.extra_data.cascade_data,
+        )
     }
 
     // pyro: a link to the document itself (`ElementData::flush_link_visited`); its visited style

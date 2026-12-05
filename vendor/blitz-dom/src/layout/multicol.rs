@@ -375,6 +375,15 @@ struct Breaks {
     /// lines `orphans` and `widows` keep together, `break-inside: avoid` boxes. Merged: sorted,
     /// disjoint (touching ranges stay apart).
     strict: Vec<(f32, f32)>,
+    /// What no break may go through except when only orphans/widows block: line boxes, monolithic
+    /// boxes, `break-*: avoid`. Merged: sorted, disjoint.
+    avoid_break: Vec<(f32, f32)>,
+    /// `break-before`/`break-after: avoid` spans `(prev_unit_top, end, boundary)` that only avoid
+    /// breaking early once a column reaches `boundary` (`limit >= boundary - EPSILON`).
+    avoid_joins: Vec<(f32, f32, f32)>,
+    /// pyro: monolithic boxes in parallel grid/table rows that overflow their column without
+    /// expanding the shared column height `(id, top, bottom)`.
+    parallel_monolithic_overflows: Vec<(crate::NodeId, f32, f32)>,
     /// What no break may go through at all (unless it is taller than a column): line boxes and
     /// monolithic boxes. Merged.
     loose: Vec<(f32, f32)>,
@@ -655,6 +664,42 @@ impl Breaks {
         }
     }
 
+    fn break_before_with_joins(
+        ranges: &[(f32, f32)],
+        joins: &[(f32, f32, f32)],
+        start: f32,
+        limit: f32,
+        max_span: Option<f32>,
+    ) -> (Option<f32>, Option<f32>) {
+        let mut end = limit;
+        let mut shortage: Option<f32> = None;
+        for _ in 0..64 {
+            let mut moved = None;
+            if let Some((a, b)) = containing(ranges, end) {
+                shortage = Some(shortage.map_or(b - limit, |s: f32| s.max(b - limit)));
+                if max_span.is_some_and(|cap| b - a > cap + EPSILON) {
+                    return (None, shortage);
+                }
+                moved = Some(a);
+            }
+            for &(a, b, boundary) in joins {
+                if limit >= boundary - EPSILON && a < end - EPSILON && b > end + EPSILON {
+                    shortage = Some(shortage.map_or(b - limit, |s: f32| s.max(b - limit)));
+                    if max_span.is_some_and(|cap| b - a > cap + EPSILON) {
+                        return (None, shortage);
+                    }
+                    moved = Some(moved.map_or(a, |m: f32| m.min(a)));
+                }
+            }
+            match moved {
+                Some(a) if a > start + EPSILON => end = a,
+                Some(_) => return (None, shortage),
+                None => return (Some(end), shortage),
+            }
+        }
+        (None, shortage)
+    }
+
     /// Where the column before a break at `at` ends and the column after it starts: at the
     /// margins it lies in, the first ends where they start and the second starts past them.
     fn break_at(&self, at: f32) -> (f32, f32) {
@@ -847,7 +892,7 @@ impl Breaks {
             // (a monolithic box after a margin at the column's start is cut where the column ends,
             // not moved to the next column; WPT css-grid `alignment/grid-item-mixed-baseline-004`).
             let holds_content = |end: &f32| self.break_at(*end).0 > start + EPSILON;
-            let (strict, strict_short) = Self::break_before(&self.strict, start, limit);
+            let (strict, strict_short) = Self::break_before_with_joins(&self.strict, &self.avoid_joins, start, limit, None);
             // pyro: a break that leaves the column nothing but margins is none: the column must grow past the
             // next unbreakable range to hold it (the margin before a monolithic box at the strip's start is
             // no column of its own; Chromium, WPT css-multicol `multicol-fill-balance-009`).
@@ -872,24 +917,32 @@ impl Breaks {
                 Some(end) => end,
                 None => {
                     run.violations += 1;
-                    let (loose, loose_short) = Self::break_before(&self.loose, start, limit);
-                    let loose = loose.filter(holds_content);
-                    note(&mut run, loose_short);
-                    // Taller than a column: cut where the column ends.
-                    // pyro: but in columns of `column-height: 0` nothing fits a slice: what
-                    // cannot break (a line, a monolithic box) is held whole and overflows its
-                    // column (WPT css-multicol `column-height-023`). In any other column it is
-                    // cut, as Chromium cuts monolithic content taller than its fragmentainer (WPT
-                    // css-contain `contain-size-breaks-001`, `contain-size-multicol-004`), also in
-                    // the 1px columns of a container with no height left
-                    // (`multicol-span-all-children-height-003`).
-                    loose.unwrap_or_else(|| match containing(&self.loose, limit) {
-                        Some((a, b)) if no_height && a <= start + EPSILON => forced.map_or(b, |f| b.min(f)),
-                        _ => match containing(&self.whole, limit) {
-                            Some((a, b)) if a <= start + EPSILON => forced.map_or(b, |f| b.min(f)),
-                            _ => limit,
-                        },
-                    })
+                    let (avoid, avoid_short) = Self::break_before_with_joins(&self.avoid_break, &self.avoid_joins, start, limit, Some(height));
+                    let avoid = avoid.filter(holds_content);
+                    note(&mut run, avoid_short);
+                    match avoid {
+                        Some(end) => end,
+                        None => {
+                            let (loose, loose_short) = Self::break_before(&self.loose, start, limit);
+                            let loose = loose.filter(holds_content);
+                            note(&mut run, loose_short);
+                            // Taller than a column: cut where the column ends.
+                            // pyro: but in columns of `column-height: 0` nothing fits a slice: what
+                            // cannot break (a line, a monolithic box) is held whole and overflows its
+                            // column (WPT css-multicol `column-height-023`). In any other column it is
+                            // cut, as Chromium cuts monolithic content taller than its fragmentainer (WPT
+                            // css-contain `contain-size-breaks-001`, `contain-size-multicol-004`), also in
+                            // the 1px columns of a container with no height left
+                            // (`multicol-span-all-children-height-003`).
+                            loose.unwrap_or_else(|| match containing(&self.loose, limit) {
+                                Some((a, b)) if no_height && a <= start + EPSILON => forced.map_or(b, |f| b.min(f)),
+                                _ => match containing(&self.whole, limit) {
+                                    Some((a, b)) if a <= start + EPSILON => forced.map_or(b, |f| b.min(f)),
+                                    _ => limit,
+                                },
+                            })
+                        }
+                    }
                 }
             };
             let (end, next) = self.break_at_with_height(end, height);
@@ -1130,6 +1183,13 @@ impl LayoutPassState<'_> {
                 }
                 for (e, d) in entry.iter_mut().zip(deltas.iter()) {
                     *e += d;
+                }
+                if self.nodes[*id].primary_styles().is_some_and(|s| {
+                    s.get_position().height.is_auto()
+                        && taffy::CoreStyle::aspect_ratio(&stylo_taffy::TaffyStyloStyle::from(&**s)).is_some()
+                }) {
+                    let prev = self.column_expansion.get(id).copied().unwrap_or(0.0);
+                    self.column_expansion.insert(*id, prev + shift);
                 }
                 use taffy::CacheTree as _;
                 let mut at = Some(*id);
@@ -1376,14 +1436,14 @@ impl LayoutPassState<'_> {
                     .then(|| breaks.balance(count, limit))
                     .filter(|&h| h >= 1.0)
             });
-            if let Some(height) = fragmentainer && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.parallel_items.is_empty() || !breaks.forced_parallel_items.is_empty() || !breaks.parallel_inline_items.is_empty()) {
+            if let Some(height) = fragmentainer && pass <= 5 && self.nested_pass_budget > 0 && (!breaks.parallel_items.is_empty() || !breaks.forced_parallel_items.is_empty() || !breaks.parallel_inline_items.is_empty() || !breaks.parallel_monolithic_overflows.is_empty()) {
                 let run = breaks.fill(height, MAX_COLUMNS);
                 let col_of = |y: f32, for_forced: bool| -> (f32, f32) {
                     let col_index = ((y - content_top) / height + 1e-4).floor().max(0.0);
                     let nom_start = content_top + col_index * height;
                     let ci = run.columns.partition_point(|&(_, end)| end <= y + EPSILON);
                     if let Some(&(s, e)) = run.columns.get(ci)
-                        && ((for_forced && ci == 0) || (ci > 0 && s >= run.columns[ci - 1].0 + height - EPSILON))
+                        && (ci > 0 || for_forced)
                     {
                         (s, e.max(s + height))
                     } else {
@@ -1453,6 +1513,32 @@ impl LayoutPassState<'_> {
                 }
                 if self.apply_parallel_inline_shifts(dom_id, content_top, height, Some(&run.columns), &breaks.parallel_inline_items) {
                     changed = true;
+                }
+                for &(id, top, bottom) in &breaks.parallel_monolithic_overflows {
+                    if height <= EPSILON || top < content_top - EPSILON {
+                        continue;
+                    }
+                    let (_, col_end) = col_of(top, false);
+                    let wanted = if bottom > col_end + EPSILON && bottom - top > height + EPSILON {
+                        (bottom - col_end).max(0.0)
+                    } else {
+                        0.0
+                    };
+                    let prior = self.parallel_monolithic_trims.get(&id).copied().unwrap_or(0.0);
+                    if (prior - wanted).abs() > EPSILON {
+                        if wanted > EPSILON {
+                            self.parallel_monolithic_trims.insert(id, wanted);
+                        } else {
+                            self.parallel_monolithic_trims.remove(&id);
+                        }
+                        use taffy::CacheTree as _;
+                        let mut at = Some(id);
+                        while let Some(node) = at.filter(|&n| n != dom_id) {
+                            self.cache_clear(crate::taffy_node_id(node));
+                            at = self.nodes[node].layout_parent.get();
+                        }
+                        changed = true;
+                    }
                 }
                 if changed {
                     self.nested_pass_budget -= 1;
@@ -3733,10 +3819,15 @@ impl BaseDocument {
         found.forced.append(&mut found.forced_after);
         found.forced.sort_by(f32::total_cmp);
         found.forced.dedup_by(|a, b| (*a - *b).abs() <= EPSILON);
+        let mut all_strict = found.strict.clone();
+        all_strict.extend_from_slice(&found.widows_orphans);
         Breaks {
             start,
             end,
-            strict: merge(found.strict),
+            strict: merge(all_strict),
+            avoid_break: merge(found.strict),
+            avoid_joins: found.avoid_joins,
+            parallel_monolithic_overflows: found.parallel_monolithic_overflows,
             loose: merge(found.loose),
             whole_in_empty_columns: false,
             one_column_when_empty: false,
@@ -3797,7 +3888,7 @@ impl BaseDocument {
                 let margin_box = (child_top - layout.margin.top.max(0.0), child_bottom + layout.margin.bottom.max(0.0));
                 found.strict.push(margin_box);
                 found.loose.push(margin_box);
-                if held_whole(child, &style) {
+                if held_whole(child, &style) && !found.suppress_whole {
                     found.whole.push((child_top, child_bottom));
                     if let Some(anc_end) = found.constrained_end
                         && child_top < anc_end - EPSILON
@@ -4132,10 +4223,10 @@ impl BaseDocument {
             // `position-absolute-in-inline-007b`, `-008b`).
             let (after_split, before_split) = self.split_inline_neighbours(parent);
             if !after_split {
-                found.strict.push((lines[0].0, lines[orphans.min(n) - 1].1));
+                found.widows_orphans.push((lines[0].0, lines[orphans.min(n) - 1].1));
             }
-            if !before_split {
-                found.strict.push((lines[n - widows.min(n)].0, lines[n - 1].1));
+            if !before_split && !(found.in_grid_item && (n <= widows || n - widows < orphans)) {
+                found.widows_orphans.push((lines[n - widows.min(n)].0, lines[n - 1].1));
             }
             if orphans > 1 && n >= orphans {
                 found.orphan_groups.push((lines, orphans));
@@ -4314,7 +4405,11 @@ impl BaseDocument {
                     && (child_avoids_before || avoid_after)
                 {
                     let end = if leaf { child_bottom } else { self.first_unit_bottom(child_id, child_top) };
-                    found.strict.push((previous_unit_top.min(bottom.min(child_top) - 2.0 * EPSILON), end.max(child_top + 2.0 * EPSILON)));
+                    found.avoid_joins.push((
+                        previous_unit_top.min(bottom.min(child_top) - 2.0 * EPSILON),
+                        end.max(child_top + 2.0 * EPSILON),
+                        child_top,
+                    ));
                 }
                 avoid_after = avoids(style.get_box().break_after)
                     || (!contains_layout && self.last_descendant_avoids_break_after(child_id));
@@ -4354,12 +4449,20 @@ impl BaseDocument {
                     let margin_box = (child_top - m_top, child_bottom + m_bot);
                     found.strict.push(margin_box);
                     found.loose.push(margin_box);
-                } else if avoids_column_break_inside(&style) {
+                } else if avoids_column_break_inside(&style)
+                    || (child.flags.is_inline_root()
+                        && child.layout_children.borrow().as_deref().is_none_or(|c| c.is_empty())
+                        && child.element_data().is_some_and(|e| {
+                            e.inline_layout_data.as_deref().is_some_and(|t| {
+                                t.layout.lines().filter(|l| !l.text_range().is_empty() || l.items().next().is_some()).count() <= 1
+                            })
+                        }))
+                {
                     if found.container != Some(parent)
                         && top + node.unrounded_layout().size.height > child_top + EPSILON
                     {
                         found.parallel_floats.push((child_id, top, child_top, child_bottom));
-                    } else {
+                    } else if avoids_column_break_inside(&style) {
                         found.strict.push((child_top - m_top, child_bottom + m_bot));
                     }
                 } else if m_bot > EPSILON {
@@ -4470,6 +4573,7 @@ impl BaseDocument {
                     let clip_mark = clips_y.then(|| (
                         found.bottom,
                         found.strict.len(),
+                        found.widows_orphans.len(),
                         found.loose.len(),
                         found.whole.len(),
                         found.gaps.len(),
@@ -4506,8 +4610,8 @@ impl BaseDocument {
                     found.parallel = previous_parallel;
                     found.parallel_end = previous_end;
                     found.constrained_end = previous_constrained;
-                    if let Some((prev_bottom, s0, l0, w0, g0, f0, fa0)) = clip_mark {
-                        Self::clamp_clipped_breaks(found, child_bottom, prev_bottom, s0, l0, w0, g0, f0, fa0);
+                    if let Some((prev_bottom, s0, wo0, l0, w0, g0, f0, fa0)) = clip_mark {
+                        Self::clamp_clipped_breaks(found, child_bottom, prev_bottom, s0, wo0, l0, w0, g0, f0, fa0);
                     }
                 }
             } else if fragmentable_flex_or_grid(child, &style) {
@@ -4522,6 +4626,7 @@ impl BaseDocument {
                 let clip_mark = clips_y.then(|| (
                     found.bottom,
                     found.strict.len(),
+                    found.widows_orphans.len(),
                     found.loose.len(),
                     found.whole.len(),
                     found.gaps.len(),
@@ -4533,8 +4638,8 @@ impl BaseDocument {
                 } else {
                     crate::util::ensure_stack(|| self.collect_grid_breaks(child_id, child_top, child_bottom, &style, layout, found, trims));
                 }
-                if let Some((prev_bottom, s0, l0, w0, g0, f0, fa0)) = clip_mark {
-                    Self::clamp_clipped_breaks(found, child_bottom, prev_bottom, s0, l0, w0, g0, f0, fa0);
+                if let Some((prev_bottom, s0, wo0, l0, w0, g0, f0, fa0)) = clip_mark {
+                    Self::clamp_clipped_breaks(found, child_bottom, prev_bottom, s0, wo0, l0, w0, g0, f0, fa0);
                 }
             } else if child.flags.is_table_root() && !avoids_column_break_inside(&style) {
                 self.collect_table_breaks(child_id, child_top, child_bottom, &style, layout, found, trims);
@@ -4543,12 +4648,16 @@ impl BaseDocument {
                     found.strict.push((child_top, child_bottom));
                     found.loose.push((child_top, child_bottom));
                     if held_whole(child, &style) {
-                        found.whole.push((child_top, child_bottom));
-                        if let Some(anc_end) = found.constrained_end
-                            && child_top < anc_end - EPSILON
-                            && child_bottom > anc_end + EPSILON
-                        {
-                            found.constrained_whole.push((child_top, child_bottom, anc_end));
+                        if found.suppress_whole {
+                            found.parallel_monolithic_overflows.push((child_id, child_top, child_bottom));
+                        } else {
+                            found.whole.push((child_top, child_bottom));
+                            if let Some(anc_end) = found.constrained_end
+                                && child_top < anc_end - EPSILON
+                                && child_bottom > anc_end + EPSILON
+                            {
+                                found.constrained_whole.push((child_top, child_bottom, anc_end));
+                            }
                         }
                     }
                 }
@@ -4763,6 +4872,7 @@ impl BaseDocument {
         clip_bottom: f32,
         prev_bottom: f32,
         s0: usize,
+        wo0: usize,
         l0: usize,
         w0: usize,
         g0: usize,
@@ -4786,6 +4896,7 @@ impl BaseDocument {
             }
         };
         clamp_ranges(&mut found.strict, s0);
+        clamp_ranges(&mut found.widows_orphans, wo0);
         clamp_ranges(&mut found.loose, l0);
         clamp_ranges(&mut found.whole, w0);
         clamp_ranges(&mut found.gaps, g0);
@@ -4834,6 +4945,7 @@ impl BaseDocument {
             let clip_mark = clips_y.then(|| (
                 found.bottom,
                 found.strict.len(),
+                found.widows_orphans.len(),
                 found.loose.len(),
                 found.whole.len(),
                 found.gaps.len(),
@@ -4846,8 +4958,8 @@ impl BaseDocument {
             }
             crate::util::ensure_stack(|| self.collect_breaks(item_id, item_top, found, None, trims));
             found.constrained_end = previous_constrained;
-            if let Some((prev_bottom, s0, l0, w0, g0, f0, fa0)) = clip_mark {
-                Self::clamp_clipped_breaks(found, item_bottom, prev_bottom, s0, l0, w0, g0, f0, fa0);
+            if let Some((prev_bottom, s0, wo0, l0, w0, g0, f0, fa0)) = clip_mark {
+                Self::clamp_clipped_breaks(found, item_bottom, prev_bottom, s0, wo0, l0, w0, g0, f0, fa0);
             }
         } else if fragmentable_flex_or_grid(item, item_style) {
             if !item_style.get_position().height.is_auto()
@@ -4860,6 +4972,7 @@ impl BaseDocument {
             let clip_mark = clips_y.then(|| (
                 found.bottom,
                 found.strict.len(),
+                found.widows_orphans.len(),
                 found.loose.len(),
                 found.whole.len(),
                 found.gaps.len(),
@@ -4876,8 +4989,8 @@ impl BaseDocument {
                 crate::util::ensure_stack(|| self.collect_grid_breaks(item_id, item_top, item_bottom, item_style, item_layout, found, trims));
             }
             found.constrained_end = previous_constrained;
-            if let Some((prev_bottom, s0, l0, w0, g0, f0, fa0)) = clip_mark {
-                Self::clamp_clipped_breaks(found, item_bottom, prev_bottom, s0, l0, w0, g0, f0, fa0);
+            if let Some((prev_bottom, s0, wo0, l0, w0, g0, f0, fa0)) = clip_mark {
+                Self::clamp_clipped_breaks(found, item_bottom, prev_bottom, s0, wo0, l0, w0, g0, f0, fa0);
             }
         } else if item.flags.is_table_root() && !avoids_column_break_inside(item_style) {
             self.collect_table_breaks(item_id, item_top, item_bottom, item_style, item_layout, found, trims);
@@ -4885,7 +4998,11 @@ impl BaseDocument {
             found.strict.push((item_top, item_bottom));
             found.loose.push((item_top, item_bottom));
             if held_whole(item, item_style) {
-                found.whole.push((item_top, item_bottom));
+                if found.suppress_whole {
+                    found.parallel_monolithic_overflows.push((item_id, item_top, item_bottom));
+                } else {
+                    found.whole.push((item_top, item_bottom));
+                }
             }
             if nested {
                 found.nested.push((item_id, item_top));
@@ -5389,6 +5506,8 @@ impl BaseDocument {
 
         struct GridItem {
             id: crate::NodeId,
+            parent_id: crate::NodeId,
+            parent_top: f32,
             top: f32,
             bottom: f32,
             left: f32,
@@ -5478,6 +5597,8 @@ impl BaseDocument {
                     && !child.flags.is_inline_root();
                 items.push(GridItem {
                     id: child_id,
+                    parent_id: cur_id,
+                    parent_top: cur_top,
                     top: item_top,
                     bottom: item_bottom,
                     left: layout.location.x,
@@ -5605,14 +5726,29 @@ impl BaseDocument {
             Some(pos.saturating_sub(1))
         };
         let mut order: Vec<usize> = (0..items.len()).collect();
-        order.sort_by(|&a, &b| items[a].top.total_cmp(&items[b].top));
+        order.sort_by(|&a, &b| {
+            let ta = items[a].top - items[a].margin_top.min(0.0);
+            let tb = items[b].top - items[b].margin_top.min(0.0);
+            ta.total_cmp(&tb).then_with(|| items[a].top.total_cmp(&items[b].top))
+        });
         let mut rows: Vec<(f32, f32, Option<usize>, Vec<usize>)> = Vec::new();
         for idx in order {
             let it = &items[idx];
-            let it_track = track_of(it.top);
+            let it_track = track_of(it.top - it.margin_top.min(0.0));
+            if let Some(t) = it_track
+                && let Some(&track_start) = track_starts.get(t)
+                && it.top < track_start - EPSILON
+            {
+                found.overlapping_starts.push(FlowContinuation {
+                    owner: it.parent_id,
+                    resume: it.id,
+                    origin: it.parent_top,
+                    consumed: (track_start - it.parent_top) + 2.0 * EPSILON,
+                });
+            }
             match rows.last_mut() {
                 Some(row)
-                    if it.top < row.1 - EPSILON
+                    if (it.top < row.1 - EPSILON || it_track.is_some_and(|t| row.2 == Some(t)))
                         && match (row.2, it_track) {
                             (Some(rt), Some(it_t)) => it_t <= rt,
                             _ => true,
@@ -5663,9 +5799,10 @@ impl BaseDocument {
                             .map(|&i| self.first_unit_bottom(items[i].id, items[i].top))
                             .fold(row_top, f32::max)
                     };
-                    found.strict.push((
+                    found.avoid_joins.push((
                         prev_unit_top.min(prev_bottom.min(row_top) - 2.0 * EPSILON),
                         end.max(row_top + 2.0 * EPSILON),
+                        row_top,
                     ));
                 }
                 let gap_start = prev_bottom + prev_m_bot;
@@ -5681,11 +5818,7 @@ impl BaseDocument {
                 }
             }
             let unit_top = if row_leaf {
-                let unbreakable = row_items.iter().any(|&i| {
-                    let n = &self.nodes[items[i].id];
-                    n.primary_styles().is_some_and(|s| !fragmentable(n, &s) || avoids_column_break_inside(&s))
-                });
-                if unbreakable { row_top } else { row_bottom }
+                row_top
             } else {
                 row_items
                     .iter()
@@ -5694,6 +5827,16 @@ impl BaseDocument {
             };
             prev_row = Some((row_bottom, row_m_bot, unit_top, row_avoid_after, row_force_after));
 
+            let row_parallel = row_items.len() > 1
+                && row_items.iter().enumerate().any(|(ai, &i)| {
+                    row_items[ai + 1..].iter().any(|&j| {
+                        items[i].right <= items[j].left + EPSILON || items[j].right <= items[i].left + EPSILON
+                    })
+                });
+            let prev_in_grid = found.in_grid_item;
+            let prev_suppress_whole = found.suppress_whole;
+            found.in_grid_item = true;
+            found.suppress_whole |= row_parallel;
             for &idx in row_items {
                 let it = &items[idx];
                 self.collect_parallel_item_monolithics(it.id, it.top, found);
@@ -5715,6 +5858,8 @@ impl BaseDocument {
                     self.collect_item_breaks(it.id, it.top, it.bottom, &style, layout, found, trims);
                 }
             }
+            found.in_grid_item = prev_in_grid;
+            found.suppress_whole = prev_suppress_whole;
         }
     }
 
@@ -6194,11 +6339,16 @@ struct Found {
     fixed_columns: bool,
     parallel: bool,
     parallel_lanes: bool,
+    in_grid_item: bool,
+    suppress_whole: bool,
     parallel_floats: Vec<(crate::NodeId, f32, f32, f32)>,
     parallel_items: Vec<(crate::NodeId, f32, f32, f32, bool)>,
+    parallel_monolithic_overflows: Vec<(crate::NodeId, f32, f32)>,
     parallel_inline_items: Vec<(crate::NodeId, bool, Vec<(f32, f32)>)>,
     forced_parallel_items: Vec<(crate::NodeId, f32, f32)>,
     strict: Vec<(f32, f32)>,
+    avoid_joins: Vec<(f32, f32, f32)>,
+    widows_orphans: Vec<(f32, f32)>,
     /// pyro: see [`Breaks::whole`].
     whole: Vec<(f32, f32)>,
     /// pyro: see [`Breaks::constrained_whole`].
@@ -6705,7 +6855,10 @@ mod tests {
         Breaks {
             start: 0.0,
             end,
-            strict: merge(strict),
+            strict: merge(strict.clone()),
+            avoid_break: merge(strict),
+            avoid_joins: Vec::new(),
+            parallel_monolithic_overflows: Vec::new(),
             loose: merge(loose),
             whole_in_empty_columns: false,
             one_column_when_empty: false,

@@ -321,7 +321,7 @@ pub fn resolve_transform_zoomed(
     // pyro: a `rotate` is in the matrix at the transform list's precision, f32 (stylo casts the
     // list's matrix to f32): `rotate: 45deg` is then the matrix `transform: rotate(45deg)` is, where
     // its f64 sine and cosine moved antialiased edges by a level (WPT individual-transform-2a/b/c).
-    if rotate.is_some() {
+    if rotate.is_some() || offset.is_some() {
         resolved = Affine::new(resolved.as_coeffs().map(|v| v as f32 as f64));
     }
 

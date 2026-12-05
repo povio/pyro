@@ -411,6 +411,8 @@ fn a_frame_scrolled_past_its_reach_lays_out_its_timelines_at_the_reachable_offse
         version: 1,
         sheets: Default::default(),
         highlights: Default::default(),
+        vertical_scroll_disabled: false,
+        xml_document: false,
     };
     let mut grow = css("grow", None, 0.0);
     grow.timeline =

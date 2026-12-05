@@ -799,8 +799,13 @@ mod oxide {
         }
         // Ignore unexpected EOF during finalize so truncated progressive streams can still render.
         let _ = image.finalize();
-        image.set_cms(Moxcms);
-        image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Perceptual));
+        // Leave CMYK images in their native CMYK(A) space because `jxl-oxide`'s built-in
+        // `request_color_encoding(srgb)` mis-handles multi-layer CMYK blending; convert via
+        // `moxcms` after compositing in `render_to_rgba`.
+        if !image.pixel_format().has_black() {
+            image.set_cms(Moxcms);
+            image.request_color_encoding(EnumColourEncoding::srgb(RenderingIntent::Perceptual));
+        }
         Ok(image)
     }
 
@@ -845,6 +850,60 @@ mod oxide {
 
         let premul = alpha_associated(image);
         let mut rgba = Vec::with_capacity(expected_rgba);
+        if image.pixel_format().has_black() && channels >= 4 {
+            let has_alpha = channels >= 5;
+            let pixel_count = (w as usize) * (h as usize);
+            let mut cmyk = Vec::with_capacity(pixel_count * 4);
+            for px in fbuf.chunks_exact(channels) {
+                // JXL encodes CMYK as `1.0 - ink`; `moxcms` expects ink in `[0, 1]`.
+                cmyk.push(1.0 - px[0]);
+                cmyk.push(1.0 - px[1]);
+                cmyk.push(1.0 - px[2]);
+                cmyk.push(1.0 - px[3]);
+            }
+            let mut rgb = vec![0.0f32; pixel_count * 3];
+            let converted = image
+                .original_icc()
+                .and_then(|icc| moxcms::ColorProfile::new_from_slice(icc).ok())
+                .and_then(|from_p| {
+                    let to_p = moxcms::ColorProfile::new_srgb();
+                    let opts = moxcms::TransformOptions {
+                        rendering_intent: moxcms::RenderingIntent::Perceptual,
+                        ..Default::default()
+                    };
+                    let tf = from_p
+                        .create_transform_f32(moxcms::Layout::Rgba, &to_p, moxcms::Layout::Rgb, opts)
+                        .ok()?;
+                    tf.transform(&cmyk, &mut rgb).ok()
+                })
+                .is_some();
+            if !converted {
+                for (cmyk_px, rgb_px) in cmyk.chunks_exact(4).zip(rgb.chunks_exact_mut(3)) {
+                    let k = cmyk_px[3];
+                    rgb_px[0] = (1.0 - cmyk_px[0]) * (1.0 - k);
+                    rgb_px[1] = (1.0 - cmyk_px[1]) * (1.0 - k);
+                    rgb_px[2] = (1.0 - cmyk_px[2]) * (1.0 - k);
+                }
+            }
+            for (px, rgb_px) in fbuf.chunks_exact(channels).zip(rgb.chunks_exact(3)) {
+                let a = if has_alpha { px[4] } else { 1.0 };
+                if has_alpha && premul && a > 0.0 && a < 1.0 {
+                    let inv = 1.0 / a;
+                    rgba.push(f32_to_u8(rgb_px[0] * inv));
+                    rgba.push(f32_to_u8(rgb_px[1] * inv));
+                    rgba.push(f32_to_u8(rgb_px[2] * inv));
+                    rgba.push(f32_to_u8(a));
+                } else if has_alpha && premul && a <= 0.0 {
+                    rgba.extend_from_slice(&[0, 0, 0, 0]);
+                } else {
+                    rgba.push(f32_to_u8(rgb_px[0]));
+                    rgba.push(f32_to_u8(rgb_px[1]));
+                    rgba.push(f32_to_u8(rgb_px[2]));
+                    rgba.push(if has_alpha { f32_to_u8(a) } else { 255 });
+                }
+            }
+            return Ok((w, h, rgba));
+        }
         for px in fbuf.chunks_exact(channels) {
             match channels {
                 1 => {
@@ -928,7 +987,7 @@ mod oxide {
     pub(super) fn prefer_oxide_on_macos(bytes: &[u8]) -> bool {
         let mut uninit = JxlImage::builder().build_uninit();
         let mut rest = bytes;
-        let image = loop {
+        let mut image = loop {
             if !rest.is_empty() {
                 let Ok(consumed) = uninit.feed_bytes(rest) else { return false };
                 rest = &rest[consumed..];
@@ -944,7 +1003,14 @@ mod oxide {
                 Err(_) => return false,
             }
         };
-        if image.pixel_format().is_grayscale() {
+        if !rest.is_empty() {
+            let _ = image.feed_bytes(rest);
+        }
+        let _ = image.finalize();
+        if image.num_loaded_keyframes() == 0
+            || image.pixel_format().is_grayscale()
+            || image.pixel_format().has_black()
+        {
             return true;
         }
         if let Some(icc) = image.original_icc() {

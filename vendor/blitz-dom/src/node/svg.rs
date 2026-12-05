@@ -1095,11 +1095,45 @@ pub(crate) fn reference_candidates<'a>(
     out
 }
 
+/// Returns the byte index of the closing `)` of `url(...)` in `after` (the slice immediately
+/// after `"url("`), respecting quoted strings and balanced nested parentheses.
+pub(crate) fn find_url_closing_paren(after: &str) -> Option<usize> {
+    let mut quote: Option<char> = None;
+    let mut depth = 1usize;
+    let mut escaped = false;
+    for (i, ch) in after.char_indices() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        if let Some(q) = quote {
+            if ch == '\\' {
+                escaped = true;
+            } else if ch == q {
+                quote = None;
+            }
+            continue;
+        }
+        match ch {
+            '\'' | '"' => quote = Some(ch),
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(i);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 /// The URL of an attribute value that starts with a `url()` naming an element of another document
 /// (possibly followed by a paint fallback such as `url(res.svg#g) red`).
 fn attr_reference_url(value: &str) -> Option<&str> {
     let after = value.trim().strip_prefix("url(")?;
-    let end = after.find(')')?;
+    let end = find_url_closing_paren(after)?;
     let inner = after[..end].trim().trim_matches(|c| c == '"' || c == '\'');
     (!inner.starts_with('#') && inner.contains('#')).then_some(inner)
 }
@@ -1182,6 +1216,7 @@ fn absolute_length_px(length: svgtypes::Length) -> Option<f32> {
         LengthUnit::Em | LengthUnit::Ex | LengthUnit::Percent => return None,
     };
     let px = (length.number * scale) as f32;
+    let px = if px.is_finite() && (px - px.round()).abs() < 1e-4 { px.round() } else { px };
     (px.is_finite() && px >= 0.0).then_some(px)
 }
 

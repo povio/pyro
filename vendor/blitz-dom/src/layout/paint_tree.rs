@@ -701,6 +701,83 @@ impl BaseDocument {
         order
     }
 
+    /// Whether `node_id` is a horizontal non-stacking-context multicol container that holds a
+    /// `z == 0` OOF descendant whose containing block lies outside `node_id` (in the same enclosing
+    /// stacking context), so its own `z == 0` positioned boxes must hoist to preserve tree order.
+    fn multicol_has_escaping_oof(&self, mc: NodeId) -> bool {
+        let mc_node = &self.nodes[mc];
+        if mc_node.column_fragments().is_none()
+            || mc_node.vertical_column_fragments().is_some()
+            || mc_node.stacking_context.is_some()
+        {
+            return false;
+        }
+        if mc_node.primary_styles().is_some_and(|s| {
+            let b = s.get_box();
+            s.clone_position() != Position::Static
+                || !matches!(b.overflow_x, style::values::computed::Overflow::Visible)
+                || !matches!(b.overflow_y, style::values::computed::Overflow::Visible)
+                || b.used_containment().contains(style::values::specified::box_::Contain::PAINT)
+        }) {
+            return false;
+        }
+        let root_id = self.try_root_element().map(|r| r.id);
+        let is_sc = |cur: NodeId| -> bool {
+            Some(cur) == root_id
+                || self.nodes[cur].stacking_context.is_some()
+                || self.nodes[cur].is_stacking_context_root(false)
+        };
+        let sc_of = |mut id: Option<NodeId>| -> Option<NodeId> {
+            while let Some(cur) = id {
+                if is_sc(cur) {
+                    return Some(cur);
+                }
+                id = crate::layout::scroll_markers::box_parent(&self.nodes, cur);
+            }
+            root_id
+        };
+        let mc_sc = sc_of(Some(mc));
+        let mut stack = vec![mc];
+        let mut seen = 0usize;
+        while let Some(id) = stack.pop() {
+            seen += 1;
+            if seen > 256 {
+                return false;
+            }
+            if id != mc {
+                let node = &self.nodes[id];
+                if node.is_out_of_flow()
+                    && node.z_index() == 0
+                    && let Some(cb) = node.oof_containing_block.get()
+                {
+                    let mut inside_mc = false;
+                    let mut at = Some(cb);
+                    for _ in 0..64 {
+                        let Some(cur) = at else { break };
+                        if cur == mc {
+                            inside_mc = true;
+                            break;
+                        }
+                        if is_sc(cur) {
+                            break;
+                        }
+                        at = crate::layout::scroll_markers::box_parent(&self.nodes, cur);
+                    }
+                    if !inside_mc && sc_of(Some(cb)) == mc_sc {
+                        return true;
+                    }
+                }
+                if is_sc(id) || node.is_paint_layer_root() {
+                    continue;
+                }
+            }
+            let lc = self.nodes[id].layout_children.borrow();
+            let children = lc.as_deref().unwrap_or(&self.nodes[id].children);
+            stack.extend(children.iter().copied());
+        }
+        false
+    }
+
     /// `stacking_context` is the entry list of the nearest ancestor stacking
     /// context, or `None` when `node_id` is itself a stacking-context root.
     pub(crate) fn build_transition_paint_tree(&mut self, root: NodeId) {
@@ -733,7 +810,8 @@ impl BaseDocument {
                 .flags
                 .intersects(NodeFlags::HAS_FLOAT_PAINT_CHILDREN | NodeFlags::LIFTS_FLOATS)
                 || {
-                    let layer_root = stacking_context.is_none() || node.is_paint_layer_root();
+                    let layer_root = stacking_context.is_none()
+                        || (node.is_paint_layer_root() && !self.multicol_has_escaping_oof(node_id));
                     (!layer_root && node.paints_in_ancestor_phases()) == node.flags.contains(NodeFlags::LIFTS_FLOATS)
                 };
             // The build runs after the resolves it catches up with, whose
@@ -831,8 +909,8 @@ impl BaseDocument {
             hoisted_past_parent.sort_by_key(|&(anchor, _)| anchor);
             let mut next_hoisted = 0;
 
-            let is_layer_root =
-                stacking_context.is_none() || self.nodes[node_id].is_paint_layer_root();
+            let is_layer_root = stacking_context.is_none()
+                || (self.nodes[node_id].is_paint_layer_root() && !self.multicol_has_escaping_oof(node_id));
             // pyro: whether this box paints the floats of its subtree itself (CSS 2.1 Appendix E
             // step 5), or lifts them to the nearest ancestor that does, as positioned boxes are
             // lifted to the nearest layer root. Asked only when a float turns up.

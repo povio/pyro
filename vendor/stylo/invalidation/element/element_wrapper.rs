@@ -87,6 +87,11 @@ pub trait ElementSnapshot: Sized {
 
     /// The `xml:lang=""` or `lang=""` attribute value per this snapshot.
     fn lang_attr(&self) -> Option<AttrValue>;
+
+    /// The `href=""` attribute value per this snapshot.
+    fn href_attr(&self) -> Option<AttrValue> {
+        None
+    }
 }
 
 /// A snapshot map plus a small lookup cache, shared by all the `ElementWrapper`s created during
@@ -180,6 +185,15 @@ where
             current = current.parent_element()?;
         }
     }
+
+    #[cfg(feature = "servo")]
+    fn get_href(&self) -> Option<AttrValue> {
+        match self.snapshot() {
+            Some(snapshot) if snapshot.has_attrs() => snapshot.href_attr(),
+            _ => TElement::get_attr(&self.element, &local_name!("href"), &ns!())
+                .map(|s| AttrValue::from(s.as_str())),
+        }
+    }
 }
 
 impl<E> fmt::Debug for ElementWrapper<'_, '_, E>
@@ -242,6 +256,12 @@ where
                 return self
                     .element
                     .match_element_lang(Some(self.get_lang()), lang_arg);
+            },
+            #[cfg(feature = "servo")]
+            NonTSPseudoClass::LinkTo(ref arg) => {
+                return self
+                    .element
+                    .match_link_to(Some(self.get_href()), arg, context);
             },
 
             // :heading should match against snapshot before element

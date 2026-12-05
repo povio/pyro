@@ -84,6 +84,7 @@ pub(crate) struct Capture {
     reservation: Arc<Reservation>,
     old: Boxes,
     new: Boxes,
+    paused: Option<Arc<pyro_dom::geometry::TransitionBox>>,
     samples: Arc<[(usize, usize, f64)]>,
     scripted: Arc<[(String, String)]>,
     tree: Option<(std::rc::Weak<dyn pyro_dom::geometry::GeometrySource>, u64)>,
@@ -125,7 +126,7 @@ fn admit(page: Rc<PageDom>, local_slots: usize) -> Option<Capture> {
     if used.slots >= 16 || (child && (used.slots >= 12 || local_slots >= 4)) { return None; }
     used.slots += 1;
     drop(used);
-    Some(Capture { reservation: Arc::new(Reservation { scope:true, child, quota, pixels: 0, work: 0 }), old: Default::default(), new: Default::default(), samples: Default::default(), scripted: Default::default(), tree: None, root_key: None, size: None })
+    Some(Capture { reservation: Arc::new(Reservation { scope:true, child, quota, pixels: 0, work: 0 }), old: Default::default(), new: Default::default(), paused: None, samples: Default::default(), scripted: Default::default(), tree: None, root_key: None, size: None })
 }
 
 pub(crate) static MODULE: crate::lazy_module::LazyModule = crate::lazy_module::LazyModule {
@@ -185,6 +186,9 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         };
         let Some(source) = pyro_raster::capture::scope(&mut work, |_| {
             let layout = page.layout();
+            if layout.push_scroll() {
+                layout.set_scroll_pushed_at(crate::event::page_now_ms(&page));
+            }
             layout.synced_geometry_source(&page.dom.borrow()).cloned()
         }) else { attempt.failed(work); return Ok(s.boolean(false)); };
         let Some(source) = source else { return Ok(s.boolean(true)); };
@@ -196,9 +200,24 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         let Some(boxes) = result else { attempt.failed(work); return Ok(s.boolean(false)); };
         if boxes.iter().any(|item| others.contains(&item.key)) { attempt.failed(work); return Ok(s.boolean(false)); }
         if old {
-            reservation.pixels = boxes.iter().filter_map(|item| item.rgba.as_ref()).map(|img| img.len() as u64 / 4).sum();
-            attempt.pixels -= reservation.pixels;
+            let mut old_pixels: u64 = boxes.iter().filter_map(|item| item.rgba.as_ref()).map(|img| img.len() as u64 / 4).sum();
+            let paused = if scope.id == root.id {
+                let remaining = attempt.pixels.saturating_sub(old_pixels);
+                let Some(paused) = source.capture_paused_transition_scope(key, remaining, &mut work) else {
+                    attempt.failed(work);
+                    return Ok(s.boolean(false));
+                };
+                if let Some(img) = paused.as_ref().and_then(|bx| bx.rgba.as_ref()) {
+                    old_pixels += img.len() as u64 / 4;
+                }
+                paused.map(Arc::new)
+            } else {
+                None
+            };
+            reservation.pixels = old_pixels;
+            attempt.pixels = attempt.pixels.saturating_sub(reservation.pixels);
             record.old = boxes.into();
+            record.paused = paused;
             record.root_key = Some(key);
         } else {
             let cost = 1 + 4 * (record.old.len() + boxes.len()) as u64;
@@ -222,6 +241,67 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         let captures = page.transition_captures.borrow();
         let scope_key = pyro_dom::snapshot::render_key(scope.id);
         Ok(s.boolean(captures.as_ref().and_then(|map| map.get(&scope_key)).and_then(|record| record.size).is_some_and(|before| before != size)))
+    })?;
+    let sync_geometry = s.function("syncGeometry", |s, _, args| {
+        let Some(root) = s.unwrap::<crate::node::Node>(args.get(0)) else { return Ok(s.boolean(false)) };
+        let page = root.page();
+        let key = pyro_dom::snapshot::render_key(root.id);
+        let scope_key = s.unwrap::<crate::node::Node>(args.get(1))
+            .map(|n| pyro_dom::snapshot::render_key(n.id))
+            .unwrap_or(key);
+        let (source, mut work, existing) = {
+            let captures = page.transition_captures.borrow();
+            let Some(record) = captures.as_ref().and_then(|m| m.get(&scope_key)) else {
+                return Ok(s.boolean(false));
+            };
+            if record.tree.is_none() { return Ok(s.boolean(true)); }
+            let work = (u64::from(page.dom.borrow().slot_count()) + 1).max(4096);
+            let layout = page.layout();
+            if layout.push_scroll() {
+                layout.set_scroll_pushed_at(crate::event::page_now_ms(&page));
+            }
+            let Some(source) = layout.synced_geometry_source(&page.dom.borrow()).cloned() else {
+                return Ok(s.boolean(true));
+            };
+            (source, work, record.new.clone())
+        };
+        let Some(fresh) = source.capture_transition_with_frames(key, false, 0, &mut work, &[]) else {
+            return Ok(s.boolean(false));
+        };
+        let mut updated: Vec<pyro_dom::geometry::TransitionBox> = existing.iter().cloned().collect();
+        let mut changed = false;
+        for item in &mut updated {
+            let Some(f) = fresh.iter().find(|f| f.key == item.key) else { continue };
+            if item.size != f.size
+                || item.transform != f.transform
+                || item.transform_3d != f.transform_3d
+                || item.containing_group != f.containing_group
+                || item.children_border != f.children_border
+                || item.children_border_insets != f.children_border_insets
+            {
+                item.size = f.size;
+                item.transform = f.transform;
+                item.transform_3d = f.transform_3d;
+                item.containing_group = f.containing_group.clone();
+                item.children_border = f.children_border.clone();
+                item.children_border_insets = f.children_border_insets;
+                changed = true;
+            }
+        }
+        if changed {
+            let old = {
+                let captures = page.transition_captures.borrow();
+                captures.as_ref().and_then(|m| m.get(&scope_key)).map(|r| r.old.clone())
+            };
+            let Some(old) = old else { return Ok(s.boolean(false)); };
+            if !source.update_transition_new_boxes(key, &old, &updated) {
+                return Ok(s.boolean(false));
+            }
+            if let Some(record) = page.transition_captures.borrow_mut().as_mut().and_then(|m| m.get_mut(&scope_key)) {
+                record.new = updated.into();
+            }
+        }
+        Ok(s.boolean(true))
     })?;
     let animations = s.function("transitionAnimations", |s, _, args| {
         let Some(root) = s.unwrap::<crate::node::Node>(args.get(0)) else { return Ok(s.null()); };
@@ -254,6 +334,7 @@ fn natives<'s>(s: &Scope<'s>) -> JsResult<pyro_js::Object<'s>> {
         Ok(s.undefined())
     })?;
     out.set_atom("suppressRendering", suppress.value())?;
+    out.set_atom("syncGeometry", sync_geometry.value())?;
     out.set_atom("transitionAnimations", animations.value())?;
     let sample = s.function("sample",|s,_,args| {
         let Some(root) = s.unwrap::<crate::node::Node>(args.get(0)) else { return Ok(s.boolean(false)); };
@@ -389,9 +470,9 @@ impl PageDom {
         let captures = self.transition_captures.borrow();
         let Some(map) = captures.as_ref() else { return };
         for record in map.values() {
-            let Some(root) = record.tree.as_ref().map(|(_, root)| *root).or(record.root_key.filter(|_| !record.old.is_empty())) else { continue };
+            let Some(root) = record.tree.as_ref().map(|(_, root)| *root).or(record.root_key.filter(|_| !record.old.is_empty() || record.paused.is_some())) else { continue };
             out.push(pyro_dom::geometry::TransitionFrame { document: document.to_owned(), root,
-                old: record.old.clone(), new: record.new.clone(), samples: record.samples.clone(), scripted: record.scripted.clone(), reservation: record.reservation.clone(), job: None });
+                old: record.old.clone(), new: record.new.clone(), paused: record.paused.clone(), samples: record.samples.clone(), scripted: record.scripted.clone(), reservation: record.reservation.clone(), job: None });
         }
     }
 }

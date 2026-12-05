@@ -173,6 +173,7 @@ impl LocalFiles {
                 // The body with its final URL, tainting and status, written together.
                 Ok(body) if !body.bytes.is_empty() => fetch.bodies.finish_request(fetch.key.clone(), body, Some(fetch.generation)),
                 // An empty body counts as a failure (nothing to lay out with).
+                Err(err) if err.contains("ERR_BLOCKED_BY_CSP") => fetch.bodies.fail_blocked_request(&fetch.key, Some(fetch.generation)),
                 _ => fetch.bodies.fail_request(&fetch.key, Some(fetch.generation)),
             }),
         );
@@ -213,6 +214,22 @@ impl LocalFiles {
                 .filter(|body| options.integrity.as_deref().is_none_or(|i| pyro_webapi::sri::matches(i, body)))
                 .map(|body| Arc::new(LayoutBody::local(&url, body)))
         })();
+        if body.is_none() {
+            let blocked = pyro_net::Url::parse(&url).ok().is_some_and(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && self.loader.as_ref().is_some_and(|loader| {
+                        let document = client.map_or_else(|| loader.document(), str::to_owned);
+                        let kind = subresource_kind(options, destination);
+                        let bodies = loader.bodies();
+                        let key = bodies.effective_key(LayoutBodyKey::new(&document, u.as_str(), options, kind));
+                        bodies.has_blocked(&key)
+                    })
+            });
+            if blocked {
+                done(Err(pyro_net::csp::BLOCKED_BY_CSP.into()));
+                return;
+            }
+        }
         done(
             body.map(|body| pyro_render::Fetched {
                 body: body.bytes.clone(),

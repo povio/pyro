@@ -181,3 +181,8 @@ pub(crate) fn webgl_context<'s>(
 ) -> JsResult<Value<'s>> {
     MODULE.helper(s, page, "createWebGLContext", &[canvas, s.boolean(is_webgl2), settings])
 }
+
+/// Snapshots and clears the WebGL context's default drawing buffer for `transferToImageBitmap`.
+pub(crate) fn webgl_transfer<'s>(s: &Scope<'s>, page: &Rc<PageDom>, gl: Value<'s>) -> JsResult<Value<'s>> {
+    MODULE.helper(s, page, "transferWebGLPixels", &[gl])
+}

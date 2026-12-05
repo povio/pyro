@@ -1,3 +1,37 @@
+diff -ruN a/Cargo.toml b/Cargo.toml
+--- a/Cargo.toml	2026-11-11 19:55:57
++++ b/Cargo.toml	2026-12-05 22:09:43
+@@ -57,6 +57,8 @@
+     "string_cache",
+     "style_traits/servo",
+     "url",
++    "regex",
++    "urlpattern",
+     "selectors/to_shmem",
+     "to_shmem/servo",
+ ]
+@@ -241,6 +243,10 @@
+ 
+ [dependencies.to_shmem_derive]
+ version = "0.3.0"
++
++[dependencies.regex]
++version = "1.0"
++optional = true
+ 
+ [dependencies.uluru]
+ version = "3.0"
+@@ -250,6 +256,10 @@
+ features = ["serde"]
+ optional = true
+ 
++[dependencies.urlpattern]
++version = "0.6.0"
++optional = true
++
+ [dependencies.void]
+ version = "1.0.2"
+ 
 diff -ruN a/color/color_function.rs b/color/color_function.rs
 --- a/color/color_function.rs	2026-11-11 19:55:57
 +++ b/color/color_function.rs	2026-11-23 07:11:34
@@ -1468,24 +1502,41 @@ diff -ruN a/device/servo.rs b/device/servo.rs
                  // Deprecated system colors (CSS Color 4) mapped to Canvas.
 diff -ruN a/dom.rs b/dom.rs
 --- a/dom.rs	2026-11-11 19:55:57
-+++ b/dom.rs	2026-12-01 16:25:27
-@@ -499,6 +499,11 @@
++++ b/dom.rs	2026-12-05 22:09:43
+@@ -498,6 +498,11 @@
+ 
      /// Get this element's style attribute.
      fn style_attribute(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>>;
- 
++
 +    /// Original input of the parsed inline block, when the embedder reparses CSS.
 +    fn style_attribute_source(&self) -> Option<&str> {
 +        None
 +    }
-+
+ 
      /// Get this element's SMIL override declarations.
      fn smil_override(&self) -> Option<ArcBorrow<'_, Locked<PropertyDeclarationBlock>>> {
-         None
-@@ -951,7 +956,35 @@
-         &self,
+@@ -907,6 +912,17 @@
+     /// looking at the element and its ancestors.  (This argument is used
+     /// to implement matching of `:lang()` against snapshots.)
+     fn match_element_lang(&self, override_lang: Option<Option<AttrValue>>, value: &Lang) -> bool;
++
++    /// Returns whether this link element matches `:link-to(...)`.
++    #[cfg(feature = "servo")]
++    fn match_link_to(
++        &self,
++        _override_href: Option<Option<AttrValue>>,
++        _arg: &crate::selector_parser::LinkToArgument,
++        _context: &::selectors::context::MatchingContext<'_, Self::Impl>,
++    ) -> bool {
++        false
++    }
+ 
+     /// Returns whether this element is the main body element of the HTML
+     /// document it is on.
+@@ -952,6 +968,34 @@
          display: &Display,
      ) -> euclid::default::Size2D<Option<app_units::Au>>;
-+
+ 
 +    /// Last layout's selected fallback, if any.
 +    fn query_anchored_fallback(&self) -> Option<crate::values::specified::position::PositionTryFallbacksItem> { None }
 +
@@ -1503,7 +1554,7 @@ diff -ruN a/dom.rs b/dom.rs
 +    fn query_scrolled_edges(&self) -> crate::stylesheets::container_rule::ScrollableEdges {
 +        Default::default()
 +    }
- 
++
 +    /// pyro: the axes this scroll-state container is currently a snap target on (`snapped`).
 +    fn query_snapped_axes(&self) -> crate::stylesheets::container_rule::SnappedAxes {
 +        Default::default()
@@ -1517,7 +1568,7 @@ diff -ruN a/dom.rs b/dom.rs
      /// Returns true if the element has all of specified selector flags.
      fn has_selector_flags(&self, flags: ElementSelectorFlags) -> bool;
  
-@@ -974,6 +1007,9 @@
+@@ -974,6 +1018,9 @@
      /// Return the value of the given custom attribute if it exists.
      fn get_attr(&self, attr: &LocalName, namespace: &Namespace) -> Option<String>;
  
@@ -1527,7 +1578,7 @@ diff -ruN a/dom.rs b/dom.rs
      /// Traverse the siblings of the element, returning the element's sibling-index()
      /// and sibling-count(). Also populates `caches` with the sibling-index() and
      /// sibling-count() values for all siblings of this element.
-@@ -1003,7 +1039,27 @@
+@@ -1003,7 +1050,27 @@
  
  /// Provides element-level context needed during style computation.
  pub trait ElementContext {
@@ -1556,7 +1607,7 @@ diff -ruN a/dom.rs b/dom.rs
      fn opaque_element(&self) -> Option<OpaqueElement>;
  
      /// Opaque handle to the element's parent node.
-@@ -1023,6 +1079,36 @@
+@@ -1023,6 +1090,36 @@
  }
  
  impl<T: TElement> ElementContext for T {
@@ -1593,6 +1644,33 @@ diff -ruN a/dom.rs b/dom.rs
      fn opaque_element(&self) -> Option<OpaqueElement> {
          Some(self.opaque())
      }
+diff -ruN a/error_reporting.rs b/error_reporting.rs
+--- a/error_reporting.rs	2026-11-11 19:55:57
++++ b/error_reporting.rs	2026-12-05 22:09:43
+@@ -58,6 +58,8 @@
+     NeverMatchingHostSelector(String),
+     /// A view-transition declaration was not recognized.
+     UnsupportedViewTransitionDescriptor(&'a str, ParseError),
++    /// A @location descriptor declaration was not recognized.
++    UnsupportedLocationDescriptor(&'a str, ParseError),
+ }
+ 
+ impl<'a> fmt::Display for ContextualParseError<'a> {
+@@ -189,6 +191,14 @@
+                 write!(
+                     f,
+                     "Unsupported @view-transition descriptor declaration: '{}', ",
++                    decl
++                )?;
++                parse_error_to_str(err, f)
++            },
++            ContextualParseError::UnsupportedLocationDescriptor(decl, ref err) => {
++                write!(
++                    f,
++                    "Unsupported @location descriptor declaration: '{}', ",
+                     decl
+                 )?;
+                 parse_error_to_str(err, f)
 diff -ruN a/font_face.rs b/font_face.rs
 --- a/font_face.rs	2026-11-11 19:55:57
 +++ b/font_face.rs	2026-11-23 06:58:46
@@ -1662,8 +1740,49 @@ diff -ruN a/gecko/wrapper.rs b/gecko/wrapper.rs
              Some(c) => c,
 diff -ruN a/invalidation/element/element_wrapper.rs b/invalidation/element/element_wrapper.rs
 --- a/invalidation/element/element_wrapper.rs	2026-11-11 19:55:57
-+++ b/invalidation/element/element_wrapper.rs	2026-11-23 06:58:46
-@@ -407,6 +407,15 @@
++++ b/invalidation/element/element_wrapper.rs	2026-12-05 22:09:43
+@@ -87,6 +87,11 @@
+ 
+     /// The `xml:lang=""` or `lang=""` attribute value per this snapshot.
+     fn lang_attr(&self) -> Option<AttrValue>;
++
++    /// The `href=""` attribute value per this snapshot.
++    fn href_attr(&self) -> Option<AttrValue> {
++        None
++    }
+ }
+ 
+ /// A snapshot map plus a small lookup cache, shared by all the `ElementWrapper`s created during
+@@ -180,6 +185,15 @@
+             current = current.parent_element()?;
+         }
+     }
++
++    #[cfg(feature = "servo")]
++    fn get_href(&self) -> Option<AttrValue> {
++        match self.snapshot() {
++            Some(snapshot) if snapshot.has_attrs() => snapshot.href_attr(),
++            _ => TElement::get_attr(&self.element, &local_name!("href"), &ns!())
++                .map(|s| AttrValue::from(s.as_str())),
++        }
++    }
+ }
+ 
+ impl<E> fmt::Debug for ElementWrapper<'_, '_, E>
+@@ -243,6 +257,12 @@
+                     .element
+                     .match_element_lang(Some(self.get_lang()), lang_arg);
+             },
++            #[cfg(feature = "servo")]
++            NonTSPseudoClass::LinkTo(ref arg) => {
++                return self
++                    .element
++                    .match_link_to(Some(self.get_href()), arg, context);
++            },
+ 
+             // :heading should match against snapshot before element
+             #[cfg(feature = "gecko")]
+@@ -407,6 +427,15 @@
          }
      }
  
@@ -1681,7 +1800,7 @@ diff -ruN a/invalidation/element/element_wrapper.rs b/invalidation/element/eleme
              Some(snapshot) if snapshot.has_attrs() => snapshot.has_class(name, case_sensitivity),
 diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/invalidation_map.rs
 --- a/invalidation/element/invalidation_map.rs	2026-11-11 19:55:57
-+++ b/invalidation/element/invalidation_map.rs	2026-11-11 19:55:57
++++ b/invalidation/element/invalidation_map.rs	2026-12-05 22:09:43
 @@ -399,6 +399,11 @@
      pub used: bool,
      /// Flag indicating if invalidating a relative selector requires ancestor traversal.
@@ -1722,7 +1841,16 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
      // In normal invalidations, type-based dependencies don't need to be explicitly tracked;
      // elements don't change their types, and mutations cause invalidations to go descendant
      // (Where they are about to be styled anyway), and/or later-sibling direction (Where they
-@@ -720,6 +732,7 @@
+@@ -703,6 +715,8 @@
+             return add_attr_dependency(&local_name!("size"), collector);
+         },
+         NonTSPseudoClass::Lang(..) => local_name!("lang"),
++        #[cfg(feature = "servo")]
++        NonTSPseudoClass::LinkTo(..) => local_name!("href"),
+         NonTSPseudoClass::CustomState(ref name) => {
+             return add_custom_state_dependency(&name.0, collector);
+         },
+@@ -720,6 +734,7 @@
      if element_state.is_empty() {
          return Ok(());
      }
@@ -1730,7 +1858,7 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
      let dependency = collector.dependency();
      collector.state_map().insert(
          StateDependency {
-@@ -913,6 +926,13 @@
+@@ -913,6 +928,13 @@
          }
      }
  
@@ -1744,7 +1872,7 @@ diff -ruN a/invalidation/element/invalidation_map.rs b/invalidation/element/inva
      fn attribute_map(&mut self) -> &mut LocalNameDependencyMap {
          if self.relative_inner_collector.is_none() {
              &mut self.map.other_attribute_affecting_selectors
-@@ -1436,6 +1456,11 @@
+@@ -1436,6 +1458,11 @@
          &mut self
              .relative_selector_invalidation_map
              .state_affecting_selectors
@@ -1821,6 +1949,29 @@ diff -ruN a/invalidation/element/relative_selector.rs b/invalidation/element/rel
              self.invalidations
                  .push(AlreadyInvalidatedEntry::new(element, host, dependency));
          }
+diff -ruN a/invalidation/element/state_and_attributes.rs b/invalidation/element/state_and_attributes.rs
+--- a/invalidation/element/state_and_attributes.rs	2026-11-11 19:55:57
++++ b/invalidation/element/state_and_attributes.rs	2026-12-05 22:09:43
+@@ -72,7 +72,7 @@
+         data: &'a mut ElementData,
+         selector_caches: &'a mut SelectorCaches,
+     ) -> Self {
+-        let matching_context = MatchingContext::new_for_visited(
++        let mut matching_context: MatchingContext<'_, E::Impl> = MatchingContext::new_for_visited(
+             MatchingMode::Normal,
+             None,
+             selector_caches,
+@@ -81,6 +81,10 @@
+             NeedsSelectorFlags::No,
+             MatchingForInvalidation::Yes,
+         );
++        #[cfg(feature = "servo")]
++        {
++            matching_context.extra_data.cascade_data = Some(shared_context.stylist.cascade_data());
++        }
+ 
+         Self {
+             shared_context,
 diff -ruN a/invalidation/media_queries.rs b/invalidation/media_queries.rs
 --- a/invalidation/media_queries.rs	2026-11-11 19:55:57
 +++ b/invalidation/media_queries.rs	2026-12-01 16:43:46
@@ -1834,7 +1985,7 @@ diff -ruN a/invalidation/media_queries.rs b/invalidation/media_queries.rs
  /// media queries that evaluated successfully.
 diff -ruN a/invalidation/stylesheets.rs b/invalidation/stylesheets.rs
 --- a/invalidation/stylesheets.rs	2026-11-11 19:55:57
-+++ b/invalidation/stylesheets.rs	2026-11-23 06:58:46
++++ b/invalidation/stylesheets.rs	2026-12-05 22:09:43
 @@ -669,7 +669,7 @@
                      // Do nothing, this animation can't affect the style of existing elements.
                  }
@@ -1844,6 +1995,16 @@ diff -ruN a/invalidation/stylesheets.rs b/invalidation/stylesheets.rs
                  debug!(" > Found unsupported rule, marking the whole subtree invalid.");
                  self.invalidate_fully();
              },
+@@ -685,6 +685,9 @@
+             ViewTransition(..) => {
+                 // @view-transition doesn't affect element styles.
+             },
++            Location(..) => {
++                self.invalidate_fully();
++            },
+             CustomMedia(..) => {
+                 // @custom-media might be referenced by other rules which we can't get a hand on in
+                 // here, so we don't know which elements are affected.
 diff -ruN a/invalidation/viewport_units.rs b/invalidation/viewport_units.rs
 --- a/invalidation/viewport_units.rs	2026-11-11 19:55:57
 +++ b/invalidation/viewport_units.rs	2026-11-11 20:50:48
@@ -9307,7 +9468,7 @@ diff -ruN a/servo/restyle_damage.rs b/servo/restyle_damage.rs
          !self.transform.0.is_empty()
 diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 --- a/servo/selector_parser.rs	2026-11-11 19:55:57
-+++ b/servo/selector_parser.rs	2026-12-05 09:58:51
++++ b/servo/selector_parser.rs	2026-12-05 22:09:43
 @@ -24,7 +24,6 @@
  use selectors::attr::{AttrSelectorOperation, CaseSensitivity, NamespaceConstraint};
  use selectors::parser::SelectorParseErrorKind;
@@ -9558,7 +9719,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +    fn allows_pseudo_element_after(&self) -> bool {
 +        matches!(self, Self::PickerSelect)
 +    }
- 
++
 +    // pyro: `::search-text:current` (the match find-in-page is on, CSS Pseudo-Elements 4 § 3.6) is
 +    // the one state pseudo-class a highlight pseudo-element takes; it never matches here.
 +    fn accepts_highlight_state(&self) -> bool {
@@ -9576,7 +9737,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +    fn is_before_or_after(&self) -> bool {
 +        matches!(self, Self::Before | Self::After | Self::Column)
 +    }
-+
+ 
 +    // pyro: `::scroll-marker:target-current`, `::scroll-button(*):disabled`, and the user action
 +    // states, match the pseudo-element's own state (its box node's, `blitz-dom`). `::column`
 +    // does not (`::column:hover` is invalid, Multi-column 2 § 4.8): `::column::scroll-marker:target-current`
@@ -9694,7 +9855,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
          result
      }
  
-@@ -159,7 +450,7 @@
+@@ -159,15 +450,72 @@
      /// Whether this is an unknown ::-webkit- pseudo-element.
      #[inline]
      pub fn is_unknown_webkit_pseudo_element(&self) -> bool {
@@ -9703,10 +9864,11 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      /// Whether this pseudo-element is the ::marker pseudo.
-@@ -168,6 +459,63 @@
+     #[inline]
+     pub fn is_marker(&self) -> bool {
          *self == PseudoElement::Marker
-     }
- 
++    }
++
 +    /// pyro: whether this pseudo-element is `::scroll-marker`.
 +    #[inline]
 +    pub fn is_scroll_marker(&self) -> bool {
@@ -9728,8 +9890,8 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +                | PseudoElement::ScrollButtonLeft
 +                | PseudoElement::ScrollButtonRight
 +        )
-+    }
-+
+     }
+ 
 +    /// pyro: the key a rule for this pseudo-element is filed under in the stylist's maps: every
 +    /// `::scroll-button()` rule under `::scroll-button(*)`, as which a button's box is styled (its
 +    /// node then matches each rule's argument against its direction).
@@ -9865,10 +10027,11 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              || matches!(
                  self,
                  Self::Placeholder
-@@ -357,6 +747,39 @@
+@@ -356,7 +746,40 @@
+             )
      }
  }
- 
++
 +/// pyro: the element state `:target-current` matches. Servo has no state of its own for it; this
 +/// Gecko devtools bit is never set by Servo.
 +pub const TARGET_CURRENT: ElementState = ElementState::STYLEEDITOR_TRANSITIONING;
@@ -9876,7 +10039,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +pub const TARGET_BEFORE: ElementState = ElementState::DEVTOOLS_HIGHLIGHTED;
 +/// pyro: the element state `:target-after` matches (a Gecko-only bit Servo never sets otherwise).
 +pub const TARGET_AFTER: ElementState = ElementState::REVEALED;
-+
+ 
 +// pyro: interest invokers (html/semantics/interestfor). Two media bits Servo never sets stand for
 +// the states (a block of its own, apart from the ones above).
 +/// pyro: the element state `:interest-source` matches (an invoker that has interest).
@@ -9905,7 +10068,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  /// The type used for storing `:lang` arguments.
  pub type Lang = Box<str>;
  
-@@ -364,6 +787,25 @@
+@@ -364,6 +787,36 @@
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToCss, ToShmem)]
  pub struct CustomState(pub AtomIdent);
  
@@ -9928,10 +10091,21 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +    }
 +}
 +
++/// Argument to `:link-to(...)`.
++#[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
++pub enum LinkToArgument {
++    /// `--location-name`
++    Name(AtomIdent),
++    /// `url-pattern("...")`
++    UrlPattern(Box<str>),
++    /// `url(...)`
++    Url(Box<str>),
++}
++
  /// A non tree-structural pseudo-class.
  /// See https://drafts.csswg.org/selectors-4/#structural-pseudos
  #[derive(Clone, Debug, Eq, Hash, MallocSizeOf, PartialEq, ToShmem)]
-@@ -373,9 +815,16 @@
+@@ -373,9 +826,16 @@
      AnyLink,
      Autofill,
      Checked,
@@ -9948,7 +10122,16 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      Defined,
      Disabled,
      Enabled,
-@@ -395,9 +844,27 @@
+@@ -388,6 +848,8 @@
+     Indeterminate,
+     Invalid,
+     Lang(Lang),
++    /// `:link-to(...)`
++    LinkTo(LinkToArgument),
+     Link,
+     Modal,
+     MozInert,
+@@ -395,9 +857,27 @@
      MozMeterSubOptimum,
      MozMeterSubSubOptimum,
      MozTopmostModal,
@@ -9976,7 +10159,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      PlaceholderShown,
      PopoverOpen,
      ReadOnly,
-@@ -405,10 +872,24 @@
+@@ -405,10 +885,24 @@
      Required,
      ServoNonZeroBorder,
      Target,
@@ -10001,7 +10184,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
  }
  
  impl ::selectors::parser::NonTSPseudoClass for NonTSPseudoClass {
-@@ -417,14 +898,33 @@
+@@ -417,14 +911,33 @@
          matches!(*self, NonTSPseudoClass::Active | NonTSPseudoClass::Hover)
      }
  
@@ -10036,7 +10219,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      fn visit<V>(&self, _: &mut V) -> bool {
          true
      }
-@@ -438,15 +938,59 @@
+@@ -438,15 +951,76 @@
          use self::NonTSPseudoClass::*;
          if let Lang(ref lang) = *self {
              dest.write_str(":lang(")?;
@@ -10061,6 +10244,23 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +                    dest.write_str(", ")?;
 +                }
 +                ty.to_css(dest)?;
++            }
++            return dest.write_char(')');
++        }
++        if let LinkTo(ref arg) = *self {
++            dest.write_str(":link-to(")?;
++            match arg {
++                LinkToArgument::Name(ident) => ident.to_css(dest)?,
++                LinkToArgument::UrlPattern(pat) => {
++                    dest.write_str("url-pattern(")?;
++                    cssparser::serialize_string(pat, dest)?;
++                    dest.write_char(')')?;
++                },
++                LinkToArgument::Url(u) => {
++                    dest.write_str("url(")?;
++                    cssparser::serialize_string(u, dest)?;
++                    dest.write_char(')')?;
++                },
 +            }
 +            return dest.write_char(')');
 +        }
@@ -10097,7 +10297,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::CustomState(ref state) => {
                  dest.write_str(":state(")?;
                  state.0.to_css(dest)?;
-@@ -471,21 +1015,34 @@
+@@ -471,21 +1045,34 @@
              Self::MozMeterSubOptimum => ":-moz-meter-sub-optimum",
              Self::MozMeterSubSubOptimum => ":-moz-meter-sub-sub-optimum",
              Self::MozTopmostModal => ":-moz-topmost-modal",
@@ -10129,11 +10329,11 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              Self::Visited => ":visited",
 -            Self::Lang(_) => unreachable!(),
 +            Self::AnimatedImage => ":animated-image",
-+            Self::Lang(_) | Self::Dir(_) | Self::HasSlotted(_) | Self::Heading(_) | Self::ActiveViewTransitionType(_) => unreachable!(),
++            Self::Lang(_) | Self::LinkTo(_) | Self::Dir(_) | Self::HasSlotted(_) | Self::Heading(_) | Self::ActiveViewTransitionType(_) => unreachable!(),
          })
      }
  }
-@@ -518,20 +1075,39 @@
+@@ -518,20 +1105,40 @@
              Self::MozMeterSubOptimum => ElementState::SUB_OPTIMUM,
              Self::MozMeterSubSubOptimum => ElementState::SUB_SUB_OPTIMUM,
              Self::MozTopmostModal => ElementState::TOPMOST_MODAL,
@@ -10167,6 +10367,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +            | Self::ScrollbarVertical
 +            | Self::ScrollbarHorizontal
 +            | Self::Lang(_)
++            | Self::LinkTo(_)
 +            | Self::Dir(_)
 +            | Self::HasSlotted(_)
 +            | Self::Heading(_)
@@ -10174,7 +10375,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
                  ElementState::empty()
              },
          }
-@@ -567,6 +1143,11 @@
+@@ -567,6 +1174,14 @@
      /// The style of the originating element in order to evaluate @container
      /// size queries affecting pseudo-elements.
      pub originating_element_style: Option<&'a ComputedValues>,
@@ -10183,10 +10384,13 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +    /// size container queries skip the originating element (CSS Conditional 5 § 3.3) and look at
 +    /// its ancestors (the root element has none and is its own container).
 +    pub skip_originating_container: bool,
++
++    /// `@location` cascade data for matching `:link-to(--name)`.
++    pub cascade_data: Option<&'a crate::stylist::DocumentCascadeData>,
  }
  
  impl ::selectors::SelectorImpl for SelectorImpl {
-@@ -620,9 +1201,13 @@
+@@ -620,9 +1235,13 @@
      fn parse_non_ts_pseudo_class(&self, name: &str) -> Result<NonTSPseudoClass, ParseError> {
          let pseudo_class = match_ignore_ascii_case! { &name,
              "active" => NonTSPseudoClass::Active,
@@ -10201,7 +10405,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "default" => NonTSPseudoClass::Default,
              "defined" => NonTSPseudoClass::Defined,
              "disabled" => NonTSPseudoClass::Disabled,
-@@ -640,12 +1225,25 @@
+@@ -640,12 +1259,25 @@
              "open" => NonTSPseudoClass::Open,
              "optional" => NonTSPseudoClass::Optional,
              "out-of-range" => NonTSPseudoClass::OutOfRange,
@@ -10227,7 +10431,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "user-invalid" => NonTSPseudoClass::UserInvalid,
              "user-valid" => NonTSPseudoClass::UserValid,
              "valid" => NonTSPseudoClass::Valid,
-@@ -658,9 +1256,9 @@
+@@ -658,9 +1290,9 @@
                  }
                  NonTSPseudoClass::MozInert
              },
@@ -10240,7 +10444,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-moz-topmost-modal" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -669,6 +1267,14 @@
+@@ -669,6 +1301,14 @@
                  }
                  NonTSPseudoClass::MozTopmostModal
              },
@@ -10255,7 +10459,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-nonzero-border" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(
-@@ -687,16 +1293,59 @@
+@@ -687,16 +1327,82 @@
          &self,
          name: &str,
          parser: &mut CssParser<'i>,
@@ -10275,6 +10479,29 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
 +                })?;
 +                NonTSPseudoClass::Lang(ranges.join(",").into())
              },
++            "link-to" => {
++                let arg = if let Ok(id) = parser.try_parse(|p| -> Result<AtomIdent, ParseError> {
++                    let ident = p.expect_ident()?;
++                    if !ident.starts_with("--") {
++                        return Err(ParseError::custom(
++                            SelectorParseErrorKind::UnexpectedIdent,
++                        ));
++                    }
++                    Ok(AtomIdent::from(&**ident))
++                }) {
++                    LinkToArgument::Name(id)
++                } else if parser
++                    .try_parse(|p| p.expect_function_matching("url-pattern"))
++                    .is_ok()
++                {
++                    let pat = parser.parse_nested_block(|p| Ok(p.expect_string()?.as_ref().to_owned()))?;
++                    LinkToArgument::UrlPattern(pat.into_boxed_str())
++                } else {
++                    let u = parser.expect_url()?;
++                    LinkToArgument::Url(u.as_ref().to_owned().into_boxed_str())
++                };
++                NonTSPseudoClass::LinkTo(arg)
++            },
              "state" => {
                  let result = AtomIdent::from(parser.expect_ident()?.as_ref());
                  NonTSPseudoClass::CustomState(CustomState(result))
@@ -10318,7 +10545,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              _ => return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent)),
          };
  
-@@ -714,9 +1363,30 @@
+@@ -714,9 +1420,30 @@
              "first-letter" => FirstLetter,
              "first-line" if crate::pref!("layout.css.first-line.enabled") => FirstLine,
              "marker" => Marker,
@@ -10350,7 +10577,7 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
              "-servo-text-control-inner-container" => {
                  if !self.in_user_agent_stylesheet() {
                      return Err(ParseError::custom(SelectorParseErrorKind::UnexpectedIdent))
-@@ -769,11 +1439,59 @@
+@@ -769,11 +1496,59 @@
                  }
                  ServoTableWrapper
              },
@@ -10411,6 +10638,18 @@ diff -ruN a/servo/selector_parser.rs b/servo/selector_parser.rs
      }
  
      fn default_namespace(&self) -> Option<Namespace> {
+@@ -959,6 +1734,11 @@
+             .map(|v| SelectorAttrValue::from(v as &str))
+     }
+ 
++    fn href_attr(&self) -> Option<SelectorAttrValue> {
++        self.get_attr(&ns!(), &local_name!("href"))
++            .map(|v| SelectorAttrValue::from(v as &str))
++    }
++
+     /// Returns true if the snapshot has stored state for custom states
+     #[inline]
+     fn has_custom_states(&self) -> bool {
 diff -ruN a/sharing/checks.rs b/sharing/checks.rs
 --- a/sharing/checks.rs	2026-11-11 19:55:57
 +++ b/sharing/checks.rs	2026-11-23 06:58:46
@@ -11165,7 +11404,7 @@ diff -ruN a/style_adjuster.rs b/style_adjuster.rs
          }
 diff -ruN a/style_resolver.rs b/style_resolver.rs
 --- a/style_resolver.rs	2026-11-11 19:55:57
-+++ b/style_resolver.rs	2026-11-20 08:37:14
++++ b/style_resolver.rs	2026-12-05 22:09:43
 @@ -196,8 +196,10 @@
  
          let inside_link = parent_style.is_some_and(|s| s.visited_style().is_some());
@@ -11189,12 +11428,36 @@ diff -ruN a/style_resolver.rs b/style_resolver.rs
                  let pseudo_style = self.resolve_pseudo_style(
                      &pseudo,
                      &primary_style,
-@@ -587,7 +593,50 @@
+@@ -507,7 +513,8 @@
+ 
+         let bloom_filter = self.context.thread_local.bloom_filter.filter();
+         let selector_caches = &mut self.context.thread_local.selector_caches;
+-        let mut matching_context = MatchingContext::new_for_visited(
++        let mut matching_context: MatchingContext<'_, crate::selector_parser::SelectorImpl> =
++            MatchingContext::new_for_visited(
+             MatchingMode::Normal,
+             Some(bloom_filter),
+             selector_caches,
+@@ -518,6 +525,10 @@
+         );
+ 
+         let stylist = &self.context.shared.stylist;
++        #[cfg(feature = "servo")]
++        {
++            matching_context.extra_data.cascade_data = Some(stylist.cascade_data());
++        }
+         // Compute the primary rule node.
+         stylist.push_applicable_declarations(
+             self.element,
+@@ -587,7 +598,53 @@
              MatchingForInvalidation::No,
          );
          matching_context.extra_data.originating_element_style = Some(originating_element_style);
 +        #[cfg(feature = "servo")]
-+        { matching_context.pseudo_element_state = pseudo_element.scrollbar_orientation(); }
++        {
++            matching_context.extra_data.cascade_data = Some(stylist.cascade_data());
++            matching_context.pseudo_element_state = pseudo_element.scrollbar_orientation();
++        }
  
 +        // pyro: no rule that can generate a `::before`/`::after` box matches, so the
 +        // style matched and cascaded below would be dropped by
@@ -12012,10 +12275,330 @@ diff -ruN a/stylesheets/function_rule.rs b/stylesheets/function_rule.rs
 +        write!(dest, "@function {}", self.text)
 +    }
 +}
+diff -ruN a/stylesheets/location_rule.rs b/stylesheets/location_rule.rs
+--- a/stylesheets/location_rule.rs	1970-01-01 00:00:00.000000000 +0000
++++ b/stylesheets/location_rule.rs	2026-12-05 22:09:43
+@@ -0,0 +1,308 @@
++/* This Source Code Form is subject to the terms of the Mozilla Public
++ * License, v. 2.0. If a copy of the MPL was not distributed with this
++ * file, You can obtain one at https://mozilla.org/MPL/2.0/. */
++
++//! The [`@location`][location] at-rule and `:link-to()` matching.
++//!
++//! [location]: https://wicg.github.io/navigation-api/
++
++use crate::derives::*;
++use crate::error_reporting::ContextualParseError;
++use crate::parser::ParserContext;
++use crate::shared_lock::{SharedRwLockReadGuard, ToCssWithGuard};
++use crate::stylesheets::UrlExtraData;
++use crate::values::DashedIdent;
++use cssparser::{
++    AtRuleParser, CowRcStr, DeclarationParser, Parser, ParserState, QualifiedRuleParser,
++    RuleBodyItemParser, RuleBodyParser, SourceLocation, match_ignore_ascii_case,
++    serialize_string,
++};
++use std::fmt::{self, Write};
++use style_traits::{CssStringWriter, CssWriter, ParseError, StyleParseErrorKind, ToCss};
++
++/// Descriptors inside a `@location` rule.
++#[derive(Clone, Debug, Default, MallocSizeOf, PartialEq, ToShmem)]
++pub struct LocationDescriptors {
++    /// `pattern: url-pattern("...")`
++    pub pattern: Option<String>,
++    /// `protocol: "..."`
++    pub protocol: Option<String>,
++    /// `username: "..."`
++    pub username: Option<String>,
++    /// `password: "..."`
++    pub password: Option<String>,
++    /// `hostname: "..."`
++    pub hostname: Option<String>,
++    /// `port: "..."`
++    pub port: Option<String>,
++    /// `pathname: "..."`
++    pub pathname: Option<String>,
++    /// `search: "..."`
++    pub search: Option<String>,
++    /// `hash: "..."`
++    pub hash: Option<String>,
++    /// `base-url: "..."`
++    pub base_url: Option<String>,
++}
++
++/// A `@location` rule:
++/// `@location --name { ... }`
++#[derive(Clone, Debug, MallocSizeOf, ToShmem)]
++pub struct LocationRule {
++    /// The `--name` of this `@location` rule.
++    pub name: DashedIdent,
++    /// The parsed location descriptors.
++    pub descriptors: LocationDescriptors,
++    /// The stylesheet base URL when the rule was parsed.
++    pub url_data: UrlExtraData,
++    /// The source location where this rule was defined.
++    pub source_location: SourceLocation,
++}
++
++impl LocationRule {
++    /// Parses a `@location` rule block.
++    pub fn parse(
++        context: &ParserContext,
++        name: DashedIdent,
++        input: &mut Parser,
++        source_location: SourceLocation,
++    ) -> Self {
++        let mut descriptors = LocationDescriptors::default();
++        let mut parser = LocationDescriptorParser {
++            descriptors: &mut descriptors,
++        };
++        let iter = RuleBodyParser::new(input, &mut parser);
++        for declaration in iter {
++            if let Err((error, slice, location)) = declaration {
++                let error = ContextualParseError::UnsupportedLocationDescriptor(slice, error);
++                context.log_css_error(location, error);
++            }
++        }
++        Self {
++            name,
++            descriptors,
++            url_data: context.url_data.clone(),
++            source_location,
++        }
++    }
++
++    fn value_to_css<W>(&self, dest: &mut CssWriter<W>) -> fmt::Result
++    where
++        W: Write,
++    {
++        let mut wrote = false;
++        if let Some(ref pattern) = self.descriptors.pattern {
++            dest.write_str("pattern: url-pattern(")?;
++            serialize_string(pattern, dest)?;
++            dest.write_str(");")?;
++            wrote = true;
++        }
++        let mut write_str_desc = |name: &str, val: Option<&String>| -> fmt::Result {
++            if let Some(val) = val {
++                if wrote {
++                    dest.write_char(' ')?;
++                }
++                dest.write_str(name)?;
++                dest.write_str(": ")?;
++                serialize_string(val, dest)?;
++                dest.write_char(';')?;
++                wrote = true;
++            }
++            Ok(())
++        };
++        write_str_desc("protocol", self.descriptors.protocol.as_ref())?;
++        write_str_desc("username", self.descriptors.username.as_ref())?;
++        write_str_desc("password", self.descriptors.password.as_ref())?;
++        write_str_desc("hostname", self.descriptors.hostname.as_ref())?;
++        write_str_desc("port", self.descriptors.port.as_ref())?;
++        write_str_desc("pathname", self.descriptors.pathname.as_ref())?;
++        write_str_desc("search", self.descriptors.search.as_ref())?;
++        write_str_desc("hash", self.descriptors.hash.as_ref())?;
++        write_str_desc("base-url", self.descriptors.base_url.as_ref())?;
++        Ok(())
++    }
++}
++
++impl ToCssWithGuard for LocationRule {
++    fn to_css(&self, _guard: &SharedRwLockReadGuard, dest: &mut CssStringWriter) -> fmt::Result {
++        dest.write_str("@location ")?;
++        let mut writer = CssWriter::new(dest);
++        self.name.to_css(&mut writer)?;
++        writer.write_str(" {")?;
++        if self.descriptors != LocationDescriptors::default() {
++            writer.write_char(' ')?;
++            self.value_to_css(&mut writer)?;
++        }
++        writer.write_str(" }")
++    }
++}
++
++struct LocationDescriptorParser<'a> {
++    descriptors: &'a mut LocationDescriptors,
++}
++
++impl<'a, 'i> AtRuleParser<'i> for LocationDescriptorParser<'a> {
++    type Prelude = ();
++    type AtRule = ();
++    type Error = StyleParseErrorKind;
++}
++
++impl<'a, 'i> QualifiedRuleParser<'i> for LocationDescriptorParser<'a> {
++    type Prelude = ();
++    type QualifiedRule = ();
++    type Error = StyleParseErrorKind;
++}
++
++impl<'a, 'i> RuleBodyItemParser<'i, (), StyleParseErrorKind> for LocationDescriptorParser<'a> {
++    fn parse_declarations(&self) -> bool {
++        true
++    }
++
++    fn parse_qualified(&self) -> bool {
++        false
++    }
++}
++
++impl<'a, 'i> DeclarationParser<'i> for LocationDescriptorParser<'a> {
++    type Declaration = ();
++    type Error = StyleParseErrorKind;
++
++    fn parse_value(
++        &mut self,
++        name: CowRcStr<'i>,
++        input: &mut Parser<'i>,
++        _declaration_start: &ParserState,
++    ) -> Result<(), ParseError> {
++        match_ignore_ascii_case! { &name,
++            "pattern" => {
++                input.expect_function_matching("url-pattern")?;
++                let pat = input.parse_nested_block(|p| Ok(p.expect_string()?.as_ref().to_owned()))?;
++                self.descriptors.pattern = Some(pat);
++            },
++            "protocol" => {
++                self.descriptors.protocol = Some(input.expect_string()?.as_ref().to_owned());
++            },
++            "username" => {
++                self.descriptors.username = Some(input.expect_string()?.as_ref().to_owned());
++            },
++            "password" => {
++                self.descriptors.password = Some(input.expect_string()?.as_ref().to_owned());
++            },
++            "hostname" => {
++                self.descriptors.hostname = Some(input.expect_string()?.as_ref().to_owned());
++            },
++            "port" => {
++                self.descriptors.port = Some(input.expect_string()?.as_ref().to_owned());
++            },
++            "pathname" => {
++                self.descriptors.pathname = Some(input.expect_string()?.as_ref().to_owned());
++            },
++            "search" => {
++                self.descriptors.search = Some(input.expect_string()?.as_ref().to_owned());
++            },
++            "hash" => {
++                self.descriptors.hash = Some(input.expect_string()?.as_ref().to_owned());
++            },
++            "base-url" => {
++                self.descriptors.base_url = Some(input.expect_string()?.as_ref().to_owned());
++            },
++            _ => return Err(ParseError::custom(StyleParseErrorKind::UnspecifiedError)),
++        }
++        Ok(())
++    }
++}
++
++/// Evaluate `:link-to(...)` matching for a link element.
++#[cfg(feature = "servo")]
++pub fn matches_link_to(
++    href: Option<&str>,
++    elem_base: Option<&::url::Url>,
++    arg: &crate::selector_parser::LinkToArgument,
++    cascade_data: Option<&crate::stylist::DocumentCascadeData>,
++) -> bool {
++    use crate::selector_parser::LinkToArgument;
++
++    let Some(href) = href else {
++        return false;
++    };
++    let Ok(resolved_href) = (match elem_base {
++        Some(base) => base.join(href),
++        None => ::url::Url::parse(href),
++    }) else {
++        return false;
++    };
++
++    match arg {
++        LinkToArgument::Url(u) => {
++            let Ok(target) = (match elem_base {
++                Some(base) => base.join(u),
++                None => ::url::Url::parse(u),
++            }) else {
++                return false;
++            };
++            resolved_href == target
++        },
++        LinkToArgument::UrlPattern(pat) => {
++            let Ok(init) = ::urlpattern::UrlPatternInit::parse_constructor_string::<::regex::Regex>(
++                pat,
++                elem_base.cloned(),
++            ) else {
++                return false;
++            };
++            let Ok(compiled) = ::urlpattern::UrlPattern::<::regex::Regex>::parse(
++                init,
++                ::urlpattern::UrlPatternOptions::default(),
++            ) else {
++                return false;
++            };
++            compiled
++                .test(::urlpattern::UrlPatternMatchInput::Url(resolved_href))
++                .unwrap_or(false)
++        },
++        LinkToArgument::Name(ident) => {
++            let Some(cascade_data) = cascade_data else {
++                return false;
++            };
++            let Some(rule) = cascade_data.lookup_location(&ident.0) else {
++                return false;
++            };
++            let sheet_base: &::url::Url = &rule.url_data.0;
++            let explicit_base = rule
++                .descriptors
++                .base_url
++                .as_deref()
++                .and_then(|s| sheet_base.join(s).ok());
++            let init = if let Some(ref pat) = rule.descriptors.pattern {
++                let base = explicit_base.or_else(|| Some(sheet_base.clone()));
++                let Ok(init) = ::urlpattern::UrlPatternInit::parse_constructor_string::<::regex::Regex>(
++                    pat,
++                    base,
++                ) else {
++                    return false;
++                };
++                init
++            } else {
++                ::urlpattern::UrlPatternInit {
++                    protocol: rule.descriptors.protocol.clone(),
++                    username: rule.descriptors.username.clone(),
++                    password: rule.descriptors.password.clone(),
++                    hostname: rule.descriptors.hostname.clone(),
++                    port: rule.descriptors.port.clone(),
++                    pathname: rule.descriptors.pathname.clone(),
++                    search: rule.descriptors.search.clone(),
++                    hash: rule.descriptors.hash.clone(),
++                    base_url: explicit_base,
++                }
++            };
++            let Ok(compiled) = ::urlpattern::UrlPattern::<::regex::Regex>::parse(
++                init,
++                ::urlpattern::UrlPatternOptions::default(),
++            ) else {
++                return false;
++            };
++            compiled
++                .test(::urlpattern::UrlPatternMatchInput::Url(resolved_href))
++                .unwrap_or(false)
++        },
++    }
++}
 diff -ruN a/stylesheets/mod.rs b/stylesheets/mod.rs
 --- a/stylesheets/mod.rs	2026-11-11 19:55:57
-+++ b/stylesheets/mod.rs	2026-11-23 06:58:46
-@@ -58,6 +58,8 @@
++++ b/stylesheets/mod.rs	2026-12-05 22:09:43
+@@ -32,6 +32,7 @@
+ mod stylesheet;
+ pub mod supports_rule;
+ pub mod view_transition_rule;
++pub mod location_rule;
+ 
+ use crate::derives::*;
+ #[cfg(feature = "gecko")]
+@@ -58,6 +59,8 @@
  pub use self::counter_style_rule::CounterStyleRule;
  pub use self::document_rule::DocumentRule;
  pub use self::font_face_rule::FontFaceRule;
@@ -12024,7 +12607,15 @@ diff -ruN a/stylesheets/mod.rs b/stylesheets/mod.rs
  pub use self::font_feature_values_rule::FontFeatureValuesRule;
  pub use self::font_palette_values_rule::FontPaletteValuesRule;
  pub use self::import_rule::ImportRule;
-@@ -344,6 +346,7 @@
+@@ -88,6 +91,7 @@
+ pub use self::stylesheet::{StylesheetContents, StylesheetInDocument};
+ pub use self::supports_rule::SupportsRule;
+ pub use self::view_transition_rule::{NavigationType, ViewTransitionRule};
++pub use self::location_rule::LocationRule;
+ 
+ /// The CORS mode used for a CSS load.
+ #[repr(u8)]
+@@ -344,6 +348,7 @@
      Container(Arc<ContainerRule>),
      FontFace(Arc<Locked<FontFaceRule>>),
      FontFeatureValues(Arc<FontFeatureValuesRule>),
@@ -12032,7 +12623,16 @@ diff -ruN a/stylesheets/mod.rs b/stylesheets/mod.rs
      FontPaletteValues(Arc<FontPaletteValuesRule>),
      CounterStyle(Arc<Locked<CounterStyleRule>>),
      Keyframes(Arc<Locked<KeyframesRule>>),
-@@ -390,6 +393,7 @@
+@@ -360,6 +365,8 @@
+     PositionTry(Arc<Locked<PositionTryRule>>),
+     NestedDeclarations(Arc<Locked<NestedDeclarationsRule>>),
+     ViewTransition(Arc<ViewTransitionRule>),
++    /// A `@location` rule.
++    Location(Arc<LocationRule>),
+ }
+ 
+ impl CssRule {
+@@ -390,6 +397,7 @@
              },
              CssRule::FontFace(_) => 0,
              CssRule::FontFeatureValues(_) => 0,
@@ -12040,7 +12640,19 @@ diff -ruN a/stylesheets/mod.rs b/stylesheets/mod.rs
              CssRule::FontPaletteValues(_) => 0,
              CssRule::CounterStyle(_) => 0,
              CssRule::Keyframes(_) => 0,
-@@ -454,6 +458,7 @@
+@@ -430,6 +438,11 @@
+ 
+                 rule.unconditional_shallow_size_of(ops) + rule.size_of(ops)
+             },
++            CssRule::Location(ref rule) => {
++                use malloc_size_of::MallocSizeOf;
++
++                rule.unconditional_shallow_size_of(ops) + rule.size_of(ops)
++            },
+         }
+     }
+ 
+@@ -454,10 +467,12 @@
              | CssRule::Property(_)
              | CssRule::LayerStatement(_)
              | CssRule::FontFeatureValues(_)
@@ -12048,7 +12660,13 @@ diff -ruN a/stylesheets/mod.rs b/stylesheets/mod.rs
              | CssRule::FontPaletteValues(_)
              | CssRule::NestedDeclarations(_)
              | CssRule::PositionTry(_)
-@@ -520,6 +525,7 @@
+-            | CssRule::ViewTransition(_) => &[],
++            | CssRule::ViewTransition(_)
++            | CssRule::Location(_) => &[],
+             CssRule::Page(ref page_rule) => {
+                 let page_rule = page_rule.read_with(guard);
+                 let rules = page_rule.rules.read_with(guard);
+@@ -520,6 +535,7 @@
      Container(&'a ContainerRule),
      FontFace(&'a LockedFontFaceRule),
      FontFeatureValues(&'a FontFeatureValuesRule),
@@ -12056,7 +12674,16 @@ diff -ruN a/stylesheets/mod.rs b/stylesheets/mod.rs
      FontPaletteValues(&'a FontPaletteValuesRule),
      CounterStyle(&'a LockedCounterStyleRule),
      Keyframes(&'a LockedKeyframesRule),
-@@ -549,6 +555,7 @@
+@@ -536,6 +552,8 @@
+     PositionTry(&'a LockedPositionTryRule),
+     NestedDeclarations(&'a LockedNestedDeclarationsRule),
+     ViewTransition(&'a ViewTransitionRule),
++    /// A `@location` rule.
++    Location(&'a LocationRule),
+ }
+ 
+ impl<'a> From<&'a CssRule> for CssRuleRef<'a> {
+@@ -549,6 +567,7 @@
              CssRule::Container(r) => CssRuleRef::Container(r.as_ref()),
              CssRule::FontFace(r) => CssRuleRef::FontFace(r.as_ref()),
              CssRule::FontFeatureValues(r) => CssRuleRef::FontFeatureValues(r.as_ref()),
@@ -12064,15 +12691,25 @@ diff -ruN a/stylesheets/mod.rs b/stylesheets/mod.rs
              CssRule::FontPaletteValues(r) => CssRuleRef::FontPaletteValues(r.as_ref()),
              CssRule::CounterStyle(r) => CssRuleRef::CounterStyle(r.as_ref()),
              CssRule::Keyframes(r) => CssRuleRef::Keyframes(r.as_ref()),
-@@ -615,6 +622,7 @@
+@@ -565,6 +584,7 @@
+             CssRule::PositionTry(r) => CssRuleRef::PositionTry(r.as_ref()),
+             CssRule::NestedDeclarations(r) => CssRuleRef::NestedDeclarations(r.as_ref()),
+             CssRule::ViewTransition(r) => CssRuleRef::ViewTransition(r.as_ref()),
++            CssRule::Location(r) => CssRuleRef::Location(r.as_ref()),
+         }
+     }
+ }
+@@ -615,6 +635,9 @@
      AppearanceBase = 26,
      // https://drafts.csswg.org/css-view-transitions-2/#view-transition-rule
      ViewTransition = 27,
 +    Function = 28,
++    /// `@location` rule.
++    Location = 29,
  }
  
  impl CssRuleType {
-@@ -730,6 +738,7 @@
+@@ -730,6 +753,7 @@
              CssRule::CustomMedia(_) => CssRuleType::CustomMedia,
              CssRule::FontFace(_) => CssRuleType::FontFace,
              CssRule::FontFeatureValues(_) => CssRuleType::FontFeatureValues,
@@ -12080,15 +12717,24 @@ diff -ruN a/stylesheets/mod.rs b/stylesheets/mod.rs
              CssRule::FontPaletteValues(_) => CssRuleType::FontPaletteValues,
              CssRule::CounterStyle(_) => CssRuleType::CounterStyle,
              CssRule::Keyframes(_) => CssRuleType::Keyframes,
-@@ -860,6 +869,7 @@
+@@ -748,6 +772,7 @@
+             CssRule::PositionTry(_) => CssRuleType::PositionTry,
+             CssRule::NestedDeclarations(_) => CssRuleType::NestedDeclarations,
+             CssRule::ViewTransition(_) => CssRuleType::ViewTransition,
++            CssRule::Location(_) => CssRuleType::Location,
+         }
+     }
+ 
+@@ -860,6 +885,8 @@
                  CssRule::FontFace(Arc::new(lock.wrap(rule.clone())))
              },
              CssRule::FontFeatureValues(ref arc) => CssRule::FontFeatureValues(arc.clone()),
 +            CssRule::Function(ref arc) => CssRule::Function(arc.clone()),
++            CssRule::Location(ref arc) => CssRule::Location(arc.clone()),
              CssRule::FontPaletteValues(ref arc) => CssRule::FontPaletteValues(arc.clone()),
              CssRule::CounterStyle(ref arc) => {
                  let rule = arc.read_with(guard);
-@@ -924,6 +934,7 @@
+@@ -924,6 +951,7 @@
              CssRule::Style(ref lock) => lock.read_with(guard).to_css(guard, dest),
              CssRule::FontFace(ref lock) => lock.read_with(guard).to_css(guard, dest),
              CssRule::FontFeatureValues(ref rule) => rule.to_css(guard, dest),
@@ -12096,9 +12742,26 @@ diff -ruN a/stylesheets/mod.rs b/stylesheets/mod.rs
              CssRule::FontPaletteValues(ref rule) => rule.to_css(guard, dest),
              CssRule::CounterStyle(ref lock) => lock.read_with(guard).to_css(guard, dest),
              CssRule::Keyframes(ref lock) => lock.read_with(guard).to_css(guard, dest),
+@@ -943,6 +971,7 @@
+             CssRule::PositionTry(ref lock) => lock.read_with(guard).to_css(guard, dest),
+             CssRule::NestedDeclarations(ref lock) => lock.read_with(guard).to_css(guard, dest),
+             CssRule::ViewTransition(ref rule) => rule.to_css(guard, dest),
++            CssRule::Location(ref rule) => rule.to_css(guard, dest),
+         }
+     }
+ }
 diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
 --- a/stylesheets/rule_parser.rs	2026-11-11 19:55:57
-+++ b/stylesheets/rule_parser.rs	2026-11-28 18:40:35
++++ b/stylesheets/rule_parser.rs	2026-12-05 22:09:43
+@@ -32,7 +32,7 @@
+     CustomMediaCondition, CustomMediaRule, DocumentRule, FontFeatureValuesRule,
+     FontPaletteValuesRule, KeyframesRule, MarginRule, MarginRuleType, MediaRule, NamespaceRule,
+     NestedDeclarationsRule, PageRule, PageSelectors, PositionTryRule, RulesMutateError,
+-    StartingStyleRule, StyleRule, StylesheetLoader, SupportsRule, ViewTransitionRule,
++    StartingStyleRule, StyleRule, StylesheetLoader, SupportsRule, ViewTransitionRule, LocationRule,
+ };
+ use crate::values::computed::font::FamilyName;
+ use crate::values::{CssUrl, CustomIdent, DashedIdent, KeyframesName};
 @@ -252,6 +252,7 @@
      FontFace,
      FontFeatureValues,
@@ -12107,7 +12770,15 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
      FontPaletteValues,
      CounterStyle,
      Media,
-@@ -277,12 +278,14 @@
+@@ -270,6 +271,7 @@
+     AppearanceBase,
+     PositionTry,
+     ViewTransition,
++    Location,
+     Margin(MarginRuleType),
+ }
+ 
+@@ -277,12 +279,14 @@
      fn from_name(name: &str, context: &ParserContext) -> Option<Self> {
          Some(match_ignore_ascii_case! { name,
              "font-face" => Self::FontFace,
@@ -12124,7 +12795,15 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              "supports" => Self::Supports,
              "keyframes" => Self::Keyframes(None),
              "-webkit-keyframes" => Self::Keyframes(Some(VendorPrefix::WebKit)),
-@@ -319,7 +322,14 @@
+@@ -298,6 +302,7 @@
+             "appearance-base" if context.chrome_rules_enabled() => Self::AppearanceBase,
+             "position-try" if crate::pref!("layout.css.anchor-positioning.enabled", gecko = true) => Self::PositionTry,
+             "view-transition" if crate::pref!("dom.viewTransitions.cross-document.enabled") => Self::ViewTransition,
++            "location" => Self::Location,
+             _ => {
+                 // The margin at-rules supported within @page.
+                 if cfg!(feature = "gecko") && crate::pref!("layout.css.margin-rules.enabled")
+@@ -319,7 +324,14 @@
      ///
      /// https://drafts.csswg.org/css-conditional-5/#support-definition-at-rules
      pub fn is_supported(name: &str, context: &ParserContext) -> bool {
@@ -12139,7 +12818,7 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
      }
  }
  
-@@ -329,6 +339,8 @@
+@@ -329,6 +341,8 @@
      FontFace,
      /// A @font-feature-values rule prelude, with its FamilyName list.
      FontFeatureValues(Vec<FamilyName>),
@@ -12148,7 +12827,16 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
      /// A @font-palette-values rule prelude, with its identifier.
      FontPaletteValues(DashedIdent),
      /// A @counter-style rule prelude, with its counter style name.
-@@ -422,9 +434,17 @@
+@@ -372,6 +386,8 @@
+     CustomMedia(DashedIdent, CustomMediaCondition),
+     /// A @view-transition prelude.
+     ViewTransition,
++    /// A @location prelude.
++    Location(DashedIdent),
+ }
+ 
+ impl<'a, 'i> AtRuleParser<'i> for TopLevelRuleParser<'a, 'i> {
+@@ -422,9 +438,17 @@
                      ));
                  }
  
@@ -12169,7 +12857,7 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
  
                  let (layer, supports) =
                      ImportRule::parse_layer_and_supports(input, &mut self.context);
-@@ -622,6 +642,7 @@
+@@ -622,6 +646,7 @@
                      .unwrap_or_default();
                  AtRulePrelude::Layer(names)
              },
@@ -12177,7 +12865,7 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              AtRuleType::FontFeatureValues => {
                  let family_names = parse_family_name_list(&self.context, input)?;
                  AtRulePrelude::FontFeatureValues(family_names)
-@@ -657,7 +678,11 @@
+@@ -657,7 +682,11 @@
                  let bounds = ScopeBounds::parse(&self.context, input, self.parse_relative())?;
                  AtRulePrelude::Scope(bounds)
              },
@@ -12190,7 +12878,18 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              AtRuleType::AppearanceBase => {
                  // We allow parsing this in chrome sheets mostly just so that
                  // browser_parsable_css.js checks UA sheets properly.
-@@ -714,6 +739,7 @@
+@@ -680,6 +709,10 @@
+                 AtRulePrelude::CustomMedia(name, condition)
+             },
+             AtRuleType::ViewTransition => AtRulePrelude::ViewTransition,
++            AtRuleType::Location => {
++                let name = DashedIdent::parse(&self.context, input)?;
++                AtRulePrelude::Location(name)
++            },
+             AtRuleType::Margin(rule_type) => AtRulePrelude::Margin(rule_type),
+             AtRuleType::Import | AtRuleType::Namespace | AtRuleType::FontFeatureValuesBlock => {
+                 // @import and @namespace are only valid and handled at the
+@@ -714,6 +747,7 @@
  
              AtRulePrelude::Namespace(..)
              | AtRulePrelude::FontFace
@@ -12198,7 +12897,17 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              | AtRulePrelude::FontFeatureValues(..)
              | AtRulePrelude::FontPaletteValues(..)
              | AtRulePrelude::CounterStyle(..)
-@@ -913,6 +939,7 @@
+@@ -722,7 +756,8 @@
+             | AtRulePrelude::Property(..)
+             | AtRulePrelude::Import(..)
+             | AtRulePrelude::PositionTry(..)
+-            | AtRulePrelude::ViewTransition => !self.in_style_or_page_rule(),
++            | AtRulePrelude::ViewTransition
++            | AtRulePrelude::Location(..) => !self.in_style_or_page_rule(),
+             AtRulePrelude::Margin(..) => self.in_page_rule(),
+         }
+     }
+@@ -913,6 +948,7 @@
                      source_location,
                  ))))
              }),
@@ -12206,10 +12915,26 @@ diff -ruN a/stylesheets/rule_parser.rs b/stylesheets/rule_parser.rs
              AtRulePrelude::FontFeatureValues(family_names) => {
                  self.nest_for_rule(CssRuleType::FontFeatureValues, |p| {
                      CssRule::FontFeatureValues(Arc::new(FontFeatureValuesRule::parse(
+@@ -1067,7 +1103,15 @@
+             },
+             AtRulePrelude::ViewTransition => self.nest_for_rule(CssRuleType::ViewTransition, |p| {
+                 CssRule::ViewTransition(Arc::new(ViewTransitionRule::parse(
++                    &p.context,
++                    input,
++                    source_location,
++                )))
++            }),
++            AtRulePrelude::Location(name) => self.nest_for_rule(CssRuleType::Location, |p| {
++                CssRule::Location(Arc::new(LocationRule::parse(
+                     &p.context,
++                    name,
+                     input,
+                     source_location,
+                 )))
 diff -ruN a/stylesheets/rules_iterator.rs b/stylesheets/rules_iterator.rs
 --- a/stylesheets/rules_iterator.rs	2026-11-11 19:55:57
-+++ b/stylesheets/rules_iterator.rs	2026-11-23 06:58:46
-@@ -91,6 +91,7 @@
++++ b/stylesheets/rules_iterator.rs	2026-12-05 22:09:43
+@@ -91,10 +91,12 @@
              | CssRule::Property(_)
              | CssRule::LayerStatement(_)
              | CssRule::FontFeatureValues(_)
@@ -12217,6 +12942,12 @@ diff -ruN a/stylesheets/rules_iterator.rs b/stylesheets/rules_iterator.rs
              | CssRule::FontPaletteValues(_)
              | CssRule::NestedDeclarations(_)
              | CssRule::PositionTry(_)
+-            | CssRule::ViewTransition(_) => &[],
++            | CssRule::ViewTransition(_)
++            | CssRule::Location(_) => &[],
+             CssRule::Page(ref page_rule) => {
+                 let page_rule = page_rule.read_with(guard);
+                 let rules = page_rule.rules.read_with(guard);
 diff -ruN a/stylesheets/scope_rule.rs b/stylesheets/scope_rule.rs
 --- a/stylesheets/scope_rule.rs	2026-11-11 19:55:57
 +++ b/stylesheets/scope_rule.rs	2026-11-19 19:56:04
@@ -12246,7 +12977,7 @@ diff -ruN a/stylesheets/scope_rule.rs b/stylesheets/scope_rule.rs
                  proximity: ScopeProximity::new(proximity),
 diff -ruN a/stylesheets/stylesheet.rs b/stylesheets/stylesheet.rs
 --- a/stylesheets/stylesheet.rs	2026-11-11 19:55:57
-+++ b/stylesheets/stylesheet.rs	2026-11-23 06:58:46
++++ b/stylesheets/stylesheet.rs	2026-12-05 22:09:43
 @@ -229,6 +229,9 @@
      pub media: Arc<Locked<MediaList>>,
      /// Whether this stylesheet should be disabled.
@@ -12275,14 +13006,18 @@ diff -ruN a/stylesheets/stylesheet.rs b/stylesheets/stylesheet.rs
      }
  }
  
-@@ -382,6 +385,7 @@
+@@ -382,9 +385,10 @@
              CssRule::Margin(..) |
              CssRule::Property(..) |
              CssRule::FontFeatureValues(..) |
 +            CssRule::Function(..) |
              CssRule::FontPaletteValues(..) |
              CssRule::CounterStyle(..) |
-             CssRule::ViewTransition(..) => !is_standard,
+-            CssRule::ViewTransition(..) => !is_standard,
++            CssRule::ViewTransition(..) | CssRule::Location(..) => !is_standard,
+         }
+     }
+ }
 @@ -523,6 +527,7 @@
              shared_lock,
              media,
@@ -12343,7 +13078,7 @@ diff -ruN a/stylesheets/supports_rule.rs b/stylesheets/supports_rule.rs
  }
 diff -ruN a/stylist.rs b/stylist.rs
 --- a/stylist.rs	2026-11-11 19:55:57
-+++ b/stylist.rs	2026-12-03 16:18:35
++++ b/stylist.rs	2026-12-05 22:09:43
 @@ -31,8 +31,8 @@
  use crate::parser::ParserContext;
  use crate::properties::StyleBuilder;
@@ -12355,21 +13090,59 @@ diff -ruN a/stylist.rs b/stylist.rs
  };
  use crate::properties_and_values::registry::{
      PropertyRegistration, ScriptRegistry as CustomPropertyScriptRegistry,
-@@ -1042,6 +1042,13 @@
-         ExtraStyleDataIterator(self.cascade_data.iter_origins_rev())
+@@ -68,7 +68,7 @@
+     CounterStyleRule, CssRule, CssRuleRef, EffectiveRulesIterator, FontFaceRule,
+     FontFeatureValuesRule, FontPaletteValuesRule, Origin, OriginSet, PagePseudoClassFlags,
+     PageRule, PerOrigin, PerOriginIter, PositionTryRule, StylesheetContents, StylesheetInDocument,
+-    ViewTransitionRule,
++    ViewTransitionRule, LocationRule,
+ };
+ use crate::stylesheets::{CustomMediaEvaluator, CustomMediaMap};
+ use crate::substitution::AttrTaint;
+@@ -474,6 +474,12 @@
+     user: CascadeData,
+     author: CascadeData,
+     per_origin: PerOrigin<()>,
++}
++
++impl std::fmt::Debug for DocumentCascadeData {
++    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
++        f.debug_struct("DocumentCascadeData").finish_non_exhaustive()
++    }
+ }
+ 
+ impl Default for DocumentCascadeData {
+@@ -527,6 +533,15 @@
+         }
      }
  
++    /// Look up the highest-precedence `@location` rule by `--name`.
++    pub fn lookup_location(&self, name: &Atom) -> Option<&Arc<LocationRule>> {
++        self.iter_origins()
++            .flat_map(|(d, _)| d.extra_data.locations.iter())
++            .filter(|(rule, _)| rule.name.0 == *name)
++            .last()
++            .map(|(rule, _)| rule)
++    }
++
+     fn custom_media_for_sheet(
+         &self,
+         s: &StylistSheet,
+@@ -1040,6 +1055,13 @@
+     #[inline]
+     pub fn iter_extra_data_origins_rev(&self) -> ExtraStyleDataIterator<'_> {
+         ExtraStyleDataIterator(self.cascade_data.iter_origins_rev())
++    }
++
 +    /// Whether active cascade data contains a container condition.
 +    pub fn has_container_queries(&self) -> bool {
 +        self.cascade_data
 +            .iter_origins()
 +            .any(|(data, _)| data.container_conditions.len() > 1)
-+    }
-+
+     }
+ 
      /// Returns the number of selectors.
-     pub fn num_selectors(&self) -> usize {
-         self.cascade_data
-@@ -1217,6 +1224,74 @@
+@@ -1217,6 +1239,74 @@
          }
  
          doc_author_rules_apply && f(&self.cascade_data.author)
@@ -12444,7 +13217,7 @@ diff -ruN a/stylist.rs b/stylist.rs
      }
  
      /// Execute callback for all applicable style rule data.
-@@ -1352,6 +1427,28 @@
+@@ -1352,6 +1442,28 @@
      where
          E: TElement,
      {
@@ -12473,7 +13246,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          let cascade_inputs = self.lazy_pseudo_rules(
              guards,
              element,
-@@ -1360,6 +1457,7 @@
+@@ -1360,6 +1472,7 @@
              is_probe,
              rule_inclusion,
              matching_fn,
@@ -12481,7 +13254,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          )?;
  
          Some(self.compute_pseudo_element_style_with_inputs(
-@@ -1371,6 +1469,65 @@
+@@ -1371,6 +1484,65 @@
          ))
      }
  
@@ -12547,7 +13320,7 @@ diff -ruN a/stylist.rs b/stylist.rs
      /// Computes a pseudo-element style lazily using the given CascadeInputs.
      /// This can be used for truly lazy pseudo-elements or to avoid redoing
      /// selector matching for eager pseudo-elements when we need to recompute
-@@ -1583,11 +1740,12 @@
+@@ -1583,11 +1755,12 @@
          is_probe: bool,
          rule_inclusion: RuleInclusion,
          matching_fn: Option<&dyn Fn(&PseudoElement) -> bool>,
@@ -12561,7 +13334,7 @@ diff -ruN a/stylist.rs b/stylist.rs
  
          let mut selector_caches = SelectorCaches::default();
          // No need to bother setting the selector flags when we're computing
-@@ -1610,7 +1768,9 @@
+@@ -1610,7 +1783,9 @@
          );
  
          matching_context.pseudo_element_matching_fn = matching_fn;
@@ -12571,7 +13344,7 @@ diff -ruN a/stylist.rs b/stylist.rs
  
          self.push_applicable_declarations(
              element,
-@@ -1623,10 +1783,9 @@
+@@ -1623,10 +1798,9 @@
              &mut matching_context,
          );
  
@@ -12585,7 +13358,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          let rules = self.rule_tree.compute_rule_node(&mut declarations, guards);
  
          let mut visited_rules = None;
-@@ -1644,7 +1803,9 @@
+@@ -1644,7 +1818,9 @@
                  MatchingForInvalidation::No,
              );
              matching_context.pseudo_element_matching_fn = matching_fn;
@@ -12595,7 +13368,7 @@ diff -ruN a/stylist.rs b/stylist.rs
  
              self.push_applicable_declarations(
                  element,
-@@ -1667,6 +1828,10 @@
+@@ -1667,6 +1843,10 @@
              }
          }
  
@@ -12606,7 +13379,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          Some(CascadeInputs {
              rules: Some(rules),
              visited_rules,
-@@ -1686,6 +1851,12 @@
+@@ -1686,6 +1866,12 @@
      /// Also, the device that arrives here may need to take the viewport rules
      /// into account.
      pub fn set_device(&mut self, device: Device, guards: &StylesheetGuards) -> OriginSet {
@@ -12619,7 +13392,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          self.device = device;
          self.media_features_change_changed_style(guards, &self.device)
      }
-@@ -1757,6 +1928,8 @@
+@@ -1757,6 +1943,8 @@
          let mut cur = element;
          let mut pseudos = SmallVec::<[_; 2]>::new();
          if let Some(pseudo) = pseudo_element {
@@ -12628,7 +13401,7 @@ diff -ruN a/stylist.rs b/stylist.rs
              pseudos.push(pseudo.clone());
          }
          while let Some(p) = cur.implemented_pseudo_element() {
-@@ -1857,7 +2030,36 @@
+@@ -1857,7 +2045,36 @@
          self.lookup_element_dependent_at_rule(element, |data| data.animations.get(name))
      }
  
@@ -12666,7 +13439,7 @@ diff -ruN a/stylist.rs b/stylist.rs
      /// <https://drafts.csswg.org/css-view-transitions-2/#resolve-view-transition-rule>
      #[inline]
      pub fn last_view_transition_rule(&self) -> Option<&Arc<ViewTransitionRule>> {
-@@ -1870,7 +2072,7 @@
+@@ -1870,7 +2087,7 @@
  
      /// Returns the registered `@position-try-rule` animation for the specified name.
      #[inline]
@@ -12675,7 +13448,47 @@ diff -ruN a/stylist.rs b/stylist.rs
          &'a self,
          name: &Atom,
          scope: CascadeLevel,
-@@ -2407,6 +2609,9 @@
+@@ -1913,12 +2130,17 @@
+     where
+         E: TElement,
+     {
+-        let mut matching_context = MatchingContext::new_for_revalidation(
++        let mut matching_context: MatchingContext<'_, crate::selector_parser::SelectorImpl> =
++            MatchingContext::new_for_revalidation(
+             bloom,
+             selector_caches,
+             self.quirks_mode,
+             needs_selector_flags,
+         );
++        #[cfg(feature = "servo")]
++        {
++            matching_context.extra_data.cascade_data = Some(self.cascade_data());
++        }
+ 
+         // Note that, by the time we're revalidating, we're guaranteed that the
+         // candidate and the entry have the same id, classes, and local name.
+@@ -1982,7 +2204,8 @@
+         selector_caches: &mut SelectorCaches,
+         needs_selector_flags: NeedsSelectorFlags,
+     ) -> ScopeRevalidationResult {
+-        let mut matching_context = MatchingContext::new(
++        let mut matching_context: MatchingContext<'_, crate::selector_parser::SelectorImpl> =
++            MatchingContext::new(
+             MatchingMode::Normal,
+             None,
+             selector_caches,
+@@ -1990,6 +2213,10 @@
+             needs_selector_flags,
+             MatchingForInvalidation::No,
+         );
++        #[cfg(feature = "servo")]
++        {
++            matching_context.extra_data.cascade_data = Some(self.cascade_data());
++        }
+ 
+         let mut result = ScopeRevalidationResult::default();
+         let matches_document_rules =
+@@ -2407,6 +2634,9 @@
  
      /// A list of effective font-palette-values rules.
      pub font_palette_values: LayerOrderedVec<Arc<FontPaletteValuesRule>>,
@@ -12685,7 +13498,23 @@ diff -ruN a/stylist.rs b/stylist.rs
  
      /// A map of effective counter-style rules.
      pub counter_styles: LayerOrderedMap<Arc<Locked<CounterStyleRule>>>,
-@@ -2490,6 +2695,7 @@
+@@ -2419,6 +2649,8 @@
+ 
+     /// A list of effective @view-transition rules.
+     pub view_transitions: LayerOrderedVec<Arc<ViewTransitionRule>>,
++    /// `@location` rules.
++    pub locations: LayerOrderedVec<Arc<LocationRule>>,
+ }
+ 
+ impl ExtraStyleData {
+@@ -2487,23 +2719,31 @@
+         self.view_transitions.push(rule.clone(), layer)
+     }
+ 
++    fn add_location(&mut self, rule: &Arc<LocationRule>, layer: LayerId) {
++        self.locations.push(rule.clone(), layer)
++    }
++
      fn sort_by_layer(&mut self, layers: &[CascadeLayer]) {
          self.font_faces.sort(layers);
          self.font_feature_values.sort(layers);
@@ -12693,7 +13522,10 @@ diff -ruN a/stylist.rs b/stylist.rs
          self.font_palette_values.sort(layers);
          self.counter_styles.sort(layers);
          self.position_try_rules.sort(layers);
-@@ -2499,6 +2705,7 @@
+         self.view_transitions.sort(layers);
++        self.locations.sort(layers);
+     }
+ 
      fn clear(&mut self) {
          self.font_faces.clear();
          self.font_feature_values.clear();
@@ -12701,7 +13533,13 @@ diff -ruN a/stylist.rs b/stylist.rs
          self.font_palette_values.clear();
          self.counter_styles.clear();
          self.position_try_rules.clear();
-@@ -2536,6 +2743,7 @@
+         self.pages.clear();
+         self.view_transitions.clear();
++        self.locations.clear();
+     }
+ }
+ 
+@@ -2536,6 +2776,7 @@
          let mut n = 0;
          n += self.font_faces.shallow_size_of(ops);
          n += self.font_feature_values.shallow_size_of(ops);
@@ -12709,7 +13547,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          n += self.font_palette_values.shallow_size_of(ops);
          n += self.counter_styles.shallow_size_of(ops);
          n += self.position_try_rules.shallow_size_of(ops);
-@@ -2645,7 +2853,7 @@
+@@ -2645,7 +2886,7 @@
  
  fn component_needs_revalidation(c: &Component<SelectorImpl>) -> bool {
      match *c {
@@ -12718,10 +13556,13 @@ diff -ruN a/stylist.rs b/stylist.rs
          | Component::AttributeInNoNamespace { .. }
          | Component::AttributeOther(_)
          | Component::Empty
-@@ -2866,6 +3074,82 @@
-     }
- }
- 
+@@ -2863,6 +3104,82 @@
+     fn clear(&mut self) {
+         self.element_map.clear();
+         self.pseudos_map.clear();
++    }
++}
++
 +/// pyro: the `::before` and `::after` rules (one pseudo-element level, in
 +/// `normal_rules`) whose declarations can make the pseudo-element generate a box: they declare
 +/// `content`, `display` or `animation-name`, looked up on the block's longhand set, so `all`,
@@ -12795,13 +13636,10 @@ diff -ruN a/stylist.rs b/stylist.rs
 +    fn shrink_if_needed(&mut self) {
 +        self.before.shrink_if_needed();
 +        self.after.shrink_if_needed();
-+    }
-+}
-+
- /// The id of a given layer, a sequentially-increasing identifier.
- #[derive(Clone, Copy, Debug, Eq, MallocSizeOf, PartialEq, PartialOrd, Ord)]
- pub struct LayerId(u16);
-@@ -3261,6 +3545,7 @@
+     }
+ }
+ 
+@@ -3261,6 +3578,7 @@
  #[derive(Copy, Clone, Debug, MallocSizeOf)]
  enum StylistImplicitScopeRoot {
      Normal(ImplicitScopeRoot),
@@ -12809,18 +13647,18 @@ diff -ruN a/stylist.rs b/stylist.rs
      Cached(usize),
  }
  // Should be safe, only mutated through mutable methods in `Stylist`.
-@@ -3361,6 +3646,10 @@
+@@ -3360,6 +3678,10 @@
+     /// The data coming from normal style rules that apply to elements at this
      /// cascade level.
      normal_rules: ElementAndPseudoRules,
- 
++
 +    /// pyro: the rules of `normal_rules` that can make a `::before` or `::after`
 +    /// generate a box.
 +    box_generating_pseudo_rules: BoxGeneratingPseudoRules,
-+
+ 
      /// The `:host` pseudo rules that are the rightmost selector (without
      /// accounting for pseudo-elements), or `:scope` rules that may match
-     /// the featureless host.
-@@ -3522,10 +3811,22 @@
+@@ -3522,10 +3844,22 @@
  }
  
  impl CascadeData {
@@ -12843,7 +13681,7 @@ diff -ruN a/stylist.rs b/stylist.rs
              featureless_host_rules: None,
              slotted_rules: None,
              part_rules: None,
-@@ -3732,6 +4033,25 @@
+@@ -3732,6 +4066,25 @@
          self.normal_rules.rules(pseudo_elements)
      }
  
@@ -12869,7 +13707,7 @@ diff -ruN a/stylist.rs b/stylist.rs
      /// Returns the featureless pseudo rule map for a given pseudo-element.
      #[inline]
      pub fn featureless_host_rules(
-@@ -3794,12 +4114,33 @@
+@@ -3794,12 +4147,33 @@
              if condition_ref.conditions.is_empty() {
                  return true;
              }
@@ -12905,7 +13743,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                          &mut context.extra_data.cascade_input_flags,
                      )
                      .to_bool(/* unknown = */ false)
-@@ -3850,6 +4191,7 @@
+@@ -3850,6 +4224,7 @@
  
      fn shrink_maps_if_needed(&mut self) {
          self.normal_rules.shrink_if_needed();
@@ -12913,7 +13751,7 @@ diff -ruN a/stylist.rs b/stylist.rs
          if let Some(ref mut host_rules) = self.featureless_host_rules {
              host_rules.shrink_if_needed();
          }
-@@ -3955,10 +4297,20 @@
+@@ -3955,10 +4330,20 @@
          quirks_mode: QuirksMode,
          mut collected_scope_dependencies: Option<&mut Vec<Dependency>>,
      ) -> Result<(), AllocErr> {
@@ -12935,7 +13773,7 @@ diff -ruN a/stylist.rs b/stylist.rs
              let pseudo_elements = selector.pseudo_elements();
              let inner_pseudo_element = pseudo_elements.first();
              if let Some(pseudo) = inner_pseudo_element {
-@@ -4102,6 +4454,15 @@
+@@ -4102,6 +4487,15 @@
                  // :scope may match featureless shadow host if the scope
                  // root is the shadow root.
                  // See https://github.com/w3c/csswg-drafts/issues/9025
@@ -12951,11 +13789,10 @@ diff -ruN a/stylist.rs b/stylist.rs
                  let rules = if matches_featureless_host_only {
                      self.featureless_host_rules.get_or_insert_with(Box::default)
                  } else if rule.selector.is_slotted() {
-@@ -4248,6 +4609,47 @@
-                     // (Same elsewhere)
+@@ -4249,6 +4643,47 @@
                      self.extra_data
                          .add_font_face(rule, containing_rule_state.layer_id);
-+                },
+                 },
 +                CssRule::Function(ref rule) => {
 +                    if rebuild_kind.should_rebuild_invalidation() {
 +                        fn record_function_media(
@@ -12996,10 +13833,22 @@ diff -ruN a/stylist.rs b/stylist.rs
 +                        );
 +                    }
 +                    self.extra_data.functions.try_insert(&rule.name, rule.clone(), containing_rule_state.layer_id)?;
-                 },
++                },
                  CssRule::FontFeatureValues(ref rule) => {
                      self.extra_data
-@@ -4476,6 +4878,13 @@
+                         .add_font_feature_values(rule, containing_rule_state.layer_id);
+@@ -4284,6 +4719,10 @@
+                     self.extra_data
+                         .add_view_transition(rule, containing_rule_state.layer_id);
+                 },
++                CssRule::Location(ref rule) => {
++                    self.extra_data
++                        .add_location(rule, containing_rule_state.layer_id);
++                },
+                 _ => {
+                     handled = false;
+                 },
+@@ -4476,7 +4915,14 @@
                                  | ImplicitScopeRoot::DocumentElement => {
                                      StylistImplicitScopeRoot::Normal(root)
                                  },
@@ -13007,13 +13856,24 @@ diff -ruN a/stylist.rs b/stylist.rs
 +                                // owner's alone (Blitz parses it for that element: its cascade
 +                                // data is not shared between shadow trees).
 +                                #[cfg(feature = "servo")]
-+                                ImplicitScopeRoot::ShadowHost(_)
+                                 ImplicitScopeRoot::ShadowHost(_)
 +                                | ImplicitScopeRoot::InShadowTree(_) => StylistImplicitScopeRoot::Normal(root),
 +                                #[cfg(not(feature = "servo"))]
-                                 ImplicitScopeRoot::ShadowHost(_)
++                                ImplicitScopeRoot::ShadowHost(_)
                                  | ImplicitScopeRoot::InShadowTree(_) => {
                                      // Style data can be shared between shadow trees, so we must
-@@ -4746,6 +5155,53 @@
+                                     // query the implicit root for that specific tree.
+@@ -4714,7 +5160,8 @@
+                 | CssRule::AppearanceBase(..)
+                 | CssRule::CustomMedia(..)
+                 | CssRule::PositionTry(..)
+-                | CssRule::ViewTransition(..) => {
++                | CssRule::ViewTransition(..)
++                | CssRule::Location(..) => {
+                     // Not affected by device changes. @custom-media is handled by the potential
+                     // @media rules referencing it being handled.
+                     continue;
+@@ -4746,6 +5193,53 @@
                          iter.skip_children();
                      }
                  },
@@ -13067,7 +13927,7 @@ diff -ruN a/stylist.rs b/stylist.rs
                  CssRule::Media(ref media_rule) => {
                      let mq = media_rule.media_queries.read_with(guard);
                      let effective_now = mq.evaluate(
-@@ -4817,6 +5273,7 @@
+@@ -4817,6 +5311,7 @@
      /// Clears the cascade data, but not the invalidation data.
      fn clear_cascade_data(&mut self) {
          self.normal_rules.clear();
@@ -23831,6 +24691,115 @@ diff -ruN a/values/specified/svg.rs b/values/specified/svg.rs
  
  /// The specified value for a single CSS paint-order property.
  #[repr(u8)]
+diff -ruN a/values/specified/svg_path.rs b/values/specified/svg_path.rs
+--- a/values/specified/svg_path.rs	2026-11-11 19:55:57
++++ b/values/specified/svg_path.rs	2026-12-05 21:15:55
+@@ -121,6 +121,7 @@
+     where
+         W: fmt::Write,
+     {
++        let _reparse = crate::values::EasingSerialization::enter();
+         if quote {
+             dest.write_char('"')?;
+         }
+@@ -413,12 +414,12 @@
+             Move { point } => {
+                 dest.write_char(if point.is_abs() { 'M' } else { 'm' })?;
+                 dest.write_char(' ')?;
+-                CoordPair::from(point).to_css(dest)
++                serialize_coord_pair(CoordPair::from(point), dest)
+             },
+             Line { point } => {
+                 dest.write_char(if point.is_abs() { 'L' } else { 'l' })?;
+                 dest.write_char(' ')?;
+-                CoordPair::from(point).to_css(dest)
++                serialize_coord_pair(CoordPair::from(point), dest)
+             },
+             CubicCurve {
+                 point,
+@@ -431,14 +432,14 @@
+                 dest.write_char(' ')?;
+                 control2.to_css(dest, point.is_abs())?;
+                 dest.write_char(' ')?;
+-                CoordPair::from(point).to_css(dest)
++                serialize_coord_pair(CoordPair::from(point), dest)
+             },
+             QuadCurve { point, control1 } => {
+                 dest.write_char(if point.is_abs() { 'Q' } else { 'q' })?;
+                 dest.write_char(' ')?;
+                 control1.to_css(dest, point.is_abs())?;
+                 dest.write_char(' ')?;
+-                CoordPair::from(point).to_css(dest)
++                serialize_coord_pair(CoordPair::from(point), dest)
+             },
+             Arc {
+                 point,
+@@ -451,40 +452,47 @@
+                 dest.write_char(' ')?;
+                 radii.to_css(dest)?;
+                 dest.write_char(' ')?;
+-                rotate.to_css(dest)?;
++                crate::values::serialize_number(rotate, dest)?;
+                 dest.write_char(' ')?;
+                 (arc_size as i32).to_css(dest)?;
+                 dest.write_char(' ')?;
+                 (arc_sweep as i32).to_css(dest)?;
+                 dest.write_char(' ')?;
+-                CoordPair::from(point).to_css(dest)
++                serialize_coord_pair(CoordPair::from(point), dest)
+             },
+             HLine { x } => {
+                 dest.write_char(if x.is_abs() { 'H' } else { 'h' })?;
+                 dest.write_char(' ')?;
+-                CSSFloat::from(x).to_css(dest)
++                crate::values::serialize_number(CSSFloat::from(x), dest)
+             },
+             VLine { y } => {
+                 dest.write_char(if y.is_abs() { 'V' } else { 'v' })?;
+                 dest.write_char(' ')?;
+-                CSSFloat::from(y).to_css(dest)
++                crate::values::serialize_number(CSSFloat::from(y), dest)
+             },
+             SmoothCubic { point, control2 } => {
+                 dest.write_char(if point.is_abs() { 'S' } else { 's' })?;
+                 dest.write_char(' ')?;
+                 control2.to_css(dest, point.is_abs())?;
+                 dest.write_char(' ')?;
+-                CoordPair::from(point).to_css(dest)
++                serialize_coord_pair(CoordPair::from(point), dest)
+             },
+             SmoothQuad { point } => {
+                 dest.write_char(if point.is_abs() { 'T' } else { 't' })?;
+                 dest.write_char(' ')?;
+-                CoordPair::from(point).to_css(dest)
++                serialize_coord_pair(CoordPair::from(point), dest)
+             },
+         }
+     }
+ }
+ 
++#[inline]
++fn serialize_coord_pair<W: fmt::Write>(pair: CoordPair, dest: &mut CssWriter<W>) -> fmt::Result {
++    crate::values::serialize_number(pair.x, dest)?;
++    dest.write_char(' ')?;
++    crate::values::serialize_number(pair.y, dest)
++}
++
+ /// The path coord type.
+ pub type CoordPair = CoordinatePair<CSSFloat>;
+ 
+@@ -664,9 +672,9 @@
+     where
+         W: Write,
+     {
+-        self.horizontal.to_css(dest)?;
++        crate::values::serialize_number(self.horizontal, dest)?;
+         dest.write_char(' ')?;
+-        self.vertical.to_css(dest)
++        crate::values::serialize_number(self.vertical, dest)
+     }
+ }
+ 
 diff -ruN a/values/specified/text.rs b/values/specified/text.rs
 --- a/values/specified/text.rs	2026-11-11 19:55:57
 +++ b/values/specified/text.rs	2026-12-05 11:02:39

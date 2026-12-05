@@ -507,6 +507,8 @@ fn lca_node(doc: &BaseDocument, mut a: NodeId, mut b: NodeId) -> NodeId {
 fn line_pieces(
     doc: &BaseDocument,
     line: &Line<'_, TextBrush>,
+    source: &str,
+    scale: f64,
     ranges: &[(usize, usize, usize)],
     cache: &mut HighlightCache,
 ) -> SmallVec<[Piece; 4]> {
@@ -552,11 +554,50 @@ fn line_pieces(
         let (content_top, content_bottom) = line.span_content_area(glyph_run.style_index());
         let top = content_top.min(metrics.block_min_coord);
         let bottom = content_bottom.max(metrics.block_max_coord);
+        let ls = doc
+            .get_node(node_id)
+            .and_then(|node| node.primary_styles())
+            .map_or(0.0, |style| {
+                let fs = glyph_run.run().font_size() / (scale as f32 * glyph_run.run().synthesis().size_adjust());
+                style
+                    .get_inherited_text()
+                    .letter_spacing
+                    .0
+                    .resolve(style::values::computed::Length::new(fs))
+                    .px()
+                    * scale as f32
+            })
+            .max(0.0);
+        let trim = glyph_run.trailing_letter_trim();
         let advances: SmallVec<[f32; 64]> = glyph_run.glyphs().map(|glyph| glyph.advance).collect();
-        let (mut pen, mut index) = (glyph_run.offset(), 0);
-        for (text, count) in glyph_run.atom_texts() {
+        let mut atom_advs: SmallVec<[(std::ops::Range<usize>, usize, f32); 16]> = SmallVec::new();
+        let mut index = 0usize;
+        for (text_range, count) in glyph_run.atom_texts() {
             let Some(glyphs) = advances.get(index..index + count) else { break };
             let advance: f32 = glyphs.iter().sum();
+            atom_advs.push((text_range, count, advance));
+            index += count;
+        }
+        let is_spaced = |range: &std::ops::Range<usize>, count: usize, adv: f32| -> bool {
+            ls > 0.0
+                && count > 0
+                && adv > 0.0
+                && !matches!(source.get(range.clone()), Some("\n" | "\r" | "\r\n" | "\t"))
+        };
+        let last_spaced = (trim > 0.0)
+            .then(|| atom_advs.iter().rposition(|(r, c, a)| is_spaced(r, *c, *a)))
+            .flatten();
+        let mut pen = glyph_run.offset();
+        for (atom_idx, (text, count, advance)) in atom_advs.into_iter().enumerate() {
+            let trailing_ls = if is_spaced(&text, count, advance) {
+                if last_spaced == Some(atom_idx) {
+                    (ls - trim).max(0.0)
+                } else {
+                    ls
+                }
+            } else {
+                0.0
+            };
             let mut mask = 0u32;
             for &(layer, start, end) in ranges {
                 if text.start < end && text.end > start {
@@ -571,10 +612,11 @@ fn line_pieces(
                     }
                 }
             }
+            let box_end = (pen + advance - trailing_ls).max(pen);
             let (ax0, ax1) = if hang > 0.0 {
-                (pen.max(content_start), (pen + advance).min(content_end))
+                (pen.max(content_start), box_end.min(content_end))
             } else {
-                (pen, pen + advance)
+                (pen, box_end)
             };
             if mask != 0 && ax1 > ax0 {
                 // pyro: inter-item letter-spacing gap between two selected atoms belongs to their
@@ -603,7 +645,6 @@ fn line_pieces(
                 prev_selected = None;
             }
             pen += advance;
-            index += count;
         }
     }
     pieces
@@ -665,7 +706,7 @@ pub(crate) fn stroke_highlighted_text<S: PaintScene>(
         let [a, b, c, d, tx, ty] = transform.as_coeffs();
         let translation_only = (a, b, c, d) == (1.0, 0.0, 0.0, 1.0);
         let axis_aligned = (a == 0.0 && d == 0.0) || (b == 0.0 && c == 0.0);
-        let pieces = line_pieces(doc, &line, ranges, &mut cache);
+        let pieces = line_pieces(doc, &line, text, scale, ranges, &mut cache);
         if pieces.is_empty() {
             context.highlights = std::mem::take(&mut cache);
             stroke_text(
