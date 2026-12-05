@@ -790,6 +790,15 @@ legend:where(select optgroup > legend) {
     }
 }
 
+/* pyro: Chromium's focused list-box checked option colors (html.css): !important in UA sheet so
+   author `option { color/background-color }` does not override the focused selected highlight
+   (WPT list-box-important-colors), while unfocused `option:checked` remains stylable by authors
+   (WPT option-checked-styling). */
+select:where([multiple], [size]:not([size="0"], [size="1"], [size=""])):focus option:checked {
+    background-color: Highlight !important;
+    color: HighlightText !important;
+}
+
 /* HTML § 4.10.10: `<option>` renders its label text without `<br>` line breaks. */
 select option br {
     display: none;

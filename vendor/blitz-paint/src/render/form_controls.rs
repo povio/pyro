@@ -217,13 +217,16 @@ impl ElementCx<'_, '_> {
         scene.stroke(&stroke, self.transform, color, None, &path);
     }
 
-    /// pyro: whether the element's `appearance` suppresses native widget painting (`none`, `base`, `base-select`).
+    /// pyro: whether the element's `appearance` suppresses native widget painting (`none`, `base`,
+    /// or `base-select` on a `<select>`). `appearance: base-select` on non-select elements falls
+    /// back to `auto` and must still paint natively.
     pub(super) fn native_appearance_none(&self) -> bool {
         use style::computed_values::appearance::T as Appearance;
-        matches!(
-            *self.style.get_box().get_appearance(),
-            Appearance::None | Appearance::Base | Appearance::BaseSelect
-        )
+        match *self.style.get_box().get_appearance() {
+            Appearance::None | Appearance::Base => true,
+            Appearance::BaseSelect => self.node.local_name() == "select",
+            _ => false,
+        }
     }
 
     /// pyro: draws the color swatch of an `<input type=color>` with `appearance: base`.
