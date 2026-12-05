@@ -3337,8 +3337,12 @@ impl Renderer {
         let mirror = self.mirrors.get_mut(&page)?;
         if mirror.doc.tree().len() > 16_384 { return None; }
         let mut saved = Vec::new();
+        let mut saved_viewport = None;
         if let Some(scroll) = self.timeline_scroll.get(&page) {
             *work = work.checked_sub(2 * scroll.elements.len() as u64)?;
+            saved_viewport = Some(mirror.doc.viewport_scroll());
+            let vp = blitz_dom::Point { x: scroll.viewport.0, y: scroll.viewport.1 };
+            mirror.doc.set_viewport_scroll(vp);
             for &(key,(x,y)) in &scroll.elements {
                 if let Some(node) = mirror.node(key).and_then(|id|mirror.doc.get_node_mut(id)) {
                     saved.push((node.id, *node.scroll_offset()));
@@ -3369,6 +3373,9 @@ impl Renderer {
         }
         for (id, offset) in saved.into_iter().rev() {
             if let Some(node) = mirror.doc.get_node_mut(id) { *node.scroll_offset_mut() = offset; }
+        }
+        if let Some(viewport) = saved_viewport {
+            mirror.doc.set_viewport_scroll(viewport);
         }
         result
     }

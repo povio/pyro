@@ -183,7 +183,14 @@ pub fn record_transition_boxes(
             kurbo::Rect::new(phase.0, phase.1, r.width() * scale + phase.0, r.height() * scale + phase.1)
         } else {
             let size = node.final_layout().size;
-            let parent = kurbo::Affine::translate(phase) * painter.node_transform(node, kurbo::Affine::IDENTITY).inverse();
+            let scroll = if Some(id) == painter.root_element_id {
+                let s = doc.viewport_scroll();
+                kurbo::Vec2::new(-s.x * scale, -s.y * scale)
+            } else {
+                kurbo::Vec2::ZERO
+            };
+            let parent = kurbo::Affine::translate((phase.0 + scroll.x, phase.1 + scroll.y))
+                * painter.node_transform(node, kurbo::Affine::IDENTITY).inverse();
             if parent.is_finite() {
                 painter.render_element(&mut capture::Recording(&mut scene, budget), id, parent, kurbo::Rect::new(-1e7, -1e7, 1e7, 1e7));
             }
