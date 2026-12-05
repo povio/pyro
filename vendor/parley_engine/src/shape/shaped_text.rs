@@ -226,7 +226,10 @@ impl FontMetrics {
 
         Self {
             ascent: metrics.ascent + chromium_ascent_adjustment(font_ref, metrics),
-            descent: -metrics.descent,
+            // Some fonts (e.g. WPT's Revalia.woff) encode `hhea.descender` as a positive
+            // magnitude (`+382`) instead of negative (`-382`); treat positive `skrifa` descent
+            // as downward magnitude matching CoreText `CTFontGetDescent` / Chromium.
+            descent: metrics.descent.abs(),
             leading: metrics.leading,
             underline_offset,
             underline_size,
