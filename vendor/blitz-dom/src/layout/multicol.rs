@@ -5120,7 +5120,11 @@ impl BaseDocument {
                     }
                     if let Some((prev_bottom, prev_margin_bottom, prev_unit_top, prev_avoid_after, prev_force_after)) = prev {
                         if (it.avoid_before || prev_avoid_after) && !it.force_before && !prev_force_after {
-                            let end = if it.leaf { it.bottom } else { it.top };
+                            let end = if it.leaf {
+                                it.bottom
+                            } else {
+                                self.first_unit_bottom(it.id, it.top)
+                            };
                             found.strict.push((
                                 prev_unit_top.min(prev_bottom.min(it.top) - 2.0 * EPSILON),
                                 end.max(it.top + 2.0 * EPSILON),
@@ -5152,7 +5156,20 @@ impl BaseDocument {
                             }
                         }
                     }
-                    let unit_top = if it.leaf { it.top } else { it.bottom };
+                    let unit_top = if it.leaf {
+                        if pos == 0 && it.top <= top + flex_layout.border.top + flex_layout.padding.top + EPSILON {
+                            top
+                        } else {
+                            it.top
+                        }
+                    } else {
+                        let lut = self.last_unit_top(it.id, it.top, it.bottom);
+                        if pos == 0 && lut <= top + flex_layout.border.top + flex_layout.padding.top + EPSILON {
+                            top
+                        } else {
+                            lut
+                        }
+                    };
                     prev = Some((it.bottom, it.margin_bottom, unit_top, it.avoid_after, it.force_after));
 
                     self.collect_parallel_item_monolithics(it.id, it.top, found);
@@ -5262,7 +5279,11 @@ impl BaseDocument {
                     }
                 }
                 let unit_top = if row_leaf {
-                    row_top
+                    if r_idx == 0 && row_top <= top + flex_layout.border.top + flex_layout.padding.top + EPSILON {
+                        top
+                    } else {
+                        row_top
+                    }
                 } else {
                     row_items
                         .iter()
@@ -5421,6 +5442,21 @@ impl BaseDocument {
                     matches!(&el.detailed_layout_info, taffy::DetailedLayoutInfo::Grid(sub) if sub.rows.subgrid)
                 });
                 if is_row_subgrid && fragmentable_flex_or_grid(child, &style) {
+                    let item_contains_layout = style
+                        .get_box()
+                        .used_containment()
+                        .contains(style::values::specified::box_::Contain::LAYOUT);
+                    let force_before = forces(style.get_box().break_before)
+                        || (!item_contains_layout && self.first_descendant_forces_break(child_id));
+                    if force_before {
+                        if item_top <= top + grid_layout.border.top + grid_layout.padding.top + EPSILON {
+                            if !contains_layout {
+                                found.forced.push(top - grid_layout.margin.top.max(0.0));
+                            }
+                        } else {
+                            found.forced_parallel_items.push((child_id, top, item_top - layout.margin.top.max(0.0)));
+                        }
+                    }
                     subgrid_ranges.push((item_top, item_bottom));
                     self.record_fragmentable_decorations(child_id, &style, layout, item_top, item_bottom, found);
                     stack.push((child_id, item_top, layout.size));
