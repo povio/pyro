@@ -1186,37 +1186,55 @@ fn svg_shape_alpha(tree: &anyrender_svg::usvg::Tree, width: u32, height: u32, pa
 }
 
 /// pyro-canvas's SVG images (`drawImage` of an `<img>` showing an SVG): the image at its natural
-/// size (a dimension it lacks from its `viewBox` ratio, else 300 by 150), as an `<img>` paints it.
-fn svg_canvas_image(bytes: &[u8], page: &pyro_raster::PageRasters) -> Option<(Vec<u8>, u32, u32, pyro_raster::Reservation)> {
+/// size (a dimension it lacks from its `viewBox` ratio, else 300 by 150), or at `target` size
+/// when `createImageBitmap` requests resizing.
+fn render_svg_canvas_image(
+    bytes: &[u8],
+    target: Option<(u32, u32)>,
+    page: &pyro_raster::PageRasters,
+) -> Option<(Vec<u8>, u32, u32, pyro_raster::Reservation)> {
     let _scope = anyrender_svg::PageRasterScope::enter(page);
     let svg = blitz_dom::util::parse_svg_image_for_page(bytes, page).ok()?;
-    let ratio = svg.viewbox_aspect_ratio().filter(|r| r.is_finite() && *r > 0.0);
-    let (width, height) = match (svg.intrinsic_width(), svg.intrinsic_height(), ratio) {
-        (Some(w), Some(h), _) => (w, h),
-        (Some(w), None, Some(r)) => (w, w / r),
-        (None, Some(h), Some(r)) => (h * r, h),
-        (Some(w), None, None) => (w, 150.0),
-        (None, Some(h), None) => (300.0, h),
-        (None, None, Some(r)) => (300.0, 300.0 / r),
-        (None, None, None) => (300.0, 150.0),
+    let (width, height, w, h) = if let Some((tw, th)) = target {
+        if tw == 0 || th == 0 || !pyro_canvas::valid_size(tw, th) {
+            return None;
+        }
+        let wf = tw as f32;
+        let hf = th as f32;
+        if f64::from(tw) * f64::from(th) > SVG_CANVAS_MAX_PIXELS * 1.01 {
+            return None;
+        }
+        (wf, hf, tw, th)
+    } else {
+        let ratio = svg.viewbox_aspect_ratio().filter(|r| r.is_finite() && *r > 0.0);
+        let (width, height) = match (svg.intrinsic_width(), svg.intrinsic_height(), ratio) {
+            (Some(w), Some(h), _) => (w, h),
+            (Some(w), None, Some(r)) => (w, w / r),
+            (None, Some(h), Some(r)) => (h * r, h),
+            (Some(w), None, None) => (w, 150.0),
+            (None, Some(h), None) => (300.0, h),
+            (None, None, Some(r)) => (300.0, 300.0 / r),
+            (None, None, None) => (300.0, 150.0),
+        };
+        if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
+            return None;
+        }
+        // pyro: never more pixels than [`SVG_CANVAS_MAX_PIXELS`] (nor sides past the canvas's): an
+        // image of a huge natural size is drawn smaller, and the canvas maps its source rectangle
+        // onto the pixels (`drawImage`). The limit is checked before anything is allocated.
+        let fit = (SVG_CANVAS_MAX_PIXELS / (f64::from(width) * f64::from(height))).sqrt().min(1.0);
+        let fit = fit
+            .min(f64::from(pyro_canvas::MAX_SIDE) / f64::from(width))
+            .min(f64::from(pyro_canvas::MAX_SIDE) / f64::from(height));
+        let (w, h) = (
+            (f64::from(width) * fit).round().max(1.0) as u32,
+            (f64::from(height) * fit).round().max(1.0) as u32,
+        );
+        if !pyro_canvas::valid_size(w, h) || f64::from(w) * f64::from(h) > SVG_CANVAS_MAX_PIXELS * 1.01 {
+            return None;
+        }
+        (width, height, w, h)
     };
-    if !(width.is_finite() && height.is_finite() && width > 0.0 && height > 0.0) {
-        return None;
-    }
-    // pyro: never more pixels than [`SVG_CANVAS_MAX_PIXELS`] (nor sides past the canvas's): an
-    // image of a huge natural size is drawn smaller, and the canvas maps its source rectangle
-    // onto the pixels (`drawImage`). The limit is checked before anything is allocated.
-    let fit = (SVG_CANVAS_MAX_PIXELS / (f64::from(width) * f64::from(height))).sqrt().min(1.0);
-    let fit = fit
-        .min(f64::from(pyro_canvas::MAX_SIDE) / f64::from(width))
-        .min(f64::from(pyro_canvas::MAX_SIDE) / f64::from(height));
-    let (w, h) = (
-        (f64::from(width) * fit).round().max(1.0) as u32,
-        (f64::from(height) * fit).round().max(1.0) as u32,
-    );
-    if !pyro_canvas::valid_size(w, h) || f64::from(w) * f64::from(h) > SVG_CANVAS_MAX_PIXELS * 1.01 {
-        return None;
-    }
     let charge = page.reserve(w as usize * h as usize * 4).ok()?;
     let _scratch = page.reserve(w as usize * h as usize * 4).ok()?;
     let sized = svg.sized(width, height);
@@ -1238,6 +1256,20 @@ fn svg_canvas_image(bytes: &[u8], page: &pyro_raster::PageRasters) -> Option<(Ve
     Some((rgba, w, h, charge))
 }
 
+fn svg_canvas_image(bytes: &[u8], page: &pyro_raster::PageRasters) -> Option<(Vec<u8>, u32, u32, pyro_raster::Reservation)> {
+    render_svg_canvas_image(bytes, None, page)
+}
+
+fn svg_canvas_image_at_size(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    page: &pyro_raster::PageRasters,
+) -> Option<(Vec<u8>, pyro_raster::Reservation)> {
+    let (rgba, _, _, charge) = render_svg_canvas_image(bytes, Some((width, height)), page)?;
+    Some((rgba, charge))
+}
+
 /// pyro: the most pixels an SVG image is rasterized at for a canvas (16 Mi: 64 MiB of RGBA).
 const SVG_CANVAS_MAX_PIXELS: f64 = (1u64 << 24) as f64;
 
@@ -1250,6 +1282,7 @@ const SVG_CANVAS_MAX_PIXELS: f64 = (1u64 << 24) as f64;
 pub fn register_hooks() {
     blitz_dom::set_svg_rasterizer(svg_shape_alpha);
     pyro_canvas::codec::set_svg_decoder(svg_canvas_image);
+    pyro_canvas::codec::set_svg_sized_decoder(svg_canvas_image_at_size);
     pyro_canvas::set_filter_renderer(canvas_filter);
 }
 

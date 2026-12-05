@@ -1549,7 +1549,7 @@
       const seed = filterNumber(o, 'seed', 0);
       const stitch = filterEnum(o, 'stitchTiles', ['stitch', 'noStitch'], 'noStitch');
       const type = filterEnum(o, 'type', ['fractalNoise', 'turbulence'], 'turbulence');
-      return `<feTurbulence baseFrequency="${fx} ${fy}" numOctaves="${octaves}" seed="${seed}" stitchTiles="${stitch}" type="${type}"/>`;
+      return `<feTurbulence color-interpolation-filters="linearRGB" baseFrequency="${fx} ${fy}" numOctaves="${octaves}" seed="${seed}" stitchTiles="${stitch}" type="${type}"/>`;
     },
   };
   // The primitives of `init` (a dictionary or a sequence of them) as SVG markup. A dictionary

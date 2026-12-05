@@ -18,12 +18,38 @@ pub fn decode(bytes: &[u8]) -> Option<Pixmap> {
 /// Rasterizes an SVG image at its natural size: premultiplied RGBA rows, and the width and height.
 pub type SvgDecoder = fn(&[u8], &pyro_raster::PageRasters) -> Option<(Vec<u8>, u32, u32, pyro_raster::Reservation)>;
 
+/// Rasterizes an SVG image at the requested target pixel dimensions `(width, height)`.
+pub type SvgSizedDecoder = fn(&[u8], u32, u32, &pyro_raster::PageRasters) -> Option<(Vec<u8>, pyro_raster::Reservation)>;
+
 static SVG_DECODER: std::sync::OnceLock<SvgDecoder> = std::sync::OnceLock::new();
+static SVG_SIZED_DECODER: std::sync::OnceLock<SvgSizedDecoder> = std::sync::OnceLock::new();
 
 /// Registers the SVG rasterizer [`decode`] uses for SVG images (`pyro-render` registers one: an
 /// `<img>` of an SVG drawn by `drawImage` drew nothing).
 pub fn set_svg_decoder(decoder: SvgDecoder) {
     let _ = SVG_DECODER.set(decoder);
+}
+
+/// Registers the target-sized SVG rasterizer used by `createImageBitmap` resize options.
+pub fn set_svg_sized_decoder(decoder: SvgSizedDecoder) {
+    let _ = SVG_SIZED_DECODER.set(decoder);
+}
+
+/// Rasterizes an SVG image directly at `(width, height)` pixels.
+pub fn decode_svg_bitmap_at_size(
+    bytes: &[u8],
+    width: u32,
+    height: u32,
+    page: &pyro_raster::PageRasters,
+) -> Option<crate::Bitmap> {
+    if !valid_size(width, height) {
+        return None;
+    }
+    let (rgba, charge) = SVG_SIZED_DECODER.get()?(bytes, width, height, page)?;
+    let pixmap = crate::pixmap_from_premultiplied(rgba, width, height)?;
+    let mut bitmap = crate::Bitmap::new(pixmap)?;
+    bitmap.page_charge = Some(std::sync::Arc::new(charge));
+    Some(bitmap)
 }
 
 /// Whether `bytes` look like an SVG document (XML whose root is `<svg>`, or SVGZ): an image

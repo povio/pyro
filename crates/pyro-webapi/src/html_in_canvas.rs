@@ -397,7 +397,7 @@ pub(crate) struct ElementImage {
     /// nested document): drawing it makes the canvas not origin-clean.
     pub taints: bool,
     /// The element's computed `mix-blend-mode` when not `normal`, applied when compositing onto
-    /// the canvas in `drawElementImage`.
+    /// the canvas in `drawElementImage` (unless `backdrop` already composited it).
     pub blend_mode: Option<String>,
 }
 
@@ -412,13 +412,14 @@ fn invalid_state(message: &str) -> pyro_js::JsError {
 /// or is in the top layer below it, or when either is not rendered
 /// (`display: none`).
 pub(crate) fn element_image(page: &Rc<PageDom>, canvas: NodeId, element: NodeId) -> pyro_js::JsResult<ElementImage> {
-    element_image_with_backdrop(page, canvas, element, None)
+    element_image_with_backdrop(page, canvas, element, 1.0, None)
 }
 
 pub(crate) fn element_image_with_backdrop(
     page: &Rc<PageDom>,
     canvas: NodeId,
     element: NodeId,
+    scale: f64,
     backdrop: Option<(u32, u32, &[u8], f64, f64)>,
 ) -> pyro_js::JsResult<ElementImage> {
     // An element holding a frame (`<iframe>`, `<object>`, `<embed>`) is painted with the document
@@ -470,16 +471,20 @@ pub(crate) fn element_image_with_backdrop(
         if has_sel_or_hl {
             source.set_selection_and_highlights(selection, &highlights);
         }
-        let res = source.element_image_with_backdrop(key, 1.0, backdrop);
+        let res = source.element_image_with_backdrop(key, scale.clamp(1.0, 4.0), backdrop);
         if has_sel_or_hl {
             source.set_selection_and_highlights(None, &[]);
         }
         res
     });
-    let blend_mode = layout
-        .style()
-        .computed_value(&dom, element, "mix-blend-mode")
-        .filter(|v| v != "normal");
+    let blend_mode = if backdrop.is_some() {
+        None
+    } else {
+        layout
+            .style()
+            .computed_value(&dom, element, "mix-blend-mode")
+            .filter(|v| v != "normal")
+    };
     // Its border box as laid out (a transformed element is drawn untransformed, so its bounding
     // rect would stretch it); an element without one to paint keeps its bounding rect's size.
     Ok(match painted {
@@ -605,15 +610,11 @@ fn painted_size(page: &PageDom, layout: &pyro_dom::layout::Layout, dom: &Dom, ca
 /// The canvas grid's units per CSS px: its bitmap size over the painted size of the bitmap
 /// inside its content box (accounting for `object-fit`).
 fn grid_scale(layout: &pyro_dom::layout::Layout, dom: &Dom, canvas: NodeId) -> (f64, f64) {
-    let bitmap = |name: &str, default: f64| {
-        dom.get_attribute(canvas, name)
-            .ok()
-            .flatten()
-            .and_then(|v| v.trim().parse::<u32>().ok())
-            .map_or(default, f64::from)
+    let bitmap = |name: &str, default: u32| {
+        f64::from(crate::html::canvas_dimension(dom.get_attribute(canvas, name).ok().flatten().as_deref(), default))
     };
-    let bw = bitmap("width", 300.0);
-    let bh = bitmap("height", 150.0);
+    let bw = bitmap("width", 300);
+    let bh = bitmap("height", 150);
     let rect = layout.bounding_client_rect(dom, canvas);
     let (cw, ch) = match layout.geometry_boxes(dom, canvas) {
         Some(b) => {

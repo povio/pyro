@@ -4796,6 +4796,12 @@ impl PageDom {
         self.image_bytes.borrow().get(&el).is_some_and(|entry| pyro_canvas::codec::is_svg(entry.bytes.bytes()))
     }
 
+    pub(crate) fn image_svg_lease(&self, el: NodeId) -> Option<std::sync::Arc<pyro_raster::SourceLease>> {
+        let map = self.image_bytes.borrow();
+        let entry = map.get(&el)?;
+        pyro_canvas::codec::is_svg(entry.bytes.bytes()).then(|| entry.bytes.clone())
+    }
+
     pub(crate) fn image_pixmap(&self, el: NodeId, from_image: bool) -> Option<(pyro_canvas::Bitmap, bool)> {
         let mut map = self.image_bytes.borrow_mut();
         let entry = map.get_mut(&el)?;
