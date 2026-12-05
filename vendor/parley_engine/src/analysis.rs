@@ -697,11 +697,19 @@ pub(crate) fn analyze_text(
 
             // For all but the last substring, we ignore line boundaries caused by the last
             // character, as this character is carried back from the next substring, and will be
-            // accounted for there.
-            if !last && pos == substring.len() - last_len {
+            // accounted for there — unless this substring is `word-break: break-all`, whose
+            // break-all opportunity at the end of the span would otherwise be lost if the next
+            // substring is `normal`/`keep-all`.
+            if !last
+                && pos == substring.len() - last_len
+                && segmenter_key.word_option != LineBreakWordOption::BreakAll
+            {
                 continue;
             }
-            line_boundary_positions.push(pos + global_offset);
+            let abs_pos = pos + global_offset;
+            if line_boundary_positions.last().copied() < Some(abs_pos) {
+                line_boundary_positions.push(abs_pos);
+            }
         }
 
         if !last {

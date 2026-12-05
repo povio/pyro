@@ -2489,6 +2489,10 @@ fn build_inline_layout_with(
                         // inline so their text paints as part of the annotation.
                         if annotations.in_annotation
                             && display.outside() == DisplayOutside::Inline
+                            && style.is_some_and(|s| {
+                                let orig = s.get_box().original_display;
+                                orig.outside() == DisplayOutside::Inline && orig.inside() == DisplayInside::Flow
+                            })
                             && !node.element_data().is_some_and(|el| {
                                 crate::layout::replaced::is_replaced(el)
                                     || crate::layout::replaced::is_inline_box(el)
