@@ -10,6 +10,7 @@ use alloc::vec::Vec;
 use core_maths::CoreFloat;
 use parlance::BidiLevel;
 
+use crate::inline_box::LayoutInlineBox;
 use crate::layout::data::{AlignedSubtreeOffset, TabStops, run_box_metrics};
 use crate::layout::resume::{BreakInputs, LineStart};
 use crate::layout::spacing::{EffectiveSpacing, Justification, is_word_separator};
@@ -152,6 +153,11 @@ struct LineState {
     /// pyro: the advance of the punctuation `hanging-punctuation` hangs at the line's end, if the
     /// line ends with it (`end_hang`).
     end_hang: f32,
+    /// pyro: `box-decoration-break: clone` spans currently open across lines, as `(start_idx, end_idx)`
+    /// indices into `layout.data.inline_boxes`. Survives line breaks until the span closes.
+    cloned_spans: SmallVec<[(usize, usize); 4]>,
+    /// pyro: `SpanStart` inline box indices cloned onto the start of the current line.
+    cloned_starts: SmallVec<[usize; 4]>,
 }
 
 impl LineState {
@@ -172,7 +178,36 @@ impl LineState {
         self.start_trim = None;
         self.end_trim = None;
         self.end_hang = 0.0;
+        self.cloned_starts.clear();
     }
+
+    fn cloned_end_reserve(&self, inline_boxes: &[LayoutInlineBox]) -> f32 {
+        self.cloned_spans
+            .iter()
+            .map(|&(_, end_idx)| inline_boxes[end_idx].inline_box.width)
+            .sum()
+    }
+}
+
+fn find_cloned_span_end(inline_boxes: &[LayoutInlineBox], start_idx: usize) -> Option<usize> {
+    let start = &inline_boxes[start_idx];
+    let mut depth = 0usize;
+    for (idx, b) in inline_boxes.iter().enumerate().skip(start_idx + 1) {
+        if !b.inline_box.clone {
+            continue;
+        }
+        match b.inline_box.kind {
+            InlineBoxKind::SpanStart => depth += 1,
+            InlineBoxKind::SpanEnd => {
+                if depth == 0 && b.inline_box.id == start.inline_box.id {
+                    return Some(idx);
+                }
+                depth = depth.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 /// The metrics of a line box.
@@ -1182,6 +1217,11 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             );
             core::mem::swap(&mut lines.line_starts, &mut kept.line_starts);
         }
+        let has_cloned_spans = layout
+            .data
+            .inline_boxes
+            .iter()
+            .any(|b| b.inline_box.clone);
         let mut this = Self {
             layout,
             lines,
@@ -1190,7 +1230,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
             done: false,
             adopted,
             line_open: false,
-            resumable: true,
+            resumable: !has_cloned_spans,
             read_end: 0,
             read_item_end: 0,
         };
@@ -1853,6 +1893,18 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                 start.read_item_end = self.read_item_end;
                 self.lines.line_starts.push(start);
             }
+            if !self.state.line.cloned_spans.is_empty()
+                && self.state.line.cloned_starts.is_empty()
+                && self.state.item_idx < self.layout.data.items.len()
+            {
+                let mut cloned_width = 0.0;
+                for &(start_idx, _) in &self.state.line.cloned_spans {
+                    self.state.line.cloned_starts.push(start_idx);
+                    cloned_width += self.layout.data.inline_boxes[start_idx].inline_box.width;
+                }
+                self.state.line.x += cloned_width;
+                self.state.line.after_span_start = true;
+            }
         }
         match &mut self.prev_state {
             Some(prev_state) => prev_state.clone_from(&self.state),
@@ -1925,6 +1977,10 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                         // the edge.
                         InlineBoxKind::SpanStart => {
                             let (index, width) = (item.index, inline_box.width);
+                            let end_idx = inline_box
+                                .clone
+                                .then(|| find_cloned_span_end(&self.layout.data.inline_boxes, index))
+                                .flatten();
                             if self.state.line.x != 0.0
                                 && !self.state.line.after_span_start
                                 && self.state.line.text_wrap_mode == TextWrapMode::Wrap
@@ -1933,6 +1989,9 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                 self.state.mark_line_break_opportunity();
                             }
                             self.append_layout_inline_box(index, self.state.line.x + width);
+                            if let Some(end_idx) = end_idx {
+                                self.state.line.cloned_spans.push((index, end_idx));
+                            }
                             self.state.line.after_span_start = true;
                             continue;
                         }
@@ -1940,9 +1999,23 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                         // not fit, the line wraps at its last opportunity.
                         InlineBoxKind::SpanEnd => {
                             let (index, width) = (item.index, inline_box.width);
+                            if inline_box.clone
+                                && let Some(pos) = self
+                                    .state
+                                    .line
+                                    .cloned_spans
+                                    .iter()
+                                    .rposition(|&(_, end)| end == index)
+                            {
+                                self.state.line.cloned_spans.remove(pos);
+                            }
+                            let clone_reserve = self
+                                .state
+                                .line
+                                .cloned_end_reserve(&self.layout.data.inline_boxes);
                             let next_x = self.state.line.x + width;
                             let hang_deduct = if width == 0.0 { self.state.line.end_hang } else { 0.0 };
-                            if next_x - hang_deduct > fit_advance + FIT_TOLERANCE
+                            if next_x - hang_deduct > fit_advance - clone_reserve + FIT_TOLERANCE
                                 && let Some(prev) = self.state.prev_boundary.take()
                             {
                                 self.state.reset_to(prev);
@@ -1965,8 +2038,13 @@ impl<'a, B: Brush> BreakLines<'a, B> {
 
                     // Compute the x position of the content being currently processed
                     let next_x = self.state.line.x + width_contribution;
+                    let clone_reserve = self
+                        .state
+                        .line
+                        .cloned_end_reserve(&self.layout.data.inline_boxes);
 
-                    let box_will_be_appended = next_x <= fit_advance || self.state.line.x == 0.0;
+                    let box_will_be_appended =
+                        next_x <= fit_advance - clone_reserve || self.state.line.x == 0.0;
                     if height_contribution > self.state.line_max_height && box_will_be_appended {
                         return self.max_height_break_data(height_contribution);
                     }
@@ -1993,7 +2071,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     let glued_after = self.layout.data.inline_boxes[item.index].glued_after;
                     // If the box fits on the current line (or we are at the start of the current line)
                     // then simply move on to the next item
-                    if next_x <= fit_advance || !wraps_before
+                    if next_x <= fit_advance - clone_reserve || !wraps_before
                     {
                         self.append_layout_inline_box(item.index, next_x);
                         self.state.line.text_wrap_mode = box_wrap_mode;
@@ -2063,6 +2141,11 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                     let spacing = EffectiveSpacing::new(run.data.spacing, Justification::NONE);
 
                     let line_height = run.data.line_height;
+                    let clone_fit_advance = fit_advance
+                        - self
+                            .state
+                            .line
+                            .cloned_end_reserve(&self.layout.data.inline_boxes);
 
                     // Iterate over the remaining atoms in the Run
                     for atom in slice.atoms_from(self.state.cluster_idx) {
@@ -2115,7 +2198,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                             // the line can end earlier, nor after one that `hyphens: none` has.
                             let hyphen_fits = self.state.prev_boundary.is_none()
                                 || self.state.line.shy.is_none_or(|shy| {
-                                    self.state.line.x + shy.advance <= fit_advance + FIT_TOLERANCE
+                                    self.state.line.x + shy.advance <= clone_fit_advance + FIT_TOLERANCE
                                 });
                             if self.state.line.x != 0.0
                                 && !self.state.line.after_span_start
@@ -2236,7 +2319,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                 && atom.characters()[0].whitespace == Whitespace::None
                         });
                         let trailing_letter = spacing.trailing_letter(&atom);
-                        if next_x - autospace - trailing_letter <= fit_advance + FIT_TOLERANCE
+                        if next_x - autospace - trailing_letter <= clone_fit_advance + FIT_TOLERANCE
                             && !past_first_line
                         {
                             if max_height_exceeded {
@@ -2291,7 +2374,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                                 && !past_first_line
                                 && (all_hang
                                     || (advance == 0.0 && atom.characters()[0].whitespace == Whitespace::None)
-                                    || next_x - hanging - trailing_letter <= fit_advance + FIT_TOLERANCE)
+                                    || next_x - hanging - trailing_letter <= clone_fit_advance + FIT_TOLERANCE)
                             {
                                 if max_height_exceeded {
                                     return self.max_height_break_data(line_height);
@@ -2308,7 +2391,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                             // if the line then ends with it (CSS `text-spacing-trim`, not
                             // `space-all`).
                             else if let Some((cluster, removed, false)) = end_trim
-                                && next_x - removed - trailing_letter <= fit_advance + FIT_TOLERANCE
+                                && next_x - removed - trailing_letter <= clone_fit_advance + FIT_TOLERANCE
                             {
                                 if max_height_exceeded {
                                     return self.max_height_break_data(line_height);
@@ -2325,7 +2408,7 @@ impl<'a, B: Brush> BreakLines<'a, B> {
                             // pyro: punctuation that hangs at the line's end stays on it when
                             // what is before it fits and the line may end after it.
                             else if let Some((hanging, _)) = hang
-                                && next_x - hanging <= fit_advance + FIT_TOLERANCE
+                                && next_x - hanging <= clone_fit_advance + FIT_TOLERANCE
                                 && self.can_hang_after_atom(
                                     &atom,
                                     self.layout.data.shaped_text.runs()[run_idx].shaped_clusters_range.end,
@@ -2896,6 +2979,18 @@ fn commit_line<B: Brush>(
     // Mark line as needing bidi re-ordering if it contains any runs with non-zero bidi level
     // (zero is the default level, so this is equivalent to marking lines that have multiple levels)
     let mut needs_reorder = false;
+    for &start_idx in &state.cloned_starts {
+        lines.line_items.push(LineItemData {
+            kind: LayoutItemKind::InlineBox,
+            index: start_idx,
+            bidi_level: layout.data.base_level,
+            shaped_cluster_range: 0..0,
+            text_range: 0..0,
+            trailing_letter_trim: 0.0,
+            gap_after: 0.0,
+        });
+        needs_reorder |= layout.data.base_level != BidiLevel::new(0);
+    }
     for (i, item) in items_to_commit.iter().enumerate() {
         match item.kind {
             LayoutItemKind::InlineBox => {
@@ -3074,6 +3169,23 @@ fn commit_line<B: Brush>(
         hanging_opportunities += 1;
         justification_end_cluster = atom.shaped_clusters_range().start;
     }
+    let mut cloned_end_width = 0.0;
+    if break_reason != BreakReason::None && !state.cloned_spans.is_empty() {
+        for &(_, end_idx) in state.cloned_spans.iter().rev() {
+            lines.line_items.push(LineItemData {
+                kind: LayoutItemKind::InlineBox,
+                index: end_idx,
+                bidi_level: layout.data.base_level,
+                shaped_cluster_range: 0..0,
+                text_range: 0..0,
+                trailing_letter_trim: 0.0,
+                gap_after: 0.0,
+            });
+            cloned_end_width += layout.data.inline_boxes[end_idx].inline_box.width;
+            needs_reorder |= layout.data.base_level != BidiLevel::new(0);
+        }
+    }
+    let end_item_idx = lines.line_items.len();
     // The word separators counted as the line was built include the line's hanging whitespace, and
     // hanging whitespace is not stretched by justification.
     // pyro: saturating, as the separators before a tab stop are not counted while those of
@@ -3099,7 +3211,7 @@ fn commit_line<B: Brush>(
         place_span_edges(layout, &mut lines.line_items[start_item_idx..end_item_idx]);
     }
 
-    let mut line_advance = state.x;
+    let mut line_advance = state.x + cloned_end_width;
     let mut hanging_advance = hanging_advance;
     let mut collapsed_advance = collapsed_advance;
     apply_line_letter_spacing(

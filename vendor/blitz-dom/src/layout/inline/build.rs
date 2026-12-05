@@ -495,10 +495,11 @@ fn open_span(
         rtl,
         central: false,
         glue: false,
+        clone,
     };
     // pyro: a right-to-left span with one edge has the other too, empty (see
     // `build_inline_layout_recursive`).
-    let both = rtl && (start_edge.is_some() || end_edge.is_some());
+    let both = (rtl || clone) && (start_edge.is_some() || end_edge.is_some());
     if start_edge.is_some() || (both && (start || clone)) {
         builder.push_inline_box(edge(InlineBoxKind::SpanStart, start_edge.unwrap_or(0.0)));
     }
@@ -957,6 +958,7 @@ fn push_inside_marker(
             rtl: false,
             central: false,
             glue: true,
+            clone: false,
         });
     }
     let inline_item = node
@@ -1047,6 +1049,7 @@ fn push_inside_marker(
         rtl: false,
         central: false,
         glue: true,
+        clone: false,
     });
     // The marker is a separate box, so words in the content don't continue from it.
     text_transformer.word_break(builder);
@@ -1950,6 +1953,7 @@ fn build_inline_layout_with(
                         rtl: false,
                         central: false,
                         glue: false,
+                        clone: false,
                     });
                     builder.push_empty_box_strut();
                     bidi_scan.empty_box_struts = true;
@@ -1984,6 +1988,7 @@ fn build_inline_layout_with(
                         rtl: false,
                         central: false,
                         glue: false,
+                        clone: false,
                     });
                     continue;
                 }
@@ -2154,6 +2159,7 @@ fn build_inline_layout_with(
                                 rtl: false,
                                 central: false,
                                 glue: false,
+                                clone: false,
                             });
                         } else if annotations.is_ruby_annotation_element(nodes, node.parent, node_id, tag_name, style.map(|v| &***v)) {
                             push_ruby_annotation(
@@ -2357,6 +2363,10 @@ fn build_inline_layout_with(
                             let rtl = node.primary_styles().is_some_and(|style| {
                                 style.clone_direction() == style::computed_values::direction::T::Rtl
                             });
+                            let clone = node.primary_styles().is_some_and(|style| {
+                                style.get_border().box_decoration_break
+                                    == style::values::computed::BoxDecorationBreak::Clone
+                            });
                             let edge = |kind, width: f32| InlineBox {
                                 id: node_id.as_u64(),
                                 kind,
@@ -2368,13 +2378,14 @@ fn build_inline_layout_with(
                                 rtl,
                                 central: false,
                                 glue: false,
+                                clone,
                             };
                             // pyro: a right-to-left span's edges trade sides on the line (its end
                             // edge goes left of its content): the line needs the span's content
                             // as items of its own, which an edge at each end of it gives (text
                             // is shaped across a span's boundary otherwise). With one edge it
                             // has the other too, empty.
-                            let both = rtl && (start_edge.is_some() || end_edge.is_some());
+                            let both = (rtl || clone) && (start_edge.is_some() || end_edge.is_some());
                             if start_edge.is_some() || both {
                                 builder.push_inline_box(edge(InlineBoxKind::SpanStart, start_edge.unwrap_or(0.0)));
                             }
@@ -2602,6 +2613,7 @@ fn build_inline_layout_with(
                                         rtl: false,
                                         central: false,
                                         glue: false,
+                                        clone: false,
                                     });
                                 }
                                 Some((base_idx, builder.text().len(), builder.has_pending_whitespace(), trail))
@@ -2680,6 +2692,7 @@ fn build_inline_layout_with(
                                 rtl: false,
                                 central: false,
                                 glue: false,
+                                clone: false,
                             });
                         }
                         let in_explicit_rb = box_kind == InlineBoxKind::InFlow
@@ -2716,6 +2729,7 @@ fn build_inline_layout_with(
                             // pyro: `text-combine-upright` text (Stylo makes it a horizontal inline-block in
                             // the vertical line) breaks lines as one letter (`InlineBox::glue`).
                             glue: is_combined,
+                            clone: false,
                         });
                         if ruby_trail > 0.0 {
                             builder.push_inline_box(InlineBox {
@@ -2729,6 +2743,7 @@ fn build_inline_layout_with(
                                 rtl: false,
                                 central: false,
                                 glue: false,
+                                clone: false,
                             });
                         }
                         if let Some((base_idx, start)) = ruby_base_box {
@@ -2751,6 +2766,7 @@ fn build_inline_layout_with(
                                     rtl: false,
                                     central: false,
                                     glue: false,
+                                    clone: false,
                                 });
                             }
                         }
@@ -2777,6 +2793,7 @@ fn build_inline_layout_with(
                         rtl: false,
                         central: false,
                         glue: true,
+                        clone: false,
                     });
                     return;
                 }
@@ -2910,6 +2927,7 @@ fn build_inline_layout_with(
                             rtl: false,
                             central: false,
                             glue: false,
+                            clone: false,
                         });
                         let tail = &content[split.range.end..];
                         let text = text_transformer.transform(tail, parent_text_transform, builder);
@@ -3066,6 +3084,7 @@ fn push_text_with_post_tab(
                 rtl: false,
                 central: false,
                 glue: false,
+                clone: false,
             });
             last = end;
         }
@@ -3245,6 +3264,7 @@ impl FoundAnnotations {
                 rtl: false,
                 central: false,
                 glue: false,
+                clone: false,
             });
         }
         if extra_ws > 0.0 {
@@ -3279,6 +3299,7 @@ impl FoundAnnotations {
                 rtl: false,
                 central: false,
                 glue: false,
+                clone: false,
             });
         }
     }
@@ -3423,6 +3444,7 @@ impl FoundAnnotations {
                         rtl: false,
                         central: false,
                         glue: false,
+                        clone: false,
                     });
                 }
                 (end..end, Some(base_idx), None)

@@ -34,9 +34,11 @@ pub struct InlineBox {
     pub central: bool,
     /// pyro: an in-flow box that breaks lines as a letter does rather than as an atomic inline:
     /// no soft wrap opportunity before it unless the content before it ends in one, and none
-    /// after it (`text-combine-upright` text, treated as one U+FFFC, class CB resolved to AL:
-    /// css-writing-modes-4 §9.1.2).
+    /// (U+FFFC, class CB resolved to AL: css-writing-modes-4 §9.1.2).
     pub glue: bool,
+    /// pyro: for a span edge (`SpanStart` / `SpanEnd`), whether `box-decoration-break: clone`
+    /// repeats the edge across every line break inside the span.
+    pub clone: bool,
 }
 
 /// An [`InlineBox`] together with the style index of the span that contains it.

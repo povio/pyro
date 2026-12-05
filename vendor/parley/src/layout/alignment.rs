@@ -134,22 +134,40 @@ pub(crate) fn align<B: Brush>(
             let mut owner = None;
             let mut item_width = 0.0;
             let mut rounding = 0.0;
+            let mut push = |style: Option<u16>, width: f32| {
+                if style.is_some() && width == 0.0 {
+                    return;
+                }
+                if style.is_none() || owner != style {
+                    rounding += excess(item_width);
+                    item_width = 0.0;
+                    owner = style;
+                }
+                item_width += width;
+            };
             for item in &layout.line_items[line.item_range.clone()] {
                 if item.kind == super::data::LayoutItemKind::TextRun {
                     let slice = layout.shaped_text.run_slice(item.index as u32).narrow(item.shaped_cluster_range.clone());
                     let spacing = super::spacing::EffectiveSpacing::new(layout.runs[item.index].spacing, super::spacing::Justification::NONE);
-                    let Some(first) = slice.characters().first() else { continue };
-                    if owner != Some(first.style_index) {
-                        rounding += excess(item_width);
-                        item_width = 0.0;
-                        owner = Some(first.style_index);
+                    let chars = slice.characters();
+                    let Some(first) = chars.first() else { continue };
+                    if chars.iter().all(|c| c.style_index == first.style_index) {
+                        push(Some(first.style_index), spacing.slice_advance(slice));
+                    } else {
+                        let (mut fwd, mut rev);
+                        let atoms: &mut dyn Iterator<Item = _> = if item.bidi_level.is_rtl() {
+                            rev = slice.atoms_end().rev();
+                            &mut rev
+                        } else {
+                            fwd = slice.atoms_start();
+                            &mut fwd
+                        };
+                        for atom in atoms {
+                            push(Some(atom.characters()[0].style_index), spacing.atom_advance(&atom));
+                        }
                     }
-                    let width = spacing.slice_advance(slice);
-                    item_width += width;
                 } else {
-                    rounding += excess(item_width);
-                    item_width = 0.0;
-                    owner = None;
+                    push(None, 0.0);
                 }
             }
             free_space - rounding - excess(item_width)
