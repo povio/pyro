@@ -620,6 +620,14 @@ fn entries<'s>(s: &Scope<'s>, _page: &Rc<PageDom>, records: Vec<Pending>) -> JsR
 /// Expedite a dirty gather, but leave already queued callback delivery to
 /// its own task.
 pub(crate) fn request_update(page: &PageDom) {
+    if page.resizes.visiting.replace(true) {
+        return;
+    }
+    request_update_inner(page);
+    page.resizes.visiting.set(false);
+}
+
+fn request_update_inner(page: &PageDom) {
     if page.is_disposed() || !page.resizes.has_observers() {
         return;
     }
@@ -630,7 +638,7 @@ pub(crate) fn request_update(page: &PageDom) {
     // A stale delayed closure still exists, but cannot consume a later wake.
     page.resizes.wake_queued.borrow_mut().take();
     page.resizes.next_gather.set(None);
-    after_task(page);
+    after_task_inner(page);
 }
 
 /// pyro: the ResizeObserver step of a rendering update (an animation frame; HTML "update the
@@ -656,9 +664,9 @@ pub fn rendering_step(page: &Rc<PageDom>) {
         // A heavy document is not laid out again by every frame: its checkpoint pacing gathers it.
         let too_soon = page.resizes.frame_gather_after.get().is_some_and(|after| after > Instant::now());
         if too_soon && !owed && !page.resizes.queued.get() {
-            after_task(page);
+            after_task_inner(page);
         } else {
-            request_update(page);
+            request_update_inner(page);
             if page.resizes.queued.get() {
                 notify(page);
             }
@@ -686,6 +694,14 @@ pub(crate) fn after_task(page: &PageDom) {
     if page.resizes.visiting.replace(true) {
         return;
     }
+    after_task_inner(page);
+    page.resizes.visiting.set(false);
+}
+
+fn after_task_inner(page: &PageDom) {
+    if page.is_disposed() {
+        return;
+    }
     let linked: Vec<_> = page
         .resizes
         .linked_owners
@@ -698,11 +714,9 @@ pub(crate) fn after_task(page: &PageDom) {
         after_task(&owner);
     }
     let Some(owner) = page.resizes.owner.borrow().upgrade() else {
-        page.resizes.visiting.set(false);
         return;
     };
     if !page.resizes.has_observers() {
-        page.resizes.visiting.set(false);
         return;
     }
     let stamp = combined_stamp(page, None);
@@ -714,7 +728,6 @@ pub(crate) fn after_task(page: &PageDom) {
         let now = Instant::now();
         if let Some(next) = page.resizes.next_gather.get().filter(|&n| n > now) {
             schedule_gather(&owner, next - now, Wake::Owed);
-            page.resizes.visiting.set(false);
             return;
         }
     }
@@ -758,7 +771,6 @@ pub(crate) fn after_task(page: &PageDom) {
             }
         }
     }
-    page.resizes.visiting.set(false);
 }
 
 fn target_depth(tpage: &PageDom, id: NodeId) -> usize {

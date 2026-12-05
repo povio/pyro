@@ -175,15 +175,16 @@ pub(crate) fn request_paint(page: &Rc<PageDom>, canvas: NodeId) {
     }
 }
 
+/// Whether `page` has any drawable canvas or pending `paint` requests.
+pub fn has_paint_work(page: &PageDom) -> bool {
+    !page.is_disposed()
+        && (page.dom.borrow().drawable_canvas_seen() || !page.html_in_canvas.borrow().pending.is_empty())
+}
+
 /// The paint step of an animation frame, run after its callbacks and style
 /// update: fires the `paint` events the drawable canvases owe.
 pub fn run_paint_step(page: &Rc<PageDom>) {
-    if page.is_disposed() {
-        return;
-    }
-    // A document that never had a drawable canvas and has no explicit `requestPaint()` pending
-    // has nothing to do: one flag test per frame.
-    if !page.dom.borrow().drawable_canvas_seen() && page.html_in_canvas.borrow().pending.is_empty() {
+    if !has_paint_work(page) {
         return;
     }
     // HTML "update the rendering": the ResizeObserver step comes before the `paint` events
