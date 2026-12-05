@@ -462,6 +462,9 @@ pub struct Snapshot {
     pub image_anim_times: Vec<(u64, f64)>,
     /// Active WebVTT cues JSON per `<video>` element (by render key).
     pub video_cues: Vec<(u64, String)>,
+    /// Active WebVTT cues JSON per child frame document (by frame client id), each holding
+    /// `(render_key, json)` pairs for `<video>` elements in that frame.
+    pub frame_video_cues: Vec<(String, Vec<(u64, String)>)>,
     /// Optional incremental delta against the page's existing [`Live`] mirror.
     /// When `Some`, [`Renderer::mirror`] applies these ops via `Mirror::apply_delta`
     /// instead of diffing `live.tree`, avoiding full-tree serialization on mutations.
@@ -2162,7 +2165,7 @@ impl Renderer {
         let mut pseudo_scrolls: Vec<(blitz_dom::NodeId, u8, (f64, f64))> = Vec::new();
         let mut pseudo_paint_worklets: Vec<(blitz_dom::NodeId, u8, blitz_dom::PaintWorkletSlot, Arc<blitz_dom::node::RasterImageData>)> = Vec::new();
         let mut video_cue_nodes: Vec<(blitz_dom::NodeId, &str)> = Vec::new();
-        if !snap.video_cues.is_empty() {
+        if !snap.video_cues.is_empty() || !snap.frame_video_cues.is_empty() {
             let _ = self.ensure_fonts();
         }
         let (doc, bridge, clip) = match &snap.live {
@@ -2311,19 +2314,7 @@ impl Renderer {
                             .filter_map(|&(key, ms)| Some((m.node(key)?, ms)))
                             .collect();
                         m.doc.set_image_anim_times(anim_times);
-                        {
-                            let mut stack = vec![m.doc.root_node().id];
-                            while let Some(id) = stack.pop() {
-                                if let Some(node) = m.doc.get_node_mut(id) {
-                                    stack.extend(node.children.iter().copied());
-                                    if let Some(el) = node.element_data_mut() {
-                                        if el.vtt_overlay.is_some() {
-                                            el.vtt_overlay = None;
-                                        }
-                                    }
-                                }
-                            }
-                        }
+                        clear_vtt_overlays(&mut m.doc, 0);
                         for (key, json) in &snap.video_cues {
                             if let Some(node_id) = m.node(*key) {
                                 video_cue_nodes.push((node_id, json.as_str()));
@@ -2478,122 +2469,34 @@ impl Renderer {
             timings.transition_old_images += scope.frame.old.iter().filter(|item| item.rgba.is_some()).count();
             timings.transition_live_targets += scope.targets.iter().flatten().count();
         }
-        if !video_cue_nodes.is_empty() {
-            let mut doc_css: Vec<String> = Vec::new();
-            // Include all <link rel="stylesheet"> sheets captured in snap.sheets (keyed by sheet_key)
-            // plus all <style> elements in document order.
-            for css in snap.sheets.values() {
-                if !css.is_empty() {
-                    doc_css.push(css.clone());
-                }
-            }
-            let mut stack = vec![doc.root_node().id];
-            while let Some(id) = stack.pop() {
-                let Some(node) = doc.get_node(id) else { continue };
-                for &child in node.children.iter().rev() {
-                    stack.push(child);
-                }
-                if let Some(el) = node.element_data() {
-                    if &*el.name.local == "style" {
-                        let text = node.text_content();
-                        if !text.is_empty() {
-                            doc_css.push(text);
-                        }
-                    }
-                }
-            }
+        if !video_cue_nodes.is_empty() || !snap.frame_video_cues.is_empty() {
             let dpr = snap.device_scale_factor.clamp(0.1, 16.0) as f32;
             let font_ctx = self.font_ctx.as_ref().expect("fonts initialized").clone();
-            for (node_id, json) in video_cue_nodes {
-                let (w, h, container_css, media_props) = doc
-                    .get_node(node_id)
-                    .map(|n| {
-                        let s = n.final_layout().content_box_size();
-                        let mut c_css = String::new();
-                        let mut m_props: Vec<(&'static str, String)> = Vec::new();
-                        if let Some(st) = n.primary_styles() {
-                            use style::properties::LonghandId;
-                            use style::values::specified::box_::ContainerType;
-                            let ct = st.get_box().container_type;
-                            if ct.contains(ContainerType::SIZE) {
-                                c_css.push_str("container-type:size;");
-                            } else if ct.contains(ContainerType::INLINE_SIZE) {
-                                c_css.push_str("container-type:inline-size;");
-                            }
-                            let names = &st.get_box().container_name.0;
-                            if !names.is_empty() {
-                                c_css.push_str("container-name:");
-                                for (i, name) in names.iter().enumerate() {
-                                    if i > 0 {
-                                        c_css.push(' ');
-                                    }
-                                    c_css.push_str(name.0.as_ref());
-                                }
-                                c_css.push(';');
-                            }
-                            const MEDIA_LONGHANDS: &[(&str, LonghandId, bool)] = &[
-                                ("color", LonghandId::Color, false),
-                                ("font-family", LonghandId::FontFamily, false),
-                                ("font-size", LonghandId::FontSize, false),
-                                ("font-style", LonghandId::FontStyle, true),
-                                ("font-variant-caps", LonghandId::FontVariantCaps, true),
-                                ("font-weight", LonghandId::FontWeight, true),
-                                ("line-height", LonghandId::LineHeight, true),
-                                ("text-shadow", LonghandId::TextShadow, true),
-                                ("visibility", LonghandId::Visibility, true),
-                                ("white-space-collapse", LonghandId::WhiteSpaceCollapse, false),
-                                ("text-wrap-mode", LonghandId::TextWrapMode, false),
-                                ("background-color", LonghandId::BackgroundColor, false),
-                                ("background-image", LonghandId::BackgroundImage, false),
-                                ("background-repeat", LonghandId::BackgroundRepeat, false),
-                                ("background-position-x", LonghandId::BackgroundPositionX, false),
-                                ("background-position-y", LonghandId::BackgroundPositionY, false),
-                                ("background-size", LonghandId::BackgroundSize, false),
-                                ("background-clip", LonghandId::BackgroundClip, false),
-                                ("background-origin", LonghandId::BackgroundOrigin, false),
-                                ("background-attachment", LonghandId::BackgroundAttachment, false),
-                                ("outline-width", LonghandId::OutlineWidth, false),
-                                ("outline-style", LonghandId::OutlineStyle, false),
-                                ("outline-color", LonghandId::OutlineColor, false),
-                                ("outline-offset", LonghandId::OutlineOffset, false),
-                                ("text-decoration-line", LonghandId::TextDecorationLine, false),
-                                ("text-decoration-color", LonghandId::TextDecorationColor, false),
-                                ("text-decoration-style", LonghandId::TextDecorationStyle, false),
-                                ("text-decoration-thickness", LonghandId::TextDecorationThickness, false),
-                            ];
-                            for &(name, id, inherit_on_body) in MEDIA_LONGHANDS {
-                                let mut val = String::new();
-                                if st.computed_or_resolved_value(id, None, &mut val).is_ok() && !val.is_empty() {
-                                    if inherit_on_body {
-                                        c_css.push_str(name);
-                                        c_css.push(':');
-                                        c_css.push_str(&val);
-                                        c_css.push(';');
-                                    }
-                                    m_props.push((name, val));
-                                }
-                            }
-                        }
-                        (s.width.round().max(0.0) as u32, s.height.round().max(0.0) as u32, c_css, m_props)
-                    })
-                    .unwrap_or_else(|| (300, 150, String::new(), Vec::new()));
-                let overlay = vtt::build_overlay(
-                    json,
-                    w,
-                    h,
+            if !video_cue_nodes.is_empty() {
+                attach_vtt_overlays_for_doc(
+                    doc,
+                    snap.sheets.values().map(String::as_str),
+                    &video_cue_nodes,
                     dpr,
                     snap,
-                    &doc_css,
-                    &container_css,
-                    &media_props,
-                    font_ctx.clone(),
+                    &font_ctx,
                     fetcher,
                     &mut self.resources,
                     self.fetch_timeout,
                 );
-                if let Some(el) = doc.get_node_mut(node_id).and_then(|n| n.element_data_mut()) {
-                    el.vtt_overlay = overlay;
-                }
+            }
+            if !snap.frame_video_cues.is_empty() {
+                attach_frame_vtt_overlays(
+                    doc,
+                    &snap.frames,
+                    dpr,
+                    snap,
+                    &font_ctx,
+                    fetcher,
+                    &mut self.resources,
+                    self.fetch_timeout,
+                    0,
+                );
             }
         }
         Ok((doc, clip, transitions))
@@ -7808,6 +7711,229 @@ mod deferred_html_scroll_tests {
 
 /// Parses SVG images with a `<foreignObject>` into documents of their own (blitz-dom
 /// `svg_image_documents`); nothing else: frames and `innerHTML` stay pyro-dom's.
+fn clear_vtt_overlays(doc: &mut blitz_dom::BaseDocument, depth: usize) {
+    if depth >= 64 {
+        return;
+    }
+    let mut stack = vec![doc.root_node().id];
+    while let Some(id) = stack.pop() {
+        if let Some(node) = doc.get_node_mut(id) {
+            stack.extend(node.children.iter().copied());
+            if let Some(el) = node.element_data_mut() {
+                if el.vtt_overlay.is_some() {
+                    el.vtt_overlay = None;
+                }
+            }
+        }
+    }
+    for owner in doc.sub_document_node_ids() {
+        if let Some(mut sub) = doc.subdoc_mut(owner).map(|d| d.inner_mut()) {
+            clear_vtt_overlays(&mut sub, depth + 1);
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_vtt_overlays_for_doc<'a>(
+    doc: &mut blitz_dom::BaseDocument,
+    sheet_css: impl Iterator<Item = &'a str>,
+    cue_nodes: &[(blitz_dom::NodeId, &str)],
+    dpr: f32,
+    snap: &Snapshot,
+    font_ctx: &parley::FontContext,
+    fetcher: &Arc<dyn Fetcher>,
+    resources: &mut net::ResourceCache,
+    fetch_timeout: Duration,
+) {
+    if cue_nodes.is_empty() {
+        return;
+    }
+    let mut doc_css: Vec<String> = sheet_css.filter(|s| !s.is_empty()).map(str::to_owned).collect();
+    let mut stack = vec![doc.root_node().id];
+    while let Some(id) = stack.pop() {
+        let Some(node) = doc.get_node(id) else { continue };
+        for &child in node.children.iter().rev() {
+            stack.push(child);
+        }
+        if let Some(el) = node.element_data() {
+            if &*el.name.local == "style" {
+                let text = node.text_content();
+                if !text.is_empty() {
+                    doc_css.push(text);
+                }
+            }
+        }
+    }
+    let mut targets = Vec::with_capacity(cue_nodes.len());
+    for &(node_id, json) in cue_nodes {
+        let (w, h, container_css, media_props) = doc
+            .get_node(node_id)
+            .map(|n| {
+                let s = n.final_layout().content_box_size();
+                let mut c_css = String::new();
+                let mut m_props: Vec<(&'static str, String)> = Vec::new();
+                if let Some(st) = n.primary_styles() {
+                    use style::properties::LonghandId;
+                    use style::values::specified::box_::ContainerType;
+                    let ct = st.get_box().container_type;
+                    if ct.contains(ContainerType::SIZE) {
+                        c_css.push_str("container-type:size;");
+                    } else if ct.contains(ContainerType::INLINE_SIZE) {
+                        c_css.push_str("container-type:inline-size;");
+                    }
+                    let names = &st.get_box().container_name.0;
+                    if !names.is_empty() {
+                        c_css.push_str("container-name:");
+                        for (i, name) in names.iter().enumerate() {
+                            if i > 0 {
+                                c_css.push(' ');
+                            }
+                            c_css.push_str(name.0.as_ref());
+                        }
+                        c_css.push(';');
+                    }
+                    const MEDIA_LONGHANDS: &[(&str, LonghandId, bool)] = &[
+                        ("color", LonghandId::Color, false),
+                        ("font-family", LonghandId::FontFamily, false),
+                        ("font-size", LonghandId::FontSize, false),
+                        ("font-style", LonghandId::FontStyle, true),
+                        ("font-variant-caps", LonghandId::FontVariantCaps, true),
+                        ("font-weight", LonghandId::FontWeight, true),
+                        ("line-height", LonghandId::LineHeight, true),
+                        ("text-shadow", LonghandId::TextShadow, true),
+                        ("visibility", LonghandId::Visibility, true),
+                        ("white-space-collapse", LonghandId::WhiteSpaceCollapse, false),
+                        ("text-wrap-mode", LonghandId::TextWrapMode, false),
+                        ("background-color", LonghandId::BackgroundColor, false),
+                        ("background-image", LonghandId::BackgroundImage, false),
+                        ("background-repeat", LonghandId::BackgroundRepeat, false),
+                        ("background-position-x", LonghandId::BackgroundPositionX, false),
+                        ("background-position-y", LonghandId::BackgroundPositionY, false),
+                        ("background-size", LonghandId::BackgroundSize, false),
+                        ("background-clip", LonghandId::BackgroundClip, false),
+                        ("background-origin", LonghandId::BackgroundOrigin, false),
+                        ("background-attachment", LonghandId::BackgroundAttachment, false),
+                        ("outline-width", LonghandId::OutlineWidth, false),
+                        ("outline-style", LonghandId::OutlineStyle, false),
+                        ("outline-color", LonghandId::OutlineColor, false),
+                        ("outline-offset", LonghandId::OutlineOffset, false),
+                        ("text-decoration-line", LonghandId::TextDecorationLine, false),
+                        ("text-decoration-color", LonghandId::TextDecorationColor, false),
+                        ("text-decoration-style", LonghandId::TextDecorationStyle, false),
+                        ("text-decoration-thickness", LonghandId::TextDecorationThickness, false),
+                    ];
+                    for &(name, id, inherit_on_body) in MEDIA_LONGHANDS {
+                        let mut val = String::new();
+                        if st.computed_or_resolved_value(id, None, &mut val).is_ok() && !val.is_empty() {
+                            if inherit_on_body {
+                                c_css.push_str(name);
+                                c_css.push(':');
+                                c_css.push_str(&val);
+                                c_css.push(';');
+                            }
+                            m_props.push((name, val));
+                        }
+                    }
+                }
+                (s.width.round().max(0.0) as u32, s.height.round().max(0.0) as u32, c_css, m_props)
+            })
+            .unwrap_or_else(|| (300, 150, String::new(), Vec::new()));
+        targets.push((node_id, json, w, h, container_css, media_props));
+    }
+    let overlays: Vec<_> = {
+        let device = doc.stylist_device();
+        targets
+            .into_iter()
+            .map(|(node_id, json, w, h, container_css, media_props)| {
+                let overlay = vtt::build_overlay(
+                    json,
+                    w,
+                    h,
+                    dpr,
+                    snap,
+                    &doc_css,
+                    &container_css,
+                    &media_props,
+                    Some(device),
+                    font_ctx.clone(),
+                    fetcher,
+                    resources,
+                    fetch_timeout,
+                );
+                (node_id, overlay)
+            })
+            .collect()
+    };
+    for (node_id, overlay) in overlays {
+        if let Some(el) = doc.get_node_mut(node_id).and_then(|n| n.element_data_mut()) {
+            el.vtt_overlay = overlay;
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attach_frame_vtt_overlays(
+    doc: &mut blitz_dom::BaseDocument,
+    frames: &FrameTable,
+    dpr: f32,
+    snap: &Snapshot,
+    font_ctx: &parley::FontContext,
+    fetcher: &Arc<dyn Fetcher>,
+    resources: &mut net::ResourceCache,
+    fetch_timeout: Duration,
+    depth: usize,
+) {
+    if depth >= 64 {
+        return;
+    }
+    for owner in doc.sub_document_node_ids() {
+        let Some(marker) = doc.get_node(owner).and_then(|n| n.reserved_attr(blitz_dom::FRAME_ATTRIBUTE)) else {
+            continue;
+        };
+        let Some(entry) = frames.lookup(marker).cloned() else {
+            continue;
+        };
+        let Some(mut sub_doc) = doc.subdoc_mut(owner).map(|d| d.inner_mut()) else {
+            continue;
+        };
+        if let Some((_, cues)) = snap.frame_video_cues.iter().find(|(client, _)| client == &entry.client) {
+            if !cues.is_empty() {
+                let keys: rustc_hash::FxHashMap<u64, blitz_dom::NodeId> = sub_doc
+                    .engine_nodes("data-pyro-key")
+                    .into_iter()
+                    .filter_map(|id| Some((sub_doc.engine_attr(id, "data-pyro-key")?.parse::<u64>().ok()?, id)))
+                    .collect();
+                let cue_nodes: Vec<(blitz_dom::NodeId, &str)> = cues
+                    .iter()
+                    .filter_map(|(k, json)| Some((*keys.get(k)?, json.as_str())))
+                    .collect();
+                attach_vtt_overlays_for_doc(
+                    &mut sub_doc,
+                    entry.sheets.values().map(String::as_str),
+                    &cue_nodes,
+                    dpr,
+                    snap,
+                    font_ctx,
+                    fetcher,
+                    resources,
+                    fetch_timeout,
+                );
+            }
+        }
+        attach_frame_vtt_overlays(
+            &mut sub_doc,
+            &entry.frames,
+            dpr,
+            snap,
+            font_ctx,
+            fetcher,
+            resources,
+            fetch_timeout,
+            depth + 1,
+        );
+    }
+}
+
 struct SvgImageParser;
 
 impl blitz_dom::HtmlParserProvider for SvgImageParser {

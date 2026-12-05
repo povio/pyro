@@ -804,6 +804,13 @@ impl EngineHost {
             .iter()
             .map(|(client, frame)| (client.clone(), Arc::new(pyro_layout::animation_frame(frame))))
             .collect();
+        let frame_video_cues: Vec<(String, Vec<(u64, String)>)> = dom
+            .dom
+            .borrow()
+            .frame_video_cues
+            .iter()
+            .map(|(client, cues)| (client.clone(), cues.clone()))
+            .collect();
         // pyro: the frame table its frame elements name.
         let table = dom.dom.borrow().frame_table(dom.document());
         let frames = pyro_layout::frame_table(table);
@@ -912,6 +919,7 @@ impl EngineHost {
                 .into_iter()
                 .map(|(node, json)| (pyro_dom::snapshot::render_key(node), json))
                 .collect(),
+            frame_video_cues,
             delta,
         })
     }

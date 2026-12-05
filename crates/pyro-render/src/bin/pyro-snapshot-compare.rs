@@ -151,6 +151,7 @@ fn compare(worker: &RenderWorker, request: Request) -> Result<serde_json::Value,
         image_time_ms: 0.0,
         image_anim_times: Vec::new(),
         video_cues: Vec::new(),
+        frame_video_cues: Vec::new(),
         delta: None,
     };
     let errors = Arc::new(Mutex::new(Vec::new()));

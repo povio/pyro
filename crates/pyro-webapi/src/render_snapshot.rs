@@ -122,17 +122,31 @@ impl PageDom {
     /// pyro: a frame's [`PageDom::render_snapshot`] with its animations now: its animated
     /// elements carry their render keys (`data-pyro-key`) for the renderer to sample them into
     /// the frame's document.
-    pub fn render_snapshot_frame(self: &std::rc::Rc<Self>, base_url: &str, transitions: &[pyro_dom::geometry::TransitionFrame]) -> (RenderSnapshot, Option<pyro_dom::animation::AnimationFrame>) {
+    pub fn render_snapshot_frame(
+        self: &std::rc::Rc<Self>,
+        base_url: &str,
+        transitions: &[pyro_dom::geometry::TransitionFrame],
+    ) -> (RenderSnapshot, Option<pyro_dom::animation::AnimationFrame>, Vec<(u64, String)>) {
         let frame = self.animation_frame();
-        if frame.elements.is_empty() && transitions.is_empty() {
-            return (self.snapshot_as(base_url, None, Form::Html, &[]), None);
+        let cues: Vec<(u64, String)> = self
+            .video_cues()
+            .into_iter()
+            .map(|(node, json)| (pyro_dom::snapshot::render_key(node), json))
+            .collect();
+        if frame.elements.is_empty() && transitions.is_empty() && cues.is_empty() {
+            return (self.snapshot_as(base_url, None, Form::Html, &[]), None, cues);
         }
         let mut keys: Vec<u64> = frame.elements.iter().map(|e| e.key).collect();
         for scope in transitions {
             keys.push(scope.root);
             keys.extend(scope.new.iter().map(|item| item.key));
         }
-        (self.snapshot_as(base_url, None, Form::Html, &keys), (!frame.elements.is_empty()).then_some(frame))
+        keys.extend(cues.iter().map(|&(k, _)| k));
+        (
+            self.snapshot_as(base_url, None, Form::Html, &keys),
+            (!frame.elements.is_empty()).then_some(frame),
+            cues,
+        )
     }
 
     /// As [`PageDom::render_snapshot`], with the document as a keyed node

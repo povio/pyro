@@ -1459,7 +1459,7 @@ impl MediaQueryList {
         self.0.to_css_string()
     }
 
-    pub(crate) fn matches(&self, device: &style::device::Device) -> bool {
+    pub fn matches(&self, device: &style::device::Device) -> bool {
         self.0.evaluate(device, style::context::QuirksMode::NoQuirks, &mut style::stylesheets::CustomMediaEvaluator::none())
     }
 }

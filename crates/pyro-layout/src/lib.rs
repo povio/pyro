@@ -557,6 +557,7 @@ impl BlitzGeometry {
             image_time_ms: 0.0,
             image_anim_times: Vec::new(),
             video_cues: Vec::new(),
+            frame_video_cues: Vec::new(),
             delta: None,
         };
         if let Some(t) = t {

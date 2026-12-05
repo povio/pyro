@@ -327,6 +327,9 @@ pub struct Dom {
     /// pyro: each frame document's animations now, by its client (`FrameDocument::client`): the
     /// renderer samples them into the frame's document (`data-pyro-key` elements).
     pub frame_animations: rustc_hash::FxHashMap<String, std::sync::Arc<crate::animation::AnimationFrame>>,
+    /// pyro: each frame document's active WebVTT cues JSON now, by its client
+    /// (`FrameDocument::client`): the renderer builds cue overlays for frame `<video>` elements.
+    pub frame_video_cues: rustc_hash::FxHashMap<String, Vec<(u64, String)>>,
     /// Versions at or below this have no complete journal.
     journal_floor: std::cell::Cell<u64>,
     /// Lazy/Active/Disabled state of the change journal.
@@ -503,6 +506,7 @@ impl Dom {
             sheet_policies: Default::default(),
             sheet_tainted: Default::default(),
             frame_animations: Default::default(),
+            frame_video_cues: Default::default(),
             journal_floor: std::cell::Cell::new(0),
             journal_mode: std::cell::Cell::new(JournalMode::Lazy),
             style_snapshots: Default::default(),
