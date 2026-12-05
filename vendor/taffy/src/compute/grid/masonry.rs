@@ -177,12 +177,6 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
         Some(_) => AutoRepeatStrategy::MaxRepetitionsThatDoNotOverflow,
         None => AutoRepeatStrategy::MinRepetitionsThatDoOverflow,
     };
-    let explicit_auto_repeat_fit_strategy = || match outer_node_size.or(max_size).get_abs(gaxis) {
-        Some(_) => AutoRepeatStrategy::MaxRepetitionsThatDoNotOverflow,
-        // Blink caps non-intrinsic vertical (row) auto-repeat tracks to not overflow `min-height` when `height`/`max-height` are indefinite.
-        None if gaxis == AbsoluteAxis::Vertical => AutoRepeatStrategy::MaxRepetitionsThatDoNotOverflow,
-        None => AutoRepeatStrategy::MinRepetitionsThatDoOverflow,
-    };
     drop(style);
     let subgrid_g_count = subgrid::subgrid_track_count(own_subgrid.as_ref(), gaxis);
     let (g_auto_repetitions, g_template_count) = match subgrid_g_count {
@@ -208,7 +202,7 @@ pub(super) fn compute_grid_lanes_layout<Tree: LayoutGridContainer>(
                 compute_explicit_grid_size_in_axis(
                     &style,
                     auto_fit_container_size.get_abs(gaxis),
-                    explicit_auto_repeat_fit_strategy(),
+                    auto_repeat_fit_strategy(),
                     |val, basis| tree.calc(val, basis),
                     gaxis,
                 )
