@@ -278,13 +278,13 @@ select {
 }
 
 /* pyro: a list box is no menu list (`menulist-button` is an alias of `auto` on it). */
-select[multiple],
+select[multiple]:not([size="1"]),
 select[size]:not([size="0"]):not([size="1"]) {
     -moz-default-appearance: listbox;
 }
 
 /* Chromium: `select:-internal-list-box { vertical-align: text-bottom }`. */
-select:where([multiple], [size]:not([size="0"], [size="1"], [size=""])) {
+select:where([multiple]:not([size="1"]), [size]:not([size="0"], [size="1"], [size=""])) {
     vertical-align: text-bottom;
 }
 
@@ -370,7 +370,7 @@ select {
     select:where(
         :not([multiple]):not([size]),
         [size="0"]:not([multiple]),
-        [size="1"]:not([multiple]),
+        [size="1"],
         [size=""]:not([multiple])
     ) {
         display: inline-flex;
@@ -392,7 +392,7 @@ select {
         cursor: default;
     }
 
-    select:where([multiple], [size]:not([size="0"], [size="1"], [size=""])) {
+    select:where([multiple]:not([size="1"]), [size]:not([size="0"], [size="1"], [size=""])) {
         display: inline-block;
         box-sizing: content-box;
         overflow-inline: auto;
@@ -438,8 +438,11 @@ select {
         display: none;
     }
 
-    select::picker(select) {
+    select:open::picker(select) {
         overlay: auto;
+    }
+
+    select::picker(select) {
         position: fixed;
         width: fit-content;
         height: fit-content;
@@ -603,6 +606,7 @@ input[type="file" i]::file-selector-button {
         background-color: transparent;
         color: inherit;
         border: 1px solid currentColor;
+        font: inherit;
         font-size: 24px;
         block-size: 1em;
         inline-size: 1em;
@@ -815,13 +819,13 @@ legend:where(select optgroup > legend) {
    author `option { color/background-color }` does not override the focused selected highlight
    (WPT list-box-important-colors), while unfocused `option:checked` remains stylable by authors
    (WPT option-checked-styling). */
-select:where([multiple], [size]:not([size="0"], [size="1"], [size=""])):focus option:checked {
+select:where([multiple]:not([size="1"]), [size]:not([size="0"], [size="1"], [size=""])):focus option:checked {
     background-color: Highlight !important;
     color: HighlightText !important;
 }
 
 @appearance-base {
-    select:where([multiple], [size]:not([size="0"], [size="1"], [size=""])):focus option:checked {
+    select:where([multiple]:not([size="1"]), [size]:not([size="0"], [size="1"], [size=""])):focus option:checked {
         background-color: transparent !important;
         color: inherit !important;
     }

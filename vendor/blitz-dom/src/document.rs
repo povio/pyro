@@ -1878,6 +1878,27 @@ impl BaseDocument {
         }
     }
 
+    pub fn refresh_interest_popover_anchors(&mut self, pairs: &[(NodeId, NodeId)]) -> bool {
+        let mut changed = false;
+        for &(popover_id, base_source) in pairs {
+            let Some(source_id) = self.nodes.get(base_source).and_then(|n| n.interest_button()) else {
+                continue;
+            };
+            if self.popover_anchors.get(&popover_id) != Some(&source_id) {
+                self.popover_anchors.insert(popover_id, source_id);
+                if let Some(node) = self.nodes.get_mut(popover_id) {
+                    let block = node.containing_block();
+                    node.insert_damage(crate::layout::damage::ONLY_RELAYOUT);
+                    if let Some(block) = block.and_then(|id| self.nodes.get_mut(id)) {
+                        block.insert_damage(crate::layout::damage::ONLY_RELAYOUT);
+                    }
+                }
+                changed = true;
+            }
+        }
+        changed
+    }
+
     pub fn set_canvas_drawn_transforms(&mut self, transforms: HashMap<NodeId, (NodeId, [f64; 6])>) {
         if self.canvas_drawn_transforms == transforms { return; }
         self.canvas_drawn_transforms = transforms;

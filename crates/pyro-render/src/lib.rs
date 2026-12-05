@@ -381,6 +381,8 @@ pub struct Snapshot {
     pub resource_scope: String,
     /// Whether the focused element matches `:focus-visible`.
     pub focus_visible: bool,
+    /// Render key of the activated (`:active`) element, if any.
+    pub active: Option<u64>,
     /// Permissions-Policy `vertical-scroll` is disabled for this document.
     pub vertical_scroll_disabled: bool,
     /// The page as a keyed tree, rendered with the page's persistent
@@ -1153,6 +1155,7 @@ struct CachedFramebuffer {
     subpixel: bool,
     url_target: Option<u64>,
     interaction: Option<(Option<u64>, Option<u64>)>,
+    active: Option<u64>,
     focus_visible: bool,
     vertical_scroll_disabled: bool,
     element_scroll: Option<Vec<(u64, (f64, f64))>>,
@@ -1707,6 +1710,54 @@ impl Renderer {
         })?
     }
 
+    /// pyro: the key of the originating element of an `::interest-button` at document point
+    /// `(x, y)` (so indexed hit testing finds it even outside its originator's box).
+    pub fn interest_button_owner_at(&self, page: u64, x: f64, y: f64) -> Option<u64> {
+        use style::computed_values::{pointer_events::T as PointerEvents, visibility::T as Visibility};
+        let m = self.mirrors.get(&page)?;
+        let g = self.geometry.get(&page)?;
+        let mut hit = None;
+        let mut stack: Vec<_> = m.doc.try_root_element().map(|r| r.id).into_iter().collect();
+        while let Some(id) = stack.pop() {
+            let Some(node) = m.doc.get_node(id) else { continue };
+            if let Some(ib) = node.interest_button() {
+                if let Some(ib_node) = m.doc.get_node(ib) {
+                    let ib_visible = !ib_node.hidden_by_anchor()
+                        && !geometry::hidden_by_clamp(&m.doc, ib)
+                        && ib_node.primary_styles().is_some_and(|s| {
+                            !s.clone_display().is_none()
+                                && s.clone_visibility() == Visibility::Visible
+                                && s.clone_pointer_events() != PointerEvents::None
+                        });
+                    if ib_visible {
+                        if let Some(b) = g.element_box(&m.doc, ib) {
+                            if (b.width > 0.0 || b.height > 0.0)
+                                && x >= b.x
+                                && x < b.x + b.width
+                                && y >= b.y
+                                && y < b.y + b.height
+                            {
+                                if let Some(key) = m.key_of(id) {
+                                    hit = Some(key);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            if let Some(after) = node.after() {
+                stack.push(after);
+            }
+            for &child in node.children.iter().rev() {
+                stack.push(child);
+            }
+            if let Some(before) = node.before() {
+                stack.push(before);
+            }
+        }
+        hit
+    }
+
     /// pyro: the key of the nearest DOM element owning an outside `::marker` box at document point
     /// `(x, y)` (CSS Pseudo-Elements 4 § 3.2; WPT cssom-view `elementFromPoint-list-001`,
     /// css-pseudo `marker-hit-testing`).
@@ -2168,7 +2219,7 @@ impl Renderer {
         if !snap.video_cues.is_empty() || !snap.frame_video_cues.is_empty() {
             let _ = self.ensure_fonts();
         }
-        let (doc, bridge, clip) = match &snap.live {
+        let (doc, bridge, clip, interest_anchors) = match &snap.live {
             Some(live) => {
                 let stats = self.mirror(snap, live, fetcher, style_only);
                 if !style_only {
@@ -2240,6 +2291,7 @@ impl Renderer {
                 if let Some((hovered, focused)) = live.interaction {
                     if let Some(m) = self.mirrors.get_mut(&live.page) {
                         m.doc.set_focus_ring(snap.focus_visible);
+                        m.doc.set_active_to(snap.active.and_then(|k| m.node(k)));
                     }
                     // Restyled and laid out by the settle below.
                     self.mark_interaction(live.page, hovered, focused);
@@ -2373,7 +2425,8 @@ impl Renderer {
                             }
                             transition_frame::resolve_document(&snap.transition_frames, m.doc.snapshot_nonce(), |key| m.node(key), &mut transitions);
                         }
-                        (&mut m.doc, &m.bridge, clip)
+                        let interest_anchors = m.interest_popover_anchors.clone();
+                        (&mut m.doc, &m.bridge, clip, interest_anchors)
                     }
                     None => return Err(RenderError::BadArea("the page's tree has a repeated key".into())),
                 }
@@ -2410,7 +2463,7 @@ impl Renderer {
                 }
                 let (doc, bridge) = fresh.insert((doc, bridge));
                 let clip = doc.engine_nodes(CLIP_ATTRIBUTE).into_iter().next();
-                (doc, &*bridge, clip)
+                (doc, &*bridge, clip, Vec::new())
             }
         };
         // `CSS.registerProperty()` registrations (one registered already is left as it is).
@@ -2429,6 +2482,12 @@ impl Renderer {
                 true => doc.resolve_style(0.0),
                 false => doc.resolve(0.0),
             }
+        }
+        if !style_only
+            && !interest_anchors.is_empty()
+            && doc.refresh_interest_popover_anchors(&interest_anchors)
+        {
+            doc.resolve(0.0);
         }
         if let Some((id, start, end)) = control {
             doc.set_text_input_selection(id, start, end);
@@ -2792,7 +2851,7 @@ impl Renderer {
         let m = self.mirrors.get_mut(&page).ok_or(RenderError::NoElement)?;
         let profiling = profiling::on();
         let mirrored = profiling.then(|| started.elapsed());
-        let mirror::Mirror { doc, bridge, .. } = m;
+        let mirror::Mirror { doc, bridge, interest_popover_anchors, .. } = m;
         let style_only = !need_layout;
         let geometry_generation = doc.root_node().tree().geometry_generation();
         let (fetch, passes, resolved_latest) =
@@ -2803,6 +2862,12 @@ impl Renderer {
                 true => doc.resolve_style(0.0),
                 false => doc.resolve(0.0),
             }
+        }
+        if !style_only
+            && !interest_popover_anchors.is_empty()
+            && doc.refresh_interest_popover_anchors(interest_popover_anchors)
+        {
+            doc.resolve(0.0);
         }
         timings.layout_passes = passes;
         timings.fetch = fetch;
@@ -3997,8 +4062,12 @@ impl Renderer {
         let mirror = self.mirrors.get_mut(&page)?;
         let owner = mirror.node(owner)?;
         let origin = mirror.doc.get_node(owner)?;
-        let (before, after) = (origin.before(), origin.after());
-        if before.is_none() && after.is_none() && !origin.element_data().is_some_and(|e| e.marker_style.is_some() || e.marker_combined_box.is_some()) {
+        let (before, after, interest_button) = (origin.before(), origin.after(), origin.interest_button());
+        if before.is_none()
+            && after.is_none()
+            && interest_button.is_none()
+            && !origin.element_data().is_some_and(|e| e.marker_style.is_some() || e.marker_combined_box.is_some())
+        {
             return None;
         }
         let scroll = mirror.doc.viewport_scroll();
@@ -4017,6 +4086,7 @@ impl Renderer {
             if parent == owner {
                 if before == Some(id) { return Some(if marker { BeforeMarker } else { Before }); }
                 if after == Some(id) { return Some(if marker { AfterMarker } else { After }); }
+                if interest_button == Some(id) { return Some(InterestButton); }
                 return marker.then_some(Marker);
             }
             id = parent;
@@ -5099,6 +5169,7 @@ impl Renderer {
                 || fb.subpixel != self.subpixel_text_positioning
                 || fb.url_target != snap.url_target
                 || fb.interaction != live.interaction
+                || fb.active != snap.active
                 || fb.focus_visible != snap.focus_visible
                 || fb.vertical_scroll_disabled != snap.vertical_scroll_disabled
                 || fb.element_scroll != snap.element_scroll
@@ -5424,6 +5495,7 @@ impl Renderer {
             subpixel: self.subpixel_text_positioning,
             url_target: snap.url_target,
             interaction: live.interaction,
+            active: snap.active,
             focus_visible: snap.focus_visible,
             vertical_scroll_disabled: snap.vertical_scroll_disabled,
             element_scroll: snap.element_scroll.clone(),

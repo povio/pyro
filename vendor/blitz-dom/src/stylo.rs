@@ -642,12 +642,13 @@ impl crate::document::BaseDocument {
     /// `pseudoElement: '::backdrop'`, `ElementData::sampled_backdrop`) cascaded on it.
     pub fn backdrop_style(&self, node_id: NodeId) -> Option<Arc<ComputedValues>> {
         let base = self.pseudo_element_style_in_tree(node_id, &style::selector_parser::PseudoElement::Backdrop, false, false)?;
-        let Some(block) = self.nodes.get(node_id)?.element_data().and_then(|e| e.sampled_backdrop.clone()) else {
+        let node = self.nodes.get(node_id)?;
+        let Some(block) = node.element_data().and_then(|e| e.sampled_backdrop.as_ref()) else {
             return Some(base);
         };
-        let read_guard = self.guard.read();
-        let guards = style::shared_lock::StylesheetGuards::same(&read_guard);
-        Some(self.stylist.compute_for_declarations::<&crate::Node>(&guards, &base, block))
+        let primary = node.primary_styles()?;
+        self.animated_pseudo_style(node, &style::selector_parser::PseudoElement::Backdrop, &primary, Some(&base), block)
+            .or(Some(base))
     }
 
     /// Returns the computed style of `pseudo` on `node_id` only if at least one CSS rule matches it.
@@ -685,21 +686,33 @@ impl crate::document::BaseDocument {
             return self.backdrop_style(node_id);
         }
         let base = self.pseudo_element_style_in_tree(node_id, pseudo, generated_only, false)?;
+        let node = self.nodes.get(node_id)?;
+        let primary = node.primary_styles()?;
+        if *pseudo == style::selector_parser::PseudoElement::PickerSelect {
+            let (anim, trans) = node
+                .element_data()
+                .map(|e| (&e.sampled_picker.0, &e.sampled_picker.1))?;
+            if anim.is_none() && trans.is_none() {
+                return Some(base);
+            }
+            return self
+                .cascade_pseudo_effects(node, pseudo, &primary, Some(&base), anim.as_ref(), trans.as_ref())
+                .or(Some(base));
+        }
         let sampled = match pseudo {
             style::selector_parser::PseudoElement::Checkmark => {
-                self.nodes.get(node_id)?.element_data().and_then(|e| e.sampled_checkmark.clone())
+                node.element_data().and_then(|e| e.sampled_checkmark.as_ref())
             }
             style::selector_parser::PseudoElement::PickerIcon => {
-                self.nodes.get(node_id)?.element_data().and_then(|e| e.sampled_picker_icon.clone())
+                node.element_data().and_then(|e| e.sampled_picker_icon.as_ref())
             }
             _ => None,
         };
         let Some(block) = sampled else {
             return Some(base);
         };
-        let read_guard = self.guard.read();
-        let guards = style::shared_lock::StylesheetGuards::same(&read_guard);
-        Some(self.stylist.compute_for_declarations::<&crate::Node>(&guards, &base, block))
+        self.animated_pseudo_style(node, pseudo, &primary, Some(&base), block)
+            .or(Some(base))
     }
 
     /// [`Self::pseudo_element_style`] of a pseudo-element of a pseudo-element tree that `only_child`
@@ -726,6 +739,24 @@ impl crate::document::BaseDocument {
                 if !primary.get_box().display.is_list_item() { return None; }
                 let _scope = LayoutThreadScope::enter();
                 return crate::layout::list::marker_pseudo_style(self, node_id, &primary);
+            }
+            if *pseudo == PseudoElement::PickerSelect {
+                let (primary, _) = stored?;
+                if !node.element_data().is_some_and(|e| e.name.local == local_name!("select") && e.name.ns == ns!(html)) {
+                    return None;
+                }
+                let _scope = LayoutThreadScope::enter();
+                let read_guard = self.guard.read();
+                let guards = StylesheetGuards::same(&read_guard);
+                return self.stylist.lazily_compute_pseudo_element_style::<&Node>(
+                    &guards,
+                    node,
+                    pseudo,
+                    RuleInclusion::All,
+                    &primary,
+                    false,
+                    None,
+                );
             }
             return stored.and_then(|(_, eager)| eager);
         }
@@ -1811,9 +1842,18 @@ impl<'a> TElement for BlitzNode<'a> {
 
     // pyro: styles inherit through the flat tree (a slot's assigned nodes from the slot, a shadow
     // tree's first level from the host), which `parent_element` leaves for the node trees
-    // (`crate::shadow`).
+    // (`crate::shadow`). Non-invoker children of `<select>` with a `::picker(select)` inherit
+    // from the picker pseudo-element.
     fn inheritance_parent(&self) -> Option<Self> {
-        TElement::traversal_parent(self)
+        let parent = TElement::traversal_parent(self)?;
+        if self.is_element()
+            && let Some(picker_id) = parent.picker()
+            && self.id != picker_id
+            && crate::layout::construct::base_select_invoker_button_node(parent) != Some(self.id)
+        {
+            return Some(self.with(picker_id));
+        }
+        Some(parent)
     }
 
     fn implicit_scope_for_sheet_in_shadow_root(

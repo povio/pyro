@@ -3322,7 +3322,7 @@ impl BaseDocument {
         }
         let (full_available_space, full_initial_containing_block) = (available_space, initial_containing_block);
         let mut passes = 0;
-        let mut state = loop {
+        let (mut state, gutters) = loop {
             passes += 1;
             let gutters = self.viewport_scrollbars.gutters;
             let shrink = |space: taffy::Size<AvailableSpace>| taffy::Size {
@@ -3337,6 +3337,7 @@ impl BaseDocument {
             };
             let (available_space, initial_containing_block) =
                 (shrink(full_available_space), shrink(full_initial_containing_block));
+            let gutters = self.viewport_scrollbars.gutters;
             let mut state = LayoutPassState::new(self);
             #[cfg(feature = "writing-mode")]
             let (available_space, initial_containing_block) = {
@@ -3376,7 +3377,7 @@ impl BaseDocument {
             #[cfg(not(feature = "writing-mode"))]
             taffy::round_layout(&mut state, root_element_id);
             let _ = passes;
-            break state;
+            break (state, gutters);
         };
         // The foreign objects' fallback viewport, in the root's axes as before.
         #[cfg(feature = "writing-mode")]
@@ -3389,6 +3390,7 @@ impl BaseDocument {
         // pyro: each `<foreignObject>` is laid out as a root in a box of its `width` and
         // `height` (presentation attributes, `stylo.rs`), placed at its origin; blitz-paint draws
         // it in the `<svg>`'s user space (`draw_svg`).
+        let mut fo_escaped: Vec<taffy::NodeId> = Vec::new();
         for fo in foreign_objects {
             let fo = crate::taffy_node_id(fo);
             #[cfg(feature = "writing-mode")]
@@ -3396,15 +3398,128 @@ impl BaseDocument {
                 state.layout_wm = state.layout_wm_of(crate::dom_node_id(fo));
             }
             // pyro: its percentage `width`/`height` resolve against the nearest `<svg>` viewport (WPT
-            // css-transforms `view-box-mutation-003`).
+            // css-transforms `view-box-mutation-003`). Lay it out with `initial_containing_block = false`
+            // so top-layer descendants (and their escaping fixed descendants) surface as unclaimed
+            // `oof_candidates` against the document's ICB, while non-top-layer OOF descendants still
+            // stay contained by `<foreignObject>` (SVG 2 §15.2).
             let viewport = state.foreign_object_viewport(crate::dom_node_id(fo)).map_or(initial_containing_block, |(w, h)| {
                 taffy::Size { width: taffy::AvailableSpace::Definite(w), height: taffy::AvailableSpace::Definite(h) }
             });
-            taffy::compute_root_layout_in(&mut state, fo, viewport, viewport);
+            let fo_output = taffy::LayoutPartialTree::compute_child_layout(
+                &mut state,
+                fo,
+                taffy::LayoutInput {
+                    known_dimensions: taffy::Size::NONE,
+                    known_dimensions_are_definite: taffy::Size { width: false, height: false },
+                    parent_size: viewport.into_options(),
+                    available_space: viewport,
+                    sizing_mode: taffy::SizingMode::InherentSize,
+                    axis: taffy::RequestedAxis::Both,
+                    run_mode: taffy::RunMode::PerformLayout,
+                    vertical_margins_are_collapsible: taffy::Line::FALSE,
+                    extra_padding: taffy::Rect::ZERO,
+                },
+            );
+            let fo_layout = taffy::Layout {
+                order: 0,
+                location: taffy::Point::ZERO,
+                size: fo_output.size,
+                scrollable_overflow_rect: fo_output.scrollable_overflow_rect,
+                scrollbar_size: taffy::Size::ZERO,
+                padding: taffy::Rect::ZERO,
+                border: taffy::Rect::ZERO,
+                margin: taffy::Rect::ZERO,
+            };
+            taffy::LayoutPartialTree::set_unrounded_layout(&mut state, fo, &fo_layout);
+            for candidate in fo_output.oof_candidates.as_slice() {
+                state.clear_oof_hoisted(crate::dom_node_id(candidate.node));
+                fo_escaped.push(candidate.node);
+            }
             #[cfg(feature = "writing-mode")]
             state.physicalise_and_round_layout(fo);
             #[cfg(not(feature = "writing-mode"))]
             taffy::round_layout(&mut state, fo);
+        }
+        if !fo_escaped.is_empty() {
+            let root_dom = crate::dom_node_id(root_element_id);
+            #[cfg(feature = "writing-mode")]
+            {
+                state.layout_wm = state.layout_wm_of(root_dom);
+            }
+            let icb = taffy::Size {
+                width: match initial_containing_block.width {
+                    AvailableSpace::Definite(w) => AvailableSpace::Definite((w - gutters.left - gutters.right).max(0.0)),
+                    other => other,
+                },
+                height: match initial_containing_block.height {
+                    AvailableSpace::Definite(h) => AvailableSpace::Definite((h - gutters.top - gutters.bottom).max(0.0)),
+                    other => other,
+                },
+            };
+            let root_dir = state.nodes[root_dom]
+                .primary_styles()
+                .map_or(taffy::Direction::Ltr, |s| if s.writing_mode.is_bidi_ltr() { taffy::Direction::Ltr } else { taffy::Direction::Rtl });
+            let root_layout = state.nodes[root_dom].unrounded_layout();
+            let (area_w, area_x) = match icb.width.into_option() {
+                Some(w) => ((w - root_layout.scrollbar_size.width).max(0.0), -root_layout.location.x),
+                None => (
+                    (root_layout.size.width - root_layout.border.left - root_layout.border.right - root_layout.scrollbar_size.width).max(0.0),
+                    root_layout.border.left,
+                ),
+            };
+            let (area_h, area_y) = match icb.height.into_option() {
+                Some(h) => ((h - root_layout.scrollbar_size.height).max(0.0), -root_layout.location.y),
+                None => (
+                    (root_layout.size.height - root_layout.border.top - root_layout.border.bottom - root_layout.scrollbar_size.height).max(0.0),
+                    root_layout.border.top,
+                ),
+            };
+            let area = taffy::OofPositioningArea {
+                size: taffy::Size { width: area_w, height: area_h },
+                offset: taffy::Point { x: area_x, y: area_y },
+            };
+            let (start, edge) = if root_dir.is_rtl() {
+                (area_w, taffy::AxisStaticEdge::End)
+            } else {
+                (0.0, taffy::AxisStaticEdge::Start)
+            };
+            let candidates: Vec<taffy::OofCandidate> = fo_escaped
+                .iter()
+                .map(|&node| {
+                    let dom_id = crate::dom_node_id(node);
+                    let order = state.nodes[dom_id]
+                        .parent
+                        .and_then(|p| state.nodes[p].children.iter().position(|&c| c == dom_id))
+                        .unwrap_or(0) as u32;
+                    taffy::OofCandidate {
+                        node,
+                        order,
+                        position: state.nodes[dom_id].taffy_position(),
+                        static_position: taffy::Point {
+                            x: taffy::AxisStaticPosition::from_edge(start, edge),
+                            y: taffy::AxisStaticPosition::from_edge(0.0, taffy::AxisStaticEdge::Start),
+                        },
+                        containing_block: None,
+                    }
+                })
+                .collect();
+            state.resolving_top_layer_icb = true;
+            let result = taffy::compute_oof_layout_for_area(
+                &mut state,
+                root_element_id,
+                &candidates,
+                area,
+                root_dir,
+                taffy::ContainingBlockClaims::ALL,
+            );
+            state.resolving_top_layer_icb = false;
+            taffy::LayoutContainingBlock::add_hoisted_children(&mut state, root_element_id, &result.hoisted);
+            #[cfg(feature = "writing-mode")]
+            state.physicalise_and_round_hoisted(root_element_id, &result.hoisted);
+            #[cfg(not(feature = "writing-mode"))]
+            for h in result.hoisted {
+                taffy::round_layout(&mut state, h);
+            }
         }
 
         // println!("\n\n");

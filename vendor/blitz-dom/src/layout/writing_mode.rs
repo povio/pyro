@@ -591,6 +591,27 @@ impl LayoutPassState<'_> {
         self.assert_rounding_is_current(root, root_wm, viewport, Point::ZERO);
     }
 
+    /// pyro: round newly appended hoisted children of `placer` when `placer` itself was already
+    /// rounded earlier in the pass (e.g. top-layer elements escaping an SVG `<foreignObject>`).
+    pub(crate) fn physicalise_and_round_hoisted(&mut self, placer: NodeId, hoisted: &[NodeId]) {
+        if hoisted.is_empty() {
+            return;
+        }
+        let viewport = self.stylist.device().au_viewport_size();
+        let viewport = Size {
+            width: viewport.width.to_f32_px(),
+            height: viewport.height.to_f32_px(),
+        };
+        let placer_wm = self.layout_wm_of(dom_node_id(placer));
+        let unrounded = physical_layout(self.get_unrounded_layout(placer), placer_wm, viewport, false);
+        let (_, frac) = rounded_layout(unrounded, Point::ZERO);
+        for &child in hoisted {
+            self.physicalise_and_round_inner(child, placer_wm, unrounded.size, frac);
+            #[cfg(debug_assertions)]
+            self.assert_rounding_is_current(child, placer_wm, unrounded.size, frac);
+        }
+    }
+
     /// `parent_frac` is the fractional part (in `[0, 1)`) of the parent's unrounded absolute
     /// position: all the rounding of a box and its subtree depends on besides their own layouts
     /// (see [`rounded_layout`]).

@@ -85,7 +85,7 @@ pub(crate) fn layout_styles(doc: &BaseDocument, root: NodeId, first_line: NodeId
     // reparented: `em` lengths of reset properties, an edge's `1em` border, follow it too).
     let mut out: Vec<(NodeId, Arc<ComputedValues>)> = Vec::new();
     let mut stack: Vec<(NodeId, Arc<ComputedValues>)> =
-        doc.nodes[root].children.iter().rev().map(|&id| (id, line.clone())).collect();
+        super::first_letter::box_children(doc, root).into_iter().rev().map(|id| (id, line.clone())).collect();
     while let Some((id, parent)) = stack.pop() {
         if out.len() >= 4096 {
             break;

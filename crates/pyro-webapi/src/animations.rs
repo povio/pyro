@@ -555,6 +555,7 @@ fn with_css_runs<'s>(s: &Scope<'s>, page: &Rc<PageDom>) -> JsResult<Option<Objec
                     Some(pyro_dom::style::PseudoElement::Before) => s.string("::before"),
                     Some(pyro_dom::style::PseudoElement::After) => s.string("::after"),
                     Some(pyro_dom::style::PseudoElement::Marker) => s.string("::marker"),
+                    Some(pyro_dom::style::PseudoElement::PickerSelect) => s.string("::picker(select)"),
                 },
                 match &run.timeline {
                     Some((text, start, end)) => s.array(&[s.string(text), s.string(start), s.string(end)])?.value(),

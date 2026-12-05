@@ -1094,7 +1094,8 @@ fn collect_layout_children_with_wrap(
     // boxes again.
     let listbox_select = doc.nodes[container_node_id].data.downcast_element().is_some_and(|el| {
         el.name.local == local_name!("select") && select_is_listbox(el)
-    }) || is_open_base_select(&doc.nodes[container_node_id]);
+    }) || (is_base_select_dropdown(&doc.nodes[container_node_id])
+        && doc.nodes[container_node_id].picker().is_some());
     if listbox_select {
         doc.iter_subtree_mut(container_node_id, |id: NodeId, doc: &mut BaseDocument| {
             if id != container_node_id {
@@ -2076,10 +2077,6 @@ fn sync_interest_button(doc: &mut BaseDocument, node_id: NodeId) {
             {
                 return None;
             }
-            let style = match node.element_data().and_then(|e| e.sampled_checkmark.clone()) {
-                Some(block) => doc.stylist.compute_for_declarations::<&Node>(&guards, &style, block),
-                None => style,
-            };
             let pieces = existing
                 .and_then(|_| doc.interest_button_texts.get(&node_id).cloned())
                 .or_else(|| doc.interest_button_texts.get(&node_id).cloned())
@@ -2174,6 +2171,12 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
                 false,
                 None,
             )?;
+            let style = match node.element_data().and_then(|e| e.sampled_picker_icon.as_ref()) {
+                Some(block) => doc
+                    .animated_pseudo_style(node, &PseudoElement::PickerIcon, &ps, Some(&style), block)
+                    .unwrap_or(style),
+                None => style,
+            };
             if matches!(style.get_counters().content, Content::None) || style.get_box().display.is_none() {
                 return None;
             }
@@ -2239,15 +2242,17 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
                 false,
                 None,
             )?;
+            let style = match node.element_data().and_then(|e| e.sampled_checkmark.as_ref()) {
+                Some(block) => doc
+                    .animated_pseudo_style(node, &PseudoElement::Checkmark, &ps, Some(&style), block)
+                    .unwrap_or(style),
+                None => style,
+            };
             if matches!(style.get_counters().content, Content::Normal | Content::None)
                 || style.get_box().display.is_none()
             {
                 return None;
             }
-            let style = match node.element_data().and_then(|e| e.sampled_checkmark.clone()) {
-                Some(block) => doc.stylist.compute_for_declarations::<&Node>(&guards, &style, block),
-                None => style,
-            };
             let pieces = super::counters::plain_content(doc, &style, node_id).unwrap_or_default();
             Some((style, pieces))
         })
@@ -2265,7 +2270,7 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
         parent_style.and_then(|ps| {
             let read_guard = doc.guard.read();
             let guards = StylesheetGuards::same(&read_guard);
-            let style = doc.stylist.lazily_compute_pseudo_element_style::<&Node>(
+            let base = doc.stylist.lazily_compute_pseudo_element_style::<&Node>(
                 &guards,
                 node,
                 &PseudoElement::PickerSelect,
@@ -2274,6 +2279,20 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
                 false,
                 None,
             )?;
+            drop(read_guard);
+            let style = match node.element_data().map(|e| (&e.sampled_picker.0, &e.sampled_picker.1)) {
+                Some((anim, trans)) if anim.is_some() || trans.is_some() => doc
+                    .cascade_pseudo_effects(
+                        node,
+                        &PseudoElement::PickerSelect,
+                        &ps,
+                        Some(&base),
+                        anim.as_ref(),
+                        trans.as_ref(),
+                    )
+                    .unwrap_or(base),
+                _ => base,
+            };
             if !is_base_select_appearance(&style)
                 || style.get_box().display.is_none()
             {
@@ -2291,6 +2310,7 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
             if let Some(el) = doc.nodes[node_id].element_data_mut() {
                 el.picker = None;
             }
+            restyle_picker_children(doc, node_id);
             doc.nodes[node_id].insert_damage(ALL_DAMAGE);
         }
         (None, Some(pe_style)) => {
@@ -2314,9 +2334,10 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
             doc.nodes[new_id].update_layout_styles();
             doc.nodes[new_id].mark_damaged();
             doc.refresh_anchor_state(new_id);
-            if picker_open {
+            if picker_open || pe_style.get_box().overlay == style::values::computed::TopLayer::Auto {
                 doc.top_layer.set(new_id, Some(u32::MAX / 2));
             }
+            restyle_picker_children(doc, node_id);
             // Non-invoker children had their construction damage cleared while closed; re-damage them.
             let invoker = base_select_invoker_button(doc, node_id);
             let children: Vec<NodeId> = doc.nodes[node_id].children.iter().copied().collect();
@@ -2331,7 +2352,7 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
         }
         (Some(pe_id), Some(pe_style)) => {
             doc.nodes[pe_id].record_out_of_flow(&pe_style);
-            if picker_open {
+            if picker_open || pe_style.get_box().overlay == style::values::computed::TopLayer::Auto {
                 doc.top_layer.set(pe_id, Some(u32::MAX / 2));
             } else {
                 doc.top_layer.remove(pe_id);
@@ -2353,9 +2374,32 @@ fn sync_base_select_pseudos(doc: &mut BaseDocument, node_id: NodeId) {
             if replaced {
                 doc.nodes[pe_id].update_layout_styles();
                 doc.refresh_anchor_state(pe_id);
+                restyle_picker_children(doc, node_id);
             }
         }
         (None, None) => {}
+    }
+}
+
+fn restyle_picker_children(doc: &mut BaseDocument, select_id: NodeId) {
+    let invoker = base_select_invoker_button(doc, select_id);
+    let picker_id = doc.nodes[select_id].picker();
+    let children: Vec<NodeId> = doc.nodes[select_id].children.iter().copied().collect();
+    let mut any = false;
+    for child in children {
+        if Some(child) != invoker && Some(child) != picker_id && doc.nodes[child].is_element() {
+            doc.nodes[child].set_restyle_hint(style::invalidation::element::restyle_hints::RestyleHint::restyle_subtree());
+            doc.nodes[child].mark_ancestors_dirty();
+            any = true;
+        }
+    }
+    if any {
+        let mut cur = Some(select_id);
+        while let Some(id) = cur {
+            doc.nodes[id].set_dirty_descendants();
+            cur = doc.nodes[id].parent;
+        }
+        doc.resolve_stylist(0.0);
     }
 }
 
@@ -2394,15 +2438,43 @@ fn sync_picker_eager_pseudos(
             }
         }
     }
+    let (has_first_letter, has_first_line) = (
+        pseudos.get(&PseudoElement::FirstLetter).is_some(),
+        pseudos.get(&PseudoElement::FirstLine).is_some(),
+    );
+    let mut letter_changed = false;
+    let mut line_changed = false;
     if let Some(mut data) = doc.nodes[picker_id].try_stylo_element_data_mut().and_then(|s| s.get_mut()) {
+        let old_letter = data.styles.pseudos.get(&PseudoElement::FirstLetter).cloned();
+        let new_letter = pseudos.get(&PseudoElement::FirstLetter);
+        letter_changed = old_letter.as_ref().map(|a| &**a as *const _) != new_letter.map(|a| &**a as *const _);
+        let old_line = data.styles.pseudos.get(&PseudoElement::FirstLine).cloned();
+        let new_line = pseudos.get(&PseudoElement::FirstLine);
+        line_changed = old_line.as_ref().map(|a| &**a as *const _) != new_line.map(|a| &**a as *const _);
         data.styles.pseudos = pseudos;
+    }
+    if has_first_letter {
+        doc.first_letter_styles = true;
+    }
+    if letter_changed {
+        super::first_letter::style_changed(doc, picker_id);
+    }
+    if has_first_line {
+        doc.first_line_styles = true;
+    }
+    if line_changed {
+        super::first_line::style_changed(doc, picker_id);
     }
     flush_pseudo_elements(doc, picker_id);
 }
 
 fn base_select_selected_label(doc: &BaseDocument, select_id: NodeId) -> Option<String> {
+    let is_multiple = doc.nodes[select_id]
+        .element_data()
+        .is_some_and(|el| el.attr(local_name!("multiple")).is_some());
     let mut first_opt: Option<NodeId> = None;
     let mut selected_opt: Option<NodeId> = None;
+    let mut selected_count: usize = 0;
     let mut stack: Vec<NodeId> = doc.nodes[select_id].children.iter().rev().copied().collect();
     while let Some(id) = stack.pop() {
         let node = &doc.nodes[id];
@@ -2418,13 +2490,24 @@ fn base_select_selected_label(doc: &BaseDocument, select_id: NodeId) -> Option<S
                     || el.attr(local_name!("selected")).is_some()
                 {
                     selected_opt = Some(id);
+                    selected_count += 1;
                 }
                 continue;
             }
             stack.extend(node.children.iter().rev().copied());
         }
     }
-    let opt = selected_opt.or(first_opt)?;
+    if is_multiple {
+        if selected_count == 0 {
+            return Some("0 selected".to_string());
+        }
+        if selected_count >= 2 {
+            return Some(format!("{selected_count} selected"));
+        }
+    }
+    let Some(opt) = selected_opt.or(first_opt) else {
+        return Some(String::new());
+    };
     let el = doc.nodes[opt].element_data()?;
     if let Some(label) = el.attr(local_name!("label")).filter(|v| !v.is_empty()) {
         return Some(label.to_string());

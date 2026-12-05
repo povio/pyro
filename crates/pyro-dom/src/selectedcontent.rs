@@ -120,7 +120,12 @@ impl Dom {
         }
         let control = self.n(select).element().and_then(|e| e.control.as_ref());
         if !control.is_some_and(|c| c.selectedcontent_option.is_some()) {
-            self.note_selectedcontent_option(select, NIL);
+            if let Some(option) = self.selectedcontent_shown_option(select) {
+                self.fill_one_selectedcontent(select, option, sc);
+                self.note_selectedcontent_option(select, option);
+            } else {
+                self.note_selectedcontent_option(select, NIL);
+            }
         }
     }
 

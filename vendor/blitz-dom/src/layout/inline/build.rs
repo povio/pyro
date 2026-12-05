@@ -690,6 +690,17 @@ fn next_in_inline_root(
         }
     }
     while id != root_id {
+        if nodes[id].layout_parent.get() == Some(root_id) {
+            let select_id = nodes[id].parent?;
+            let invoker = crate::layout::construct::base_select_invoker_button_node(&nodes[select_id]);
+            let siblings = &nodes[select_id].children;
+            if let Some(pos) = siblings.iter().position(|&c| c == id) {
+                if let Some(&next) = siblings[pos + 1..].iter().find(|&&c| Some(c) != invoker) {
+                    return Some(next);
+                }
+            }
+            return None;
+        }
         let parent = nodes[id].parent?;
         let siblings = &nodes[parent].children;
         if let Some(pos) = siblings.iter().position(|&c| c == id) {
@@ -1332,7 +1343,19 @@ fn build_inline_layout_with(
             None
         }
     });
-    let child_count = root_node.children.len();
+    let root_children: Vec<NodeId> = if crate::layout::construct::is_base_select_picker(root_node) {
+        let select_id = root_node.parent.unwrap();
+        let invoker = crate::layout::construct::base_select_invoker_button_node(&nodes[select_id]);
+        nodes[select_id]
+            .children
+            .iter()
+            .copied()
+            .filter(|&c| Some(c) != invoker)
+            .collect()
+    } else {
+        root_node.children.iter().copied().collect()
+    };
+    let child_count = root_children.len();
     // pyro: the `display: contents` elements whose content an anonymous root holds, open as spans
     // (outermost first): their text takes their styles (`contents_ancestors`).
     let container = root_node.is_anonymous().then_some(root_node.parent).flatten();
@@ -1340,7 +1363,7 @@ fn build_inline_layout_with(
     if let Some(label) = option_label_text {
         builder.push_text(label);
     } else {
-    for (index, child_id) in root_node.children.iter().copied().enumerate() {
+    for (index, child_id) in root_children.into_iter().enumerate() {
         if container.is_some() {
             let chain = contents_ancestors(nodes, child_id, container);
             let common = open_contents.iter().zip(&chain).take_while(|(a, b)| a == b).count();
@@ -2767,7 +2790,11 @@ fn build_inline_layout_with(
                 let start = builder.text().len();
                 // pyro: `hyphens: auto` adds soft hyphens (`layout::hyphenate`), by the style of
                 // the text's parent, to words that may go on in the text before and after.
-                let parent_style = node.parent.and_then(|parent| nodes.get(parent)?.primary_styles());
+                let parent_style = node
+                    .layout_parent
+                    .get()
+                    .or(node.parent)
+                    .and_then(|parent| nodes.get(parent)?.primary_styles());
                 let hyphenates = parent_style.as_ref().is_some_and(|style| {
                     style.get_inherited_text().hyphens == style::values::computed::text::Hyphens::Auto
                 });

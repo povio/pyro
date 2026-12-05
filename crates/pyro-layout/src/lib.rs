@@ -368,6 +368,10 @@ pub fn animation_frame(frame: &pyro_dom::animation::AnimationFrame) -> pyro_rend
                         transitions: el.pseudos[i].transitions.iter().map(effect).collect(),
                         animations: el.pseudos[i].animations.iter().map(effect).collect(),
                     }),
+                    picker: b::PseudoEffects {
+                        transitions: el.picker.transitions.iter().map(effect).collect(),
+                        animations: el.picker.animations.iter().map(effect).collect(),
+                    },
                 },
             )
         })
@@ -539,6 +543,7 @@ impl BlitzGeometry {
             frame_margin_width: dom.frame_margins(style.document()).0,
             frame_margin_height: dom.frame_margins(style.document()).1,
             vertical_scroll_disabled: dom.vertical_scroll_disabled(style.document()),
+            active: dom.activated(style.document()).map(pyro_dom::snapshot::render_key),
             focus_visible: dom.focus_visible(style.document()),
             content_language: dom.content_language(style.document()).map(str::to_owned),
             registered_properties: style
@@ -1595,6 +1600,10 @@ impl GeometrySource for BlitzGeometry {
 
     fn list_marker_owner_at(&self, x: f64, y: f64) -> Option<u64> {
         RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.list_marker_owner_at(self.page, x, y))
+    }
+
+    fn interest_button_owner_at(&self, x: f64, y: f64) -> Option<u64> {
+        RENDERER.with(|r| r.try_borrow().ok()?.as_ref()?.interest_button_owner_at(self.page, x, y))
     }
 
     fn uses_scroll_snap(&self) -> bool {

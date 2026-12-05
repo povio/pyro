@@ -356,6 +356,18 @@ fn push_selector_rules(out: &mut TimingRules, selectors: &[&str], declarations: 
 fn pseudo_selector(selector: &str) -> Option<(String, PseudoElement)> {
     let selector = selector.trim();
     let lower = selector.to_ascii_lowercase();
+    if lower.ends_with(')') {
+        if let Some(open) = lower.rfind("::picker(") {
+            let inner = lower[open + "::picker(".len()..lower.len() - 1].trim();
+            if inner == "select" {
+                let host = selector[..open].trim_end();
+                if host.ends_with(':') || host.contains("::") {
+                    return None;
+                }
+                return Some((if host.is_empty() { "*".to_owned() } else { host.to_owned() }, PseudoElement::PickerSelect));
+            }
+        }
+    }
     for (suffix, pseudo) in [
         ("::before", PseudoElement::Before),
         ("::after", PseudoElement::After),
@@ -606,12 +618,24 @@ impl TimingRules {
         self.rules.iter().any(|rule| rule.pseudo == Some(PseudoElement::Marker))
     }
 
+    pub fn has_picker_rules(&self) -> bool {
+        self.rules.iter().any(|rule| rule.pseudo == Some(PseudoElement::PickerSelect))
+    }
+
     pub fn marker_candidates(&self, dom: &Dom, doc: NodeId) -> Vec<NodeId> {
+        self.pseudo_candidates(dom, doc, PseudoElement::Marker)
+    }
+
+    pub fn picker_candidates(&self, dom: &Dom, doc: NodeId) -> Vec<NodeId> {
+        self.pseudo_candidates(dom, doc, PseudoElement::PickerSelect)
+    }
+
+    fn pseudo_candidates(&self, dom: &Dom, doc: NodeId, pseudo: PseudoElement) -> Vec<NodeId> {
         let mut seen = FxHashSet::default();
         let mut out = Vec::new();
         let Ok(document) = dom.check(doc) else { return out };
         for rule in &self.rules {
-            if rule.pseudo != Some(PseudoElement::Marker) {
+            if rule.pseudo != Some(pseudo) {
                 continue;
             }
             let root = match rule.scope.map(|scope| dom.check(scope)) {
@@ -1332,6 +1356,7 @@ fn stylo_pseudo(pseudo: PseudoElement) -> style::selector_parser::PseudoElement 
         PseudoElement::Before => style::selector_parser::PseudoElement::Before,
         PseudoElement::After => style::selector_parser::PseudoElement::After,
         PseudoElement::Marker => style::selector_parser::PseudoElement::Marker,
+        PseudoElement::PickerSelect => style::selector_parser::PseudoElement::PickerSelect,
     }
 }
 
@@ -1469,6 +1494,9 @@ pub fn generates_pseudo_box_for(pseudo: crate::style::PseudoElement, style: &Sty
     }
     match pseudo {
         crate::style::PseudoElement::Marker => !matches!(style.get_counters().content, Content::None),
+        crate::style::PseudoElement::PickerSelect => {
+            matches!(*style.get_box().get_appearance(), style::computed_values::appearance::T::BaseSelect)
+        }
         _ => !matches!(style.get_counters().content, Content::Normal | Content::None),
     }
 }
@@ -1783,7 +1811,7 @@ fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut Tim
         // `::part()` selectors become rules of their own on the host.
         let mut plain = Vec::new();
         // `::before`/`::after` selectors too, by pseudo-element.
-        let mut pseudos: [Vec<String>; 3] = Default::default();
+        let mut pseudos: [Vec<String>; 4] = Default::default();
         for selector in split_selectors(prelude) {
             if let Some((host, pseudo)) = pseudo_selector(selector) {
                 pseudos[pseudo as usize].push(host);
@@ -1805,7 +1833,15 @@ fn push_style_rule(prelude: &str, body: &str, viewport: &Viewport, out: &mut Tim
                 None => plain.push(selector),
             }
         }
-        for (pseudo, hosts) in [PseudoElement::Before, PseudoElement::After, PseudoElement::Marker].into_iter().zip(&pseudos) {
+        for (pseudo, hosts) in [
+            PseudoElement::Before,
+            PseudoElement::After,
+            PseudoElement::Marker,
+            PseudoElement::PickerSelect,
+        ]
+        .into_iter()
+        .zip(&pseudos)
+        {
             let hosts: Vec<&str> = hosts.iter().map(String::as_str).collect();
             push_selector_rules(out, &hosts, &declarations, Some(pseudo));
         }

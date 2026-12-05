@@ -288,7 +288,10 @@ fn haystack(dom: &Dom, document: NodeId, style_of: &dyn Fn(NodeId) -> SearchStyl
                 continue;
             }
             let name = crate::editing::local(dom, child);
-            if name.is_empty() || SKIPPED.contains(&name.as_str()) {
+            if name.is_empty()
+                || (SKIPPED.contains(&name.as_str())
+                    && !(name == "select" && dom.is_select_picker_open(child)))
+            {
                 continue;
             }
             let style = style_of(child);

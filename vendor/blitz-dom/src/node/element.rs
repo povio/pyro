@@ -238,6 +238,12 @@ pub struct ElementData {
     pub sampled_checkmark: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
     /// pyro: the values of the animations in effect on a `<select>`'s `::picker-icon`.
     pub sampled_picker_icon: Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    /// pyro: the values of the animations and transitions in effect on a `<select>`'s
+    /// `::picker(select)` (`(animations, transitions)`).
+    pub sampled_picker: (
+        Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+        Option<ServoArc<Locked<PropertyDeclarationBlock>>>,
+    ),
     /// pyro: the sampled values of the effects on the element's `::before` (`[0]`) and `::after`
     /// (`[1]`): at the animations level (`.0`) and the transitions level (`.1`) of the pseudo's
     /// cascade (`animation::cascade_sampled_pseudos`).
@@ -589,6 +595,7 @@ impl Clone for ElementData {
             sampled_backdrop: None,
             sampled_checkmark: None,
             sampled_picker_icon: None,
+            sampled_picker: (None, None),
             marker_combined_box: None,
             sampled_pseudos: Default::default(),
             sampled_transitions: None,
@@ -745,6 +752,7 @@ impl ElementData {
             sampled_backdrop: None,
             sampled_checkmark: None,
             sampled_picker_icon: None,
+            sampled_picker: (None, None),
             marker_combined_box: None,
             sampled_pseudos: Default::default(),
             sampled_transitions: None,

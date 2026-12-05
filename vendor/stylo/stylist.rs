@@ -3069,6 +3069,10 @@ impl<Map: Default + MallocSizeOf> GenericElementAndPseudoRules<Map> {
         Some(&current.element_map)
     }
 
+    fn has_any_rules(&self, empty: &impl Fn(&Map) -> bool) -> bool {
+        !empty(&self.element_map) || self.pseudos_map.iter().any(|sub| sub.has_any_rules(empty))
+    }
+
     /// Measures heap usage.
     #[cfg(feature = "gecko")]
     fn add_size_of(&self, ops: &mut MallocSizeOfOps, sizes: &mut ServoStyleSetSizes) {
@@ -4074,15 +4078,28 @@ impl CascadeData {
     }
 
     /// pyro: whether any rule here is for `pseudo`, in any of the maps the rule
-    /// collector reads for it.
+    /// collector reads for it (including chained pseudo-elements such as
+    /// `::picker(select)::highlight(...)`).
     pub fn has_rules_for_pseudo(&self, pseudo: &PseudoElement) -> bool {
-        let pseudos = std::slice::from_ref(pseudo);
-        self.normal_rules(pseudos).is_some_and(|m| !m.is_empty())
+        self.normal_rules
+            .pseudos_map
+            .get(pseudo)
+            .is_some_and(|e| e.has_any_rules(&|m| m.is_empty()))
             || self
-                .featureless_host_rules(pseudos)
-                .is_some_and(|m| !m.is_empty())
-            || self.slotted_rules(pseudos).is_some_and(|m| !m.is_empty())
-            || self.part_rules(pseudos).is_some_and(|m| !m.is_empty())
+                .featureless_host_rules
+                .as_ref()
+                .and_then(|r| r.pseudos_map.get(pseudo))
+                .is_some_and(|e| e.has_any_rules(&|m| m.is_empty()))
+            || self
+                .slotted_rules
+                .as_ref()
+                .and_then(|r| r.pseudos_map.get(pseudo))
+                .is_some_and(|e| e.has_any_rules(&|m| m.is_empty()))
+            || self
+                .part_rules
+                .as_ref()
+                .and_then(|r| r.pseudos_map.get(pseudo))
+                .is_some_and(|e| e.has_any_rules(&|m| m.is_empty()))
     }
 
     /// Returns the featureless pseudo rule map for a given pseudo-element.

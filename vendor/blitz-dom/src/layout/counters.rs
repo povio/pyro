@@ -771,7 +771,7 @@ fn walk_element(doc: &BaseDocument, node_id: NodeId, parent: NodeId, walk: &mut 
 fn list_attributes(doc: &BaseDocument, node: NodeId, style: &ComputedValues, list: bool, walk: &mut Walk) {
     for pair in style.get_counters().counter_reset.iter().filter(|pair| pair.is_reversed) {
         let siblings = reversed_scope_has_siblings(walk, &pair.name.0);
-        let value = if pair.value == i32::MIN { reversed_initial(doc, node, &pair.name.0, siblings) } else { pair.value };
+        let value = if pair.value == i32::MIN { reversed_initial(doc, node, &pair.name.0, siblings, false) } else { pair.value };
         // pyro: the element's own increment of the counter follows its reset (this runs after
         // the walk applied it to the instance it reset).
         let own: i32 = style
@@ -806,10 +806,10 @@ fn list_attributes(doc: &BaseDocument, node: NodeId, style: &ComputedValues, lis
     let value = match (reversed, start) {
         (true, Some(start)) => start.saturating_add(1),
         (true, None) => {
-            // pyro: HTML § 4.4.5: an `<ol reversed>` counts its scope (its descendants and, when
-            // its `list-item` counter is visible to following siblings, those too).
-            let siblings = reversed_scope_has_siblings(walk, &name);
-            reversed_initial(doc, node, &name, siblings)
+            // pyro: HTML § 4.4.5: an `<ol reversed>` with items of its own stops at `</ol>`,
+            // while an empty `<ol reversed></ol>` in CSS legacy scope continues to following siblings
+            // (WPT `grouping-ol-rev-reftest-001` & `li-value-reversed-006d`).
+            reversed_initial(doc, node, &name, reversed_scope_has_siblings(walk, &name), true)
         }
         (false, Some(start)) => start.saturating_sub(1),
         (false, None) => return,
@@ -834,12 +834,14 @@ fn reversed_scope_has_siblings(walk: &Walk, name: &Atom) -> bool {
     })
 }
 
-fn reversed_initial(doc: &BaseDocument, node: NodeId, name: &Atom, siblings: bool) -> i32 {
+fn reversed_initial(doc: &BaseDocument, node: NodeId, name: &Atom, siblings: bool, ol_stops_if_nonempty: bool) -> i32 {
     let (mut num, mut last) = (0i32, 0i32);
     // pyro: the counter's scope (CSS Lists 3 § 4.4): the element itself, its descendants, and
     // its following siblings with theirs when the walk made the instance visible to them
     // (`siblings`: `Walk::reset` scopes a reset inside another instance to its element).
-    let done = scan_reversed_element(doc, node, name, &mut num, &mut last, true)
+    let own_done = scan_reversed_element(doc, node, name, &mut num, &mut last, true);
+    let stop = own_done || (ol_stops_if_nonempty && (num != 0 || last != 0));
+    let done = stop
         || (siblings && doc.nodes[node].parent.is_some_and(|parent| {
             let siblings = &doc.nodes[parent].children;
             let at = siblings.iter().position(|&id| id == node).map_or(siblings.len(), |at| at + 1);

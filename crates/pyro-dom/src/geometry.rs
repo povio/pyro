@@ -104,7 +104,7 @@ pub struct ExternalGeometry {
 
 /// Generated box identified by the renderer for an already selected DOM owner.
 #[derive(Copy, Clone, Debug, PartialEq, Eq)]
-pub enum GeneratedHit { Before, After, Marker, BeforeMarker, AfterMarker }
+pub enum GeneratedHit { Before, After, Marker, BeforeMarker, AfterMarker, InterestButton }
 
 impl GeneratedHit {
     /// The common pseudo ancestor for a press and release on the same DOM owner.
@@ -123,6 +123,7 @@ impl GeneratedHit {
         match self {
             Before => ("::before", false), BeforeMarker => ("::before", true),
             After => ("::after", false), AfterMarker => ("::after", true), Marker => ("::marker", false),
+            InterestButton => ("::interest-button", false),
         }
     }
 }
@@ -1180,6 +1181,11 @@ pub trait GeometrySource {
     /// pyro: the key of the nearest DOM element owning an outside `::marker` at document point
     /// `(x, y)`.
     fn list_marker_owner_at(&self, _x: f64, _y: f64) -> Option<u64> {
+        None
+    }
+    /// pyro: the key of the originating element of an `::interest-button` at document point
+    /// `(x, y)`.
+    fn interest_button_owner_at(&self, _x: f64, _y: f64) -> Option<u64> {
         None
     }
     /// pyro: whether an element was ever styled with a `scroll-snap-type`, as of the last sync

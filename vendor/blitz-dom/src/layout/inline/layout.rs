@@ -1432,7 +1432,10 @@ impl LayoutPassState<'_> {
             // pyro: a checkbox or a radio button has its baseline at its block-end border edge,
             // its margin below it (Chromium; WPT css-writing-modes
             // `forms/{checkbox,radio}-appearance-native-vertical-*-baseline` in sideways lines).
-            let toggle_border_end = self.nodes[NodeId::from_u64(ibox.id)]
+            let toggle_border_end = !matches!(
+                style.style.get_box().appearance,
+                style::values::specified::Appearance::Base
+            ) && self.nodes[NodeId::from_u64(ibox.id)]
                 .element_data()
                 .is_some_and(|element| {
                     element.name.local == markup5ever::local_name!("input")

@@ -52,6 +52,7 @@ pub struct RenderSnapshot {
     /// pointer and the focused element, in every form.
     pub hovered: Option<u64>,
     pub focused: Option<u64>,
+    pub active: Option<u64>,
     pub focus_visible: bool,
     pub vertical_scroll_disabled: bool,
     /// Bitmaps of the canvases drawn on (`PageDom::canvas_bitmaps_for_render`), in
@@ -403,6 +404,7 @@ fn snapshot_of(
             canvas_drawn_transforms: Vec::new(),
             hovered: dom.hovered(document).map(pyro_dom::snapshot::render_key),
             focused: dom.focused(document).ok().flatten().map(pyro_dom::snapshot::render_key),
+            active: dom.activated(document).map(pyro_dom::snapshot::render_key),
             focus_visible: dom.focus_visible(document),
             vertical_scroll_disabled: dom.vertical_scroll_disabled(document),
             canvases: Vec::new(),

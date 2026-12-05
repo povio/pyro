@@ -130,6 +130,8 @@ pub struct ElementAnimations {
     /// Effects on the element's `::before` (`[0]`) and `::after` (`[1]`): their values go into
     /// the pseudo-element's style.
     pub pseudos: [PseudoAnimations; 2],
+    /// Effects on a `<select>`'s `::picker(select)` popover pseudo-element.
+    pub picker: PseudoAnimations,
 }
 
 /// The effects on one of an element's `::before`/`::after`, each list in composite order.

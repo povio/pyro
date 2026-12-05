@@ -2035,7 +2035,7 @@ impl Layout {
         let mut ancestor = crate::style::flat_tree_parent_element(dom, idx);
         while let Some(i) = ancestor {
             let a = dom.id_of(i);
-            if self.is_root_container(dom, a) {
+            if self.is_root_container(dom, a) || dom.top_layer().contains(&a) {
                 return false;
             }
             if self.computed(dom, a).contains_fixed
@@ -3750,6 +3750,24 @@ impl Layout {
                 return Some(owner);
             }
         }
+        if let Some(owner) = self.interest_button_owner_at(dom, x, y) {
+            let hit_is_ancestor = hit.is_none_or(|h| {
+                if h == owner {
+                    return true;
+                }
+                let mut cur = dom.parent_element(owner).ok().flatten();
+                while let Some(anc) = cur {
+                    if anc == h {
+                        return true;
+                    }
+                    cur = dom.parent_element(anc).ok().flatten();
+                }
+                false
+            });
+            if hit_is_ancestor {
+                return Some(owner);
+            }
+        }
         hit
     }
 
@@ -3835,6 +3853,13 @@ impl Layout {
         let source = self.synced_geometry_source(dom)?;
         let (sx, sy) = (self.window_scroll.0 as f64, self.window_scroll.1 as f64);
         let key = source.list_marker_owner_at(x + sx, y + sy)?;
+        crate::geometry::node_of(dom, key).filter(|&owner| !self.style.is_inert(dom, owner))
+    }
+
+    fn interest_button_owner_at(&self, dom: &Dom, x: f64, y: f64) -> Option<NodeId> {
+        let source = self.synced_geometry_source(dom)?;
+        let (sx, sy) = (self.window_scroll.0 as f64, self.window_scroll.1 as f64);
+        let key = source.interest_button_owner_at(x + sx, y + sy)?;
         crate::geometry::node_of(dom, key).filter(|&owner| !self.style.is_inert(dom, owner))
     }
 
@@ -7569,7 +7594,7 @@ impl Layout {
         if *pseudo == style::selector_parser::PseudoElement::PickerSelect {
             let select = dom.element(el).is_ok_and(|e| e.is_html() && &*e.name.local == "select");
             let size = dom.get_attribute(el, "size").ok().flatten().and_then(|s| s.trim().parse::<u32>().ok());
-            if !select || dom.has_attribute(el, "multiple").unwrap_or(false) || size.is_some_and(|s| s > 1) {
+            if !select || (dom.has_attribute(el, "multiple").unwrap_or(false) && size != Some(1)) || size.is_some_and(|s| s > 1) {
                 return String::new();
             }
         }

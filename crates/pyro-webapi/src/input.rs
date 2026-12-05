@@ -1050,7 +1050,7 @@ fn has_activation_behavior(dom: &Dom, el: NodeId) -> bool {
         // has is decided when its activation behavior runs, after the click's listeners, and
         // without one the click activates what is around it, such as a button or link it is in
         // (`run_activation_behavior`).
-        Some("button" | "label") => true,
+        Some("button" | "label" | "menuitem") => true,
         // A permission element asks for its capability when the user clicks it.
         Some("geolocation" | "install" | "usermedia" | "camera" | "microphone") => true,
         Some("a" | "area") => dom.has_attribute(el, "href").unwrap_or(false),
@@ -1448,6 +1448,31 @@ fn run_activation_behavior(
             // `commandfor`, else `popovertarget`; a link around the button is followed too.
             crate::popover::button_activation(page, el, target);
             false
+        }
+        "menuitem" => {
+            let submenu_menulist = {
+                let dom = page.dom.borrow();
+                dom.parent(el)
+                    .ok()
+                    .flatten()
+                    .filter(|&p| local(&dom, p).as_deref() == Some("submenu"))
+                    .and_then(|submenu| {
+                        dom.children(submenu).ok().and_then(|mut ch| {
+                            ch.find(|&c| local(&dom, c).as_deref() == Some("menulist"))
+                        })
+                    })
+            };
+            if let Some(menulist) = submenu_menulist {
+                let showing = page.dom.borrow().is_popover_showing(menulist);
+                if showing {
+                    let _ = crate::popover::hide_popover(page, menulist, true, true, false, Some(el));
+                } else if crate::popover::check_popover_validity(page, menulist, false, false).unwrap_or(false) {
+                    let _ = crate::popover::show_popover(page, menulist, false, Some(el));
+                }
+                true
+            } else {
+                false
+            }
         }
         "geolocation" | "install" | "usermedia" | "camera" | "microphone" => {
             crate::permission_element::activate(page, el, ev, target);
@@ -5293,12 +5318,20 @@ fn dispatch_mouse_inner(
                 // the click targets) scrolls that element by a page in the button's direction,
                 // unless canceled, instead of any other activation behavior (CSS Overflow 5 § 2.2).
                 // A disabled one does nothing: the click activates what it would without it.
+                let interest_btn = (click_pseudo == Some(pyro_dom::geometry::GeneratedHit::InterestButton)
+                    || (touch.is_some()
+                        && pseudo == Some(pyro_dom::geometry::GeneratedHit::InterestButton)))
+                    && name == "click"
+                    && ct == target;
                 let button = scroll_button
                     .filter(|&(_, enabled)| enabled && name == "click" && ct == target)
                     .map(|(delta, _)| (target, delta));
-                let proceed = dispatch_click(page, ct, &ev, button.is_some());
+                let proceed = dispatch_click(page, ct, &ev, button.is_some() || interest_btn);
                 // pyro: an uncanceled click on a `::scroll-marker` scrolls to its target.
                 if proceed && name == "click" && !page.is_disposed() {
+                    if interest_btn {
+                        crate::interest::touch_tap_interest_button(page, target);
+                    }
                     let moved = match button {
                         Some((origin, delta)) => {
                             page.layout.borrow_mut().activate_scroll_button(&page.dom.borrow(), origin, delta)

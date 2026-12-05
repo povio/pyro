@@ -520,6 +520,15 @@ impl DocumentMutator<'_> {
 
             self.restyle_for_attribute_change(node_id, &name.local);
             self.restyle_siblings_for_attribute_change(node_id, &name, Some(value));
+            let is_ol_or_li_attr = match &*name.local {
+                "start" | "reversed" => self.doc.nodes[node_id]
+                    .element_data()
+                    .is_some_and(|e| e.name.local == local_name!("ol")),
+                "value" => self.doc.nodes[node_id]
+                    .element_data()
+                    .is_some_and(|e| e.name.local == local_name!("li")),
+                _ => false,
+            };
             if &*name.local == "interestfor" {
                 self.doc.nodes[node_id].insert_damage(crate::layout::damage::ALL_DAMAGE);
                 self.doc.nodes[node_id].mark_damaged();
@@ -527,6 +536,16 @@ impl DocumentMutator<'_> {
                     self.doc.nodes[pid].insert_damage(crate::layout::damage::ALL_DAMAGE);
                     self.doc.nodes[pid].mark_damaged();
                 }
+            } else if is_ol_or_li_attr {
+                let target = self.doc.nodes[node_id]
+                    .element_data()
+                    .filter(|e| e.name.local == local_name!("li"))
+                    .and_then(|_| self.doc.nodes[node_id].parent)
+                    .unwrap_or(node_id);
+                self.doc.iter_subtree_mut(target, |id, doc| {
+                    doc.nodes[id].insert_damage(crate::layout::damage::ALL_DAMAGE);
+                });
+                self.doc.nodes[target].mark_damaged();
             }
         }
 
@@ -831,6 +850,15 @@ impl DocumentMutator<'_> {
 
             self.restyle_for_attribute_change(node_id, &name.local);
             self.restyle_siblings_for_attribute_change(node_id, &name, None);
+            let is_ol_or_li_attr = match &*name.local {
+                "start" | "reversed" => self.doc.nodes[node_id]
+                    .element_data()
+                    .is_some_and(|e| e.name.local == local_name!("ol")),
+                "value" => self.doc.nodes[node_id]
+                    .element_data()
+                    .is_some_and(|e| e.name.local == local_name!("li")),
+                _ => false,
+            };
             if &*name.local == "interestfor" {
                 self.doc.nodes[node_id].insert_damage(crate::layout::damage::ALL_DAMAGE);
                 self.doc.nodes[node_id].mark_damaged();
@@ -838,6 +866,16 @@ impl DocumentMutator<'_> {
                     self.doc.nodes[pid].insert_damage(crate::layout::damage::ALL_DAMAGE);
                     self.doc.nodes[pid].mark_damaged();
                 }
+            } else if is_ol_or_li_attr {
+                let target = self.doc.nodes[node_id]
+                    .element_data()
+                    .filter(|e| e.name.local == local_name!("li"))
+                    .and_then(|_| self.doc.nodes[node_id].parent)
+                    .unwrap_or(node_id);
+                self.doc.iter_subtree_mut(target, |id, doc| {
+                    doc.nodes[id].insert_damage(crate::layout::damage::ALL_DAMAGE);
+                });
+                self.doc.nodes[target].mark_damaged();
             }
         }
 

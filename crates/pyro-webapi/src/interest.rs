@@ -250,6 +250,58 @@ fn show(page: &Rc<PageDom>, invoker: NodeId, trigger: Trigger) {
     }
 }
 
+/// Touch tap on an invoker's `::interest-button` pseudo-element: gains interest if not already
+/// active and sets `::interest-button` as the target popover's implicit anchor (including moving
+/// the anchor when the popover is already open).
+pub(crate) fn touch_tap_interest_button(page: &Rc<PageDom>, invoker: NodeId) {
+    let target = invoker_target(&page.dom.borrow(), invoker);
+    let Some(target) = target else { return };
+    let already_active = page
+        .interest
+        .borrow()
+        .active
+        .iter()
+        .any(|a| a.invoker == invoker && a.target == target);
+    if !already_active {
+        if !fire_interest(page, "interest", target, invoker) {
+            return;
+        }
+        if invoker_target(&page.dom.borrow(), invoker) != Some(target) {
+            return;
+        }
+        {
+            let mut st = page.interest.borrow_mut();
+            st.active.retain(|a| a.invoker != invoker);
+            st.active.push(Active {
+                invoker,
+                target,
+                hover: false,
+                focus: false,
+                opened: false,
+            });
+            st.pending.retain(|p| p.invoker != invoker);
+        }
+        let _ = page.dom.borrow_mut().set_interest(invoker, Some(target));
+    }
+    let is_popover = page.dom.borrow().get_attribute(target, "popover").ok().flatten().is_some();
+    if is_popover {
+        if !page.dom.borrow().is_popover_showing(target) {
+            let _ = crate::popover::show_popover(page, target, false, Some(invoker));
+            let opened = page.dom.borrow().is_popover_showing(target);
+            if opened {
+                page.dom.borrow_mut().set_popover_interest_button_anchor(target, true);
+            }
+            if let Some(a) = page.interest.borrow_mut().active.iter_mut().find(|a| a.invoker == invoker) {
+                a.opened = opened;
+            }
+        } else {
+            let mut dom = page.dom.borrow_mut();
+            dom.set_popover_invoker(target, Some(invoker));
+            dom.set_popover_interest_button_anchor(target, true);
+        }
+    }
+}
+
 // ----- losing ----------------------------------------------------------------
 
 /// The invoker loses interest: `loseinterest` at the target (a listener canceling it keeps the

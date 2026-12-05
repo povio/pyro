@@ -143,6 +143,9 @@ pub(crate) struct Mirror {
     /// `true` once the mirror's `BaseDocument` has been given the full system
     /// `FontContext` (deferred when built for `style_only` queries).
     pub(crate) has_system_fonts: bool,
+    /// Showing popovers whose implicit anchor is the `::interest-button` pseudo-element
+    /// of `base_source` (which may not exist until `doc.resolve()` constructs it).
+    pub(crate) interest_popover_anchors: Vec<(NodeId, NodeId)>,
 }
 
 /// A bitmap given to an element, and the poster image it replaced (videos).
@@ -323,6 +326,7 @@ impl Mirror {
             transition_old_classes: Default::default(),
             scratch: DiffScratch::default(),
             has_system_fonts: true,
+            interest_popover_anchors: Vec::new(),
         };
         mirror.debug_check_keys();
         Ok(mirror)
@@ -371,7 +375,21 @@ impl Mirror {
     /// Gives the document the current scroll targets in `targets` (by key; `u64::MAX`: the
     /// viewport's, which is the root element's), for scroll marker selection.
     pub(crate) fn set_popover_anchors(&mut self, pairs: &[(u64, u64)]) {
-        let anchors = pairs.iter().filter_map(|&(popover, source)| Some((self.node(popover)?, self.node(source)?))).collect();
+        self.interest_popover_anchors.clear();
+        let anchors = pairs
+            .iter()
+            .filter_map(|&(popover, source)| {
+                let popover_id = self.node(popover)?;
+                let base_source = self.node(source & !(3 << 62))?;
+                let source_id = if source >> 62 == 3 {
+                    self.interest_popover_anchors.push((popover_id, base_source));
+                    self.doc.get_node(base_source)?.interest_button().unwrap_or(base_source)
+                } else {
+                    base_source
+                };
+                Some((popover_id, source_id))
+            })
+            .collect();
         self.doc.set_popover_anchors(anchors);
     }
 

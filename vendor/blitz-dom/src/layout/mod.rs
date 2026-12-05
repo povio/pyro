@@ -223,6 +223,8 @@ pub(crate) fn resolve_calc_value(calc_ptr: *const (), parent_size: f32) -> f32 {
 /// the Taffy tree trait implementations. Derefs to [`BaseDocument`].
 pub(crate) struct LayoutPassState<'doc> {
     doc: &'doc mut BaseDocument,
+    /// True while resolving top-layer OOFs that escaped `<foreignObject>` against the root ICB.
+    pub(crate) resolving_top_layer_icb: bool,
     /// The writing mode of the box whose layout algorithm is currently running (see
     /// `layout::writing_mode`). Child styles read during that algorithm are expressed in its axes.
     #[cfg(feature = "writing-mode")]
@@ -338,6 +340,7 @@ impl<'doc> LayoutPassState<'doc> {
                 doc.root_layout_wm(id)
             }),
             doc,
+            resolving_top_layer_icb: false,
             #[cfg(feature = "writing-mode")]
             root_id,
             #[cfg(feature = "writing-mode")]
@@ -1167,6 +1170,7 @@ impl LayoutPassState<'_> {
         let style = node.primary_styles()?;
         if style.writing_mode.is_vertical()
             || stylo_taffy::convert::dimension(&style.slow_clone_height()).into_option().is_some()
+            || construct::is_base_select_dropdown(node)
         {
             return None;
         }
@@ -2496,10 +2500,6 @@ impl LayoutPassState<'_> {
                         // pyro: a range is 129x16 by nature (Blink's slider theme size), as its
                         // border box (blitz-paint `draw_bar_widget` paints it).
                         kind @ Some("checkbox" | "radio" | "range") => {
-                            let style = node.layout_style();
-                            let parent = inputs.parent_size.width;
-                            let padding = style.padding().resolve_or_zero(parent, resolve_calc_value);
-                            let border = style.border().resolve_or_zero(parent, resolve_calc_value);
                             // `appearance: none` leaves a checkbox or radio no natural size (Chrome: 0x0).
                             let appearance = node.primary_styles().map(|s| *s.get_box().get_appearance());
                             let none = appearance == Some(style::computed_values::appearance::T::None);
@@ -2510,8 +2510,25 @@ impl LayoutPassState<'_> {
                                 && kind != Some("range")
                                 && node.layout_children.borrow().as_ref().is_some_and(|c| !c.is_empty())
                             {
-                                return ChildLayout::Block;
+                                use style::values::specified::box_::DisplayInside;
+                                return match node.primary_styles().map(|s| s.clone_display().inside()) {
+                                    Some(DisplayInside::Flex) => {
+                                        let is_col = node.is_column_flex_container();
+                                        #[cfg(feature = "writing-mode")]
+                                        {
+                                            self.current_align_axis_is_inline = is_col;
+                                        }
+                                        let _ = is_col;
+                                        ChildLayout::Flex
+                                    }
+                                    Some(DisplayInside::Grid) => ChildLayout::Grid,
+                                    _ => ChildLayout::Block,
+                                };
                             }
+                            let style = node.layout_style();
+                            let parent = inputs.parent_size.width;
+                            let padding = style.padding().resolve_or_zero(parent, resolve_calc_value);
+                            let border = style.border().resolve_or_zero(parent, resolve_calc_value);
                             let is_switch = kind == Some("checkbox") && is_switch_attr;
                             let (w, h): (f32, f32) = match kind {
                                 Some("range") => (129.0, 16.0),
@@ -4511,6 +4528,9 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     /// pyro: an element in the top layer (a modal dialog, a showing popover) has the initial
     /// containing block as its static-position rectangle.
     fn containing_block_passes_over(&self, container: NodeId, candidate: NodeId) -> bool {
+        if self.resolving_top_layer_icb {
+            return false;
+        }
         // pyro: a top-layer element's containing block is always the initial containing block
         // (viewport), never a positioned ancestor (WPT `popover-open-overflow-display.tentative.html`).
         let container = dom_node_id(container);
@@ -4548,7 +4568,7 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
     }
 
     fn static_position_is_containing_block(&self, node_id: NodeId) -> bool {
-        self.doc.is_in_top_layer(dom_node_id(node_id))
+        !self.resolving_top_layer_icb && self.doc.is_in_top_layer(dom_node_id(node_id))
     }
 
     fn add_hoisted_children(&mut self, node_id: NodeId, hoisted: &[NodeId]) {
@@ -4588,6 +4608,11 @@ impl LayoutContainingBlock for LayoutPassState<'_> {
 }
 
 impl LayoutPassState<'_> {
+    pub(crate) fn clear_oof_hoisted(&mut self, id: crate::NodeId) {
+        self.nodes[id].oof_containing_block.set(None);
+        self.doc.oof_hoisted.remove(&id);
+    }
+
     /// pyro: Quirks Mode §3.6 and §3.7: in quirks mode the root `html` element, and a `body` that is its
     /// child, each in flow with an `auto` height, fill their containing block: the html element the
     /// viewport less its margins, the body the html element's content box less its own margins. The
